@@ -6,4 +6,5 @@ SELECT _chdf_1.`workflow` AS `workflow`, _chdf_1.`runs` AS `runs`, _chdf_1.`fail
 -- on the fixture:
 --   workflow	runs	failed	mean_s	p95_s	slowest_s
 --   ci	4	1	55	67.3	70
+--   dependabot-updates	2	0	54	54.9	55
 --   dogfood	2	0	32	33.8	34

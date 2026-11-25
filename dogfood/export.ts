@@ -22,7 +22,18 @@ interface RawIssue {
   labels: ({ name?: string } | string)[]; milestone?: { title: string } | null; pull_request?: unknown;
 }
 interface RawPull { number: number; title: string; state: string; created_at: string; merged_at?: string | null; closed_at?: string | null }
-interface RawRun { id: number; name?: string | null; event: string; conclusion?: string | null; status?: string; created_at: string; run_started_at?: string | null; updated_at: string }
+interface RawRun { id: number; name?: string | null; path?: string | null; event: string; conclusion?: string | null; status?: string; created_at: string; run_started_at?: string | null; updated_at: string }
+
+/**
+ * The workflow a run belongs to. A workflow in the repository is known by its
+ * name. A run GitHub starts itself (dependabot) has a name with the run number
+ * in it, so it is known by the last segment of its path instead.
+ */
+export function workflowOf(run: Pick<RawRun, "name" | "path">): string {
+  const path = run.path ?? "";
+  if (path && !path.startsWith(".github/workflows/")) return path.split("/").at(-1) ?? "";
+  return run.name ?? "";
+}
 
 /** Turns API responses into table rows. Pure, so the same function serves CI and the fixture. */
 export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[] }, now: number): Rows {
@@ -62,7 +73,7 @@ export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[
     .filter((run) => run.status === undefined || run.status === "completed")
     .map((run) => ({
       id: run.id,
-      workflow: run.name ?? "",
+      workflow: workflowOf(run),
       event: run.event,
       conclusion: run.conclusion ?? "",
       created_at: seconds(run.created_at),
