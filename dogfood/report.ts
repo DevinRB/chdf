@@ -1,0 +1,178 @@
+// The dogfood report: load the project's own data into the embedded engine,
+// ask every question in queries.ts through chdf, and say what came back.
+//
+//   node dogfood/report.ts            the fixture, printed
+//   node dogfood/report.ts --live     this repository's live data (GITHUB_TOKEN, GITHUB_REPOSITORY)
+//   node dogfood/report.ts --live --issue   and write the result to the status issue
+//
+// A question is on one of three rungs, and climbs without anyone editing it:
+//   1 written   it type-checks against the contracts, and waits for a capability
+//   2 compiles  sql() returns; the SQL is pinned in dogfood/golden/
+//   3 answers   the SQL runs on the engine; the answer on the fixture is pinned
+
+import { appendFileSync } from "node:fs";
+import { ChdfError } from "../src/index.ts";
+import { coverage, type Coverage } from "./coverage.ts";
+import { Engine, type Row } from "./engine.ts";
+import { fetchRows, type Rows } from "./export.ts";
+import { fixture } from "./fixture.ts";
+import { questions, type Question } from "./queries.ts";
+import { DATABASE, ddl, type TableName } from "./schema.ts";
+
+export interface Answer {
+  readonly id: string;
+  readonly asks: string;
+  readonly rung: 1 | 2 | 3;
+  /** Rung 1: what the question waits for, in the library's own words. */
+  readonly waits?: string;
+  readonly sql?: string;
+  readonly params?: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
+  readonly rows?: readonly Row[];
+  /** Rung 2: why the engine refused. This is a defect, and the tests fail on it. */
+  readonly error?: string;
+}
+
+export function load(rows: Rows): Engine {
+  const engine = new Engine();
+  engine.exec(`CREATE DATABASE IF NOT EXISTS ${DATABASE}`);
+  for (const table of Object.keys(rows) as TableName[]) {
+    engine.exec(ddl(table));
+    engine.load(`${DATABASE}.\`${table}\``, rows[table]);
+  }
+  return engine;
+}
+
+export function ask(question: Question, engine: Engine): Answer {
+  const { id, asks } = question;
+  let frame;
+  let compiled;
+  try {
+    frame = question.frame();
+    compiled = frame.sql();
+  } catch (error) {
+    if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
+    throw error;
+  }
+  const { sql, params } = compiled;
+  try {
+    return { id, asks, rung: 3, sql, params, rows: engine.run(frame) };
+  } catch (error) {
+    return { id, asks, rung: 2, sql, params, error: String(error).split("\n")[0]! };
+  }
+}
+
+// ---- rendering ---------------------------------------------------------------
+
+const cell = (value: string | null): string => (value === null ? "" : value.replace(/\|/g, "\\|"));
+
+export function table(rows: readonly Row[], empty = "_Nothing._"): string {
+  const first = rows[0];
+  if (!first) return empty;
+  const names = Object.keys(first);
+  return [`| ${names.join(" | ")} |`, `| ${names.map(() => "---").join(" | ")} |`, ...rows.map((row) => `| ${names.map((name) => cell(row[name] ?? null)).join(" | ")} |`)].join("\n");
+}
+
+const RUNG = { 1: "written", 2: "compiles", 3: "answers" } as const;
+
+/** One golden file per question: what was asked, what was sent, and what came back on the fixture. */
+export function golden(answer: Answer): string {
+  const lines = [`-- ${answer.id}: ${answer.asks}`, `-- rung ${answer.rung}, ${RUNG[answer.rung]}${answer.rung === 1 ? `. Waits for: ${answer.waits}` : ""}`];
+  if (answer.rung === 1) return `${lines.join("\n")}\n`;
+  lines.push(answer.sql ?? "");
+  for (const p of answer.params ?? []) lines.push(`-- ${p.name} ${p.type} = ${JSON.stringify(p.value)}`);
+  if (answer.error) lines.push(`-- the engine refused: ${answer.error}`);
+  else {
+    const rows = answer.rows ?? [];
+    const names = Object.keys(rows[0] ?? {});
+    lines.push("-- on the fixture:", ...(rows.length ? [names.join("\t"), ...rows.map((row) => names.map((name) => row[name] ?? "\\N").join("\t"))] : ["(no rows)"]).map((line) => `--   ${line}`));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function render(answers: readonly Answer[], built: Coverage, source: string): string {
+  const by = new Map(answers.map((answer) => [answer.id, answer]));
+  const section = (id: string, title: string, empty?: string): string => {
+    const answer = by.get(id);
+    if (!answer || answer.rung !== 3) return "";
+    return `### ${title}\n\n${table(answer.rows ?? [], empty)}\n`;
+  };
+  const answering = answers.filter((answer) => answer.rung === 3).length;
+  const percent = Math.round((built.built / built.total) * 100);
+  return [
+    `Every table here is a chdf query over this repository's own issues, pull requests and workflow runs, run on an embedded ClickHouse. The questions are in [\`dogfood/queries.ts\`](../blob/main/dogfood/queries.ts). ${source}`,
+    "",
+    "## The plan",
+    "",
+    section("plan", "Milestones", "_No milestones yet._"),
+    section("next", "Ready to pick up", "_Nothing is ready: everything open is blocked or in flight._"),
+    section("doing", "In flight", "_Nothing is in flight._"),
+    section("owner", "Waiting on the owner", "_Nothing needs the owner._"),
+    section("triage", "Open and not in the plan", "_Everything open has a milestone._"),
+    section("kinds", "Open work by kind"),
+    "## The process",
+    "",
+    section("ci", "CI", "_No completed runs yet._"),
+    section("review", "Pull requests"),
+    section("friction", "Friction found by dogfooding"),
+    "## The tool",
+    "",
+    `**${built.built} of ${built.total}** specified members are built (${percent}%), measured by probing the library against the contracts.`,
+    "",
+    "| area | built | specified |",
+    "| --- | --- | --- |",
+    ...built.groups.map((g) => `| ${g.group} | ${g.built} | ${g.total} |`),
+    "",
+    `**${answering} of ${answers.length}** questions answer.`,
+    "",
+    "| question | rung | waits for |",
+    "| --- | --- | --- |",
+    ...answers.map((a) => `| ${a.asks} | ${a.rung} ${RUNG[a.rung]} | ${a.rung === 1 ? `\`${a.waits}\`` : a.error ?? ""} |`),
+    "",
+  ]
+    .filter((line, i, all) => !(line === "" && all[i - 1] === ""))
+    .join("\n");
+}
+
+// ---- the status issue --------------------------------------------------------
+
+const TITLE = "Status";
+const LABEL = "status";
+
+async function publish(repository: string, token: string, body: string): Promise<string> {
+  const api = async (path: string, init: RequestInit = {}): Promise<unknown> => {
+    const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
+      ...init,
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "content-type": "application/json" },
+    });
+    if (!response.ok) throw new Error(`GitHub ${response.status} on ${path}: ${(await response.text()).slice(0, 200)}`);
+    return response.json();
+  };
+  const found = (await api(`issues?state=open&labels=${LABEL}&per_page=1`)) as { number: number; html_url: string }[];
+  const issue = found[0]
+    ? ((await api(`issues/${found[0].number}`, { method: "PATCH", body: JSON.stringify({ body }) })) as { html_url: string })
+    : ((await api("issues", { method: "POST", body: JSON.stringify({ title: TITLE, body, labels: [LABEL] }) })) as { html_url: string });
+  return issue.html_url;
+}
+
+if (import.meta.main) {
+  const live = process.argv.includes("--live");
+  const repository = process.env["GITHUB_REPOSITORY"];
+  const token = process.env["GITHUB_TOKEN"];
+  if (live && (!repository || !token)) throw new Error("--live needs GITHUB_REPOSITORY (owner/name) and GITHUB_TOKEN.");
+  const rows = live ? await fetchRows(repository!, token!) : fixture;
+  const engine = load(rows);
+  const answers = questions.map((question) => ask(question, engine));
+  const commit = process.env["GITHUB_SHA"]?.slice(0, 7);
+  const source = live
+    ? `Updated ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC${commit ? ` at \`${commit}\`` : ""}, on ClickHouse ${engine.version()}.`
+    : "This run used the fixture, not live data.";
+  const body = render(answers, coverage(), source);
+  console.log(body);
+  if (process.env["GITHUB_STEP_SUMMARY"]) appendFileSync(process.env["GITHUB_STEP_SUMMARY"], `${body}\n`);
+  if (live && process.argv.includes("--issue")) console.error(`status issue: ${await publish(repository!, token!, body)}`);
+  const broken = answers.filter((answer) => answer.rung === 2);
+  if (broken.length) {
+    for (const answer of broken) console.error(`${answer.id}: compiles, and the engine refused it: ${answer.error}`);
+    process.exit(1);
+  }
+}

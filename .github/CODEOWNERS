@@ -1,0 +1,7 @@
+# What the project promises is reviewed by its owner. Everything else merges on
+# green gates (AGENTS.md).
+/spec/       @DevinRB
+/LAWS.md     @DevinRB
+/decisions/  @DevinRB
+/fixtures/   @DevinRB
+/LICENSE     @DevinRB

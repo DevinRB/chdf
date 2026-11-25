@@ -1,0 +1,2855 @@
+/**
+ * chdf — Contracts (spec v0.5)
+ *
+ * Companion to `spec/spec.md`. Section, law, rule and question
+ * numbers (§, L, S, O) refer to that document. Appendix B of the spec lists
+ * every change from the v0.4 contracts.
+ *
+ * Declarations only. This file fixes shapes and static types, not behaviour.
+ * It type-checks under `--strict` on TypeScript 5.0 and later; `const` type
+ * parameters set that floor.
+ *
+ * Names: the project and its packages are `chdf`. The command-line tool,
+ * and the conventional name of a connection, is `chdf`.
+ *
+ *  1. Classified strings and exact values        §3.1 rules 3, 4, 8; L8
+ *  2. Server types, the catalog and domains      §4, §6.1
+ *  3. Roles, laws and the ledger                 §8
+ *  4. Plan: the canonical, serialisable form     §3.1
+ *  5. Static types of the builder                §6
+ *  6. Expressions and reductions                 §5.3, §7
+ *  7. Frame: verbs, discovery, terminals         §4.4, §5.1, §5.2
+ *     (`AnyFrame` is the type to accept when the schema does not matter)
+ *  8. Compiled queries, errors, advisories       §3.1, §10, §13
+ *  9. Results                                    §6.3, §13
+ * 10. Catalog, connection, transport             §4.1, §9, §11
+ * 11. Sealing                                    §12.2
+ * 12. Packs, local execution, fixtures           §5.6, §5.7, §14
+ *
+ * Two standing caveats.
+ *
+ * (a) The static typing rules in sections 5 and 6 mirror the server's. They
+ *     are provisional: the types conformance suite compares them with
+ *     `DESCRIBE`, and where they disagree this file is wrong (§6.1).
+ * (b) Sections 2, 3, 8 and 9 describe derived data. None of it is ever
+ *     stored in a `Plan` (§3.1 rule 1). Declarations are different: a stated
+ *     type, stated roles and stated laws are plan nodes (§3.1).
+ */
+
+// ============================================================================
+// 1. Classified strings and exact values
+// ============================================================================
+
+export declare const brand: unique symbol;
+
+/**
+ * A string that has passed a named check. A plain string is not assignable,
+ * so hand-written JSON cannot be used as a `Plan`; it has to go through
+ * `loadPlan` (L11).
+ */
+export type Brand<Base, Name extends string> = Base & { readonly [brand]: Name };
+
+/** A database, table, column or alias name. Always emitted quoted. */
+export type Ident = Brand<string, "Ident">;
+
+/** A server function name, checked against the server's list or a safe-mode allow-list. */
+export type FnName = Brand<string, "FnName">;
+
+/** A ClickHouse type string, checked against the type grammar. */
+export type TypeText = Brand<string, "TypeText">;
+
+/** A query-parameter or lambda-variable name: `/^[A-Za-z_][A-Za-z0-9_]*$/`. */
+export type ParamName = Brand<string, "ParamName">;
+
+/** An IANA time-zone name. */
+export type TzName = Brand<string, "TzName">;
+
+/** A collation name. */
+export type CollationName = Brand<string, "CollationName">;
+
+/** Raw SQL text from the `sql` template. Refused in safe mode and by `seal` unless allow-listed. */
+export type RawSql = Brand<string, "RawSql">;
+
+/**
+ * The one canonical spelling of a value of a known type (§3.1 rules 3, 4):
+ * integers without leading zeros, decimals padded to their scale, floats in
+ * shortest round-trip form plus "NaN", "Infinity" and "-Infinity", instants
+ * as integer ticks at the type's precision.
+ */
+export type CanonicalText = string;
+
+/** A literal or parameter value. Scalars are canonical text; never a JS number or bigint. */
+export type LiteralValue = null | CanonicalText | readonly LiteralValue[];
+
+export type TimeUnit =
+  | "nanosecond"
+  | "microsecond"
+  | "millisecond"
+  | "second"
+  | "minute"
+  | "hour"
+  | "day"
+  | "week"
+  | "month"
+  | "quarter"
+  | "year";
+
+/** Units with a fixed length. A day is 86 400 seconds, not a calendar day. */
+export type FixedTimeUnit = Exclude<TimeUnit, "month" | "quarter" | "year">;
+
+type FixedSuffix = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w";
+type CalendarSuffix = "mo" | "q" | "y";
+
+/** What a user may write where a fixed length is required: window lengths, tolerances, TTLs. */
+export type FixedDurationInput =
+  | `${number}${FixedSuffix}`
+  | readonly [amount: number, unit: FixedTimeUnit];
+
+/** What a user may write for a bucket step. */
+export type DurationInput =
+  | FixedDurationInput
+  | `${number}${CalendarSuffix}`
+  | readonly [amount: number, unit: TimeUnit];
+
+/** Canonical fixed duration: "5m", [5, "minute"] and "300s" all become the same value. */
+export interface FixedDuration {
+  readonly kind: "fixed";
+  /** Whole nanoseconds. */
+  readonly ns: CanonicalText;
+}
+
+/** Canonical calendar duration. A quarter is 3 months, a year 12. */
+export interface CalendarDuration {
+  readonly kind: "calendar";
+  readonly months: number;
+}
+
+export type Duration = FixedDuration | CalendarDuration;
+
+// ============================================================================
+// 2. Server types, the catalog and domains
+// ============================================================================
+
+export type IntWidth = 8 | 16 | 32 | 64 | 128 | 256;
+export type DateTimePrecision = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+
+/**
+ * A ClickHouse type as the client models it (§6.1). Anything outside the
+ * closed subset is `opaque`: selectable, transportable as text, and without
+ * client-side operators.
+ *
+ * A server type never carries observed values. Those live in `Observations`.
+ */
+export type ChDtype =
+  | { readonly kind: "bool" }
+  | { readonly kind: "int"; readonly bits: IntWidth; readonly signed: boolean }
+  | { readonly kind: "float"; readonly bits: 32 | 64 }
+  | { readonly kind: "decimal"; readonly precision: number; readonly scale: number }
+  | { readonly kind: "string"; readonly fixed?: number }
+  | { readonly kind: "date"; readonly wide: boolean }
+  | { readonly kind: "datetime"; readonly timezone?: string }
+  | { readonly kind: "datetime64"; readonly precision: DateTimePrecision; readonly timezone?: string }
+  | { readonly kind: "enum"; readonly bits: 8 | 16; readonly members: readonly (readonly [label: string, value: number])[] }
+  | { readonly kind: "uuid" }
+  | { readonly kind: "ipv4" }
+  | { readonly kind: "ipv6" }
+  | { readonly kind: "nullable"; readonly inner: ChDtype }
+  | { readonly kind: "lowCardinality"; readonly inner: ChDtype }
+  | { readonly kind: "array"; readonly item: ChDtype }
+  | { readonly kind: "map"; readonly key: ChDtype; readonly value: ChDtype }
+  | { readonly kind: "tuple"; readonly elements: readonly { readonly name?: string; readonly dtype: ChDtype }[] }
+  | { readonly kind: "opaque"; readonly text: string };
+
+// ---- Domains: what values a column can hold (§4.2) ---------------------------
+
+/**
+ * How far a list or a range can be trusted. Only a type closes a domain.
+ *   closed     the type admits nothing else: Enum labels, Bool
+ *   declared   a recognised CHECK constraint, or a person's annotation
+ *   observed   read from the data, by one identity at one time
+ * A value outside a closed list is `E-VALUE`. Outside the others it is at
+ * most the advisory `A-VALUE-OUTSIDE` (S25, L14).
+ */
+export type Standing = "closed" | "declared" | "observed";
+
+export type DomainSource = "type" | "constraint" | "annotation" | "dictionary" | "observation";
+
+export interface DomainValue {
+  /** Canonical text, so wide integers and decimals stay exact (§3.1 rule 3). NULL is a value (S5). */
+  readonly value: CanonicalText | null;
+  /** A display name, when the stored value is a code (§4.3). */
+  readonly label?: string;
+  /** Rows holding the value when it was observed. Absent when read without counts (§4.4). */
+  readonly count?: CanonicalText;
+}
+
+/**
+ * Where display names come from when the stored value is a code. ClickHouse
+ * has no foreign keys, so this is always an annotation (§4.3).
+ */
+export interface LabelSource {
+  readonly dictionary: string;
+  readonly attribute: string;
+}
+
+/**
+ * Stamps anything read from data (L14). An observed list is true of what
+ * that identity could see, since row policies apply.
+ */
+export interface ObservedStamp {
+  readonly at: string;
+  readonly identity: string;
+  /** False when the read stopped at the discovery bound or a list was cut by its limit (§4.5). */
+  readonly complete: Completeness;
+}
+
+/**
+ * What is known about the values a column can hold. Both parts are optional.
+ * A domain with neither is open: nothing is known beyond the type.
+ */
+export interface Domain {
+  readonly list?: {
+    readonly standing: Standing;
+    readonly sources: readonly DomainSource[];
+    readonly values: readonly DomainValue[];
+    /** Present when `standing` is "observed". */
+    readonly observed?: ObservedStamp;
+  };
+  /** Inclusive bounds in canonical text. Never closed: the width of a type is not repeated here. */
+  readonly range?: {
+    readonly standing: "declared" | "observed";
+    readonly min?: CanonicalText;
+    readonly max?: CanonicalText;
+    readonly observed?: ObservedStamp;
+  };
+  readonly labels?: LabelSource;
+}
+
+// ---- The catalog (§4.1) ------------------------------------------------------
+
+/** Key membership as `system.columns` reports it. A filter on a leading sorting-key column is cheap (§11.1). */
+export interface KeyFlags {
+  readonly sorting: boolean;
+  readonly primary: boolean;
+  readonly partition: boolean;
+  readonly sampling: boolean;
+}
+
+/** A column as the catalog knows it. Everything here is metadata: reading it scans no data. */
+export interface ColumnInfo {
+  readonly name: string;
+  readonly position: number;
+  readonly typeText: string;
+  readonly dtype: ChDtype;
+  /** Never copied into a result schema or a manifest (§12.2). */
+  readonly comment?: string;
+  readonly keys: KeyFlags;
+  readonly defaultKind?: "DEFAULT" | "MATERIALIZED" | "ALIAS";
+  /** Compressed size on disk, a hint at what scanning the column costs. */
+  readonly compressedBytes?: CanonicalText;
+  /** Statistics types the column has, such as MinMax (§4.5). */
+  readonly statistics?: readonly string[];
+  /** The closed and declared parts only. What was observed lives in `Observations`. */
+  readonly domain: Domain;
+}
+
+/** A column of a result or of a frame's derived schema: a name and a type, nothing else. */
+export interface ResultColumn {
+  readonly name: string;
+  readonly typeText: string;
+  readonly dtype: ChDtype;
+  /** Set when an approximate reduction produced the column (S11). */
+  readonly approximate?: true;
+  /** Set when the transport projection sent the column as text (§9.3). */
+  readonly transport?: "json-text";
+}
+
+/**
+ * A table constraint. `check` is verified on insert, and not against rows
+ * stored before it was added. `assume` is never enforced: shown, not relied
+ * on. `recognised` is true when the expression has one of the four shapes
+ * that become a declared domain (§4.2).
+ */
+export interface ConstraintInfo {
+  readonly name: string;
+  readonly kind: "check" | "assume";
+  readonly expression: string;
+  readonly recognised: boolean;
+}
+
+export interface TableInfo {
+  readonly database: string;
+  readonly table: string;
+  readonly engine: string;
+  readonly comment?: string;
+  readonly sortingKey: readonly string[];
+  readonly primaryKey: readonly string[];
+  readonly partitionKey?: string;
+  readonly samplingKey?: string;
+  /** Totals as the server reports them. Absent for engines that do not track them. */
+  readonly rows?: CanonicalText;
+  readonly bytes?: CanonicalText;
+  /** In declaration order. An array, so a column named "2024" keeps its place. */
+  readonly columns: readonly ColumnInfo[];
+  readonly constraints: readonly ConstraintInfo[];
+  readonly roles: TableRoles;
+}
+
+/** A dictionary: the source of labels for a code column (§4.3). */
+export interface DictionaryInfo {
+  readonly database: string;
+  readonly name: string;
+  readonly keys: readonly (readonly [name: string, typeText: string])[];
+  readonly attributes: readonly (readonly [name: string, typeText: string])[];
+  readonly elements?: CanonicalText;
+  readonly comment?: string;
+}
+
+/**
+ * What one bounded read found in one column (§4.5). Data, not schema: kept
+ * beside the catalog and out of server types, plans, result schemas and
+ * manifests (L14).
+ */
+export interface Observations {
+  readonly database: string;
+  readonly table: string;
+  readonly column: string;
+  readonly observed: ObservedStamp;
+  /** Most frequent first, or ordered by value when read without counts. */
+  readonly values?: readonly DomainValue[];
+  readonly range?: { readonly min?: CanonicalText; readonly max?: CanonicalText };
+  /** `exact` is false unless exact counting was asked for (S11). */
+  readonly distinct?: { readonly count: CanonicalText; readonly exact: boolean };
+  readonly nulls?: CanonicalText;
+  readonly mapKeys?: readonly string[];
+  readonly jsonPaths?: readonly (readonly [path: string, typeText: string])[];
+}
+
+export interface CatalogSnapshot {
+  readonly snapshotVersion: "0.5";
+  readonly serverVersion: string;
+  /** When `chdf pull` wrote it. `E-VALUE` names this date when a label is missing (§4.5). */
+  readonly pulledAt: string;
+  /** Hash of the visible (database, table, column, type) tuples. Observations are not part of it. */
+  readonly catalogVersion: string;
+  readonly tables: readonly TableInfo[];
+  readonly dictionaries: readonly DictionaryInfo[];
+  /** From `chdf pull --profile`. Absent in any snapshot meant for a public build unless allow-listed. */
+  readonly observations?: readonly Observations[];
+}
+
+/** Names a table. A catalog table handle is one, so it can be passed directly. */
+export interface TableName {
+  readonly database: string;
+  readonly table: string;
+}
+
+/** A catalog column that a frame's column passes through unchanged (§8.1). */
+export interface ColumnOrigin {
+  readonly database: string;
+  readonly table: string;
+  readonly column: string;
+}
+
+// ============================================================================
+// 3. Roles, laws and the ledger
+// ============================================================================
+
+export type Measure =
+  | { readonly kind: "additive"; readonly unit?: string; readonly currency?: string }
+  | {
+      /** Aggregated by its numerator and denominator, never directly (§8.1). */
+      readonly kind: "ratio";
+      readonly numerator: string;
+      readonly denominator: string;
+      /** For example 10 000 for basis points. */
+      readonly scale?: number;
+    }
+  | {
+      /** A level, such as a balance. `first`, `last` and `mean` are allowed across time; `sum` is `E-ROLE`. */
+      readonly kind: "snapshot";
+      readonly entityKey: readonly string[];
+      readonly unit?: string;
+    };
+
+/**
+ * What a dimension annotation adds to a column (§4.3). It changes no result,
+ * so it is never a ledger entry.
+ */
+export interface Dimension {
+  /** A list a person declares, for a column whose type does not close it. Standing: declared. */
+  readonly values?: readonly string[];
+  readonly labels?: LabelSource;
+  /** False removes an inferred dimension. */
+  readonly enabled?: boolean;
+}
+
+export interface Roles {
+  /** Columns identifying a series. */
+  readonly entityKeys?: readonly string[];
+  readonly eventTime?: string;
+  readonly tieBreakSeq?: string;
+  readonly validInterval?: readonly [start: string, end: string];
+  /** `collapsed` marks a frame whose revisions were folded without an `asOf` bound (§8.1). */
+  readonly knownAt?: { readonly column: string; readonly collapsed?: true };
+  /** Stands in for a missing `knownAt`. Always reported as an assumption. */
+  readonly assumedLag?: FixedDuration;
+  readonly measures?: readonly (readonly [column: string, measure: Measure])[];
+  /** Columns people filter and group by. Inferred from Enum, Bool and LowCardinality types (§4.3). */
+  readonly dimensions?: readonly (readonly [column: string, dimension: Dimension])[];
+  readonly lateness?: FixedDuration;
+  readonly appendOnly?: boolean;
+  /**
+   * Declares that the entity keys and the event time identify a row where
+   * there is no tie-break column. An annotated `tieBreakSeq` already states
+   * the same of the three together (§8.4).
+   */
+  readonly uniqueOrder?: boolean;
+}
+
+/** Roles constrained to the columns of a known schema `S`, for `frame.withRoles`. */
+export interface ScopedRoles<Col extends string = string> extends Omit<Roles, "dimensions"> {
+  readonly dimensions?: readonly (readonly [column: Col, dimension: Dimension])[];
+}
+
+/** Roles of a catalog table. Only `annotated` roles count as assumptions in `checkCausal`. */
+export interface TableRoles {
+  readonly inferred: Roles;
+  readonly annotated: Roles;
+}
+
+export interface RoleOverlay {
+  readonly database: string;
+  readonly table: string;
+  readonly roles: Roles;
+}
+
+/** A role a verb could not preserve (L12). */
+export interface RoleDrop {
+  readonly role: keyof Roles;
+  readonly column?: string;
+  /** Index of the verb in the chain. */
+  readonly verb: number;
+  readonly reason: string;
+}
+
+/** Roles of any frame, derived from its plan and the catalog by the rules of §8.1. */
+export interface FrameRoles {
+  readonly roles: Roles;
+  /** Which entries of `roles` rest only on inference. */
+  readonly inferred: readonly (keyof Roles)[];
+  readonly dropped: readonly RoleDrop[];
+}
+
+export interface CausalCheckOptions {
+  /** The decision time each row is checked against. Defaults to the frame's event time. */
+  readonly asOf?: string;
+  /** "sequence" rejects time-range frames, which include same-timestamp peers (S17). */
+  readonly granularity?: "time" | "sequence";
+}
+
+export interface CausalFinding {
+  readonly path: NodePath;
+  /** Index of the verb in the chain. */
+  readonly verb: number;
+  readonly reason: string;
+}
+
+/**
+ * The result of `checkCausal` (§8.2). A check against declared roles, not a
+ * proof about the data. `ok` is false if `violations` is non-empty or if any
+ * `opaque` node could affect the output.
+ */
+export interface CausalCertificate {
+  readonly ok: boolean;
+  readonly granularity: "time" | "sequence";
+  /** Every declared or inferred role, and every `assumedLag`, the result relies on. */
+  readonly assumptions: readonly string[];
+  readonly violations: readonly CausalFinding[];
+  /** Nodes the check could not see into: `fn.*`, `aggFn.*`, `sql`. */
+  readonly opaque: readonly NodePath[];
+}
+
+// ---- Laws on frames and the ledger (§8.3) -----------------------------------
+
+/** A statement about a frame's result. */
+export type Law =
+  | { readonly kind: "unique"; readonly keys: readonly Ident[] }
+  | { readonly kind: "notNull"; readonly columns: readonly Ident[] }
+  | { readonly kind: "causal"; readonly granularity: "time" | "sequence" };
+
+/**
+ * How strongly a claim holds.
+ *   proved    follows from the algebra and the types
+ *   checked   a query verified it on this run's data
+ *   assumed   declared by the user or an annotation; nothing verifies it
+ *   opaque    rests on a node the compiler cannot see into
+ */
+export type Verdict = "proved" | "checked" | "assumed" | "opaque";
+
+/** A law carried by a plan, with the weakest verdict its author accepts. */
+export interface LawRequirement {
+  readonly law: Law;
+  readonly atLeast: "proved" | "checked" | "assumed";
+}
+
+export interface LawResult {
+  readonly law: Law;
+  readonly verdict: Verdict;
+  /** Before execution: true for a law that a run-time query is still to check. */
+  readonly pending?: true;
+  readonly detail?: string;
+}
+
+export type LedgerSource =
+  | "role"
+  | "assumedLag"
+  | "uniqueOrder"
+  | "law"
+  | "tieBreak"
+  | "joinExpect"
+  | "as"
+  | "fn"
+  | "aggFn"
+  | "sql";
+
+export interface LedgerEntry {
+  readonly verdict: "checked" | "assumed" | "opaque";
+  readonly source: LedgerSource;
+  readonly what: string;
+  readonly path?: NodePath;
+  /** Index of the verb in the chain. */
+  readonly verb?: number;
+}
+
+/**
+ * Everything the compiler relied on without proof. With no entries and every
+ * law proved, each guarantee in the spec applies to the result as stated.
+ * Static-only assertions such as `typed<S>()` are erased, cannot change a
+ * result, and are not entries (§3.1, §5.6).
+ */
+export interface Ledger {
+  readonly laws: readonly LawResult[];
+  readonly entries: readonly LedgerEntry[];
+}
+
+// ============================================================================
+// 4. Plan: the canonical, serialisable form
+// ============================================================================
+//
+// Rules (§3.1):
+//   1. Structure and declarations only. Nothing derived: no schemas, types,
+//      derived roles or hashes.
+//   2. Order lives in arrays. No object is used as an ordered map.
+//   3. Exact values are canonical text.
+//   4. One spelling per value. Defaults are written out; `?` marks a field
+//      that has no default.
+//   5. No generated identifiers.
+//   6. No lowering decisions.
+//   7. Core nodes only. Sugar verbs and packs expand before a plan exists.
+//   8. Every string that reaches SQL text is branded.
+
+/** Where a node sits in a plan, for errors, the source map and certificates. */
+export type NodePath = readonly (string | number)[];
+
+export type Named<T> = readonly [name: Ident, value: T];
+
+export interface SortKey {
+  readonly expr: ExprNode;
+  readonly dir: "asc" | "desc";
+  /** Always explicit (S2). */
+  readonly nulls: "first" | "last";
+  readonly collate?: CollationName;
+}
+
+/** The closed set of reduction kernels (§5.3). Anything else is an `aggCall`. */
+export type Kernel =
+  | "count"
+  | "sum"
+  | "mean"
+  | "min"
+  | "max"
+  | "nunique"
+  | "std"
+  | "var"
+  | "cov"
+  | "corr"
+  | "quantile"
+  | "wavg"
+  | "first"
+  | "last"
+  | "ewm";
+
+export interface KernelOptions {
+  /** Opt into the approximate variant (S11). */
+  readonly approx?: true;
+  /** `std`, `var`, `cov` (S12). */
+  readonly ddof?: 0 | 1;
+  /** `quantile`: the level, in [0, 1]. */
+  readonly p?: CanonicalText;
+  /** `sum`: NULL below this many values (S4). */
+  readonly minCount?: number;
+  /** `ewm`. */
+  readonly halflife?: FixedDuration | { readonly rows: number };
+  /** `first`, `last`, `ewm`. Must be total within the group (L7). */
+  readonly orderBy?: readonly SortKey[];
+}
+
+export type BinaryOp =
+  | "ADD"
+  | "SUB"
+  | "MUL"
+  | "DIV"
+  | "INT_DIV_OR_NULL"
+  | "MOD_OR_NULL"
+  | "POW"
+  | "EQ"
+  | "NEQ"
+  | "LT"
+  | "LTE"
+  | "GT"
+  | "GTE"
+  | "AND"
+  | "OR";
+
+export type UnaryOp = "NOT" | "NEG" | "ABS" | "IS_NULL" | "IS_NAN" | "NAN_TO_NULL";
+
+/**
+ * Half-even and floor are absent on purpose: the guard-digit lowering cannot
+ * produce them (S13, O-14).
+ */
+export type DecimalRounding = "half_away_from_zero" | "truncate";
+
+/** Which rows a composite reduction sees (S21). */
+export type Support = "joint" | "perLeaf";
+
+export type WindowScope =
+  | {
+      readonly kind: "roll";
+      readonly by: readonly ExprNode[];
+      readonly frame:
+        | {
+            /** Covers (t − length, t] when `closed` is "right" (S17). Includes same-time peers. */
+            readonly kind: "time";
+            readonly on: ExprNode;
+            readonly length: FixedDuration;
+            readonly closed: "right" | "both";
+          }
+        | { readonly kind: "rows"; readonly orderBy: readonly SortKey[]; readonly n: number };
+      readonly minPeriods: number;
+      readonly support: Support;
+    }
+  | { readonly kind: "cum"; readonly by: readonly ExprNode[]; readonly orderBy: readonly SortKey[]; readonly support: Support }
+  | { readonly kind: "over"; readonly by: readonly ExprNode[]; readonly support: Support };
+
+export type ExprNode =
+  /** Resolved by name in the frame where it is used. `side` exists only inside a join. */
+  | { readonly kind: "col"; readonly name: Ident; readonly side?: "left" | "right" }
+  /**
+   * A placeholder a sealed or shared query leaves for the caller. Without
+   * `type` it takes the type of the column it is compared with, resolved in
+   * pass 1 (S25). `many` marks a list, as in `isIn(param(...))`. `optional`
+   * marks a parameter that may be omitted: each criterion that mentions it is
+   * then removed from its `and`, `or` or `not` (S26).
+   */
+  | {
+      readonly kind: "param";
+      readonly name: ParamName;
+      readonly type?: TypeText;
+      readonly many?: true;
+      readonly optional?: true;
+    }
+  | { readonly kind: "lit"; readonly type: TypeText; readonly value: LiteralValue }
+  /** "Now" minus `back`, snapped to the plan's grid and bound at execution (§11.3). */
+  | { readonly kind: "relativeTime"; readonly back: FixedDuration }
+  | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: ExprNode }
+  | { readonly kind: "bin"; readonly op: BinaryOp; readonly lhs: ExprNode; readonly rhs: ExprNode }
+  | {
+      readonly kind: "decimalDiv";
+      readonly num: ExprNode;
+      readonly den: ExprNode;
+      readonly scale: number;
+      readonly rounding: DecimalRounding;
+    }
+  | { readonly kind: "cast"; readonly arg: ExprNode; readonly to: TypeText }
+  /** A stated type for an expression the client cannot type: `.as(type)`. No conversion. Always a ledger entry (§8.3). */
+  | { readonly kind: "as"; readonly arg: ExprNode; readonly type: TypeText }
+  | {
+      readonly kind: "case";
+      readonly branches: readonly (readonly [when: ExprNode, then: ExprNode])[];
+      readonly otherwise: ExprNode | null;
+    }
+  | { readonly kind: "in"; readonly arg: ExprNode; readonly values: readonly ExprNode[] }
+  /** Map element access. */
+  | { readonly kind: "at"; readonly base: ExprNode; readonly key: ExprNode }
+  /** A server function. Opaque to roles and causality unless the client's type table knows it. */
+  | { readonly kind: "call"; readonly fn: FnName; readonly params: readonly ExprNode[]; readonly args: readonly ExprNode[] }
+  /** Lets `arrayMap`, `arrayFilter` and `arrayFold` be core calls, so a solver needs no node of its own. */
+  | { readonly kind: "lambda"; readonly params: readonly ParamName[]; readonly body: ExprNode }
+  | { readonly kind: "var"; readonly name: ParamName }
+  | {
+      readonly kind: "agg";
+      readonly kernel: Kernel;
+      readonly args: readonly ExprNode[];
+      readonly options: KernelOptions;
+      readonly where: ExprNode | null;
+      readonly distinct: boolean;
+    }
+  /** A server aggregate outside the kernel set. Always opaque. */
+  | { readonly kind: "aggCall"; readonly fn: FnName; readonly params: readonly ExprNode[]; readonly args: readonly ExprNode[] }
+  /** A scope over a reduction or a composite of reductions. */
+  | { readonly kind: "window"; readonly body: ExprNode; readonly scope: WindowScope }
+  /** `n` rows back when positive; forward when negative, which `checkCausal` reports. */
+  | { readonly kind: "shift"; readonly arg: ExprNode; readonly n: number; readonly by: readonly ExprNode[]; readonly orderBy: readonly SortKey[] }
+  /** The `sql` template: raw text interleaved with expressions. Always opaque. */
+  | { readonly kind: "raw"; readonly parts: readonly (RawSql | ExprNode)[] };
+
+export interface Bucket {
+  readonly on: ExprNode;
+  readonly every: Duration;
+  /** Required for day-or-coarser steps unless the column has a zone (S15). */
+  readonly tz?: TzName;
+  /** Buckets are left-closed and right-open in both cases (S16). */
+  readonly label: "left" | "right";
+  readonly fill: {
+    readonly policy: "none" | "locf" | "zero" | "linear";
+    readonly stalenessCap?: FixedDuration;
+  };
+}
+
+export type JoinCardinality = "1:1" | "m:1" | "1:m" | "m:m";
+
+export type PlanNode =
+  | { readonly kind: "scan"; readonly database: Ident; readonly table: Ident; readonly final: boolean }
+  | { readonly kind: "view"; readonly database: Ident; readonly name: Ident; readonly args: readonly (readonly [ParamName, ExprNode])[] }
+  /** A client-side table. Its rows are a parameter, so the plan hash alone is never a cache key (§11.2). */
+  | { readonly kind: "inline"; readonly param: ParamName; readonly columns: readonly (readonly [Ident, TypeText])[] }
+  /** `chdf.query(sql`...`)`. Always opaque. */
+  | { readonly kind: "rawQuery"; readonly parts: readonly (RawSql | ExprNode)[] }
+  /** No clause is named. `WHERE`, `HAVING` or a new stage is the compiler's choice. */
+  | { readonly kind: "filter"; readonly source: PlanNode; readonly predicates: readonly ExprNode[] }
+  | { readonly kind: "project"; readonly source: PlanNode; readonly mode: "select" | "assign"; readonly exprs: readonly Named<ExprNode>[] }
+  | { readonly kind: "drop"; readonly source: PlanNode; readonly names: readonly Ident[] }
+  | { readonly kind: "rename"; readonly source: PlanNode; readonly pairs: readonly (readonly [from: Ident, to: Ident])[] }
+  | {
+      readonly kind: "aggregate";
+      readonly source: PlanNode;
+      readonly keys: readonly Named<ExprNode>[];
+      readonly bucket: Bucket | null;
+      readonly measures: readonly Named<ExprNode>[];
+      /** NULL keys form a group unless this is set (S5). */
+      readonly dropNullKeys: boolean;
+    }
+  | { readonly kind: "distinct"; readonly source: PlanNode }
+  | { readonly kind: "sort"; readonly source: PlanNode; readonly keys: readonly SortKey[] }
+  | { readonly kind: "limit"; readonly source: PlanNode; readonly n: number; readonly offset: number }
+  | {
+      readonly kind: "join";
+      readonly how: "inner" | "left" | "semi" | "anti";
+      readonly left: PlanNode;
+      readonly right: PlanNode;
+      /** Equality on same-named columns; keys merge in the output (S9). */
+      readonly on: readonly Ident[];
+      readonly where: readonly ExprNode[];
+      readonly nullsEqual: boolean;
+      readonly expect: JoinCardinality;
+      readonly validate: boolean;
+      readonly rightSuffix: string;
+    }
+  | {
+      readonly kind: "asofJoin";
+      readonly how: "left" | "inner";
+      readonly left: PlanNode;
+      readonly right: PlanNode;
+      readonly on: readonly Ident[];
+      readonly time: readonly [left: Ident, right: Ident];
+      /** "forward" looks ahead and is reported by `checkCausal`. */
+      readonly direction: "backward" | "forward";
+      readonly allowExact: boolean;
+      readonly tolerance: FixedDuration | null;
+      /** Orders right rows that share keys and time. "unique" asserts there are none (S20). */
+      readonly tieBreak: readonly SortKey[] | "unique";
+      /** Classifies each row as valid, invalid or unmatched after the latest right row is chosen. */
+      readonly validate: { readonly valid: ExprNode; readonly statusAs: Ident } | null;
+      readonly rightSuffix: string;
+    }
+  | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }
+  | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly ExprNode[]; readonly orderBy: readonly SortKey[] }
+  /** Roles declared for the frame from this point on: `withRoles` (§4.3, §8). `loadPlan` checks every column name in them. */
+  | { readonly kind: "annotate"; readonly source: PlanNode; readonly roles: Roles }
+  /** Laws stated about the frame at this point: `expect` (§8.3). Sorted in canonical form; adjacent `expect` nodes merge. */
+  | { readonly kind: "expect"; readonly source: PlanNode; readonly laws: readonly LawRequirement[] };
+
+/**
+ * The canonical plan. It has no hash field: `planHash` is always computed
+ * locally and never read from a received plan. Stated laws, roles and types
+ * are nodes of `root`. Bindings and execution options (a cache TTL, a budget,
+ * a codec) travel beside a plan, never in it (§3.1).
+ */
+export interface Plan {
+  readonly irVersion: string;
+  readonly root: PlanNode;
+  /** Grid that `relativeTime` snaps to. Absent means no quantisation (§11.3). In the plan because it changes which rows a relative time selects. */
+  readonly quantize?: FixedDuration;
+}
+
+export interface LoadOptions {
+  /**
+   * "safe" refuses `raw`, `rawQuery`, and any `call` or `aggCall` outside
+   * `allowFunctions`. It is the only mode for a plan that arrived from a
+   * URL, a file or a message (L11).
+   */
+  readonly mode: "trusted" | "safe";
+  readonly allowFunctions?: readonly string[];
+  /** A plan over either limit is `E-IR` (L13). */
+  readonly maxNodes?: number;
+  readonly maxDepth?: number;
+}
+
+/** Validates untrusted JSON against the closed node set and brands its strings. Throws `E-IR`. Never executes. */
+export declare function loadPlan(json: unknown, options: LoadOptions): Plan;
+
+/** UTF-8 JSON with sorted object keys. The same plan always yields the same bytes. */
+export declare function canonicalize(plan: Plan): string;
+
+/**
+ * A Merkle hash: each node's hash comes from its own canonical fields and its
+ * children's hashes, and is memoised per node, so adding a verb costs one
+ * hash. Synchronous, 128 bits, and fixed by the IR version (§3.1). It is a
+ * fingerprint, not proof of equality: subplans are merged and cache entries
+ * matched only after their canonical forms compare equal. Not a cache key by
+ * itself (§11.2).
+ */
+export declare function planHash(plan: Plan): string;
+
+/** Roles of a plan's output, by the propagation rules of §8.1. */
+export declare function rolesOf(plan: Plan, catalog: CatalogSnapshot): FrameRoles;
+
+// ============================================================================
+// 5. Static types of the builder
+// ============================================================================
+//
+// A deliberately small lattice. `LowCardinality` is erased: it changes
+// storage, not values. Tuples and every type outside §6.1 are `TOpaque`.
+
+export interface TBool { readonly t: "bool" }
+
+export interface TInt<W extends IntWidth = IntWidth, Signed extends boolean = boolean> {
+  readonly t: "int";
+  readonly width: W;
+  readonly signed: Signed;
+}
+
+export interface TFloat { readonly t: "float" }
+export interface TDecimal { readonly t: "decimal" }
+
+/**
+ * `Hint` lists suggested values, from a declared or observed list (§4.2). An
+ * editor completes them and every string is still accepted. A hint never
+ * restricts, and an operator that builds a new string drops it.
+ */
+export interface TStr<Hint extends string = string> {
+  readonly t: "string";
+  readonly hint?: Hint;
+}
+
+/** A server Enum. Always closed: a label outside `L` does not compile (S25). */
+export interface TEnum<L extends string = string> {
+  readonly t: "enum";
+  readonly labels: L;
+}
+
+export interface TDate { readonly t: "date" }
+/** `DateTime` and `DateTime64` at any precision. */
+export interface TTime { readonly t: "time" }
+export interface TUuid { readonly t: "uuid" }
+export interface TIp { readonly t: "ip" }
+
+export interface TArray<E extends ValidType = ValidType, ENull extends boolean = boolean> {
+  readonly t: "array";
+  readonly item: E;
+  readonly itemNullable: ENull;
+}
+
+export interface TMap<MK extends ValidType = ValidType, MV extends ValidType = ValidType> {
+  readonly t: "map";
+  readonly key: MK;
+  readonly value: MV;
+}
+
+export interface TOpaque { readonly t: "opaque" }
+
+/** The type of a column whose schema is not known statically. Every operator is offered; checks happen at compile. */
+export interface TAny { readonly t: "any" }
+
+/** A type error found statically. A value of this type has no operators and no verb accepts it. */
+export interface TInvalid<Message extends string = string> {
+  readonly t: "invalid";
+  readonly message: Message;
+}
+
+export type ValidType =
+  | TBool
+  | TInt
+  | TFloat
+  | TDecimal
+  | TStr
+  | TEnum
+  | TDate
+  | TTime
+  | TUuid
+  | TIp
+  | TArray
+  | TMap
+  | TOpaque
+  | TAny;
+
+export type DType = ValidType | TInvalid;
+
+type NumT = TInt | TFloat | TDecimal;
+type NumLike = NumT | TAny;
+
+/** Nullability of a result that is NULL when either input is. Unknown stays unknown, which keeps `Expr<T, false>` assignable to `Expr<T, boolean>`. */
+export type Or<A extends boolean, B extends boolean> = A extends true ? true : B;
+
+// ---- Integer promotion, as the server documents it --------------------------
+//
+// Up to 32 bits the result is the next size after the wider operand. From 64
+// bits it is the wider operand's size. It is signed if either operand is, and
+// subtraction is always signed.
+
+type Promote = { 8: 16; 16: 32; 32: 64; 64: 64; 128: 128; 256: 256 };
+type NextWidth = { 8: 16; 16: 32; 32: 64; 64: 128; 128: 256; 256: 256 };
+
+type WiderOf<A extends IntWidth, B extends IntWidth> =
+  256 extends A | B ? 256 :
+  128 extends A | B ? 128 :
+  64 extends A | B ? 64 :
+  32 extends A | B ? 32 :
+  16 extends A | B ? 16 : 8;
+
+type EitherSigned<A extends boolean, B extends boolean> = [A, B] extends [false, false] ? false : true;
+type IsWide<W extends IntWidth> = W extends 64 | 128 | 256 ? true : false;
+
+/** An unsigned operand of 64 bits or more beside a signed one cannot be represented (S14). */
+type WideUnsignedMix<WA extends IntWidth, SA extends boolean, WB extends IntWidth, SB extends boolean> =
+  [SA, SB] extends [false, true] ? IsWide<WA> :
+  [SA, SB] extends [true, false] ? IsWide<WB> : false;
+
+type MixedSignMessage = "E-TYPE: an unsigned operand of 64 bits or more beside a signed one; cast one side (S14)";
+
+export type ArithOp = "add" | "sub" | "mul";
+
+type IntArith<Op extends ArithOp, A extends TInt, B extends TInt> =
+  A extends TInt<infer WA, infer SA>
+    ? B extends TInt<infer WB, infer SB>
+      ? IntWidth extends WA
+        ? TInt
+        : IntWidth extends WB
+          ? TInt
+          : WideUnsignedMix<WA, SA, WB, SB> extends true
+            ? TInvalid<MixedSignMessage>
+            : TInt<Promote[WiderOf<WA, WB>], Op extends "sub" ? true : EitherSigned<SA, SB>>
+      : never
+    : never;
+
+/** Result type of `+`, `-` and `*`. A decimal beside a float gives a float **[HYP M1]**. */
+export type Arith<Op extends ArithOp, A extends NumLike, B extends NumLike> =
+  [A] extends [TAny] ? TAny :
+  [B] extends [TAny] ? TAny :
+  A extends TFloat ? TFloat :
+  B extends TFloat ? TFloat :
+  A extends TDecimal ? TDecimal :
+  B extends TDecimal ? TDecimal :
+  A extends TInt ? (B extends TInt ? IntArith<Op, A, B> : never) : never;
+
+/** Result type of `/` (S13, S14): `Float64`, or a decimal when either side is one and neither is a float. */
+export type Quotient<A extends NumLike, B extends NumLike> =
+  [A] extends [TAny] ? TAny :
+  [B] extends [TAny] ? TAny :
+  A extends TFloat ? TFloat :
+  B extends TFloat ? TFloat :
+  A extends TDecimal ? TDecimal :
+  B extends TDecimal ? TDecimal : TFloat;
+
+/** A decimal quotient is NULL for a zero divisor; a float quotient is not. */
+type QuotientNull<Q extends DType, N extends boolean> =
+  [Q] extends [TAny] ? boolean :
+  Q extends TDecimal ? true : N;
+
+/** Always signed, as documented. That an unsigned input also takes the next width is assumed (O-17). */
+type Negated<T extends NumLike> =
+  T extends TInt<infer W, infer S>
+    ? IntWidth extends W
+      ? TInt<IntWidth, true>
+      : [S] extends [true]
+        ? TInt<W, true>
+        : [S] extends [false]
+          ? TInt<NextWidth[W], true>
+          : TInt<IntWidth, true>
+    : T;
+
+type Absolute<T extends NumLike> = T extends TInt<infer W, boolean> ? TInt<W, false> : T;
+type Widened<T extends NumLike> = T extends TInt<infer W, infer S> ? TInt<NextWidth[W], S> : T;
+
+/** `intDiv` keeps the dividend's width. The result width of `modulo` is not pinned yet, so it stays unknown (O-17). */
+type FloorQuotient<T extends NumLike> = T extends TInt<infer W, infer S> ? TInt<W, S> : T;
+type Remainder<T extends NumLike> = T extends TInt ? TInt : T;
+
+/** `sum` of integers is 64-bit, or the input width when that is wider. */
+export type SumOf<T extends ValidType> =
+  T extends TInt<infer W, infer S> ? TInt<WiderOf<W, 64>, S> : T;
+
+/** Statistical kernels return `Float64`. */
+export type FloatOf<T extends ValidType> = [T] extends [TAny] ? TAny : TFloat;
+
+/** `mean` and `wavg` stay decimal for decimals (S13). */
+export type MeanOf<T extends ValidType> =
+  [T] extends [TAny] ? TAny :
+  T extends TDecimal ? TDecimal : TFloat;
+
+// ---- JavaScript values (§6.3, L5) -------------------------------------------
+
+export interface DecimalValue {
+  readonly unscaled: bigint;
+  readonly scale: number;
+  /** Exact decimal text, never through a float. */
+  toString(): string;
+}
+
+export interface InstantValue {
+  /** Ticks since the epoch at `precision` digits of a second. */
+  readonly ticks: bigint;
+  readonly precision: DateTimePrecision;
+  readonly tz?: string;
+  toISOString(): string;
+}
+
+export interface DateValue {
+  /** Days since the epoch. */
+  readonly days: number;
+  toISOString(): string;
+}
+
+/** A string type that completes `H` in an editor and accepts any string. Plain `string` when there is no hint. */
+export type Suggest<H extends string> = string extends H ? string : H | (string & {});
+
+export type Js<T extends ValidType> =
+  [T] extends [TAny] ? unknown :
+  T extends TBool ? boolean :
+  T extends TInt<infer W, boolean> ? (W extends 8 | 16 | 32 ? number : bigint) :
+  T extends TFloat ? number :
+  T extends TDecimal ? DecimalValue :
+  T extends TStr<infer H> ? Suggest<H> :
+  T extends TEnum<infer L> ? L :
+  T extends TDate ? DateValue :
+  T extends TTime ? InstantValue :
+  T extends TUuid | TIp ? string :
+  T extends TArray<infer E, infer EN> ? readonly JsOf<ColType<E, EN>>[] :
+  T extends TMap<infer MK, infer MV> ? ReadonlyMap<Js<MK>, Js<MV>> :
+  T extends TOpaque ? string : never;
+
+export type JsOf<C extends ColType> = Js<C["dtype"]> | (C["nullable"] extends true ? null : never);
+
+/**
+ * A JavaScript value accepted beside a column of type `T` (S23, decided
+ * strict). It binds as a parameter with the column's own type and never
+ * changes the static result type.
+ *
+ * Static vs. plan-compile boundary: wrong categories (such as a `string`
+ * beside an integer column) fail in TypeScript (`tsc`). Because TypeScript's
+ * `number` covers both integers and fractions, fractional numbers beside an
+ * integer or decimal column (e.g. `qty.mul(1.5)`) and out-of-range literals
+ * pass `tsc` and raise `E-TYPE` at plan compile time (`.sql()`). Write
+ * `lit(value, type)` or cast the column when promotion is intended.
+ */
+export type Lit<T extends ValidType> =
+  [T] extends [TAny] ? number | bigint | string | boolean | Date :
+  T extends TInt ? number | bigint :
+  T extends TFloat ? number :
+  T extends TDecimal ? number | bigint | string :
+  T extends TBool ? boolean :
+  T extends TStr<infer H> ? Suggest<H> :
+  T extends TEnum<infer L> ? L :
+  T extends TDate | TTime ? string | Date :
+  T extends TUuid | TIp ? string : never;
+
+/** Types that may be compared with `T`. */
+export type Peer<T extends ValidType> =
+  [T] extends [TAny] ? ValidType :
+  T extends NumT ? NumLike :
+  T extends TStr | TEnum ? TStr | TEnum | TAny :
+  T extends TDate | TTime ? TDate | TTime | TAny :
+  T | TAny;
+
+// ---- Type descriptors with a run-time form ----------------------------------
+
+export declare const kindTag: unique symbol;
+export declare const dtypeTag: unique symbol;
+export declare const nullTag: unique symbol;
+
+/** A server type as a value: its text for the wire, its static type for the checker. */
+export interface TypeSpec<T extends ValidType = ValidType, N extends boolean = false> {
+  readonly text: TypeText;
+  /** Suggested values, from `t.Hint`. They become a declared list on the column (§4.2). */
+  readonly suggested?: readonly string[];
+  readonly [dtypeTag]: T;
+  readonly [nullTag]: N;
+}
+
+export interface TypeSpecs {
+  readonly Bool: TypeSpec<TBool, false>;
+  readonly Int8: TypeSpec<TInt<8, true>, false>;
+  readonly Int16: TypeSpec<TInt<16, true>, false>;
+  readonly Int32: TypeSpec<TInt<32, true>, false>;
+  readonly Int64: TypeSpec<TInt<64, true>, false>;
+  readonly Int128: TypeSpec<TInt<128, true>, false>;
+  readonly Int256: TypeSpec<TInt<256, true>, false>;
+  readonly UInt8: TypeSpec<TInt<8, false>, false>;
+  readonly UInt16: TypeSpec<TInt<16, false>, false>;
+  readonly UInt32: TypeSpec<TInt<32, false>, false>;
+  readonly UInt64: TypeSpec<TInt<64, false>, false>;
+  readonly UInt128: TypeSpec<TInt<128, false>, false>;
+  readonly UInt256: TypeSpec<TInt<256, false>, false>;
+  readonly Float32: TypeSpec<TFloat, false>;
+  readonly Float64: TypeSpec<TFloat, false>;
+  readonly String: TypeSpec<TStr, false>;
+  readonly Date: TypeSpec<TDate, false>;
+  readonly Date32: TypeSpec<TDate, false>;
+  readonly UUID: TypeSpec<TUuid, false>;
+  readonly IPv4: TypeSpec<TIp, false>;
+  readonly IPv6: TypeSpec<TIp, false>;
+  Decimal(precision: number, scale: number): TypeSpec<TDecimal, false>;
+  FixedString(length: number): TypeSpec<TStr, false>;
+  DateTime(tz?: string): TypeSpec<TTime, false>;
+  DateTime64(precision: DateTimePrecision, tz?: string): TypeSpec<TTime, false>;
+  Enum<const L extends string>(...labels: readonly L[]): TypeSpec<TEnum<L>, false>;
+  /** A `String` with suggested values, for a hand-written schema. The server type is still `String`. */
+  Hint<const H extends string>(...values: readonly H[]): TypeSpec<TStr<H>, false>;
+  /** The server has no `Nullable(Nullable(T))`, so the inner type is not nullable. */
+  Nullable<T extends ValidType>(inner: TypeSpec<T, false>): TypeSpec<T, true>;
+  LowCardinality<T extends ValidType, N extends boolean>(inner: TypeSpec<T, N>): TypeSpec<T, N>;
+  Array<T extends ValidType, N extends boolean>(item: TypeSpec<T, N>): TypeSpec<TArray<T, N>, false>;
+  Map<K extends ValidType, V extends ValidType>(key: TypeSpec<K, false>, value: TypeSpec<V, boolean>): TypeSpec<TMap<K, V>, false>;
+  /** Any other server type, by its text. */
+  opaque(typeText: string): TypeSpec<TOpaque, false>;
+}
+
+export declare const t: TypeSpecs;
+
+// ---- Schemas ----------------------------------------------------------------
+
+export interface ColType<T extends ValidType = ValidType, N extends boolean = boolean> {
+  readonly dtype: T;
+  readonly nullable: N;
+}
+
+/**
+ * The static schema of a frame. Use `type`, not `interface`, for generated
+ * schemas, so they satisfy the index signature.
+ */
+export type Schema = { readonly [column: string]: ColType };
+
+/**
+ * The schema of a frame built without static types: every column is `TAny`.
+ * Under `noUncheckedIndexedAccess`, reach columns with `frame.col(name)` or
+ * assert with `!`; the same holds for `fn.<name>`.
+ */
+export type DynamicSchema = { readonly [column: string]: ColType<TAny, boolean> };
+
+export type SchemaSpec = { readonly [column: string]: TypeSpec<ValidType, boolean> };
+
+export type SchemaOfSpec<Spec extends SchemaSpec> = {
+  readonly [K in keyof Spec]: Spec[K] extends TypeSpec<infer T, infer N> ? ColType<T, N> : never;
+};
+
+export type Simplify<T> = { [K in keyof T]: T[K] } & {};
+
+/** Narrows a computed type to a schema, where the checker cannot see that it is one. */
+export type AsSchema<T> = T extends Schema ? T : never;
+
+// ============================================================================
+// 6. Expressions and reductions
+// ============================================================================
+
+/** "row" is a per-row expression. "agg" is a reduction or a composite of reductions. */
+export type Kind = "row" | "agg";
+
+/**
+ * The part of an expression that verbs look at. Parameters are typed with
+ * this plain interface so inference works; results are typed with `Val`.
+ */
+export interface Typed<K extends Kind = Kind, T extends ValidType = ValidType, N extends boolean = boolean> {
+  readonly [kindTag]: K;
+  readonly [dtypeTag]: T;
+  readonly [nullTag]: N;
+}
+
+/** What a statically invalid operation returns. It is not `Typed`, so nothing accepts it. */
+export interface InvalidVal<Message extends string = string> {
+  readonly error: Message;
+}
+
+export type RowValue = Typed<"row", ValidType, boolean>;
+export type AggValue = Typed<"agg", ValidType, boolean>;
+export type BoolValue = Typed<"row", TBool | TAny, boolean>;
+
+/** A column named by string, or any row expression. Names are checked at compile (`E-NAME`). */
+export type ColumnRef = string | RowValue;
+
+export type OrderSpec =
+  | ColumnRef
+  | readonly (ColumnRef | { readonly by: ColumnRef; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last"; readonly collate?: string })[];
+
+export interface PartitionOrder {
+  readonly by?: ColumnRef | readonly ColumnRef[];
+  /** Must be total within the partition, or `E-ORDER` (S1). Defaults to the event-time and tie-break roles. */
+  readonly orderBy?: OrderSpec;
+}
+
+export type RollOptions = (
+  | {
+      /** Elapsed time. The window covers (t − window, t] and includes same-time peers (S17). */
+      readonly window: FixedDurationInput;
+      /** The single time column the window runs over. Defaults to the event-time role. */
+      readonly on?: ColumnRef;
+      readonly closed?: "right" | "both";
+    }
+  | {
+      /** A row-exact window. Needs a total order. */
+      readonly rows: number;
+      readonly orderBy?: OrderSpec;
+    }
+) & {
+  readonly by?: ColumnRef | readonly ColumnRef[];
+  /** NULL below this many values. Counts the joint sample (S21). */
+  readonly minPeriods?: number;
+  readonly support?: Support;
+};
+
+export interface CumOptions extends PartitionOrder {
+  readonly support?: Support;
+}
+
+export interface OverOptions {
+  readonly by?: ColumnRef | readonly ColumnRef[];
+  readonly support?: Support;
+}
+
+export declare const placeholderTag: unique symbol;
+export declare const requiredTag: unique symbol;
+
+/**
+ * A parameter written without a type: `param("side")` or `param.optional("side")`.
+ * It takes the type and the domain of the column it is compared with, with
+ * `Nullable` and `LowCardinality` removed, so a query never repeats what the
+ * schema says (S25, S26). Accepted where a comparison or range takes a
+ * literal; arithmetic needs `param(name, type)`.
+ */
+export interface Placeholder<Name extends string = string, Required extends boolean = boolean> {
+  readonly [placeholderTag]: Name;
+  readonly [requiredTag]: Required;
+}
+
+export type OptionalPlaceholder<Name extends string = string> = Placeholder<Name, false>;
+
+export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean> extends Typed<K, T, N> {
+  eq(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+  eq<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  ne(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+  ne<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  /** A placeholder here stands for a list: a multi-select control. */
+  isIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
+  /** Tests NULL only. NaN is a value (S3). */
+  isNull(): Val<K, TBool, false>;
+  notNull(): Val<K, TBool, false>;
+  fillNull(value: Lit<T>): Val<K, T, false>;
+  fillNull<N2 extends boolean>(value: Typed<K, T, N2>): Val<K, T, N2>;
+  /** Converts on the server. */
+  cast<U extends ValidType, UN extends boolean>(to: TypeSpec<U, UN>): Val<K, U, Or<N, UN>>;
+  /** Asserts a type without converting. Checked against the server's schema when one arrives (`schemaDrift`). */
+  as<U extends ValidType, UN extends boolean>(type: TypeSpec<U, UN>): Val<K, U, UN>;
+}
+
+export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean> {
+  lt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+  lt<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  le(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+  le<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  gt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+  gt<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  ge(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+  ge<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  /** Closed at both ends. */
+  between(low: Lit<T> | Placeholder<string>, high: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+}
+
+export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean> {
+  add(other: Lit<T>): Val<K, Arith<"add", T, T>, N>;
+  add<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"add", T, T2>, Or<N, N2>>;
+  sub(other: Lit<T>): Val<K, Arith<"sub", T, T>, N>;
+  sub<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"sub", T, T2>, Or<N, N2>>;
+  mul(other: Lit<T>): Val<K, Arith<"mul", T, T>, N>;
+  mul<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"mul", T, T2>, Or<N, N2>>;
+  /** True division. `Float64` whatever `sql_compatible_division_for_integers` says; decimal for decimals (S13, S14). */
+  div(other: Lit<T>): Val<K, Quotient<T, T>, QuotientNull<Quotient<T, T>, N>>;
+  div<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
+  /** NULL on a zero divisor, never an exception (S14). */
+  floordiv(other: Lit<T> | Typed<K, NumLike, boolean>): Val<K, FloorQuotient<T>, true>;
+  mod(other: Lit<T> | Typed<K, NumLike, boolean>): Val<K, Remainder<T>, true>;
+  pow(exponent: number | Typed<K, NumLike, boolean>): Val<K, FloatOf<T>, N>;
+  neg(): Val<K, Negated<T>, N>;
+  abs(): Val<K, Absolute<T>, N>;
+  /** Promotes to the next wider type, for arithmetic that could wrap (`A-INT-WRAP`). */
+  widen(): Val<K, Widened<T>, N>;
+}
+
+export interface FloatOps<K extends Kind, N extends boolean> {
+  isNaN(): Val<K, TBool, N>;
+  /** Converts NaN to NULL, for pandas-style handling at the boundary (S3). */
+  nanToNull(): Val<K, TFloat, true>;
+}
+
+export interface BoolOps<K extends Kind, N extends boolean> {
+  and<N2 extends boolean>(other: Typed<K, TBool | TAny, N2>): Val<K, TBool, Or<N, N2>>;
+  or<N2 extends boolean>(other: Typed<K, TBool | TAny, N2>): Val<K, TBool, Or<N, N2>>;
+  not(): Val<K, TBool, N>;
+}
+
+// ---- Reductions: kernels are offered on row expressions ---------------------
+
+export interface CommonKernels<T extends ValidType, N extends boolean> {
+  /** Counts non-NULL values. The free function `count()` counts rows (S3). */
+  count(): Agg<TInt<64, false>, false>;
+  /** Exact unless `approx` (S11). */
+  nunique(options?: { readonly approx?: boolean }): Agg<TInt<64, false>, false>;
+  first(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
+  last(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
+  /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. */
+  shift(n?: number, options?: PartitionOrder): Expr<T, true>;
+}
+
+export interface OrderKernels<T extends ValidType> {
+  min(): Agg<T, true>;
+  max(): Agg<T, true>;
+}
+
+export interface NumericKernels<T extends NumLike> {
+  /** 0 for no rows, as in pandas and ClickHouse (S4). */
+  sum(): Agg<SumOf<T>, false>;
+  /** NULL below `minCount` values. */
+  sum(options: { readonly minCount: number }): Agg<SumOf<T>, true>;
+  /** NULL for no values: shorthand for `sum({ minCount: 1 })`. NULL, not NaN, since integer and decimal sums cannot hold NaN. */
+  sumOrNull(): Agg<SumOf<T>, true>;
+  mean(): Agg<MeanOf<T>, true>;
+  median(options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
+  /** R-7 interpolation, exact unless `approx` (S11). */
+  quantile(p: number, options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
+  /** Sample by default; NULL for fewer than two values (S12). */
+  std(options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
+  var(options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
+  cov(other: Typed<"row", NumLike, boolean>, options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
+  corr(other: Typed<"row", NumLike, boolean>): Agg<FloatOf<T>, true>;
+  wavg(weight: Typed<"row", NumLike, boolean>): Agg<MeanOf<T>, true>;
+  ewm(options: { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly orderBy?: OrderSpec }): Agg<FloatOf<T>, true>;
+  diff(n?: number, options?: PartitionOrder): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
+  pctChange(n?: number, options?: PartitionOrder): Expr<FloatOf<T>, true>;
+}
+
+export interface BoolKernels {
+  /** Counts true values. */
+  sum(): Agg<TInt<64, false>, false>;
+  /** Share of true values among non-NULL ones. */
+  mean(): Agg<TFloat, true>;
+}
+
+// ---- Combinators and scopes: offered on reductions --------------------------
+
+export interface AggOps<T extends ValidType, N extends boolean> {
+  /** Restricts the reduction to matching rows. */
+  where(predicate: BoolValue): Agg<T, N>;
+  distinct(): Agg<T, N>;
+  /**
+   * A sliding window. Applied to a composite, it distributes to every leaf on
+   * one shared window and defines one sample (S21).
+   */
+  roll(options: RollOptions): Expr<T, true>;
+  cum(options?: CumOptions): Expr<T, N>;
+  over(options?: OverOptions): Expr<T, N>;
+}
+
+// ---- Accessors: hang off expressions, never off column namespaces (L2) ------
+
+export interface StringAccessors<N extends boolean> {
+  /** UTF-8 aware (S19). */
+  readonly str: {
+    len(): Expr<TInt<64, false>, N>;
+    lower(): Expr<TStr, N>;
+    upper(): Expr<TStr, N>;
+    slice(start: number, length?: number): Expr<TStr, N>;
+    contains(needle: string): Expr<TBool, N>;
+    startsWith(prefix: string): Expr<TBool, N>;
+    endsWith(suffix: string): Expr<TBool, N>;
+    like(pattern: string): Expr<TBool, N>;
+  };
+  /** Byte-wise. */
+  readonly bytes: {
+    len(): Expr<TInt<64, false>, N>;
+    slice(start: number, length?: number): Expr<TStr, N>;
+  };
+}
+
+/** Offered on an Enum column, and on a string column with suggestions. */
+export interface EnumAccessors<L extends string, N extends boolean> {
+  /** One predicate per known label: `r.side.is.BUY`. These complete in a console with no types (§4.4). */
+  readonly is: { readonly [Label in L]: Expr<TBool, N> };
+  /** The known labels as values. */
+  readonly values: { readonly [Label in L]: Label };
+}
+
+/** A temporal expression accepted as an `inRange` endpoint, such as `ago("1h")` or another temporal column. */
+export type TimeBoundExpr<NBound extends boolean = boolean> = Typed<"row", TDate | TTime | TAny, NBound>;
+
+export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
+  /**
+   * Half-open: from ≤ t < to. Accepts UTC strings, Dates, untyped parameters
+   * (`param("from")`, `param.optional("from")`) and temporal expressions such
+   * as `ago("1h")` (S15, S25, S26).
+   */
+  inRange(from: Lit<T> | Placeholder<string>, to: Lit<T> | Placeholder<string>): Expr<TBool, N>;
+  inRange<N1 extends boolean = false, N2 extends boolean = false>(
+    from: Lit<T> | Placeholder<string> | TimeBoundExpr<N1>,
+    to: Lit<T> | Placeholder<string> | TimeBoundExpr<N2>,
+  ): Expr<TBool, Or<N, Or<N1, N2>>>;
+  plus(length: DurationInput): Expr<TTime, N>;
+  minus(length: DurationInput): Expr<TTime, N>;
+  readonly dt: {
+    /** Day-or-coarser steps need `tz` unless the column has a zone (S15). */
+    floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
+    year(options?: { readonly tz?: string }): Expr<TInt<16, false>, N>;
+    month(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
+    day(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
+    hour(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
+    minute(): Expr<TInt<8, false>, N>;
+    second(): Expr<TInt<8, false>, N>;
+  };
+}
+
+export interface MapAccessors<MK extends ValidType, MV extends ValidType, N extends boolean> {
+  /** NULL when the key is absent. */
+  at(key: Lit<MK>): Expr<MV, true>;
+  keys(): Expr<TArray<MK, false>, N>;
+}
+
+export interface ArrayAccessors<E extends ValidType, EN extends boolean, N extends boolean> {
+  readonly arr: {
+    len(): Expr<TInt<64, false>, N>;
+    /** One-based, as on the server. NULL when out of range. */
+    at(index: number): Expr<E, true>;
+    contains(value: Lit<E>): Expr<TBool, N>;
+    map<U extends ValidType, UN extends boolean>(fn: (item: Expr<E, EN>) => Typed<"row", U, UN>): Expr<TArray<U, UN>, N>;
+    filter(fn: (item: Expr<E, EN>) => BoolValue): Expr<TArray<E, EN>, N>;
+  };
+}
+
+/** Accessors offered when the type is not known statically. */
+export interface DynamicAccessors extends StringAccessors<boolean> {
+  readonly is: { readonly [label: string]: Expr<TBool, boolean> };
+  inRange(
+    from: string | Date | Placeholder<string> | TimeBoundExpr,
+    to: string | Date | Placeholder<string> | TimeBoundExpr,
+  ): Expr<TBool, boolean>;
+  at(key: string | number): Expr<TAny, true>;
+  readonly dt: TimeAccessors<TTime, boolean>["dt"];
+}
+
+// ---- Assembly ---------------------------------------------------------------
+
+type IfRow<K extends Kind, X> = K extends "row" ? X : unknown;
+
+type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
+  [T] extends [TAny]
+    ? NumericOps<K, TAny, N> & OrderOps<K, TAny, N> & BoolOps<K, N> & FloatOps<K, N> &
+      IfRow<K, NumericKernels<TAny> & OrderKernels<TAny> & DynamicAccessors>
+  : T extends TFloat
+    ? NumericOps<K, TFloat, N> & OrderOps<K, TFloat, N> & FloatOps<K, N> &
+      IfRow<K, NumericKernels<TFloat> & OrderKernels<TFloat>>
+  : T extends TInt | TDecimal
+    ? NumericOps<K, T, N> & OrderOps<K, T, N> & IfRow<K, NumericKernels<T> & OrderKernels<T>>
+  : T extends TBool
+    ? BoolOps<K, N> & IfRow<K, BoolKernels>
+  : T extends TStr<infer H>
+    ? OrderOps<K, TStr<H>, N> & IfRow<K, OrderKernels<TStr<H>> & StringAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
+  : T extends TEnum<infer L>
+    ? IfRow<K, EnumAccessors<L, N>>
+  : T extends TDate | TTime
+    ? OrderOps<K, T, N> & IfRow<K, OrderKernels<T> & TimeAccessors<T, N>>
+  : T extends TMap<infer MK, infer MV>
+    ? IfRow<K, MapAccessors<MK, MV, N>>
+  : T extends TArray<infer E, infer EN>
+    ? IfRow<K, ArrayAccessors<E, EN, N>>
+  : unknown;
+
+export type Val<K extends Kind, T extends DType, N extends boolean> =
+  [T] extends [TInvalid<infer Msg>]
+    ? InvalidVal<Msg>
+    : T extends ValidType
+      ? CoreOps<K, T, N> & OpsFor<K, T, N> & (K extends "row" ? CommonKernels<T, N> : AggOps<T, N>)
+      : never;
+
+/** A per-row expression. */
+export type Expr<T extends ValidType = ValidType, N extends boolean = boolean> = Val<"row", T, N>;
+
+/** A reduction, or an arithmetic composite of reductions. */
+export type Agg<T extends ValidType = ValidType, N extends boolean = boolean> = Val<"agg", T, N>;
+
+// ---- Free-standing constructors ---------------------------------------------
+
+export declare const lawColumns: unique symbol;
+
+/** A law as a user writes it. `K` names the columns it mentions, so `expect` can check them against the schema. */
+export interface LawSpec<K extends string = never> {
+  readonly law: Law;
+  readonly [lawColumns]?: K;
+}
+
+export declare const law: {
+  /** No two rows share these keys. At least one key. */
+  unique<const K extends string>(...keys: readonly [K, ...K[]]): LawSpec<K>;
+  /** These columns hold no NULL. At least one column. */
+  notNull<const K extends string>(...columns: readonly [K, ...K[]]): LawSpec<K>;
+  /** `checkCausal` passes (§8.2). */
+  causal(options?: { readonly granularity?: "time" | "sequence" }): LawSpec;
+};
+
+/**
+ * The number of rows, as a reduction: `.agg(() => ({ n: count() }))`. A free
+ * function because a method on the column record would share a namespace
+ * with column names (L2).
+ */
+export declare function count(): Agg<TInt<64, false>, false>;
+
+/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`. */
+export declare function lit<T extends ValidType, N extends boolean>(value: Lit<T> | null, type: TypeSpec<T, N>): Expr<T, N>;
+
+/**
+ * A placeholder bound later with `frame.bind` or by a sealed query's caller.
+ * Without a type it takes the type and domain of the column beside it (S25).
+ *
+ * `param.optional` creates a parameter that may be omitted (`required: false`).
+ * Omitting it removes every criterion that mentions it from its `and`, `or`
+ * or `not` (S26). It is never NULL, so the typed form keeps the nullability
+ * of its type. Used where there is no criterion to remove, such as an
+ * assigned expression, it is `E-PARAM` at plan compile.
+ */
+export interface ParamBuilder {
+  <const Name extends string>(name: Name): Placeholder<Name, true>;
+  <T extends ValidType, N extends boolean>(name: string, type: TypeSpec<T, N>): Expr<T, N>;
+  optional<const Name extends string>(name: Name): Placeholder<Name, false>;
+  optional<T extends ValidType, N extends boolean>(name: string, type: TypeSpec<T, N>): Expr<T, N>;
+}
+
+export declare const param: ParamBuilder;
+
+/** "Now" minus `back`. Stays relative in permalinks and sealed queries (§11.3). */
+export declare function ago(back: FixedDurationInput): Expr<TTime, false>;
+
+/** `if / else if / else` over expressions. */
+export declare function when<T extends ValidType, N extends boolean>(
+  branches: readonly (readonly [condition: BoolValue, value: Typed<"row", T, N>])[],
+  otherwise?: Typed<"row", T, boolean> | Lit<T> | null,
+): Expr<T, boolean>;
+
+/** Something a template may interpolate: an expression splices in, anything else binds as a parameter. */
+export type Interpolation = RowValue | number | bigint | string | boolean | Date | null;
+
+/**
+ * The formula surface (§5.4). Bare identifiers are column references by
+ * name. The result type is unknown statically unless given:
+ *   expr<TDecimal>`price * qty`.
+ */
+export declare function expr<T extends ValidType = TOpaque, N extends boolean = boolean>(
+  strings: TemplateStringsArray,
+  ...values: readonly Interpolation[]
+): Expr<T, N>;
+
+/** Any scalar function the server lists (§5.5). The result is opaque until `.as(type)`. */
+export interface FnNamespace {
+  readonly [name: string]: (...args: readonly Interpolation[]) => Expr<TOpaque, boolean>;
+}
+export declare const fn: FnNamespace;
+
+/** Any aggregate function the server lists. The result is an opaque reduction. */
+export interface AggFnNamespace {
+  readonly [name: string]: (...args: readonly Interpolation[]) => Agg<TOpaque, true>;
+}
+export declare const aggFn: AggFnNamespace;
+
+/** A raw SQL fragment (§5.5). Opaque; refused in safe mode and by `seal` unless allow-listed. */
+export type RawFragment = Expr<TOpaque, boolean> & { readonly raw: true };
+export declare function sql(strings: TemplateStringsArray, ...values: readonly Interpolation[]): RawFragment;
+
+// ============================================================================
+// 7. Frame: verbs, terminals, sources
+// ============================================================================
+
+/** The column namespace of a frame: `frame.c`, and the argument of every callback. */
+export type RowOf<S extends Schema> = {
+  readonly [K in keyof S]: Expr<S[K]["dtype"], S[K]["nullable"]>;
+};
+
+/**
+ * A record of named expressions. JavaScript enumerates integer-like keys
+ * first, so a new column named "2024" lands before its siblings. Follow with
+ * `select(...names)` where the order matters.
+ */
+export type ExprRecord = { readonly [name: string]: RowValue };
+export type AggRecord = { readonly [name: string]: AggValue };
+
+export type SchemaOf<R extends { readonly [name: string]: Typed }> = {
+  readonly [K in keyof R]: R[K] extends Typed<Kind, infer T, infer N> ? ColType<T, N> : never;
+};
+
+export type Assigned<S extends Schema, R extends ExprRecord> = Simplify<Omit<S, keyof R> & SchemaOf<R>>;
+
+export type Renamed<S extends Schema, M extends { readonly [K in keyof S]?: string }> = {
+  readonly [K in keyof S as K extends keyof M ? (M[K] extends string ? M[K] : K) : K]: S[K];
+};
+
+/** `S` with every float column made nullable. */
+export type NanToNull<S extends Schema> = {
+  readonly [K in keyof S]: S[K]["dtype"] extends TFloat ? ColType<TFloat, true> : S[K];
+};
+
+type ExtractDimValues<
+  Dims extends readonly (readonly [string, Dimension])[] | undefined,
+  K extends string,
+> = Dims extends readonly (infer Entry)[]
+  ? Entry extends readonly [K, { readonly values: readonly (infer V extends string)[] }]
+    ? [V] extends [never]
+      ? never
+      : string extends V
+        ? never
+        : V
+    : never
+  : never;
+
+/**
+ * Reflects inline declared dimension values from `withRoles({ dimensions })`
+ * into `TStr<Hint>` statically, so `.is.<LABEL>` and editor completion work
+ * offline without losing string operators (§4.3).
+ */
+export type WithRoleHints<
+  S extends Schema,
+  R extends ScopedRoles<keyof S & string>,
+> = Simplify<{
+  readonly [K in keyof S]: K extends string
+    ? [ExtractDimValues<R["dimensions"], K>] extends [never]
+      ? S[K]
+      : S[K] extends ColType<TStr<string>, infer N>
+        ? ColType<TStr<ExtractDimValues<R["dimensions"], K>>, N>
+        : S[K]
+    : S[K];
+}>;
+
+export type Predicate<S extends Schema> =
+  | BoolValue
+  | ((r: RowOf<S>) => BoolValue | readonly BoolValue[]);
+
+export type SortSpec<S extends Schema> =
+  | (keyof S & string)
+  | RowValue
+  | {
+      readonly by: (keyof S & string) | RowValue;
+      readonly dir?: "asc" | "desc";
+      /** Last by default, in both directions (S2). */
+      readonly nulls?: "first" | "last";
+      readonly collate?: string;
+    };
+
+/** Columns of `S` that hold a date or a time. */
+export type TemporalKey<S extends Schema> = {
+  [K in keyof S & string]: S[K]["dtype"] extends TDate | TTime | TAny ? K : never;
+}[keyof S & string];
+
+/** Columns of `S` that hold a numeric value (`TInt`, `TFloat`, `TDecimal` or `TAny`). */
+export type NumericKey<S extends Schema> = {
+  [K in keyof S & string]: S[K]["dtype"] extends NumLike ? K : never;
+}[keyof S & string];
+
+export type JoinHow = "inner" | "left" | "semi" | "anti";
+
+export interface JoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends keyof L & keyof R & string,
+  How extends JoinHow = "inner",
+  RS extends string = "_right",
+> {
+  /** Same-named key columns. Keys merge in the output; rename first if the names differ. */
+  readonly on: On | readonly On[];
+  readonly how?: How;
+  /** Extra conditions beyond key equality. */
+  readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
+  /** Appended to right-side names that collide. Default "_right". What still collides is `E-DUPCOL` (S9). */
+  readonly suffix?: RS;
+  /** Makes NULL keys match each other, as pandas does (S6). */
+  readonly nullsEqual?: boolean;
+  /** Default "m:m", with `A-FANOUT` when the right side has no uniqueness evidence (S7). */
+  readonly expect?: JoinCardinality;
+  /** Runs a duplicate count first. Costs one extra query. */
+  readonly validate?: boolean;
+}
+
+export type MatchStatus = TEnum<"valid" | "invalid" | "unmatched">;
+
+export interface AsofOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends keyof L & keyof R & string = never,
+  How extends "left" | "inner" = "left",
+  RS extends string = "_right",
+  Status extends string = never,
+> {
+  readonly on?: On | readonly On[];
+  /** The one inequality: left time against right time (S20). Both columns stay in the output, so age and audit remain possible. */
+  readonly time: readonly [left: TemporalKey<L>, right: TemporalKey<R>];
+  readonly how?: How;
+  /** "forward" looks ahead and is reported by `checkCausal`. */
+  readonly direction?: "backward" | "forward";
+  /** Whether a right row at exactly the left time may match. Default true. */
+  readonly allowExact?: boolean;
+  /** Applied after the latest right row is chosen, and pushed into the right scan. */
+  readonly tolerance?: FixedDurationInput;
+  /** Orders right rows sharing keys and time. Required: pass "unique" to assert there are none. */
+  readonly tieBreak: (keyof R & string) | readonly (keyof R & string)[] | "unique";
+  /** Adds a status column. A matched row that fails `valid` keeps its right-side values for audit. */
+  readonly validateMatch?: {
+    readonly valid: (right: RowOf<R>) => BoolValue;
+    readonly as: Status;
+  };
+  readonly suffix?: RS;
+}
+
+export type Joined<
+  L extends Schema,
+  R extends Schema,
+  On extends string,
+  How extends JoinHow,
+  RS extends string,
+> = How extends "semi" | "anti"
+  ? L
+  : Simplify<
+      L & {
+        readonly [K in Exclude<keyof R & string, On> as K extends keyof L ? `${K}${RS}` : K]:
+          How extends "left" ? ColType<R[K]["dtype"], true> : R[K];
+      }
+    >;
+
+export interface ResampleOptions<S extends Schema, On extends TemporalKey<S>, K extends keyof S & string = never> {
+  readonly on: On;
+  readonly by?: readonly K[];
+  readonly tz?: string;
+  /** Default "left" at every grain (S16). */
+  readonly label?: "left" | "right";
+  readonly fill?:
+    | "none"
+    | "locf"
+    | "zero"
+    | "linear"
+    | { readonly policy: "locf" | "zero" | "linear"; readonly stalenessCap?: FixedDurationInput };
+}
+
+export interface Grouped<S extends Schema, Keys extends keyof S> {
+  agg<R extends AggRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<Pick<S, Keys> & SchemaOf<R>>>;
+}
+
+export interface Resampled<S extends Schema, On extends keyof S, Keys extends keyof S> {
+  /** One row per bucket and key. The bucket column keeps the name of `on` and is never NULL. */
+  agg<R extends AggRecord>(
+    build: (r: RowOf<S>) => R,
+  ): Frame<Simplify<Pick<S, Keys> & { readonly [P in On]: ColType<TTime, false> } & SchemaOf<R>>>;
+}
+
+/**
+ * When to run a pre-flight `EXPLAIN ESTIMATE` round-trip (§11.1).
+ *   "auto"      skip pre-flight when server `max_rows_to_read` + `throw`
+ *               can be enforced per query; run pre-flight on locked profiles
+ *   "preflight" always run `EXPLAIN ESTIMATE` before uncached scans
+ *   "server"    rely on server profile/query settings only; never pre-flight
+ */
+export type GuardMode = "auto" | "preflight" | "server";
+
+export interface QueryBudget {
+  readonly maxScanRows?: number;
+  /** Rows a bounded discovery read may touch (§4.5). Default 10 million **[HYP M3]**. */
+  readonly discoveryRows?: number;
+  /** Tables that automatic observation may read, in catalog order (§4.5). Default 20 **[HYP M3]**. */
+  readonly discoveryTables?: number;
+  readonly maxScanBytes?: number;
+  readonly maxSeconds?: number;
+  readonly maxResultRows?: number;
+  readonly maxResultBytes?: number;
+  /** Controls pre-flight `EXPLAIN ESTIMATE` latency on interactive queries (§11.1). Default "auto". */
+  readonly guardMode?: GuardMode;
+  /** What to do when a source has no estimate (§11.1). */
+  readonly onUnknown?: "allow" | "confirm" | "deny";
+}
+
+export interface ExecOptions {
+  readonly signal?: AbortSignal;
+  /** A named latest-wins slot: a newer query in the slot cancels this one. */
+  readonly slot?: string;
+  readonly budget?: QueryBudget;
+  readonly skipEstimate?: boolean;
+  /** Also runs the unrewritten query and compares the results. For tests and `doctor` (§10). */
+  readonly verify?: "differential";
+  readonly onProgress?: (progress: QueryProgress) => void;
+}
+
+export interface Estimate {
+  /** Rows, marks and parts to be read from MergeTree tables. Says nothing about joins, sorts or memory. */
+  readonly rows: bigint;
+  readonly marks: bigint;
+  readonly parts: number;
+  /** Sources that produced no estimate. */
+  readonly unknown: readonly string[];
+}
+
+// ---- Discovery (§4.4, §4.5) --------------------------------------------------
+
+export type FieldRole = "entityKey" | "eventTime" | "tieBreakSeq" | "knownAt" | "dimension" | "measure";
+
+/** One column of a frame, as `info()` reports it. Derived from the plan and the catalog; no request. */
+export interface Field {
+  readonly name: string;
+  /** Absent when the type is not known offline (§6.2). */
+  readonly typeText?: string;
+  readonly dtype?: ChDtype;
+  readonly nullable?: boolean;
+  readonly roles: readonly FieldRole[];
+  /** Closed and declared parts, plus anything observed that the connection has loaded. */
+  readonly domain: Domain;
+  readonly comment?: string;
+  /** Present when the column passes through from a catalog column unchanged. */
+  readonly origin?: ColumnOrigin;
+  /** Key flags of the origin column. */
+  readonly keys?: KeyFlags;
+}
+
+export interface FrameInfo {
+  readonly fields: readonly Field[];
+  /** Constraints of the origin tables whose shape was not recognised, as text. */
+  readonly constraints: readonly ConstraintInfo[];
+  /** The same as a table, for a console. */
+  readonly text: string;
+}
+
+export interface DistinctValuesOptions {
+  /**
+   * Keeps values whose text matches. Strings and Enums only; otherwise `E-TYPE`.
+   * A placeholder here is always a `String` with no domain, since it is matched
+   * as text (S25). An omitted optional placeholder drops the search (S26).
+   */
+  readonly search?: string | Placeholder<string>;
+  /** Default "prefix". */
+  readonly match?: "prefix" | "contains";
+  /** Default true. UTF-8 aware (S19). */
+  readonly ignoreCase?: boolean;
+  /** NULL is a value and is listed unless this is set (S5). */
+  readonly dropNull?: boolean;
+}
+
+export interface ValueCountsOptions extends DistinctValuesOptions {
+  /** Default "count": most frequent first, ties by value. */
+  readonly order?: "count" | "value";
+}
+
+export type ValuesOptions = DistinctValuesOptions & {
+  /** Default 100 **[HYP M3]**. Compiled as `LIMIT n + 1`, so a cut list is detected. */
+  readonly limit?: number;
+  /** "bounded" (default) reads at most `budget.discoveryRows`. "full" reads everything under the cost guard. */
+  readonly scan?: "bounded" | "full";
+} & (
+  | {
+      /**
+       * Whether to compute and return row counts per value. Default true; set
+       * false on public pages or large scans to emit `SELECT DISTINCT` without
+       * disclosing volume distributions (§4.4, §12.2).
+       */
+      readonly counts?: true;
+      /** Default "count": most frequent first, ties by value. */
+      readonly order?: "count" | "value";
+    }
+  /** Without counts there is nothing to order by but the value. */
+  | { readonly counts: false; readonly order?: "value" }
+);
+
+export interface ValueItem<V> {
+  readonly value: V;
+  readonly label?: string;
+  readonly count?: bigint;
+}
+
+/** What a control needs (§4.4). `values` is what the frame held when read; `domain` is what the column can hold. */
+export interface ValueList<V = unknown> {
+  readonly column: string;
+  readonly domain: Domain;
+  readonly values: readonly ValueItem<V>[];
+  /** `true` only if every value in the frame is listed: no limit hit, no read cut short, no search (L6). */
+  readonly complete: Completeness;
+  readonly readAt: string;
+  readonly meta: ResultMeta;
+}
+
+export interface DescribeOptions<S extends Schema> {
+  /** Default: every column. */
+  readonly columns?: readonly (keyof S & string)[];
+  /** How many of the most frequent values to return per column. Default 5. */
+  readonly top?: number;
+  /** Exact distinct counts instead of approximate ones (S11). */
+  readonly exact?: boolean;
+  readonly scan?: "bounded" | "full";
+}
+
+export interface ColumnSummary<K extends string = string> {
+  readonly column: K;
+  readonly typeText: string;
+  readonly nulls: bigint;
+  /** Float columns only. NaN is a value, so it is counted apart from NULL (S3). */
+  readonly nans?: bigint;
+  readonly distinct: { readonly count: bigint; readonly exact: boolean };
+  /** Canonical text, exact for every type. Absent for a type with no order. */
+  readonly min?: CanonicalText;
+  readonly max?: CanonicalText;
+  /** Numeric columns only. */
+  readonly mean?: number;
+  readonly top: readonly DomainValue[];
+}
+
+/** The answer of `describe()`: pandas' `describe`, per column, from one bounded read. */
+export interface Profile<K extends string = string> {
+  /** Rows read, which is the frame's row count only when `complete` is true. */
+  readonly rows: bigint;
+  readonly columns: readonly ColumnSummary<K>[];
+  readonly complete: Completeness;
+  /** Which figures are approximate on this run. */
+  readonly approximate: readonly ("distinct" | "top")[];
+  readonly readAt: string;
+  readonly meta: ResultMeta;
+}
+
+/** A value accepted by `frame.bind(...)`, including arrays for `isIn(param(...))` and `undefined` to omit an optional parameter (S26). `null` is SQL NULL, never an omission. */
+export type BindValue =
+  | number
+  | bigint
+  | string
+  | boolean
+  | Date
+  | readonly (number | bigint | string | boolean | Date)[]
+  | null
+  | undefined;
+
+/**
+ * Any frame, whatever its schema. `Frame<S>` is invariant in `S`, so no frame
+ * is assignable to `Frame<Schema>`: code that takes "a frame" and does not
+ * need its columns takes this instead (§5.6).
+ */
+export interface AnyFrame {
+  readonly then?: never;
+  toIR(): Plan;
+}
+
+/** Options of `expect`: at most one of the two ways to accept a law that is not proved (§8.3). */
+export type ExpectOptions =
+  | { readonly check: true; readonly assume?: never }
+  | { readonly assume: true; readonly check?: never };
+
+/**
+ * An immutable query plan with a static schema.
+ *
+ * L1: a frame is not thenable, and only the terminals perform I/O.
+ * L2: columns live under `c`; no verb shares a namespace with them.
+ */
+export interface Frame<S extends Schema = DynamicSchema> {
+  readonly then?: never;
+  /**
+   * Frozen, null-prototype, own data properties only. Reused across
+   * schema-preserving verbs, and a schema-changing verb shares the column
+   * expressions it does not change (§5.1).
+   */
+  readonly c: RowOf<S>;
+  /** For names that are not identifiers: `frame.col("http.route")`. */
+  col<K extends keyof S & string>(name: K): RowOf<S>[K];
+
+  // ---- verbs ----
+  filter(...predicates: readonly Predicate<S>[]): Frame<S>;
+  /** At least one name. */
+  select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): Frame<Simplify<Pick<S, K>>>;
+  select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
+  drop<const K extends keyof S & string>(...names: readonly K[]): Frame<Simplify<Omit<S, K>>>;
+  rename<const M extends { readonly [K in keyof S]?: string }>(names: M): Frame<AsSchema<Simplify<Renamed<S, M>>>>;
+  assign<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Assigned<S, R>>;
+  sortBy(...keys: readonly SortSpec<S>[]): Frame<S>;
+  limit(n: number, options?: { readonly offset?: number }): Frame<S>;
+  distinct(): Frame<S>;
+  /**
+   * Distinct values of `column` ordered by value, without counts (§4.4, §12.2).
+   * Expands to `select`, `distinct` and `sortBy`, for count-free sealed option lists.
+   */
+  distinctValues<K extends keyof S & string>(
+    column: K,
+    options?: DistinctValuesOptions,
+  ): Frame<{ readonly value: S[K] }>;
+  /**
+   * One row per value of `column` with its row count: pandas' `value_counts`.
+   * It expands to a grouping, a count and a sort, so a value list compiles,
+   * caches, seals and obeys row policies like any other query (§4.4).
+   */
+  valueCounts<K extends keyof S & string>(
+    column: K,
+    options?: ValueCountsOptions,
+  ): Frame<{ readonly value: S[K]; readonly count: ColType<TInt<64, false>, false> }>;
+  /**
+   * Converts NaN to NULL in every float column, for pandas-style missing
+   * values in one call (S3). It expands to one assignment per float column,
+   * so it needs the schema: on a dynamic frame it is `E-TYPE` (§6.2).
+   */
+  nanToNull(): Frame<NanToNull<S>>;
+  /** Rows of the last `back` of time on the event-time column, as a relative filter (§11.3). */
+  last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S> }): Frame<S>;
+  groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: { readonly dropNull?: boolean }): Grouped<S, K>;
+  /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
+  agg<R extends AggRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
+  resample<On extends TemporalKey<S>, const K extends keyof S & string = never>(
+    every: DurationInput,
+    options: ResampleOptions<S, On, K>,
+  ): Resampled<S, On, K>;
+  join<
+    S2 extends Schema,
+    On extends keyof S & keyof S2 & string,
+    How extends JoinHow = "inner",
+    RS extends string = "_right",
+  >(
+    right: Frame<S2>,
+    options: JoinOptions<S, S2, On, How, RS>,
+  ): Frame<Joined<S, S2, On, How, RS>>;
+  asofJoin<
+    S2 extends Schema,
+    On extends keyof S & keyof S2 & string = never,
+    How extends "left" | "inner" = "left",
+    RS extends string = "_right",
+    Status extends string = never,
+  >(
+    right: Frame<S2>,
+    options: AsofOptions<S, S2, On, How, RS, Status>,
+  ): Frame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
+  union(...others: readonly Frame<S>[]): Frame<S>;
+  /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
+  latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): Frame<S>;
+  /** The extension point (§5.6): `frame.pipe(ts.ohlcv({ ... }))`. */
+  pipe<Out>(fn: (frame: Frame<S>) => Out): Out;
+  /**
+   * The same frame with a dynamic static schema. For generic code such as
+   * packs, where column names arrive as strings and `S` is a type parameter.
+   */
+  untyped(): Frame<DynamicSchema>;
+  /**
+   * States the static schema, for the TypeScript checker only. It is erased:
+   * it cannot change the query, is not in the plan and is not a ledger entry.
+   * A name the frame lacks is `E-NAME` at plan compile; a wrong type gives a
+   * wrong static type, and the schema that arrives with the data is
+   * authoritative (§5.6, §6.2).
+   */
+  typed<S2 extends Schema>(): Frame<S2>;
+
+  // ---- execution options: beside the plan, never in it (§3.1) ----
+  /** Uses the server query cache, snapping relative times to a grid (§11.3). */
+  cached(ttl: FixedDurationInput, options?: { readonly quantize?: FixedDurationInput }): Frame<S>;
+  /** Binds parameters. A name the plan does not use is `E-PARAM`, so a misspelt name cannot silently drop a filter (S26). */
+  bind(values: { readonly [param: string]: BindValue }): Frame<S>;
+
+  // ---- declarations: plan nodes (§3.1) ----
+  /**
+   * States a law about this frame, at this point in the chain, and adds an
+   * `expect` node to the plan (§8.3). By default the law must be proved at
+   * compile, or it is `E-LAW`. `check` allows one extra query at execution
+   * instead. `assume` records it in the ledger, unverified. Verbs applied
+   * afterwards build on it: an assumed uniqueness is evidence for a total
+   * order (§8.4).
+   */
+  expect(law: LawSpec<keyof S & string>, options?: ExpectOptions): Frame<S>;
+  /**
+   * Declares roles for this frame from this point on, as an `annotate` node.
+   * They count as annotated, and inline declared dimension `values` narrow
+   * `TStr` columns to `TStr<Hint>` (§4.3).
+   */
+  withRoles<const R extends ScopedRoles<keyof S & string>>(roles: R): Frame<WithRoleHints<S, R>>;
+
+  // ---- inspection, no network ----
+  /**
+   * Pure (L10): it never reads the clock. Without `now`, relative times stay
+   * unresolved. `rewrites: false` skips pass 2, for differential testing.
+   */
+  sql(options?: { readonly codec?: Codec; readonly now?: string; readonly rewrites?: boolean }): CompiledQuery;
+  toIR(): Plan;
+  advise(): readonly Advisory[];
+  checkCausal(options?: CausalCheckOptions): CausalCertificate;
+  roles(): FrameRoles;
+  /** Everything this plan relies on without proof (§8.3). */
+  ledger(): Ledger;
+  /** What each column is and what values it can hold: type, roles, domain, comment, origin (§4.4). */
+  info(): FrameInfo;
+
+  // ---- inspection, one metadata request ----
+  /** The server's own answer, by `DESCRIBE`. Cached by plan hash (§6.2). */
+  schema(options?: ExecOptions): Promise<readonly ResultColumn[]>;
+  estimate(options?: ExecOptions): Promise<Estimate>;
+  /** The server's `EXPLAIN`. */
+  explain(options?: ExecOptions & { readonly indexes?: boolean }): Promise<string>;
+
+  // ---- discovery, one bounded request (§4.5) ----
+  /** The values of one column in this frame, for a control. On a filtered frame, the values that remain. */
+  values<K extends keyof S & string>(
+    column: K,
+    options?: ValuesOptions & ExecOptions,
+  ): Promise<ValueList<JsOf<S[K]>>>;
+  /** A summary per column: NULLs, NaNs, distinct count, range and most frequent values. */
+  describe<const K extends keyof S & string = keyof S & string>(
+    options?: { readonly columns?: readonly K[]; readonly top?: number; readonly exact?: boolean; readonly scan?: "bounded" | "full" } & ExecOptions,
+  ): Promise<Profile<K>>;
+
+  // ---- terminals ----
+  collect(options?: ExecOptions & { readonly maxRows?: number }): Promise<Table<S>>;
+  /** Compiles `LIMIT n + 1` so truncation is detected. */
+  head(n?: number, options?: ExecOptions): Promise<Table<S>>;
+  /** As `head`, and prints. Anything but a complete result is shown prominently. */
+  show(n?: number, options?: ExecOptions): Promise<Table<S>>;
+  /** The first value of one column, or NULL when there are no rows. */
+  scalar<K extends keyof S & string>(column?: K, options?: ExecOptions): Promise<Js<S[K]["dtype"]> | null>;
+  stream(options?: ExecOptions): AsyncIterableIterator<Table<S>>;
+  toArrow(options?: ExecOptions): Promise<Uint8Array>;
+}
+
+// ============================================================================
+// 8. Compiled queries, errors, advisories
+// ============================================================================
+
+export type Codec = "arrow_uncompressed" | "arrow_lz4_worker" | "arrow_zstd_worker" | "row_binary" | "json_compact";
+
+export interface BoundParam {
+  readonly name: ParamName;
+  readonly type: TypeText;
+  /** Canonical text. The transport applies wire escaping, so any client can run the query. */
+  readonly value: LiteralValue;
+}
+
+/** One SQL fragment and the plan node that produced it (§10). */
+export interface SourceMapEntry {
+  readonly path: NodePath;
+  /** Index of the verb in the chain. */
+  readonly verb: number;
+  /** Half-open character range in `sql`. */
+  readonly range: readonly [start: number, end: number];
+}
+
+/**
+ * A placeholder the caller has yet to bind, with what a page needs to draw
+ * its control (§4.4, S25, S26).
+ */
+export interface ParamInfo {
+  readonly name: ParamName;
+  readonly type: TypeText;
+  /** False when created with `param.optional(...)`: omitting it matches all rows (S26). */
+  readonly required: boolean;
+  /** True when the parameter stands for a list, as in `isIn(param(...))`. */
+  readonly many: boolean;
+  /** The catalog column the parameter is compared with, when there is exactly one. */
+  readonly column?: ColumnOrigin;
+  /** That column's closed and declared domain. Never observed values (L14). */
+  readonly domain?: Domain;
+}
+
+/**
+ * The portable execution artifact (§3.1). The same plan, compiler version and
+ * capabilities always produce the same `sql`.
+ */
+export interface CompiledQuery {
+  readonly planHash: string;
+  readonly irVersion: string;
+  readonly compilerVersion: string;
+  /** The semantic query, the same for every codec. */
+  readonly sql: string;
+  /** As sent: `sql` plus the transport projection for `codec` (§9.3). */
+  readonly wireSql: string;
+  readonly codec: Codec;
+  readonly params: readonly BoundParam[];
+  /**
+   * Placeholders the caller has yet to bind. An optional one is emitted with
+   * a presence flag, `_chdf_set_<name>`, which the caller sends as 0 or 1 (S26).
+   */
+  readonly unbound: readonly ParamInfo[];
+  readonly settings: readonly (readonly [name: string, value: string])[];
+  /** Present when every node could be typed offline (§6.2). */
+  readonly schema?: readonly ResultColumn[];
+  /** Nodes whose type only the server knows. */
+  readonly opaque: readonly NodePath[];
+  readonly map: readonly SourceMapEntry[];
+  /** The instant relative times were resolved to, when `now` was given. */
+  readonly asOf?: string;
+  /** Relative times left unresolved because no `now` was given, each with the type to bind it as. */
+  readonly relative: readonly { readonly name: ParamName; readonly type: TypeText; readonly back: FixedDuration }[];
+  /** Run-time checks for laws that could not be proved, each a query of its own. */
+  readonly checks: readonly { readonly law: Law; readonly sql: string; readonly params: readonly BoundParam[] }[];
+  readonly ledger: Ledger;
+}
+
+export type ErrorCode =
+  | "E-NAME"
+  | "E-DUPCOL"
+  | "E-TYPE"
+  | "E-COMBO"
+  | "E-ORDER"
+  | "E-ROLE"
+  | "E-LAW"
+  /** A literal or a bound parameter outside a closed domain (S25). */
+  | "E-VALUE"
+  | "E-CAPABILITY"
+  | "E-UNSUPPORTED-LOCAL"
+  /** A required parameter with no value at execution (S26). */
+  | "E-UNBOUND"
+  /** A parameter used inconsistently, an optional one where nothing can be omitted, or a binding for a name the plan does not use (S26). */
+  | "E-PARAM"
+  /** A terminal on a frame with no connection (§4.1). */
+  | "E-OFFLINE"
+  | "E-UNOPENED"
+  | "E-BUDGET"
+  | "E-CATALOG-SIZE"
+  | "E-SERVER"
+  | "E-STREAM-TRUNCATED"
+  | "E-CODEC-LOSSY"
+  | "E-DETACHED"
+  | "E-IR"
+  /** The kernel rejected a pass's output: a compiler defect, never a user error (§10). */
+  | "E-INTERNAL";
+
+export interface ChdfError extends Error {
+  readonly code: ErrorCode;
+  /** Index of the verb in the chain. */
+  readonly verb?: number;
+  readonly path?: NodePath;
+  /** The offending expression, rendered as text. */
+  readonly expression?: string;
+  readonly suggestion?: string;
+  /** For `E-SERVER`. */
+  readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  /** For `E-BUDGET`. */
+  readonly estimate?: Estimate;
+}
+
+export type AdvisoryCode =
+  | "A-KEY-FILTER"       // no filter on leading sorting-key columns
+  | "A-KEY-WRAPPED"      // a key column wrapped in a non-monotonic function
+  | "A-WIDE-STRING"      // an unbounded string scan
+  | "A-EXACT-LARGE"      // exact distinct or quantile over a large estimate
+  | "A-RIGHT-UNFILTERED" // an unfiltered right join input
+  | "A-FINAL-LARGE"      // FINAL on a large table
+  | "A-FANOUT"           // a join with no uniqueness evidence on the right (S7)
+  | "A-INT-WRAP"         // 64-bit arithmetic or integer sum that can wrap (S14)
+  | "A-NONUNIQUE-ORDER"  // a pick made deterministic by a fallback tie-break (S10)
+  | "A-ASSUMED-LAG"      // a causal result that rests on an assumed publication lag
+  | "A-VALUE-OUTSIDE";   // a literal outside a declared list, or an observed list that was complete (S25)
+
+/** Advisories never throw. */
+export interface Advisory {
+  readonly code: AdvisoryCode;
+  readonly message: string;
+  readonly path?: NodePath;
+  readonly verb?: number;
+  readonly suggestion?: string;
+}
+
+/** One cell of `reductions.json` (§5.3), established by running it against the reference servers. */
+export interface ReductionCell {
+  readonly kernel: Kernel;
+  readonly combinators: readonly ("where" | "distinct")[];
+  readonly scope: "none" | "roll.time" | "roll.rows" | "cum" | "over";
+  readonly result: "ok" | { readonly error: ErrorCode } | { readonly needs: string };
+}
+
+export interface ReductionMatrix {
+  readonly version: string;
+  readonly servers: readonly string[];
+  readonly cells: readonly ReductionCell[];
+}
+
+// ============================================================================
+// 9. Results
+// ============================================================================
+
+/** `true` only if the server could not have truncated silently (L6, §9.5). */
+export type Completeness = true | false | "unknown";
+
+export interface QueryProgress {
+  /** Where the numbers come from: the response, a poll of the server, or the client's own count (§9.6). */
+  readonly source: "server" | "polled" | "client";
+  readonly elapsedMs: number;
+  readonly rowsReceived: number;
+  readonly rowsRead?: bigint;
+  readonly bytesRead?: bigint;
+  readonly totalRowsToRead?: bigint;
+}
+
+export interface ResultMeta {
+  readonly queryId: string;
+  readonly planHash: string;
+  readonly complete: Completeness;
+  /** Why `complete` is not `true`. */
+  readonly incomplete?:
+    | { readonly reason: "limit" }
+    | { readonly reason: "overflow"; readonly modes: readonly OverflowMode[] };
+  /** "arbitrary" when no sort made the order total (S2). */
+  readonly order: "total" | "arbitrary";
+  /** Names of columns produced by approximate reductions. */
+  readonly approximate: readonly string[];
+  /** The instant used for relative times (§11.3). */
+  readonly asOf?: string;
+  /** Which client tier answered. A server cache hit is not observable from here. */
+  readonly cache: "none" | "inflight" | "memory" | "persistent";
+  /** Columns whose server type differs from the offline one (§6.2). */
+  readonly schemaDrift?: readonly { readonly column: string; readonly expected: string; readonly actual: string }[];
+  readonly advice: readonly Advisory[];
+  /** Optional: a browser cannot always obtain them. */
+  readonly stats?: {
+    readonly source: "server" | "polled";
+    readonly elapsedMs?: number;
+    readonly rowsRead?: bigint;
+    readonly bytesRead?: bigint;
+  };
+  /** After an abort: whether the server stopped the query (§9.6). */
+  readonly cancelled?: "confirmed" | "requested" | "may-still-run";
+  /** Final verdicts: a law checked on this run is `checked`, no longer pending (§8.3). */
+  readonly ledger: Ledger;
+}
+
+/** Physical storage of a column. Scalars and strings are typed arrays; nested types are reached with `get`. */
+export type ColumnStorage =
+  | { readonly kind: "int8"; readonly values: Int8Array }
+  | { readonly kind: "int16"; readonly values: Int16Array }
+  | { readonly kind: "int32"; readonly values: Int32Array }
+  | { readonly kind: "uint8"; readonly values: Uint8Array }
+  | { readonly kind: "uint16"; readonly values: Uint16Array }
+  | { readonly kind: "uint32"; readonly values: Uint32Array }
+  | { readonly kind: "int64"; readonly values: BigInt64Array }
+  | { readonly kind: "uint64"; readonly values: BigUint64Array }
+  | { readonly kind: "float32"; readonly values: Float32Array }
+  | { readonly kind: "float64"; readonly values: Float64Array }
+  | { readonly kind: "bool"; readonly bits: Uint8Array }
+  /** Integers and decimals wider than 64 bits, little-endian limbs **[OPEN O-15]**. */
+  | { readonly kind: "wide"; readonly limbs: BigUint64Array; readonly limbsPerValue: 2 | 4; readonly signed: boolean }
+  /** Decoded on access. */
+  | { readonly kind: "utf8"; readonly offsets: Int32Array | BigInt64Array; readonly bytes: Uint8Array }
+  | { readonly kind: "dictionary"; readonly codes: Int8Array | Int16Array | Int32Array; readonly dictionary: ColumnStorage }
+  | { readonly kind: "nested" };
+
+export interface Column<C extends ColType = ColType> {
+  readonly info: ResultColumn;
+  readonly length: number;
+  readonly nullCount: number;
+  readonly storage: ColumnStorage;
+  /** Present when the column has NULLs: one bit per row. */
+  readonly validity?: Uint8Array;
+  get(row: number): JsOf<C>;
+  /**
+   * An explicit, checked conversion for chart libraries. Throws past 2^53
+   * unless `allowPrecisionLoss`; throws `E-TYPE` for a non-numeric column.
+   */
+  toFloat64Array(options?: { readonly allowPrecisionLoss?: boolean }): Float64Array;
+}
+
+export type RowJs<S extends Schema> = {
+  readonly [K in keyof S]: JsOf<S[K]>;
+};
+
+/** An immutable columnar result. Equal under every codec (L4). */
+export interface Table<S extends Schema = DynamicSchema> {
+  readonly numRows: number;
+  /** The schema that arrived with the data. Authoritative (§6.2). */
+  readonly columns: readonly ResultColumn[];
+  readonly meta: ResultMeta;
+  col<K extends keyof S & string>(name: K): Column<S[K]>;
+  rows(): IterableIterator<RowJs<S>>;
+  toArrow(): Uint8Array;
+  /**
+   * Hands the underlying buffers to the caller, for transfer to another
+   * thread, and invalidates this table: any later use is `E-DETACHED`. A
+   * buffer has one owner; crossing a thread moves it and never copies (§9.7).
+   */
+  detach(): readonly ArrayBuffer[];
+}
+
+// ============================================================================
+// 10. Connection, transport, capabilities
+// ============================================================================
+
+export type OverflowMode =
+  | "result"
+  | "read"
+  | "read_leaf"
+  | "timeout"
+  | "group_by"
+  | "sort"
+  | "join"
+  | "distinct"
+  | "set"
+  | "transfer";
+
+/** One overflow mode as probed (§9.5). Reported one by one, never as a single flag. */
+export interface OverflowState {
+  readonly mode: OverflowMode;
+  readonly value: string;
+  readonly limit: CanonicalText | null;
+  readonly changeable: boolean;
+  /** True when the mode returns partial results, has a finite limit, and cannot be set to throw. */
+  readonly canTruncate: boolean;
+}
+
+export interface SettingState {
+  readonly name: string;
+  readonly value: string;
+  readonly changeable: boolean;
+}
+
+/** What the probe found (§9.1). Behaviour is probed, not version numbers. */
+export interface Capabilities {
+  readonly serverVersion: string;
+  readonly serverTimeZone: string;
+  readonly multiReplica: boolean | "unknown";
+  /** Whether this origin can read the server's response headers. */
+  readonly headersReadable: boolean;
+  readonly framedResponses: boolean;
+  readonly exceptionTag: boolean;
+  readonly codec: Codec;
+  readonly dictionaryEncoding: boolean;
+  readonly httpCompression: boolean;
+  readonly serverQueryCache: boolean;
+  readonly nullSafeJoin: boolean;
+  readonly cancel: "on-disconnect" | "kill-query" | "none";
+  readonly overflow: readonly OverflowState[];
+  readonly settings: readonly SettingState[];
+}
+
+export interface DoctorReport {
+  readonly capabilities: Capabilities;
+  readonly fallbacks: readonly {
+    readonly capability: string;
+    readonly using: string;
+    readonly reason: string;
+    /** The profile statement that would close the gap. */
+    readonly fix?: string;
+  }[];
+  /** The whole report as text, for a console. */
+  readonly text: string;
+}
+
+export type Auth =
+  | { readonly basic: { readonly user: string; readonly password: string } }
+  | { readonly headers: { readonly user: string; readonly key: string } }
+  /** Only where the deployment accepts bearer tokens **[OPEN O-7]**. */
+  | { readonly token: () => string | Promise<string> };
+
+/** A sealed query invoked by its hash: parameters only, no SQL (§12.2). An optional parameter that is omitted is left out of `params` (S26). */
+export interface SealedCall {
+  readonly hash: string;
+  readonly params: readonly BoundParam[];
+}
+
+export interface TransportRequest {
+  readonly queryId: string;
+  readonly query: CompiledQuery | SealedCall;
+  /** Buffer the response so a failure arrives as a real HTTP error (§9.4). */
+  readonly small: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface TransportResponse {
+  readonly codec: Codec;
+  /** Result bytes, already checked for mid-stream failure by the tiers of §9.4. */
+  readonly batches: AsyncIterable<Uint8Array>;
+  readonly progress?: AsyncIterable<QueryProgress>;
+}
+
+/**
+ * Everything above the transport runs offline against a catalog snapshot.
+ *   direct     the page holds the credential
+ *   endpoint   the page calls sealed queries only
+ *   gateway    your proxy holds the credential
+ *   mock       tests
+ */
+export interface Transport {
+  readonly kind: "direct" | "endpoint" | "gateway" | "mock";
+  probe(signal?: AbortSignal): Promise<{ readonly capabilities: Capabilities; readonly catalog?: CatalogSnapshot }>;
+  execute(request: TransportRequest): Promise<TransportResponse>;
+}
+
+/** Everything a cached result is keyed by (§11.2). Two identities never share an entry. */
+export interface CacheKey {
+  readonly planHash: string;
+  readonly params: readonly BoundParam[];
+  readonly endpoint: string;
+  readonly identity: string;
+  readonly catalogVersion: string;
+  readonly settings: readonly (readonly [name: string, value: string])[];
+  readonly compilerVersion: string;
+}
+
+export interface ConnectOptions {
+  readonly url: string;
+  readonly auth?: Auth;
+  /** The eager scope: tables here get their columns at connect (§4). */
+  readonly databases?: readonly string[];
+  /** A `chdf pull` snapshot. Every table in it is eager, with no introspection request. */
+  readonly snapshot?: CatalogSnapshot;
+  readonly transport?: Transport;
+  readonly budget?: QueryBudget;
+  readonly cache?: {
+    readonly memoryBytes?: number;
+    /** Stores results at rest. Off unless set; cleared on disconnect and on identity change (§11.2). */
+    readonly persistent?: boolean;
+  };
+  readonly roles?: readonly RoleOverlay[];
+  /**
+   * How observed values get loaded (§4.5).
+   *   "explicit"   the default: only `chdf.observe(tables)` or a profiled snapshot loads them
+   *   "auto"       `connect()` reads the eager scope and `open()` reads the rest, one bounded
+   *                request per table, up to `budget.discoveryTables`
+   * Automatic reads never fail the connection: a table that could not be
+   * read is left unobserved. No effect under the `endpoint` transport.
+   */
+  readonly observe?: "explicit" | "auto";
+  /** Queries in flight at once. Default 4 **[HYP]**. */
+  readonly concurrency?: number;
+}
+
+/** One table in `chdf.info()`. */
+export interface TableSummary extends TableName {
+  readonly engine: string;
+  readonly comment?: string;
+  readonly sortingKey: readonly string[];
+  readonly partitionKey?: string;
+  readonly rows?: CanonicalText;
+  readonly bytes?: CanonicalText;
+  /** False for a name-only handle outside the eager scope (§4.1). */
+  readonly opened: boolean;
+  /** When this table's observations were read. Absent when none are loaded (§4.5). */
+  readonly observedAt?: string;
+  /** Absent until opened. */
+  readonly columns?: number;
+}
+
+/** What is here, from metadata alone (§4.4). */
+export interface CatalogInfo {
+  readonly tables: readonly TableSummary[];
+  readonly dictionaries: readonly DictionaryInfo[];
+  /** The same as a table, for a console. */
+  readonly text: string;
+}
+
+/** A catalog entry. Outside the eager scope it is name-only until opened. */
+export interface TableHandle<S extends Schema = DynamicSchema> {
+  readonly database: string;
+  readonly table: string;
+  readonly opened: boolean;
+  /** Reads the table's columns. The memoised promise is cleared on rejection. */
+  open(): Promise<Frame<S>>;
+}
+
+/**
+ * A table reached through the catalog. Before `open()` on a name-only handle,
+ * `c` is empty and every verb and terminal throws `E-UNOPENED`. A table
+ * described by a snapshot is always open.
+ */
+export type CatalogTable<S extends Schema = DynamicSchema> = Frame<S> & TableHandle<S>;
+
+/** Static types of a catalog, as `chdf pull` generates them. */
+export type CatalogTypes = { readonly [database: string]: { readonly [table: string]: Schema } };
+export type DynamicCatalog = { readonly [database: string]: { readonly [table: string]: DynamicSchema } };
+
+/**
+ * The offline half of a connection (§4.1, L10): the data model over a catalog
+ * snapshot. Nothing here performs I/O. Frames built from it compile, check
+ * and seal with no server; a terminal on one is `E-OFFLINE` until the frame
+ * is attached to a connection.
+ */
+export interface Catalog<C extends CatalogTypes = DynamicCatalog> {
+  /** Frozen, null-prototype namespaces: `db.<database>.<table>` is a `Frame`. Its columns are `frame.c.<col>` (L2). */
+  readonly db: {
+    readonly [D in keyof C]: { readonly [Tbl in keyof C[D]]: CatalogTable<C[D][Tbl]> };
+  };
+  readonly catalogVersion: string;
+  /** A table by name, for names that are awkward as properties. */
+  table(database: string, table: string): TableHandle;
+  /**
+   * A frame over a validated plan (L11, §12.3). Names resolve against this
+   * catalog at compile.
+   */
+  frame<S extends Schema = DynamicSchema>(plan: Plan): Frame<S>;
+  /** A view of this catalog with more roles declared. The original is unchanged. */
+  annotate(overlays: readonly RoleOverlay[]): this;
+  /** Every table and dictionary the catalog knows. No request (§4.4). */
+  info(): CatalogInfo;
+  /** The whole DSL for the installed version, as `chdf guide` prints it. */
+  guide(): string;
+}
+
+/** The data model of a `chdf pull` snapshot, with no connection and no request (§4.1). */
+export declare function catalog<C extends CatalogTypes = DynamicCatalog>(
+  snapshot: CatalogSnapshot,
+  options?: { readonly roles?: readonly RoleOverlay[] },
+): Catalog<C>;
+
+export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Catalog<C> {
+  readonly capabilities: Capabilities;
+  /**
+   * The same frame bound to this connection, for a frame built offline with
+   * `tableRef` or `catalog`. Its bindings and options are kept (§4.1).
+   */
+  attach<S extends Schema>(frame: Frame<S>): Frame<S>;
+  /** A parameterized view. These have no schema in `system.columns`, so they are declared (§4). */
+  view<S extends Schema = DynamicSchema>(
+    name: string,
+    args: { readonly [param: string]: number | bigint | string | boolean | Date | null | RowValue },
+  ): Frame<S>;
+  /** A whole statement as a frame source. Opaque (§5.5). */
+  query<S extends Schema = DynamicSchema>(statement: RawFragment): Frame<S>;
+  /** A small client-side table, bound as parameters. */
+  inline<Spec extends SchemaSpec>(
+    rows: readonly { readonly [K in keyof Spec]: unknown }[],
+    columns: Spec,
+  ): Frame<SchemaOfSpec<Spec>>;
+  /**
+   * Reads the dimension columns of the named tables, one bounded request per
+   * table, and returns a connection whose catalog includes what it found
+   * (§4.5). The original is unchanged, so namespaces stay frozen (L2).
+   */
+  observe(
+    tables: readonly TableName[],
+    options?: ExecOptions & { readonly columns?: readonly string[] },
+  ): Promise<Connection<C>>;
+  /** Prints the capability table, the reason for each fallback, and the statement that would close it. */
+  doctor(): DoctorReport;
+  disconnect(): Promise<void>;
+}
+
+/** Any connection, whatever its catalog types: what a console or a helper library accepts. */
+export type AnyConnection = Connection<any>;
+
+export declare function connect<C extends CatalogTypes = DynamicCatalog>(options: ConnectOptions): Promise<Connection<C>>;
+
+/**
+ * An offline frame (L10). With a column spec, lowerings that depend on types
+ * work offline. Without one every column is `TAny`, and an operation whose
+ * lowering needs a type is `E-TYPE` (§6.2). A terminal on it is `E-OFFLINE`
+ * until it is attached with `chdf.attach(frame)` (§4.1).
+ */
+export declare function tableRef<Spec extends SchemaSpec>(database: string, table: string, columns: Spec): Frame<SchemaOfSpec<Spec>>;
+export declare function tableRef(database: string, table: string): Frame<DynamicSchema>;
+
+// ============================================================================
+// 11. Sealing
+// ============================================================================
+
+export type SealTarget = "endpoints" | "handlers" | "views" | "direct";
+
+interface SealedEntryBase {
+  /**
+   * SHA-256 over what the server runs: the compiled SQL, the parameter names,
+   * types and flags, and the result-affecting settings. The query's identity:
+   * routes and views are named by it, so a deploy only adds hashes. A catalog
+   * change that alters the SQL or a parameter type gives a new hash (§12.2).
+   */
+  readonly hash: string;
+  /** The plan the entry was compiled from, for logs and tooling. Not an address. */
+  readonly planHash: string;
+  /** The export's name in the source. An alias for `hash`, nothing more. */
+  readonly alias: string;
+  readonly compilerVersion: string;
+  readonly parameters: readonly {
+    readonly name: ParamName;
+    /** Carries any closed domain: Enum labels are part of the type text. */
+    readonly type: TypeText;
+    readonly required: boolean;
+    readonly many?: true;
+    /**
+     * The hash of the sealed `valueCounts` or `distinctValues` query that
+     * lists this parameter's values, when the author sealed one. The values
+     * themselves never enter a manifest.
+     */
+    readonly options?: string;
+  }[];
+  /** Names and types only: no comments, key flags or observed values. */
+  readonly columns: readonly { readonly name: string; readonly type: string }[];
+  readonly cacheTtlSeconds?: number;
+}
+
+/** Shape-locked: the server holds the SQL and the client sends parameters. No SQL in the manifest. */
+export interface SealedRouteEntry extends SealedEntryBase {
+  readonly route: string;
+}
+
+/** Scope-locked only: the reader can still compose SQL over the views. */
+export interface SealedViewEntry extends SealedEntryBase {
+  readonly view: { readonly database: string; readonly name: string };
+}
+
+/** Development and intranet. The only target whose manifest carries SQL. */
+export interface SealedDirectEntry extends SealedEntryBase {
+  readonly sql: string;
+  readonly settings: readonly (readonly [name: string, value: string])[];
+}
+
+export type SealManifest =
+  | { readonly sealVersion: "0.5"; readonly target: "endpoints"; readonly queries: readonly SealedRouteEntry[] }
+  | { readonly sealVersion: "0.5"; readonly target: "handlers"; readonly queries: readonly SealedRouteEntry[] }
+  | { readonly sealVersion: "0.5"; readonly target: "views"; readonly queries: readonly SealedViewEntry[] }
+  | { readonly sealVersion: "0.5"; readonly target: "direct"; readonly queries: readonly SealedDirectEntry[] };
+
+/**
+ * Names, per sealed query and parameter, the exported frame that lists the
+ * parameter's values: a `valueCounts` or count-free `distinctValues` frame
+ * with a limit. `chdf seal` reads it beside the exported frames. A value list
+ * discloses data, so nothing is sealed for a parameter not named here (§12.2).
+ */
+export type ParameterOptions = {
+  readonly [query: string]: { readonly [parameter: string]: AnyFrame };
+};
+
+/** What `chdf seal` writes. The runtime never applies `serverArtifact`; an administrator does. */
+export interface SealOutput {
+  readonly manifest: SealManifest;
+  /** DDL, endpoint specifications or handler configuration, for the chosen target. */
+  readonly serverArtifact: string;
+  /** For example: `direct` on a public origin, or a missing server prerequisite. */
+  readonly warnings: readonly string[];
+}
+
+// ============================================================================
+// 12. Packs, local execution, fixtures
+// ============================================================================
+
+/**
+ * A pack is a module of pure functions (§5.6). It patches nothing, adds no
+ * key to a column namespace, and expands to core nodes when called, so no
+ * plan ever depends on a pack being present.
+ *
+ * Column operators are a conditional type of the column's type, so they do
+ * not resolve inside code that is generic in the schema. A generic pack works
+ * on `frame.untyped()` and states its result with `.typed<Out>()`, where
+ * `Out` is computed with the helpers below. The default `FrameFn` is that
+ * dynamic shape: `frame.untyped().pipe(fn)`.
+ *
+ *   frame.pipe(ts.ohlcv({ on: "ts", every: "5m", price: "price", size: "qty" }))
+ *   qf.executionVsMid(trades, quotes, { tolerance: "2s" })
+ */
+export type FrameFn<In extends Schema = DynamicSchema, Out extends Schema = DynamicSchema> = (frame: Frame<In>) => Frame<Out>;
+
+// ---- Schema-level type helpers for pack authors (§5.6) ----------------------
+
+/** Preserves a column's `dtype` from `S[K]`, optionally widening nullability (e.g. `first`/`last` on empty groups). */
+export type PreserveCol<S extends Schema, K extends keyof S, ForceNull extends boolean = false> =
+  ColType<S[K]["dtype"], Or<S[K]["nullable"], ForceNull>>;
+
+/** Output column type of `.sum()` on `S[K]` (`SumOf<dtype>`). */
+export type SumCol<S extends Schema, K extends keyof S, Nullable extends boolean = false> =
+  ColType<SumOf<S[K]["dtype"]>, Nullable>;
+
+/** Output column type of `.mean()` or `.wavg()` on `S[K]` (stays `TDecimal` for decimals, S13). */
+export type MeanCol<S extends Schema, K extends keyof S> =
+  ColType<MeanOf<S[K]["dtype"]>, true>;
+
+/** Output column type of a statistical kernel (`std`, `var`, `quantile`, `ewm`) on `S[K]`. */
+export type FloatCol<S extends Schema, K extends keyof S, Nullable extends boolean = true> =
+  ColType<FloatOf<S[K]["dtype"]>, Nullable>;
+
+/** Output column type of `count()` or `nunique()` (`UInt64`, non-null). */
+export type CountCol = ColType<TInt<64, false>, false>;
+
+/** The public constructors packs build on. */
+export interface Builders {
+  planOf(frame: AnyFrame): PlanNode;
+  exprOf(value: Typed): ExprNode;
+  /** A frame over `node`, with the connection, bindings and options of `like`. */
+  frame<S extends Schema>(node: PlanNode, like: AnyFrame): Frame<S>;
+  row<T extends ValidType, N extends boolean>(node: ExprNode, type: TypeSpec<T, N>): Expr<T, N>;
+  agg<T extends ValidType, N extends boolean>(node: ExprNode, type: TypeSpec<T, N>): Agg<T, N>;
+  ident(name: string): Ident;
+  fnName(name: string): FnName;
+}
+export declare const build: Builders;
+
+/**
+ * `chdf/local` (§5.7): a listed subset over a fetched table, each verb
+ * parity-tested against the server. In `agg`, only `count`, `sum`, `min`,
+ * `max` and `mean` run; anything else throws `E-UNSUPPORTED-LOCAL`.
+ */
+export interface LocalFrame<S extends Schema = DynamicSchema> {
+  filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
+  select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Pick<S, K>>>;
+  sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S>;
+  head(n?: number): Table<S>;
+  groupBy<const K extends keyof S & string>(keys: K | readonly K[]): {
+    agg<R extends AggRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<Pick<S, K> & SchemaOf<R>>>;
+  };
+  collect(): Table<S>;
+}
+export declare function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S>;
+
+/** A plan as one canonical chain of source text (§5.4). `parseSource(toSource(plan))` is `plan`. */
+export declare function toSource(plan: Plan): string;
+
+/** Parses a chain with the safe evaluator: no `eval`, and the same checks and limits as `loadPlan`. */
+export declare function parseSource(source: string, options: LoadOptions): Plan;
+
+/** Verbs, rules, and error codes with their fixes, sized for a person or a model to read in one pass. */
+export declare function guide(): string;
+
+/** Strength of the evidence behind one of chdf's own laws (§2, §14). */
+export type Evidence = "proof" | "property" | "fixture" | "review";
+
+/** One row of the project's law file. People own these rows; code and checks may be written by anyone. */
+export interface ProjectLaw {
+  readonly id: string;
+  readonly statement: string;
+  readonly evidence: Evidence;
+  /** The check that provides the evidence. */
+  readonly check: string;
+}
+
+/** One expected row: canonical text per column, so no float stands between the fixture and the check. */
+export type FixtureRow = { readonly [column: string]: CanonicalText | null };
+
+/**
+ * A fixture (§14). `expected` is pinned data reviewed by a person. Nothing
+ * computes it at run time.
+ */
+export interface Fixture<Inputs = unknown, Params = unknown> {
+  readonly name: string;
+  readonly inputs: Inputs;
+  readonly cases: readonly {
+    readonly name: string;
+    readonly params: Params;
+    readonly expected: readonly FixtureRow[];
+  }[];
+}
+
+/**
+ * A fixture with two independent implementations. Both are checked against
+ * `fixture.cases[].expected`; neither produces it.
+ */
+export interface FixtureLab<Inputs = unknown, Params = unknown> {
+  readonly fixture: Fixture<Inputs, Params>;
+  /** A second implementation in exact arithmetic. A test artifact, not shipped. */
+  reference(inputs: Inputs, params: Params): readonly FixtureRow[];
+  /** The plan under test. */
+  plan(params: Params): AnyFrame;
+}

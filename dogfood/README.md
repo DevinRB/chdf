@@ -1,0 +1,47 @@
+# Dogfood
+
+chdf is built by using it on the one dataset the project always has: its own issues, pull requests and workflow runs. Decision 0005 says why. This is how it works.
+
+```
+GitHub REST ──export.ts──▶ rows ──engine.ts──▶ embedded ClickHouse
+                                                     ▲
+queries.ts ──chdf──▶ sql() + params ─────────────────┘
+                                   │
+                              report.ts ──▶ the issue labelled `status`
+```
+
+| File | Is |
+| :-- | :-- |
+| `schema.ts` | The three tables, declared once. The frames and the DDL both come from the declaration |
+| `queries.ts` | The questions, in chdf. Add yours here |
+| `export.ts` | Issues, pull requests and runs from the REST API, as rows. Read-only |
+| `fixture.ts` | A fixed picture of a repository in mid-flight, for the tests |
+| `engine.ts` | ClickHouse in the test process. Also what the engine tests in `test/` use |
+| `coverage.ts` | Asks the library about every member the contracts specify: built, specified, or missing |
+| `report.ts` | Runs the questions and renders the status issue |
+| `golden/` | What each question sent and what came back on the fixture, and the built surface. Rewritten only by `npm run golden` |
+
+## The ladder
+
+A question is on one of four rungs. Nobody promotes a question: it climbs when the library can carry it.
+
+| Rung | Means | Shown by |
+| :-- | :-- | :-- |
+| 1 written | It type-checks against the contracts. Building it refuses with `E-CAPABILITY`, and the report says what it waits for | `golden/<id>.sql` holds two comment lines |
+| 2 compiles | `sql()` returns | The SQL and its parameters are pinned |
+| 3 answers | The SQL runs on the engine | The answer on the fixture is pinned |
+| 4 native | `collect()` over chdf's own transport | Arrives with issue D1 |
+
+A question that compiles and that the engine refuses is a bug in the compiler, and the tests fail on it.
+
+## Adding a question
+
+Write it in `queries.ts` against the contracts, whether or not the verbs exist yet. `npm run golden` pins it. If it lands on rung 1, it has just become the acceptance test for whatever it waits for. If writing it was awkward, file a `kind:friction` issue: that is the point of the exercise.
+
+To show its answer in the status issue, add a `section(...)` line to `render` in `report.ts`.
+
+## Reading a pull request
+
+- `golden/surface.txt` changed: the pull request built (or broke) those members.
+- `golden/<id>.sql` changed in its SQL only: the compiler emits something different for the same question. The answer below it must not have moved.
+- `golden/<id>.sql` changed in its answer: a lowering changed meaning. That needs a reason in the pull request, and usually a decision record.

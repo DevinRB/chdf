@@ -1,0 +1,1196 @@
+# `chdf` — Architecture & Specification
+
+*A typed, self-describing analytical workspace over ClickHouse, for JavaScript and TypeScript.*
+
+**Status:** v0.5, the implementation baseline, adopted 2026-11-25 (decision 0001). It is amended only by decision records in `decisions/`, and each amendment is marked where it applies. It incorporates the review of Draft v0.4 (`docs/history/v0.4-review.md`).
+
+**Lineage:** Quarry v0, then chframe v0.1 to v0.5. The project was renamed chdf when its repository was created (decision 0002); earlier documents keep the old name. Appendix A lists what changed across versions. Appendix B lists changes to the contracts.
+
+**Companions:** `spec/contracts.ts` holds the types this document describes, and `spec/contracts.test-d.ts` checks them against the examples here. Both compile under `--strict` on TypeScript 5.0 through 7.0. The plan is the repository's issues and milestones; `docs/history/implementation-plan.md` is where it started.
+
+**Names:** the project, its package and its command-line tool are all `chdf` (decision 0002). It is also the conventional name of a connection in code and in a console.
+
+**Ideas taken from Bend 2** are listed in Appendix C.
+
+**Server baseline:** the oldest upstream-supported ClickHouse LTS (26.3 at the time of writing, with 26.8 the newer LTS). Anything newer than the baseline has a probe and a fallback (§9.1).
+
+**Conventions.** MUST, SHOULD and MAY are normative. Three markers classify statements:
+- **[LAW]** a property with a test. Violating it is a bug whatever else is gained.
+- **[HYP]** a number or mechanism that is a target until the named milestone measures it.
+- **[OPEN]** undecided, listed in §16.
+
+---
+
+## 1. Intent
+
+chdf turns a ClickHouse database into a typed, self-describing analytical workspace for JavaScript and TypeScript. It reads the catalog that already exists and builds a **data model** from it: tables, columns, types, keys, comments, the values a column can hold and the role each column plays. An editor, a console, a page's controls and an agent then work from the same facts, and nobody types the schema a second time. An analysis is one fluent chain that compiles to one ClickHouse `SELECT` and returns exact columnar data, together with a statement of how far the result can be trusted.
+
+**Five commitments.** Each is held to account by a named part of this document.
+
+| Commitment | What it means here | Held to account by |
+| :-- | :-- | :-- |
+| **Ergonomic** | One chain per question. Names, labels and parameter types come from the data model, so they complete instead of being recalled. An error names the verb that caused it and suggests the fix. | I1, L1, L2; §4.4, §5, §13; the TypeScript and Completion suites |
+| **Performant** | One `SELECT` per chain, with the work done by the server. Only referenced columns are read, every scan runs under a bound, and with the Arrow codec results arrive as typed arrays that are viewed, not copied. Every extra request is one the user asked for. Budgets are measured, not asserted. | I4–I6, L13; §3.2, §9–§11; the M0 measurements |
+| **Auto-populated data model** | Types, value lists, dimensions, measures and clocks are derived from the catalog by stated rules. What the schema cannot say is annotated once. Every inferred or observed fact says how far it can be trusted. | I1, L12, L14; §4, §8; the Discovery suite |
+| **Analytics** | Grouping, resampling, rolling and cumulative windows, as-of joins and composable reductions, with exact numerics end to end and one stated meaning per operation. | I2, I3, L3–L7; §5–§7; the Semantics and Differential suites |
+| **Systemized insight** | An analysis is an artifact, not a session: a plan with a stable hash that reads as source, checks offline in CI, has a cost estimate, travels as a link and seals into a parameterised endpoint. Every result carries its completeness, exactness, order, as-of instant and a ledger of what was assumed. | I2, I3, L6, L11, L15; §3.1, §8.3, §12.2, §13; the law suite |
+
+**Users**
+- An analyst exploring data in a console or REPL.
+- An application developer embedding queries in a single-page app.
+- A publisher shipping a public static page backed by ClickHouse.
+- An automated or AI agent composing verified analytical pipelines under explicit laws and cost bounds.
+
+**Intents**
+
+| | Intent | Meaning |
+| :-- | :-- | :-- |
+| I1 | Discoverable | The schema is the interface. Tables, columns, types, comments, keys and known values complete in an editor and a console and fill a page's controls, without running code that has side effects (§4). |
+| I2 | No silent wrong answers | Every place a result could differ from what the user expects is a compile error, an explicit option, or a flag on the result. |
+| I3 | One plan, one meaning | A chain means what its verbs say, in order. Optimisation, codec, cache and server profile never change the result. |
+| I4 | Honest about the wire | Only what a browser can actually do, probed instead of assumed. |
+| I5 | Safe on shared clusters | Bounded cost by default; least authority and minimal data disclosure in public deployments. |
+| I6 | Small trusted core | Everything else is optional and built on the public contract. |
+
+These restate Quarry v0's design principles, which v0.2 had dropped and v0.3 restored. The commitments are what the intents are for; the intents are how the commitments are kept.
+
+**Schema first.** I1 comes first on purpose. A person new to a database should reach a correct first query quickly, and most early mistakes are about the data: a misspelt label, the wrong column, a filter that misses the sorting key. §4 puts what the data model knows where those mistakes are made, and L14 says how far each piece can be trusted.
+
+**Vocabulary.** Verb and reduction names follow the dataframe conventions analysts already use, so a chain reads the way the question was asked. Where a familiar idiom conflicts with exact results or with what the server does, chdf keeps exactness and states the difference (§7).
+
+**Non-goals for 1.0**
+- Compatibility with another dataframe library. The vocabulary is borrowed and the semantics are chdf's (§7): there is no index, no in-place mutation and no implicit row order.
+- Writes or DDL. `chdf seal` emits DDL files for an administrator to apply; the runtime never executes them.
+- A full client-side SQL engine, or semantic parity with any engine other than ClickHouse.
+- Replacing SQL. The escape hatch (§5.5) is a first-class feature.
+- Domain research libraries in core.
+- A compiler in any language other than TypeScript.
+
+---
+
+## 2. Laws
+
+Each test is labelled with the strength of its evidence (§14): *property* means checked over generated inputs, *fixture* over pinned cases. No law rests on review alone.
+
+| | Law | Evidence and test |
+| :-- | :-- | :-- |
+| L1 | **Explicit execution.** A `Frame` is not thenable. Only named terminals perform I/O. | *Fixture.* `await frame` yields the frame with zero requests. A table with a `then` column works. |
+| L2 | **Pure namespaces.** Catalog and column namespaces are frozen, null-prototype objects holding own data properties only. No verb, accessor or pack name shares a namespace with column names. | *Fixture.* Side-effect-free evaluation of every completion path in Chrome, Firefox and Node. A table with columns `constructor`, `__proto__`, `then`, `ts`, `c`, `filter`, `http.route`, `2024`, which also survives a plan round trip through JSON. |
+| L3 | **Verb order is meaning.** A chain's result equals applying its verbs in order to the logical table. Compiler rewrites are result-preserving. | *Property.* Optimised against unoptimised SQL on generated plans and on every fixture. |
+| L4 | **Codec transparency.** The same plan yields equal `Table` values under every codec. Two tables are equal when their columns agree in name, order and type text, their row counts agree, and every cell agrees through `get`, with floats compared exactly and NaN equal to NaN. Storage kinds and `transport` may differ. | *Property.* Generated results and every fixture, across codecs. |
+| L5 | **Lossless numerics.** No value passes through an IEEE double unless its type is a float. | *Fixture.* Boundary values for each type in §6.3 on each codec. |
+| L6 | **Completeness is reported.** Every `Table` carries `meta.complete`, which is `true` only if the server could not have truncated silently. | *Fixture.* Profile matrix with each overflow mode set to `break`. |
+| L7 | **Order-dependent operations need a total order** (§8.4), or they do not compile. | *Fixture.* Compile-error cases. |
+| L8 | **Parameters, never splices.** Values reach the server as bound parameters. Identifiers come from the catalog or pass the identifier grammar and are quoted. Raw SQL exists only in marked nodes. | *Property.* Injection fuzz over values, identifiers and parameter type strings; round trip of the parameter encoder. |
+| L9 | **Setting independence.** Result semantics do not depend on session settings the client cannot control. | *Fixture.* Every fixture re-run under each profile in §14. |
+| L10 | **Pure builders, offline compile.** Everything that does not return a Promise is pure: no network, clock, randomness or storage (§3.4). `tableRef` plus `.sql()` and `.toIR()` need nothing else. | *Fixture.* Suite runs with `fetch`, `Date.now`, `Math.random`, timers and storage removed. |
+| L11 | **Authority is explicit.** A plan that arrives from outside the running program is data: validated, never auto-executed, and stripped of raw-SQL nodes in safe mode. | *Fixture.* Malicious permalinks: forged types, a forged hash, unknown function names, raw SQL. |
+| L12 | **Roles are closed under the algebra.** Every verb defines the roles of its output. A role a verb cannot preserve is dropped and reported. | *Property.* Every verb over generated role sets. |
+| L13 | **Bounded.** Compiling is a fixed sequence of passes with no fixpoint loop. Every plan construct that iterates carries an explicit bound, and `loadPlan` rejects a plan over a node or depth limit. | *Property.* Compile time grows linearly on generated plans. *Fixture.* Oversized plans. |
+| L14 | **Known values are checked; discovered values are labelled.** A literal or bound value outside a closed domain does not compile. Every value list and summary carries its standing, its completeness, when it was read and as whom. Nothing observed ever rejects a query, or enters a plan, a result schema or a manifest. | *Property.* Generated domains and literals: closed rejects, declared and observed advise. *Fixture.* A stale snapshot; a list cut by the row bound; two identities under a row policy. |
+| L15 | **Compiling is a function.** The output of `sql()` is determined by the plan, the catalog facts the plan touches, the bindings, the capability set, the codec, `now` and the compiler version, and by nothing else: not construction order, object identity, locale, time zone or clock. Equal inputs give byte-identical `sql`, `wireSql`, `params` and `settings`. | *Property.* Generated plans built by different construction paths and compiled in separate processes. *Fixture.* Golden SQL. |
+
+---
+
+## 3. Architecture
+
+### 3.1 Three artifacts
+
+| Artifact | What it is | Portable to |
+| :-- | :-- | :-- |
+| `Plan` | Versioned JSON over a closed set of nodes. Used for editing, permalinks and sealing. | chdf implementations |
+| `CompiledQuery` | `{ sql, wireSql, codec, params, unbound, relative, settings, schema?, opaque, map, checks, ledger, asOf?, planHash, irVersion, compilerVersion }`. `params` are `{ name, type, value }` with `value` in canonical text; wire escaping happens in the transport. A relative time left unresolved names the type to bind it as. | Any ClickHouse client, including chDB in Python |
+| `Table` | Immutable columnar result plus `meta` (§13). | The page |
+
+`CompiledQuery` is the interchange format for *running* a query elsewhere. `Plan` is not: a second compiler in another language would drift.
+
+**Canonical `Plan` form.** UTF-8 JSON with an `irVersion` field. An unknown node or a newer major `irVersion` is rejected with `E-IR`. Eight rules govern it:
+
+1. **Structure only.** Output schemas, expression types, derived roles and hashes are computed from the plan and the catalog. They are never stored in a plan and never trusted from one (L11). What an author *declares* is structure, and is stored (below).
+2. **Order lives in arrays.** Projections, group keys, measures and sort keys are arrays of `[name, expr]` pairs. Objects hold unordered maps only, with keys sorted. JavaScript enumerates integer-like keys first, so a column named `2024` would otherwise move.
+3. **Exact values are tagged strings:** 64-bit integers, decimals, timestamps, NaN and the infinities. `JSON.stringify` throws on a `bigint` and turns NaN into `null`.
+4. **One spelling per value.** Durations normalise to one form, so `"5m"`, `[5, "minute"]` and `"300s"` hash alike.
+5. **No generated identifiers.** Node identity is structural, so the same chain built twice hashes the same.
+6. **No lowering decisions.** Clause placement, sentinel injection, codec wrappers and `FINAL` resolution belong to the compiler.
+7. **Core nodes only.** Sugar verbs (`last`, `valueCounts`, `distinctValues`, `nanToNull`, `agg`) and packs (§5.6) expand when called, before a plan exists. Core includes a `lambda` expression, so an iterative solver expands to `arrayFold`.
+8. **Every string that reaches SQL text is classified:** identifier (quoted), function name (checked against the server's list, or an allow-list in safe mode), or type string (checked against the type grammar). Everything else is a bound value (L8).
+
+**What a plan holds, and what it leaves out.** A plan holds everything that can change a result, a verdict or an error, and nothing else.
+- *In the plan:* verbs, expressions, and the three declarations the compiler acts on. A stated type (`.as(type)`) is an `as` node, stated roles (`withRoles`) an `annotate` node, and stated laws (`expect`) an `expect` node. A declaration is about the frame at the point where it is made, so each is a node and none is a field of the plan. Every consumer must meet the laws a plan carries before compiling (§8.3).
+- *Beside the plan:* bindings (`bind`) and execution options (the TTL of `cached`, budgets, the codec). They travel with a frame, a sealed entry or a cache key (§11.2). `quantize` is in the plan because it changes which rows a relative time selects.
+- *Nowhere at run time:* static-only assertions. `typed<S>()`, `untyped()` and the type arguments of `connect`, `catalog`, `view` and `query` exist for the TypeScript checker and are erased. They cannot change a query, so they are not ledger entries (§5.6, §17).
+- *Never stored:* anything derived (rule 1).
+
+The same plan therefore compiles the same wherever it is loaded, which is what I3 asks.
+
+**`planHash`** is a Merkle hash. Each node's hash is computed from its own canonical fields and its children's hashes, and is kept on the node in memory. Three things follow:
+- Adding a verb costs one hash, not a re-serialisation of the chain.
+- Equal subplans are recognised by hash, so a subplan used twice is typed once and emitted once.
+- Derived schemas, roles and SQL fragments are memoised per node.
+
+The hash is computed locally, never read from a received plan, and is not a cache key by itself (§11.2). Three properties are fixed here, because `sql()` returns it and two implementations must agree:
+- It is **synchronous**. `sql()` may not await (L10), which rules out the browser's built-in digest.
+- It is **128 bits over each node's canonical bytes**, by a function fixed per IR version. The choice of function is **[HYP M0]**.
+- It is a **fingerprint, not proof of equality**. Where a wrong match would change a result, in merging two subplans and in a cache lookup, the canonical forms are compared as well (I2).
+
+`seal` addresses a query by a SHA-256 of what the server runs (§12.2).
+
+**Determinism (L15).** A compiled query is a function of the plan, the catalog facts the plan touches, the bindings, the capability set, the codec, `now` and the compiler version. The same inputs produce byte-identical SQL. The catalog is one of them: the same plan over a column of a different type is a different query, which is why a cache key carries `catalogVersion` and a sealed hash covers the SQL (§11.2, §12.2).
+
+### 3.2 Packages
+
+One package, `chdf`, with one entry point per row (decision 0003). An entry point is imported and tree-shaken on its own, so each has its own budget. Budgets are targets re-set from measurement at the milestone that first builds the entry point. A miss forces an explicit scope or split decision (for example, moving `parseSource`/`toSource` out of the core entry point into one of their own if core exceeds its target at M1).
+
+| Tier | Entry point | Contents | Budget (gzip) |
+| :-- | :-- | :-- | :-- |
+| Core | `chdf` | Builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, fallback codec. No dependencies. | 22–30 KB **[HYP M1]** |
+| Core | `chdf/arrow` | ArrowStream framing, Flechette decode, lazy LZ4/ZSTD plug-ins. Flechette alone is about 14 KB. | 18 KB **[HYP M0]** |
+| Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | 2–4 KB **[HYP]** |
+| Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
+| Next | `chdf/console` | Custom element, safe evaluator, grid, and filter controls drawn from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
+| Next | `chdf/sealed`, the `chdf` command | Compiler-free runtime; the command-line tool. | 8 KB **[HYP M4]** |
+| Next | `chdf/packs/qf`, `otel` | Quantitative finance (including symbolic differentiation and root solver) and OpenTelemetry packs. | |
+| Next | `chdf/local` | A listed subset of verbs over a fetched `Table` (§5.7). | |
+| Deferred | `macro`, `geo`, `graph`, `sim`, DuckDB-WASM, rollup routing | Not on the 1.0 path. | |
+
+**The `chdf` command**
+
+| Command | Does |
+| :-- | :-- |
+| `chdf pull` | Writes a catalog snapshot and its types (§4.6). `--profile` adds observed values for dimension columns (§4.5). |
+| `chdf info [table]` | Prints what `info()` returns: the tables of a database, or one table's columns with their types, roles, domains and comments (§4.4). Reads metadata only. |
+| `chdf describe <table>` | Prints `describe()` for a table: one bounded read (§4.5). |
+| `chdf check` | Compiles every exported frame offline. Fails on errors; prints advisories and the ledger (§8.3). `--run` executes the run-time checks against a server. |
+| `chdf seal` | Emits a manifest and server artifacts (§12.2). |
+| `chdf doctor` | Prints the capability table for a connection (§9.1). |
+| `chdf guide` | Prints the whole DSL for the installed version: verbs, rules, and error codes with their fixes. Sized for a person or a model to read in one pass **[HYP M4]**. `chdf.guide()` returns the same text in a console. |
+
+**The name on npm.** The package and its binary are both `chdf`, so `npx chdf <command>` runs the tool without installing it.
+
+### 3.3 Runtimes
+
+| Runtime | Supported | Notes |
+| :-- | :-- | :-- |
+| A page that ships chdf, and its DevTools console | Yes | CORS applies. Completion relies on side-effect-free evaluation. |
+| Node 22+, Deno, Bun (scripts and REPL) | Yes | No CORS, no OPFS. Node 20 left support in April 2026. |
+| The console of an arbitrary third-party page | No | That page's content security policy may forbid loading a module. |
+
+The static types need TypeScript 5.0 or later, which `const` type parameters set as the floor. JavaScript callers need no compiler.
+
+### 3.4 Effects
+
+Everything is pure except this list (L10).
+
+| Effect | Performed by | Controlled by |
+| :-- | :-- | :-- |
+| Network | `connect`, `open`, `observe`, `schema`, `estimate`, `explain`, `values`, `describe` and the terminals | Each returns a Promise and goes through `Transport`, which `mock` replaces |
+| Clock | Resolving relative times at execution | `sql({ now })` takes the instant as an argument, and without it relative times stay unresolved. A terminal reads the clock once and reports `meta.asOf` |
+| Storage | The persistent cache | Off unless enabled (§11.2) |
+| Output | `show`, `doctor`, `guide` | Each also returns what it prints |
+| Threads and timers | Decompression workers; progress polling | §9.6, §9.7 |
+
+### 3.5 Trusted base
+
+What the laws rest on, stated once.
+- **The kernel.** Plan validation, the type table, the SQL printer with its quoting and parameter encoding, and the transport projection. It is kept small, and every query passes through it.
+- **The rest is untrusted.** Sugar verbs and packs expand into core nodes before a plan exists, and rewrites transform a plan. The kernel validates every plan it is given and validates it again after the rewrite pass (§10).
+- **The server,** behaving as the conformance suite observed on the tested versions (§14).
+- **The Arrow decoder and the JavaScript runtime.**
+- **Declarations.** Annotated roles and everything else in the ledger (§8.3).
+
+Outside every law: bit-identical floats, server defects, and what happens inside an opaque node.
+
+---
+
+## 4. Catalog and discovery
+
+The catalog is what a user meets first and what chdf leans on most (I1). Before any query is written it answers three questions: what is here, what does each column mean, and what values can it hold. Those answers feed the editor, the checker and the page (§4.4). Together with the roles of §8 they are the **data model**: populated from the server by the rules of §8.5, completed by annotation where the schema is silent, and read through `info()`.
+
+### 4.1 Scope and introspection
+
+**Scope.** `connect({ databases })` sets the eager scope: tables in it get their columns at connect. Without it the eager scope is every non-system database visible to the identity, up to a size budget **[HYP M0]**.
+
+Tables outside the eager scope are name-only handles. `await table.open()` reads that table's columns and returns the full frame. Until then the handle's `c` is empty and its verbs throw `E-UNOPENED`. A table described by a `chdf pull` snapshot is always open. The memoised promise is cleared on rejection, so one network failure does not poison later calls.
+
+**Introspection.** One batched metadata request reads the eager scope. All of it is metadata: none of it scans data.
+
+| Read | From | Used for |
+| :-- | :-- | :-- |
+| Tables: engine, sorting, primary, partition and sampling keys, comment, row and byte totals | `system.tables` | `info()`, the advisor, cost hints |
+| Columns: type, comment, default kind, key flags, compressed size, statistics types | `system.columns` | Types, hover text, domains, cost hints |
+| Constraints: `CHECK` and `ASSUME` expressions | `system.constraints`, where the server has it **[HYP M0]** | Declared domains (§4.2) |
+| Dictionaries: keys, attributes, element count, comment | `system.dictionaries` | Labels (§4.3) |
+
+Skipping indices and projections are read on demand by the advisor.
+
+**Namespaces (L2).** `chdf.db.<database>.<table>`. Names that are not identifiers are reached as `frame.c["http.route"]` or `frame.col("http.route")`.
+
+**Offline.** `catalog(snapshot)` builds the same namespaces from a `chdf pull` snapshot, with no connection and no request (L10). Frames built from it, or from `tableRef`, compile, check and seal offline, and a terminal on one is `E-OFFLINE`. `chdf.attach(frame)` binds such a frame to a live connection, and `chdf.frame(plan)` does the same for a validated plan (§12.3). One module of frames can therefore be checked in CI, sealed at build time and run in an app. A `Connection` is a `Catalog` with a transport.
+
+### 4.2 Domains
+
+A column's **domain** is what is known about the values it can hold. It has up to two parts, a list of values and a range, and each part has a **standing** that says how far to trust it.
+
+| Standing | Source | A literal outside it | In TypeScript |
+| :-- | :-- | :-- | :-- |
+| closed | The type: `Enum8`/`Enum16` labels, `Bool` | `E-VALUE` at compile, with the nearest label suggested (S25) | A closed union |
+| declared | A recognised `CHECK` constraint; a list a person annotates (§4.3) | Advisory `A-VALUE-OUTSIDE` | A union that suggests (`TStr<Hint>`) |
+| observed | Read from the data (§4.5) | Advisory `A-VALUE-OUTSIDE`, only if the list was complete when read | A union that suggests (`TStr<Hint>`) |
+| open | Nothing beyond the type | — | The base type |
+
+**Only a type closes a domain.** A `CHECK` constraint is verified on insert and not against rows stored before it was added. An `ASSUME` constraint is not enforced at all, so chdf shows it and never relies on it. An observed list is a fact about one read. None of these may reject a query.
+
+**The closed check is chdf's job.** The server validates an Enum literal in a comparison only under `validate_enum_literals_in_operators`, which is off by default. chdf checks at build time, and turns the setting on when it is changeable.
+
+**Constraints are recognised, not parsed.** Four shapes become a declared domain: `col IN (literals)`, a comparison of a column with a literal, `col BETWEEN a AND b`, and an `AND` of those. Any other expression is kept as text and shown by `info()` **[OPEN O-21]**.
+
+**Types and observed values stay apart.** A server type never carries observed values, and neither does a plan, a result schema or a manifest (L14). The *static* type of a string column may carry suggestions: `TStr<"NYSE" | "ARCA">` completes those two values and accepts any string. `TEnum` is always closed.
+
+**Semi-structured keys.** For `Map` and `JSON` columns the observed part is a list of keys or paths, read the same way and with the same standing.
+
+### 4.3 Dimensions
+
+A **dimension** is a column people filter and group by. It is a role (§8), so it follows a column through a chain.
+
+Inferred, in this order:
+1. The type is an `Enum`, a `Bool` or a `LowCardinality(...)`, which is the table author's own statement that values repeat.
+2. A loaded observation found at most 1 000 distinct values **[HYP M3]**.
+
+Annotated, for what a schema cannot say:
+- that a column is, or is not, a dimension;
+- a declared list of values;
+- where labels come from when the stored value is a code: a dictionary and one of its attributes.
+
+ClickHouse has no foreign keys, so the link from a code column to its dictionary is always an annotation. How the lookup is written in a plan is **[OPEN O-20]**.
+
+```ts
+const annotated = chdf.annotate([{
+  database: "market",
+  table: "trades",
+  roles: {
+    dimensions: [
+      ["venue_id", { labels: { dictionary: "ref.venues", attribute: "name" } }],
+      ["status", { values: ["new", "filled", "cancelled"] }],
+    ],
+  },
+}]);
+```
+
+When `frame.withRoles({ dimensions: [...] })` declares inline string `values` on a `TStr` column in TypeScript (`as const` or tuple literal), the returned `Frame` statically narrows that column's hint union (`TStr<"new" | "filled" | "cancelled">`), enabling editor completion and `.is.<label>` immediately on offline frames. A dimension annotation changes no query result, so it is never a ledger entry (§8.3).
+
+### 4.4 Where the catalog shows up
+
+**In the editor.** `chdf pull` writes the catalog's types. Every table and column name completes. A closed domain is a union the compiler enforces; a declared or observed list is a union that suggests. A column's hover text is its server type, comment, roles, key flags and domain.
+
+**In a console.** Column namespaces are plain frozen objects (L2), so completion needs no types. `r.side.is.` lists the labels of a closed domain and of any loaded list.
+
+**In code.** Six calls, in order of cost.
+
+| Call | Returns | Cost |
+| :-- | :-- | :-- |
+| `chdf.info()` | Every table with its engine, keys, row and byte totals and comment, and every dictionary | none |
+| `frame.info()` | One entry per column: type, roles, domain, comment, key flags, and the catalog column it came from | none |
+| `frame.distinctValues(column, options)` | A frame with one row per distinct value (`value`), ordered by value: no counts computed or disclosed | none: it is a verb |
+| `frame.valueCounts(column, options)` | A frame with one row per value and its count (`value`, `count`), most frequent first | none: it is a verb |
+| `frame.values(column, options)` | What a control needs: each value with optional label and count (`counts: true` by default, `false` to omit counts), and whether the list is complete | one bounded request |
+| `frame.describe(options)` | Per column: NULLs, NaNs, distinct count, minimum, maximum and the most frequent values | one bounded request |
+
+`info()` works on any frame. A column that passes through a chain unchanged keeps its domain, comment and origin (§8.1). A computed column has the domain of its type.
+
+**Autofill is a plan.** `valueCounts` expands to a grouping, a count and a sort; `distinctValues` expands to a grouping (or `DISTINCT`) and a sort with no count column. A value list is therefore compiled, estimated, cached, sealed and bound by row policies like any other query. On a filtered frame it lists the values that remain, which is what a dependent control needs.
+
+```ts
+const day = trades.filter((r) => r.symbol.eq("SPY")).last("1d");
+const venues = await day.values("venue", { limit: 50 }); // venues that traded SPY today
+const publicSymbols = await trades.values("symbol", { search: "AA", counts: false }); // typeahead without volume disclosure
+venues.complete; // true | false | "unknown" (L6)
+```
+
+**In forms.** A parameter written without a type takes the type and the domain of the column it is compared with (S25), including inside `between` and `inRange`, so a query never repeats what the schema says. A control that may be left blank uses `param.optional(name)`: when it is omitted, the criterion that mentions it is removed (S26).
+
+```ts
+const q = trades.filter((r) => [
+  r.side.eq(param("side")),
+  r.venue.isIn(param.optional("venues")),
+  r.ts.inRange(param("from"), param("to")),
+]);
+q.sql().unbound;
+// side:   Enum8('BUY' = 1, 'SELL' = 2); required: true; closed list: BUY, SELL
+// venues: Array(String); required: false; many: true; compared with market.trades.venue
+// from:   DateTime64(3, 'UTC'); required: true; compared with market.trades.ts
+// to:     DateTime64(3, 'UTC'); required: true; compared with market.trades.ts
+```
+
+That is enough for a page to draw each control with no code about the data: a closed list becomes a select, a dimension a typeahead backed by `values()` or `distinctValues()`, a time column a range picker. `chdf/console` does this. Core reports the facts and draws nothing.
+
+### 4.5 Cost, freshness and identity
+
+Discovery reads data on a shared cluster, so it is bounded and labelled (I2, I5, L14).
+- **Free first.** Closed and declared domains come from metadata. A range on a base table is asked for as `min`, `max` and `count` with no filter and no grouping, the form the server can answer from column statistics where they exist **[HYP M3]**.
+- **Bounded reads.** `values`, `describe` and `observe` read at most `budget.discoveryRows` rows, 10 million by default **[HYP M3]**, through a row-limited subquery, which needs no settings privilege **[HYP M0]**. A read that stops at the bound returns `complete: false`. It does not throw: a partial list that says so is useful, and a silent one is not.
+- **A bounded read is biased.** The rows are whichever the server reaches first **[OPEN O-22]**. For a list that is complete for a period, narrow the frame first: `frame.last("7d").values("symbol")`. `scan: "full"` reads everything under the ordinary cost guard (§11.1).
+- **Approximations are flagged.** `describe` counts distinct values approximately and says so. `exact: true` asks for exact counts (S11).
+- **Every observed answer is stamped** with its standing, its completeness, the time it was read and the identity that read it. Row policies make a value list true for that identity only, so two identities never share one (§11.2).
+- **Loading observations is explicit by default.** `await chdf.observe([tables])` reads the dimension columns of the named tables, one bounded request per table, and returns a connection whose catalog includes what it found. `chdf pull --profile` does the same at build time and writes the result into the snapshot, so a page pays nothing at load.
+- **`connect({ observe: "auto" })` loads them without being asked.** The same read runs inside `connect()` for tables in the eager scope and inside `open()` for the rest, so namespaces are still built once (L2). It covers at most `budget.discoveryTables` tables in catalog order, 20 by default **[HYP M3]**, and skips any table a snapshot already profiled. It never fails the connection: a table it could not read is left unobserved, and `info()` shows which tables have observations. It suits a console or an intranet tool. A public page should ship a profiled snapshot instead, because every visitor would trigger the reads. Under the `endpoint` transport, which runs sealed queries only, it has no effect.
+- **Staleness.** Observations do not enter `catalogVersion`, so a new value changes no plan hash and no cache key. A closed domain can go stale too: when a label is missing from a snapshot, `E-VALUE` names the snapshot's date, and a result whose Enum type differs from the catalog's sets `meta.schemaDrift` (§6.2).
+
+### 4.6 Views, versions and `chdf pull`
+
+**Parameterized views** have no schema in `system.columns`. They are declared: `chdf.view("name", { params })`, with the schema taken from `DESCRIBE` using sample parameter values, or from a `seal` manifest.
+
+**`catalogVersion`** (`schemaHash` in v0.2) is a hash of the visible `(database, table, column, type)` tuples. Enum labels are part of a type, so a new label changes it. It is part of every cache key.
+
+**`chdf pull`** writes a catalog snapshot and `.d.ts`. `catalog(snapshot)` loads the snapshot offline (§4.1). `--profile` adds observations. A snapshot built for a public page omits observations and comments unless allow-listed (§12.2). Two costs are gated: type-check time on a large catalog, and the size of a suggestion union, 200 values **[HYP M1]**.
+
+---
+
+## 5. Language
+
+### 5.1 Frames and column references
+
+A `Frame` is an immutable plan node plus its schema. Its connection, if any, lives in a module-private `WeakMap`.
+
+**Zero-allocation namespace reuse.** Schema-preserving verbs (`filter`, `sortBy`, `limit`, `last`, `distinct`, `cached`, `bind`, `expect`) reuse their input frame's frozen `c` object directly rather than re-allocating column expressions on every step. A verb that adds, drops, renames, re-types or narrows a hint union builds one new frozen namespace (L2) and allocates only the expressions of the columns it changes: every other column expression is shared with the input frame, which is sound because a reference carries no lineage (below) **[HYP M0]**.
+
+**Column references resolve by name in the frame where they are used.** `trades.c.price` is a reference to "the column called `price`", with a type hint. Using it in a later frame is valid if that frame has a compatible `price`; otherwise `E-NAME` with suggestions. References carry no lineage: roles, domains and origins are derived from the plan, verb by verb (§8.1).
+
+Callback records are the frame's `c` at that point in the chain, so they are always schema-correct. They are the recommended form after any verb that changes the schema. In joins the callback receives `(l, r)`. References taken from `l` and `r` carry their side.
+
+Accessors hang off *expressions*, never off namespaces: `.is`, `.values`, `.str`, `.bytes`, `.dt`, `.arr`.
+
+```ts
+import { connect, tableRef } from "chdf";
+import * as ts from "chdf/packs/ts";
+
+const chdf = await connect({ url, auth });
+const trades = chdf.db.market.trades; // or tableRef("market", "trades", schema), offline
+
+const bars = trades
+  .filter((r) => [
+    r.symbol.eq("SPY"),
+    r.side.is.BUY,
+    r.ts.inRange("2026-10-05T14:30:00Z", "2026-10-05T14:40:00Z"),
+  ])
+  .resample("5m", { on: "ts", by: ["symbol"], tz: "UTC" })
+  .agg((r) => ({ volume: r.qty.sum(), vwap: r.price.wavg(r.qty) }))
+  .sortBy("symbol", "ts");
+
+bars.sql(); // synchronous CompiledQuery, no network
+const tb = await bars.head(20); // compiles LIMIT 21 to detect truncation
+```
+
+### 5.2 Verbs and terminals
+
+Each verb is specified by four things: output schema, effect on row order, effect on roles (§8), and effect on SQL staging (§10).
+
+| Verb | Schema | Order | Notes |
+| :-- | :-- | :-- | :-- |
+| `filter` | same | kept | Variadic predicates are ANDed. |
+| `select`, `drop`, `rename` | subset / renamed | kept | |
+| `assign` | adds or replaces | kept | Replacing a column removes that column's role. |
+| `sortBy` | same | total if keys are unique | S2 |
+| `limit` | same | kept | On an unordered frame the result is arbitrary and flagged. The terminal `head(n)` is `limit(n)` with a truncation probe (§9.5). |
+| `last` | same | kept | Sugar for a filter on the event-time column against a relative time (§11.3). |
+| `distinct` | same | none | |
+| `distinctValues` | `value` | total by `value` | One row per distinct value of a column, without counts. NULL is a value unless `dropNull` (S5). §4.4, §12.2 |
+| `valueCounts` | `value`, `count` | total: count, then value | pandas' `value_counts`: one row per value of a column with its row count. Expands to `groupBy`, `count` and `sortBy`. NULL is a value (S5). §4.4 |
+| `nanToNull` | float columns become nullable | kept | Converts NaN to NULL in every float column: pandas-style missing values in one call (S3). |
+| `groupBy().agg()` | keys + reductions | none | S4, S5 |
+| `agg` | reductions | one row | The whole frame as one group: `groupBy` with no keys (S4). |
+| `resample().agg()` | bucket + keys + reductions | none | S16 |
+| `join`, `asofJoin` | merged | none | S6–S9, S20 |
+| `union` | same | none | Schemas must match by name and type. |
+| `latestBy` | same | none | S10 |
+| `pipe(fn)` | whatever `fn` returns | — | The extension point (§5.6). |
+| `untyped`, `typed` | dynamic / as stated | kept | Switch the static schema off and on, for generic code. No effect on the plan. |
+
+**Declarations** (plan nodes, §3.1): `expect` (§8.3), `withRoles` (§4.3, §8), and `.as(type)` on an expression (§5.5).
+
+**Execution options** (beside the plan, §3.1): `cached`, `bind`.
+
+**Terminals:** `collect()`, `head(n)`, `scalar()`, `stream()`, `show(n)`, `toArrow()`.
+
+**Inspection, no network:** `sql()`, `toIR()`, `advise()`, `checkCausal()`, `roles()`, `ledger()`, `info()` (§4.4).
+
+**Inspection, one metadata request:** `schema()`, `estimate()`, `explain()` (the server's `EXPLAIN`).
+
+**Discovery, one bounded request:** `values()`, `describe()` (§4.4, §4.5). pandas' `info()` and `describe()` lend their names: structure from the first, statistics from the second.
+
+**Sources besides a live catalog:** `tableRef` and `catalog(snapshot)` offline (§4.1), `chdf.frame(plan)` for a validated plan, `chdf.view`, `chdf.query`, and `chdf.inline(rows, schema)`, which binds a small client-side table as parameters.
+
+### 5.3 Reductions
+
+A reduction is a kernel, optional combinators and an optional scope.
+- **Kernels:** `count`, `sum`, `mean`, `min`, `max`, `nunique`, `std`, `var`, `cov`, `corr`, `quantile`, `wavg`, `first`, `last`, `ewm`.
+- **Combinators:** `.where(pred)`, `.distinct()`.
+- **Scopes:** none (inside `agg`), `.roll(...)`, `.cum(...)`, `.over(...)`.
+
+A time window runs over one time column, `on`, which defaults to the event-time role. Its length is elapsed time in fixed units, up to weeks. Months, quarters and years are not window lengths, because a `RANGE` frame cannot express them. Calendar-shaped windows come from a pack with a calendar table.
+
+**Validity is data, not a claim.** Each kernel declares whether it needs an order, has a mergeable state, and may be used in a window. The normative artifact is a matrix, `reductions.json`, with one cell per `(kernel, combinator, scope)`: `ok`, `error(code)` or `needs(capability)`. Cells are established by executing against the reference servers. An invalid combination is `E-COMBO`.
+
+**Composites.** A scope applied to an expression over several reductions distributes to every leaf on one shared window, and defines one sample (S21):
+
+```ts
+const beta = (ret, mkt) => ret.cov(mkt).div(mkt.var());
+
+frame.assign((r) => ({
+  beta63: beta(r.ret, r.mkt_ret)
+    .roll({ window: "63d", on: "ts", by: "symbol", minPeriods: 40 }),
+}));
+// support: "joint" by default: cov and var both see only rows where ret and mkt_ret are present
+```
+
+Mixing scoped and unscoped leaves in one expression is `E-COMBO`.
+
+### 5.4 `expr`
+
+`expr` is a tagged template that parses a formula into the same expression tree the fluent methods build.
+- Bare identifiers are column references by name (§5.1).
+- Interpolated JavaScript values become bound parameters. Interpolated expressions splice in as trees.
+- Function calls resolve against the built-in list or `fn.<name>` (§5.5). Anything else is `E-NAME`.
+- Precedence, low to high: `or`, `and`, `not`, comparisons, `+ -`, `* / %`, unary minus, `^` (right-associative).
+- `/` follows S13 and S14.
+
+There is no assignment, member access or statement syntax. The grammar is published as EBNF with the parser's test corpus.
+
+**Canonical source.** `toSource(plan)` prints a plan as one canonical chain, and `parseSource(source, options)` parses that text back to the same plan without `eval`. A permalink carries this text, which a person or a model can read, instead of JSON. The chain grammar is published as EBNF beside the `expr` grammar and frozen with the IR version; where the version travels is **[OPEN O-24]**. Fixtures and golden tests are written in this form, so it is built at M1B, before the console (§15).
+
+### 5.5 Escape hatches
+
+- **`fn.<name>(...args)`** calls any scalar function the server lists, and **`aggFn.<name>(...args)`** any aggregate. Arguments are expressions or parameters. The return type comes from the type table if known, else from the server (§6.2).
+- **`sql`** is a tagged template producing a raw fragment. Interpolations become parameters or spliced expressions. ``chdf.query(sql`SELECT ...`)`` is a frame source whose schema comes from `DESCRIBE`.
+
+Both mark their output **opaque**: roles are dropped (L12), `checkCausal` reports the node, pruning does not look inside it, and safe mode and `seal` refuse it unless allow-listed.
+
+`.as(type)` states the type of an opaque expression without converting it. The statement is part of the plan, an `as` node, so the plan compiles the same wherever it is loaded, and it is a ledger entry (§8.3).
+
+### 5.6 Extension contract
+
+A pack is a module of pure functions:
+- `(options) => (frame) => Frame`, used as `frame.pipe(ts.ohlcv({ ... }))`
+- `(...exprs) => Expr`, used as `qf.bsPrice({ spot: r.spot, ... })`
+- optional role overlays (§8). Pack-defined advisories are not part of 1.0.
+
+Packs MUST NOT patch prototypes, add keys to column namespaces, or rely on type augmentation. They build on the public constructors (`Builders`) for plan and expression nodes and on the role API. A reduction outside the kernel set is either a composite of core kernels or a server aggregate called through `aggFn`.
+
+**Static typing for packs.** The operators of a column are a conditional type of its `DType`, so inside code that is generic in the schema they do not resolve, and `Frame<S>` is invariant in `S`. Generic code therefore has one shape: take the frame as `frame.untyped()`, build with column names as strings, and state the result with `.typed<Out>()`. Two things keep that honest.
+1. **`Out` is computed, not guessed.** Core exports the schema-level helpers a pack needs to derive its output schema from its input: `PreserveCol`, `SumCol`, `MeanCol`, `FloatCol`, `CountCol`, `NumericKey` and `TemporalKey`. `ts.ohlcv({ on: "ts", every: "5m", price: "price", size: "qty" })` then keeps `TDecimal` apart from `TFloat` and widens `UInt32` to `UInt64` in its declared type.
+2. **`typed` is static only.** It is erased, so it cannot change the query: run-time types come from the catalog, and the schema that arrives with the data is authoritative (§6.2). It is therefore not a ledger entry. A pack whose declared `Out` is wrong has a type bug, and the TypeScript suite catches it by asserting each pack's declared schema against a compiled example (§14).
+
+A function that accepts any frame takes `AnyFrame`. The default `FrameFn` is the dynamic shape: `frame.untyped().pipe(fn)`.
+
+**Packs expand to core nodes when called.** A `Plan` therefore contains only core nodes, and permalinks, sealed manifests and other consumers never depend on a pack being present.
+
+Anything iterative MUST return its diagnostics. A root solver returns `{ value, residual, converged }`, never a bare number.
+
+### 5.7 Local execution
+
+`chdf/local` runs a *listed* subset of verbs over a fetched `Table`: `filter`, `select`, `sortBy`, `head`, and `groupBy().agg()` with `count`, `sum`, `min`, `max`, `mean`. Each is parity-tested against the server on the fixtures. Anything else is `E-UNSUPPORTED-LOCAL`. It is not a second backend for arbitrary plans.
+
+---
+
+## 6. Types
+
+### 6.1 The client lattice and two-stage checking
+
+The client models a closed subset: `Bool`; `Int8`–`Int256` and `UInt8`–`UInt256`; `Float32`/`Float64`; `Decimal(P, S)`; `String`/`FixedString`; `Date`/`Date32`; `DateTime(tz)`/`DateTime64(p, tz)` at any precision from 0 to 9; `Enum8`/`Enum16`; `UUID`; `IPv4`/`IPv6`; and the wrappers `Nullable`, `LowCardinality` (over any type the server allows, not only strings), `Array` and `Map`. A `Tuple` is parsed and transported and has no client-side operators.
+
+Every other type is `Opaque(typeString)`. An opaque column can be selected, passed to `fn.*` and transported as text (§9.3). It has no client-side operators.
+
+A server type never carries observed values. The static type of a string column may carry suggestions (`TStr<Hint>`), which complete in an editor and constrain nothing (§4.2).
+
+**Static TypeScript errors versus synchronous plan-compile errors.** Because TypeScript's `number` type encompasses both integers and floats, checks are split cleanly across two offline stages:
+- **Static TypeScript checks (`tsc`):** column existence, operator availability per `DType`, closed `TEnum` labels, `u64`/`i64` mixed-sign arithmetic (`TInvalid`), reduction versus row-expression placement, `asofJoin` required `tieBreak`, and `Placeholder` placement.
+- **Synchronous plan-compile checks (`.sql()`, `.toIR()`, pure and offline):** fractional or out-of-range JS `number` literals passed to `TInt` or `TDecimal` (S23 -> `E-TYPE`), the format of timestamp and decimal text (`E-TYPE`; S15, S23), `reductions.json` cell combinations (`E-COMBO`), total-order verification (`E-ORDER`), role violations (`E-ROLE`), a column reference used in a frame that lacks the column (`E-NAME`, §5.1), names that collide after `rename`, `assign`, `agg` or a join (`E-DUPCOL`), parameter consistency and placement (`E-PARAM`, `E-TYPE`; S25, S26), and everything on a dynamic frame.
+
+The second list is as normative as the first. Each entry has a case in the plan-compile negative suite (§14), because the static types cannot hold it.
+
+**The rules are tested, not trusted.** For every operator and type pair in the lattice, the conformance suite compares the client's inferred type with the server's `DESCRIBE`. A divergence is a bug in the client table.
+
+### 6.2 Three levels of schema knowledge
+
+| Level | Source | Cost |
+| :-- | :-- | :-- |
+| Offline | Catalog or `tableRef` schema plus client rules. `sql().schema` is present when every node is typed, otherwise absent with the opaque nodes listed. | none |
+| Online | `await frame.schema()` runs `DESCRIBE (query)`, cached by `planHash`. | one metadata request |
+| Result | The schema that arrives with the data is authoritative. A mismatch with the offline schema sets `meta.schemaDrift`. | none |
+
+An operation whose lowering depends on a type that is unknown offline, such as decimal division, `nanToNull()` or a time window, is `E-TYPE`. The compiler never guesses.
+
+### 6.3 JavaScript representations (L5)
+
+| ClickHouse | JavaScript | Column storage |
+| :-- | :-- | :-- |
+| integers up to 32 bits, floats | `number` | typed array |
+| `String`, `FixedString` | `string` | offsets and bytes, decoded on access |
+| `Int64`, `UInt64` | `bigint` | `BigInt64Array` / `BigUint64Array` |
+| wider integers | `bigint` | limb array (`wide`) |
+| `Decimal(P, S)` | `{ unscaled: bigint, scale }` | scaled vector; wider than 64 bits **[OPEN O-15]** |
+| `DateTime64(p, tz)` | `{ ticks: bigint, precision, tz }` | `BigInt64Array` plus metadata |
+| `Date`, `Date32` | day number plus ISO accessor | typed array |
+| `Enum`, `LowCardinality(String)` | `string` | dictionary codes when available |
+| opaque | `string` (documented text form) | `ResultColumn.transport` set |
+
+Exact types cost chart interop, since most libraries want `Float64Array`. Conversion is explicit and checked: `col.toFloat64Array({ allowPrecisionLoss })` throws `E-CODEC-LOSSY` past $2^{53}$ unless opted in.
+
+---
+
+## 7. Semantics contract
+
+Each rule has fixtures, and a pandas snippet in CI that keeps the third column honest.
+
+**Pandas-inspired, not pandas-compatible.** chdf borrows pandas' names and the shape of its chains. Where pandas' behaviour conflicts with exact results or with what the server does, chdf keeps exactness, and the third column says what differs.
+
+| | Rule | pandas |
+| :-- | :-- | :-- |
+| S1 | **Row order.** Tables have no order. `first`, `last`, `shift`, `diff`, `pctChange`, `roll` over rows, `cum` and `ewm` need an order that is total within the partition (§8.4): an `orderBy` that, with the partition keys, covers a key set with uniqueness evidence, or the frame's annotated `eventTime` with `tieBreakSeq`. Otherwise `E-ORDER`. | Positional order is implicit. |
+| S2 | **Sorting.** `sortBy` emits explicit NULL placement, last by default in both directions. An unsorted result has `meta.order = "arbitrary"`. | Same default. |
+| S3 | **Missing values.** NULL is the only missing marker. Float NaN is a value: reductions skip NULL, not NaN. `isNull()` and `isNaN()` are distinct. `.nanToNull()` converts at the boundary, on one column or, as a frame verb, on every float column. `r.x.count()` counts non-NULL values; the free function `count()` counts rows, since a method on the column record would break L2. | Conflated in float columns. |
+| S4 | **Empty reductions.** `count` and `nunique` give 0. `sum` gives 0. `sumOrNull()` gives NULL for no values, and `sum({ minCount: k })` gives NULL below `k`. The empty result is NULL, not NaN, because an integer or decimal sum cannot hold NaN (S3). All others give NULL. Lowerings do not depend on `aggregate_functions_null_for_empty` or on input nullability. | Same. |
+| S5 | **Group keys.** NULL is a key value and forms a group. `{ dropNull: true }` filters first. | Drops NULL keys by default. |
+| S6 | **Join keys.** NULL matches nothing. `nullsEqual: true` uses null-safe equality where the server supports it in `JOIN ON`, else `E-CAPABILITY`. | NULL keys match each other. |
+| S7 | **Join cardinality.** `expect: "1:1" \| "m:1" \| "1:m" \| "m:m"`, default `"m:m"` with advisory `A-FANOUT` when the right side's keys have no uniqueness evidence (§8.4). `validate: true` runs a duplicate count first, at stated cost. `ANY` strictness is never emitted implicitly. | `validate=` |
+| S8 | **Outer-join NULLs.** Right inputs of outer and ASOF joins carry `toUInt8(1) AS _chdf_seen`; right columns are projected as `if(_chdf_seen = 1, col, NULL)`. One path for both values of `join_use_nulls`. | — |
+| S9 | **Output names.** Join keys are same-named columns and merge; rename first if the names differ. Other duplicate names take `suffix` on the right side, default `"_right"`. A collision that survives is `E-DUPCOL`. An as-of join keeps both time columns. | Adds `_x`, `_y`. |
+| S10 | **Row selection.** `latestBy` and ASOF right-side de-duplication lower to `argMax(tuple(cols), tuple(order))`, so every attribute comes from one row, NULLs included. The order must be total within the group. Where uniqueness is not declared, the compiler appends the selected columns as a last tie-break, so the pick is at least deterministic, and raises `A-NONUNIQUE-ORDER`. | — |
+| S11 | **Exactness.** Exact by default: `nunique` is `uniqExact`; `quantile(p)` is `quantileExactInclusive` (R-7, returns `Float64`). Approximate variants are opt-in and set `ResultColumn.approximate`. Exact quantiles of `Decimal` are **[OPEN O-5]**. | Linear interpolation. |
+| S12 | **Variance.** Sample (`ddof: 1`) through the numerically stable variants. Fewer than two values gives NULL. | Same. |
+| S13 | **Decimal arithmetic.** Operands widen to `Decimal128` before $+, -, \times$. Division uses `divideDecimal` on a masked non-zero divisor, since a NULL or branch-hidden divisor can still be evaluated as zero underneath **[HYP M1]**. The quotient is computed with one guard digit, rounded, and cast back to the declared type, because `divideDecimal` returns `Decimal256`. Rounding is half away from zero (default) or truncation; the guard-digit lowering is wrong for half-even and floor **[OPEN O-14]**. A zero divisor gives NULL. `mean` and `wavg` of decimals stay decimal; statistical kernels return `Float64`. | Floats. |
+| S14 | **Integer and float arithmetic.** `/` returns `Float64`, lowered so that `sql_compatible_division_for_integers` cannot change it; `.floordiv()` is explicit, and `.floordiv()` and `.mod()` give NULL on a zero divisor instead of throwing. Mixing signed and unsigned 64-bit operands is `E-TYPE` statically (`TInvalid`) with a suggested cast. 64-bit $+, -, \times$ and integer `sum` can wrap on the server: advisory `A-INT-WRAP`, and `.widen()` promotes. Checked arithmetic is **[OPEN O-6]**. | Similar wrap, less visible. |
+| S15 | **Time zones and ranges.** Literals bind as typed UTC parameters. A string beside a `DateTime` column must be an instant with a zone designator (`Z` or an offset), and a string beside a `Date` column a calendar date; anything else is `E-TYPE` at plan compile, so a zoneless timestamp is never read in server or browser local time. `inRange(from, to)` covers $\text{from} \le t < \text{to}$ and accepts literals, `param()` placeholders, or temporal expressions such as `ago(...)`. Day-or-coarser bucketing needs an explicit `tz` or a column time zone. Server-local time is never used. | Naive by default. |
+| S16 | **Buckets.** Left-closed, right-open, left-labelled at every grain, with the epoch in the bucket time zone as origin. `label: "right"` is available. Output carries `validInterval = [start, start + step)`. | Right-labels month, quarter, year, week. |
+| S17 | **Rolling windows.** Time windows cover $(t - w, t]$, lowered to a numeric `RANGE` frame. Every row sharing the order value is in the frame: peers are always included. A row-exact frame needs `rows:` and a total order. `minPeriods` gives NULL below the count. Tick-scaled offsets on `DateTime64` are **[HYP M1]**. | Same closedness. |
+| S18 | **Filter and window order.** A `filter` before a window restricts the window's input. A `filter` after it restricts output only; the compiler may push it below the window as a widened scan predicate. Nothing else widens a scan. | Same. |
+| S19 | **Strings.** `.str.*` is UTF-8 aware; byte operations are under `.bytes.*`. Comparison and sorting are bytewise unless `collate` is given. | Code points. |
+| S20 | **ASOF joins.** Exactly one inequality. The right side is de-duplicated per `(keys, time)` by `tieBreakSeq`, which is required unless uniqueness is declared (S10). `tolerance` is a post-match filter also pushed into the right scan. `allowExact` chooses $<$ or $\le$. `validateMatch` classifies `valid \| invalid \| unmatched` after selecting the latest observable row. | `merge_asof` |
+| S21 | **Composite reductions.** One scope over a composite defines one sample: rows where every referenced input is non-NULL (`support: "joint"`). `"perLeaf"` evaluates leaves independently. `minPeriods` counts the joint sample. | Per-function. |
+| S22 | **Completeness.** See L6 and §9.5. | — |
+| S23 | **Literal operands.** A JavaScript `number` beside an integer column must be a safe integer within the column's range (checked at plan compile, `.sql()`); beside a decimal column it must be a safe integer, a `bigint` or decimal text. The literal takes the column's type, so `x.add(1)` has the type of `x.add(x)`. A value that does not fit, or a fractional JS `number` beside an integer or decimal, throws `E-TYPE` at plan compile; write `lit(value, type)` or cast the column. | Promotes silently. |
+| S24 | **Integer results.** Integer arithmetic follows the server's promotion: up to 32 bits the result is the next size after the wider operand. `Int32 + Int32` is therefore `Int64` and arrives as a `bigint` (L5), as do `count` and integer `sum`. | Fixed-width `int64`. |
+| S25 | **Values outside a domain.** Comparing a column with a value its type cannot hold is `E-VALUE`. A value outside a declared list, or outside an observed list that was complete when read, raises `A-VALUE-OUTSIDE` and compiles (§4.2). A `param` written without a type takes the type and the domain of the column beside it, with `Nullable` and `LowCardinality` removed (in `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`, `inRange`); in `isIn` it is an `Array` of that type. Beside two columns of different types it is `E-TYPE`. The `search` option of `distinctValues`, `valueCounts` and `values` matches text, so a `param` there is always a `String` with no domain. Binding a value outside a closed domain is `E-VALUE`. | Returns no rows, silently. |
+| S26 | **Optional parameters.** Every `param` is required unless created with `param.optional(name, type?)`. An optional parameter is *omitted* when it is bound to `undefined`, or still unbound when a terminal or a sealed call runs. `null` is never an omission: it is SQL NULL, and NULL is tested with `.isNull()`. **An omitted parameter removes the criterion that mentions it.** A predicate is a tree of `and`, `or` and `not` over criteria. A criterion is any other boolean expression, usually one comparison, and `between(a, b)` and `inRange(a, b)` are two criteria joined by `and`, one per bound. A criterion that mentions an omitted parameter anywhere inside it is removed from the tree: an `and` or an `or` loses that operand, a `not` whose operand is removed goes with it, and a filter left with nothing is dropped. So `x.eq(p)` and `x.eq(p).not()` both let every row through, `x.eq(p).or(y.eq(5))` becomes `y.eq(5)`, and a range with one bound omitted keeps the other. The same holds for the predicate of `.where(...)` on a reduction and for a join's `where`; a `search` option is dropped when its parameter is omitted. Anywhere else (an assigned or selected expression, a sort key) an optional parameter is `E-PARAM`: there is no criterion to remove. `E-PARAM` also covers one name used as both required and optional or as both a value and a list, and a `bind` of a name the plan does not use, so a misspelt name cannot silently drop a filter. An unbound required parameter at execution is `E-UNBOUND`. Lowering is in §10. | Filter logic written in host code. |
+
+---
+
+## 8. Roles
+
+Roles describe what a column *means*: which clock it is, what kind of quantity it measures.
+
+| Role | Meaning |
+| :-- | :-- |
+| `entityKeys` | Columns identifying a series (v0.2's `partitionKeys`, renamed because it is not `PARTITION BY`). |
+| `eventTime`, `tieBreakSeq` | When something happened, and its order within equal times. |
+| `validInterval` | The $[start, end)$ a row describes. |
+| `knownAt` | When the row became observable. |
+| `measure` | `additive`, `ratio(numerator, denominator)` or `snapshot`. |
+| `dimension` | A column people filter and group by, with an optional declared list of values and a source of labels (§4.3). |
+| `unit`, `currency` | Scale metadata. |
+| `assumedLag` | A fixed publication lag standing in for a missing `knownAt`. Always listed as an assumption. |
+| `lateness`, `appendOnly` | How long after `eventTime` rows may still arrive or change (used by §11). |
+| `uniqueOrder` | Declares that entity keys and event time identify a row where there is no tie-break column. An annotated `tieBreakSeq` states the same of the three together (§8.4). |
+
+**Inferred and annotated roles differ in standing.** Roles inferred from types, sorting keys and engines (§8.5) set convenient defaults and are marked `inferred`. Only roles annotated through `chdf.annotate`, `frame.withRoles` or an imported overlay count as assumptions in `checkCausal`, and only they are evidence (§8.4).
+
+### 8.1 Propagation (L12)
+
+| Verb | Clocks | Measures |
+| :-- | :-- | :-- |
+| `filter`, `select`, `sortBy`, `limit`, `last`, `distinct`, `nanToNull` | Kept for columns that remain. | Kept. |
+| `drop`, `rename` | Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role and reports it. | Same. |
+| `assign` | Kept. A new column has no role unless declared. Replacing a role column drops the role. | `additive ± additive` stays additive. A ratio is recognised only where a `ratio` measure is annotated with its numerator and denominator columns. |
+| `resample` | `eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if there is none.** | `sum` of additive stays additive. A snapshot admits `first`, `last` and `mean` but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately. |
+| `groupBy().agg()`, `agg` | Dropped unless aggregated explicitly. | As above. |
+| `distinctValues`, `valueCounts` | Dropped. | `value` keeps a dimension role; `count` has none. |
+| `join` | The left side's. With `knownAt` on both sides the output is the row-wise maximum. | Each side's. |
+| `asofJoin` | The left side's `eventTime`; `knownAt` as for `join`. | Each side's. |
+| `latestBy`, `FINAL` | Kept only if preceded by a filter $\text{knownAt} \le \text{asOf}$. Otherwise `knownAt` is marked `collapsed`. | Kept. |
+| `union` | Kept where both inputs agree. | Kept where both agree. |
+| `fn.*`, `sql` | Dropped for their outputs. | Dropped. |
+| `withRoles` | The roles it names replace any earlier ones from this point on, and count as annotated. | Same. |
+| `expect`, `cached`, `bind`, `untyped`, `typed` | Unchanged. | Unchanged. |
+
+This table is a summary. The normative form is `verbs.json`, with one row per verb giving its schema, order, role and staging effect, which the L12 property test iterates over (§14).
+
+**Dimensions and domains.** A column that a verb passes through unchanged keeps its dimension role, domain, comment and origin, and `rename` keeps them under the new name. `distinctValues` and `valueCounts` keep them on `value`. A group key keeps them. An `assign` with a new expression gives the column the domain of its type and no origin. `union` keeps a closed domain, which the type guarantees, and keeps a declared or observed one only when both inputs share the origin. An outer join adds NULL to the domain of each column it makes nullable. Outputs of `fn.*` and `sql` have open domains.
+
+### 8.2 `checkCausal`
+
+`checkCausal(frame, { asOf, granularity })` returns `{ ok, assumptions, violations, opaque }`. It checks, relative to the declared roles:
+- no window frame extends past the current row, and no ordered kernel reads forward;
+- every joined input with `knownAt` satisfies $\text{right.knownAt} \le \text{left.asOf}$;
+- every de-duplication is bounded by `asOf`;
+- a bucket used as a join or as-of key is keyed on its end or its `knownAt`, not its label;
+- no whole-sample aggregate feeds a row-level output;
+- with `granularity: "sequence"`, time-range frames are rejected in favour of row frames on a total order, because range frames include peers (S17).
+
+It is a check against declarations. It says nothing about whether the declarations are true of the data, and it lists every opaque node it could not see into.
+
+### 8.3 Laws on frames and the ledger
+
+A user can state a law about a frame, and the compiler says how strongly it holds.
+
+| Law | Proved when | Checked by |
+| :-- | :-- | :-- |
+| `law.unique(...keys)` | The keys cover the group keys of an aggregation, `distinctValues`, `valueCounts`, `latestBy` or `distinct` beneath, and no later verb can duplicate rows | A duplicate count |
+| `law.notNull(...columns)` | The static types say so | A NULL count |
+| `law.causal()` | `checkCausal` passes (§8.2) | — |
+
+`frame.expect(law)` states the law about the frame it is called on and adds an `expect` node to the plan (§3.1). A shared or sealed plan keeps it, every consumer must meet it, and the verbs that follow build on it: a uniqueness law stated mid-chain is evidence for an order-dependent verb later in the chain (§8.4).
+- By default the law must be **proved** at compile, or it is `E-LAW`.
+- `{ check: true }` lets it be **checked** instead: one extra query at execution, which throws `E-LAW` if the data breaks the law.
+- `{ assume: true }` records it as **assumed**. Nothing verifies it.
+
+Everything the compiler relied on without proof goes into one **ledger**, available from `frame.ledger()` before execution and from `meta.ledger` after.
+
+| Verdict | Entries |
+| :-- | :-- |
+| assumed | Annotated roles, `assumedLag`, `uniqueOrder`, `tieBreak: "unique"`, a join's `expect` without `validate`, `.as(type)`, and assumed laws |
+| opaque | Every `fn`, `aggFn` and `sql` node |
+| checked | Laws and join validations that a query verified on this run |
+
+An empty ledger means every guarantee in this document applies to the result as stated. `typed<S>()` is not an entry: it is erased and cannot change a result (§3.1, §5.6).
+
+### 8.4 Uniqueness evidence and total order
+
+Four rules and one law turn on whether rows can be told apart. They share one definition.
+
+**Uniqueness evidence.** A key set is *unique* on a frame when one of these holds, and the ledger records which.
+
+| Verdict | Source |
+| :-- | :-- |
+| proved | The key set covers the group keys of an aggregation, `distinctValues`, `valueCounts`, `latestBy` or `distinct` beneath, and no later verb can duplicate rows. This is the proof rule of `law.unique` (§8.3). |
+| checked | `expect(law.unique(...), { check: true })`; a join's `validate: true`, for its right side. |
+| assumed | `expect(law.unique(...), { assume: true })`. An annotated `tieBreakSeq`, for entity keys, event time and tie-break together. `uniqueOrder`, for entity keys and event time. `tieBreak: "unique"` on an as-of join, for its keys and time. A join's `expect` of `1:1` or `m:1`, for the right side's keys. |
+
+An inferred role is never evidence (§8.5).
+
+**Total order.** An order is *total* within a partition when the partition keys and the order keys together cover a unique key set. That is what "total" means in L7, S1, S10 and S20, and what "uniqueness evidence" means for the right side of a join in S7.
+
+**When evidence is missing.**
+- An order-dependent expression is `E-ORDER` (S1).
+- A row pick (`latestBy`, as-of de-duplication) is made deterministic by the fallback tie-break and raises `A-NONUNIQUE-ORDER` (S10).
+- A join raises `A-FANOUT` (S7).
+
+### 8.5 Model inference
+
+The data model is populated from the catalog by a closed table of rules, so two implementations infer the same model and the Discovery suite can test it (§14). An inferred fact is marked `inferred` and sets defaults only. It is never evidence: it cannot make an order total, prove a law or satisfy `checkCausal`. The rules marked † are **[HYP M2]**, to be checked against real catalogs before they are relied on.
+
+| Fact | Inferred from | Used for |
+| :-- | :-- | :-- |
+| closed domain | `Enum8`/`Enum16` labels, `Bool` (§4.2) | `E-VALUE`, controls |
+| declared domain | A recognised `CHECK` constraint (§4.2) | `A-VALUE-OUTSIDE`, controls |
+| `dimension` | The type is an `Enum`, a `Bool` or a `LowCardinality(...)`; or a loaded observation found at most 1 000 distinct values (§4.3) | Controls, `observe`, `describe` |
+| `eventTime` † | The only `Date`, `DateTime` or `DateTime64` column in the sorting key. If the sorting key has none, the only one the partition key refers to. With two or more candidates, none. | The default `on` of `last` and `roll`; the default `orderBy` |
+| `entityKeys` † | The sorting-key columns that precede the event-time column | The default `by` |
+| `measure: additive` † | Columns a `SummingMergeTree` sums; `SimpleAggregateFunction(sum, T)` columns | `E-ROLE` checks, controls |
+| `tieBreakSeq`, `uniqueOrder`, `knownAt`, `validInterval`, `assumedLag`, `lateness`, `appendOnly`, ratio and snapshot measures | Never inferred. Each is a claim about the data that only a person can make. | — |
+| labels | Never inferred: ClickHouse has no foreign keys (§4.3) | — |
+
+A rule that finds no single answer infers nothing. A default taken from an inferred role is written into the plan when the verb is called, so the plan says which column it used. `info()` shows every inferred fact with its source, and an annotation replaces an inferred fact of the same kind.
+
+---
+
+## 9. Wire and transport
+
+`Transport` is an interface with four implementations. Everything above it runs offline against a catalog snapshot.
+
+| Transport | Credential held by | Use |
+| :-- | :-- | :-- |
+| `direct` | The page | Consoles, intranet tools, authenticated apps |
+| `endpoint` | The page, for sealed queries only | Public pages (§12.2) |
+| `gateway` | Your proxy | Multi-tenant data, paid compute, anything a quota cannot make safe |
+| `mock` | — | Tests |
+
+The rest of this section describes `direct`.
+
+### 9.1 Capability probe
+
+One batched metadata request at `connect()`, cached per endpoint and identity, records:
+- server version and time zone;
+- for every setting chdf would like to set, its value and whether this identity may change it;
+- the value and limit of every overflow mode (§9.5);
+- presence of the functions that gate features;
+- whether response headers are readable from this origin;
+- whether the service has more than one replica.
+
+**Probe behaviour, not version numbers,** wherever the behaviour is observable.
+
+| Capability | Probe | When absent |
+| :-- | :-- | :-- |
+| Framed responses | `framing_output_format` exists and is changeable | Tag scanning and polling |
+| Exception tag | Tag header present and readable | Structural detection (§9.4) |
+| Uncompressed Arrow over HTTP compression | Both settings changeable | Server default compression plus a lazy codec plug-in |
+| Dictionary-encoded `LowCardinality` | Setting changeable | Plain strings |
+| Overflow modes set to `throw` | Each changeable | `meta.complete = "unknown"` where a limit could bind |
+| Server read-row guard | `max_rows_to_read` and `read_overflow_mode` changeable | Pre-flight `EXPLAIN ESTIMATE` required (§11.1) |
+| Server query cache | `use_query_cache` changeable | Client cache only |
+| Cancel on disconnect | Setting on or changeable | `KILL QUERY` if permitted, else report the query may still run |
+| Null-safe join equality | Server support | `E-CAPABILITY` for `nullsEqual` |
+
+`chdf.doctor()` prints this table for the current connection, with the reason for each fallback and the profile statements that would close each gap. Overflow modes are reported one by one, not as a single flag.
+
+### 9.2 Requests
+
+- `POST`, SQL in the body. `query_id`, settings and `param_*` go in the URL, or everything goes in a multipart form body when the encoded URL would pass a threshold **[HYP M0]**. Large `IN` lists take the multipart path.
+- **Parameter encoding.** A value is first written in ClickHouse's escaped text form (backslash, tab, newline, carriage return and NUL escaped; NULL as `\N`; a literal backslash-N string escaped so it is not read as NULL), then percent-encoded. Elements of `Array`, `Tuple` and `Map` parameters are quoted inside the composite before the outer escaping.
+- Parameter *type strings* are validated against the type grammar before they are written into `{name:Type}` (L8).
+- Credentials travel in headers only. `redirect: "error"`. A base URL that already carries a query string is rejected.
+- chdf does not set `Accept-Encoding`; browsers forbid it. It enables HTTP compression on the server when that setting is changeable.
+- Bound timestamps pass a calendar round-trip check before sending.
+- `log_comment` carries the `planHash` when changeable, so a query can be found in the server's log.
+
+### 9.3 Codecs and the transport projection
+
+**Arrow** is the default for data: `FORMAT ArrowStream`. Preferred settings, when changeable, are no Arrow-level compression with HTTP compression on, and dictionary output for `LowCardinality`. Otherwise chdf accepts the server defaults and loads a decompression plug-in.
+
+**Fallback codec (JSON vs. RowBinary).** `JSONCompactEachRowWithNamesAndTypes` serves metadata requests and data when `chdf/arrow` is not loaded, unless M0 confirms `RowBinaryWithNamesAndTypes` fits a smaller budget and eliminates the JSON data projection **[OPEN O-2]**.
+
+**The transport projection** is the last compiler stage (§10). It is the only place SQL may differ by codec, and `sql()` returns both `sql` (semantic) and `wireSql` (as sent). Under JSON it is driven by a complete type table:
+
+| Type | Arrow | RowBinary **[HYP M0]** | JSON |
+| :-- | :-- | :-- | :-- |
+| integers up to 32 bits | native | native | number |
+| floats | native | native | number; non-finite values preserved, never turned into null |
+| `Int64`, `UInt64`, wider integers | native where Arrow has the type | native | text, never a cast to `Float64` |
+| `Decimal` | native | native, as a scaled integer | text at full scale |
+| `DateTime64` | native | native, as ticks | integer ticks as text, never `formatDateTime`, whose fractional digits depend on session settings |
+| opaque types | cast to a documented text form | same | same |
+
+`row_binary` is in `Codec` so that M0 can measure it against JSON. Until O-2 is decided it is outside L4's matrix.
+
+### 9.4 Failure detection
+
+In order:
+1. **HTTP status $\ge 400$.** Parse the exception body. Take the code from the header if readable, else from the body text.
+2. **Framed mode.** An `exception` packet ends the stream.
+3. **Tag mode.** Scan the stream for the exception block and verify its length line. The tag comes from the header; when headers are unreadable, match the block's structure.
+4. **Structural.** A stream that does not end as its format requires is `E-STREAM-TRUNCATED`. For Arrow this relies on the end-of-stream marker **[OPEN O-10]**.
+5. **Small terminals** (`scalar`, small `head`, metadata) set `wait_end_of_query=1`, so failures arrive as real HTTP errors.
+
+The suite injects failures at chosen stream positions on every tier and requires each one to be detected (§14).
+
+### 9.5 Completeness (L6)
+
+`meta.complete` is:
+- `false` when the `LIMIT n + 1` sentinel row came back;
+- `"unknown"` when any overflow mode the client could not override is set to return partial results and has a finite limit: result, read, leaf read, timeout, group-by (including `any`), sort, join, distinct, set, transfer;
+- `true` otherwise.
+
+`show()` prints anything other than `true` prominently.
+
+The sentinel row is added by the terminals `head` and `collect({ maxRows })`. `sql()` never contains it, so a `CompiledQuery` run by another client returns exactly the rows of its plan.
+
+### 9.6 Progress and cancellation
+
+| Tier | Source | Label shown |
+| :-- | :-- | :-- |
+| Framed | `progress` packets in the response | "server" |
+| Polled | `system.processes` by `query_id`, across replicas where granted | "polled" |
+| Client | Elapsed time and rows received | "client" |
+
+Framed responses base64-encode binary payloads, so they suit interactive terminals with modest results. Bulk `stream()` and `toArrow()` use raw ArrowStream. The crossover is **[OPEN O-9]**.
+
+An `AbortSignal` aborts the request. Server-side cancellation then depends on the probed capability, and the result says which happened.
+
+### 9.7 Scheduling and threads
+
+- A connection runs at most 4 queries at once **[HYP]**, de-duplicates in-flight requests with the same cache key (§11.2), and supports named latest-wins slots.
+- Thread placement is chosen by codec, not payload size. Uncompressed Arrow is framed and decoded on the calling thread, since decoding is mostly view creation **[HYP M0]**. Decompression and large JSON parsing run in a worker.
+- A result buffer has one owner. Tables on one thread share buffers read-only. Crossing a thread moves them and never copies: `table.detach()` hands the buffers to the caller and invalidates the table, after which any use is `E-DETACHED`.
+
+---
+
+## 10. Compiler
+
+Five passes.
+1. **Bind and type.** Resolve names against the catalog. Apply bindings: remove each criterion that mentions an omitted optional parameter (S26), and turn relative times into parameters, bound when an instant is given and listed in `relative` when not (§11.3). Infer untyped `param` types and domains from peer columns (S25), validate literals (S23), apply the type rules, check the reduction matrix and the order requirements (L7, §8.4), propagate roles (L12) and evaluate stated laws (§8.3).
+2. **Result-preserving rewrites (L3).** Prune columns (`SELECT *` is never emitted). Push predicates into join inputs, and through windows only as S18 allows. Lower filter-only joins to semi-joins.
+3. **Lowering.** Reductions to setting-independent aggregate forms, decimal promotion, join sentinels, ASOF de-duplication, shared named windows, and presence flags. A criterion that mentions an optional parameter still unbound is emitted behind a flag per parameter, `{_chdf_set_p:UInt8}`, so that the server makes the same removal: beside an `and` it is `(flag = 0 OR <criterion>)`, which is true when omitted, and beside an `or` it is `(flag = 1 AND <criterion>)`, which is false. The caller sends each flag, and for an omitted parameter also the zero value of its type, because the server rejects a query with an unset substitution (`UNKNOWN_QUERY_PARAMETER`). A terminal never needs the flags: in pass 1 it omits every optional parameter still unbound **[HYP M1, OPEN O-23]**.
+4. **Staging.** Emit the fewest `SELECT` stages SQL allows, adding a stage only where required: a window over a window, a filter on a window result, fill and interpolation, a join after aggregation.
+5. **Transport projection** (§9.3).
+
+**Kernel check.** Everything outside the kernel is untrusted (§3.5). The kernel validates the plan it is given, which is what sugar verbs and packs produced, and validates it again after pass 2. After pass 2 it also confirms what a result-preserving rewrite cannot change: the output schema, the roles, the parameters and the ledger. A difference is `E-INTERNAL`, a compiler defect and never a user error. `sql({ rewrites: false })` skips pass 2 and nothing else, so bindings, omissions and relative times resolve the same way in both forms, and `verify: "differential"` runs both and compares the results, which is how L3 is tested.
+
+**Alias hygiene.** ClickHouse substitutes an alias for a same-named column throughout a query by default. Within one stage, no output alias may therefore capture a reference meant for an input column. Two fixtures gate this, each compared with a fully staged reference:
+- `filter(price > 10).assign({ price: price * 2 })`
+- `agg({ qty: qty.sum(), px: price.wavg(qty) })`
+
+The working mechanism is internal names inside every stage, user-visible names assigned only in the final projection, and `ORDER BY` on internal names. Confirming it on every analyzer is **[OPEN O-3]**.
+
+**Reserved names.** Every name the compiler generates begins with `_chdf_`: stage-internal aliases, the `_chdf_seen` sentinel, presence flags and relative-time parameters. A column, alias or parameter name a user writes with that prefix is `E-NAME`. That keeps a generated name from capturing a user's on a dynamic frame, where the compiler cannot see the columns.
+
+**Source map.** Every SQL fragment maps to a plan node. `sql().map` relates chain and SQL, and a server error with a position is reported against the verb that produced it.
+
+---
+
+## 11. Cost guard and cache
+
+### 11.1 Cost guard
+
+- **`advise()`** is a static lint: missing filter on leading sorting-key columns, a key column wrapped in a non-monotonic function, an unbounded string scan, exact distinct or quantile over a large estimate, an unfiltered right join input, `FINAL` on a large table, and S7's fan-out warning.
+- **Guard modes (`budget.guardMode`).**
+  - `"auto"`, the default: uses the server guard when the capability probe confirms that `max_rows_to_read` and `read_overflow_mode = 'throw'` can be set per query, and pre-flight otherwise.
+  - `"preflight"`: always runs `EXPLAIN ESTIMATE` on the compiled query *with its parameters*, unless an estimate is cached for the same plan and parameter bucket. If estimated rows exceed `budget.maxScanRows` it throws `E-BUDGET`, naming the sorting-key predicate that would help.
+  - `"server"`: never pre-flights. It sets `max_rows_to_read = budget.maxScanRows` on the query where it can, which saves a round trip on interactive queries, and otherwise relies on the server profile. `advise()` runs offline to enrich a server read-limit exception **[HYP M3]**.
+- **What the estimate covers.** Rows read from MergeTree tables. Join fan-out, sort and aggregation size are bounded by the server limits chdf requests, not by the estimate.
+- **The guard is a courtesy.** Enforcement is the server profile: read, time and result limits set to throw.
+- **Sources with no estimate** follow `budget.onUnknown: "allow" | "confirm" | "deny"`.
+- **Discovery has its own bound.** `values`, `describe` and `observe` read at most `budget.discoveryRows` and report whether they stopped there (§4.5). `scan: "full"` puts them under the ordinary guard. Automatic observation also stops at `budget.discoveryTables` tables.
+- **The console's pruning view** uses `EXPLAIN indexes = 1`. From 25.9 its output is meaningful only with `use_query_condition_cache = 0` and `use_skip_indexes_on_data_read = 0`; when those cannot be set, the view says so.
+
+### 11.2 Cache tiers
+
+| Tier | Default | Notes |
+| :-- | :-- | :-- |
+| In-flight de-duplication | on | |
+| In-memory LRU, bounded by bytes | on | |
+| Persistent (OPFS) | **off** | Stores results at rest. Opt-in, cleared on `disconnect()` and on identity change. |
+| Server query cache | via `.cached(ttl)` | One cache per server process and per user: hits vary by replica. |
+
+**Cache key:** plan hash, parameter values, endpoint, identity, `catalogVersion`, result-affecting settings and compiler version. Two identities never share an entry. The plan hash alone is not a key: an inline table and a bound parameter live outside the plan.
+
+Value lists and summaries are ordinary results: same tiers, same key. Because the key includes the identity, users under different row policies never see each other's lists.
+
+### 11.3 Time quantisation
+
+Relative times such as `last("1h")` and `ago("1h")` are plan nodes, resolved to bound parameters at execution. Emitted SQL contains no `now()`, and a permalink or sealed query for "the last hour" stays relative.
+- With `.cached(ttl)`, "now" snaps to a grid of $\min(\text{ttl}, \text{bucket step})$ unless `quantize` is given.
+- Without caching there is no quantisation.
+- `meta.asOf` reports the instant used.
+
+### 11.4 Partial reuse by time bucket
+
+Splitting a range into cached buckets is allowed only when the plan is **bucket-decomposable**:
+- the root is a `resample` aggregation, or a row-wise filter and projection;
+- nothing above it crosses buckets: no window, global aggregate, `limit`, top-N or cross-bucket `distinct`;
+- cache buckets are a multiple of the step and aligned in the same time zone.
+
+A bucket counts as **closed** only when the table is annotated `appendOnly` and $\text{now} - \text{bucketEnd} \ge \text{lateness}$. Tables with de-duplicating engines, mutations or no annotation get TTL caching of whole results only.
+
+---
+
+## 12. Security
+
+### 12.1 Threat model
+
+| Deployment | Who holds the credential | What bounds the damage |
+| :-- | :-- | :-- |
+| Console or intranet tool | The user | Their own grants and quotas |
+| Authenticated app | Each user, short-lived | Row policies, grants, quotas, read-only profile |
+| Public page | Everyone | Only what the server enforces for that identity |
+| Any of the above through a gateway | Your proxy | Whatever the proxy enforces, plus the server profile behind it |
+
+Two statements govern the rest:
+- **A credential shipped to a browser is public.** On a public page the server must make every query that credential can run acceptable.
+- **Scope and shape are different controls.** Grants, views and row policies bound which rows are reachable. Quotas and limits bound cost. Only an endpoint that accepts parameters and no SQL bounds the shape of the computation.
+
+### 12.2 `chdf seal`
+
+`seal` evaluates exported frame functions with `param()` placeholders at build time, against a catalog snapshot (§4.1), and emits a manifest plus server artifacts. What an exported function receives, and how its options queries are named, is **[OPEN O-25]**.
+
+| Target | Locks | Use |
+| :-- | :-- | :-- |
+| `endpoints` (ClickHouse Cloud query endpoints) | Shape | Public pages |
+| `handlers` (`predefined_query_handler`) | Shape, provided the default dynamic handler is unreachable for that listener | Public pages, self-managed |
+| `views` (parameterized views with definer security) | Scope only | Authenticated apps |
+| `direct` (settings profile and quota) | Neither | Development and intranet; `seal` warns on a public origin |
+
+Requirements:
+- `views` emits definer-security views, grants the reader `SELECT` on those views only, and always pairs them with a restrictive profile and a quota. Its documentation states that the reader can still compose SQL over the views. Whether parameterized views accept the clause is **[OPEN O-4]**; if not, the target is dropped.
+- `handlers` documents the port-wide consequence of removing the default handlers.
+- `direct` checks the server prerequisite for `changeable_in_readonly` and reports when it is missing.
+- The manifest holds parameter names, types, `required` and `many` flags, result column names and types, the plan hash and the compiler version. It holds SQL text only for `direct`, where the client must send it. It holds no column comments, key flags, sampled values or observed lists unless allow-listed.
+- **A parameter carries its type; its options are a query.** Enum labels are part of the type text, so a closed domain travels with the parameter, and a bound value outside it is refused by `chdf/sealed` before sending and by the server's own type after. A list of observed values is never written into a manifest. Where a page needs one, the author exports a `distinctValues` or `valueCounts` frame and names it as that parameter's options, and `seal` records its hash on the parameter. The list is then shape-locked, bounded, and subject to the endpoint identity's row policies like any other sealed query.
+- **Count-free options by default on public targets.** A value list discloses which values exist, and a `valueCounts` frame additionally discloses how common each value is (volume/frequency distribution). When `seal` targets `endpoints` or `handlers` and a parameter's options query exposes a `count` column, `seal` emits a warning recommending `distinctValues` unless explicitly acknowledged. Nothing is emitted for a parameter not listed in `ParameterOptions`.
+- **An optional parameter is sealed once.** The server holds the form with a presence flag (S26, §10), so one route serves every combination of omitted parameters. Whether that form keeps index pruning is **[OPEN O-23]**.
+- **A sealed query is addressed by a hash of what the server runs.** The hash is SHA-256 over the compiled SQL, the parameter names, types and flags, and the result-affecting settings. Whatever changes what the server would execute changes the hash: a different plan, a compiler release that emits different SQL, or a catalog change that alters a lowering or a parameter type, such as a new Enum label or a wider decimal. A route is `/q/<hash>` and a view is `q_<hash>`; the manifest maps each export name to a hash and records the plan hash and the compiler version beside it. A deploy therefore only adds hashes, so a page built against an older manifest keeps working, a response can be cached under its hash, and a rollback is the previous manifest. `chdf seal --prune` lists hashes that no manifest references.
+
+### 12.3 Other controls
+
+- **Plans from outside (L11).** A permalink is decoded, validated against the `Plan` schema, shown, and run only on a user action. `chdf.frame(plan)` is the one way a loaded plan becomes a frame, and it executes nothing. Raw-SQL nodes are refused in safe mode.
+- **Console modes.** `safe`, the default on embedded pages, parses only chains and `expr` formulas, with no `eval`. `js` is for local use.
+- **Persistent cache** is opt-in (§11.2).
+- **CORS.** An authenticated app SHOULD allow its own origin, not `*`.
+- **Authentication.** Basic auth and the `X-ClickHouse-User` / `X-ClickHouse-Key` headers everywhere. Bearer tokens only where the deployment supports them **[OPEN O-7]**.
+
+---
+
+## 13. Errors and result metadata
+
+**Errors** carry a code, the verb's position in the chain, the offending expression rendered as text, and a suggestion where one exists.
+
+| Code | Raised when |
+| :-- | :-- |
+| `E-NAME`, `E-DUPCOL` | Unknown column, or a user-written name with the reserved prefix (§10); duplicate column |
+| `E-TYPE`, `E-COMBO`, `E-ORDER`, `E-ROLE` | Typing (including S23 non-integer JS number literals at plan compile), reduction validity, missing order, role misuse |
+| `E-LAW` | A stated law is not proved and may not be checked or assumed, or a run-time check found it broken |
+| `E-VALUE` | A literal or a bound parameter outside a closed domain (S25) |
+| `E-CAPABILITY`, `E-UNSUPPORTED-LOCAL` | Server or local engine lacks a feature |
+| `E-UNBOUND`, `E-PARAM` | A required parameter with no value at execution; a parameter used inconsistently, an optional parameter where nothing can be omitted, or a binding for a name the plan does not use (S26) |
+| `E-OFFLINE`, `E-UNOPENED` | A terminal on a frame with no connection (§4.1); any use of a name-only table before `open()` |
+| `E-BUDGET`, `E-CATALOG-SIZE` | Guard limits |
+| `E-SERVER` | Server exception, mapped to a plan node |
+| `E-STREAM-TRUNCATED`, `E-CODEC-LOSSY` | Transport truncation; `toFloat64Array` precision loss above $2^{53}$ without opt-in |
+| `E-DETACHED` | Use of a table whose buffers were handed away |
+| `E-IR` | Invalid, oversized or unsupported plan |
+| `E-INTERNAL` | The kernel rejected a pass's output: a compiler defect |
+
+Advisories use `A-` codes and never throw.
+
+| Code | Raised when |
+| :-- | :-- |
+| `A-KEY-FILTER`, `A-KEY-WRAPPED` | No filter on the leading sorting-key columns; a key column wrapped in a non-monotonic function |
+| `A-WIDE-STRING`, `A-EXACT-LARGE` | An unbounded string scan; an exact distinct or quantile over a large estimate |
+| `A-RIGHT-UNFILTERED`, `A-FINAL-LARGE` | An unfiltered right join input; `FINAL` on a large table |
+| `A-FANOUT` | A join whose right side has no uniqueness evidence (S7, §8.4) |
+| `A-INT-WRAP` | 64-bit arithmetic or an integer sum that can wrap (S14) |
+| `A-NONUNIQUE-ORDER` | A row pick made deterministic by a fallback tie-break (S10) |
+| `A-ASSUMED-LAG` | A causal result that rests on an assumed publication lag (§8.2) |
+| `A-VALUE-OUTSIDE` | A literal outside a declared list, or outside an observed list that was complete (S25) |
+
+**`Table.meta`:** `queryId`, `planHash`, `complete`, `incomplete`, `order`, `approximate`, `asOf`, `cache` (which tier answered), `schemaDrift`, `ledger`, `advice`, `cancelled`, and `stats` when the server provided them. Rows and bytes read are optional because a browser cannot always obtain them.
+
+---
+
+## 14. Conformance
+
+The claims in this document are executable.
+
+**Server matrix.** The baseline LTS and the newest release, each under these profiles: `join_use_nulls` 0 and 1; `aggregate_functions_null_for_empty` 0 and 1; `prefer_column_name_to_alias` 0 and 1; `readonly` 0, 1 and 2; `enable_nullable_tuple_type` and `sql_compatible_division_for_integers` 0 and 1 where they exist; each overflow mode set to `break`.
+
+| Suite | Checks |
+| :-- | :-- |
+| Golden SQL | Each verb compiles to reviewed, deterministic SQL, parameters and settings |
+| Determinism | The same plan, built by different construction paths and compiled in separate processes, yields identical bytes (L15) |
+| Semantics | Every S-rule (S1–S26) against expected values, across the matrix (L9) |
+| pandas parity | The pandas column of §7, run with pandas |
+| Differential | Optimised against unoptimised SQL (L3); codec against codec (L4) |
+| Types | Client-inferred type against `DESCRIBE` |
+| Plan-compile negatives | Every check the static types cannot make, each with its code: value-level literals, timestamp and decimal text, duplicate and unknown names, cross-frame references, parameter consistency and placement, reduction cells, order and role errors (§6.1) |
+| Property-based | Random pipelines against a small reference interpreter, shrunk to a minimal failing plan |
+| Source round trip | `parseSource(toSource(plan))` equals `plan` on generated plans |
+| TypeScript | Type assertions and rejections at marked positions (including `withRoles` hint narrowing and `inRange` placeholders), on the oldest and the newest supported compiler; an audit that each rejection fails for its stated reason; each pack's declared schema against a compiled example; type-check cost on a large catalog |
+| Oracles | Pure-`BigInt` reference implementations for decimal and ASOF fixtures. Test artifacts, not shipped. |
+| Wire | Parameter round-trip fuzz; failure injection at stream positions; headers readable and unreadable |
+| Completion | Side-effect-free evaluation in Chrome, Firefox and Node, plus zero-allocation `frame.c` identity across schema-preserving verbs (L2) |
+| Discovery | A fixture database with an `Enum`, a `LowCardinality` column, a recognised and an unrecognised `CHECK`, an `ASSUME`, a dictionary and a row policy. Checks declared domains, bounded and complete value lists, `distinctValues` vs `valueCounts`, `counts: false`, two identities, and a stale snapshot (L14, S25) |
+| Security | Each seal target's credential attempts ad-hoc SQL, with the expected outcome per target; public count-disclosure warning check; injection fuzz (L8); malicious permalinks (L11) |
+| Cross-reference | Every section, law, rule, question, code and identifier this document names resolves in the contracts and the tests, and the reverse |
+
+**Who may change what**
+- `LAWS.md` holds L1–L15 and the S-rules as quantified statements. `fixtures/` holds the pinned expected values. People own both: a change to either needs a human reviewer.
+- Code and checks may be written by anyone, an agent included. When a check fails, the code changes, never the law or the fixture.
+- The law suite runs every law's check and prints its evidence level: *proof*, *property*, *fixture* or *review*. CI fails when a law has no check or its evidence level drops.
+- The normative data files are `reductions.json`, `verbs.json`, `types.json` and `errors.json`: the reduction matrix (§5.3), each verb's schema, order, role and staging effect (§5.2, §8.1), the operator and promotion table (§6.1), and each code with its meaning and fix (§13). Tests iterate over them and `chdf guide` is generated from them. A cell changes only with the evidence its file names: a conformance run for `reductions.json` and `types.json`, a human reviewer for `verbs.json` and `errors.json`.
+- An **[OPEN]** question is decided by a person, in a dated decision record. An agent that reaches one stops and proposes; it does not choose. A **[HYP]** is settled by the measurement its milestone names, and the number in this document is then replaced by the measured one.
+- The repository's `AGENTS.md` says the same in a few lines: run `chdf guide`, do not edit laws or fixtures, stop at an open question, run the law suite before committing. `docs/history/implementation-plan.md` holds the full protocol.
+
+**Fixture rules**
+- Fixtures live in the repository and are defined there.
+- Float results are compared with a stated tolerance. No law promises bit-identical floats (§17).
+- Expected values are pinned literals, reviewed by a person. An oracle is a second implementation checked against the same literals; it never generates them.
+- The trade and quote fixture is the reference case: 12 named trades plus 2 boundary exclusions, run under both values of `allowExact` and of `join_use_nulls`.
+- Four cases pinned in addition to v0.2's lab: a duplicate `(symbol, time, sequence)`, a sequence above $2^{53}$, sub-millisecond timestamps, and a quotient just below a rounding tie.
+
+---
+
+## 15. Roadmap
+
+Milestones are ordered by risk. The first answers questions. `docs/history/implementation-plan.md` breaks each into work packages with inputs, acceptance tests and dependencies.
+
+**M0 — Spike.** Output is a filled-in capability table and measured budgets, not features.
+
+| Hypothesis | If false |
+| :-- | :-- |
+| Frozen own-property namespaces complete without side effects in three runtimes at realistic catalog sizes, with `frame.c` reused across schema-preserving verbs | Scoped catalogs, or pure getters (O-1) |
+| Arrow decodes at least $3\times$ faster than JSON on a stated device and dataset | Arrow becomes optional; RowBinary becomes the default |
+| A `RowBinaryWithNamesAndTypes` decoder fits $< 4$ KB gzipped and removes the JSON data transport projection (O-2) | Keep JSON plus the transport projection |
+| Every injected mid-stream failure is detected on every tier | Buffer small results; restrict streaming |
+| The settings each `readonly` level can change match §9.1 on Cloud and self-managed | Revise the probe table |
+| A row-limited subquery stops reading at its limit, with no settings privilege | Bound discovery with `max_rows_to_read` where changeable; elsewhere it needs `scan: "full"` |
+| `system.constraints` exists on the baseline | Read constraints from the table definition, or drop declared ranges (O-21) |
+| A synchronous 128-bit hash of canonical node bytes adds no measurable cost to building a chain | Hash lazily at `sql()`, and keep structural comparison for subplans |
+| Sharing unchanged column expressions between frames keeps a schema-changing verb on a 400-column table to one namespace allocation (§5.1) | Pure getters (O-1) |
+| The server rejects an unset substitution on every seal target, and folds a constant presence flag before index analysis (O-23) | One sealed variant per combination of optional parameters, up to a stated bound |
+| A subplan emitted once is executed once by the server | Recognising equal subplans saves typing and SQL text, not work, and §3.1 says so |
+
+**M1 — Core semantics.**
+- *M1A (Fluent AST & Kernel):* The typed builder surface (`Frame` verbs and expression types), types, S-rules (including S25/S26 and `inRange` expressions/placeholders), compiler, alias hygiene (O-3), `tableRef`, the offline `catalog` with `attach` and `frame(plan)`, the kernel check, the ledger with `expect`, `annotate` and `as` nodes, uniqueness evidence (§8.4), the law file, and the semantics, differential, type, determinism and plan-compile negative suites. Declared domains, `withRoles` static hint narrowing, `info()`, `distinctValues`, `valueCounts`. The normative data files (§14).
+- *M1B (Formula and source):* The `expr` parser and corpus; canonical source (`toSource`, `parseSource`, the chain grammar, the round-trip suite), after which fixtures and golden tests are written as source; core bundle measurement (moving `parseSource`/`toSource` to a package of their own if `chdf` exceeds budget).
+- *M1C (Wire and results):* `connect`, the capability probe, the `direct` and `mock` transports, parameter encoding on the wire, failure detection, the fallback codec and `chdf/arrow`, `Table`, and the terminals with the truncation probe. No earlier milestone built these: M0 only measures them and M3 only guards them.
+- *Exit:* all fixtures pass across the matrix, through the product's own transport; the core bundle budget and a compile-time budget for a reference chain are locked from measurement.
+
+**M2 — Time and joins.** `resample`, `roll`, ASOF with audit, roles, model inference (§8.5), `checkCausal`, the `ts` pack with its schema helpers (`PreserveCol`, `SumCol`, `MeanCol`).
+
+**M3 — Guards and cache.** Advisor, cost guard (`auto`, `preflight` and `server` modes), completeness reporting, in-memory and server caches. Bounded discovery: `values` (with `counts: false`), `describe`, `observe`, automatic observation and `chdf pull --profile`.
+
+**M4 — Console and sealing.** Safe-mode console and permalinks; controls drawn from `info()` and unbound parameters (including optional filters and time ranges); sealed options queries with public frequency-disclosure warnings; `chdf check` and `chdf guide`; `chdf seal` for `endpoints` and `handlers`, then `views`.
+
+**M5 — By demand.** `qf`, `otel`, the local subset, persistent cache.
+
+---
+
+## 16. Open questions
+
+| | Question | Decide at |
+| :-- | :-- | :-- |
+| O-1 | Does reusing frozen `frame.c` across schema-preserving verbs keep eager allocation fast enough on 400-column tables, or do schema-changing verbs still need pure getters? | M0 |
+| O-2 | Fallback codec: JSON with the transport projection, or `RowBinaryWithNamesAndTypes`? | M0 |
+| O-3 | Alias hygiene. Working answer: internal names in every stage, user names only in the final projection. Confirm on every analyzer in the matrix. | M1 |
+| O-4 | Do parameterized views accept definer security on target versions? | M4 |
+| O-5 | Exact quantiles of `Decimal` columns. | M1 |
+| O-6 | Checked 64-bit arithmetic. | M1 |
+| O-7 | Which deployments accept bearer tokens. | M0 |
+| O-8 | The `fn` namespace: a generated static list, or built at connect? A static list also lets `fn.<name>` type-check under `noUncheckedIndexedAccess`, which an index signature does not. | M1 |
+| O-9 | When framing's base64 cost is worth paying. | M0 |
+| O-10 | Is the Arrow end-of-stream marker reliable enough that its absence signals failure? | M0 |
+| O-11 | Can a time window that excludes later same-timestamp rows be expressed without switching to a `rows:` frame? | M2 |
+| O-14 | Rounding modes beyond half-away and truncation need a remainder-aware division. Specify them or drop them. | M1 |
+| O-15 | Storage for decimals wider than 64 bits: limb arrays or boxed `bigint`. Storage for `UUID`, `IPv6` and `FixedString`, which are fixed-width binary on the wire. | M0 |
+| O-17 | Result width of `mod`, and of `neg` on unsigned input. Until pinned, their static type is an integer of unknown width. Result type of `plus` and `minus` on a `Date`. | M1 |
+| O-18 | Which pure kernel functions get a machine-checked proof, and in which tool. Candidates: canonical form, the parameter encoder's round trip, the rounding lemma behind S13. | After M1 |
+| O-19 | Can `chdf guide` be complete and still fit one reading by a model? | M4 |
+| O-20 | Dictionary lookups: a typed core node, or `fn.dictGet` with a stated type? Labels in `values()` need one of them. | M3 |
+| O-21 | Which `CHECK` shapes to recognise beyond the four in §4.2, and where constraints come from when `system.constraints` is absent. | M0 |
+| O-22 | A bounded discovery read is biased towards the rows the server reaches first. Is a time-bounded default better where an event-time role exists? | M3 |
+| O-23 | Does ClickHouse constant-fold `{_chdf_set_p:UInt8} = 0 OR col = {p:Type}` before primary-key index pruning on shape-locked endpoints? If not, optional parameters on sorting keys warn or emit distinct endpoint variants in `seal`. The server rejects an unset substitution, so an omitted parameter still needs a value. | M1 |
+| O-24 | Canonical source: the chain grammar, how literals and types are spelt, and where the IR version travels, in the text or in the permalink around it. | M1B |
+| O-25 | The sealable module: what an exported frame function receives, how options queries are named, and which of an options query's parameters is the search text. | M4 |
+| O-26 | Analytics that need a new node or kernel: top-N per group (`LIMIT n BY`), `rowNumber` and `rank`, sampling, right and full outer joins. Add them, or leave them to `fn`, `sql` and packs. | M2 |
+| O-27 | Laws about a result as well as about a frame: complete, exact, no older than a bound. They need no extra query. | M3 |
+
+**Decided**
+- *O-12, 2026-11-24.* `sum` of no rows is 0 by default. `sumOrNull()` returns NULL instead (S4).
+- *O-13, 2026-11-24.* NaN is a value, not a missing marker. Frame-level `nanToNull()` converts every float column at once (S3).
+- *O-16, 2026-11-24.* Literals are strict for every column type (S23), checked synchronously at plan compile for fractional/out-of-range JS numbers.
+- *Framing, 2026-11-24.* The project is pandas-inspired, not pandas-compatible (§7).
+- *Schema first, 2026-11-24.* Autofill of dimensions, enums and constrained values is a first-order requirement (I1, L14, §4).
+- *Observation, 2026-11-24.* Loading observed values is explicit by default; `connect({ observe: "auto" })` is the opt-in (§4.5).
+- *Time range parameters, 2026-11-25 (v0.4).* `inRange(from, to)` accepts literals, `param()` placeholders and temporal row expressions (`ago(...)`) (S15, S25).
+- *Optional filter parameters, 2026-11-25 (v0.4).* `param.optional(name)` explicitly marks optional filter parameters (`required: false`) and binds `undefined` as predicate omission, keeping SQL `NULL` strictly separate (S26).
+- *Count-free public options, 2026-11-25 (v0.4).* `distinctValues()` and `values(col, { counts: false })` list values without frequency disclosure (§4.4, §12.2).
+- *Static hint narrowing on `withRoles`, 2026-11-25 (v0.4).* Inline string `values` declared on `TStr` columns via `withRoles` narrow `TStr<Hint>` statically (§4.3).
+- *Guard mode names, 2026-11-25 (v0.5).* `"auto"`, `"preflight"` and `"server"`, as the v0.4 contracts and tests already had them (§11.1).
+
+**Adopted with the baseline.** Proposed in v0.5 and adopted by decision 0001. The review gives the reason for each (`docs/history/v0.4-review.md` §6). Any of them can be reopened by an issue and a new decision record.
+- *P-1, positioning.* §1 leads with five commitments. "Pandas-inspired" describes the vocabulary and lives in §5 and §7.
+- *P-2, optional parameters.* Omission removes the criterion from its `and`, `or` or `not`; range bounds are independent; a typed optional parameter is not nullable; `E-PARAM` (S26).
+- *P-3, declarations are nodes.* `as`, `annotate` and `expect` are in the plan; `Plan.require` is gone (§3.1).
+- *P-4, `typed` is static only.* Erased, and not a ledger entry (§5.6, §8.3).
+- *P-5, sealed hash.* Over what the server runs, with the plan hash recorded beside it (§12.2).
+- *P-6, offline catalog.* `catalog(snapshot)`, `attach`, `frame(plan)`, `E-OFFLINE`; a `Connection` is a `Catalog` (§4.1).
+- *P-7, uniqueness evidence.* One definition for L7, S1, S7, S10 and S20; an annotated `tieBreakSeq` counts as assumed uniqueness (§8.4).
+- *P-8, model inference.* A closed table of rules; those marked † are hypotheses (§8.5).
+- *P-9, L15.* Compiling is a function (§2).
+- *P-10, `planHash`.* Synchronous, 128 bits, a fingerprint (§3.1).
+- *P-11, `agg`.* A whole-frame reduction as a verb (§5.2).
+- *P-12, static tightenings.* `select` and laws need a name; `expect` takes `check` or `assume`; `values` without counts orders by value; no `Nullable(Nullable)` (contracts).
+- *P-13, normative data files.* `verbs.json`, `types.json` and `errors.json` beside `reductions.json` (§14).
+- *P-14, canonical source at M1B.* Built before the console, so fixtures can be written in it (§5.4, §15).
+- *P-15, reserved prefix.* `_chdf_` (§10).
+- *P-16, literal text.* A timestamp string carries a zone designator (S15); a `search` parameter is a `String` (S25).
+
+---
+
+## 17. Known limits
+
+A flat list, to read before trusting a result.
+- The static types are provisional until each server version has been checked against `DESCRIBE` (§6.1).
+- Fractional JS `number` literals passed to `TInt` or `TDecimal` cannot be rejected by `tsc` alone and are caught synchronously at plan compile (`.sql()` / `.toIR()`) (§6.1, S23).
+- Every guarantee is about chdf's contract on the tested server versions. A server defect or an untested version is outside it.
+- Floats are not exact. Parallel aggregation can change the last bits of a float sum between runs.
+- `checkCausal` and every law on a frame are relative to declarations. A wrong role gives a wrong certificate.
+- An opaque node switches off pruning, role propagation and causal checking for whatever flows through it.
+- A dynamic frame is checked at plan compile, not by TypeScript.
+- A column reference is a name. Used in a frame that lacks the column, it passes the TypeScript checker and fails at plan compile with `E-NAME` (§5.1).
+- `typed<S>()` and the type arguments of `connect`, `catalog`, `view` and `query` are erased. A wrong one gives wrong static types, not a wrong query; the schema that arrives with the data is authoritative (§6.2).
+- Inside code that is generic in the schema, column operators are not available statically. Such code works on `untyped()` (§5.6).
+- Dynamic access (`r.level`, `fn.sigmoid`, an untyped `chdf.db`) is an index signature, so under `noUncheckedIndexedAccess` each access needs `!` or `col(name)`. Generated catalog types avoid this.
+- Only a type closes a domain. Constraints, annotations and observed lists advise and never reject (§4.2).
+- An observed list is true of one read by one identity. A bounded read can miss values, and says so (§4.5).
+- ClickHouse has no foreign keys. The link from a code to its labels is an annotation, and a wrong one gives wrong labels.
+- Static suggestions (`TStr<Hint>`) exist for string columns only. Other types get their values at run time.
+- A proof, where one exists, is about chdf's model of the server, not the server.
+- A credential in a browser is public. chdf narrows what it can do only through what the server enforces (§12).
+- The `direct` transport and every terminal are M1C work. Until then `sql()` compiles and any ClickHouse client runs the result.
+- A cross-origin page may not see response headers, and then progress and some failure detail degrade (§9).
+- The local subset (`chdf/local`) is intentionally small (no windows, resamples or ASOF joins offline), and there are no writes.
+- Whatever §16 still lists as open.
+
+---
+
+## Appendix A — Lineage Summary (v0.2 $\to$ v0.5)
+
+| Area | v0.2 | v0.3 | v0.4 | v0.5 |
+| :-- | :-- | :-- | :-- | :-- |
+| Positioning | pandas-like | pandas-inspired, schema first | Same | Five commitments lead §1; pandas wording moves to §5 and §7 |
+| Execution & Namespaces | L1, L2 with pack keys on records | Pack keys removed; `.pipe()` | Zero-allocation `frame.c` reuse on schema-preserving verbs | Unchanged column expressions shared between frames; offline `catalog(snapshot)`, `attach`, `frame(plan)` |
+| Plan | — | Derived-free canonical plan, Merkle hash | Laws in `Plan.require`; `.as` and `withRoles` outside the plan | Declarations are nodes: `as`, `annotate`, `expect`; hash is synchronous and a fingerprint; L15 |
+| Discovery & Domains | `hydrateEnums`; observed values inside `ChDtype` | Domains with standing (`closed`, `declared`, `observed`); `info`, `valueCounts`, `values`, `describe`, `observe` | Adds `distinctValues` verb and `counts: false` on `values()` to avoid frequency leaks; static `TStr<Hint>` narrowing on `withRoles` | Model inference rules stated (§8.5); a `search` parameter is text |
+| Parameters | Typed `param(name, type)` only | Untyped `param(name)` inferred from comparison column (S25); `SealedEntryBase.required` unplumbed | `inRange` accepts `param()` and `ago()`; `param.optional()` plumbs `required: false` end-to-end (S26) | Omission removes the criterion, range bounds are independent, `E-PARAM`; sealed once with presence flags |
+| Order and uniqueness | Implicit | L7, S1, S10, S20 each in their own words | Same | One definition of uniqueness evidence and total order (§8.4) |
+| Packs | Baked into core AST | Pure functions via `.pipe()`; `untyped()` / `typed()` | Adds schema-derivation helpers (`PreserveCol`, `SumCol`, `MeanCol`, `FloatCol`, `CountCol`) | One generic shape: `untyped()` in, `typed<Out>()` out; `typed` is static only; `AnyFrame` |
+| Cost guard | Cached by plan shape only | Parameter-aware `EXPLAIN ESTIMATE` | Adds `guardMode` (`"auto"`, `"preflight"`, `"server"`) | Document aligned with the contracts |
+| Sealing | — | Hash-addressed routes and views | Count-free options | Hash covers what the server runs; plan hash recorded beside it |
+| Core bundle | Hard 22 KB gate with solvers + parser | Solvers moved to `qf`; 22 KB `[HYP M1]` | M1A/M1B split; 22–30 KB `[HYP M1]` | Canonical source built at M1B |
+
+---
+
+## Appendix B — Contract Changes
+
+### B.1 From v0.4 to v0.5
+
+Applied in `contracts.ts`. The first two rows are defects: the v0.4 file and its tests did not compile.
+
+| Contract | v0.4 | v0.5 | Why |
+| :-- | :-- | :-- | :-- |
+| `Frame.rename` | Return type failed its `Schema` constraint | Wrapped in `AsSchema<...>` | The file did not type-check on any compiler |
+| `AnyFrame`; `Builders`, `ParameterOptions`, `FixtureLab`, `FrameFn` | Took `Frame<Schema>`, to which no frame is assignable | Take `AnyFrame`; `FrameFn` defaults to the dynamic schema | `Frame<S>` is invariant in `S` (§5.6) |
+| `Catalog`, `catalog()`, `Connection.attach`, `Catalog.frame`, `AnyConnection` | No offline entry point, and no path from a `Plan` or an offline frame to execution | Added; `Connection extends Catalog` | L10, L11, §4.1 |
+| `PlanNode`, `ExprNode`, `Plan` | `Plan.require`; no node for `.as` or `withRoles` | `expect`, `annotate` and `as` nodes; `require` removed | A plan holds what changes a result or a verdict (§3.1) |
+| `LedgerSource` | Included `typed` | Removed | `typed<S>()` is erased (§5.6) |
+| `ParamBuilder.optional(name, type)` | `Expr<T, true>` | `Expr<T, N>` | Omission removes a criterion; it is never NULL (S26) |
+| `ErrorCode` | `E-UNBOUND` covered offline frames and parameters | Adds `E-OFFLINE` and `E-PARAM` | One meaning per code (§13) |
+| `ValuesOptions` | `counts: false` with `order: "count"` accepted | A union: without counts, the order is by value | Static where it is cheap |
+| `law.unique`, `law.notNull`, `Frame.select`, `ExpectOptions`, `t.Nullable` | Accepted no names, `check` with `assume`, and `Nullable(Nullable)` | Rejected statically | Same |
+| `Frame.agg` | A whole-frame reduction only as `groupBy([])` | Added | §5.2 |
+| `CompiledQuery.relative` | `{ name, back }` | Adds `type` | Another client can bind it (§3.1) |
+| `SealedEntryBase` | `hash` over the plan and compiler version | `hash` over what the server runs; adds `planHash` | Additive deploys (§12.2) |
+| `Roles.uniqueOrder`, `planHash`, `Frame.typed`, `Frame.bind` | — | Doc comments restated | §8.4, §3.1, §5.6, S26 |
+| `snapshotVersion`, `sealVersion` | `"0.4"` | `"0.5"` | |
+
+### B.2 From v0.3 to v0.4
+
+As shipped in `Chframe_V0_4_Contracts.ts`. Four rows of the v0.4 appendix described shapes the file did not have; they are corrected here.
+
+| Contract | v0.3 | v0.4 | Why |
+| :-- | :-- | :-- | :-- |
+| `TimeAccessors.inRange` | `(from: string \| Date, to: string \| Date)` | Accepts `Lit<T> \| Placeholder<string> \| TimeBoundExpr` | Time-range forms (`param("from")`) and relative windows (`ago("24h")`) are essential (S15, S25) |
+| `Placeholder` & `param` | `Placeholder<Name>`; always required | `Placeholder<Name, Required extends boolean = boolean>`; adds `param.optional(...)`; the `param` node gains `optional?: true` and `ParamInfo` gains `required: boolean` | Connects `SealedEntryBase.parameters[].required` and defines optional parameters (S26) |
+| `Frame.distinctValues` & `ValuesOptions.counts` | Only `valueCounts` (always emits `count`) | Adds `distinctValues(col, opts)` returning `Frame<{ value }>`, and `counts` on `ValuesOptions` | Prevents trade/row volume disclosure on public sealed pages and skips count state when unneeded (§4.4, §12.2) |
+| `Frame.withRoles` | Returns `Frame<S>` unchanged | `withRoles<const R extends ScopedRoles<keyof S & string>>(roles: R): Frame<WithRoleHints<S, R>>` | Inline declared string dimension `values` statically narrow `TStr<Hint>` in the editor (§4.3) |
+| `Frame.bind` | Accepts scalar JS primitives and `null` | Also accepts arrays, and `undefined` to omit optional parameters (S26) | Clean local execution of optional form filters |
+| `QueryBudget.guardMode` | Implicit pre-flight `EXPLAIN ESTIMATE` | `"auto" \| "preflight" \| "server"` | Saves 1 RTT on Cloud when server read limits are probed changeable (§11.1) |
+| `Codec` | No RowBinary | Adds `"row_binary"` | M0 can measure it (§9.3, O-2) |
+| Pack type helpers | Only `untyped()` / `typed<Out>()` | Exports `PreserveCol`, `SumCol`, `MeanCol`, `FloatCol`, `CountCol`, `NumericKey` | Lets packs like `ts.ohlcv` declare exact output types (§5.6) |
+
+---
+
+## Appendix C — Adopted from Bend 2
+
+Bend 2 is a proof-checked language aimed at code written by AI agents. chdf takes its discipline, not its technology.
+
+| Bend 2 | chdf | Where |
+| :-- | :-- | :-- |
+| A person writes the laws; the agent writes the proofs, and cannot ship without them | People own `LAWS.md` and the fixtures; code and checks may come from an agent | §14 |
+| A change that breaks a law fails to check | `expect(law)` must be proved, or explicitly checked or assumed | §8.3 |
+| Escapes from a check are marked in the source (`@unsafe`) | One ledger lists every assumption and every opaque node | §8.3 |
+| A small kernel re-checks what the larger checker accepted | The kernel validates what untrusted passes emit | §3.5, §10 |
+| Candid notes on what is and is not trusted | A trusted-base statement, evidence levels per law, and a flat list of limits | §2, §3.5, §17 |
+| Effects appear in types, and the available ones are listed | A closed effect list; everything without a Promise is pure, and the clock is an argument | §3.4, L10 |
+| Recursion must terminate unless marked | Passes are fixed in number and every iterating construct is bounded | L13 |
+| A hub package is identified by its hash | Plans are Merkle-hashed; sealed queries are addressed by hash | §3.1, §12.2 |
+| Values are affine: one owner, no sharing | Result buffers have one owner and move between threads | §9.7 |
+| `bend guide` prints the whole language for an agent | `chdf guide`, and a canonical source form for plans | §3.2, §5.4 |

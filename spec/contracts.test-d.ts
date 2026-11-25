@@ -1,0 +1,1014 @@
+/**
+ * chdf — Type tests for the contracts (spec v0.5)
+ *
+ * Compile-only. Run with `tsc -p spec` on the oldest and the newest supported
+ * compiler (TypeScript 5.0 and current); `npm run gates` does both.
+ *
+ * Every `@ts-expect-error` line is a case the contracts must reject. If the
+ * contracts stop rejecting one, the compiler reports the unused directive.
+ * A directive covers the next line only, so it sits directly above the line
+ * that carries the error, and that line holds one statement.
+ */
+
+import {
+  aggFn,
+  ago,
+  build,
+  canonicalize,
+  catalog,
+  connect,
+  count,
+  expr,
+  fn,
+  law,
+  lit,
+  loadPlan,
+  param,
+  parseSource,
+  planHash,
+  sql,
+  t,
+  tableRef,
+  toLocal,
+  toSource,
+  when,
+  type Agg,
+  type AnyConnection,
+  type AnyFrame,
+  type CatalogSnapshot,
+  type ColType,
+  type CompiledQuery,
+  type CountCol,
+  type DecimalValue,
+  type ErrorCode,
+  type Expr,
+  type ExprNode,
+  type FloatCol,
+  type Frame,
+  type FrameFn,
+  type GuardMode,
+  type InstantValue,
+  type InvalidVal,
+  type LedgerSource,
+  type Lit,
+  type MeanCol,
+  type NumericKey,
+  type OptionalPlaceholder,
+  type ParameterOptions,
+  type Placeholder,
+  type Plan,
+  type PlanNode,
+  type PreserveCol,
+  type Schema,
+  type SealManifest,
+  type Simplify,
+  type SumCol,
+  type Table,
+  type TBool,
+  type TDecimal,
+  type TEnum,
+  type TemporalKey,
+  type TFloat,
+  type TInt,
+  type TOpaque,
+  type TStr,
+  type TTime,
+  type TypeText,
+} from "./contracts";
+
+type Equal<A, B> =
+  (<X>() => X extends A ? 1 : 2) extends (<X>() => X extends B ? 1 : 2)
+    ? true
+    : false;
+
+declare function assert<T extends true>(): void;
+
+// ---------------------------------------------------------------------------
+// Offline tables with static schemas (L10)
+// ---------------------------------------------------------------------------
+
+const trades = tableRef("market", "trades", {
+  symbol: t.LowCardinality(t.String),
+  ts: t.DateTime64(3, "UTC"),
+  seq: t.UInt64,
+  side: t.Enum("BUY", "SELL"),
+  venue: t.LowCardinality(t.String),
+  price: t.Decimal(18, 4),
+  qty: t.UInt32,
+  fee: t.Nullable(t.Float64),
+});
+
+const quotes = tableRef("market", "quotes", {
+  symbol: t.LowCardinality(t.String),
+  available_at: t.DateTime64(3, "UTC"),
+  sequence: t.UInt64,
+  quote_id: t.String,
+  bid: t.Nullable(t.Decimal(18, 4)),
+  ask: t.Nullable(t.Decimal(18, 4)),
+});
+
+// ---------------------------------------------------------------------------
+// The spec's first example (§5.1)
+// ---------------------------------------------------------------------------
+
+const bars = trades
+  .filter((r) => [
+    r.symbol.eq("SPY"),
+    r.side.is.BUY,
+    r.ts.inRange("2026-10-05T14:30:00Z", "2026-10-05T14:40:00Z"),
+  ])
+  .resample("5m", { on: "ts", by: ["symbol"], tz: "UTC" })
+  .agg((r) => ({
+    volume: r.qty.sum(),
+    vwap: r.price.wavg(r.qty),
+  }))
+  .sortBy("symbol", "ts");
+
+type Bars = typeof bars extends Frame<infer S> ? S : never;
+
+assert<
+  Equal<
+    Bars,
+    {
+      readonly symbol: ColType<TStr, false>;
+      readonly ts: ColType<TTime, false>;
+      readonly volume: ColType<TInt<64, false>, false>; // sum of UInt32 is UInt64, and 0 for no rows (S4)
+      readonly vwap: ColType<TDecimal, true>; // stays decimal (S13), NULL for no rows
+    }
+  >
+>();
+
+async function terminals() {
+  // L1: awaiting a frame yields the frame, not a result.
+  const same = await bars;
+  assert<Equal<typeof same, typeof bars>>();
+
+  const tb = await bars.head(20);
+  const volume = tb.col("volume").get(0);
+  const vwap = tb.col("vwap").get(0);
+  const ts = tb.col("ts").get(0);
+  assert<Equal<typeof volume, bigint>>(); // L5: UInt64 is a bigint
+  assert<Equal<typeof vwap, DecimalValue | null>>();
+  assert<Equal<typeof ts, InstantValue>>();
+  assert<Equal<typeof tb.meta.complete, true | false | "unknown">>(); // L6
+
+  // @ts-expect-error unknown column
+  tb.col("vwop");
+
+  const local = toLocal(tb).filter((r) => r.symbol.eq("SPY")).head(5);
+  assert<Equal<typeof local, Table<Bars>>>();
+}
+
+// ---------------------------------------------------------------------------
+// Integer promotion and lossless numerics (S14, L5)
+// ---------------------------------------------------------------------------
+
+const ints = tableRef("x", "ints", {
+  i8: t.Int8,
+  u8: t.UInt8,
+  i16: t.Int16,
+  i32: t.Int32,
+  u32: t.UInt32,
+  i64: t.Int64,
+  u64: t.UInt64,
+  f: t.Float64,
+  d: t.Decimal(18, 4),
+});
+
+const n = ints.c;
+assert<Equal<typeof n.i8, Expr<TInt<8, true>, false>>>();
+
+const a1 = n.u8.add(n.i16);    // next size after the wider operand, signed if either is
+const a2 = n.i32.add(n.i32);   // 32 bits promotes to 64
+const a3 = n.i32.add(1);       // a literal takes the column's type (S23)
+const a4 = n.u32.sub(n.u32);   // subtraction is always signed
+const a5 = n.i64.mul(n.i8);    // from 64 bits the wider operand wins
+const a6 = n.i32.div(n.i32);   // true division
+const a7 = n.d.div(n.i32);     // decimal division, NULL on a zero divisor
+const a8 = n.d.mul(n.f);       // a float beside a decimal gives a float
+const a9 = n.u8.neg();
+const a10 = n.i32.floordiv(2);
+const a11 = n.u64.add(n.i64);  // not representable
+
+assert<Equal<typeof a1, Expr<TInt<32, true>, false>>>();
+assert<Equal<typeof a2, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof a3, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof a4, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof a5, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof a6, Expr<TFloat, false>>>();
+assert<Equal<typeof a7, Expr<TDecimal, true>>>();
+assert<Equal<typeof a8, Expr<TFloat, false>>>();
+assert<Equal<typeof a9, Expr<TInt<16, true>, false>>>();
+assert<Equal<typeof a10, Expr<TInt<32, true>, true>>>();
+assert<Equal<typeof a11 extends InvalidVal ? true : false, true>>();
+
+// A statically invalid value has no operators, and no verb accepts it.
+// @ts-expect-error invalid value has no operators
+a11.add(1);
+// @ts-expect-error verbs reject invalid values
+ints.assign(() => ({ bad: a11 }));
+
+// Reductions: static nullability follows S4.
+const s1 = n.i8.sum();
+const s2 = n.i8.sum({ minCount: 1 });
+const s2b = n.d.sumOrNull();
+const s3 = n.i32.mean();
+const s4 = n.d.mean();
+const s5 = n.f.quantile(0.5);
+const s6 = n.i32.count();
+
+assert<Equal<typeof s1, Agg<TInt<64, true>, false>>>();
+assert<Equal<typeof s2, Agg<TInt<64, true>, true>>>();
+assert<Equal<typeof s2b, Agg<TDecimal, true>>>();
+assert<Equal<typeof s3, Agg<TFloat, true>>>();
+assert<Equal<typeof s4, Agg<TDecimal, true>>>();
+assert<Equal<typeof s5, Agg<TFloat, true>>>();
+assert<Equal<typeof s6, Agg<TInt<64, false>, false>>>();
+
+// Frame-level conversion: float columns become nullable, nothing else changes (S3).
+const cleaned = ints.nanToNull();
+type Cleaned = typeof cleaned extends Frame<infer S> ? S : never;
+assert<Equal<Cleaned["f"], ColType<TFloat, true>>>();
+assert<Equal<Cleaned["i32"], ColType<TInt<32, true>, false>>>();
+assert<Equal<Cleaned["d"], ColType<TDecimal, false>>>();
+
+// Float-only operators exist only on floats.
+n.f.nanToNull();
+// @ts-expect-error nanToNull is float-only
+n.i32.nanToNull();
+
+// @ts-expect-error a string is not a numeric literal
+n.i32.add("1");
+// Decimal text is the exact way to write a fractional decimal literal.
+n.d.mul("0.5");
+
+// ---------------------------------------------------------------------------
+// Composite reductions and scopes (§5.3, S21)
+// ---------------------------------------------------------------------------
+
+const returns = tableRef("research", "returns", {
+  symbol: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  ret: t.Nullable(t.Float64),
+  mkt_ret: t.Float64,
+});
+
+const beta = (ret: Expr<TFloat, boolean>, mkt: Expr<TFloat, boolean>) =>
+  ret.cov(mkt).div(mkt.var());
+
+const withBeta = returns.assign((r) => ({
+  beta63: beta(r.ret, r.mkt_ret).roll({ window: "63d", on: "ts", by: "symbol", minPeriods: 40 }),
+  beta_itd: beta(r.ret, r.mkt_ret).cum({ by: "symbol", orderBy: "ts" }),
+}));
+
+type WithBeta = typeof withBeta extends Frame<infer S> ? S : never;
+assert<Equal<WithBeta["beta63"], ColType<TFloat, true>>>();
+assert<Equal<WithBeta["beta_itd"], ColType<TFloat, true>>>();
+
+// A calendar unit is not a window length (§5.3).
+// @ts-expect-error calendar duration rejected for rolling window
+returns.c.ret.mean().roll({ window: "3mo" });
+// A scope applies to a reduction, not to a row expression.
+// @ts-expect-error row expression has no roll()
+returns.c.ret.roll({ window: "63d" });
+// A reduction is not a predicate, and a row expression is not a measure.
+// @ts-expect-error reduction is not a predicate
+returns.filter((r) => r.ret.mean());
+// @ts-expect-error row expression is not an aggregate measure
+returns.groupBy("symbol").agg((r) => ({ x: r.ret }));
+
+// ---------------------------------------------------------------------------
+// Predicates, enums, names
+// ---------------------------------------------------------------------------
+
+trades.filter(trades.c.side.is.SELL, trades.c.qty.gt(100));
+trades.filter((r) => r.venue.eq("NYSE").and(r.fee.isNull()));
+
+// @ts-expect-error a number is not a predicate
+trades.filter((r) => r.qty);
+// @ts-expect-error not a declared label
+trades.c.side.is.HOLD;
+// @ts-expect-error not a declared label
+trades.c.side.eq("HOLD");
+// @ts-expect-error unknown column
+trades.select("symbol", "prise");
+// @ts-expect-error L2: the column record has no methods of its own
+trades.groupBy("symbol").agg((r) => ({ n: r.count() }));
+// @ts-expect-error string accessors are not on numbers
+trades.c.qty.str;
+
+const renamed = trades.rename({ qty: "size" }).drop("fee", "venue");
+type RenamedS = typeof renamed extends Frame<infer S> ? S : never;
+assert<Equal<"size" extends keyof RenamedS ? true : false, true>>();
+assert<Equal<"qty" extends keyof RenamedS ? true : false, false>>();
+assert<Equal<"fee" extends keyof RenamedS ? true : false, false>>();
+
+const notional = trades
+  .assign((r) => ({ notional: r.price.mul(r.qty) }))
+  .select("symbol", "notional");
+type Notional = typeof notional extends Frame<infer S> ? S : never;
+assert<
+  Equal<
+    Notional,
+    {
+      readonly symbol: ColType<TStr, false>;
+      readonly notional: ColType<TDecimal, false>;
+    }
+  >
+>();
+
+// ---------------------------------------------------------------------------
+// Joins (S6–S9, S20)
+// ---------------------------------------------------------------------------
+
+const refs = tableRef("market", "refs", {
+  symbol: t.String,
+  venue: t.String,
+  lot: t.UInt16,
+});
+
+const joined = trades.join(refs, { on: "symbol", how: "left", expect: "m:1" });
+type JoinedS = typeof joined extends Frame<infer S> ? S : never;
+assert<Equal<JoinedS["venue"], ColType<TStr, false>>>();             // the left side keeps its names
+assert<Equal<JoinedS["venue_right"], ColType<TStr, true>>>();        // a collision takes the suffix; a left join makes it nullable
+assert<Equal<JoinedS["lot"], ColType<TInt<16, false>, true>>>();
+
+const semi = trades.join(refs, { on: "symbol", how: "semi" });
+assert<Equal<typeof semi, typeof trades>>();
+
+// @ts-expect-error the key must exist on both sides
+trades.join(refs, { on: "qty" });
+
+const matched = trades.asofJoin(quotes, {
+  on: "symbol",
+  time: ["ts", "available_at"],
+  tolerance: "2s",
+  allowExact: true,
+  tieBreak: "sequence",
+  validateMatch: {
+    valid: (q) => q.bid.gt(0).and(q.ask.ge(q.bid)),
+    as: "quote_status",
+  },
+});
+
+type Matched = typeof matched extends Frame<infer S> ? S : never;
+assert<Equal<Matched["quote_status"], ColType<TEnum<"valid" | "invalid" | "unmatched">, false>>>();
+assert<Equal<Matched["bid"], ColType<TDecimal, true>>>();
+assert<Equal<Matched["available_at"], ColType<TTime, true>>>(); // the right-hand time stays, for age and audit
+
+// @ts-expect-error a tie-break is required: name one or assert uniqueness
+trades.asofJoin(quotes, { on: "symbol", time: ["ts", "available_at"] });
+
+// ---------------------------------------------------------------------------
+// Dynamic schemas, escape hatches, relative time, parameters
+// ---------------------------------------------------------------------------
+
+const untyped = tableRef("logs", "events")
+  .filter((r) => r.level.eq("error").and(r.ts.gt(ago("1h"))))
+  .assign((r) => ({ route: r.attrs.at("http.route"), score: fn.sigmoid(r.x).as(t.Float64) }))
+  .groupBy("route")
+  .agg((r) => ({ n: count(), seen: r.route.count(), p95: r.duration.quantile(0.95) }));
+untyped.sql();
+untyped.sql({ codec: "row_binary" });
+
+const sealed = trades.filter((r) => r.symbol.eq(param("sym", t.String))).last("1h");
+assert<Equal<typeof sealed, typeof trades>>();
+
+const formula = expr<TDecimal>`price * qty / ${100}`;
+formula.sum();
+const unknownFormula = expr`price * qty`;
+// @ts-expect-error the type of a formula is opaque until stated
+unknownFormula.sum();
+
+// ---------------------------------------------------------------------------
+// Packs are functions (§5.6) + v0.4 pack schema helpers
+// ---------------------------------------------------------------------------
+
+// Generic code works on the untyped view, with column names as strings.
+const positive = (column: string) => <S extends Schema>(frame: Frame<S>) =>
+  frame.untyped().filter((r) => r[column]!.gt(0)).typed<S>();
+
+const piped = trades.pipe(positive("qty"));
+assert<Equal<typeof piped, typeof trades>>();
+
+// v0.4: Typed schema-transforming pack using PreserveCol, SumCol, MeanCol, FloatCol, CountCol.
+declare function ohlcv<
+  S extends Schema,
+  On extends TemporalKey<S>,
+  Price extends NumericKey<S>,
+  Size extends NumericKey<S>,
+  const By extends keyof S & string = never,
+>(options: {
+  readonly on: On;
+  readonly every: "1m" | "5m" | "1h" | "1d";
+  readonly by?: readonly By[];
+  readonly price: Price;
+  readonly size: Size;
+  readonly tz?: string;
+}): (
+  frame: Frame<S>,
+) => Frame<
+  Simplify<
+    Pick<S, By> & {
+      readonly [P in On]: ColType<TTime, false>;
+    } & {
+      readonly open: PreserveCol<S, Price, true>;
+      readonly high: PreserveCol<S, Price, true>;
+      readonly low: PreserveCol<S, Price, true>;
+      readonly close: PreserveCol<S, Price, true>;
+      readonly volume: SumCol<S, Size>;
+      readonly vwap: MeanCol<S, Price>;
+      readonly vol: FloatCol<S, Price>;
+      readonly trades: CountCol;
+    }
+  >
+>;
+
+const ohlcvBars = trades.pipe(
+  ohlcv({ on: "ts", every: "5m", by: ["symbol"], price: "price", size: "qty", tz: "UTC" }),
+);
+type OhlcvBars = typeof ohlcvBars extends Frame<infer S> ? S : never;
+assert<Equal<OhlcvBars["open"], ColType<TDecimal, true>>>();
+assert<Equal<OhlcvBars["volume"], ColType<TInt<64, false>, false>>>();
+assert<Equal<OhlcvBars["vwap"], ColType<TDecimal, true>>>();
+assert<Equal<OhlcvBars["vol"], ColType<TFloat, true>>>();
+assert<Equal<OhlcvBars["trades"], ColType<TInt<64, false>, false>>>();
+
+// @ts-expect-error symbol is not a numeric column
+trades.pipe(ohlcv({ on: "ts", every: "5m", price: "symbol", size: "qty" }));
+
+// ---------------------------------------------------------------------------
+// Plans and manifests (§3.1, §12.2)
+// ---------------------------------------------------------------------------
+
+// L11: hand-written JSON is not a plan. It has to pass `loadPlan`, which brands its strings.
+const forged: Plan = {
+  irVersion: "0.5.0",
+  // @ts-expect-error unbranded JSON is not a Plan
+  root: { kind: "scan", database: "market", table: "trades", final: false },
+};
+
+const plan = trades.toIR();
+// @ts-expect-error a plan has no hash to trust
+plan.planHash;
+
+// §12.2: only the `direct` target carries SQL in its manifest.
+type EntryOf<Target extends SealManifest["target"]> =
+  Extract<SealManifest, { readonly target: Target }>["queries"][number];
+
+assert<Equal<"sql" extends keyof EntryOf<"endpoints"> ? true : false, false>>();
+assert<Equal<"sql" extends keyof EntryOf<"handlers"> ? true : false, false>>();
+assert<Equal<"sql" extends keyof EntryOf<"views"> ? true : false, false>>();
+assert<Equal<"sql" extends keyof EntryOf<"direct"> ? true : false, true>>();
+assert<Equal<"comment" extends keyof EntryOf<"endpoints">["columns"][number] ? true : false, false>>();
+
+declare const brandedParam: EntryOf<"endpoints">["parameters"][number];
+const manifest: SealManifest = {
+  sealVersion: "0.5",
+  target: "endpoints",
+  queries: [
+    {
+      hash: "9f2c41d07a",
+      planHash: "51d0c2aa7e",
+      alias: "bars",
+      compilerVersion: "0.5.0",
+      parameters: [brandedParam],
+      columns: [{ name: "symbol", type: "String" }],
+      route: "/q/bars",
+    },
+  ],
+};
+
+// @ts-expect-error a v0.4 manifest is rejected by the v0.5 contracts
+const staleManifest: SealManifest = { sealVersion: "0.4", target: "endpoints", queries: [] };
+
+declare const snapshot: CatalogSnapshot;
+assert<Equal<typeof snapshot.snapshotVersion, "0.5">>();
+
+// ---------------------------------------------------------------------------
+// Laws on frames and the ledger (§8.3)
+// ---------------------------------------------------------------------------
+
+const guarded = bars
+  .expect(law.unique("symbol", "ts"))                 // proved: these are the bucket and its key
+  .expect(law.notNull("vwap"), { check: true })       // nullable statically, so checked at run time
+  .expect(law.causal(), { assume: true });            // recorded in the ledger, unverified
+
+assert<Equal<typeof guarded, typeof bars>>();
+const verdicts = guarded.ledger().laws.map((l) => l.verdict);
+assert<Equal<typeof verdicts, ("proved" | "checked" | "assumed" | "opaque")[]>>();
+guarded.sql({ now: "2026-10-05T14:40:00Z", rewrites: false }).checks;
+
+// @ts-expect-error a law may only name columns the frame has
+bars.expect(law.unique("symbol", "tz"));
+
+async function ownership() {
+  const tb = await bars.collect({ verify: "differential" });
+  const buffers = tb.detach(); // the table is now invalid; the buffers can move to another thread
+  assert<Equal<typeof buffers, readonly ArrayBuffer[]>>();
+  assert<Equal<typeof tb.meta.ledger.entries, readonly import("./contracts").LedgerEntry[]>>();
+}
+
+// ---------------------------------------------------------------------------
+// Typed catalogs, as `chdf pull` generates them
+// ---------------------------------------------------------------------------
+
+type Catalog = {
+  market: {
+    trades: {
+      readonly symbol: ColType<TStr, false>;
+      readonly ok: ColType<TBool, false>;
+    };
+  };
+};
+
+async function typedCatalog() {
+  const chdf = await connect<Catalog>({
+    url: "https://ch.example",
+    auth: { headers: { user: "reader", key: "…" } },
+  });
+  const hits = chdf.db.market.trades.filter((r) => r.ok.and(r.symbol.str.startsWith("S")));
+  assert<Equal<typeof hits extends Frame<infer S> ? S : never, Catalog["market"]["trades"]>>();
+  // @ts-expect-error unknown table
+  chdf.db.market.quotes;
+
+  const first = await hits.scalar("symbol");
+  assert<Equal<typeof first, string | null>>();
+}
+
+// ---------------------------------------------------------------------------
+// Schema first: domains, dimensions and autofill (§4, L14, S25)
+// ---------------------------------------------------------------------------
+
+const orders = tableRef("market", "orders", {
+  symbol: t.LowCardinality(t.Hint("AAPL", "MSFT")), // a String with suggested values
+  side: t.Enum("BUY", "SELL"),                       // a closed domain
+  ts: t.DateTime64(3, "UTC"),
+  venue_id: t.UInt16,
+  px: t.Float64,
+  note: t.Nullable(t.String),
+});
+
+type Orders = typeof orders extends Frame<infer S> ? S : never;
+assert<Equal<Orders["symbol"], ColType<TStr<"AAPL" | "MSFT">, false>>>();
+
+// Only a type closes a domain (§4.2): an Enum is a closed union, a hint is a union that suggests.
+assert<Equal<Lit<TEnum<"BUY" | "SELL">>, "BUY" | "SELL">>();
+assert<Equal<Lit<TStr<"AAPL" | "MSFT">>, "AAPL" | "MSFT" | (string & {})>>();
+assert<Equal<Lit<TStr>, string>>();
+
+orders.filter((r) => r.symbol.eq("AAPL")); // suggested
+orders.filter((r) => r.symbol.eq("TSLA")); // not suggested, and still accepted
+orders.filter((r) => r.symbol.eq(r.note)); // comparable with a plain string column
+orders.c.symbol.str.startsWith("A");       // still a string, with string operators
+orders.c.symbol.is.AAPL;                   // known values complete in a console too
+
+// @ts-expect-error `.is` lists known values only
+orders.c.symbol.is.TSLA;
+// @ts-expect-error a plain string column has no list to complete
+orders.c.note.is;
+// @ts-expect-error a closed domain rejects an unknown label, in a list as well (S25)
+orders.filter((r) => r.side.isIn(["BUY", "HOLD"]));
+
+// `valueCounts` is a verb: the value list is an ordinary frame (§4.4).
+const bySide = orders.valueCounts("side");
+type BySide = typeof bySide extends Frame<infer S> ? S : never;
+assert<
+  Equal<
+    BySide,
+    {
+      readonly value: ColType<TEnum<"BUY" | "SELL">, false>;
+      readonly count: ColType<TInt<64, false>, false>;
+    }
+  >
+>();
+
+const topVenues = orders.filter((r) => r.px.gt(0)).valueCounts("venue_id").sortBy("value").limit(20);
+topVenues.sql();
+
+// @ts-expect-error unknown column
+orders.valueCounts("venue");
+
+// v0.4: `distinctValues` is count-free, for public sealed option lists (§4.4, §12.2).
+const distinctSymbols = orders.distinctValues("symbol", { search: param("q") }).limit(50);
+type DistinctSymbols = typeof distinctSymbols extends Frame<infer S> ? S : never;
+assert<
+  Equal<
+    DistinctSymbols,
+    { readonly value: ColType<TStr<"AAPL" | "MSFT">, false> }
+  >
+>();
+// @ts-expect-error unknown column
+orders.distinctValues("sym");
+// @ts-expect-error `order` belongs to valueCounts, not distinctValues
+orders.distinctValues("symbol", { order: "count" });
+
+// `info()` is pure: every column with its roles and domain.
+const fields = orders.info().fields;
+type ListDomain = NonNullable<(typeof fields)[number]["domain"]["list"]>;
+type RangeDomain = NonNullable<(typeof fields)[number]["domain"]["range"]>;
+assert<Equal<ListDomain["standing"], "closed" | "declared" | "observed">>();
+assert<Equal<RangeDomain["standing"], "declared" | "observed">>(); // a range is never closed
+
+async function discovery() {
+  const sides = await orders.values("side");
+  assert<Equal<typeof sides.values[number]["value"], "BUY" | "SELL">>();
+  assert<Equal<typeof sides.complete, true | false | "unknown">>(); // L14: a list says whether it is complete
+
+  // On a filtered frame, the values that remain: what a dependent control needs.
+  const notes = await orders
+    .filter((r) => r.side.is.BUY)
+    .values("note", { search: "late", match: "contains", limit: 20 });
+  assert<Equal<typeof notes.values[number]["value"], string | null>>();
+  assert<Equal<typeof notes.values[number]["count"], bigint | undefined>>();
+
+  // v0.4: count-free discovery read for public pages or large scans.
+  const symbols = await orders.values("symbol", { counts: false, scan: "full" });
+  assert<Equal<typeof symbols.values[number]["value"], "AAPL" | "MSFT" | (string & {})>>();
+
+  // @ts-expect-error unknown column
+  await orders.values("nope");
+
+  const summary = await orders.describe({ columns: ["px", "note"], exact: true });
+  assert<Equal<typeof summary.columns[number]["column"], "px" | "note">>();
+  assert<Equal<typeof summary.complete, true | false | "unknown">>();
+  assert<Equal<typeof summary.rows, bigint>>();
+
+  // @ts-expect-error unknown column
+  await orders.describe({ columns: ["pz"] });
+}
+
+// ---------------------------------------------------------------------------
+// Parameters, optional filter parameters (S25, S26), and temporal `inRange`
+// ---------------------------------------------------------------------------
+
+// A parameter without a type takes the type and domain of the column beside it (S25).
+const form = orders.filter((r) => [
+  r.side.eq(param("side")),
+  r.venue_id.isIn(param("venues")),
+  r.px.between(param("lo"), param("hi")),
+  r.ts.inRange(param("from"), param("to")),
+]);
+assert<Equal<typeof form, typeof orders>>();
+const controls = form.sql().unbound;
+assert<Equal<typeof controls[number]["many"], boolean>>();
+assert<Equal<typeof controls[number]["required"], boolean>>();
+
+// Optional parameters (S26): omitting one removes each criterion that mentions it.
+const pReq = param("side");
+const pOpt = param.optional("side");
+assert<Equal<typeof pReq, Placeholder<"side", true>>>();
+assert<Equal<typeof pOpt, OptionalPlaceholder<"side">>>();
+
+const optForm = orders
+  .filter((r) => [
+    r.side.eq(param.optional("side")),
+    r.venue_id.isIn(param.optional("venues")),
+    r.ts.inRange(param.optional("from"), param("to")),
+  ])
+  .bind({
+    side: undefined,
+    venues: [1, 2],
+    from: undefined,
+    to: "2026-10-05T14:40:00Z",
+  });
+assert<Equal<typeof optForm, typeof orders>>();
+
+// v0.4: `inRange` accepts relative time expressions (`ago`) and temporal columns.
+const recentWindow = trades.c.ts.inRange(ago("7d"), ago("1h"));
+assert<Equal<typeof recentWindow, Expr<TBool, false>>>();
+
+const nullableTimes = tableRef("market", "events", {
+  ts: t.DateTime64(3, "UTC"),
+  cutoff: t.Nullable(t.DateTime64(3, "UTC")),
+});
+const nullableRange = nullableTimes.c.ts.inRange(ago("1d"), nullableTimes.c.cutoff);
+assert<Equal<typeof nullableRange, Expr<TBool, true>>>();
+
+// @ts-expect-error number is not a valid temporal bound for inRange
+trades.c.ts.inRange(123, "2026-10-05T14:40:00Z");
+// @ts-expect-error decimal column is not a temporal bound for inRange
+trades.c.ts.inRange(trades.c.price, ago("1h"));
+
+orders.assign((r) => ({ scaled: r.px.mul(param("k", t.Float64)) }));
+// A typed optional parameter is never NULL: omission removes the criterion, so it keeps its type's nullability.
+const optScaled = param.optional("k", t.Float64);
+assert<Equal<typeof optScaled, Expr<TFloat, false>>>();
+
+// @ts-expect-error outside a comparison a parameter needs a type
+orders.assign((r) => ({ scaled: r.px.mul(param("k")) }));
+// @ts-expect-error optional untyped parameter is also rejected in arithmetic
+orders.assign((r) => ({ scaled: r.px.mul(param.optional("k")) }));
+
+// ---------------------------------------------------------------------------
+// v0.4: Static `withRoles` hint narrowing (§4.3)
+// ---------------------------------------------------------------------------
+
+// Before `withRoles`, `trades.c.venue` is a plain string with no `.is` accessor.
+// @ts-expect-error plain string column has no known labels
+trades.c.venue.is;
+
+const annotatedTrades = trades.withRoles({
+  dimensions: [
+    ["venue", { values: ["NYSE", "NASDAQ", "ARCA"] }],
+    ["symbol", { labels: { dictionary: "ref.symbols", attribute: "name" } }],
+  ],
+});
+
+type AnnotatedTrades = typeof annotatedTrades extends Frame<infer S> ? S : never;
+assert<Equal<AnnotatedTrades["venue"], ColType<TStr<"NYSE" | "NASDAQ" | "ARCA">, false>>>();
+assert<Equal<AnnotatedTrades["symbol"], ColType<TStr, false>>>(); // labels alone do not invent a hint list
+annotatedTrades.c.venue.is.NYSE;
+annotatedTrades.c.venue.str.startsWith("N");
+annotatedTrades.filter((r) => r.venue.eq("BATS")); // suggestions never reject other strings
+
+// @ts-expect-error `.is` lists declared values only
+annotatedTrades.c.venue.is.BATS;
+// @ts-expect-error dimension column must exist on the frame
+trades.withRoles({ dimensions: [["unknown_col", { values: ["A"] }]] });
+// @ts-expect-error a label source names a dictionary and one of its attributes
+orders.withRoles({ dimensions: [["venue_id", { labels: { dictionary: "ref.venues" } }]] });
+
+// ---------------------------------------------------------------------------
+// Cost guard mode (§11.1) and sealed parameter options (§12.2)
+// ---------------------------------------------------------------------------
+
+async function guardModes() {
+  const mode: GuardMode = "auto";
+  await trades.head(10, { budget: { maxScanRows: 1_000_000, guardMode: mode } });
+  await connect({ url: "https://ch.example", budget: { guardMode: "preflight" } });
+  // @ts-expect-error invalid guardMode
+  await trades.head(10, { budget: { guardMode: "never" } });
+}
+
+type SealedParam = EntryOf<"endpoints">["parameters"][number];
+assert<Equal<SealedParam["options"], string | undefined>>();
+assert<Equal<SealedParam["many"], true | undefined>>();
+assert<Equal<SealedParam["required"], boolean>>();
+
+const symbolOptions = orders.distinctValues("symbol", { search: param("q") }).limit(50);
+const options: ParameterOptions = { form: { symbol: symbolOptions } };
+
+// The spec's own examples (§4.3–§4.5), against the trades table above.
+async function specExamples() {
+  const chdf = await connect({ url: "https://ch.example" });
+  const withLabels = chdf.annotate([
+    {
+      database: "market",
+      table: "trades",
+      roles: {
+        dimensions: [
+          ["venue_id", { labels: { dictionary: "ref.venues", attribute: "name" } }],
+          ["status", { values: ["new", "filled", "cancelled"] }],
+        ],
+      },
+    },
+  ]);
+  assert<Equal<typeof withLabels, typeof chdf>>();
+
+  const day = trades.filter((r) => r.symbol.eq("SPY")).last("1d");
+  const venues = await day.values("venue", { limit: 50 });
+  const hits = await trades.values("symbol", { search: "AA" });
+  assert<Equal<typeof venues.complete, true | false | "unknown">>();
+  assert<Equal<typeof hits.values[number]["value"], string>>();
+  await trades.last("7d").values("symbol");
+
+  const q = trades.filter((r) => [r.side.eq(param("side")), r.venue.isIn(param("venues"))]);
+  const unbound = q.sql().unbound;
+  assert<Equal<typeof unbound[number]["name"], import("./contracts").ParamName>>();
+}
+
+async function catalogDiscovery() {
+  const chdf = await connect({ url: "https://ch.example" });
+  const tables = chdf.info().tables; // what is here, from metadata alone
+  assert<Equal<typeof tables[number]["opened"], boolean>>();
+
+  const seen = await chdf.observe([chdf.db.market.trades]); // a table handle names itself
+  assert<Equal<typeof seen, typeof chdf>>();
+  // @ts-expect-error a table is named by database and table
+  await chdf.observe(["market.trades"]);
+
+  // Loading observed values is explicit by default; "auto" is the opt-in (§4.5).
+  const auto = await connect({
+    url: "https://ch.example",
+    observe: "auto",
+    budget: { discoveryTables: 5 },
+  });
+  assert<Equal<typeof auto, typeof chdf>>();
+  assert<Equal<typeof auto.info, () => import("./contracts").CatalogInfo>>();
+  // @ts-expect-error the modes are "explicit" and "auto"
+  await connect({ url: "https://ch.example", observe: true });
+}
+
+// ---------------------------------------------------------------------------
+// v0.5: optional parameters inside criteria (S26)
+// ---------------------------------------------------------------------------
+
+const fx = param.optional("fx", t.Float64);
+const optional26 = orders
+  .filter((r) => [
+    r.side.isIn(param.optional("excluded")).not(),              // a negated criterion goes with its `not`
+    r.px.mul(fx).gt(100).or(r.side.is.BUY),                     // omitted, the `or` keeps its other operand
+    r.ts.inRange(param.optional("from"), param.optional("to")), // each bound is a criterion of its own
+  ])
+  .groupBy("symbol")
+  .agg((r) => ({ buys: r.px.sum().where(r.side.eq(param.optional("side"))) }))
+  .bind({ excluded: undefined, fx: 1.1, from: undefined });
+type Optional26 = typeof optional26 extends Frame<infer S> ? S : never;
+assert<Equal<Optional26["buys"], ColType<TFloat, false>>>();
+assert<Equal<CompiledQuery["unbound"][number]["required"], boolean>>();
+assert<Equal<CompiledQuery["relative"][number]["type"], TypeText>>(); // a relative time says what to bind it as
+
+// ---------------------------------------------------------------------------
+// v0.5: whole-frame reduction, and verbs the v0.4 suite never called
+// ---------------------------------------------------------------------------
+
+const totals = trades.agg((r) => ({
+  n: count(),
+  volume: r.qty.sum(),
+  last_px: r.price.last({ orderBy: ["ts", "seq"] }),
+}));
+type Totals = typeof totals extends Frame<infer S> ? S : never;
+assert<
+  Equal<
+    Totals,
+    {
+      readonly n: ColType<TInt<64, false>, false>;
+      readonly volume: ColType<TInt<64, false>, false>;
+      readonly last_px: ColType<TDecimal, true>;
+    }
+  >
+>();
+
+const stacked = trades.union(trades.filter((r) => r.qty.gt(100))).distinct().cached("1m");
+assert<Equal<typeof stacked, typeof trades>>();
+const latest = trades.latestBy({ key: "symbol", orderBy: ["ts", "seq"] });
+assert<Equal<typeof latest, typeof trades>>();
+const share = trades.assign((r) => ({ share: r.qty.div(r.qty.sum().over({ by: "symbol" })) }));
+type Share = typeof share extends Frame<infer S> ? S : never;
+assert<Equal<Share["share"], ColType<TFloat, false>>>();
+
+// @ts-expect-error union needs the same schema
+trades.union(orders);
+// @ts-expect-error select needs at least one name
+trades.select();
+// @ts-expect-error a law names at least one column
+law.unique();
+// @ts-expect-error a law is checked or assumed, not both
+trades.expect(law.unique("symbol", "ts", "seq"), { check: true, assume: true });
+// @ts-expect-error without counts there is nothing to order by but the value
+orders.values("px", { counts: false, order: "count" });
+// @ts-expect-error the server has no Nullable(Nullable(T))
+t.Nullable(t.Nullable(t.String));
+
+// A law stated mid-chain is evidence for what follows (§8.4): here, a total order for `shift`.
+const lagged = trades
+  .expect(law.unique("symbol", "ts", "seq"), { assume: true })
+  .assign((r) => ({ prev: r.price.shift(1, { by: "symbol", orderBy: ["ts", "seq"] }) }));
+type Lagged = typeof lagged extends Frame<infer S> ? S : never;
+assert<Equal<Lagged["prev"], ColType<TDecimal, true>>>();
+
+// ---------------------------------------------------------------------------
+// v0.5: the free constructors (§5.3–§5.5)
+// ---------------------------------------------------------------------------
+
+const tiered = trades.assign((r) => ({
+  rate: when([[r.qty.gt(1000), lit("0.0010", t.Decimal(18, 4))]], lit("0.0025", t.Decimal(18, 4))),
+  raw: sql`${r.price} * ${2}`,
+}));
+type Tiered = typeof tiered extends Frame<infer S> ? S : never;
+assert<Equal<Tiered["rate"], ColType<TDecimal, boolean>>>();
+assert<Equal<Tiered["raw"], ColType<TOpaque, boolean>>>(); // opaque until `.as(type)`
+
+const sketches = trades.groupBy("symbol").agg((r) => ({ u: aggFn.uniqCombined(r.symbol) }));
+type Sketches = typeof sketches extends Frame<infer S> ? S : never;
+assert<Equal<Sketches["u"], ColType<TOpaque, true>>>();
+
+// ---------------------------------------------------------------------------
+// v0.5: more of what the static types must reject
+// ---------------------------------------------------------------------------
+
+// @ts-expect-error a reduction and a row expression do not mix
+trades.groupBy("symbol").agg((r) => ({ x: r.qty.sum().add(r.qty) }));
+// @ts-expect-error a reduction is not a row expression: it needs a scope
+trades.assign((r) => ({ x: r.qty.sum() }));
+// @ts-expect-error a windowed reduction is a row expression, not a measure
+trades.groupBy("symbol").agg((r) => ({ x: r.qty.sum().roll({ window: "1h" }) }));
+// @ts-expect-error a reduction has no reduction of its own
+trades.c.price.sum().sum();
+// @ts-expect-error an Enum has no order
+trades.c.side.gt("BUY");
+// @ts-expect-error NULL is tested with isNull(), never compared
+trades.c.fee.eq(null);
+// @ts-expect-error a number is not comparable with a string
+trades.c.qty.eq(trades.c.symbol);
+// @ts-expect-error a placeholder is not a predicate
+trades.filter(param("p"));
+// @ts-expect-error fillNull takes a value, not an untyped placeholder
+trades.c.fee.fillNull(param("p"));
+// @ts-expect-error there is no outer join
+trades.join(quotes, { on: "symbol", how: "outer" });
+// @ts-expect-error a bucket runs over a time column
+trades.resample("5m", { on: "symbol" });
+
+// ---------------------------------------------------------------------------
+// v0.5: what a plan holds (§3.1), and the codes that changed (§13)
+// ---------------------------------------------------------------------------
+
+// Stated laws, roles and types are nodes; nothing about them sits beside the root.
+assert<Equal<"require" extends keyof Plan ? true : false, false>>();
+assert<Equal<"expect" | "annotate" extends PlanNode["kind"] ? true : false, true>>();
+assert<Equal<"as" extends ExprNode["kind"] ? true : false, true>>();
+// `typed<S>()` is erased, so it is not a ledger entry; `.as(type)` is one.
+assert<Equal<"typed" extends LedgerSource ? true : false, false>>();
+assert<Equal<"as" extends LedgerSource ? true : false, true>>();
+assert<Equal<"E-OFFLINE" | "E-PARAM" | "E-UNBOUND" extends ErrorCode ? true : false, true>>();
+
+const roundTrip = parseSource(toSource(plan), { mode: "safe" });
+assert<Equal<typeof roundTrip, Plan>>();
+const loaded = loadPlan(JSON.parse(canonicalize(plan)) as unknown, { mode: "safe", maxNodes: 500, maxDepth: 50 });
+const loadedHash = planHash(loaded);
+assert<Equal<typeof loadedHash, string>>();
+
+// ---------------------------------------------------------------------------
+// v0.5: any frame, packs and builders (§5.6)
+// ---------------------------------------------------------------------------
+
+// A frame is invariant in its schema, so "a frame" is an `AnyFrame`.
+const anyFrames: readonly AnyFrame[] = [trades, bars, untyped, orders];
+const barsNode = build.planOf(bars);
+const rebuilt = build.frame<Bars>(barsNode, bars);
+assert<Equal<typeof rebuilt, typeof bars>>();
+
+// The default pack shape is dynamic: in through `untyped()`, out through `typed<Out>()`.
+declare const dynamicPack: FrameFn;
+const viaPack = trades.untyped().pipe(dynamicPack).typed<Bars>();
+assert<Equal<typeof viaPack, typeof bars>>();
+
+// ---------------------------------------------------------------------------
+// v0.5: the offline catalog, and binding a frame to a connection (§4.1)
+// ---------------------------------------------------------------------------
+
+async function offlineCatalog() {
+  const model = catalog<Catalog>(snapshot); // no connection, no request (L10)
+  const hits = model.db.market.trades.filter((r) => r.ok).select("symbol");
+  hits.sql();
+  const withRoles = model.annotate([]);
+  assert<Equal<typeof withRoles, typeof model>>();
+  // @ts-expect-error unknown table
+  model.db.market.quotes;
+
+  const chdf = await connect<Catalog>({ url: "https://ch.example", snapshot });
+  const live = chdf.attach(hits); // the same frame, bound to a connection
+  assert<Equal<typeof live, typeof hits>>();
+  const offlineBars = chdf.attach(bars); // a `tableRef` frame runs once attached
+  assert<Equal<typeof offlineBars, typeof bars>>();
+
+  const fromLink = chdf.frame(parseSource("…", { mode: "safe" })); // a permalink becomes a frame only here (L11)
+  assert<Equal<typeof fromLink, Frame>>();
+
+  const dynamic = await connect({ url: "https://ch.example" });
+  const consoles: readonly AnyConnection[] = [chdf, dynamic]; // a typed connection is an `AnyConnection`
+  return [live, offlineBars, fromLink, consoles];
+}
+
+export {
+  forged,
+  staleManifest,
+  manifest,
+  optional26,
+  totals,
+  stacked,
+  latest,
+  share,
+  lagged,
+  tiered,
+  sketches,
+  roundTrip,
+  loadedHash,
+  anyFrames,
+  rebuilt,
+  viaPack,
+  offlineCatalog,
+  terminals,
+  typedCatalog,
+  ownership,
+  guarded,
+  bars,
+  ohlcvBars,
+  withBeta,
+  matched,
+  untyped,
+  sealed,
+  piped,
+  discovery,
+  catalogDiscovery,
+  specExamples,
+  guardModes,
+  form,
+  optForm,
+  annotatedTrades,
+  options,
+  topVenues,
+  distinctSymbols,
+};

@@ -1,0 +1,2 @@
+-- slow-days: Which days had CI runs slower than twice the mean?
+-- rung 1, written. Waits for: over()

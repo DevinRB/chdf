@@ -1,0 +1,2 @@
+-- throughput: How many issues close each week?
+-- rung 1, written. Waits for: resample()

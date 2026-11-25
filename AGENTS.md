@@ -1,0 +1,56 @@
+# Working on chdf
+
+This file is the whole process. It is short on purpose: if something here is unclear or wrong, fix it in the pull request where you noticed.
+
+## The loop
+
+1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). Take the first row of "Ready to pick up" unless the owner said otherwise. Add the `doing` label.
+2. **Read.** The issue's "Done when" list is the acceptance. The sections of `spec/spec.md` it names are the meaning. `spec/contracts.ts` is the shape. `LAWS.md` is what must stay true.
+3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers.
+4. **Use it.** If you built a capability, a question in `dogfood/queries.ts` must use it: one that was waiting climbs on its own, or you add one. Whatever was awkward becomes a `kind:friction` issue now, not later.
+5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff.
+6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue and the board update themselves.
+
+## Rules
+
+- **Authority.** `LAWS.md`, then `spec/contracts.ts`, then the prose of `spec/spec.md`, then the code. When they disagree, the higher one is right and the lower one has a defect.
+- **The spec is locked.** Changing `spec/spec.md`, `spec/contracts.ts` or `LAWS.md` needs a file in `decisions/` in the same pull request. The gate enforces it. If the spec is wrong, say so in a decision record; do not code around it.
+- **When a check fails, the code changes.** Never weaken a test, a rejection or a golden file to get to green. Weakening or removing a law, and the expected values under `fixtures/`, wait for the owner (@DevinRB).
+- **The public types are the contracts.** `src/index.ts` exports values typed by `spec/contracts.ts`. Do not add public surface the contracts lack.
+- **Specified and not built refuses by name.** Use `notYet("thing()")` from `src/errors.ts`. Never leave something the contracts name undefined: the gates fail on it.
+- **Every value is a parameter and every identifier is quoted** (L8). No string that came from a user is ever spliced into SQL.
+- **Nothing in `src/` touches the network, the clock, randomness or storage** unless it returns a Promise (L10).
+- **No run-time dependencies** in the core entry point. The `size` gate fails on one.
+- **An unverified lowering is a hypothesis.** If SQL has to mean something, pin it on the engine in `test/engine.test.ts` under the settings that could change it.
+
+## Stop and ask
+
+Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop work on that thread when:
+
+- a law cannot be met as written,
+- the spec contradicts itself or the server,
+- the change would publish something, change the licence, or spend money,
+- you would need a credential you do not have.
+
+## Layout
+
+| Path | Holds |
+| :-- | :-- |
+| `spec/` | The specification, the contracts (the public types), their type tests, and the pinned reasons for each rejection |
+| `LAWS.md` | What must always be true, with the check for each |
+| `decisions/` | Why things are the way they are |
+| `src/` | The library. `index.ts` is the entry point |
+| `test/` | Unit, golden and engine tests. `fixture.ts` is the table the engine tests read |
+| `dogfood/` | The project's own data as chdf tables, the questions asked of it, and the report. See `dogfood/README.md` |
+| `tools/` | The gates and what they call |
+| `docs/history/` | The review and the plan that led here. Not maintained |
+
+## Commands
+
+| | |
+| :-- | :-- |
+| `npm run gates` | Every check, about five seconds. Add names to run some: `npm run gates -- tests size` |
+| `npm test` | The tests alone |
+| `npm run golden` | Re-pin `dogfood/golden/` and `spec/rejections.txt` after an intended change |
+| `npm run status` | The dogfood report on the fixture. `-- --live` uses this repository's data (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`) |
+| `npm run surface` | Every member the contracts specify, and whether it is built |

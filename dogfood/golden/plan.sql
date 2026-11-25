@@ -1,0 +1,12 @@
+-- plan: Where does each milestone stand?
+-- rung 3, answers
+SELECT _chdf_1.`milestone` AS `milestone`, _chdf_1.`done` AS `done`, _chdf_1.`doing` AS `doing`, _chdf_1.`ready` AS `ready`, _chdf_1.`blocked` AS `blocked`, _chdf_1.`total` AS `total` FROM (SELECT _chdf_0.`milestone` AS `milestone`, countIf((_chdf_0.`status` = {_chdf_p1:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)})) AS `done`, countIf((_chdf_0.`status` = {_chdf_p2:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)})) AS `doing`, countIf((_chdf_0.`status` = {_chdf_p3:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)})) AS `ready`, countIf((_chdf_0.`status` = {_chdf_p4:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)})) AS `blocked`, count() AS `total` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`milestone` != {_chdf_p0:String}) GROUP BY _chdf_0.`milestone`) AS _chdf_1 ORDER BY _chdf_1.`milestone` ASC NULLS LAST
+-- _chdf_p0 String = ""
+-- _chdf_p1 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4) = "done"
+-- _chdf_p2 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4) = "doing"
+-- _chdf_p3 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4) = "ready"
+-- _chdf_p4 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4) = "blocked"
+-- on the fixture:
+--   milestone	done	doing	ready	blocked	total
+--   M0	2	1	3	0	6
+--   M1A	0	0	1	2	3

@@ -1,0 +1,61 @@
+TS2345  unknown column
+TS2339  invalid value has no operators
+TS2322  verbs reject invalid values
+TS2339  nanToNull is float-only
+TS2769  a string is not a numeric literal
+TS2322  calendar duration rejected for rolling window
+TS2339  row expression has no roll()
+TS2345  reduction is not a predicate
+TS2322  row expression is not an aggregate measure
+TS2345  a number is not a predicate
+TS2339  not a declared label
+TS2769  not a declared label
+TS2345  unknown column
+TS2339  L2: the column record has no methods of its own
+TS2339  string accessors are not on numbers
+TS2322  the key must exist on both sides
+TS2741  a tie-break is required: name one or assert uniqueness
+TS2339  the type of a formula is opaque until stated
+TS2322  symbol is not a numeric column
+TS2322  unbranded JSON is not a Plan
+TS2339  a plan has no hash to trust
+TS2322  a v0.4 manifest is rejected by the v0.5 contracts
+TS2345  a law may only name columns the frame has
+TS2339  unknown table
+TS2339  `.is` lists known values only
+TS2339  a plain string column has no list to complete
+TS2322  a closed domain rejects an unknown label, in a list as well (S25)
+TS2345  unknown column
+TS2345  unknown column
+TS2353  `order` belongs to valueCounts, not distinctValues
+TS2345  unknown column
+TS2322  unknown column
+TS2769  number is not a valid temporal bound for inRange
+TS2769  decimal column is not a temporal bound for inRange
+TS2769  outside a comparison a parameter needs a type
+TS2769  optional untyped parameter is also rejected in arithmetic
+TS2339  plain string column has no known labels
+TS2339  `.is` lists declared values only
+TS2322  dimension column must exist on the frame
+TS2741  a label source names a dictionary and one of its attributes
+TS2322  invalid guardMode
+TS2322  a table is named by database and table
+TS2322  the modes are "explicit" and "auto"
+TS2345  union needs the same schema
+TS2555  select needs at least one name
+TS2555  a law names at least one column
+TS2322  a law is checked or assumed, not both
+TS2322  without counts there is nothing to order by but the value
+TS2345  the server has no Nullable(Nullable(T))
+TS2769  a reduction and a row expression do not mix
+TS2322  a reduction is not a row expression: it needs a scope
+TS2322  a windowed reduction is a row expression, not a measure
+TS2339  a reduction has no reduction of its own
+TS2339  an Enum has no order
+TS2769  NULL is tested with isNull(), never compared
+TS2769  a number is not comparable with a string
+TS2345  a placeholder is not a predicate
+TS2769  fillNull takes a value, not an untyped placeholder
+TS2322  there is no outer join
+TS2322  a bucket runs over a time column
+TS2339  unknown table

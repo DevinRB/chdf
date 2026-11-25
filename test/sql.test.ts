@@ -1,0 +1,127 @@
+// Golden SQL, and the errors a plan raises before any SQL is written.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ChdfError, count, param, t, tableRef, wireParams } from "../src/index.ts";
+import { trades } from "./fixture.ts";
+
+const code = (fn: () => unknown): string => {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof ChdfError) return error.code;
+    throw error;
+  }
+  return "no error";
+};
+
+test("golden: filter, group, reduce", () => {
+  const q = trades
+    .filter((r) => [r.symbol.eq("SPY"), r.side.is.BUY])
+    .groupBy("symbol")
+    .agg((r) => ({ n: count(), volume: r.qty.sum(), mean_px: r.price.mean() }))
+    .sql();
+  assert.equal(
+    q.sql,
+    "SELECT _chdf_0.`symbol` AS `symbol`, count() AS `n`, ifNull(sum(_chdf_0.`qty`), 0) AS `volume`, avgOrNull(_chdf_0.`price`) AS `mean_px` " +
+      "FROM `market`.`trades` AS _chdf_0 " +
+      "WHERE (_chdf_0.`symbol` = {_chdf_p0:String}) AND (_chdf_0.`side` = {_chdf_p1:Enum8('BUY' = 1, 'SELL' = 2)}) " +
+      "GROUP BY _chdf_0.`symbol`",
+  );
+  assert.deepEqual(q.params, [
+    { name: "_chdf_p0", type: "String", value: "SPY" },
+    { name: "_chdf_p1", type: "Enum8('BUY' = 1, 'SELL' = 2)", value: "BUY" },
+  ]);
+});
+
+test("golden: sort is explicit about NULLs, last by default in both directions (S2)", () => {
+  const q = trades.select("symbol", "fee").sortBy({ by: "fee", dir: "desc" }, "symbol").limit(3, { offset: 1 }).sql();
+  assert.match(q.sql, /ORDER BY _chdf_1\.`fee` DESC NULLS LAST, _chdf_1\.`symbol` ASC NULLS LAST LIMIT 3 OFFSET 1$/);
+});
+
+test("L8: every value is a parameter and every identifier is quoted", () => {
+  const hostile = "x'; DROP TABLE market.trades; --";
+  const odd = tableRef("we`ird", "ta\\ble", { "co`l": t.String, n: t.UInt8 });
+  const q = odd.filter((r) => r["co`l"].eq(hostile)).sql();
+  assert.ok(!q.sql.includes("DROP"), "the value is not in the SQL text");
+  assert.equal(q.params[0]?.value, hostile);
+  assert.ok(q.sql.includes("`we\\`ird`.`ta\\\\ble`"));
+  assert.ok(q.sql.includes("_chdf_0.`co\\`l`"));
+  assert.equal(code(() => t.DateTime64(3, "UTC'); DROP")), "E-TYPE");
+  assert.equal(code(() => t.opaque("String) --")), "E-TYPE");
+});
+
+test("S15: an instant is exact ticks, and travels as epoch seconds", () => {
+  const q = trades.filter((r) => r.ts.inRange("2026-10-05T14:30:00.250Z", new Date("2026-10-05T16:31:00+02:00"))).sql();
+  assert.deepEqual(q.params.map((p) => p.value), ["1791210600250", "1791210660000"]);
+  assert.deepEqual(wireParams(q), { _chdf_p0: "1791210600.250", _chdf_p1: "1791210660.000" });
+  assert.equal(code(() => trades.filter((r) => r.ts.gt("2026-10-05 14:30:00"))), "E-TYPE");
+  assert.equal(code(() => trades.filter((r) => r.ts.gt("2026-02-30T00:00:00Z"))), "E-TYPE");
+  assert.equal(code(() => trades.filter((r) => r.ts.gt("2026-10-05T14:30:00.0001Z"))), "E-TYPE");
+});
+
+test("S23, S25: literals are strict and a closed domain is closed", () => {
+  assert.equal(code(() => trades.filter((r) => r.qty.gt(1.5))), "E-TYPE");
+  assert.equal(code(() => trades.filter((r) => r.qty.gt(-1))), "E-TYPE");
+  assert.equal(code(() => trades.filter((r) => r.qty.gt(2 ** 40))), "E-TYPE");
+  assert.equal(code(() => trades.filter((r) => r.side.isIn(["BUY", "HOLD" as "SELL"]))), "E-VALUE");
+  assert.equal(code(() => trades.filter((r) => r.side.eq(param("side"))).bind({ side: "HOLD" }).sql()), "E-VALUE");
+  assert.equal(trades.filter((r) => r.qty.gt(7n)).sql().params[0]?.value, "7");
+});
+
+test("S25: an untyped parameter takes the type of the column beside it", () => {
+  const q = trades.filter((r) => [r.side.eq(param("side")), r.symbol.isIn(param("symbols")), r.fee.ge(param("fee"))]).sql();
+  assert.deepEqual(q.unbound, [
+    { name: "side", type: "Enum8('BUY' = 1, 'SELL' = 2)", required: true, many: false },
+    { name: "symbols", type: "Array(String)", required: true, many: true },
+    { name: "fee", type: "Float64", required: true, many: false },
+  ]);
+  assert.equal(code(() => trades.filter((r) => [r.side.eq(param("x")), r.qty.gt(param("x"))]).sql()), "E-TYPE");
+});
+
+test("S26: an omitted parameter removes the criterion that mentions it", () => {
+  const p = () => param.optional("p");
+  const where = (frame: { sql(): { sql: string } }) => / WHERE (.*)$/.exec(frame.sql().sql)?.[1] ?? "(no filter)";
+  const omit = { p: undefined };
+  // A criterion, and a negated criterion, both let every row through.
+  assert.equal(where(trades.filter((r) => r.symbol.eq(p())).bind(omit)), "(no filter)");
+  assert.equal(where(trades.filter((r) => r.symbol.eq(p()).not()).bind(omit)), "(no filter)");
+  // An `or` loses the operand and keeps the other.
+  assert.equal(where(trades.filter((r) => r.symbol.eq(p()).or(r.qty.gt(1))).bind(omit)), "(_chdf_0.`qty` > {_chdf_p0:UInt32})");
+  // A range with one bound omitted keeps the other.
+  assert.equal(where(trades.filter((r) => r.qty.between(p(), 4)).bind(omit)), "(_chdf_0.`qty` <= {_chdf_p0:UInt32})");
+  // Nested: (a = p AND qty > 1) OR fee IS NULL keeps qty > 1.
+  assert.equal(
+    where(trades.filter((r) => r.symbol.eq(p()).and(r.qty.gt(1)).or(r.fee.isNull())).bind(omit)),
+    "((_chdf_0.`qty` > {_chdf_p0:UInt32}) OR (_chdf_0.`fee` IS NULL))",
+  );
+  // Bound, it is an ordinary parameter.
+  assert.equal(where(trades.filter((r) => r.symbol.eq(p())).bind({ p: "SPY" })), "(_chdf_0.`symbol` = {p:String})");
+});
+
+test("S26: a parameter that cannot be omitted, or does nothing, is E-PARAM", () => {
+  const filtered = trades.filter((r) => r.side.eq(param.optional("side")));
+  assert.equal(code(() => filtered.bind({ sied: "BUY" }).sql()), "E-PARAM");
+  assert.equal(code(() => trades.assign((r) => ({ x: r.price.mul(param.optional("k", t.Float64)) })).bind({ k: undefined }).sql()), "E-PARAM");
+  assert.equal(code(() => trades.filter((r) => [r.side.eq(param("s")), r.side.ne(param.optional("s"))]).bind({ s: "BUY" }).sql()), "E-PARAM");
+  assert.equal(code(() => filtered.bind({ side: null }).sql()), "E-TYPE");
+});
+
+test("names: unknown, duplicate and reserved", () => {
+  assert.equal(code(() => trades.select("symbl" as "symbol")), "E-NAME");
+  assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ symbol: r.qty.sum() }))), "E-DUPCOL");
+  assert.equal(code(() => trades.rename({ qty: "price" })), "E-DUPCOL");
+  assert.equal(code(() => trades.assign((r) => ({ _chdf_x: r.qty }))), "E-NAME");
+  assert.equal(code(() => param("_chdf_p0")), "E-NAME");
+  // A reference is a name: used in a frame that lacks the column, it fails at plan compile.
+  const other = tableRef("x", "y", { zzz: t.UInt8 });
+  assert.equal(code(() => trades.filter(other.c.zzz.gt(1) as never).sql()), "E-NAME");
+});
+
+test("what is specified and not built says so, and a terminal with no connection is E-OFFLINE", () => {
+  assert.equal(code(() => trades.join(trades, { on: "symbol" })), "E-CAPABILITY");
+  assert.equal(code(() => trades.c.price.std()), "E-CAPABILITY");
+  assert.equal(code(() => trades.c.symbol.str), "E-CAPABILITY");
+  assert.equal(code(() => trades.head(5)), "E-OFFLINE");
+  assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ x: r.qty.sum().add(r.qty as never) }))), "E-COMBO");
+});

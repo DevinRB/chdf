@@ -1,0 +1,53 @@
+# Names the spec puts in backticks that are the server's, the platform's or history's, not ours.
+# One per line. Anything else the spec names must exist in spec/contracts.ts (gate G2).
+ArrowStream
+BigInt
+JSONCompactEachRowWithNamesAndTypes
+RowBinaryWithNamesAndTypes
+WeakMap
+__proto__
+SimpleAggregateFunction
+SummingMergeTree
+UNKNOWN_QUERY_PARAMETER
+aggregate_functions_null_for_empty
+argMax
+arrayFold
+changeable_in_readonly
+dictGet
+divideDecimal
+enable_nullable_tuple_type
+formatDateTime
+framing_output_format
+join_use_nulls
+log_comment
+max_rows_to_read
+merge_asof
+predefined_query_handler
+prefer_column_name_to_alias
+quantileExactInclusive
+query_id
+read_overflow_mode
+sql_compatible_division_for_integers
+toUInt8
+uniqExact
+use_query_cache
+use_query_condition_cache
+use_skip_indexes_on_data_read
+validate_enum_literals_in_operators
+value_counts
+wait_end_of_query
+# Examples and history
+bsPrice
+hydrateEnums
+partitionKeys
+rowNumber
+schemaHash
+typeString
+param_
+Chframe_V0_4_Contracts
+# Generated names (spec §10)
+_chdf_
+_chdf_seen
+_chdf_set_p
+# Normative data files and repository files
+create_table_query

@@ -1,0 +1,27 @@
+{
+  "name": "chdf",
+  "version": "0.0.0",
+  "description": "Typed data models, analytics and checked insight over ClickHouse: one fluent chain compiles to one SELECT.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "gates": "node tools/gates.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "golden": "node tools/gates.ts --golden",
+    "status": "node dogfood/report.ts",
+    "surface": "node dogfood/coverage.ts --list"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.10",
+    "chdb": "^3.6.0",
+    "esbuild": "^0.28.2",
+    "ts-floor": "npm:typescript@5.0.4",
+    "typescript": "^7.0.2"
+  }
+}
