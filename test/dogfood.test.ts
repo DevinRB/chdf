@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { coverage } from "../dogfood/coverage.ts";
-import { needs } from "../dogfood/export.ts";
+import { needs, workflowOf } from "../dogfood/export.ts";
 import { fixture } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { ask, golden, load, render } from "../dogfood/report.ts";
@@ -69,6 +69,14 @@ test("export: status comes from state, the doing label and open needs", () => {
   assert.deepEqual(needs("**Needs:** #7"), [7]);
   assert.deepEqual(needs("needs nothing in particular"), []);
   assert.deepEqual(needs(null), []);
+});
+
+test("export: a run is grouped by its workflow, not by a name that carries a run number", () => {
+  assert.equal(workflowOf({ name: "ci", path: ".github/workflows/ci.yml" }), "ci");
+  assert.equal(workflowOf({ name: "ci" }), "ci");
+  assert.equal(workflowOf({ name: "npm_and_yarn in /. - Update #1731286604", path: "dynamic/dependabot/dependabot-updates" }), "dependabot-updates");
+  const workflows = new Set((fixture.runs as { workflow: string }[]).map((run) => run.workflow));
+  assert.deepEqual([...workflows].sort(), ["ci", "dependabot-updates", "dogfood"]);
 });
 
 test("the bootstrap backlog is well formed, and the exporter reads what the seed writes", async () => {

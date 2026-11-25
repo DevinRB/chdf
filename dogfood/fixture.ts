@@ -47,6 +47,8 @@ export const fixture: Rows = shape(
       { id: 105, name: "dogfood", event: "schedule", conclusion: "success", status: "completed", created_at: at(23, 6), run_started_at: at(23, 6), updated_at: "2026-11-23T06:00:30Z" },
       { id: 106, name: "dogfood", event: "schedule", conclusion: "success", status: "completed", created_at: at(24, 6), run_started_at: at(24, 6), updated_at: "2026-11-24T06:00:34Z" },
       { id: 107, name: "ci", event: "push", conclusion: null, status: "in_progress", created_at: at(24, 10), run_started_at: at(24, 10), updated_at: at(24, 10) },
+      { id: 108, name: "npm_and_yarn in /. - Update #1001", path: "dynamic/dependabot/dependabot-updates", event: "dynamic", conclusion: "success", status: "completed", created_at: at(24, 7), run_started_at: at(24, 7), updated_at: "2026-11-24T07:00:55Z" },
+      { id: 109, name: "github_actions in /. - Update #1002", path: "dynamic/dependabot/dependabot-updates", event: "dynamic", conclusion: "success", status: "completed", created_at: at(24, 7), run_started_at: at(24, 7), updated_at: "2026-11-24T07:00:53Z" },
     ],
   },
   Math.floor(Date.parse(at(25)) / 1000),
