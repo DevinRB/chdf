@@ -1,6 +1,8 @@
 // The project's exhaust, as rows: issues, pull requests and workflow runs from
-// the GitHub REST API. Read-only. In CI the workflow's own token is enough.
+// the GitHub REST API, and the laws from LAWS.md with what the law suite found.
+// Read-only. In CI the workflow's own token is enough.
 
+import type { Verdict } from "../tools/laws.ts";
 import type { TableName } from "./schema.ts";
 
 export type Rows = Record<TableName, object[]>;
@@ -35,8 +37,13 @@ export function workflowOf(run: Pick<RawRun, "name" | "path">): string {
   return run.name ?? "";
 }
 
+/** The law suite's verdicts as rows of the `laws` table. */
+export function lawRows(verdicts: readonly Verdict[]): object[] {
+  return verdicts.map((v) => ({ id: v.id, kind: v.kind, evidence: v.evidence.join(", "), check: v.check, due: v.due, checked: v.checked }));
+}
+
 /** Turns API responses into table rows. Pure, so the same function serves CI and the fixture. */
-export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[] }, now: number): Rows {
+export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[] }, now: number): Omit<Rows, "laws"> {
   const labelsOf = (issue: RawIssue): string[] => issue.labels.map((label) => (typeof label === "string" ? label : label.name ?? ""));
   // A pull request is not an issue, and the status issue is the report itself.
   const real = raw.issues.filter((issue) => !issue.pull_request && !labelsOf(issue).includes("status"));
@@ -83,7 +90,7 @@ export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[
 }
 
 /** Reads the repository through the REST API. `pages` bounds the cost: 100 items a page. */
-export async function fetchRows(repository: string, token: string, pages = 5): Promise<Rows> {
+export async function fetchRows(repository: string, token: string, pages = 5): Promise<Omit<Rows, "laws">> {
   const api: Api = async (path) => {
     const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" },
