@@ -33,6 +33,4 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # One-time bootstrap of the backlog. It stops at the `seed:done` label.
-      - run: node tools/seed/seed.ts
       - run: node dogfood/report.ts --live --issue
