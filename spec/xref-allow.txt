@@ -18,6 +18,7 @@ divideDecimal
 enable_nullable_tuple_type
 formatDateTime
 framing_output_format
+http_write_exception_in_output_format
 join_use_nulls
 log_comment
 max_rows_to_read

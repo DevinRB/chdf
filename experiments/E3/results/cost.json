@@ -1,0 +1,172 @@
+{
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "cores": 4,
+  "memoryGiB": 16,
+  "kernel": "6.18.44-fc-v880",
+  "node": "v22.23.5"
+ },
+ "rows": 2000000,
+ "runs": [
+  {
+   "server": "baseline",
+   "codec": "arrow",
+   "way": "streamed, as §9.3 prefers",
+   "status": 200,
+   "wireBytes": 78804400,
+   "serverMemoryBytes": 9003167,
+   "msToHeaders": 12,
+   "msToEnd": 456
+  },
+  {
+   "server": "baseline",
+   "codec": "arrow",
+   "way": "wait_end_of_query=1",
+   "status": 200,
+   "wireBytes": 78804400,
+   "serverMemoryBytes": 13461061,
+   "msToHeaders": 199,
+   "msToEnd": 575
+  },
+  {
+   "server": "baseline",
+   "codec": "arrow",
+   "way": "a count column: count() OVER ()",
+   "status": 200,
+   "wireBytes": 94805928,
+   "serverMemoryBytes": 133857751,
+   "msToHeaders": 177,
+   "msToEnd": 521
+  },
+  {
+   "server": "baseline",
+   "codec": "arrow",
+   "way": "framing_output_format=JSONEachPacketBase64",
+   "status": 200,
+   "wireBytes": 105103173,
+   "serverMemoryBytes": 19452759,
+   "msToHeaders": 38,
+   "msToEnd": 927
+  },
+  {
+   "server": "baseline",
+   "codec": "rowbinary",
+   "way": "streamed, as §9.3 prefers",
+   "status": 200,
+   "wireBytes": 72796062,
+   "serverMemoryBytes": 24348845,
+   "msToHeaders": 7,
+   "msToEnd": 382
+  },
+  {
+   "server": "baseline",
+   "codec": "rowbinary",
+   "way": "wait_end_of_query=1",
+   "status": 200,
+   "wireBytes": 72796062,
+   "serverMemoryBytes": 26448011,
+   "msToHeaders": 259,
+   "msToEnd": 546
+  },
+  {
+   "server": "baseline",
+   "codec": "rowbinary",
+   "way": "a count column: count() OVER ()",
+   "status": 200,
+   "wireBytes": 88796072,
+   "serverMemoryBytes": 146544353,
+   "msToHeaders": 85,
+   "msToEnd": 472
+  },
+  {
+   "server": "baseline",
+   "codec": "rowbinary",
+   "way": "framing_output_format=JSONEachPacketBase64",
+   "status": 200,
+   "wireBytes": 97088797,
+   "serverMemoryBytes": 19255991,
+   "msToHeaders": 37,
+   "msToEnd": 851
+  },
+  {
+   "server": "newest",
+   "codec": "arrow",
+   "way": "streamed, as §9.3 prefers",
+   "status": 200,
+   "wireBytes": 78804400,
+   "serverMemoryBytes": 6384183,
+   "msToHeaders": 7,
+   "msToEnd": 273
+  },
+  {
+   "server": "newest",
+   "codec": "arrow",
+   "way": "wait_end_of_query=1",
+   "status": 200,
+   "wireBytes": 78804400,
+   "serverMemoryBytes": 13203085,
+   "msToHeaders": 193,
+   "msToEnd": 464
+  },
+  {
+   "server": "newest",
+   "codec": "arrow",
+   "way": "a count column: count() OVER ()",
+   "status": 200,
+   "wireBytes": 94805928,
+   "serverMemoryBytes": 146673983,
+   "msToHeaders": 139,
+   "msToEnd": 407
+  },
+  {
+   "server": "newest",
+   "codec": "arrow",
+   "way": "framing_output_format=JSONEachPacketBase64",
+   "status": 200,
+   "wireBytes": 105096833,
+   "serverMemoryBytes": 19472663,
+   "msToHeaders": 29,
+   "msToEnd": 800
+  },
+  {
+   "server": "newest",
+   "codec": "rowbinary",
+   "way": "streamed, as §9.3 prefers",
+   "status": 200,
+   "wireBytes": 72796062,
+   "serverMemoryBytes": 24344333,
+   "msToHeaders": 6,
+   "msToEnd": 217
+  },
+  {
+   "server": "newest",
+   "codec": "rowbinary",
+   "way": "wait_end_of_query=1",
+   "status": 200,
+   "wireBytes": 72796062,
+   "serverMemoryBytes": 26443051,
+   "msToHeaders": 173,
+   "msToEnd": 377
+  },
+  {
+   "server": "newest",
+   "codec": "rowbinary",
+   "way": "a count column: count() OVER ()",
+   "status": 200,
+   "wireBytes": 88796072,
+   "serverMemoryBytes": 146676695,
+   "msToHeaders": 126,
+   "msToEnd": 321
+  },
+  {
+   "server": "newest",
+   "codec": "rowbinary",
+   "way": "framing_output_format=JSONEachPacketBase64",
+   "status": 200,
+   "wireBytes": 97085821,
+   "serverMemoryBytes": 19275543,
+   "msToHeaders": 25,
+   "msToEnd": 732
+  }
+ ]
+}
