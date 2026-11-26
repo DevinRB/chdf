@@ -53,14 +53,19 @@ export const spec = {
     created_at: utc,
     duration_s: t.UInt32,
   },
-  /** One row of LAWS.md, and what the law suite (`tools/laws.ts`) found for it. */
+  /** One row of LAWS.md, and what the law suite (`tools/laws.ts`) found for it. A law that falls due in two parts is two rows. */
   laws: {
+    /** What a test names: `L8`, or `L8/wire` for a later part. */
     id: t.String,
+    /** The law or rule the row belongs to: `L8` for both. */
+    law: t.String,
+    /** What a later part is called: `wire`. Empty on a law's own row. */
+    part: t.LowCardinality(t.String),
     kind: t.Enum("law", "rule"),
     /** As recorded: `fixture`, `property`, or both. */
     evidence: t.LowCardinality(t.String),
     check: t.String,
-    /** The first milestone by which the check must exist. An enum, so it sorts in roadmap order. */
+    /** The milestone that cannot be closed until this row is checked. An enum, so it sorts in roadmap order. */
     due: t.Enum(...MILESTONES),
     /** A test that names it ran and passed, at no lower an evidence level than recorded. */
     checked: t.Bool,

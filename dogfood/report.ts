@@ -123,7 +123,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     section("ci", "CI", "_No completed runs yet._"),
     section("review", "Pull requests"),
     section("friction", "Friction found by dogfooding"),
-    section("laws", "Laws and rules checked at their recorded evidence, by the milestone that is due"),
+    section("laws", "Rows of LAWS.md checked at their recorded evidence, by the milestone that cannot close without them"),
     "## The tool",
     "",
     `**${built.built} of ${built.total}** specified members are built (${percent}%), measured by probing the library against the contracts.`,

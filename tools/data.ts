@@ -375,7 +375,7 @@ export function rulesTable(laws: string): RulesFile {
   const table: { source: string; laws: RulesFile["laws"][number][]; rules: RulesFile["rules"][number][] } = { source: "LAWS.md, by tools/data.ts", laws: [], rules: [] };
   for (const line of laws.split("\n")) {
     if (!/^\| [LS]\d+ \|/.test(line)) continue;
-    // The cells as tools/laws.ts splits them: a law row has six and a rule row four.
+    // The cells as tools/laws.ts splits them. A later part of a law (`L8/wire`) repeats its statement, and is not a row here.
     const [id = "", first = "", second = ""] = line.replace(/^\|\s*/, "").replace(/\s*\|\s*$/, "").split(/\s+\|\s+/);
     if (id.startsWith("L")) table.laws.push({ id, forAll: first, holds: second });
     else table.rules.push({ id, rule: first });

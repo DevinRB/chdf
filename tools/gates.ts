@@ -6,7 +6,7 @@
 
 import { spawn } from "node:child_process";
 import { sizeGate, typeCostGate } from "./budgets.ts";
-import { readLaws, suite } from "./laws.ts";
+import { readLaws, readPinned, suite } from "./laws.ts";
 import { specLock } from "./speclock.ts";
 
 interface Result {
@@ -65,9 +65,10 @@ const gates: Record<string, () => Promise<Result>> = {
     return { ok: code === 0, note: code === 0 ? `${count("pass")} passed, ${count("fail")} failed` : "", output };
   },
 
-  // Every law due by now has a check that ran in that same test run, at its recorded evidence (LAWS.md).
+  // Every row of LAWS.md due at or before the milestone it records as closed has a check that ran in that
+  // same test run, at its recorded evidence, and no row that was checked has lost its check.
   laws: async () => {
-    const { ok, note, report } = suite(readLaws(), (await testRun()).output);
+    const { ok, note, report } = suite(readLaws(), (await testRun()).output, { pinned: readPinned() });
     return { ok, note, output: report, report };
   },
 
