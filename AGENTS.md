@@ -6,7 +6,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 
 1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). Take the first row of "Ready to pick up" unless the owner said otherwise. Add the `doing` label.
 2. **Read.** The issue's "Done when" list is the acceptance. The sections of `spec/spec.md` it names are the meaning. `spec/contracts.ts` is the shape. `LAWS.md` is what must stay true.
-3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers.
+3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers and the evidence it gives: `L8 [property]: …`, `S3, S11 [fixture]: …`. The `laws` gate reads those names.
 4. **Use it.** If you built a capability, a question in `dogfood/queries.ts` must use it: one that was waiting climbs on its own, or you add one. Whatever was awkward becomes a `kind:friction` issue now, not later.
 5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff.
 6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue and the board update themselves. On the host, `main` requires one check, named `gates`.

@@ -12,9 +12,10 @@
 
 import { appendFileSync } from "node:fs";
 import { ChdfError } from "../src/index.ts";
+import { readLaws, runTests, suite } from "../tools/laws.ts";
 import { coverage, type Coverage } from "./coverage.ts";
 import { Engine, type Row } from "./engine.ts";
-import { fetchRows, type Rows } from "./export.ts";
+import { fetchRows, lawRows, type Rows } from "./export.ts";
 import { fixture } from "./fixture.ts";
 import { questions, type Question } from "./queries.ts";
 import { DATABASE, ddl, type TableName } from "./schema.ts";
@@ -114,6 +115,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     section("ci", "CI", "_No completed runs yet._"),
     section("review", "Pull requests"),
     section("friction", "Friction found by dogfooding"),
+    section("laws", "Laws and rules checked at their recorded evidence, by the milestone that is due"),
     "## The tool",
     "",
     `**${built.built} of ${built.total}** specified members are built (${percent}%), measured by probing the library against the contracts.`,
@@ -159,7 +161,8 @@ if (import.meta.main) {
   const repository = process.env["GITHUB_REPOSITORY"];
   const token = process.env["GITHUB_TOKEN"];
   if (live && (!repository || !token)) throw new Error("--live needs GITHUB_REPOSITORY (owner/name) and GITHUB_TOKEN.");
-  const rows = live ? await fetchRows(repository!, token!) : fixture;
+  // Live, the laws are LAWS.md against a test run of this checkout, as in the `laws` gate.
+  const rows: Rows = live ? { ...(await fetchRows(repository!, token!)), laws: lawRows(suite(readLaws(), runTests()).verdicts) } : fixture;
   const engine = load(rows);
   const answers = questions.map((question) => ask(question, engine));
   const commit = process.env["GITHUB_SHA"]?.slice(0, 7);

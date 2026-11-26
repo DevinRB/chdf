@@ -3,6 +3,7 @@
 // two cannot disagree.
 
 import { t, tableRef, type SchemaSpec } from "../src/index.ts";
+import { MILESTONES } from "../tools/laws.ts";
 
 const utc = t.DateTime("UTC");
 
@@ -38,12 +39,25 @@ export const spec = {
     created_at: utc,
     duration_s: t.UInt32,
   },
+  /** One row of LAWS.md, and what the law suite (`tools/laws.ts`) found for it. */
+  laws: {
+    id: t.String,
+    kind: t.Enum("law", "rule"),
+    /** As recorded: `fixture`, `property`, or both. */
+    evidence: t.LowCardinality(t.String),
+    check: t.String,
+    /** The first milestone by which the check must exist. An enum, so it sorts in roadmap order. */
+    due: t.Enum(...MILESTONES),
+    /** A test that names it ran and passed, at no lower an evidence level than recorded. */
+    checked: t.Bool,
+  },
 } satisfies Record<string, SchemaSpec>;
 
 export const DATABASE = "chdf";
 export const issues = tableRef(DATABASE, "issues", spec.issues);
 export const pulls = tableRef(DATABASE, "pulls", spec.pulls);
 export const runs = tableRef(DATABASE, "runs", spec.runs);
+export const laws = tableRef(DATABASE, "laws", spec.laws);
 
 export type TableName = keyof typeof spec;
 

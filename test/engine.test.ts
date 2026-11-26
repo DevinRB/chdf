@@ -25,7 +25,7 @@ test("filter, group and reduce give the pinned values", () => {
   ]);
 });
 
-test("S4: over no rows, counts and sums are 0 and the rest are NULL, whatever the session says", () => {
+test("S4 [fixture]: over no rows, counts and sums are 0 and the rest are NULL, whatever the session says", () => {
   const frame = trades
     .filter((r) => r.qty.gt(1000))
     .agg((r) => ({ n: count(), nf: r.fee.count(), u: r.qty.nunique(), s: r.qty.sum(), fs: r.fee.sum(), mean: r.price.mean(), lo: r.qty.min(), hi: r.price.max(), q: r.price.quantile(0.5) }));
@@ -36,12 +36,12 @@ test("S4: over no rows, counts and sums are 0 and the rest are NULL, whatever th
   }
 });
 
-test("S3, S11: NULL is skipped, rows are counted apart from values, and quantiles are exact", () => {
+test("S3, S11 [fixture]: NULL is skipped, rows are counted apart from values, and quantiles are exact", () => {
   const frame = trades.agg((r) => ({ rows: count(), fees: r.fee.count(), venues: r.venue.nunique(), median_px: r.price.median(), median_qty: r.qty.quantile(0.5), buys: count().where(r.side.is.BUY), buy_qty: r.qty.sum().where(r.side.is.BUY) }));
   assert.deepEqual(db.run(frame), [{ rows: "4", fees: "2", venues: "2", median_px: "25", median_qty: "2.5", buys: "3", buy_qty: "10" }]);
 });
 
-test("S14: / is true division, whatever the session says about integers", () => {
+test("S14 [fixture]: / is true division, whatever the session says about integers", () => {
   const frame = trades.agg((r) => ({ per_row: r.qty.sum().div(count()) }));
   for (const value of both) {
     assert.deepEqual(db.run(frame, { sql_compatible_division_for_integers: value }), [{ per_row: "2.75" }]);
@@ -62,26 +62,26 @@ test("§10 alias hygiene: an output name never captures an input column (O-3)", 
   }
 });
 
-test("S2: NULLs sort last in both directions", () => {
+test("S2 [fixture]: NULLs sort last in both directions", () => {
   const venues = (dir: "asc" | "desc") => db.run(trades.select("venue").sortBy({ by: "venue", dir })).map((row) => row["venue"]);
   assert.deepEqual(venues("asc"), ["ARCA", "NYSE", null, null]);
   assert.deepEqual(venues("desc"), ["NYSE", "ARCA", null, null]);
 });
 
-test("S5: NULL is a group key, unless dropped", () => {
+test("S5 [fixture]: NULL is a group key, unless dropped", () => {
   const byVenue = (dropNull: boolean) => db.run(trades.groupBy("venue", { dropNull }).agg(() => ({ n: count() })).sortBy("venue"));
   assert.deepEqual(byVenue(false), [{ venue: "ARCA", n: "1" }, { venue: "NYSE", n: "1" }, { venue: null, n: "2" }]);
   assert.deepEqual(byVenue(true), [{ venue: "ARCA", n: "1" }, { venue: "NYSE", n: "1" }]);
 });
 
-test("S15: a range is half-open, to the tick", () => {
+test("S15 [fixture]: a range is half-open, to the tick", () => {
   const n = (from: string, to: string) => db.run(trades.filter((r) => r.ts.inRange(from, to)).agg(() => ({ n: count() })))[0]?.["n"];
   assert.equal(n("2026-10-05T14:31:00Z", "2026-10-05T14:33:00.500Z"), "2");
   assert.equal(n("2026-10-05T14:31:00Z", "2026-10-05T14:33:00.501Z"), "3");
   assert.equal(n("2026-10-05T16:31:00+02:00", "2026-10-05T14:31:00.001Z"), "1");
 });
 
-test("S25, S26: parameters bind by type, and an omitted one removes its criterion", () => {
+test("S25, S26 [fixture]: parameters bind by type, and an omitted one removes its criterion", () => {
   const frame = trades.filter((r) => [r.side.eq(param("side")), r.symbol.isIn(param.optional("symbols")), r.qty.between(param.optional("lo"), param.optional("hi"))]).agg(() => ({ n: count() }));
   const n = (values: Record<string, BindValue>) => db.run(frame.bind(values))[0]?.["n"];
   assert.equal(n({ side: "BUY", symbols: undefined, lo: undefined, hi: undefined }), "3");
@@ -97,7 +97,7 @@ test("§4.4: value lists are ordinary plans", () => {
   assert.deepEqual(db.run(trades.distinctValues("venue", { dropNull: true })), [{ value: "ARCA" }, { value: "NYSE" }]);
 });
 
-test("L8: hostile values and hostile names reach the server intact", () => {
+test("L8 [fixture]: hostile values and hostile names reach the server intact", () => {
   const hostile = ["it's", 'say "hi"', "back\\slash", "tab\there", "line\nbreak", "\\N", "naïve ☃", "`tick`", "'; DROP TABLE market.trades; --", "{x:String}"];
   db.exec("CREATE TABLE market.notes (id UInt32, note String) ENGINE = Memory");
   db.load("market.notes", hostile.map((note, id) => ({ id, note })));

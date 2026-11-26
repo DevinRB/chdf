@@ -2,7 +2,8 @@
 // every question on it, so a change in what the compiler emits or what a
 // question returns shows up as a diff in dogfood/golden/.
 
-import { shape, type Rows } from "./export.ts";
+import { suite } from "../tools/laws.ts";
+import { lawRows, shape, type Rows } from "./export.ts";
 
 const at = (day: number, hour = 12): string => `2026-11-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00Z`;
 const issue = (number: number, title: string, kind: string, milestone: string, extra: { closed?: number; doing?: boolean; owner?: boolean; needs?: number[] } = {}) => ({
@@ -16,7 +17,23 @@ const issue = (number: number, title: string, kind: string, milestone: string, e
   milestone: milestone ? { title: milestone } : null,
 });
 
-export const fixture: Rows = shape(
+// Six rows in the form of LAWS.md, and a test run in the form the reporter prints. L1 and the two
+// rules are checked; L8 has a fixture where a property is recorded; L3 and S16 have nothing.
+const LAWS = `
+| L1 | frames | no request is made | fixture | \`laws/L01-explicit-execution\` | M1A |
+| L3 | plans | rewrites preserve rows | property | \`laws/L03-rewrites-preserve\` | M1A |
+| L8 | values | a value travels as a parameter | property | \`laws/L08-no-splices\` | M1A, and M1C on the wire |
+| S2 | Every sort emits explicit NULL placement. | \`semantics/S02\` | M1A |
+| S4 | Over no rows, counts are 0. | \`semantics/S04\` | M1A |
+| S16 | Buckets are left-closed. | \`semantics/S16\` | M2 |
+`;
+const RAN = `
+✔ L1 [fixture]: a frame is not thenable (0.7ms)
+✔ L8 [fixture]: every value is a parameter (0.9ms)
+✔ S2, S4 [fixture]: NULLs sort last, and no rows give 0 (1.2ms)
+`;
+
+const repository = shape(
   {
     issues: [
       issue(1, "B1: Repository, CI and protected paths", "package", "M0", { closed: 21 }),
@@ -53,3 +70,5 @@ export const fixture: Rows = shape(
   },
   Math.floor(Date.parse(at(25)) / 1000),
 );
+
+export const fixture: Rows = { ...repository, laws: lawRows(suite(LAWS, RAN).verdicts) };

@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
+import { readLaws, suite } from "./laws.ts";
 import { specLock } from "./speclock.ts";
 
 interface Result {
@@ -16,6 +17,8 @@ interface Result {
   readonly note: string;
   /** Shown only when the gate fails. */
   readonly output: string;
+  /** Shown when the gate passes: what it found, for a gate whose finding is more than a line. */
+  readonly report?: string;
 }
 
 const node = process.execPath;
@@ -42,6 +45,10 @@ const lastLine = (output: string): string => output.trim().split("\n").at(-1) ??
 /** Gzip budget for the core entry point, in bytes (spec §3.2). */
 const CORE_BUDGET = 30_000;
 
+/** One test run, shared by the gates that read it. */
+let tests: ReturnType<typeof run> | undefined;
+const testRun = (): ReturnType<typeof run> => (tests ??= run(["--test", "--test-reporter=spec", "test/*.test.ts"]));
+
 const gates: Record<string, () => Promise<Result>> = {
   // The project itself, on the current compiler.
   typecheck: () => command([current, "-p", "tsconfig.json", "--pretty", "false"]),
@@ -57,11 +64,17 @@ const gates: Record<string, () => Promise<Result>> = {
   xref: () => command(["tools/xref.ts"], lastLine),
 
   // Unit, golden, engine and dogfood tests. The engine is an embedded ClickHouse.
-  tests: () =>
-    command(["--test", "--test-reporter=spec", "test/*.test.ts"], (output) => {
-      const count = (name: string): string => new RegExp(`^ℹ ${name} (\\d+)`, "m").exec(output)?.[1] ?? "?";
-      return `${count("pass")} passed, ${count("fail")} failed`;
-    }),
+  tests: async () => {
+    const { code, output } = await testRun();
+    const count = (name: string): string => new RegExp(`^ℹ ${name} (\\d+)`, "m").exec(output)?.[1] ?? "?";
+    return { ok: code === 0, note: code === 0 ? `${count("pass")} passed, ${count("fail")} failed` : "", output };
+  },
+
+  // Every law due by now has a check that ran in that same test run, at its recorded evidence (LAWS.md).
+  laws: async () => {
+    const { ok, note, report } = suite(readLaws(), (await testRun()).output);
+    return { ok, note, output: report, report };
+  },
 
   // The core entry point: no dependencies, and inside its size budget.
   size: async () => {
@@ -104,6 +117,7 @@ const width = Math.max(...names.map((name) => name.length));
 for (const { name, result, seconds } of results) {
   console.log(`${result.ok ? "ok  " : "FAIL"} ${name.padEnd(width)} ${seconds.toFixed(1).padStart(5)}s  ${result.note}`);
 }
+for (const { name, result } of results) if (result.ok && result.report) console.log(`\n---- ${name} ----\n${result.report.trim()}`);
 const failed = results.filter(({ result }) => !result.ok);
 for (const { name, result } of failed) console.log(`\n---- ${name} ----\n${result.output.trim()}`);
 console.log(`\n${failed.length ? `${failed.length} of ${results.length} gates failed` : `${results.length} gates passed`} in ${((performance.now() - started) / 1000).toFixed(1)}s`);

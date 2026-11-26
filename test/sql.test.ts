@@ -39,7 +39,7 @@ test("golden: sort is explicit about NULLs, last by default in both directions (
   assert.match(q.sql, /ORDER BY _chdf_1\.`fee` DESC NULLS LAST, _chdf_1\.`symbol` ASC NULLS LAST LIMIT 3 OFFSET 1$/);
 });
 
-test("L8: every value is a parameter and every identifier is quoted", () => {
+test("L8 [fixture]: every value is a parameter and every identifier is quoted", () => {
   const hostile = "x'; DROP TABLE market.trades; --";
   const odd = tableRef("we`ird", "ta\\ble", { "co`l": t.String, n: t.UInt8 });
   const q = odd.filter((r) => r["co`l"].eq(hostile)).sql();
@@ -51,7 +51,7 @@ test("L8: every value is a parameter and every identifier is quoted", () => {
   assert.equal(code(() => t.opaque("String) --")), "E-TYPE");
 });
 
-test("S15: an instant is exact ticks, and travels as epoch seconds", () => {
+test("S15 [fixture]: an instant is exact ticks, and travels as epoch seconds", () => {
   const q = trades.filter((r) => r.ts.inRange("2026-10-05T14:30:00.250Z", new Date("2026-10-05T16:31:00+02:00"))).sql();
   assert.deepEqual(q.params.map((p) => p.value), ["1791210600250", "1791210660000"]);
   assert.deepEqual(wireParams(q), { _chdf_p0: "1791210600.250", _chdf_p1: "1791210660.000" });
@@ -60,7 +60,7 @@ test("S15: an instant is exact ticks, and travels as epoch seconds", () => {
   assert.equal(code(() => trades.filter((r) => r.ts.gt("2026-10-05T14:30:00.0001Z"))), "E-TYPE");
 });
 
-test("S23, S25: literals are strict and a closed domain is closed", () => {
+test("S23, S25 [fixture]: literals are strict and a closed domain is closed", () => {
   assert.equal(code(() => trades.filter((r) => r.qty.gt(1.5))), "E-TYPE");
   assert.equal(code(() => trades.filter((r) => r.qty.gt(-1))), "E-TYPE");
   assert.equal(code(() => trades.filter((r) => r.qty.gt(2 ** 40))), "E-TYPE");
@@ -69,7 +69,7 @@ test("S23, S25: literals are strict and a closed domain is closed", () => {
   assert.equal(trades.filter((r) => r.qty.gt(7n)).sql().params[0]?.value, "7");
 });
 
-test("S25: an untyped parameter takes the type of the column beside it", () => {
+test("S25 [fixture]: an untyped parameter takes the type of the column beside it", () => {
   const q = trades.filter((r) => [r.side.eq(param("side")), r.symbol.isIn(param("symbols")), r.fee.ge(param("fee"))]).sql();
   assert.deepEqual(q.unbound, [
     { name: "side", type: "Enum8('BUY' = 1, 'SELL' = 2)", required: true, many: false },
@@ -79,7 +79,7 @@ test("S25: an untyped parameter takes the type of the column beside it", () => {
   assert.equal(code(() => trades.filter((r) => [r.side.eq(param("x")), r.qty.gt(param("x"))]).sql()), "E-TYPE");
 });
 
-test("S26: an omitted parameter removes the criterion that mentions it", () => {
+test("S26 [fixture]: an omitted parameter removes the criterion that mentions it", () => {
   const p = () => param.optional("p");
   const where = (frame: { sql(): { sql: string } }) => / WHERE (.*)$/.exec(frame.sql().sql)?.[1] ?? "(no filter)";
   const omit = { p: undefined };
@@ -99,7 +99,7 @@ test("S26: an omitted parameter removes the criterion that mentions it", () => {
   assert.equal(where(trades.filter((r) => r.symbol.eq(p())).bind({ p: "SPY" })), "(_chdf_0.`symbol` = {p:String})");
 });
 
-test("S26: a parameter that cannot be omitted, or does nothing, is E-PARAM", () => {
+test("S26 [fixture]: a parameter that cannot be omitted, or does nothing, is E-PARAM", () => {
   const filtered = trades.filter((r) => r.side.eq(param.optional("side")));
   assert.equal(code(() => filtered.bind({ sied: "BUY" }).sql()), "E-PARAM");
   assert.equal(code(() => trades.assign((r) => ({ x: r.price.mul(param.optional("k", t.Float64)) })).bind({ k: undefined }).sql()), "E-PARAM");

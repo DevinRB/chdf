@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { canonicalize, count, param, planHash, t, tableRef } from "../src/index.ts";
 import { trades } from "./fixture.ts";
 
-test("L1: a frame is not thenable, and awaiting one yields the frame", async () => {
+test("L1 [fixture]: a frame is not thenable, and awaiting one yields the frame", async () => {
   assert.equal("then" in trades, false);
   assert.equal(await trades, trades);
   // A table with a column called `then` is still not thenable, and the column is reachable.
@@ -14,7 +14,7 @@ test("L1: a frame is not thenable, and awaiting one yields the frame", async () 
   assert.equal(typeof odd.c.then.eq, "function");
 });
 
-test("L2: the column namespace is frozen, has no prototype, and holds own data properties only", () => {
+test("L2 [fixture]: the column namespace is frozen, has no prototype, and holds own data properties only", () => {
   // `__proto__` needs a computed key: as a plain key in an object literal it would set the prototype instead.
   const odd = tableRef("x", "y", { constructor: t.String, ["__proto__"]: t.String, then: t.String, c: t.String, filter: t.String, "http.route": t.String, "2024": t.UInt8 });
   assert.equal(Object.getPrototypeOf(odd.c), null);
@@ -26,7 +26,7 @@ test("L2: the column namespace is frozen, has no prototype, and holds own data p
   assert.equal(odd.col("http.route"), odd.c["http.route"]);
 });
 
-test("L2: a schema-preserving verb reuses the namespace, and a schema-changing one shares what it did not change", () => {
+test("L2 [fixture]: a schema-preserving verb reuses the namespace, and a schema-changing one shares what it did not change", () => {
   const filtered = trades.filter((r) => r.qty.gt(1)).sortBy("ts").limit(10).distinct().bind({});
   assert.equal(filtered.c, trades.c);
   const assigned = trades.assign((r) => ({ notional: r.price.mul(r.qty) }));
@@ -35,7 +35,7 @@ test("L2: a schema-preserving verb reuses the namespace, and a schema-changing o
   assert.equal(assigned.c.symbol, trades.c.symbol);
 });
 
-test("L10: building and compiling need no network, clock, randomness, timer or storage", () => {
+test("L10 [fixture]: building and compiling need no network, clock, randomness, timer or storage", () => {
   const saved = { fetch: globalThis.fetch, now: Date.now, random: Math.random, setTimeout: globalThis.setTimeout, setInterval: globalThis.setInterval };
   const refuse = (name: string) => () => { throw new Error(`${name} was called`); };
   try {
@@ -57,7 +57,7 @@ test("L10: building and compiling need no network, clock, randomness, timer or s
   }
 });
 
-test("L15: the same plan built two ways compiles to the same bytes", () => {
+test("L15 [fixture]: the same plan built two ways compiles to the same bytes", () => {
   const one = () => trades.filter((r) => r.symbol.eq(param("s"))).filter((r) => r.qty.gt(1)).groupBy(["symbol", "side"]).agg((r) => ({ v: r.qty.sum() }));
   const big = trades.c.qty.gt(1);
   const two = () => trades.filter(trades.c.symbol.eq(param("s"))).filter(big).groupBy(["symbol", "side"]).agg(() => ({ v: trades.c.qty.sum() }));

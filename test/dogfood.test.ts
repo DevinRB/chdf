@@ -55,6 +55,7 @@ test("the report renders from the answers", () => {
   const text = render(answers, coverage(), "Fixture.");
   assert.match(text, /\| M0 \| 2 \| 1 \| 3 \| 0 \| 6 \|/);
   assert.match(text, /questions answer/);
+  assert.match(text, /### Laws and rules checked at their recorded evidence[^\n]*\n\n\| due \| checked \| laws \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M2 \| 0 \| 1 \|/);
 });
 
 test("export: status comes from state, the doing label and open needs", () => {

@@ -6,7 +6,7 @@
 // tool grows: nobody edits this file to promote it.
 
 import { count, type CompiledQuery } from "../src/index.ts";
-import { issues, pulls, runs } from "./schema.ts";
+import { issues, laws, pulls, runs } from "./schema.ts";
 
 /** Any frame, whatever its schema. `AnyFrame` has no `sql()`, so the questions say what they need (friction: see dogfood/README.md). */
 export interface Compilable {
@@ -104,6 +104,15 @@ export const questions: readonly Question[] = [
       pulls
         .filter((r) => r.state.is.merged)
         .agg((r) => ({ merged: count(), median_hours: r.hours_open.median(), slowest_hours: r.hours_open.max() })),
+  },
+  {
+    id: "laws",
+    asks: "How many laws are checked at their recorded evidence?",
+    frame: () =>
+      laws
+        .groupBy("due")
+        .agg((r) => ({ checked: count().where(r.checked), laws: count() }))
+        .sortBy("due"),
   },
 
   // ---- Specified, not built yet. The report says what each waits for. ------
