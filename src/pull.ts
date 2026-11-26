@@ -7,11 +7,13 @@
 // what runs it. Nothing here performs I/O (L10): the caller sends the three
 // statements below and hands over the rows, the server's version and the time.
 //
-// Constraints are read out of the table definition (`create_table_query`),
-// which every identity that can see the table can read. Which source is read is
-// open question O-21 and is the owner's; `recognise` takes a constraint's
-// expression as the server stores it and does not care where it came from
-// (experiment E6, decision 0017: "compare shapes, never expression text").
+// Constraints are read out of the table definition (`create_table_query`), on
+// every server and for every identity: the system table of constraints is
+// behind a grant of its own and is not used (spec §4.1, decision 0030, which
+// closed O-21). `recognise` takes a constraint's expression as the server
+// stores it and compares shapes, never expression text (spec §4.2). A
+// constraint that names a column the pulling identity cannot read is dropped,
+// and so is the domain it would declare: `shownConstraints`.
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo } from "../spec/contracts.ts";
 import { specOf, versionOf } from "./catalog.ts";
@@ -192,13 +194,14 @@ export interface Constraint {
   readonly expression: string;
 }
 
-/**
- * The constraints of a `CREATE TABLE` statement as `system.tables.create_table_query` or `SHOW CREATE TABLE`
- * prints it. A statement with no column list, or a list with no CONSTRAINT clause, has none. Anything that
- * is not a CREATE or ATTACH statement it can read to the end, or a CONSTRAINT clause that is not
- * `CONSTRAINT name CHECK|ASSUME expression`, throws: it never guesses.
- */
-export function constraintsOf(definition: string): Constraint[] {
+/** What the column list of a `CREATE TABLE` statement holds, as far as a pull reads it. */
+interface Declaration {
+  /** The name of every column the statement declares, whether the identity reads it or not. */
+  readonly columns: readonly string[];
+  readonly constraints: readonly (Constraint & { readonly tokens: readonly Token[] })[];
+}
+
+function declarationOf(definition: string): Declaration {
   const list = tokens(definition);
   if (!(isWord(list[0], "CREATE") || isWord(list[0], "ATTACH"))) throw new Error("not a CREATE statement");
   // Every bracket in the statement must close, whatever follows the column list.
@@ -213,17 +216,72 @@ export function constraintsOf(definition: string): Constraint[] {
     }
     if (isWord(list[i], "AS") || isWord(list[i], "ENGINE") || isWord(list[i], "SELECT")) break;
   }
-  if (open < 0) return [];
-  const found: Constraint[] = [];
+  const columns: string[] = [];
+  const constraints: (Constraint & { readonly tokens: readonly Token[] })[] = [];
+  if (open < 0) return { columns, constraints };
   for (const element of parts(list, open + 1, closing(list, open))) {
-    if (!isWord(element[0], "CONSTRAINT")) continue;
+    if (!isWord(element[0], "CONSTRAINT")) {
+      // An index and a projection are named, and are not columns. Anything else in the list is taken for a column
+      // by its first token: a name that is not a column hides nothing, and a column missed could be shown.
+      const first = element[0];
+      if (first && (first.kind === "word" || first.kind === "quoted") && !isWord(first, "INDEX") && !isWord(first, "PROJECTION")) columns.push(first.value);
+      continue;
+    }
     const [, name, type] = element;
     if (!name || (name.kind !== "word" && name.kind !== "quoted")) throw new Error(`CONSTRAINT with no name at ${element[0]!.from}`);
     if (!(isWord(type, "CHECK") || isWord(type, "ASSUME"))) throw new Error(`CONSTRAINT ${name.text} is neither CHECK nor ASSUME`);
     if (element.length < 4) throw new Error(`CONSTRAINT ${name.text} has no expression`);
-    found.push({ name: name.value, kind: isWord(type, "CHECK") ? "check" : "assume", expression: definition.slice(element[3]!.from, element.at(-1)!.to) });
+    constraints.push({ name: name.value, kind: isWord(type, "CHECK") ? "check" : "assume", expression: definition.slice(element[3]!.from, element.at(-1)!.to), tokens: element.slice(3) });
   }
-  return found;
+  return { columns, constraints };
+}
+
+const plain = ({ name, kind, expression }: Constraint): Constraint => ({ name, kind, expression });
+
+/**
+ * The constraints of a `CREATE TABLE` statement as `system.tables.create_table_query` or `SHOW CREATE TABLE`
+ * prints it. A statement with no column list, or a list with no CONSTRAINT clause, has none. Anything that
+ * is not a CREATE or ATTACH statement it can read to the end, or a CONSTRAINT clause that is not
+ * `CONSTRAINT name CHECK|ASSUME expression`, throws: it never guesses.
+ */
+export function constraintsOf(definition: string): Constraint[] {
+  return declarationOf(definition).constraints.map(plain);
+}
+
+/**
+ * The constraints of a table that an identity which reads only the columns `readable` is shown (spec §4.2,
+ * decision 0030): those that name no column of the table outside `readable`. `definition` is what
+ * `create_table_query` holds for that identity, and `readable` the names `system.columns` lists for it.
+ *
+ * Measured on a table with a grant on some of its columns: 26.8 gives the identity the whole definition,
+ * constraints on the columns it cannot read included, and 26.11 gives it an empty one. Both list only the
+ * granted columns in `system.columns`. So an empty definition has no constraints, and of a whole one a
+ * constraint is kept only when every column it names is one the pull read.
+ *
+ * A name counts wherever it stands in the expression, as a word or quoted, alone or as the head of a dotted
+ * path (`point.x`, `nested.field`): a constraint dropped in error hides a fact the identity could have had,
+ * and one kept in error shows a fact it may not have.
+ */
+export function shownConstraints(definition: string | null | undefined, readable: ReadonlySet<string>): Constraint[] {
+  if (!definition) return [];
+  const { columns, constraints } = declarationOf(definition);
+  const hidden = new Set(columns.filter((column) => !readable.has(column)));
+  if (hidden.size === 0) return constraints.map(plain);
+  const namesHidden = (list: readonly Token[]): boolean => {
+    for (let i = 0; i < list.length; i++) {
+      const token = list[i]!;
+      if (token.kind !== "word" && token.kind !== "quoted") continue;
+      // `a.b.c` names a, a.b and a.b.c: a column, a Nested field as the server lists one, or an element of either.
+      let path = token.value;
+      if (hidden.has(path)) return true;
+      for (let j = i + 1; isPunct(list[j], ".") && (list[j + 1]?.kind === "word" || list[j + 1]?.kind === "quoted"); j += 2) {
+        path += `.${list[j + 1]!.value}`;
+        if (hidden.has(path)) return true;
+      }
+    }
+    return false;
+  };
+  return constraints.filter((constraint) => !namesHidden(constraint.tokens)).map(plain);
 }
 
 // ---- the four shapes of spec §4.2 -------------------------------------------------
@@ -585,6 +643,8 @@ const pairs = (names: string, types: string): [string, string][] => {
  * A `CatalogSnapshot` from the rows of `STATEMENTS`. Tables are in the order of (database, name) and
  * columns in their own, which is the order `catalogVersion` hashes. Throws when a table definition
  * cannot be read to the end: a snapshot that silently lacked a constraint would be a wrong model.
+ * A table whose definition the server withholds (an empty text) has no constraints, and a constraint
+ * that names a column of the table absent from `columns` is left out (`shownConstraints`).
  */
 export function snapshotOf(pulled: Pulled): CatalogSnapshot {
   const stats = pulled.stats !== false;
@@ -600,7 +660,8 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     const names = new Set(own.map((column) => need(column, "name")));
     const hints = new Map((annotated.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
     for (const column of hints.keys()) if (!names.has(column)) throw new Error(`${key}: the annotation names a column ${JSON.stringify(column)} the table does not have`);
-    const written = row["definition"] ? constraintsOf(row["definition"]) : [];
+    // Only what names no column this identity cannot read (spec §4.2): a server may hand over the whole definition.
+    const written = shownConstraints(row["definition"], names);
     const shapes = written.map((constraint) => (constraint.kind === "check" ? recognise(constraint.expression) : null));
     // What a constraint declares is relied on only when it is a CHECK of one of the four shapes; an ASSUME is shown (spec §4.2).
     const constraints = written.map((constraint, i): ConstraintInfo => ({ ...constraint, recognised: shapes[i] !== null }));
