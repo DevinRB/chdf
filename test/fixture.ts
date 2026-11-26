@@ -16,7 +16,7 @@ export const trades = tableRef("market", "trades", {
 
 export function engine(): Engine {
   const db = new Engine();
-  db.exec("CREATE DATABASE IF NOT EXISTS market");
+  db.create("market");
   db.exec(`CREATE TABLE market.trades (
     symbol LowCardinality(String), side Enum8('BUY' = 1, 'SELL' = 2), ts DateTime64(3, 'UTC'),
     price Float64, qty UInt32, fee Nullable(Float64), venue Nullable(String)) ENGINE = Memory`);

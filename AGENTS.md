@@ -56,3 +56,4 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `npm run guide` | What `guide()` returns: every verb, operator, law, rule and code, generated from `spec/data/`. `-- --size` measures it |
 | `node tools/data.ts --write` | Regenerate `spec/data/types.json` and `reductions.json` after the contracts change, and `rules.json` after `LAWS.md` does |
 | `npm run surface` | Every member the contracts specify, and whether it is built |
+| `npm run support` | Rewrite the README's support table from `test/support.json`, after putting a nightly run's `support` artifact there. `tools/conformance.ts` says how a cell is run on a server |

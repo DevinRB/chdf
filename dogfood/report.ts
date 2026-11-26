@@ -35,7 +35,7 @@ export interface Answer {
 
 export function load(rows: Rows): Engine {
   const engine = new Engine();
-  engine.exec(`CREATE DATABASE IF NOT EXISTS ${DATABASE}`);
+  engine.create(DATABASE);
   for (const table of Object.keys(rows) as TableName[]) {
     engine.exec(ddl(table));
     engine.load(`${DATABASE}.\`${table}\``, rows[table]);
