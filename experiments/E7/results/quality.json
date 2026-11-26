@@ -1,0 +1,250 @@
+{
+ "node": "v22.23.5",
+ "collisions": {
+  "plans": 2000000,
+  "generated": 2192483,
+  "duplicatesDiscarded": 192483,
+  "meanBytes": 878,
+  "expectedPairsAt32Bits": 465.7,
+  "oneSigma": 21.6,
+  "results": {
+   "fnv1a64x2": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     488,
+     479,
+     478,
+     449
+    ]
+   },
+   "fnv1a32x4": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     475,
+     461,
+     484,
+     442
+    ]
+   },
+   "cyrb128": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     446,
+     465,
+     471,
+     457
+    ]
+   },
+   "murmur3x86": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     474,
+     447,
+     476,
+     473
+    ]
+   },
+   "murmur3x64": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     441,
+     479,
+     478,
+     457
+    ]
+   },
+   "xxh32x4": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     482,
+     479,
+     474,
+     423
+    ]
+   },
+   "sha256x128": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     512,
+     457,
+     459,
+     480
+    ]
+   },
+   "control32": {
+    "bits128": 475,
+    "bits64": 475,
+    "bits32": [
+     475,
+     475,
+     475,
+     475
+    ]
+   },
+   "planHash": {
+    "bits128": 0,
+    "bits64": 0,
+    "bits32": [
+     482,
+     479,
+     452,
+     495
+    ]
+   }
+  }
+ },
+ "avalanche": {
+  "trials": 100000,
+  "inputs": 4000,
+  "oneSigmaOfARate": 0.0016,
+  "results": {
+   "fnv1a64x2": {
+    "any": {
+     "meanBitsFlipped": 61.4,
+     "fewestBitsFlipped": 13,
+     "minRate": 0.1259,
+     "maxRate": 0.5619
+    },
+    "first": {
+     "meanBitsFlipped": 61.51,
+     "fewestBitsFlipped": 31,
+     "minRate": 0.1259,
+     "maxRate": 0.5668
+    },
+    "last": {
+     "meanBitsFlipped": 50.87,
+     "fewestBitsFlipped": 12,
+     "minRate": 0.1259,
+     "maxRate": 0.5961
+    }
+   },
+   "fnv1a32x4": {
+    "any": {
+     "meanBitsFlipped": 58.95,
+     "fewestBitsFlipped": 25,
+     "minRate": 0.1259,
+     "maxRate": 0.5635
+    },
+    "first": {
+     "meanBitsFlipped": 58.96,
+     "fewestBitsFlipped": 23,
+     "minRate": 0.1259,
+     "maxRate": 0.5661
+    },
+    "last": {
+     "meanBitsFlipped": 54.4,
+     "fewestBitsFlipped": 24,
+     "minRate": 0.1259,
+     "maxRate": 0.5629
+    }
+   },
+   "cyrb128": {
+    "any": {
+     "meanBitsFlipped": 64,
+     "fewestBitsFlipped": 37,
+     "minRate": 0.4968,
+     "maxRate": 0.5046
+    },
+    "first": {
+     "meanBitsFlipped": 64,
+     "fewestBitsFlipped": 42,
+     "minRate": 0.495,
+     "maxRate": 0.5048
+    },
+    "last": {
+     "meanBitsFlipped": 63.98,
+     "fewestBitsFlipped": 39,
+     "minRate": 0.4862,
+     "maxRate": 0.5055
+    }
+   },
+   "murmur3x86": {
+    "any": {
+     "meanBitsFlipped": 63.99,
+     "fewestBitsFlipped": 40,
+     "minRate": 0.4963,
+     "maxRate": 0.5033
+    },
+    "first": {
+     "meanBitsFlipped": 63.97,
+     "fewestBitsFlipped": 41,
+     "minRate": 0.4949,
+     "maxRate": 0.5049
+    },
+    "last": {
+     "meanBitsFlipped": 64.03,
+     "fewestBitsFlipped": 40,
+     "minRate": 0.496,
+     "maxRate": 0.5047
+    }
+   },
+   "murmur3x64": {
+    "any": {
+     "meanBitsFlipped": 64.01,
+     "fewestBitsFlipped": 35,
+     "minRate": 0.4965,
+     "maxRate": 0.5033
+    },
+    "first": {
+     "meanBitsFlipped": 64,
+     "fewestBitsFlipped": 37,
+     "minRate": 0.4966,
+     "maxRate": 0.5046
+    },
+    "last": {
+     "meanBitsFlipped": 64.02,
+     "fewestBitsFlipped": 39,
+     "minRate": 0.4941,
+     "maxRate": 0.5056
+    }
+   },
+   "xxh32x4": {
+    "any": {
+     "meanBitsFlipped": 64.03,
+     "fewestBitsFlipped": 40,
+     "minRate": 0.4967,
+     "maxRate": 0.5042
+    },
+    "first": {
+     "meanBitsFlipped": 63.99,
+     "fewestBitsFlipped": 41,
+     "minRate": 0.4955,
+     "maxRate": 0.5042
+    },
+    "last": {
+     "meanBitsFlipped": 63.99,
+     "fewestBitsFlipped": 42,
+     "minRate": 0.4946,
+     "maxRate": 0.504
+    }
+   },
+   "sha256x128": {
+    "any": {
+     "meanBitsFlipped": 64,
+     "fewestBitsFlipped": 40,
+     "minRate": 0.4949,
+     "maxRate": 0.5042
+    },
+    "first": {
+     "meanBitsFlipped": 64.01,
+     "fewestBitsFlipped": 41,
+     "minRate": 0.4948,
+     "maxRate": 0.5062
+    },
+    "last": {
+     "meanBitsFlipped": 64.01,
+     "fewestBitsFlipped": 38,
+     "minRate": 0.4959,
+     "maxRate": 0.504
+    }
+   }
+  }
+ }
+}

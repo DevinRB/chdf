@@ -37,35 +37,107 @@ export interface Plan {
 
 export const IR_VERSION = "0.5.0";
 
+const sorted = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(sorted);
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) out[key] = sorted((value as Record<string, unknown>)[key]);
+    return out;
+  }
+  return value;
+};
+
 /** UTF-8 JSON with sorted object keys. The same plan always yields the same bytes (L15). */
 export function canonicalize(plan: Plan): string {
-  const sorted = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(sorted);
-    if (value !== null && typeof value === "object") {
-      const out: Record<string, unknown> = {};
-      for (const key of Object.keys(value).sort()) out[key] = sorted((value as Record<string, unknown>)[key]);
-      return out;
-    }
-    return value;
-  };
   return JSON.stringify(sorted(plan));
 }
 
 /**
- * A synchronous 128-bit fingerprint of the canonical plan (spec §3.1).
+ * MurmurHash3_x86_128 with seed 0 (Austin Appleby, public domain): the sixteen
+ * output bytes in the order the reference writes them, as lower-case hex.
+ * Chosen by measurement (decisions/0009, experiments/E7), and fixed for this
+ * IR version: `test/plan.test.ts` pins it against the C original.
+ */
+export function hash128(bytes: Uint8Array): string {
+  const n = bytes.length;
+  const blocks = n & ~15;
+  const word = (i: number): number => bytes[i]! | (bytes[i + 1]! << 8) | (bytes[i + 2]! << 16) | (bytes[i + 3]! << 24);
+  let h1 = 0, h2 = 0, h3 = 0, h4 = 0, i = 0;
+  for (; i < blocks; i += 16) {
+    let k = Math.imul(word(i), 0x239b961b);
+    h1 ^= Math.imul((k << 15) | (k >>> 17), 0xab0e9789);
+    h1 = (h1 << 19) | (h1 >>> 13);
+    h1 = (Math.imul(h1 + h2, 5) + 0x561ccd1b) | 0;
+    k = Math.imul(word(i + 4), 0xab0e9789);
+    h2 ^= Math.imul((k << 16) | (k >>> 16), 0x38b34ae5);
+    h2 = (h2 << 17) | (h2 >>> 15);
+    h2 = (Math.imul(h2 + h3, 5) + 0x0bcaa747) | 0;
+    k = Math.imul(word(i + 8), 0x38b34ae5);
+    h3 ^= Math.imul((k << 17) | (k >>> 15), 0xa1e38b93);
+    h3 = (h3 << 15) | (h3 >>> 17);
+    h3 = (Math.imul(h3 + h4, 5) + 0x96cd1c35) | 0;
+    k = Math.imul(word(i + 12), 0xa1e38b93);
+    h4 ^= Math.imul((k << 18) | (k >>> 14), 0x239b961b);
+    h4 = (h4 << 13) | (h4 >>> 19);
+    h4 = (Math.imul(h4 + h1, 5) + 0x32ac3b17) | 0;
+  }
+  // The tail: up to fifteen bytes, little-endian into four words, mixed from the last word down.
+  let k1 = 0, k2 = 0, k3 = 0, k4 = 0;
+  for (; i < n; i++) {
+    const at = i - blocks;
+    const shifted = bytes[i]! << ((at & 3) << 3);
+    if (at < 4) k1 ^= shifted;
+    else if (at < 8) k2 ^= shifted;
+    else if (at < 12) k3 ^= shifted;
+    else k4 ^= shifted;
+  }
+  const rest = n - blocks;
+  if (rest > 12) { k4 = Math.imul(k4, 0xa1e38b93); h4 ^= Math.imul((k4 << 18) | (k4 >>> 14), 0x239b961b); }
+  if (rest > 8) { k3 = Math.imul(k3, 0x38b34ae5); h3 ^= Math.imul((k3 << 17) | (k3 >>> 15), 0xa1e38b93); }
+  if (rest > 4) { k2 = Math.imul(k2, 0xab0e9789); h2 ^= Math.imul((k2 << 16) | (k2 >>> 16), 0x38b34ae5); }
+  if (rest > 0) { k1 = Math.imul(k1, 0x239b961b); h1 ^= Math.imul((k1 << 15) | (k1 >>> 17), 0xab0e9789); }
+  h1 ^= n; h2 ^= n; h3 ^= n; h4 ^= n;
+  h1 = (h1 + h2 + h3 + h4) | 0; h2 = (h2 + h1) | 0; h3 = (h3 + h1) | 0; h4 = (h4 + h1) | 0;
+  const fmix = (h: number): number => {
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0xc2b2ae35);
+    return h ^ (h >>> 16);
+  };
+  h1 = fmix(h1); h2 = fmix(h2); h3 = fmix(h3); h4 = fmix(h4);
+  h1 = (h1 + h2 + h3 + h4) | 0; h2 = (h2 + h1) | 0; h3 = (h3 + h1) | 0; h4 = (h4 + h1) | 0;
+  // Each word leaves in little-endian byte order, as the reference writes it.
+  const hex = (h: number): string => ((((h & 0xff) << 24) | ((h & 0xff00) << 8) | ((h >>> 8) & 0xff00) | (h >>> 24)) >>> 0).toString(16).padStart(8, "0");
+  return hex(h1) + hex(h2) + hex(h3) + hex(h4);
+}
+
+const utf8 = new TextEncoder();
+const hashOf = (value: unknown): string => hash128(utf8.encode(JSON.stringify(sorted(value))));
+
+/** The hash of each plan node that has been asked for, kept for as long as the node lives. */
+const hashes = new WeakMap<PlanNode, string>();
+
+/**
+ * A synchronous 128-bit fingerprint of the canonical plan, as 32 hex digits
+ * (spec §3.1). It is a Merkle hash: a node's hash is `hash128` of its canonical
+ * JSON with its child replaced by the child's hash, and the plan's hash is
+ * `hash128` of the canonical plan with `root` replaced by the root's hash.
  *
- * [HYP E7] The function is a stand-in: two FNV-1a passes with different offsets
- * over the canonical bytes. Experiment E7 picks the real one and makes it a
- * Merkle hash. Nothing may treat it as proof of equality.
+ * Hashes are computed when first asked for and remembered per node, so building
+ * a chain costs nothing, and hashing a chain whose source was hashed before
+ * costs one node (decisions/0009). Nothing may treat it as proof of equality.
  */
 export function planHash(plan: Plan): string {
-  const bytes = new TextEncoder().encode(canonicalize(plan));
-  const mask = (1n << 64n) - 1n;
-  const prime = 0x100000001b3n;
-  const pass = (offset: bigint): string => {
-    let hash = offset;
-    for (const byte of bytes) hash = ((hash ^ BigInt(byte)) * prime) & mask;
-    return hash.toString(16).padStart(16, "0");
-  };
-  return pass(0xcbf29ce484222325n) + pass(0x84222325cbf29ce4n);
+  // Down to the first node already hashed, then back up. A loop, so a deep chain cannot exhaust the stack.
+  const pending: PlanNode[] = [];
+  let below: string | undefined;
+  for (let node: PlanNode | undefined = plan.root; node && (below = hashes.get(node)) === undefined; node = "source" in node ? node.source : undefined) {
+    pending.push(node);
+  }
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    below = hashOf("source" in node ? { ...node, source: below } : node);
+    hashes.set(node, below);
+  }
+  return hashOf({ ...plan, root: below });
 }

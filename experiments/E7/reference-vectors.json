@@ -1,0 +1,590 @@
+[
+{
+"length": 0,
+"murmur3x86": "00000000000000000000000000000000",
+"murmur3x64": "00000000000000000000000000000000",
+"xxh32x4": "02cc5d050b2cb7927a109d927e983af6",
+"sha256x128": "e3b0c44298fc1c149afbf4c8996fb924"
+},
+{
+"length": 1,
+"murmur3x86": "b259d1706f4643766f4643766f464376",
+"murmur3x64": "593e6a30ddc66a72e4a8b5c52711714e",
+"xxh32x4": "21ae663ace96dce427bba5f35d319e4b",
+"sha256x128": "084fed08b978af4d7d196a7446a86b58"
+},
+{
+"length": 2,
+"murmur3x86": "486b057ef7b23d81f7b23d81f7b23d81",
+"murmur3x64": "6203f73f997a39201c3622463a19ab2c",
+"xxh32x4": "f3515d75f1a82ca8756501408ab0a8cf",
+"sha256x128": "323b730f87b4e7cc0948351a1c11b757"
+},
+{
+"length": 3,
+"murmur3x86": "5a99afae170d1e3c170d1e3c170d1e3c",
+"murmur3x64": "ce3db5f3caeb3f6e88b6ff75e383bbe5",
+"xxh32x4": "cd3d22429a24f8fa9f86970a60c62b6b",
+"sha256x128": "6ab0dba1f4f1dfbb37b4f9eeb092c09f"
+},
+{
+"length": 4,
+"murmur3x86": "640a73964a745a2b4a745a2b4a745a2b",
+"murmur3x64": "06aad0de82ed290e8588c202180cb2ad",
+"xxh32x4": "725479f280c278cc5cbdf28ebb265947",
+"sha256x128": "42a146d9caf95c0d29b3ea8e3574f3c4"
+},
+{
+"length": 5,
+"murmur3x86": "bc41a6bf36b77d475134334551343345",
+"murmur3x64": "7083c87456ed2aa8589394500832a030",
+"xxh32x4": "a666ab62d376b09d4921fb7b595377dc",
+"sha256x128": "c0a7188b4e87d64b5ff6dbedc69629b4"
+},
+{
+"length": 6,
+"murmur3x86": "8d5a61cec7b622470d1102e20d1102e2",
+"murmur3x64": "2941311229bfcd46ac01169d2a51d93f",
+"xxh32x4": "fdae224ebb1d62bfc3913bf851b763ed",
+"sha256x128": "f3a8eb3d8bbb31db309b41f071ebabd4"
+},
+{
+"length": 7,
+"murmur3x86": "cdbadeddbc81a78831526dc131526dc1",
+"murmur3x64": "a1e36c2354bfcbbe50ef9ce392a43b2b",
+"xxh32x4": "f3a90eb07fb6db65539bd690b3c123e7",
+"sha256x128": "ab764db46a4b504f034619a51475e900"
+},
+{
+"length": 8,
+"murmur3x86": "1555258051afc19ffb810be6fb810be6",
+"murmur3x64": "bdd332919a2aeea53a007e613a7f9e25",
+"xxh32x4": "29b5025af8ee68c7631c00baca1d6994",
+"sha256x128": "0865c1be255b33b69c4c1b7df3646cd2"
+},
+{
+"length": 9,
+"murmur3x86": "3f7df8834eaf63f4dc2513042ea4a559",
+"murmur3x64": "b6dbfa0aa12eba5196041e13c353811f",
+"xxh32x4": "d8286c54d55f43a2765f534a989185fb",
+"sha256x128": "172f3d817c5cccf034df5292b9dbc549"
+},
+{
+"length": 10,
+"murmur3x86": "01064c448ceb5008387ea759a60eb021",
+"murmur3x64": "94a1fad96073fb0c4fa99b3d2f6cb8ec",
+"xxh32x4": "8a11f0c745e6507b5f498e391668f51a",
+"sha256x128": "aadd73eb67f4e48bdb358638d0c42f34"
+},
+{
+"length": 11,
+"murmur3x86": "503d1c929ab28175e36125f08d1d8513",
+"murmur3x64": "d0034b81b72ac3e82dd71ae5130d7213",
+"xxh32x4": "847b77add572f998359da66d51141890",
+"sha256x128": "74b55c9de0be1e88daf5efc4838719c5"
+},
+{
+"length": 12,
+"murmur3x86": "2e9205751a24e2f747d634c6a8011940",
+"murmur3x64": "70a03ecf9888409215f2b4af57d10f7b",
+"xxh32x4": "d9460fc1093b9b7097bdc6c0438a6429",
+"sha256x128": "756a339579953083c882d4fd4249fc97"
+},
+{
+"length": 13,
+"murmur3x86": "3e23d836679b8d612c6d27230dc8bc76",
+"murmur3x64": "27a018955bc867d0ec086e59527bd70f",
+"xxh32x4": "18689d0bd8115840cd23c256b1fde226",
+"sha256x128": "da92597518961b4c9909e090fcb1e112"
+},
+{
+"length": 14,
+"murmur3x86": "963a735e350a8c71e271ab3aeeb1f009",
+"murmur3x64": "7638b77c8060c487f8ece2aea6f44f2b",
+"xxh32x4": "ad9c419992d3f2b2e5ff47d6417cf9d6",
+"sha256x128": "a6a744ad474a0ed0df8977a42cc28815"
+},
+{
+"length": 15,
+"murmur3x86": "4c3186b1c99439d8619e98793a182640",
+"murmur3x64": "f4e4ad805e4b6aba6df2e8f78f5a0ee0",
+"xxh32x4": "82d3c84d2ec07768bc9272d51113a4fe",
+"sha256x128": "98b03249d75e642ef41f16fc71486ea8"
+},
+{
+"length": 16,
+"murmur3x86": "f38ba166c08683eedc1f821f33d56d0a",
+"murmur3x64": "a14e8f2fc599b0c448fe2ad91902677d",
+"xxh32x4": "8845547db9de69c033813eb10cbf73a3",
+"sha256x128": "9c94926dfb94433e790f2c209e2633b2"
+},
+{
+"length": 17,
+"murmur3x86": "c41ef028b2557430f0ac86463a142335",
+"murmur3x64": "27b153fe394baed4e9db81663b450266",
+"xxh32x4": "450e5f840ea6e085818d1edb6ef5ccbe",
+"sha256x128": "bbc485bd3e9865564c1d1fdf5cccf969"
+},
+{
+"length": 18,
+"murmur3x86": "d1044a3639208c77d4ebb49b59ef8959",
+"murmur3x64": "398e3c173306daabb9fab11bc6b424e3",
+"xxh32x4": "9cfe90205b0b1a8cc996103ee65d37c9",
+"sha256x128": "4929dcd438730a2d11486af19aca9d2c"
+},
+{
+"length": 19,
+"murmur3x86": "f94bd803da3bdfefe04c37ffc54f7812",
+"murmur3x64": "486c28737aa98dfb6a64ddf172063ea6",
+"xxh32x4": "6ea28ba143d3e4504ce0a4fba30d33b1",
+"sha256x128": "e22bd9f643244050a9a8a809ff876f03"
+},
+{
+"length": 20,
+"murmur3x86": "8868d5bc36e9d6ab6c9972f3f01fc039",
+"murmur3x64": "2f854b7c6459c968ccafecb67a1fa047",
+"xxh32x4": "3e5ed4dee8e6b53c944852193f66d618",
+"sha256x128": "cb0b638f9fd1fd3d3a5310ef9160d16a"
+},
+{
+"length": 21,
+"murmur3x86": "111931aead8a0e9ec8c306b9038ee2b5",
+"murmur3x64": "ff4cbd37bd2b57efec8c3852358373b3",
+"xxh32x4": "f959d9c97a9166f9ac79176bd0bf378e",
+"sha256x128": "dd59e815a7a25db12b7764ca6a3c3c75"
+},
+{
+"length": 22,
+"murmur3x86": "a18126cbbf5234fa86f52ac6eba67398",
+"murmur3x64": "894a72964b1bf73e377d190a3f5aa083",
+"xxh32x4": "9c7c70962edcaf22571b2ff2f5f02a0b",
+"sha256x128": "7f5e1b7371adc30c9da908a8c45b8631"
+},
+{
+"length": 23,
+"murmur3x86": "74d640aaecc27be9b5c0298a3d27a0c5",
+"murmur3x64": "7045ada09807cc4dcd4201bbec10c17c",
+"xxh32x4": "1c5daee8cb7757761c0d9613eac6d840",
+"sha256x128": "0c2227ce84dedb8c713405705af85dd9"
+},
+{
+"length": 24,
+"murmur3x86": "8d4e33d880e5a4965fbe33ff98ce3ad9",
+"murmur3x64": "ddf25c1873c0ebec50d41e1e1fe824a8",
+"xxh32x4": "eaff07209c5422966fa30e6abc89164f",
+"sha256x128": "73281455a5e6186744d4ddbb1d5a1095"
+},
+{
+"length": 25,
+"murmur3x86": "4b57af673a098238737aa4bf4a9c1813",
+"murmur3x64": "1c1b2ed8cf94cd90d0d3361282b1070b",
+"xxh32x4": "91790d8594e6208f9b7fd16fcf143909",
+"sha256x128": "fa9766ea344626dd9936ebfc2790476c"
+},
+{
+"length": 26,
+"murmur3x86": "be7eb3673ebcdc806f41f3d68066192d",
+"murmur3x64": "81790a7d11cd65d089693f50a792e41d",
+"xxh32x4": "f67b87c82be084fb850fad11a3197b41",
+"sha256x128": "5492dff8d285d13c0a037f75a4796474"
+},
+{
+"length": 27,
+"murmur3x86": "c1ff3c95825e45fa97eecc913545f7c0",
+"murmur3x64": "00f8d80b5119bf25e943ead8ecf23b2f",
+"xxh32x4": "3ae22783120211bfc6efa38cd842f93d",
+"sha256x128": "8876c6114debb0978f5ffbbdd794f616"
+},
+{
+"length": 28,
+"murmur3x86": "33ec8b5684b9f5b0dcb952b10a2379c0",
+"murmur3x64": "990abb6fdc097994b6709d1427701b4e",
+"xxh32x4": "3a8e3678f6759037e2cc41a173e89f23",
+"sha256x128": "a6940de8ec80c86afee42391dcdd7d97"
+},
+{
+"length": 29,
+"murmur3x86": "6d2a063a4e2a27cee08e46570ae9234c",
+"murmur3x64": "47b7d518ede873354a0d898dc6c14408",
+"xxh32x4": "b90028464d0702ba452e338ad30c2fe7",
+"sha256x128": "52bbbbd714150af8ea8c40af59263ee5"
+},
+{
+"length": 30,
+"murmur3x86": "00aabe8f0230e1a014cf2434660c385d",
+"murmur3x64": "5eac8f0af87a8c658ee9f0211456bb9f",
+"xxh32x4": "d5b00f69887b2ecd9652cfe5c0fd4ebe",
+"sha256x128": "f1eab075947c8bcf6f1c8d5dbac66efe"
+},
+{
+"length": 31,
+"murmur3x86": "9bfafe8c9dc415d7436e78676ac21ea5",
+"murmur3x64": "fb3604f0dffe919dd0bf7e73ba51a87e",
+"xxh32x4": "1f73d3c7450b515480ece9a41cd93abc",
+"sha256x128": "721f1b54dd0f746ef819ba479fcd63b6"
+},
+{
+"length": 32,
+"murmur3x86": "aca8eecc996264a6c9e9fd6e725aa9a7",
+"murmur3x64": "ff430608ddb8bd650a91f3a58a1bc3be",
+"xxh32x4": "e988ccb77e2d2f823b2a960db2033a28",
+"sha256x128": "ab5f8b5cb9435354c7b58603592d5faf"
+},
+{
+"length": 33,
+"murmur3x86": "bd8ee86b99413ab0377b741d0ed5646c",
+"murmur3x64": "1a2ff7c4d85767b1a6602d0756ee7191",
+"xxh32x4": "94f536d5344561277d6523ad70dc7a3e",
+"sha256x128": "90f90857a7d1aad4925c6d5edbda0abf"
+},
+{
+"length": 34,
+"murmur3x86": "142d3560943f703eff0d6eb2f4c4a031",
+"murmur3x64": "e85d50d98728f336bfd2d2f9e8bf4801",
+"xxh32x4": "8ad045dc7199e4ea842f7c0f9a962fb3",
+"sha256x128": "c296690862799313d4df91200f74bfa6"
+},
+{
+"length": 35,
+"murmur3x86": "ef339646ec92d63aae760c5e2a0506a6",
+"murmur3x64": "60306f9373708243f162c2a1ee537c99",
+"xxh32x4": "e7611e89d22012682826ab853dabb472",
+"sha256x128": "028250999c5186460b292bc5533202c5"
+},
+{
+"length": 36,
+"murmur3x86": "5685ad344a0c9cb47e6fd606e2e5f95c",
+"murmur3x64": "2b357c0601f1ca3f0cdf87fbccf973aa",
+"xxh32x4": "9ea6aa5734012af49221610f6415f9fd",
+"sha256x128": "a7aba4ca5c33084110dd834aed55b085"
+},
+{
+"length": 37,
+"murmur3x86": "c3b02f8407b14a3287f49dd4768344b3",
+"murmur3x64": "35d319eecf9e5b2c3cd9c22c6b88f758",
+"xxh32x4": "b65bf2a4177f00a8b3cafcd4a69f0503",
+"sha256x128": "b11e919ce284b7e028be56562412b1ed"
+},
+{
+"length": 38,
+"murmur3x86": "e3fecfe055bdc54d58072aee460dfe2b",
+"murmur3x64": "6b6b10e2ae9c554c3e4afa4ee83f86e0",
+"xxh32x4": "6477c89204681136a791e5b7ee713fdc",
+"sha256x128": "afa3a9b2b3c085cf8080ad146188b68d"
+},
+{
+"length": 39,
+"murmur3x86": "9680119e1f5cc50f87e9c250acf997ca",
+"murmur3x64": "8d88e2bf23320f8f7751e10da47c87c1",
+"xxh32x4": "6df49366aff6bae9ca693c7205e051d9",
+"sha256x128": "90663c41a474e299b9eca62670670b08"
+},
+{
+"length": 40,
+"murmur3x86": "39a2aea82421634f41307371b1b9213f",
+"murmur3x64": "030312bd07ff3b6757235a41216165f0",
+"xxh32x4": "6be094bd5118968c91d51e4dce512e6b",
+"sha256x128": "0873681bd0f82f74733bd4b463946713"
+},
+{
+"length": 41,
+"murmur3x86": "223df06c9455ccf8cdfe27b7625355d0",
+"murmur3x64": "2976fd328d42cb840ea944f0533c56c2",
+"xxh32x4": "2e8fcb4cade4990195d6c97f6f96d4da",
+"sha256x128": "fe877131379e5bbff19e5b14abafe41a"
+},
+{
+"length": 42,
+"murmur3x86": "5d674719cc0fe90c0d1a777bad01c423",
+"murmur3x64": "9e5fc0f93bf0bdc7f6b6e60faad45a70",
+"xxh32x4": "6d9c21e0e622fc1ab80e06fe29ed3271",
+"sha256x128": "d9fcbc5f1a9f3a7d79ef20f215fd96f7"
+},
+{
+"length": 43,
+"murmur3x86": "4b1ef5150050e4a6e693074fb78bee7e",
+"murmur3x64": "ad8d5648816e14eabd9c58665590ed8c",
+"xxh32x4": "754c7535d1735eda8a5d3a933aa0072a",
+"sha256x128": "6c980fe8293c22ff9ced813a37e4619e"
+},
+{
+"length": 44,
+"murmur3x86": "2a147a4ee99d3885b0cf243f532a07e7",
+"murmur3x64": "5f3ba1df92a4689fcf6ae6a3cb76ab0c",
+"xxh32x4": "2c7fd4080d11dab216b2bb467b78d279",
+"sha256x128": "f990f6ed8d1cbc3a5d64bb9068493cb7"
+},
+{
+"length": 45,
+"murmur3x86": "4db1880c934baa6d5abd434b449a7ad6",
+"murmur3x64": "14607a6147352608f134ec015c039786",
+"xxh32x4": "ca847b3d79f3c932beb749d6de724e76",
+"sha256x128": "98ce1f7bd0cb468ff2efc7e1cace2d2e"
+},
+{
+"length": 46,
+"murmur3x86": "a72323f62991e68715890eea9ae7e0c8",
+"murmur3x64": "256c6042e1ac688459885e506cd2d0e1",
+"xxh32x4": "8137052e8a017db2a769d4bb636d7343",
+"sha256x128": "736b0a4e151af6d6f514103ecf7f038e"
+},
+{
+"length": 47,
+"murmur3x86": "011d86d539085ad2911fb5cda0c71e08",
+"murmur3x64": "591217c625d5e51a917ffb3300561e83",
+"xxh32x4": "6dbbffba38b09abedbf1cd9254f55e65",
+"sha256x128": "9b6073af8d49f2fef313e24f9005e857"
+},
+{
+"length": 48,
+"murmur3x86": "974fc687db3105ac31794184ac7eba40",
+"murmur3x64": "d38cbff897867732063dc4cecd39c709",
+"xxh32x4": "28670c90c4069aee5eb360b7e63325a3",
+"sha256x128": "31cedec8e83dc0fb13e8ba27dfd62dd1"
+},
+{
+"length": 49,
+"murmur3x86": "40c1b6ff87fcf770fcaa0f83bd8e6188",
+"murmur3x64": "6fccb2b4848b6d47447e291a364b8370",
+"xxh32x4": "ed9f12e47dc5ff2ba0428a70dabf54d9",
+"sha256x128": "5649348a03738691f8dc40791868b884"
+},
+{
+"length": 50,
+"murmur3x86": "b7eeb25c1b300fa143065b745a55a2de",
+"murmur3x64": "b653e8331604e619dfc1244cbb0c6db8",
+"xxh32x4": "cdcbdcb9a0e1a357589841e4f33be940",
+"sha256x128": "9898428b82ee6f679753036472bedb74"
+},
+{
+"length": 51,
+"murmur3x86": "3ae19f93552e5373f2f3bfef3042f9b0",
+"murmur3x64": "0132fc42c8663926ba97b7a038342650",
+"xxh32x4": "a22680aa1e780e15f16002f6638b5565",
+"sha256x128": "75e248b3da4cae96bfa15e251859d860"
+},
+{
+"length": 52,
+"murmur3x86": "a81145269fd373bb457ef5773e4dcd10",
+"murmur3x64": "7b54728eb72b1835718402be613084b8",
+"xxh32x4": "dc419cf2862267c40cb19d4cc5d15313",
+"sha256x128": "8230c270cd48aa1a4303308ce02ea63e"
+},
+{
+"length": 53,
+"murmur3x86": "1c034439c6b0dd0f55f002490f04c306",
+"murmur3x64": "812b6383076c1bdce9fe6add32a3e7e1",
+"xxh32x4": "df668bc764f11f43c03254b146a7a172",
+"sha256x128": "9f17a1b3d8f9affdc77869490f25a03b"
+},
+{
+"length": 54,
+"murmur3x86": "11546c39f4c4db9d77bd06a27dd6b54c",
+"murmur3x64": "fecdf9fea5f7c96bf68c8e629c21a6e9",
+"xxh32x4": "c4157697ee85675e7543bbed75299f06",
+"sha256x128": "160bbf14b458c877b7049e7cb5771dd6"
+},
+{
+"length": 55,
+"murmur3x86": "f5105bceee1b1841959649b2cc9f80e9",
+"murmur3x64": "ee45d7ac770400fd549e8ddc39cb7265",
+"xxh32x4": "e9229ca3d3acb23ebe9f90eaec624c94",
+"sha256x128": "e7313d333c272e639f790978283f9eb3"
+},
+{
+"length": 56,
+"murmur3x86": "11d8cbfd30ba22a49cfd17c667b153db",
+"murmur3x64": "c8143355a41d93edb6d5e159273b3218",
+"xxh32x4": "0cbc8037fcf95124ed6b9225148be025",
+"sha256x128": "4324d65f3c103567f5589c710bc08f85"
+},
+{
+"length": 57,
+"murmur3x86": "fcc576f834f20afaa74f11f9fa0b3f08",
+"murmur3x64": "f295d3cc5519210f52f0ac660c494b00",
+"xxh32x4": "4ec5952ae69ba0ffb094dcbf8eb51b8e",
+"sha256x128": "35df609437dcfea3279283ab79fd554e"
+},
+{
+"length": 58,
+"murmur3x86": "5324668962b3de571272e5e76a5e05e6",
+"murmur3x64": "0b48223a5e985208cfc49dfc2034d7fd",
+"xxh32x4": "4a5883f30381b0cfafe3df991c0c0b5d",
+"sha256x128": "9afd9e8bcdb57c7c3a445ee45dd8050d"
+},
+{
+"length": 59,
+"murmur3x86": "944554c52004478c25f133e4d6f562c0",
+"murmur3x64": "a52ab14aa8086bf1f657cafabc410eba",
+"xxh32x4": "05b1b18d862eebc2fb1123453bbdeca2",
+"sha256x128": "3f67cd873703688f9cfe32074b65caec"
+},
+{
+"length": 60,
+"murmur3x86": "cc529eb1ebaab66c16547c599d59c5a3",
+"murmur3x64": "87d72025bdd007c1d5e7988431b44e64",
+"xxh32x4": "a9269b247ea4d8946cadec8f4bc30858",
+"sha256x128": "06659a8b0876d0ea2a601ae653912d11"
+},
+{
+"length": 61,
+"murmur3x86": "7d1d4e4e486bc360e9e298917004d7af",
+"murmur3x64": "b8be37f61159a4a356f186f6e1955dc7",
+"xxh32x4": "b56037e1715230c25ae9503739066ca1",
+"sha256x128": "4a28a6c40a8e8306eda3f334638ec102"
+},
+{
+"length": 62,
+"murmur3x86": "56aadc2cfc3420e1c57a64b2a1f57a1b",
+"murmur3x64": "c9dffa14c554ac679c333d5bcefb1c1d",
+"xxh32x4": "ce34d4d49d1251355608219bb492eed0",
+"sha256x128": "5b50d7a374c35bf46f501a178cceb2cf"
+},
+{
+"length": 63,
+"murmur3x86": "3528c82b0860a52a4e3dadb3bed272bc",
+"murmur3x64": "a3437a3b309562c36c917acd982f1de8",
+"xxh32x4": "0bedc2f7ec0c6f6e6e26fe0db08a75d7",
+"sha256x128": "81c80242132f230c3bd41b3e63bbcff1"
+},
+{
+"length": 64,
+"murmur3x86": "ececefba3cd8dad255b2a20a0347b345",
+"murmur3x64": "a3fc5d20e7130ff57cc84ec65642cfa5",
+"xxh32x4": "ecd2ac449f3991693dc4302e1207a142",
+"sha256x128": "39e3d7b6b5d075d37d053ad89b24b41b"
+},
+{
+"length": 65,
+"murmur3x86": "10f794d34f3bb179feb96de930c6cbdb",
+"murmur3x64": "ff2ab7be902fb647dee10acb0d62e277",
+"xxh32x4": "c0428c293c2b6d0b299201535dd3b6c0",
+"sha256x128": "aacca6ff74fdbb296d165a45cecfa04e"
+},
+{
+"length": 66,
+"murmur3x86": "8defcfef975321b7e905a5f1d1c39466",
+"murmur3x64": "1cef90f6e4c8cda78e1562473c30bce7",
+"xxh32x4": "4bb5f5703305ae71348958d6370dd0cd",
+"sha256x128": "11fdf00350687cdd9dc4312de9734ad3"
+},
+{
+"length": 67,
+"murmur3x86": "dfda85e819380be7b49d5d6db194cf8c",
+"murmur3x64": "857e292296be3c393467f39e86a4931c",
+"xxh32x4": "ec232f8b16b325f8d8c4c18ee5d41176",
+"sha256x128": "06e3cd2ed0fa6071c44dc044441f1d16"
+},
+{
+"length": 68,
+"murmur3x86": "d2cb64989d59d064089c5913c71088fa",
+"murmur3x64": "8f45c0be66738669e0afbc3e0539c8a4",
+"xxh32x4": "862ca30e8efa896379c8d6c255bebe23",
+"sha256x128": "c23b56ccb21ebf78c5401dc6257f22e5"
+},
+{
+"length": 69,
+"murmur3x86": "c9ed73c66b81d7d048c9d953650a3cd3",
+"murmur3x64": "ae7b59a161801f346be97ce6655b181f",
+"xxh32x4": "8c17d3c23b3797e5c0dd4ac71cc21321",
+"sha256x128": "ca32376f1ceca93d6bc43b8fcd47e6ec"
+},
+{
+"length": 70,
+"murmur3x86": "85444c1a51ba7dadf7194378c7bde851",
+"murmur3x64": "0eff69dbf8a74e43a3ebf49a389011ca",
+"xxh32x4": "6b6185588c868ebc8927b35a82cbf238",
+"sha256x128": "fb1907e541f9c81501e95cc95fbfacb2"
+},
+{
+"length": 71,
+"murmur3x86": "71c932e8f5d1a9a6d07b64145bc25efb",
+"murmur3x64": "8a5ad1740def64769fb9d6314b73f78f",
+"xxh32x4": "9d5478e04811ec921a604145b78d591b",
+"sha256x128": "54cac60524e8d20657ff88ee3951e22a"
+},
+{
+"length": 72,
+"murmur3x86": "6e375ed5f071dec95c6f0d0267cc0c9e",
+"murmur3x64": "c92c3532bf777df17d4683342d943204",
+"xxh32x4": "2ae633b3f6ec3fd1bd9062f5fd4944af",
+"sha256x128": "99e356eadffa802796fb42722352b16d"
+},
+{
+"length": 73,
+"murmur3x86": "1accbfb558b2bbbb5a035a415b61235b",
+"murmur3x64": "d8154a05548591ce6665c5f5cd23448b",
+"xxh32x4": "5ce376a6d553e09b2a40fe228e6ea44e",
+"sha256x128": "64bee9b0cccaaa16864211d333721483"
+},
+{
+"length": 74,
+"murmur3x86": "da8ad2aec263a286d182aa8dac75a288",
+"murmur3x64": "23ccfdee489688f8ba769e4e27924283",
+"xxh32x4": "869785b57881b1f056fcff0770db0aa1",
+"sha256x128": "3ebc4be43f93cac2357d1a462636e797"
+},
+{
+"length": 75,
+"murmur3x86": "5b1082d148774096bc09fca69f527690",
+"murmur3x64": "218471711ba0867af6e6457941df1092",
+"xxh32x4": "08784e374068955e83964170b29c326a",
+"sha256x128": "08182253830d4d2b1fa510c5abe3af40"
+},
+{
+"length": 76,
+"murmur3x86": "28d95110f3a14e8ed816648cbb486308",
+"murmur3x64": "248336384807aa200a55a2801f79f2b1",
+"xxh32x4": "23bc0a51db978ab323fd824720ae2fab",
+"sha256x128": "65cf2b7beb0ba72fdb797686cce8857d"
+},
+{
+"length": 77,
+"murmur3x86": "238ca59d76883f4b07f553b668498e4b",
+"murmur3x64": "1092af20511f9fed192de9b24adaaa39",
+"xxh32x4": "bcf85c1081c412ce851c96b54d569d29",
+"sha256x128": "1f21d7fe24283682a46a35d86d909513"
+},
+{
+"length": 78,
+"murmur3x86": "b1275b2f807e804793171265eb224c4f",
+"murmur3x64": "95de4dafbd9708d0eeab12dbfc0db896",
+"xxh32x4": "c23a7c7455e5e292cee325106c802c43",
+"sha256x128": "87fa111ce4e78d2db52185af0e437649"
+},
+{
+"length": 79,
+"murmur3x86": "480cd64b8dce0d6837cf4232da3c9bd7",
+"murmur3x64": "1c504d254b55009cd21b00eaec9b519d",
+"xxh32x4": "8ca532b74c70776c2ed2f7c7e3560de7",
+"sha256x128": "2a4808f9dfc6e27024e647b2bfe62399"
+},
+{
+"length": 80,
+"murmur3x86": "7927244e0acc4ee9ef05eceeccb8f9a9",
+"murmur3x64": "082c95bd58597cfb3bfb05449378d987",
+"xxh32x4": "d9ee4572961064f73e9a8955f1a1e532",
+"sha256x128": "c6b3377d81c23312e11ac4a33e9e87b0"
+},
+{
+"length": 255,
+"murmur3x86": "d45c842773c4b036e339eadb165714fa",
+"murmur3x64": "b0d273d66453f18ed9d4b90b3f85db91",
+"xxh32x4": "8362bf147edb9535523ddef1ec72cdbe",
+"sha256x128": "3c8af6e36699077166f180b277f93992"
+},
+{
+"length": 256,
+"murmur3x86": "fd14cc9c7284b8ce5aec63923c1afc67",
+"murmur3x64": "195301c303861264b255627154c79984",
+"xxh32x4": "85baa5f77ceec0305e12c151f78c6970",
+"sha256x128": "d9c76fa34978cb9620dab8c3f46bbe07"
+},
+{
+"length": 1000,
+"murmur3x86": "cd0764b17fb5c13f20d816156055445e",
+"murmur3x64": "49aadcbaef89f70a6b54bbd9b9a1d80b",
+"xxh32x4": "c85a5152ce37dff78a4c0b08d7b39f7d",
+"sha256x128": "1e9bc38cbf860b9ec31918b065f9b524"
+}
+]
