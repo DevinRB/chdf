@@ -260,7 +260,11 @@ export interface ResultColumn {
   readonly dtype: ChDtype;
   /** Set when an approximate reduction produced the column (S11). */
   readonly approximate?: true;
-  /** Set when the transport projection sent the column as text (§9.3). */
+  /**
+   * Set when the transport projection sent the column as text: an opaque
+   * type, under every codec (§9.3). The value keeps its name from when JSON
+   * was a codec.
+   */
   readonly transport?: "json-text";
 }
 
@@ -2137,6 +2141,14 @@ export interface Frame<S extends Schema = DynamicSchema> {
 // 8. Compiled queries, errors, advisories
 // ============================================================================
 
+/**
+ * The codec a result travels in (§9.3). The three Arrow members need
+ * `chdf/arrow`. `row_binary` is the fallback, `RowBinaryWithNamesAndTypes`,
+ * decoded by the core, and it is inside L4's matrix (decision 0029).
+ * `json_compact` is not a result codec: no transport asks for a result in it
+ * and L4 does not cover it. The member stays only until the compiler stops
+ * reporting it.
+ */
 export type Codec = "arrow_uncompressed" | "arrow_lz4_worker" | "arrow_zstd_worker" | "row_binary" | "json_compact";
 
 export interface BoundParam {
@@ -2531,6 +2543,12 @@ export interface ConnectOptions {
   readonly observe?: "explicit" | "auto";
   /** Queries in flight at once. Default 4 **[HYP]**. */
   readonly concurrency?: number;
+  /**
+   * How long a response body may go without a byte before the read fails with
+   * `E-STREAM-TRUNCATED` (§9.4). The clock starts when the response's headers
+   * have arrived and starts again at every chunk. Default `"30s"`.
+   */
+  readonly idleTimeout?: FixedDurationInput;
 }
 
 /** One table in `chdf.info()`. */
