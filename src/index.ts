@@ -10,6 +10,7 @@ import { fnName, ident } from "./classify.ts";
 import { ChdfError, notYet } from "./errors.ts";
 import { count as countImpl, literal, param as paramImpl } from "./expr.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
+import { guide as guideImpl } from "./guide.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
 import { t as tImpl } from "./types.ts";
 import { wireParams } from "./wire.ts";
@@ -22,6 +23,8 @@ export const canonicalize = canonicalizeImpl as unknown as typeof C.canonicalize
 export const planHash = planHashImpl as unknown as typeof C.planHash;
 
 export const lit = literal as unknown as typeof C.lit;
+/** Rendered from the data files on each call (spec §14). A bundle that does not import it does not carry it. */
+export const guide: typeof C.guide = guideImpl;
 
 // Specified, not built yet. Each exists so that what type-checks also loads,
 // and refuses by name instead of failing as "not a function". dogfood/coverage.ts
@@ -44,7 +47,6 @@ export const catalog = later<typeof C.catalog>("catalog");
 export const connect = later<typeof C.connect>("connect");
 export const toSource = later<typeof C.toSource>("toSource");
 export const parseSource = later<typeof C.parseSource>("parseSource");
-export const guide = later<typeof C.guide>("guide");
 export const law = laterNamespace<typeof C.law>("law");
 export const fn = laterNamespace<C.FnNamespace>("fn");
 export const aggFn = laterNamespace<C.AggFnNamespace>("aggFn");
