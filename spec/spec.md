@@ -123,14 +123,15 @@ Each test is labelled with the strength of its evidence (§14): *property* means
 
 The same plan therefore compiles the same wherever it is loaded, which is what I3 asks.
 
-**`planHash`** is a Merkle hash. Each node's hash is computed from its own canonical fields and its children's hashes, and is kept on the node in memory. Three things follow:
+**`planHash`** is a Merkle hash. Each node's hash is computed from its own canonical fields and its children's hashes, when it is first asked for, and is then kept with the node in memory for as long as the node lives (decision 0009). Three things follow:
 - Adding a verb costs one hash, not a re-serialisation of the chain.
 - Equal subplans are recognised by hash, so a subplan used twice is typed once and emitted once.
 - Derived schemas, roles and SQL fragments are memoised per node.
 
-The hash is computed locally, never read from a received plan, and is not a cache key by itself (§11.2). Three properties are fixed here, because `sql()` returns it and two implementations must agree:
+The hash is computed locally, never read from a received plan, and is not a cache key by itself (§11.2). Four properties are fixed here, because `sql()` returns it and two implementations must agree:
 - It is **synchronous**. `sql()` may not await (L10), which rules out the browser's built-in digest.
-- It is **128 bits over each node's canonical bytes**, by a function fixed per IR version. The choice of function is **[HYP M0]**.
+- It is **128 bits over each node's canonical bytes**, by a function fixed per IR version. For IR version 0.5 the function is MurmurHash3 x86 128-bit with seed 0, written as the 32 lower-case hex digits of its sixteen output bytes in order. A node's bytes are its canonical JSON with each child node replaced by that child's hash, and a plan's hash is the same function over the canonical plan with `root` replaced by the root's hash.
+- It is **computed when asked for, never while a chain is built.** Measured in Node and Chromium on plans of 10, 100 and 1 000 nodes (experiment E7, decision 0009): the function takes 1.5 µs over the bytes of a 10-node plan and 0.12 ms over those of a 1 000-node plan, and two million distinct generated plans gave no collision at 128 or at 64 bits. Hashing one node costs about 5 µs all told, most of it spent producing the canonical bytes, which is more than the 2 to 4 µs of the verb that made the node. So building a chain hashes nothing; the first `sql()` on a chain hashes each node once; and one more verb on a chain already hashed costs one node.
 - It is a **fingerprint, not proof of equality**. Where a wrong match would change a result, in merging two subplans and in a cache lookup, the canonical forms are compared as well (I2).
 
 `seal` addresses a query by a SHA-256 of what the server runs (§12.2).
@@ -1011,7 +1012,7 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | The settings each `readonly` level can change match §9.1 on Cloud and self-managed | Revise the probe table |
 | A row-limited subquery stops reading at its limit, with no settings privilege | Bound discovery with `max_rows_to_read` where changeable; elsewhere it needs `scan: "full"` |
 | `system.constraints` exists on the baseline | Read constraints from the table definition, or drop declared ranges (O-21) |
-| A synchronous 128-bit hash of canonical node bytes adds no measurable cost to building a chain | Hash lazily at `sql()`, and keep structural comparison for subplans |
+| A synchronous 128-bit hash of canonical node bytes adds no measurable cost to building a chain. **Measured, and false as worded** (E7, decision 0009): the function is not the cost, but a node's canonical bytes are, at about 5 µs a node against 2 to 4 µs for the verb | Hash lazily at `sql()`, and keep structural comparison for subplans. **Taken:** hashes are computed when first asked for and kept per node (§3.1) |
 | Sharing unchanged column expressions between frames keeps a schema-changing verb on a 400-column table to one namespace allocation (§5.1) | Pure getters (O-1) |
 | The server rejects an unset substitution on every seal target, and folds a constant presence flag before index analysis (O-23) | One sealed variant per combination of optional parameters, up to a stated bound |
 | A subplan emitted once is executed once by the server | Recognising equal subplans saves typing and SQL text, not work, and §3.1 says so |

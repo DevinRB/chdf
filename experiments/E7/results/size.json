@@ -1,0 +1,30 @@
+{
+ "fnv1a64x2": {
+  "minified": 216,
+  "gzip": 186
+ },
+ "fnv1a32x4": {
+  "minified": 314,
+  "gzip": 227
+ },
+ "cyrb128": {
+  "minified": 483,
+  "gzip": 304
+ },
+ "murmur3x86": {
+  "minified": 1473,
+  "gzip": 698
+ },
+ "murmur3x64": {
+  "minified": 977,
+  "gzip": 570
+ },
+ "xxh32x4": {
+  "minified": 904,
+  "gzip": 433
+ },
+ "sha256x128": {
+  "minified": 1063,
+  "gzip": 647
+ }
+}
