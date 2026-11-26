@@ -1,0 +1,873 @@
+{
+ "experiment": "E6",
+ "ran": "2026-11-26",
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "cores": 4,
+  "memoryGiB": 16,
+  "kernel": "6.18.44-fc-v880",
+  "node": "v22.23.5"
+ },
+ "engines": {
+  "baseline": {
+   "version": "26.3.71.3",
+   "sources": {
+    "system.constraints": {
+     "exists": false,
+     "error": "Unknown table expression identifier 'system.constraints' in scope SELECT * FROM system.constraints LIMIT 1. (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+    },
+    "information_schema": {
+     "tables": [
+      "character_sets",
+      "collations",
+      "columns",
+      "engines",
+      "key_column_usage",
+      "referential_constraints",
+      "schemata",
+      "statistics",
+      "tables",
+      "views"
+     ],
+     "table_constraints": false,
+     "check_constraints": false,
+     "referential_constraints_rows": 0,
+     "key_column_usage_rows_for_corpus": 6
+    },
+    "system.tables constraint columns": []
+   },
+   "tables": {
+    "shapes": {
+     "constraints": 45,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "text_comparisons": {
+     "constraints": 5,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "decoys": {
+     "constraints": 0,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "mixed": {
+     "constraints": 4,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "plain": {
+     "constraints": 0,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    },
+    "in_memory": {
+     "constraints": 1,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    },
+    "a_view": {
+     "constraints": 0,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "a_mv": {
+     "constraints": 0,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    }
+   },
+   "checks": {
+    "failures": [],
+    "tables_in_corpus": 8,
+    "constraints_recognised": 38,
+    "constraints_kept_as_text": 17,
+    "server_round_trips": 34,
+    "round_trips_with_identical_text": 31,
+    "naive_control_wrong_on_tables": 5,
+    "definitions_read_on_server": 187,
+    "of": 187,
+    "constraints_found_on_server": 62,
+    "system_constraints_rows": null
+   },
+   "quirk": {
+    "created": false,
+    "code": 27,
+    "error": "Cannot parse NaN. (CANNOT_PARSE_INPUT_ASSERTION_FAILED) (version 26.3.71.3 (official build))"
+   }
+  },
+  "newest": {
+   "version": "26.11.2.4",
+   "sources": {
+    "system.constraints": {
+     "exists": true,
+     "columns": [
+      "database String",
+      "table String",
+      "name String",
+      "type Enum8('CHECK' = 0, 'ASSUME' = 1)",
+      "expression String"
+     ]
+    },
+    "information_schema": {
+     "tables": [
+      "character_sets",
+      "collations",
+      "column_privileges",
+      "columns",
+      "engines",
+      "key_column_usage",
+      "referential_constraints",
+      "schema_privileges",
+      "schemata",
+      "statistics",
+      "table_privileges",
+      "tables",
+      "user_privileges",
+      "views"
+     ],
+     "table_constraints": false,
+     "check_constraints": false,
+     "referential_constraints_rows": 0,
+     "key_column_usage_rows_for_corpus": 6
+    },
+    "system.tables constraint columns": []
+   },
+   "tables": {
+    "shapes": {
+     "constraints": 45,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "text_comparisons": {
+     "constraints": 5,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "decoys": {
+     "constraints": 0,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "mixed": {
+     "constraints": 4,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "plain": {
+     "constraints": 0,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    },
+    "in_memory": {
+     "constraints": 1,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    },
+    "a_view": {
+     "constraints": 0,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "a_mv": {
+     "constraints": 0,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    }
+   },
+   "checks": {
+    "failures": [],
+    "tables_in_corpus": 8,
+    "constraints_recognised": 38,
+    "constraints_kept_as_text": 17,
+    "server_round_trips": 34,
+    "round_trips_with_identical_text": 30,
+    "naive_control_wrong_on_tables": 5,
+    "definitions_read_on_server": 246,
+    "of": 246,
+    "constraints_found_on_server": 62,
+    "system_constraints_rows": 62
+   },
+   "quirk": {
+    "created": false,
+    "code": 72,
+    "error": "Cannot read floating point value here: NYSE. (CANNOT_PARSE_NUMBER) (version 26.11.2.4 (official build))"
+   }
+  },
+  "embedded": {
+   "version": "26.11.1.1",
+   "sources": {
+    "system.constraints": {
+     "exists": true,
+     "columns": [
+      "database String",
+      "table String",
+      "name String",
+      "type Enum8('CHECK' = 0, 'ASSUME' = 1)",
+      "expression String"
+     ]
+    },
+    "information_schema": {
+     "tables": [
+      "character_sets",
+      "collations",
+      "column_privileges",
+      "columns",
+      "engines",
+      "key_column_usage",
+      "referential_constraints",
+      "schema_privileges",
+      "schemata",
+      "statistics",
+      "table_privileges",
+      "tables",
+      "user_privileges",
+      "views"
+     ],
+     "table_constraints": false,
+     "check_constraints": false,
+     "referential_constraints_rows": 0,
+     "key_column_usage_rows_for_corpus": 6
+    },
+    "system.tables constraint columns": []
+   },
+   "tables": {
+    "shapes": {
+     "constraints": 45,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "text_comparisons": {
+     "constraints": 5,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "decoys": {
+     "constraints": 0,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "mixed": {
+     "constraints": 4,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "plain": {
+     "constraints": 0,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    },
+    "in_memory": {
+     "constraints": 1,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    },
+    "a_view": {
+     "constraints": 0,
+     "naive_agrees": false,
+     "show_create_is_one_line": false
+    },
+    "a_mv": {
+     "constraints": 0,
+     "naive_agrees": true,
+     "show_create_is_one_line": false
+    }
+   },
+   "checks": {
+    "failures": [],
+    "tables_in_corpus": 8,
+    "constraints_recognised": 38,
+    "constraints_kept_as_text": 17,
+    "server_round_trips": 34,
+    "round_trips_with_identical_text": 30,
+    "naive_control_wrong_on_tables": 5,
+    "definitions_read_on_server": 65,
+    "of": 65,
+    "constraints_found_on_server": 55,
+    "system_constraints_rows": 55
+   },
+   "quirk": {
+    "created": false,
+    "code": 72,
+    "error": "Query failed: Code: 72. DB::Exception: Cannot read floating point value here: NYSE. (CANNOT_PARSE_NUMBER)"
+   }
+  }
+ },
+ "corpus": {
+  "baseline_and_newest_print_the_same": false,
+  "embedded_and_newest_print_the_same": true,
+  "stored": {
+   "shapes": {
+    "constraints": [
+     {
+      "name": "venue_in",
+      "type": "CHECK",
+      "expression": "venue IN ('NYSE', 'ARCA')",
+      "shape": "in"
+     },
+     {
+      "name": "qty_le",
+      "type": "CHECK",
+      "expression": "qty <= 1000",
+      "shape": "compare"
+     },
+     {
+      "name": "price_between",
+      "type": "CHECK",
+      "expression": "(price >= 0) AND (price <= 1000000.)",
+      "shape": "and"
+     },
+     {
+      "name": "both",
+      "type": "CHECK",
+      "expression": "(qty >= 1) AND (price > 0)",
+      "shape": "and"
+     },
+     {
+      "name": "neq",
+      "type": "CHECK",
+      "expression": "code != 0",
+      "shape": "compare"
+     },
+     {
+      "name": "lt",
+      "type": "CHECK",
+      "expression": "price < 1500.",
+      "shape": "compare"
+     },
+     {
+      "name": "gt",
+      "type": "CHECK",
+      "expression": "qty > 0",
+      "shape": "compare"
+     },
+     {
+      "name": "ge_negative",
+      "type": "CHECK",
+      "expression": "code >= -5",
+      "shape": "compare"
+     },
+     {
+      "name": "literal_left",
+      "type": "CHECK",
+      "expression": "0 < qty",
+      "shape": "compare"
+     },
+     {
+      "name": "decimal",
+      "type": "CHECK",
+      "expression": "px <= 99.9999",
+      "shape": "compare"
+     },
+     {
+      "name": "past_2_53",
+      "type": "CHECK",
+      "expression": "big <= 18446744073709551615",
+      "shape": "compare"
+     },
+     {
+      "name": "one_in",
+      "type": "CHECK",
+      "expression": "venue IN ('NYSE')",
+      "shape": "in"
+     },
+     {
+      "name": "numbers_in",
+      "type": "CHECK",
+      "expression": "code IN (1, 2, -3)",
+      "shape": "in"
+     },
+     {
+      "name": "and3",
+      "type": "CHECK",
+      "expression": "(qty >= 1) AND (price > 0) AND (venue IN ('NYSE', 'ARCA'))",
+      "shape": "and"
+     },
+     {
+      "name": "and_between",
+      "type": "CHECK",
+      "expression": "((price >= 1) AND (price <= 2)) AND (qty < 5)",
+      "shape": "and"
+     },
+     {
+      "name": "and_nested",
+      "type": "CHECK",
+      "expression": "(qty >= 1) AND ((price > 0) AND (code != 7))",
+      "shape": "and"
+     },
+     {
+      "name": "parens",
+      "type": "CHECK",
+      "expression": "qty <= 1000",
+      "shape": "compare"
+     },
+     {
+      "name": "odd_column",
+      "type": "CHECK",
+      "expression": "`odd col` IN ('a)b', 'CHECK x', 'it\\'s', 'CONSTRAINT z CHECK (1', 'back\\\\slash', '`tick`', '\"dq\"', 'comma, here', '', 'tab\\there', 'ASSUME')",
+      "shape": "in"
+     },
+     {
+      "name": "keyword_column",
+      "type": "CHECK",
+      "expression": "CHECK IN (0, 1)",
+      "shape": "in"
+     },
+     {
+      "name": "qty (max)",
+      "type": "CHECK",
+      "expression": "qty <= 2000",
+      "shape": "compare"
+     },
+     {
+      "name": "it's",
+      "type": "CHECK",
+      "expression": "qty <= 2001",
+      "shape": "compare"
+     },
+     {
+      "name": "\"dq\"",
+      "type": "CHECK",
+      "expression": "qty <= 2002",
+      "shape": "compare"
+     },
+     {
+      "name": "tick`tick",
+      "type": "CHECK",
+      "expression": "qty <= 2003",
+      "shape": "compare"
+     },
+     {
+      "name": "CHECK",
+      "type": "CHECK",
+      "expression": "qty <= 2004",
+      "shape": "compare"
+     },
+     {
+      "name": "ASSUME",
+      "type": "CHECK",
+      "expression": "qty <= 2005",
+      "shape": "compare"
+     },
+     {
+      "name": "CONSTRAINT",
+      "type": "CHECK",
+      "expression": "qty <= 2006",
+      "shape": "compare"
+     },
+     {
+      "name": "sp ace, comma) CHECK (",
+      "type": "CHECK",
+      "expression": "qty <= 2007",
+      "shape": "compare"
+     },
+     {
+      "name": "größe",
+      "type": "CHECK",
+      "expression": "qty <= 2008",
+      "shape": "compare"
+     },
+     {
+      "name": "back\\slash",
+      "type": "CHECK",
+      "expression": "qty <= 2009",
+      "shape": "compare"
+     },
+     {
+      "name": "assumed",
+      "type": "ASSUME",
+      "expression": "qty < 5000",
+      "shape": "compare"
+     },
+     {
+      "name": "assumed_in",
+      "type": "ASSUME",
+      "expression": "venue IN ('NYSE', 'ARCA', 'IEX')",
+      "shape": "in"
+     },
+     {
+      "name": "fn",
+      "type": "CHECK",
+      "expression": "length(venue) < 10",
+      "shape": null
+     },
+     {
+      "name": "not_in",
+      "type": "CHECK",
+      "expression": "venue NOT IN ('X')",
+      "shape": null
+     },
+     {
+      "name": "two_columns",
+      "type": "CHECK",
+      "expression": "qty < big",
+      "shape": null
+     },
+     {
+      "name": "arithmetic",
+      "type": "CHECK",
+      "expression": "(qty + 1) < 5",
+      "shape": null
+     },
+     {
+      "name": "cast_fn",
+      "type": "CHECK",
+      "expression": "qty <= toUInt32(1000)",
+      "shape": null
+     },
+     {
+      "name": "cast_op",
+      "type": "CHECK",
+      "expression": "qty <= CAST('1000', 'UInt32')",
+      "shape": null
+     },
+     {
+      "name": "not_null",
+      "type": "CHECK",
+      "expression": "note IS NOT NULL",
+      "shape": null
+     },
+     {
+      "name": "and_with_fn",
+      "type": "CHECK",
+      "expression": "(qty >= 1) AND (length(venue) < 10)",
+      "shape": null
+     },
+     {
+      "name": "tuple_in",
+      "type": "CHECK",
+      "expression": "(venue, qty) IN ('A', 1)",
+      "shape": null
+     },
+     {
+      "name": "negated",
+      "type": "CHECK",
+      "expression": "NOT (qty > 5)",
+      "shape": null
+     },
+     {
+      "name": "lambda",
+      "type": "CHECK",
+      "expression": "arrayAll(x -> (x > 0), [qty])",
+      "shape": null
+     },
+     {
+      "name": "case_when",
+      "type": "CHECK",
+      "expression": "multiIf(qty > 1, price > 0, 1)",
+      "shape": null
+     },
+     {
+      "name": "in_with_fn",
+      "type": "CHECK",
+      "expression": "venue IN (upper('a'), 'B')",
+      "shape": null
+     },
+     {
+      "name": "mixed_or_and",
+      "type": "CHECK",
+      "expression": "((qty >= 1) AND (price > 0)) OR (code = 1)",
+      "shape": null
+     }
+    ],
+    "definition_bytes": 2588,
+    "show_create_is_one_line": false,
+    "naive_agrees": false
+   },
+   "text_comparisons": {
+    "constraints": [
+     {
+      "name": "eq",
+      "type": "CHECK",
+      "expression": "venue = 'NYSE'",
+      "shape": "compare"
+     },
+     {
+      "name": "date_text",
+      "type": "CHECK",
+      "expression": "d >= '2020-01-01'",
+      "shape": "compare"
+     },
+     {
+      "name": "tick_column",
+      "type": "CHECK",
+      "expression": "`tick\\`col` != ') ENGINE = Memory'",
+      "shape": "compare"
+     },
+     {
+      "name": "either",
+      "type": "CHECK",
+      "expression": "(venue = 'A') OR (qty < 5)",
+      "shape": null
+     },
+     {
+      "name": "like",
+      "type": "CHECK",
+      "expression": "venue LIKE 'N%'",
+      "shape": null
+     }
+    ],
+    "definition_bytes": 548,
+    "show_create_is_one_line": false,
+    "naive_agrees": false
+   },
+   "decoys": {
+    "constraints": [],
+    "definition_bytes": 580,
+    "show_create_is_one_line": false,
+    "naive_agrees": false
+   },
+   "mixed": {
+    "constraints": [
+     {
+      "name": "first",
+      "type": "CHECK",
+      "expression": "venue IN ('a', 'b')",
+      "shape": "in"
+     },
+     {
+      "name": "second",
+      "type": "ASSUME",
+      "expression": "qty < 10",
+      "shape": "compare"
+     },
+     {
+      "name": "third",
+      "type": "CHECK",
+      "expression": "(qty >= 1) AND (qty <= 9)",
+      "shape": "and"
+     },
+     {
+      "name": "fourth, added",
+      "type": "CHECK",
+      "expression": "length(venue) > 0",
+      "shape": null
+     }
+    ],
+    "definition_bytes": 450,
+    "show_create_is_one_line": false,
+    "naive_agrees": false
+   },
+   "plain": {
+    "constraints": [],
+    "definition_bytes": 113,
+    "show_create_is_one_line": false,
+    "naive_agrees": true
+   },
+   "in_memory": {
+    "constraints": [
+     {
+      "name": "small",
+      "type": "CHECK",
+      "expression": "a < 10",
+      "shape": "compare"
+     }
+    ],
+    "definition_bytes": 88,
+    "show_create_is_one_line": false,
+    "naive_agrees": true
+   },
+   "a_view": {
+    "constraints": [],
+    "definition_bytes": 126,
+    "show_create_is_one_line": false,
+    "naive_agrees": false
+   },
+   "a_mv": {
+    "constraints": [],
+    "definition_bytes": 186,
+    "show_create_is_one_line": false,
+    "naive_agrees": true
+   }
+  },
+  "printed_differently_by_newest": [
+   {
+    "table": "shapes",
+    "name": "and_nested",
+    "baseline": "(qty >= 1) AND ((price > 0) AND (code != 7))",
+    "newest": "((qty >= 1) AND ((price > 0) AND (code != 7)))"
+   },
+   {
+    "table": "shapes",
+    "name": "parens",
+    "baseline": "qty <= 1000",
+    "newest": "(qty <= 1000)"
+   }
+  ],
+  "shapes_agree_across_servers": true
+ },
+ "refusals": [
+  {
+   "why": "not a statement it knows",
+   "statement": "SELECT 1",
+   "refused": "not a CREATE statement"
+  },
+  {
+   "why": "a string that never ends",
+   "statement": "CREATE TABLE t (a String DEFAULT 'oops, CONSTRAINT c CHECK a = 1) ENGINE = Memory",
+   "refused": "unterminated ' at 33"
+  },
+  {
+   "why": "a name that never ends",
+   "statement": "CREATE TABLE t (`a String, CONSTRAINT c CHECK a = 1) ENGINE = Memory",
+   "refused": "unterminated ` at 16"
+  },
+  {
+   "why": "a column list that never closes",
+   "statement": "CREATE TABLE t (a String, CONSTRAINT c CHECK (a = '1') ENGINE = Memory",
+   "refused": "unclosed ( at 15"
+  },
+  {
+   "why": "a bracket closed by the wrong one",
+   "statement": "CREATE TABLE t (a String, CONSTRAINT c CHECK a IN ('1'], b UInt8) ENGINE = Memory",
+   "refused": "unbalanced ] at 54"
+  },
+  {
+   "why": "a constraint of a kind it does not know",
+   "statement": "CREATE TABLE t (a String, CONSTRAINT c UNIQUE (a)) ENGINE = Memory",
+   "refused": "CONSTRAINT c is neither CHECK nor ASSUME"
+  },
+  {
+   "why": "a constraint with no name",
+   "statement": "CREATE TABLE t (a String, CONSTRAINT CHECK a = '1') ENGINE = Memory",
+   "refused": "CONSTRAINT CHECK is neither CHECK nor ASSUME"
+  },
+  {
+   "why": "a constraint with no expression",
+   "statement": "CREATE TABLE t (a String, CONSTRAINT c CHECK) ENGINE = Memory",
+   "refused": "CONSTRAINT c has no expression"
+  },
+  {
+   "why": "an unquoted column called constraint",
+   "statement": "CREATE TABLE t (constraint String, a UInt8) ENGINE = Memory",
+   "refused": "CONSTRAINT String is neither CHECK nor ASSUME"
+  },
+  {
+   "why": "a comment, which the server never prints",
+   "statement": "CREATE TABLE t (a String -- CONSTRAINT c CHECK a = '1'\n) ENGINE = Memory",
+   "refused": "comment at 25"
+  }
+ ],
+ "privileges": {
+  "baseline": {
+   "GRANT SELECT ON system.constraints": "ok",
+   "exp_e6_table": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2590,
+    "SHOW CREATE TABLE": "ok",
+    "system.constraints: rows for the table": "error 60",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 60",
+    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+   },
+   "exp_e6_column": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2590,
+    "SHOW CREATE TABLE": "error 497",
+    "system.constraints: rows for the table": "error 60",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 60",
+    "SHOW CREATE TABLE error": "exp_e6_column: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.3.71.3 (official build))",
+    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+   },
+   "exp_e6_ro": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2590,
+    "SHOW CREATE TABLE": "ok",
+    "system.constraints: rows for the table": "error 60",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 60",
+    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+   },
+   "exp_e6_none": {
+    "system.tables: rows for the table": 0,
+    "system.tables: create_table_query bytes": 0,
+    "SHOW CREATE TABLE": "error 497",
+    "system.constraints: rows for the table": "error 60",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 60",
+    "SHOW CREATE TABLE error": "exp_e6_none: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.3.71.3 (official build))",
+    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+   },
+   "exp_e6_show": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2590,
+    "SHOW CREATE TABLE": "error 497",
+    "system.constraints: rows for the table": "error 60",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 60",
+    "SHOW CREATE TABLE error": "exp_e6_show: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.3.71.3 (official build))",
+    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+   },
+   "exp_e6_granted": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2590,
+    "SHOW CREATE TABLE": "ok",
+    "system.constraints: rows for the table": "error 60",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 60",
+    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+   }
+  },
+  "newest": {
+   "GRANT SELECT ON system.constraints": "ok",
+   "exp_e6_table": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2594,
+    "SHOW CREATE TABLE": "ok",
+    "system.constraints: rows for the table": "error 497",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "system.constraints error": "exp_e6_table: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.11.2.4 (official build))"
+   },
+   "exp_e6_column": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 0,
+    "SHOW CREATE TABLE": "error 497",
+    "system.constraints: rows for the table": "error 497",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "SHOW CREATE TABLE error": "exp_e6_column: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.11.2.4 (official build))",
+    "system.constraints error": "exp_e6_column: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.11.2.4 (official build))"
+   },
+   "exp_e6_ro": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2594,
+    "SHOW CREATE TABLE": "ok",
+    "system.constraints: rows for the table": "error 497",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "system.constraints error": "exp_e6_ro: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.11.2.4 (official build))"
+   },
+   "exp_e6_none": {
+    "system.tables: rows for the table": 0,
+    "system.tables: create_table_query bytes": 0,
+    "SHOW CREATE TABLE": "error 497",
+    "system.constraints: rows for the table": "error 497",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "SHOW CREATE TABLE error": "exp_e6_none: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.11.2.4 (official build))",
+    "system.constraints error": "exp_e6_none: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.11.2.4 (official build))"
+   },
+   "exp_e6_show": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 0,
+    "SHOW CREATE TABLE": "error 497",
+    "system.constraints: rows for the table": "error 497",
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "SHOW CREATE TABLE error": "exp_e6_show: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.11.2.4 (official build))",
+    "system.constraints error": "exp_e6_show: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.11.2.4 (official build))"
+   },
+   "exp_e6_granted": {
+    "system.tables: rows for the table": 1,
+    "system.tables: create_table_query bytes": 2594,
+    "SHOW CREATE TABLE": "ok",
+    "system.constraints: rows for the table": 45,
+    "system.tables: rows for tables it has no grant on": 0,
+    "system.constraints: rows for tables it has no grant on": 0
+   }
+  }
+ }
+}
