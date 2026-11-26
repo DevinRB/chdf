@@ -1,0 +1,73 @@
+{
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "logicalCores": 4,
+  "memoryGiB": 16,
+  "os": "Linux 6.18.44-fc-v880 x64",
+  "hypervisor": true,
+  "loadAverage": [
+   3.2,
+   4.7,
+   7.5
+  ],
+  "commit": "331aa2f",
+  "date": "2026-11-26"
+ },
+ "options": {
+  "noEmit": true,
+  "strict": true,
+  "target": "es2022",
+  "lib": [
+   "es2022",
+   "dom"
+  ],
+  "types": [],
+  "allowImportingTsExtensions": true
+ },
+ "widths": {
+  "50": {
+   "floor": {
+    "offered": 50,
+    "others": [],
+    "coldMs": 195.5,
+    "warmMs": {"median":11.8,"min":11.4,"max":15.8}
+   },
+   "current": {
+    "offered": 50,
+    "others": [],
+    "coldMs": 66.8,
+    "warmMs": {"median":4.1,"min":3.3,"max":6.7}
+   }
+  },
+  "400": {
+   "floor": {
+    "offered": 400,
+    "others": [],
+    "coldMs": 200.7,
+    "warmMs": {"median":24.3,"min":22.4,"max":38}
+   },
+   "current": {
+    "offered": 400,
+    "others": [],
+    "coldMs": 73.6,
+    "warmMs": {"median":7.9,"min":6.9,"max":13}
+   }
+  },
+  "1600": {
+   "floor": {
+    "offered": 1600,
+    "others": [],
+    "coldMs": 186.4,
+    "warmMs": {"median":52.8,"min":50.3,"max":74.1}
+   },
+   "current": {
+    "offered": 1600,
+    "others": [],
+    "coldMs": 114.4,
+    "warmMs": {"median":28.6,"min":22.8,"max":39.2}
+   }
+  }
+ },
+ "floor": "TypeScript 5.0.4, language service in process",
+ "current": "TypeScript 7.0.2, tsc --lsp --stdio"
+}

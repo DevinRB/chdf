@@ -13,7 +13,11 @@ type Builder<T> = (row: Namespace) => T;
 
 function namespace(cols: readonly Col[], reuse?: Namespace): Namespace {
   const c = Object.create(null) as Record<string, Ex>;
-  for (const col of cols) {
+  // Counted, not `for … of`: the iterator costs one 40-byte object a column on V8 (experiments/E1).
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i]!;
+    // The namespace is the set of names, so it is also where a name that occurs twice is seen.
+    if (col.name in c) fail("E-DUPCOL", `The result names ${JSON.stringify(col.name)} twice.`);
     const before = reuse?.[col.name];
     // A column a verb did not change keeps its expression: a reference carries no lineage (spec §5.1).
     c[col.name] = before && before.rt === col.rt && before.node.kind === "col" ? before : new Ex(Object.freeze({ kind: "col", name: col.name }), "row", col.rt);
@@ -56,7 +60,6 @@ export class Fr {
   }
 
   #next(node: PlanNode, cols: readonly Col[]): Fr {
-    unique(cols.map((c) => c.name), "The result");
     return new Fr(node, Object.freeze(cols), this.#sources, this.#bindings, namespace(cols, this.c));
   }
 
@@ -117,7 +120,7 @@ export class Fr {
     const pairs = Object.entries(names).map(([from, to]) => [this.#has(from).name, userName(to, "rename")] as const);
     if (pairs.length === 0) return this;
     const map = new Map(pairs);
-    return this.#next(Object.freeze({ kind: "rename", source: this.node, pairs: Object.freeze(pairs) }), this.cols.map((c) => ({ name: map.get(c.name) ?? c.name, rt: c.rt })));
+    return this.#next(Object.freeze({ kind: "rename", source: this.node, pairs: Object.freeze(pairs) }), this.cols.map((c) => (map.has(c.name) ? { name: map.get(c.name)!, rt: c.rt } : c)));
   }
 
   assign(build: unknown): Fr {
@@ -126,8 +129,8 @@ export class Fr {
     const exprs: Named[] = made.map(([name, ex]) => [name, row(ex, `The column ${name}`).node]);
     const replaced = new Map(made.map(([name, ex]) => [name, ex.rt]));
     const cols = [
-      ...this.cols.map((c) => ({ name: c.name, rt: replaced.get(c.name) ?? c.rt })),
-      ...made.filter(([name]) => !this.cols.some((c) => c.name === name)).map(([name, ex]) => ({ name, rt: ex.rt })),
+      ...this.cols.map((c) => (replaced.has(c.name) ? { name: c.name, rt: replaced.get(c.name)! } : c)),
+      ...made.filter(([name]) => !(name in this.c)).map(([name, ex]) => ({ name, rt: ex.rt })),
     ];
     return this.#next(Object.freeze({ kind: "project", source: this.node, mode: "assign", exprs: Object.freeze(exprs) }), cols);
   }

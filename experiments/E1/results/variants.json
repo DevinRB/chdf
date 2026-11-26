@@ -1,0 +1,110 @@
+{
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "logicalCores": 4,
+  "memoryGiB": 16,
+  "os": "Linux 6.18.44-fc-v880 x64",
+  "hypervisor": true,
+  "loadAverage": [
+   10.4,
+   6.1,
+   8.2
+  ],
+  "commit": "331aa2f",
+  "date": "2026-11-26"
+ },
+ "node": "Node v22.23.5 (V8 12.4.254.21-node.57)",
+ "widths": {
+  "50": {
+   "forOf/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":3430,"min":2931,"max":4389},"bytes":8920},
+    "fresh": {"ns":{"median":7009,"min":6360,"max":7363},"bytes":13570}
+   },
+   "indexed/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":3028,"min":2696,"max":3848},"bytes":6637},
+    "fresh": {"ns":{"median":5754,"min":5299,"max":6613},"bytes":11440}
+   },
+   "clone/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":7313,"min":6766,"max":7841},"bytes":9429}
+   },
+   "forOf/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":3014,"min":2981,"max":3800},"bytes":8765},
+    "fresh": {"ns":{"median":5975,"min":5470,"max":7027},"bytes":13570}
+   },
+   "indexed/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":2910,"min":2883,"max":3492},"bytes":6637},
+    "fresh": {"ns":{"median":5482,"min":5267,"max":6258},"bytes":11440}
+   },
+   "clone/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":7455,"min":6822,"max":7872},"bytes":9429}
+   }
+  },
+  "400": {
+   "forOf/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":23630,"min":20230,"max":26710},"bytes":67670},
+    "fresh": {"ns":{"median":52480,"min":50770,"max":61520},"bytes":105500}
+   },
+   "indexed/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":23930,"min":23410,"max":27890},"bytes":50536},
+    "fresh": {"ns":{"median":50940,"min":47690,"max":58490},"bytes":89880}
+   },
+   "clone/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":61090,"min":58650,"max":62670},"bytes":73700}
+   },
+   "forOf/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":23740,"min":22510,"max":25550},"bytes":67670},
+    "fresh": {"ns":{"median":50390,"min":49050,"max":62770},"bytes":105500}
+   },
+   "indexed/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":23860,"min":21670,"max":24870},"bytes":50536},
+    "fresh": {"ns":{"median":49350,"min":46620,"max":60240},"bytes":89880}
+   },
+   "clone/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":59080,"min":50930,"max":88780},"bytes":73700}
+   }
+  },
+  "1600": {
+   "forOf/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":111100,"min":107900,"max":158700},"bytes":270800},
+    "fresh": {"ns":{"median":202200,"min":191700,"max":215600},"bytes":431800}
+   },
+   "indexed/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":120400,"min":117900,"max":124600},"bytes":249800},
+    "fresh": {"ns":{"median":200600,"min":192600,"max":269300},"bytes":385600}
+   },
+   "clone/frozen": {
+    "correct": true,
+    "plus1": {"ns":{"median":385000,"min":365900,"max":390200},"bytes":321300}
+   },
+   "forOf/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":120000,"min":112900,"max":169100},"bytes":270800},
+    "fresh": {"ns":{"median":215600,"min":211500,"max":235800},"bytes":431800}
+   },
+   "indexed/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":121400,"min":110400,"max":131900},"bytes":249800},
+    "fresh": {"ns":{"median":210900,"min":204700,"max":244000},"bytes":385600}
+   },
+   "clone/plain": {
+    "correct": true,
+    "plus1": {"ns":{"median":392700,"min":383700,"max":407500},"bytes":321300}
+   }
+  }
+ },
+ "sink": 2
+}
