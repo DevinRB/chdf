@@ -22,7 +22,7 @@ import { parseRun } from "./laws.ts";
 /** The servers of §14. `tag` is the image tag: the baseline LTS by its number, the newest release by the tag that follows it. */
 export const SERVERS = [
   { id: "embedded", title: "Embedded (chdb)", image: "" },
-  { id: "baseline", title: "26.3 LTS (baseline)", image: "clickhouse/clickhouse-server:26.3" },
+  { id: "baseline", title: "26.8 LTS (baseline)", image: "clickhouse/clickhouse-server:26.8" },
   { id: "newest", title: "Newest release", image: "clickhouse/clickhouse-server:latest" },
 ] as const;
 export type ServerId = (typeof SERVERS)[number]["id"];

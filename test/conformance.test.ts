@@ -100,10 +100,10 @@ test("§14: an engine that refuses says which server and which profile", { skip:
 
 // ---- the matrix, and the table made from it -----------------------------------
 
-const cell = (server: Cell["server"], profile: string, more: Partial<Cell> = {}): Cell => ({ server, version: "26.3.1.1", profile, status: "pass", passed: 46, failed: 0, failing: [], ran: "nightly", date: "2026-11-27", run: "https://example.test/runs/1", ...more });
+const cell = (server: Cell["server"], profile: string, more: Partial<Cell> = {}): Cell => ({ server, version: "26.8.1.1", profile, status: "pass", passed: 46, failed: 0, failing: [], ran: "nightly", date: "2026-11-27", run: "https://example.test/runs/1", ...more });
 
 test("matrix: a cell is named by the server, the version it reported and the profile", () => {
-  assert.equal(cellName(cell("baseline", "join_use_nulls=1")), "ClickHouse 26.3.1.1 (26.3 LTS (baseline)) / profile join_use_nulls=1");
+  assert.equal(cellName(cell("baseline", "join_use_nulls=1")), "ClickHouse 26.8.1.1 (26.8 LTS (baseline)) / profile join_use_nulls=1");
 });
 
 test("matrix: the table says only what ran, and a server with no run is not run", () => {
@@ -112,8 +112,8 @@ test("matrix: the table says only what ran, and a server with no run is not run"
   const empty = table(none);
   assert.match(empty, /\| server defaults \| pass \| not run \| not run \|/);
   assert.match(empty, /\| `aggregate_functions_null_for_empty=1` \| not run \| not run \| not run \|/, "the gates run the embedded engine under its defaults only");
-  assert.match(empty, /- \*\*26\.3 LTS \(baseline\)\*\*: not run yet\./);
-  assert.doesNotMatch(empty, /26\.3\.\d/, "no server version is named before a server reported one");
+  assert.match(empty, /- \*\*26\.8 LTS \(baseline\)\*\*: not run yet\./);
+  assert.doesNotMatch(empty, /26\.8\.\d/, "no server version is named before a server reported one");
 
   const ran = merge(
     [
@@ -130,10 +130,10 @@ test("matrix: the table says only what ran, and a server with no run is not run"
   assert.match(text, /\| Settings profile \| Embedded \(chdb\)<br>26\.11\.1\.1 \| 26\.3 LTS \(baseline\)<br>26\.3\.1\.1 \| Newest release<br>26\.11\.2\.4, 26\.12\.1\.1 \|/, "a tag that moved during the run shows both versions");
   assert.match(text, /\| server defaults \| pass \| \*\*fail\*\* \(2 of 46\) \| pass \|/, "the embedded engine is what the gates run, not a cell");
   assert.match(text, /\| `sql_compatible_division_for_integers=1` \| not run \| no such setting \| not run \|/);
-  assert.match(text, /\*\*26\.3 LTS \(baseline\)\*\*: run on 2026-11-27 \[by the nightly workflow\]\(https:\/\/example\.test\/runs\/1\)\. Failing: “a test”; “another”\./, "each failing test is named once");
+  assert.match(text, /\*\*26\.8 LTS \(baseline\)\*\*: run on 2026-11-27 \[by the nightly workflow\]\(https:\/\/example\.test\/runs\/1\)\. Failing: “a test”; “another”\./, "each failing test is named once");
   // A later run of one server replaces that server and keeps the other.
   const later = merge([cell("newest", "default", { version: "27.1.1.1", date: "2026-12-01" })], "26.11.1.1", ran);
-  assert.deepEqual(later.servers.map((s) => [s.id, s.versions.join()]), [["embedded", "26.11.1.1"], ["baseline", "26.3.1.1"], ["newest", "27.1.1.1"]]);
+  assert.deepEqual(later.servers.map((s) => [s.id, s.versions.join()]), [["embedded", "26.11.1.1"], ["baseline", "26.8.1.1"], ["newest", "27.1.1.1"]]);
 });
 
 test("README: the support table is test/support.json, rendered", () => {

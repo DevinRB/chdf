@@ -18,7 +18,7 @@
     {
       "id": "baseline",
       "versions": [
-        "26.3.71.3"
+        "26.8.47.5"
       ],
       "ran": "local",
       "date": "2026-11-26",
@@ -26,31 +26,31 @@
       "cells": {
         "default": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=0": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=1": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
@@ -79,43 +79,43 @@
       "cells": {
         "default": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=0": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=1": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=0": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=1": {
           "status": "pass",
-          "passed": 55,
+          "passed": 57,
           "failed": 0,
           "failing": []
         }
