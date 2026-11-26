@@ -4,13 +4,15 @@
 //   errors.json      transcribed from spec §13: each code, when it is raised, its fix
 //   verbs.json       transcribed from spec §5.2 and §8.1: one row per verb
 //   reductions.json  the cells of spec §5.3, generated from the contracts; none established yet
-//   types.json       the operator and promotion table of spec §6.1, generated from the contracts
+//   types.json       the operator and promotion table of spec §6.1, generated from the contracts,
+//                    and the run on a server that held the library to it, cell by cell
 //   rules.json       the statements of L1–L15 and S1–S26, generated from LAWS.md, for the guide (§3.2)
 //
 // The checks are functions of text, so a test can hand them a disagreement.
 //
 // usage: node tools/data.ts            the checks alone
-//        node tools/data.ts --write    regenerate reductions.json (keeping established cells), types.json and rules.json
+//        node tools/data.ts --write    regenerate reductions.json (keeping established cells), types.json and rules.json,
+//                                      and walk the type table on the embedded engine to cite the run
 
 import { readFileSync, writeFileSync } from "node:fs";
 import ts from "ts-floor";
@@ -183,8 +185,29 @@ export function reductionsProblems(spec: string, contracts: string, file: Reduct
 
 // ---- types.json (§6.1) ------------------------------------------------------
 
+/** The run that compared each cell with a server's `DESCRIBE` (spec §6.1). test/typetable.ts makes it; test/types.test.ts repeats it on every commit. */
+export interface Established {
+  readonly by: string;
+  /** The engine and its version. It changes when the `chdb` dependency does, and at no other time. */
+  readonly server: string;
+  /** Every result in `binary` and `unary`. The four counts below add up to it. */
+  readonly cells: number;
+  /** A cell is checked in each server type its keys stand for, with each operand Nullable and not. */
+  readonly instances: number;
+  /** The contracts, the library and the server give one type. */
+  readonly agree: number;
+  /** `invalid` in the contracts, and E-TYPE in the library. */
+  readonly refused: number;
+  /** The server contradicts the contracts, and the library refuses by name. Listed in test/typetable.ts. */
+  readonly disagree: number;
+  /** Specified, and the library refuses by name. */
+  readonly notBuilt: number;
+}
+
 export interface TypesFile {
   readonly source: string;
+  /** Absent from what the contracts generate: it is a fact about a server, added by a run. */
+  readonly established?: Established;
   /** The tag of every type in the client lattice. */
   readonly types: readonly string[];
   /** What an expression of each type offers, per row and as a reduction. */
@@ -284,9 +307,26 @@ export function render(value: unknown, depth = 0): string {
   return `${open}\n${items.map((item) => pad + item).join(",\n")}\n${"  ".repeat(depth)}${close}`;
 }
 
-/** The file is what the contracts generate. */
-export function typesProblems(file: unknown, generated: TypesFile): string[] {
-  if (same(file, generated)) return [];
+/** How many results the table holds. */
+export const typeCells = (table: TypesFile): number =>
+  [...Object.values(table.binary).flatMap((rows) => Object.values(rows)), ...Object.values(table.unary)].reduce((n, row) => n + Object.keys(row).length, 0);
+
+const COUNTS = ["agree", "refused", "disagree", "notBuilt"] as const;
+
+/** The file is what the contracts generate, and it cites a run that covered every cell of it. */
+export function typesProblems(whole: unknown, generated: TypesFile): string[] {
+  const { established, ...file } = (whole ?? {}) as { established?: Partial<Established> };
+  const cited = (): string[] => {
+    const rerun = "Run it again: node tools/data.ts --write";
+    if (!established || typeof established.server !== "string" || !/\d/.test(established.server)) return [`types.json: no run on a server is cited (spec §6.1). ${rerun}`];
+    const counts = COUNTS.map((name) => established[name]);
+    if (counts.some((n) => !Number.isInteger(n) || n! < 0) || counts.reduce((sum: number, n) => sum + n!, 0) !== established.cells) {
+      return [`types.json: the run it cites does not account for its cells: ${JSON.stringify(established)}. ${rerun}`];
+    }
+    if (established.cells !== typeCells(generated)) return [`types.json: the run it cites covered ${established.cells} cells, and the contracts give ${typeCells(generated)}. ${rerun}`];
+    return [];
+  };
+  if (same(file, generated)) return cited();
   const where = (a: unknown, b: unknown, path: string): string => {
     if (a !== null && b !== null && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
       for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
@@ -362,7 +402,15 @@ if (import.meta.main) {
     const established = new Set(was.cells.map(id));
     const reductions = { source: "spec/contracts.ts (Kernel, ReductionCell), by tools/data.ts", version: "0", servers: was.servers, cells: was.cells, unknown: reductionCells(contracts).filter((cell) => !established.has(id(cell))) };
     writeFileSync(new URL("spec/data/reductions.json", root), `${render(reductions)}\n`);
-    writeFileSync(new URL("spec/data/types.json", root), `${render(typesTable())}\n`);
+    // The walk needs the library and an engine, which the checks above must not: the gate reads this file alone.
+    const [{ Engine }, { census, prepare }] = await Promise.all([import("../dogfood/engine.ts"), import("../test/typetable.ts")]);
+    const engine = new Engine();
+    prepare(engine);
+    const run = census(engine);
+    if (run.problems.length) throw new Error(`The type table does not hold on ${run.server}, so there is no run to cite:\n${run.problems.join("\n")}`);
+    const { source, ...table } = typesTable();
+    const cited: Established = { by: "test/typetable.ts", server: run.server, cells: run.cells, instances: run.instances, agree: run.agree, refused: run.refused, disagree: run.disagree, notBuilt: run.notBuilt };
+    writeFileSync(new URL("spec/data/types.json", root), `${render({ source, established: cited, ...table })}\n`);
     writeFileSync(new URL("spec/data/rules.json", root), `${render(rulesTable(read("LAWS.md")))}\n`);
   }
   const problems = dataProblems();

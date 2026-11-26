@@ -78,10 +78,10 @@ built     NumericOps.mul
 built     NumericOps.div
 specified NumericOps.floordiv
 specified NumericOps.mod
-specified NumericOps.pow
-specified NumericOps.neg
-specified NumericOps.abs
-specified NumericOps.widen
+built     NumericOps.pow
+built     NumericOps.neg
+built     NumericOps.abs
+built     NumericOps.widen
 specified FloatOps.isNaN
 specified FloatOps.nanToNull
 built     BoolOps.and

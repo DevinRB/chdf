@@ -50,6 +50,26 @@ test("S14 [fixture]: / is true division, whatever the session says about integer
   }
 });
 
+test("S14 [fixture]: neg, abs, widen and pow mean what they say, whatever the session says", () => {
+  // qty is UInt32: 5, 1, 2, 3. Its negation and its difference are signed and one size up, so neither wraps.
+  const frame = trades
+    .select((r) => ({ qty: r.qty, neg: r.qty.neg(), off: r.qty.sub(3).abs(), wide: r.qty.widen(), square: r.qty.pow(2), root: r.price.pow(0.5), cube: r.qty.pow(r.qty.widen()), fee: r.fee.neg().abs() }))
+    .sortBy("qty");
+  // Past the end of Int64 the server wraps, and widening first is how a caller says not to.
+  const most = lit(9223372036854775807n, t.Int64);
+  const edge = trades.filter((r) => r.qty.eq(5)).select(() => ({ wrapped: most.add(1), widened: most.widen().add(lit(1, t.Int64)), least: lit(-128, t.Int8).abs() }));
+  const profiles: Record<string, number>[] = [{}, { cast_keep_nullable: 1, sql_compatible_division_for_integers: 1 }, { enable_analyzer: 0 }];
+  for (const settings of profiles) {
+    assert.deepEqual(db.run(frame, settings), [
+      { qty: "1", neg: "-1", off: "2", wide: "1", square: "1", root: "4.47213595499958", cube: "1", fee: "0.5" },
+      { qty: "2", neg: "-2", off: "1", wide: "2", square: "4", root: "5.477225575051661", cube: "4", fee: null },
+      { qty: "3", neg: "-3", off: "0", wide: "3", square: "9", root: "6.324555320336759", cube: "27", fee: "0.25" },
+      { qty: "5", neg: "-5", off: "2", wide: "5", square: "25", root: "3.1622776601683795", cube: "3125", fee: null },
+    ]);
+    assert.deepEqual(db.run(edge, settings), [{ wrapped: "-9223372036854775808", widened: "9223372036854775808", least: "128" }]);
+  }
+});
+
 test("§10 alias hygiene: an output name never captures an input column (O-3)", () => {
   // The two gate fixtures of the spec. Unqualified, the first silently filters on the doubled price
   // and the second is an illegal nested aggregate.

@@ -4,7 +4,7 @@
 
 import { paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, type RType, type TypeSpecImpl } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -14,8 +14,9 @@ export type Node =
   | { readonly kind: "col"; readonly name: string }
   | { readonly kind: "param"; readonly name: string; readonly type?: string; readonly many?: true; readonly optional?: true }
   | { readonly kind: "lit"; readonly type: string; readonly value: Canonical }
-  | { readonly kind: "unary"; readonly op: "NOT" | "IS_NULL"; readonly arg: Node }
+  | { readonly kind: "unary"; readonly op: "NOT" | "IS_NULL" | "NEG" | "ABS"; readonly arg: Node }
   | { readonly kind: "bin"; readonly op: BinOp; readonly lhs: Node; readonly rhs: Node }
+  | { readonly kind: "cast"; readonly arg: Node; readonly to: string }
   | { readonly kind: "in"; readonly arg: Node; readonly values: readonly Node[] }
   | {
       readonly kind: "agg";
@@ -26,7 +27,7 @@ export type Node =
       readonly distinct: boolean;
     };
 
-export type BinOp = "ADD" | "SUB" | "MUL" | "DIV" | "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE" | "AND" | "OR";
+export type BinOp = "ADD" | "SUB" | "MUL" | "DIV" | "POW" | "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE" | "AND" | "OR";
 export type Kernel = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantile";
 
 /** `param("side")`: a parameter that takes its type from the column beside it (S25). */
@@ -45,16 +46,91 @@ export const nodeType = new WeakMap<Node, RType>();
 
 const freeze = <T extends object>(value: T): T => Object.freeze(value);
 
-function arithmetic(op: "ADD" | "SUB" | "MUL", a: RType, b: RType): RType {
-  if (!isNumeric(a) || !isNumeric(b)) fail("E-TYPE", `Arithmetic needs numbers, not ${a.text || a.kind} and ${b.text || b.kind}.`);
-  if (a.kind === "any" || b.kind === "any") return ANY;
-  if (a.kind === "decimal" || b.kind === "decimal") notYet("Decimal arithmetic (S13)");
+// ---- The type table (spec §6.1) ----------------------------------------------
+//
+// What each arithmetic operator and each numeric reduction gives, for every
+// numeric type. test/types.test.ts walks spec/data/types.json and holds these
+// functions to two things, cell by cell: the contracts' answer, and the type the
+// server describes for the SQL the compiler emits. The compiler types its stages
+// with the same functions, so there is one table and not two. Where the server
+// and the contracts disagree the cell refuses by name, and the test lists it.
+
+type Arith = "ADD" | "SUB" | "MUL";
+
+const name = (rt: RType): string => rt.text || rt.kind;
+const wide = (rt: RType): boolean => rt.kind === "int" && (rt.bits ?? 64) >= 128;
+const int = (bits: number, signed: boolean): RType => t[`${signed ? "Int" : "UInt"}${bits}` as "Int8"].rt;
+/** The next size up; 256 bits is the last. */
+const next = (bits: number): number => Math.min(bits * 2, 256);
+
+/** Whether every operand has a known type. An operand that is not a number is `E-TYPE`. */
+function numbers(what: string, ...operands: readonly RType[]): boolean {
+  for (const rt of operands) if (!isNumeric(rt)) fail("E-TYPE", `${what} needs numbers, not ${name(rt)}.`);
+  return operands.every((rt) => rt.kind !== "any");
+}
+
+/** `+`, `-` and `*`. Integers follow the server's promotion (S24); a float beside anything is `Float64`. */
+export function arithmeticType(op: Arith, a: RType, b: RType): RType {
+  if (!numbers("Arithmetic", a, b)) return ANY;
   const isNull = a.nullable || b.nullable;
-  if (a.kind === "float" || b.kind === "float") return nullable(FLOAT, isNull);
-  const bits = Math.max(a.bits ?? 64, b.bits ?? 64);
-  const wide = bits >= 64 ? bits : bits * 2;
-  const signed = op === "SUB" || a.signed !== false || b.signed !== false;
-  return freeze({ kind: "int", nullable: isNull, text: `${signed ? "Int" : "UInt"}${wide}`, bits: wide, signed });
+  if (a.kind === "float" || b.kind === "float") {
+    // The contracts say a float, and the server has no such operation (error 43).
+    if (wide(a) || wide(b)) notYet(`Arithmetic between ${name(a)} and ${name(b)}`);
+    return nullable(FLOAT, isNull);
+  }
+  if (a.kind === "decimal" || b.kind === "decimal") notYet("Decimal arithmetic (S13)");
+  const [x, y] = [a.bits ?? 64, b.bits ?? 64];
+  if (a.signed !== b.signed && (a.signed === false ? x : y) >= 64) {
+    fail("E-TYPE", `${name(a)} beside ${name(b)}: an unsigned operand of 64 bits or more beside a signed one has no result type (S14).`);
+  }
+  const bits = Math.max(x, y);
+  return nullable(int(bits >= 64 ? bits : bits * 2, op === "SUB" || a.signed !== false || b.signed !== false), isNull);
+}
+
+/** `/`: true division, `Float64` (S14). A decimal quotient is a decimal, and waits for S13. */
+export function quotientType(a: RType, b: RType): RType {
+  if (!numbers("Division", a, b)) return ANY;
+  if ((a.kind === "decimal" || b.kind === "decimal") && a.kind !== "float" && b.kind !== "float") notYet("Decimal division (S13)");
+  return nullable(FLOAT, a.nullable || b.nullable);
+}
+
+/** `neg`: signed, and the next size up for an unsigned input. */
+export function negatedType(a: RType): RType {
+  if (!numbers("neg", a) || a.kind !== "int" || a.signed !== false) return a;
+  const bits = a.bits ?? 64;
+  // The contracts say the next size up (O-17), and the server keeps 64 and 128 bits.
+  if (bits === 64 || bits === 128) notYet(`neg() of ${name(a)}`);
+  return nullable(int(next(bits), true), a.nullable);
+}
+
+/** `abs`: an integer becomes unsigned at its own width. */
+export function absoluteType(a: RType): RType {
+  return numbers("abs", a) && a.kind === "int" ? nullable(int(a.bits ?? 64, false), a.nullable) : a;
+}
+
+/** `widen`: the next size up with the same sign; `Float64` for a float. Unknown for an unknown input. */
+export function widenedType(a: RType): RType {
+  if (!numbers("widen", a)) return ANY;
+  if (a.kind === "decimal") notYet("widen() of a Decimal (S13)");
+  return nullable(a.kind === "float" ? FLOAT : int(next(a.bits ?? 64), a.signed !== false), a.nullable);
+}
+
+/** `pow`: `Float64`, NULL when the base is. */
+export function powerType(a: RType, exponent: RType): RType {
+  if (!numbers("pow", a, exponent)) return ANY;
+  // The contracts say a float for every base and exponent, and the server has no pow of 128 bits or more (error 43).
+  if (wide(a) || wide(exponent)) notYet(`pow() with ${name(wide(a) ? a : exponent)}`);
+  // The contracts give the result the nullability of the base alone, and the server's is NULL when the exponent is.
+  if (exponent.nullable && !a.nullable) notYet("pow() with a Nullable exponent under a base that is not Nullable");
+  return nullable(FLOAT, a.nullable);
+}
+
+/** `sum`: 64 bits or the input's width; `Float64`; or a decimal at the widest precision of its size. Never NULL (S4). */
+export function sumType(a: RType): RType {
+  if (a.kind === "bool") return UINT64;
+  if (!numbers("sum", a)) return ANY;
+  if (a.kind === "int") return int(Math.max(a.bits ?? 64, 64), a.signed !== false);
+  return a.kind === "decimal" ? t.Decimal((a.bits ?? 38) > 38 ? 76 : 38, a.scale ?? 0).rt : FLOAT;
 }
 
 export class Ex {
@@ -133,9 +209,22 @@ export class Ex {
   /** True division: `Float64`, whatever the session says about integer division (S14). */
   div(other: unknown): Ex {
     const rhs = this.#operand(other);
-    if (!isNumeric(this.rt) || !isNumeric(rhs.rt)) fail("E-TYPE", "Division needs numbers.");
-    if (this.rt.kind === "decimal" || rhs.rt.kind === "decimal") notYet("Decimal division (S13)");
-    return this.#derive(freeze({ kind: "bin", op: "DIV", lhs: this.node, rhs: rhs.node }), nullable(FLOAT, this.rt.nullable || rhs.rt.nullable));
+    return this.#derive(freeze({ kind: "bin", op: "DIV", lhs: this.node, rhs: rhs.node }), quotientType(this.rt, rhs.rt));
+  }
+
+  /** `Float64`. A JavaScript number is a `Float64` exponent. */
+  pow(exponent: unknown): Ex {
+    if (exponent === undefined) fail("E-TYPE", "pow takes an exponent: a number or an expression.");
+    const rhs = typeof exponent === "number" ? new Ex(lit(exponent, FLOAT), this.grain, FLOAT, false) : this.#operand(exponent);
+    return this.#derive(freeze({ kind: "bin", op: "POW", lhs: this.node, rhs: rhs.node }), powerType(this.rt, rhs.rt));
+  }
+  neg(): Ex { return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt)); }
+  abs(): Ex { return this.#derive(freeze({ kind: "unary", op: "ABS", arg: this.node }), absoluteType(this.rt)); }
+  /** The next wider type, for arithmetic that could wrap (S14). A conversion, so it needs to know the type (§6.2). */
+  widen(): Ex {
+    const rt = widenedType(this.rt);
+    if (rt.kind === "any") fail("E-TYPE", "widen needs a column whose type is known.");
+    return this.#derive(freeze({ kind: "cast", arg: this.node, to: rt.text }), rt);
   }
 
   // ---- reductions: offered on row expressions --------------------------------
@@ -144,15 +233,7 @@ export class Ex {
   /** Exact (S11). */
   nunique(): Ex { return this.#reduce("nunique", UINT64); }
   /** 0 for no rows (S4). */
-  sum(): Ex {
-    if (this.rt.kind === "bool") return this.#reduce("sum", UINT64);
-    if (!isNumeric(this.rt)) fail("E-TYPE", `sum needs a number, not ${this.rt.text}.`);
-    if (this.rt.kind === "int") {
-      const bits = Math.max(this.rt.bits ?? 64, 64);
-      return this.#reduce("sum", freeze({ ...this.rt, nullable: false, bits, text: `${this.rt.signed === false ? "UInt" : "Int"}${bits}` }));
-    }
-    return this.#reduce("sum", nullable(this.rt, false));
-  }
+  sum(): Ex { return this.#reduce("sum", sumType(this.rt)); }
   /** NULL for no rows (S4). */
   mean(): Ex {
     if (this.rt.kind === "decimal") notYet("mean of a Decimal (S13)");
@@ -224,9 +305,9 @@ export class Ex {
     return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: other.node }), nullable(BOOL, this.rt.nullable || other.rt.nullable));
   }
 
-  #arith(op: "ADD" | "SUB" | "MUL", other: unknown): Ex {
+  #arith(op: Arith, other: unknown): Ex {
     const rhs = this.#operand(other);
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), arithmetic(op, this.rt, rhs.rt));
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), arithmeticType(op, this.rt, rhs.rt));
   }
 
   #reduce(kernel: Kernel, rt: RType, options: { p?: string } = {}): Ex {
@@ -277,7 +358,7 @@ export const param = Object.assign(makeParam(true), { optional: makeParam(false)
 
 // What the contracts specify and this build does not have yet. Each says so by name.
 const LATER = [
-  "fillNull", "cast", "as", "floordiv", "mod", "pow", "neg", "abs", "widen", "isNaN", "nanToNull", "first", "last",
+  "fillNull", "cast", "as", "floordiv", "mod", "isNaN", "nanToNull", "first", "last",
   "shift", "sumOrNull", "std", "var", "cov", "corr", "wavg", "ewm", "diff", "pctChange", "distinct", "roll", "cum", "over",
   "plus", "minus", "at", "keys",
 ];

@@ -148,6 +148,15 @@ export const questions: readonly Question[] = [
         .agg((r) => ({ merged: count(), median_hours: r.hours_open.median(), slowest_hours: r.hours_open.max() })),
   },
   {
+    id: "off-budget",
+    asks: "Which runs were furthest from a one-minute run, either way?",
+    frame: () =>
+      runs
+        .select((r) => ({ id: r.id, workflow: r.workflow, off_s: r.duration_s.sub(60).abs() }))
+        .sortBy({ by: "off_s", dir: "desc" }, "id")
+        .limit(3),
+  },
+  {
     id: "laws",
     asks: "How many laws are checked at their recorded evidence?",
     frame: () =>

@@ -12,9 +12,9 @@
 
 import { ident, paramName, typeText } from "./classify.ts";
 import { fail, nearest, notYet } from "./errors.ts";
-import { nodeType, type Node } from "./expr.ts";
+import { absoluteType, arithmeticType, negatedType, nodeType, powerType, quotientType, sumType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode, type SortKey } from "./plan.ts";
-import { ANY, BOOL, FLOAT, UINT64, nullable, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 
 export interface Col {
@@ -212,7 +212,7 @@ class Compiler {
   #mentionsOmitted(node: Node): boolean {
     switch (node.kind) {
       case "param": return this.omitted.has(node.name);
-      case "unary": return this.#mentionsOmitted(node.arg);
+      case "unary": case "cast": return this.#mentionsOmitted(node.arg);
       case "bin": return this.#mentionsOmitted(node.lhs) || this.#mentionsOmitted(node.rhs);
       case "in": return this.#mentionsOmitted(node.arg) || node.values.some((v) => this.#mentionsOmitted(v));
       case "agg": return node.args.some((a) => this.#mentionsOmitted(a)) || (node.where !== null && this.#mentionsOmitted(node.where));
@@ -242,7 +242,19 @@ class Compiler {
         return this.#param(node, peer);
       case "unary": {
         const arg = this.expr(node.arg, stage);
-        return node.op === "NOT" ? { sql: `(NOT ${arg.sql})`, rt: arg.rt } : { sql: `(${arg.sql} IS NULL)`, rt: BOOL };
+        switch (node.op) {
+          case "NOT": return { sql: `(NOT ${arg.sql})`, rt: arg.rt };
+          case "IS_NULL": return { sql: `(${arg.sql} IS NULL)`, rt: BOOL };
+          case "NEG": return { sql: `negate(${arg.sql})`, rt: negatedType(arg.rt) };
+          case "ABS": return { sql: `abs(${arg.sql})`, rt: absoluteType(arg.rt) };
+        }
+      }
+      case "cast": {
+        // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
+        const to = (t as unknown as Record<string, { readonly rt: RType } | undefined>)[node.to];
+        if (!to || !/^(U?Int\d+|Float64)$/.test(node.to)) return notYet(`A cast to ${node.to}`);
+        const arg = this.expr(node.arg, stage);
+        return { sql: `to${node.to}(${arg.sql})`, rt: nullable(to.rt, arg.rt.nullable) };
       }
       case "bin":
         return this.#bin(node, stage);
@@ -264,13 +276,11 @@ class Compiler {
     const rhs = this.expr(node.rhs, stage, lhs?.rt);
     const left = lhs ?? this.expr(node.lhs, stage, rhs.rt);
     const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR" } as const;
-    const isNull = left.rt.nullable || rhs.rt.nullable;
-    if (node.op === "DIV") return { sql: `(toFloat64(${left.sql}) / toFloat64(${rhs.sql}))`, rt: nullable(FLOAT, isNull) };
+    if (node.op === "DIV") return { sql: `(toFloat64(${left.sql}) / toFloat64(${rhs.sql}))`, rt: quotientType(left.rt, rhs.rt) };
+    if (node.op === "POW") return { sql: `pow(${left.sql}, ${rhs.sql})`, rt: powerType(left.rt, rhs.rt) };
     const sql = `(${left.sql} ${symbol[node.op]} ${rhs.sql})`;
-    if (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") {
-      return { sql, rt: left.rt.kind === "float" || rhs.rt.kind === "float" ? nullable(FLOAT, isNull) : nullable(left.rt, isNull) };
-    }
-    return { sql, rt: nullable(BOOL, isNull) };
+    if (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") return { sql, rt: arithmeticType(node.op, left.rt, rhs.rt) };
+    return { sql, rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
   }
 
   #agg(node: Extract<Node, { kind: "agg" }>, stage: Stage): { sql: string; rt: RType } {
@@ -283,7 +293,7 @@ class Compiler {
     switch (node.kernel) {
       case "count": return { sql: `count(${arg})`, rt: UINT64 };
       case "nunique": return { sql: `uniqExact(${arg})`, rt: UINT64 };
-      case "sum": return { sql: `ifNull(sum(${arg}), 0)`, rt: nullable(input.rt, false) };
+      case "sum": return { sql: `ifNull(sum(${arg}), 0)`, rt: sumType(input.rt) };
       case "mean": return { sql: `avgOrNull(${arg})`, rt: nullable(FLOAT) };
       case "min": return { sql: `minOrNull(${arg})`, rt: nullable(input.rt) };
       case "max": return { sql: `maxOrNull(${arg})`, rt: nullable(input.rt) };
@@ -317,7 +327,7 @@ function parameters(root: PlanNode): Map<string, boolean> {
   const expr = (node: Node): void => {
     switch (node.kind) {
       case "param": found.set(node.name, node.optional === true); break;
-      case "unary": expr(node.arg); break;
+      case "unary": case "cast": expr(node.arg); break;
       case "bin": expr(node.lhs); expr(node.rhs); break;
       case "in": expr(node.arg); node.values.forEach(expr); break;
       case "agg": node.args.forEach(expr); if (node.where) expr(node.where); break;
@@ -344,7 +354,7 @@ function checkOptionalPlacement(root: PlanNode): void {
   const optional = (node: Node): string | null => {
     switch (node.kind) {
       case "param": return node.optional ? node.name : null;
-      case "unary": return optional(node.arg);
+      case "unary": case "cast": return optional(node.arg);
       case "bin": return optional(node.lhs) ?? optional(node.rhs);
       case "in": return optional(node.arg) ?? node.values.map(optional).find((n) => n !== null) ?? null;
       case "agg": return node.args.map(optional).find((n) => n !== null) ?? null;
