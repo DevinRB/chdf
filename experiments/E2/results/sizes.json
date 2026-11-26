@@ -1,0 +1,46 @@
+{
+  "method": "esbuild bundle, minify, format esm, target es2022, platform neutral; gzipSync default level; as tools/gates.ts",
+  "versions": {
+    "esbuild": "0.28.2",
+    "@uwdata/flechette": "2.8.1",
+    "apache-arrow": "21.2.0"
+  },
+  "entries": {
+    "rowbinary (this experiment)": {
+      "minified": 2855,
+      "gzip": 1519
+    },
+    "json columns (this experiment)": {
+      "minified": 2385,
+      "gzip": 1147
+    },
+    "batched strings (this experiment)": {
+      "minified": 814,
+      "gzip": 450
+    },
+    "arrow framing walk (this experiment)": {
+      "minified": 849,
+      "gzip": 456
+    },
+    "flechette, tableFromIPC only": {
+      "minified": 25723,
+      "gzip": 9450
+    },
+    "flechette, tableFromIPC + framing walk": {
+      "minified": 26567,
+      "gzip": 9764
+    },
+    "flechette, whole package": {
+      "minified": 50541,
+      "gzip": 17050
+    },
+    "apache-arrow, tableFromIPC only": {
+      "minified": 219425,
+      "gzip": 50736
+    },
+    "apache-arrow, whole package": {
+      "minified": 234732,
+      "gzip": 54719
+    }
+  }
+}

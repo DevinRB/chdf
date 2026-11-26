@@ -1,0 +1,94 @@
+{
+  "rows": 100000,
+  "runtime": "Node v22.23.5",
+  "columns": {
+    "id": {
+      "type": "UInt64",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 0.41
+    },
+    "i32": {
+      "type": "Int32",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 0.18
+    },
+    "u8": {
+      "type": "UInt8",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 0.04
+    },
+    "i64": {
+      "type": "Int64",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 0.37
+    },
+    "f64": {
+      "type": "Float64",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 0.39
+    },
+    "f32": {
+      "type": "Float32",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 0.18
+    },
+    "dec": {
+      "type": "Decimal(18, 4)",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 8.49
+    },
+    "s": {
+      "type": "String",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 13.22,
+      "rowbinaryStringsMs": 13.85
+    },
+    "ns": {
+      "type": "Nullable(String)",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 9.3,
+      "rowbinaryStringsMs": 11.96
+    },
+    "ni": {
+      "type": "Nullable(Int32)",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 1.78
+    },
+    "lc": {
+      "type": "LowCardinality(String)",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 3.15,
+      "rowbinaryStringsMs": 12.35
+    },
+    "ts": {
+      "type": "DateTime64(3, 'UTC')",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 5.71
+    },
+    "d": {
+      "type": "Date",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 2.52
+    },
+    "e": {
+      "type": "Enum8('debug' = 1, 'info' = 2, 'warn' = 3, 'error' = 4)",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 0.02
+    },
+    "b": {
+      "type": "Bool",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 3.58
+    },
+    "arr": {
+      "type": "Array(Int32)",
+      "arrowBatches": 13,
+      "flechetteToArrayMs": 16.38
+    }
+  },
+  "flechette": {
+    "totalMs": 65.72,
+    "stringColumnsMs": 25.67,
+    "stringShare": 0.39
+  }
+}

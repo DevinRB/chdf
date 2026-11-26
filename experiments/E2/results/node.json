@@ -1,0 +1,394 @@
+{
+  "runtime": "Node v22.23.5 (V8 12.4.254.21-node.57)",
+  "flags": "--expose-gc --max-old-space-size=8192",
+  "plan": {
+    "100000": {
+      "warm": 5,
+      "reps": 21
+    },
+    "1000000": {
+      "warm": 2,
+      "reps": 9
+    }
+  },
+  "cells": [
+    {
+      "codec": "json",
+      "rows": 100000,
+      "payloadBytes": 22087285,
+      "cold": {
+        "columns": 359.42233999999996,
+        "values": 500.9365399999999
+      },
+      "peakRssBytes": 163741696,
+      "retainedRssBytes": 97337344,
+      "columns": {
+        "median": 332.7,
+        "min": 201.19,
+        "p25": 320.9,
+        "p75": 355.77,
+        "max": 399.06,
+        "n": 21
+      },
+      "values": {
+        "median": 449.75,
+        "min": 330.31,
+        "p25": 429.01,
+        "p75": 475.7,
+        "max": 546.42,
+        "n": 21
+      }
+    },
+    {
+      "codec": "json-text",
+      "rows": 100000,
+      "payloadBytes": 22087285,
+      "cold": {
+        "columns": 375.539139,
+        "values": 496.90611199999995
+      },
+      "peakRssBytes": 163422208,
+      "retainedRssBytes": 86380544,
+      "columns": {
+        "median": 339.02,
+        "min": 192.82,
+        "p25": 322.69,
+        "p75": 349.7,
+        "max": 399.09,
+        "n": 21
+      },
+      "values": {
+        "median": 425.21,
+        "min": 283.93,
+        "p25": 403.15,
+        "p75": 438.06,
+        "max": 581.16,
+        "n": 21
+      }
+    },
+    {
+      "codec": "rowbinary",
+      "rows": 100000,
+      "payloadBytes": 11645365,
+      "cold": {
+        "columns": 62.49034,
+        "values": 118.900689
+      },
+      "peakRssBytes": 38293504,
+      "retainedRssBytes": 41046016,
+      "columns": {
+        "median": 41.28,
+        "min": 37.27,
+        "p25": 40.61,
+        "p75": 42.99,
+        "max": 53.74,
+        "n": 21
+      },
+      "values": {
+        "median": 79.16,
+        "min": 69.61,
+        "p25": 77.35,
+        "p75": 81.96,
+        "max": 92.65,
+        "n": 21
+      }
+    },
+    {
+      "codec": "rowbinary+batch",
+      "rows": 100000,
+      "payloadBytes": 11645365,
+      "cold": {
+        "columns": 46.157593000000006,
+        "values": 108.05027700000001
+      },
+      "peakRssBytes": 30208000,
+      "retainedRssBytes": 30392320,
+      "columns": {
+        "median": 44.67,
+        "min": 36.86,
+        "p25": 41.93,
+        "p75": 45.56,
+        "max": 68.52,
+        "n": 21
+      },
+      "values": {
+        "median": 78.09,
+        "min": 65.22,
+        "p25": 74.52,
+        "p75": 81.86,
+        "max": 116.5,
+        "n": 21
+      }
+    },
+    {
+      "codec": "arrow-flechette",
+      "rows": 100000,
+      "payloadBytes": 12061208,
+      "cold": {
+        "columns": 7.214973999999984,
+        "values": 133.577376
+      },
+      "peakRssBytes": 36306944,
+      "retainedRssBytes": 36933632,
+      "columns": {
+        "median": 1.23,
+        "min": 0.68,
+        "p25": 0.85,
+        "p75": 1.93,
+        "max": 5.96,
+        "n": 21
+      },
+      "values": {
+        "median": 101.95,
+        "min": 74.17,
+        "p25": 84.28,
+        "p75": 120.86,
+        "max": 205.28,
+        "n": 21
+      }
+    },
+    {
+      "codec": "arrow-flechette+batch",
+      "rows": 100000,
+      "payloadBytes": 12061208,
+      "cold": {
+        "columns": 3.8230899999999792,
+        "values": 141.138266
+      },
+      "peakRssBytes": 47136768,
+      "retainedRssBytes": 47271936,
+      "columns": {
+        "median": 1.2,
+        "min": 0.78,
+        "p25": 0.93,
+        "p75": 1.68,
+        "max": 6.07,
+        "n": 21
+      },
+      "values": {
+        "median": 83.33,
+        "min": 71.61,
+        "p25": 76.7,
+        "p75": 98.27,
+        "max": 124.23,
+        "n": 21
+      }
+    },
+    {
+      "codec": "arrow-js",
+      "rows": 100000,
+      "payloadBytes": 12061208,
+      "cold": {
+        "columns": 9.932356999999996,
+        "values": 339.09381500000006
+      },
+      "peakRssBytes": 114515968,
+      "retainedRssBytes": 114319360,
+      "columns": {
+        "median": 2.91,
+        "min": 2.34,
+        "p25": 2.65,
+        "p75": 4.7,
+        "max": 7.37,
+        "n": 21
+      },
+      "values": {
+        "median": 240.1,
+        "min": 194.01,
+        "p25": 209.36,
+        "p75": 276.1,
+        "max": 324.59,
+        "n": 21
+      }
+    },
+    {
+      "codec": "json",
+      "rows": 1000000,
+      "payloadBytes": 221881494,
+      "cold": {
+        "columns": 4188.966736,
+        "values": 6714.181629000001
+      },
+      "peakRssBytes": 1710489600,
+      "retainedRssBytes": 818982912,
+      "columns": {
+        "median": 2294.05,
+        "min": 1955.85,
+        "p25": 2166.83,
+        "p75": 2501.66,
+        "max": 3656.22,
+        "n": 9
+      },
+      "values": {
+        "median": 3680.7,
+        "min": 3326.3,
+        "p25": 3624.18,
+        "p75": 3855.38,
+        "max": 5499.05,
+        "n": 9
+      }
+    },
+    {
+      "codec": "json-text",
+      "rows": 1000000,
+      "payloadBytes": 221881494,
+      "cold": {
+        "columns": 2721.981955,
+        "values": 3748.0894580000004
+      },
+      "peakRssBytes": 1705934848,
+      "retainedRssBytes": 808230912,
+      "columns": {
+        "median": 3221.9,
+        "min": 2078.84,
+        "p25": 2825.96,
+        "p75": 3815.9,
+        "max": 4515.55,
+        "n": 9
+      },
+      "values": {
+        "median": 4475.35,
+        "min": 3132.23,
+        "p25": 4361.8,
+        "p75": 5074.11,
+        "max": 5845.36,
+        "n": 9
+      }
+    },
+    {
+      "codec": "rowbinary",
+      "rows": 1000000,
+      "payloadBytes": 116476205,
+      "cold": {
+        "columns": 751.1414239999999,
+        "values": 1820.8581519999998
+      },
+      "peakRssBytes": 250204160,
+      "retainedRssBytes": 253161472,
+      "columns": {
+        "median": 565.56,
+        "min": 454.79,
+        "p25": 503.91,
+        "p75": 629.56,
+        "max": 713.08,
+        "n": 9
+      },
+      "values": {
+        "median": 1497.84,
+        "min": 1163.21,
+        "p25": 1356.7,
+        "p75": 1548.34,
+        "max": 2060.16,
+        "n": 9
+      }
+    },
+    {
+      "codec": "rowbinary+batch",
+      "rows": 1000000,
+      "payloadBytes": 116476205,
+      "cold": {
+        "columns": 536.119019,
+        "values": 1373.173219
+      },
+      "peakRssBytes": 373280768,
+      "retainedRssBytes": 348180480,
+      "columns": {
+        "median": 453.92,
+        "min": 387.44,
+        "p25": 400.54,
+        "p75": 500.62,
+        "max": 660.42,
+        "n": 9
+      },
+      "values": {
+        "median": 1173.37,
+        "min": 956.65,
+        "p25": 1079.77,
+        "p75": 1295.76,
+        "max": 1400.57,
+        "n": 9
+      }
+    },
+    {
+      "codec": "arrow-flechette",
+      "rows": 1000000,
+      "payloadBytes": 120575024,
+      "cold": {
+        "columns": 10.279211000000032,
+        "values": 1323.90793
+      },
+      "peakRssBytes": 322891776,
+      "retainedRssBytes": 325771264,
+      "columns": {
+        "median": 10.97,
+        "min": 6.13,
+        "p25": 8.82,
+        "p75": 14.25,
+        "max": 14.51,
+        "n": 9
+      },
+      "values": {
+        "median": 1060.26,
+        "min": 966.34,
+        "p25": 1052.63,
+        "p75": 1087.7,
+        "max": 1776.58,
+        "n": 9
+      }
+    },
+    {
+      "codec": "arrow-flechette+batch",
+      "rows": 1000000,
+      "payloadBytes": 120575024,
+      "cold": {
+        "columns": 10.834075999999982,
+        "values": 1126.6044570000001
+      },
+      "peakRssBytes": 386084864,
+      "retainedRssBytes": 376344576,
+      "columns": {
+        "median": 4.44,
+        "min": 3.88,
+        "p25": 4.17,
+        "p75": 5.36,
+        "max": 14.64,
+        "n": 9
+      },
+      "values": {
+        "median": 963.28,
+        "min": 882.64,
+        "p25": 918.33,
+        "p75": 984.66,
+        "max": 1027.88,
+        "n": 9
+      }
+    },
+    {
+      "codec": "arrow-js",
+      "rows": 1000000,
+      "payloadBytes": 120575024,
+      "cold": {
+        "columns": 39.27799199999998,
+        "values": 3012.8205399999997
+      },
+      "peakRssBytes": 985071616,
+      "retainedRssBytes": 995901440,
+      "columns": {
+        "median": 21.92,
+        "min": 13.65,
+        "p25": 20.34,
+        "p75": 34.69,
+        "max": 40.66,
+        "n": 9
+      },
+      "values": {
+        "median": 2938.82,
+        "min": 2537.95,
+        "p25": 2771.75,
+        "p75": 3126.4,
+        "max": 3320.58,
+        "n": 9
+      }
+    }
+  ]
+}

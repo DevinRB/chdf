@@ -1,0 +1,18 @@
+{
+  "note": "A shared cloud container: other tenants and other jobs run on the same host, and timings vary run to run.",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "logicalCores": 4,
+  "cacheSize": "266240 KB",
+  "memoryGiB": 15.7,
+  "kernel": "Linux 6.18.44-fc-v880 x64",
+  "node": "v22.23.5",
+  "v8": "12.4.254.21-node.57",
+  "clickhouse": "26.11.1.1 (embedded, chdb 3.6.0)",
+  "chromium": "Chromium 158.0.8127.36 headless, Playwright 1.63.0",
+  "packages": {
+    "esbuild": "0.28.2",
+    "@uwdata/flechette": "2.8.1",
+    "apache-arrow": "21.2.0"
+  },
+  "measured": "2026-11-26"
+}
