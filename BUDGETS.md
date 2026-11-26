@@ -6,7 +6,7 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 22 527 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
+| `core.gzip` | 25 166 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
 | `core.gzip.max` | 30 000 B | ceiling | The ceiling of spec §3.2. Still a hypothesis: see "Open" below |
 | `types.current.instantiations` | 267 752 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
 | `types.current.seconds.max` | 60 s | ceiling | Check time for that program on TypeScript 7.0. Measured: about 0.6 s on a quiet machine, and 12.1 s at worst on an overloaded one |

@@ -37,19 +37,72 @@ export interface Plan {
 
 export const IR_VERSION = "0.5.0";
 
-const sorted = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(sorted);
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) out[key] = sorted((value as Record<string, unknown>)[key]);
-    return out;
+/** A string that JSON writes as itself between quotes. */
+const BARE = /^[^"\\\u0000-\u001f\ud800-\udfff]*$/;
+const text = (value: string): string => (BARE.test(value) ? `"${value}"` : JSON.stringify(value));
+
+/** The keys that have a value, in code-unit order. A node has a handful, and they are seldom out of order by much. */
+function keysOf(from: Record<string, unknown>): string[] {
+  const keys = Object.keys(from);
+  if (keys.length > 16) return keys.filter((key) => from[key] !== undefined).sort();
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    // JSON has no undefined: a key without a value is not written.
+    if (from[key] === undefined) return keys.filter((k) => from[k] !== undefined).sort();
+    let j = i;
+    for (; j > 0 && keys[j - 1]! > key; j--) keys[j] = keys[j - 1]!;
+    keys[j] = key;
   }
-  return value;
-};
+  return keys;
+}
+
+/**
+ * Canonical JSON (spec §3.1 rule 2): what `JSON.stringify` writes, with the keys of every
+ * object in code-unit order. Keys go straight to text: sorting by way of a copy would let
+ * JavaScript put an integer-like key such as "2024" first. A loop over an explicit stack of
+ * (container, its keys, position), so a deep plan costs no stack and the cost is linear in
+ * the size of the plan (L13).
+ */
+function write(root: unknown): string {
+  let out = "";
+  const open: unknown[] = [];
+  let value = root;
+  for (;;) {
+    if (typeof value === "string") out += text(value);
+    else if (value === null || typeof value !== "object") out += JSON.stringify(value) ?? "null";
+    else {
+      const keys = Array.isArray(value) ? null : keysOf(value as Record<string, unknown>);
+      const first = keys ? keys[0] : 0;
+      if ((keys ?? (value as unknown[])).length) {
+        out += keys ? `{${text(first as string)}:` : "[";
+        open.push(value, keys, 0);
+        value = (value as Record<string | number, unknown>)[first as string | number];
+        continue;
+      }
+      out += keys ? "{}" : "[]";
+    }
+    // That value is written: on to the next entry of the innermost container that has one.
+    for (;;) {
+      const n = open.length;
+      if (!n) return out;
+      const from = open[n - 3] as Record<string | number, unknown>;
+      const keys = open[n - 2] as string[] | null;
+      const at = (open[n - 1] as number) + 1;
+      if (at < (keys ?? (from as unknown as unknown[])).length) {
+        open[n - 1] = at;
+        out += keys ? `,${text(keys[at]!)}:` : ",";
+        value = from[keys ? keys[at]! : at];
+        break;
+      }
+      out += keys ? "}" : "]";
+      open.length = n - 3;
+    }
+  }
+}
 
 /** UTF-8 JSON with sorted object keys. The same plan always yields the same bytes (L15). */
 export function canonicalize(plan: Plan): string {
-  return JSON.stringify(sorted(plan));
+  return write(plan);
 }
 
 /**
@@ -113,7 +166,7 @@ export function hash128(bytes: Uint8Array): string {
 }
 
 const utf8 = new TextEncoder();
-const hashOf = (value: unknown): string => hash128(utf8.encode(JSON.stringify(sorted(value))));
+const hashOf = (value: unknown): string => hash128(utf8.encode(write(value)));
 
 /** The hash of each plan node that has been asked for, kept for as long as the node lives. */
 const hashes = new WeakMap<PlanNode, string>();

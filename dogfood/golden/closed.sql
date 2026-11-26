@@ -1,5 +1,6 @@
 -- closed: What closed in the last seven days?
 -- rung 3, answers
+-- plan f4dfc0c2754fe061caaa648930a6f433
 SELECT _chdf_1.`number` AS `number`, _chdf_1.`title` AS `title`, _chdf_1.`status` AS `status`, _chdf_1.`pull` AS `pull`, _chdf_1.`closed_at` AS `closed_at` FROM (SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`status` AS `status`, _chdf_0.`pull` AS `pull`, _chdf_0.`closed_at` AS `closed_at` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND ((_chdf_0.`closed_at` >= {_chdf_p1:DateTime('UTC')}) AND (_chdf_0.`closed_at` < {_chdf_p2:DateTime('UTC')}))) AS _chdf_1 ORDER BY _chdf_1.`closed_at` DESC NULLS LAST, _chdf_1.`number` ASC NULLS LAST
 -- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "closed"
 -- _chdf_p1 DateTime('UTC') = "1795003200"

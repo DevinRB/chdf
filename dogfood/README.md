@@ -28,7 +28,7 @@ A question is on one of four rungs. Nobody promotes a question: it climbs when t
 | Rung | Means | Shown by |
 | :-- | :-- | :-- |
 | 1 written | It type-checks against the contracts. Building it refuses with `E-CAPABILITY`, and the report says what it waits for | `golden/<id>.sql` holds two comment lines |
-| 2 compiles | `sql()` returns | The SQL and its parameters are pinned |
+| 2 compiles | `sql()` returns | The plan's hash, the SQL and its parameters are pinned |
 | 3 answers | The SQL runs on the engine | The answer on the fixture is pinned |
 | 4 native | `collect()` over chdf's own transport | Arrives with issue D1 |
 
@@ -43,5 +43,6 @@ To show its answer in the status issue, add a `section(...)` line to `render` in
 ## Reading a pull request
 
 - `golden/surface.txt` changed: the pull request built (or broke) those members.
-- `golden/<id>.sql` changed in its SQL only: the compiler emits something different for the same question. The answer below it must not have moved.
+- `golden/<id>.sql` changed in its `-- plan` line: the question is a different plan, or the canonical form or the hash function changed. The first is an edit to `queries.ts`. The second is an IR version change and needs a decision record (decision 0009).
+- `golden/<id>.sql` changed in its SQL only: the compiler emits something different for the same question. The plan line and the answer below it must not have moved.
 - `golden/<id>.sql` changed in its answer: a lowering changed meaning. That needs a reason in the pull request, and usually a decision record.

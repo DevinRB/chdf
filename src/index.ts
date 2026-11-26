@@ -11,6 +11,7 @@ import { ChdfError, notYet } from "./errors.ts";
 import { count as countImpl, literal, param as paramImpl } from "./expr.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
 import { guide as guideImpl } from "./guide.ts";
+import { loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
 import { t as tImpl } from "./types.ts";
 import { wireParams } from "./wire.ts";
@@ -21,6 +22,7 @@ export const count = countImpl as unknown as typeof C.count;
 export const param = paramImpl as unknown as C.ParamBuilder;
 export const canonicalize = canonicalizeImpl as unknown as typeof C.canonicalize;
 export const planHash = planHashImpl as unknown as typeof C.planHash;
+export const loadPlan = loadPlanImpl as unknown as typeof C.loadPlan;
 
 export const lit = literal as unknown as typeof C.lit;
 /** Rendered from the data files on each call (spec §14). A bundle that does not import it does not carry it. */
@@ -37,7 +39,6 @@ const laterNamespace = <T>(name: string): T =>
     get: (_, key) => (typeof key === "symbol" || key === "then" ? undefined : notYet(`${name}.${key}`)),
   }) as T;
 
-export const loadPlan = later<typeof C.loadPlan>("loadPlan");
 export const rolesOf = later<typeof C.rolesOf>("rolesOf");
 export const ago = later<typeof C.ago>("ago");
 export const when = later<typeof C.when>("when");

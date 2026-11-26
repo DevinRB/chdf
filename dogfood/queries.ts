@@ -8,12 +8,13 @@
 // A question that measures from "now" is given the instant. Nothing here reads
 // a clock, so the fixture pins the answer and the live report passes the time.
 
-import { count, type CompiledQuery } from "../src/index.ts";
+import { count, type CompiledQuery, type Plan } from "../src/index.ts";
 import { issues, laws, pulls, runs } from "./schema.ts";
 
 /** Any frame, whatever its schema. `AnyFrame` has no `sql()`, so the questions say what they need (friction: see dogfood/README.md). */
 export interface Compilable {
   sql(): CompiledQuery;
+  toIR(): Plan;
 }
 
 export interface Question {
