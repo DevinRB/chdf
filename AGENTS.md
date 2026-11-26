@@ -9,7 +9,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers.
 4. **Use it.** If you built a capability, a question in `dogfood/queries.ts` must use it: one that was waiting climbs on its own, or you add one. Whatever was awkward becomes a `kind:friction` issue now, not later.
 5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff.
-6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue and the board update themselves.
+6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue and the board update themselves. On the host, `main` requires one check, named `gates`.
 
 ## Rules
 
