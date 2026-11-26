@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 jobs:
-  gates:
+  matrix:
     name: gates (node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -35,3 +35,15 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run gates
+
+  # The one check the host requires on main. It fails, rather than being
+  # skipped, when a matrix job fails, so the rule never has to name a Node
+  # version.
+  gates:
+    name: gates
+    if: always()
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: test "${{ needs.matrix.result }}" = "success"
