@@ -1,0 +1,26 @@
+== 18123
+   SELECT reinterpret({p:Array(UInt64)}, 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => Code: 43. DB::Exception: Cannot reinterpret Array(UInt64) as Array(Float64) because only String or FixedString can be reinterpreted as array: While processing reinterpret(_CAST([4607182418800017408, 1
+   SELECT reinterpret(unhex({p:String}), 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => [1,5e-324]	Array(Float64)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => [1,1e-45]	Array(Float32)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => []	Array(Float32)
+   SELECT 1 IN reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=0              => 0	UInt8
+   SELECT reinterpret({p:UInt64}, 'Float64') AS v, toTypeName(v) SETTINGS enable_analyzer=0                                 => 5e-324	Float64
+   SELECT reinterpret({p:Array(UInt64)}, 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => Code: 43. DB::Exception: Cannot reinterpret Array(UInt64) as Array(Float64) because only String or FixedString can be reinterpreted as array: In scope SELECT reinterpret(_CAST([4607182418800017408, 1]
+   SELECT reinterpret(unhex({p:String}), 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => [1,5e-324]	Array(Float64)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => [1,1e-45]	Array(Float32)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => []	Array(Float32)
+   SELECT 1 IN reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=1              => 0	UInt8
+   SELECT reinterpret({p:UInt64}, 'Float64') AS v, toTypeName(v) SETTINGS enable_analyzer=1                                 => 5e-324	Float64
+== 18124
+   SELECT reinterpret({p:Array(UInt64)}, 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => Code: 43. DB::Exception: Cannot reinterpret Array(UInt64) as Array(Float64) because only String or FixedString can be reinterpreted as array: In scope SELECT reinterpret(_CAST([4607182418800017408, 1]
+   SELECT reinterpret(unhex({p:String}), 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => [1,5e-324]	Array(Float64)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => [1,1e-45]	Array(Float32)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=0                   => []	Array(Float32)
+   SELECT 1 IN reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=0              => 0	UInt8
+   SELECT reinterpret({p:UInt64}, 'Float64') AS v, toTypeName(v) SETTINGS enable_analyzer=0                                 => 5e-324	Float64
+   SELECT reinterpret({p:Array(UInt64)}, 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => Code: 43. DB::Exception: Cannot reinterpret Array(UInt64) as Array(Float64) because only String or FixedString can be reinterpreted as array: In scope SELECT reinterpret(_CAST([4607182418800017408, 1]
+   SELECT reinterpret(unhex({p:String}), 'Array(Float64)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => [1,5e-324]	Array(Float64)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => [1,1e-45]	Array(Float32)
+   SELECT reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=1                   => []	Array(Float32)
+   SELECT 1 IN reinterpret(unhex({p:String}), 'Array(Float32)') AS v, toTypeName(v) SETTINGS enable_analyzer=1              => 0	UInt8
+   SELECT reinterpret({p:UInt64}, 'Float64') AS v, toTypeName(v) SETTINGS enable_analyzer=1                                 => 5e-324	Float64

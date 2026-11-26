@@ -1,0 +1,55 @@
+server 26.3.71.3
+
+random bits (every exponent equally): 6561 of 20000 wrong, at most 4 units in the last place
+  16 digits, |exponent| 0 to 15                      41 of    465  8.8%
+  16 digits, |exponent| 16 to 22                     48 of    225  21.3%
+  16 digits, |exponent| 23 to 290                  2972 of   8493  35.0%
+  16 digits, |exponent| over 290                    167 of    526  31.7%
+  17 digits, |exponent| 0 to 15                      36 of    464  7.8%
+  17 digits, |exponent| 16 to 22                     45 of    199  22.6%
+  17 digits, |exponent| 23 to 290                  2665 of   7870  33.9%
+  17 digits, |exponent| over 290                    179 of    564  31.7%
+  up to 15 digits, |exponent| 0 to 15                 3 of     72  4.2%
+  up to 15 digits, |exponent| 16 to 22                8 of     26  30.8%
+  up to 15 digits, |exponent| 23 to 290             367 of   1023  35.9%
+  up to 15 digits, |exponent| over 290               30 of     67  44.8%
+
+uniform in [0, 1), 53 bits: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of  13386  0.0%
+  17 digits, |exponent| 0 to 15                       0 of   5004  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of   1610  0.0%
+
+uniform in [0, 1e6), 53 bits: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of  13283  0.0%
+  17 digits, |exponent| 0 to 15                       0 of   5122  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of   1595  0.0%
+
+integers below 2^53: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of  16076  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of   3924  0.0%
+
+integers from 2^53 to 2^63: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of   1582  0.0%
+  16 digits, |exponent| 16 to 22                      0 of   8758  0.0%
+  17 digits, |exponent| 16 to 22                      0 of   7823  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of    628  0.0%
+  up to 15 digits, |exponent| 16 to 22                0 of   1209  0.0%
+
+1 to 6 digits, exponent -22 to 22: 3017 of 20000 wrong, at most 2 units in the last place
+  up to 15 digits, |exponent| 0 to 15              1559 of  13799  11.3%
+  up to 15 digits, |exponent| 16 to 22              585 of   4045  14.5%
+  up to 15 digits, |exponent| 23 to 290             873 of   2156  40.5%
+
+1 to 6 digits, any exponent: 7053 of 20000 wrong, at most 2 units in the last place
+  up to 15 digits, |exponent| 0 to 15               118 of    997  11.8%
+  up to 15 digits, |exponent| 16 to 22              112 of    469  23.9%
+  up to 15 digits, |exponent| 23 to 290            6579 of  17896  36.8%
+  up to 15 digits, |exponent| over 290              244 of    638  38.2%
+
+sums of two prices with two decimals: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of   1431  0.0%
+  17 digits, |exponent| 0 to 15                       0 of   3140  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of  15429  0.0%
+
+a quantile level, three decimals: 0 of 20000 wrong
+  up to 15 digits, |exponent| 0 to 15                 0 of  19982  0.0%

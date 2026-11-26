@@ -1,0 +1,158 @@
+== 18123
+   DROP TABLE IF EXISTS default.fl                                                                                                                        => 
+   CREATE TABLE default.fl (k Float64, f Float32, n Nullable(Float64)) ENGINE = MergeTree ORDER BY k                                                      => 
+   INSERT INTO default.fl SELECT number/10, number/10, if(number % 2 = 0, NULL, number) FROM numbers(100000)                                              => 
+-- analyzer 0
+  text transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=0                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=0                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform_null_ => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=0                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=0      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=0      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transf => Condition: (k in 3-element set) | Granules: 1/12
+  text transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=1                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=1                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform_null_ => 0	3 / 1	1
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=1                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	3 / 1	1
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=1      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=1      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	3 / 1	1
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transf => Condition: (k in 3-element set) | Granules: 1/12
+-- analyzer 1
+  text transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=0                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=0                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform_null_ => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=0                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=0      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=0      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transf => Condition: (k in 3-element set) | Granules: 1/12
+  text transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=1                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=1                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform_null_ => 0	3 / 1	1
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=1                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	3 / 1	1
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=1      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=1      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	3 / 1	1
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transf => Condition: (k in 3-element set) | Granules: 1/12
+   DROP TABLE default.fl                                                                                                                                  => 
+== 18124
+   DROP TABLE IF EXISTS default.fl                                                                                                                        => 
+   CREATE TABLE default.fl (k Float64, f Float32, n Nullable(Float64)) ENGINE = MergeTree ORDER BY k                                                      => 
+   INSERT INTO default.fl SELECT number/10, number/10, if(number % 2 = 0, NULL, number) FROM numbers(100000)                                              => 
+-- analyzer 0
+  text transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=0                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=0                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform_null_ => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=0                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=0      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=0      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transf => Condition: (k in 3-element set) | Granules: 1/12
+  text transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=1                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=1                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform_null_ => 0	3 / 1	1
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=0, transform => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=0, transform_null_in=1                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=0, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	3 / 1	1
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=1      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transform_null_in=1      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	3 / 1	1
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=0, transf => Condition: (k in 3-element set) | Granules: 1/12
+-- analyzer 1
+  text transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=0                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=0                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform_null_ => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=0                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 0
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=0      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=0      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	1 / 1	1 / \N	2
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	1 / \N	2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transf => Condition: (k in 3-element set) | Granules: 1/12
+  text transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=1                                    => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=1                                    => 0
+   SELECT t.n IN {p:Array(Float64)} AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform_null_ => 0	3 / 1	1
+   SELECT NOT (t.n IN {p:Array(Float64)}) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enable_analyzer=1, transform => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer=1, transform_null_in=1                  => Condition: (k in 3-element set) | Granules: 1/12
+  sub transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyzer=1, transform_nul => 0
+   SELECT t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SE => 0	3 / 1	1
+   SELECT NOT (t.n IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)})))) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER B => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (SELECT reinterpretAsFloat64(arrayJoin({p:Array(UInt64)}))) SETTINGS enable_analyze => Condition: (k in 3-element set) | Granules: 1/12
+  hex transform_null_in 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=1      => 3
+   SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transform_null_in=1      => 0
+   SELECT t.n IN reinterpret(unhex({p:String}), 'Array(Float64)') AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTINGS enab => 0	3 / 1	1
+   SELECT NOT (t.n IN reinterpret(unhex({p:String}), 'Array(Float64)')) AS r, count() FROM default.fl AS t WHERE t.k < 0.35 GROUP BY r ORDER BY r SETTING => 0	1 / 1	3
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN reinterpret(unhex({p:String}), 'Array(Float64)') SETTINGS enable_analyzer=1, transf => Condition: (k in 3-element set) | Granules: 1/12
+   DROP TABLE default.fl                                                                                                                                  => 

@@ -1,0 +1,55 @@
+server 26.11.2.4
+
+random bits (every exponent equally): 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of    465  0.0%
+  16 digits, |exponent| 16 to 22                      0 of    225  0.0%
+  16 digits, |exponent| 23 to 290                     0 of   8493  0.0%
+  16 digits, |exponent| over 290                      0 of    526  0.0%
+  17 digits, |exponent| 0 to 15                       0 of    464  0.0%
+  17 digits, |exponent| 16 to 22                      0 of    199  0.0%
+  17 digits, |exponent| 23 to 290                     0 of   7870  0.0%
+  17 digits, |exponent| over 290                      0 of    564  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of     72  0.0%
+  up to 15 digits, |exponent| 16 to 22                0 of     26  0.0%
+  up to 15 digits, |exponent| 23 to 290               0 of   1023  0.0%
+  up to 15 digits, |exponent| over 290                0 of     67  0.0%
+
+uniform in [0, 1), 53 bits: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of  13386  0.0%
+  17 digits, |exponent| 0 to 15                       0 of   5004  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of   1610  0.0%
+
+uniform in [0, 1e6), 53 bits: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of  13283  0.0%
+  17 digits, |exponent| 0 to 15                       0 of   5122  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of   1595  0.0%
+
+integers below 2^53: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of  16076  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of   3924  0.0%
+
+integers from 2^53 to 2^63: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of   1582  0.0%
+  16 digits, |exponent| 16 to 22                      0 of   8758  0.0%
+  17 digits, |exponent| 16 to 22                      0 of   7823  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of    628  0.0%
+  up to 15 digits, |exponent| 16 to 22                0 of   1209  0.0%
+
+1 to 6 digits, exponent -22 to 22: 0 of 20000 wrong
+  up to 15 digits, |exponent| 0 to 15                 0 of  13799  0.0%
+  up to 15 digits, |exponent| 16 to 22                0 of   4045  0.0%
+  up to 15 digits, |exponent| 23 to 290               0 of   2156  0.0%
+
+1 to 6 digits, any exponent: 0 of 20000 wrong
+  up to 15 digits, |exponent| 0 to 15                 0 of    997  0.0%
+  up to 15 digits, |exponent| 16 to 22                0 of    469  0.0%
+  up to 15 digits, |exponent| 23 to 290               0 of  17896  0.0%
+  up to 15 digits, |exponent| over 290                0 of    638  0.0%
+
+sums of two prices with two decimals: 0 of 20000 wrong
+  16 digits, |exponent| 0 to 15                       0 of   1431  0.0%
+  17 digits, |exponent| 0 to 15                       0 of   3140  0.0%
+  up to 15 digits, |exponent| 0 to 15                 0 of  15429  0.0%
+
+a quantile level, three decimals: 0 of 20000 wrong
+  up to 15 digits, |exponent| 0 to 15                 0 of  19982  0.0%

@@ -1,0 +1,62 @@
+== 18123
+   DROP TABLE IF EXISTS default.fl                                                                                => 
+   CREATE TABLE default.fl (k Float64, f Float32, n UInt32) ENGINE = MergeTree ORDER BY k                         => 
+   INSERT INTO default.fl SELECT number/10, number/10, number FROM numbers(100000)                                => 
+-- analyzer 0
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, toTypeName(v) SETTINGS enable_analyzer=0                         => 5e-324	Float64
+   SELECT reinterpretAsFloat32({p:UInt32}) AS v, toTypeName(v) SETTINGS enable_analyzer=0                         => 1e-45	Float32
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, reinterpretAsFloat64({q:UInt64}) AS w, reinterpretAsFloat64({r:U => nan	inf	-inf	-0
+   SELECT count(), toTypeName(arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(UInt64)})) FROM default => Code: 36. DB::Exception: Element of set in IN, VALUES, or LIMIT, or aggregate function parameter, or a table function argument is not a constant expression (result column not found): arrayMap(lambda(tuple(_chdf_v), reinterpretAsFloat64(_chdf_v)), _CAST([460718
+   SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(U => Code: 36. DB::Exception: Element of set in IN, VALUES, or LIMIT, or aggregate function parameter, or a table function argument is not a constant expression (result column not found): arrayMap(lambda(tuple(_chdf_v), reinterpretAsFloat64(_chdf_v)), _CAST([], 'Ar
+   SELECT count() FROM default.fl AS t WHERE t.f IN arrayMap(_chdf_v -> reinterpretAsFloat32(_chdf_v), {p:Array(U => Code: 36. DB::Exception: Element of set in IN, VALUES, or LIMIT, or aggregate function parameter, or a table function argument is not a constant expression (result column not found): arrayMap(lambda(tuple(_chdf_v), reinterpretAsFloat32(_chdf_v)), _CAST([106535
+   SELECT quantileExactInclusiveOrNull(reinterpretAsFloat64({p:UInt64}))(t.n) FROM default.fl AS t SETTINGS enabl => 94999.04999999999
+   SELECT quantileExactInclusiveOrNull({p:Float64})(t.n) FROM default.fl AS t SETTINGS enable_analyzer=0          => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpretAsFloat64({p:UInt64}) SETTINGS en => Condition: (k in (10000., +Inf)) | Granules: 0/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > {p:Float64} SETTINGS enable_analyzer=0       => Condition: (k in (9000., +Inf)) | Granules: 2/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_c => 
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer => Condition: (k in 1-element set) | Granules: 1/12
+-- analyzer 1
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, toTypeName(v) SETTINGS enable_analyzer=1                         => 5e-324	Float64
+   SELECT reinterpretAsFloat32({p:UInt32}) AS v, toTypeName(v) SETTINGS enable_analyzer=1                         => 1e-45	Float32
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, reinterpretAsFloat64({q:UInt64}) AS w, reinterpretAsFloat64({r:U => nan	inf	-inf	-0
+   SELECT count(), toTypeName(arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(UInt64)})) FROM default => 3	Array(Float64)
+   SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(U => 0
+   SELECT count() FROM default.fl AS t WHERE t.f IN arrayMap(_chdf_v -> reinterpretAsFloat32(_chdf_v), {p:Array(U => 1
+   SELECT quantileExactInclusiveOrNull(reinterpretAsFloat64({p:UInt64}))(t.n) FROM default.fl AS t SETTINGS enabl => 94999.04999999999
+   SELECT quantileExactInclusiveOrNull({p:Float64})(t.n) FROM default.fl AS t SETTINGS enable_analyzer=1          => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpretAsFloat64({p:UInt64}) SETTINGS en => Condition: (k in (10000., +Inf)) | Granules: 0/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > {p:Float64} SETTINGS enable_analyzer=1       => Condition: (k in (9000., +Inf)) | Granules: 2/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_c => Condition: true | Granules: 12/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer => Condition: (k in 1-element set) | Granules: 1/12
+   DROP TABLE default.fl                                                                                          => 
+== 18124
+   DROP TABLE IF EXISTS default.fl                                                                                => 
+   CREATE TABLE default.fl (k Float64, f Float32, n UInt32) ENGINE = MergeTree ORDER BY k                         => 
+   INSERT INTO default.fl SELECT number/10, number/10, number FROM numbers(100000)                                => 
+-- analyzer 0
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, toTypeName(v) SETTINGS enable_analyzer=0                         => 5e-324	Float64
+   SELECT reinterpretAsFloat32({p:UInt32}) AS v, toTypeName(v) SETTINGS enable_analyzer=0                         => 1e-45	Float32
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, reinterpretAsFloat64({q:UInt64}) AS w, reinterpretAsFloat64({r:U => nan	inf	-inf	-0
+   SELECT count(), toTypeName(arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(UInt64)})) FROM default => 3	Array(Float64)
+   SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(U => 0
+   SELECT count() FROM default.fl AS t WHERE t.f IN arrayMap(_chdf_v -> reinterpretAsFloat32(_chdf_v), {p:Array(U => 1
+   SELECT quantileExactInclusiveOrNull(reinterpretAsFloat64({p:UInt64}))(t.n) FROM default.fl AS t SETTINGS enabl => 94999.04999999999
+   SELECT quantileExactInclusiveOrNull({p:Float64})(t.n) FROM default.fl AS t SETTINGS enable_analyzer=0          => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpretAsFloat64({p:UInt64}) SETTINGS en => Parts: 0 | Granules: 0 | Granules: 0/12 | Condition: (k in (10000., +Inf)) | Granules: 0/0
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > {p:Float64} SETTINGS enable_analyzer=0       => │        Parts: 1 | Granules: 2 | │            Condition: (k in (9000., +Inf)) | │            Granules: 2/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_c => Parts: 1 | Granules: 12 | Condition: true | Granules: 12/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer => Parts: 1 | Granules: 1 | Condition: (k in 1-element set) | Granules: 1/12
+-- analyzer 1
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, toTypeName(v) SETTINGS enable_analyzer=1                         => 5e-324	Float64
+   SELECT reinterpretAsFloat32({p:UInt32}) AS v, toTypeName(v) SETTINGS enable_analyzer=1                         => 1e-45	Float32
+   SELECT reinterpretAsFloat64({p:UInt64}) AS v, reinterpretAsFloat64({q:UInt64}) AS w, reinterpretAsFloat64({r:U => nan	inf	-inf	-0
+   SELECT count(), toTypeName(arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(UInt64)})) FROM default => 3	Array(Float64)
+   SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_chdf_v), {p:Array(U => 0
+   SELECT count() FROM default.fl AS t WHERE t.f IN arrayMap(_chdf_v -> reinterpretAsFloat32(_chdf_v), {p:Array(U => 1
+   SELECT quantileExactInclusiveOrNull(reinterpretAsFloat64({p:UInt64}))(t.n) FROM default.fl AS t SETTINGS enabl => 94999.04999999999
+   SELECT quantileExactInclusiveOrNull({p:Float64})(t.n) FROM default.fl AS t SETTINGS enable_analyzer=1          => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpretAsFloat64({p:UInt64}) SETTINGS en => Parts: 0 | Granules: 0 | Granules: 0/12 | Condition: (k in (10000., +Inf)) | Granules: 0/0
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > {p:Float64} SETTINGS enable_analyzer=1       => │        Parts: 1 | Granules: 2 | │            Condition: (k in (9000., +Inf)) | │            Granules: 2/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN arrayMap(_chdf_v -> reinterpretAsFloat64(_c => Parts: 1 | Granules: 12 | Condition: true | Granules: 12/12
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN {p:Array(Float64)} SETTINGS enable_analyzer => Parts: 1 | Granules: 1 | Condition: (k in 1-element set) | Granules: 1/12
+   DROP TABLE default.fl                                                                                          => 

@@ -70,6 +70,22 @@ test("engine: a result is rows of canonical text, with NULL apart from the text 
 // One engine for the file: the embedded engine is one session a process.
 const profiled = new Engine({ ...targetOf(), profile: { aggregate_functions_null_for_empty: "1" } });
 
+test("§14: a pin applies where the server has the setting, and is run without where it has not", () => {
+  const pins = { aggregate_functions_null_for_empty: 0, no_such_setting_anywhere: 1 };
+  const frame = { sql: () => ({ sql: "SELECT sum(number) AS s FROM numbers(0)", params: [], unbound: [] }) };
+  assert.deepEqual(profiled.existing({ aggregate_functions_null_for_empty: 0 }), { aggregate_functions_null_for_empty: 0 });
+  assert.deepEqual(profiled.run(frame, { aggregate_functions_null_for_empty: 0 }), [{ s: "0" }], "a pin the server has is applied");
+  if (profiled.target.url) {
+    // A server may be older than the setting: the statement runs, under everything else that was pinned.
+    assert.deepEqual(profiled.existing(pins), { aggregate_functions_null_for_empty: 0 });
+    assert.deepEqual(profiled.run(frame, pins), [{ s: "0" }]);
+  } else {
+    // The embedded engine is the newest ClickHouse: a name it lacks is a mistake, and would otherwise pin nothing anywhere.
+    assert.throws(() => profiled.existing(pins), /has no setting no_such_setting_anywhere/);
+    assert.throws(() => profiled.run(frame, pins), /has no setting no_such_setting_anywhere/);
+  }
+});
+
 test("§14: a profile is the session's settings, and a query's own SETTINGS clause wins over it", () => {
   const sum = "SELECT sum(number) AS s, getSetting('aggregate_functions_null_for_empty') AS setting FROM numbers(0)";
   assert.deepEqual(profiled.query(sum), [{ s: null, setting: "true" }], "the profile reaches a statement that does not name the setting");

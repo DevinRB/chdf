@@ -25,49 +25,34 @@
       "run": null,
       "cells": {
         "default": {
-          "status": "fail",
-          "passed": 44,
-          "failed": 2,
-          "failing": [
-            "S14 [fixture]: / is true division, whatever the session says about integers",
-            "§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal"
-          ]
+          "status": "pass",
+          "passed": 55,
+          "failed": 0,
+          "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
-          "status": "fail",
-          "passed": 44,
-          "failed": 2,
-          "failing": [
-            "S14 [fixture]: / is true division, whatever the session says about integers",
-            "§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal"
-          ]
+          "status": "pass",
+          "passed": 55,
+          "failed": 0,
+          "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
-          "status": "fail",
-          "passed": 44,
-          "failed": 2,
-          "failing": [
-            "S14 [fixture]: / is true division, whatever the session says about integers",
-            "§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal"
-          ]
+          "status": "pass",
+          "passed": 55,
+          "failed": 0,
+          "failing": []
         },
         "prefer_column_name_to_alias=0": {
-          "status": "fail",
-          "passed": 44,
-          "failed": 2,
-          "failing": [
-            "S14 [fixture]: / is true division, whatever the session says about integers",
-            "§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal"
-          ]
+          "status": "pass",
+          "passed": 55,
+          "failed": 0,
+          "failing": []
         },
         "prefer_column_name_to_alias=1": {
-          "status": "fail",
-          "passed": 44,
-          "failed": 2,
-          "failing": [
-            "S14 [fixture]: / is true division, whatever the session says about integers",
-            "§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal"
-          ]
+          "status": "pass",
+          "passed": 55,
+          "failed": 0,
+          "failing": []
         },
         "sql_compatible_division_for_integers=0": {
           "status": "absent",
@@ -94,43 +79,43 @@
       "cells": {
         "default": {
           "status": "pass",
-          "passed": 46,
+          "passed": 55,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
           "status": "pass",
-          "passed": 46,
+          "passed": 55,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
           "status": "pass",
-          "passed": 46,
+          "passed": 55,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=0": {
           "status": "pass",
-          "passed": 46,
+          "passed": 55,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=1": {
           "status": "pass",
-          "passed": 46,
+          "passed": 55,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=0": {
           "status": "pass",
-          "passed": 46,
+          "passed": 55,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=1": {
           "status": "pass",
-          "passed": 46,
+          "passed": 55,
           "failed": 0,
           "failing": []
         }

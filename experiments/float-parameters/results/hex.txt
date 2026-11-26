@@ -1,0 +1,54 @@
+== 18123
+   DROP TABLE IF EXISTS default.fl                                                                                                    => 
+   CREATE TABLE default.fl (k Float64, f Float32, n UInt32) ENGINE = MergeTree ORDER BY k                                             => 
+   INSERT INTO default.fl SELECT number/10, number/10, number FROM numbers(100000)                                                    => 
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v, toTypeName(v), isConstant(reinterpret(unhex({p:String}), 'Float64')) SETTIN => 5e-324	Float64	1
+   SELECT reinterpret(unhex({p:String}), 'Float32') AS v, toTypeName(v) SETTINGS enable_analyzer=0                                    => 1e-45	Float32
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=0                                                   => nan
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=0                                                   => -0
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=0                                                   => 0
+   SELECT quantileExactInclusiveOrNull(reinterpret(unhex({p:String}), 'Float64'))(t.n) FROM default.fl AS t SETTINGS enable_analyzer= => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyz => Condition: (k in (9000., +Inf)) | Granules: 2/12
+   SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyzer=0               => 9999
+   SELECT count() FROM default.fl AS t WHERE t.f = reinterpret(unhex({p:String}), 'Float32') SETTINGS enable_analyzer=0               => 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({q:String}), 'Float => 2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({ => Condition: (k in 2-element set) | Granules: 2/12
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v, toTypeName(v), isConstant(reinterpret(unhex({p:String}), 'Float64')) SETTIN => 5e-324	Float64	1
+   SELECT reinterpret(unhex({p:String}), 'Float32') AS v, toTypeName(v) SETTINGS enable_analyzer=1                                    => 1e-45	Float32
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=1                                                   => nan
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=1                                                   => -0
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=1                                                   => 0
+   SELECT quantileExactInclusiveOrNull(reinterpret(unhex({p:String}), 'Float64'))(t.n) FROM default.fl AS t SETTINGS enable_analyzer= => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyz => Condition: (k in (9000., +Inf)) | Granules: 2/12
+   SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyzer=1               => 9999
+   SELECT count() FROM default.fl AS t WHERE t.f = reinterpret(unhex({p:String}), 'Float32') SETTINGS enable_analyzer=1               => 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({q:String}), 'Float => 2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({ => Condition: (k in 2-element set) | Granules: 2/12
+   DROP TABLE default.fl                                                                                                              => 
+== 18124
+   DROP TABLE IF EXISTS default.fl                                                                                                    => 
+   CREATE TABLE default.fl (k Float64, f Float32, n UInt32) ENGINE = MergeTree ORDER BY k                                             => 
+   INSERT INTO default.fl SELECT number/10, number/10, number FROM numbers(100000)                                                    => 
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v, toTypeName(v), isConstant(reinterpret(unhex({p:String}), 'Float64')) SETTIN => 5e-324	Float64	1
+   SELECT reinterpret(unhex({p:String}), 'Float32') AS v, toTypeName(v) SETTINGS enable_analyzer=0                                    => 1e-45	Float32
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=0                                                   => nan
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=0                                                   => -0
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=0                                                   => 0
+   SELECT quantileExactInclusiveOrNull(reinterpret(unhex({p:String}), 'Float64'))(t.n) FROM default.fl AS t SETTINGS enable_analyzer= => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyz => │            Condition: (k in (9000., +Inf)) | │            Granules: 2/12
+   SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyzer=0               => 9999
+   SELECT count() FROM default.fl AS t WHERE t.f = reinterpret(unhex({p:String}), 'Float32') SETTINGS enable_analyzer=0               => 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({q:String}), 'Float => 2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({ => Condition: (k in 2-element set) | Granules: 2/12
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v, toTypeName(v), isConstant(reinterpret(unhex({p:String}), 'Float64')) SETTIN => 5e-324	Float64	1
+   SELECT reinterpret(unhex({p:String}), 'Float32') AS v, toTypeName(v) SETTINGS enable_analyzer=1                                    => 1e-45	Float32
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=1                                                   => nan
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=1                                                   => -0
+   SELECT reinterpret(unhex({p:String}), 'Float64') AS v SETTINGS enable_analyzer=1                                                   => 0
+   SELECT quantileExactInclusiveOrNull(reinterpret(unhex({p:String}), 'Float64'))(t.n) FROM default.fl AS t SETTINGS enable_analyzer= => 94999.04999999999
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyz => │            Condition: (k in (9000., +Inf)) | │            Granules: 2/12
+   SELECT count() FROM default.fl AS t WHERE t.k > reinterpret(unhex({p:String}), 'Float64') SETTINGS enable_analyzer=1               => 9999
+   SELECT count() FROM default.fl AS t WHERE t.f = reinterpret(unhex({p:String}), 'Float32') SETTINGS enable_analyzer=1               => 1
+   SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({q:String}), 'Float => 2
+   EXPLAIN indexes=1 SELECT count() FROM default.fl AS t WHERE t.k IN (reinterpret(unhex({p:String}), 'Float64'), reinterpret(unhex({ => Condition: (k in 2-element set) | Granules: 2/12
+   DROP TABLE default.fl                                                                                                              => 
