@@ -146,7 +146,7 @@ One package, `chdf`, with one entry point per row (decision 0003). An entry poin
 | :-- | :-- | :-- | :-- |
 | Core | `chdf` | Builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, fallback codec. No dependencies. | 30 KB ceiling **[HYP M1]**. Measured at M0 (decision 0010): 22.3 KB with 96 of its 238 members built. The `size` gate holds the current figure, which is in `BUDGETS.md` |
 | Core | `chdf/guide` | `guide()`, and the data files it is rendered from (§14). Imports nothing from `chdf`, and `chdf` imports nothing from it: the core carries each code's fix and no other part of those files (decision 0022). | 8.7 kB measured (decision 0022). The `size` gate holds the current figure, which is in `BUDGETS.md` |
-| Core | `chdf/arrow` | ArrowStream framing, Flechette decode, lazy LZ4/ZSTD plug-ins. Flechette's reader alone is 9.5 kB. | 9.8 kB measured for the reader and the framing check, plug-ins not counted (decision 0011) |
+| Core | `chdf/arrow` | The ArrowStream framing check (§9.4), Flechette decode, strings decoded per batch (§9.3), lazy LZ4/ZSTD plug-ins. | Not set: it is set from measurement when M1C builds the entry point. Its parts, measured apart (E2; decisions 0011 and 0029): Flechette's reader 9.45 kB, the framing check 0.46 kB, strings per batch 0.45 kB. The LZ4 and ZSTD plug-ins were not built or counted |
 | Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | 2–4 KB **[HYP]** |
 | Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
 | Next | `chdf/console` | Custom element, safe evaluator, grid, and filter controls drawn from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
@@ -724,6 +724,7 @@ One batched metadata request at `connect()`, cached per endpoint and identity, r
 | :-- | :-- | :-- |
 | Framed responses | `framing_output_format` exists and is changeable | Tag scanning and polling |
 | Exception tag | Tag header present and readable | Structural detection (§9.4) |
+| Row count of a buffered result | Summary header present and readable | The count is not compared (§9.4 rule 7) |
 | Uncompressed Arrow over HTTP compression | Both settings changeable | Server default compression plus a lazy codec plug-in |
 | Dictionary-encoded `LowCardinality` | Setting changeable | Plain strings |
 | Overflow modes set to `throw` | Each changeable | `meta.complete = "unknown"` where a limit could bind |
@@ -733,6 +734,8 @@ One batched metadata request at `connect()`, cached per endpoint and identity, r
 | Null-safe join equality | Server support | `E-CAPABILITY` for `nullsEqual` |
 
 `chdf.doctor()` prints this table for the current connection, with the reason for each fallback and the profile statements that would close each gap. Overflow modes are reported one by one, not as a single flag.
+
+Two server settings change what a failed response looks like (E3) and have no row, because nothing chdf does depends on their value (decision 0029). `http_write_exception_in_output_format` changes JSON output only, and no result travels as JSON (§9.3). `send_progress_in_http_headers` makes a buffered failure an HTTP 200 that carries the exception-code header, and §9.4 reads that header on every status, whatever the setting.
 
 ### 9.2 Requests
 
@@ -748,33 +751,46 @@ One batched metadata request at `connect()`, cached per endpoint and identity, r
 
 **Arrow** is the default for data: `FORMAT ArrowStream`. Preferred settings, when changeable, are no Arrow-level compression with HTTP compression on, and dictionary output for `LowCardinality`. Otherwise chdf accepts the server defaults and loads a decompression plug-in.
 
-**Fallback codec (JSON vs. RowBinary).** `JSONCompactEachRowWithNamesAndTypes` serves metadata requests and data when `chdf/arrow` is not loaded, unless M0 confirms `RowBinaryWithNamesAndTypes` fits a smaller budget and eliminates the JSON data projection **[OPEN O-2]**.
+The Arrow library is Flechette (decision 0029): its reader is a fifth the size of apache-arrow's and reads values out two to three times faster (E2). Around it `chdf/arrow` does two things the library does not. It checks the stream's framing itself (§9.4 rule 6). And it decodes strings per batch: when a string column is read, the strings of a batch are decoded by one decoder call and sliced, not by one call per string, which in Chromium makes reading every value out 2.4 to 2.9 times faster (E2).
 
-**The transport projection** is the last compiler stage (§10). It is the only place SQL may differ by codec, and `sql()` returns both `sql` (semantic) and `wireSql` (as sent). Under JSON it is driven by a complete type table:
+**The fallback codec is RowBinary** (decision 0029, which closed O-2). `RowBinaryWithNamesAndTypes` serves metadata requests, and data when `chdf/arrow` is not loaded. Its decoder is in the core. JSON is not a result codec of chdf. Measured (E2, decision 0011): RowBinary carries every type of the table below exactly with no cast, where JSON needs a cast to keep 64-bit integers and decimals exact; reading every value of $10^6$ mixed-type rows takes two fifths of JSON's time and a seventh of its peak memory in Node, from a payload half the size; and the decoder is 1.5 kB gzip. Under JSON a server setting can also turn a failure into a row that reads as data (E3). A result in the fallback codec is sent buffered and does not stream (§9.4 rule 7).
 
-| Type | Arrow | RowBinary | JSON |
-| :-- | :-- | :-- | :-- |
-| integers up to 32 bits | native | native | number |
-| floats | native | native | number; non-finite values preserved, never turned into null |
-| `Int64`, `UInt64`, wider integers | native where Arrow has the type | native | text, never a cast to `Float64` |
-| `Decimal` | native | native, as a scaled integer | text at full scale |
-| `DateTime64` | native | native, as ticks | integer ticks as text, never `formatDateTime`, whose fractional digits depend on session settings |
-| opaque types | cast to a documented text form | same | same |
+**The transport projection** is the last compiler stage (§10). It is the only place SQL may differ by codec, and `sql()` returns both `sql` (semantic) and `wireSql` (as sent). With JSON gone, the casts it made to keep exact types exact are gone too. What stays is the stage, for opaque types: they are cast to a documented text form under every codec. Under RowBinary every other type travels as itself, so for a plan with no opaque column `wireSql` is `sql`.
 
-`row_binary` is in `Codec` so that M0 can measure it against JSON. M0 did (decision 0011): on ClickHouse 26.11 every type in the RowBinary column arrives exact with no cast, through a decoder of 1.5 kB gzip. Until O-2 is decided it is outside L4's matrix.
+| Type | Arrow | RowBinary |
+| :-- | :-- | :-- |
+| integers up to 32 bits | native | native |
+| floats | native | native |
+| `Int64`, `UInt64`, wider integers | native where Arrow has the type | native |
+| `Decimal` | native | native, as a scaled integer |
+| `DateTime64` | native | native, as ticks |
+| opaque types | cast to a documented text form | same |
+
+Confirmed on ClickHouse 26.11 (E2, decision 0011): every type in the RowBinary column arrives exact with no cast, 41 types checked against the engine. `row_binary` is inside L4's matrix: the differential suite (§14) holds it to the Arrow codecs, cell for cell. `json_compact` is still a member of `Codec` and names no result codec: no transport asks for a result in it and L4's matrix does not include it. The member stays only until the compiler stops reporting it (decision 0029).
 
 ### 9.4 Failure detection
 
-In order:
-1. **HTTP status $\ge 400$.** Parse the exception body. Take the code from the header if readable, else from the body text.
-2. **Framed mode.** An `exception` packet ends the stream.
-3. **Tag mode.** Scan the stream for the exception block and verify its length line. The tag comes from the header; when headers are unreadable, match the block's structure.
-4. **Structural.** A stream that does not end as its format requires is `E-STREAM-TRUNCATED`. For Arrow this relies on the end-of-stream marker **[OPEN O-10]**.
-5. **Small terminals** (`scalar`, small `head`, metadata) set `wait_end_of_query=1`, so failures arrive as real HTTP errors.
+A response is a result only when no rule below fails it. In order (decision 0029):
 
-The suite injects failures at chosen stream positions on every tier and requires each one to be detected (§14).
+1. **A rejected read is a truncated stream.** If reading the body rejects, the response has failed, whatever bytes arrived: the connection was closed or reset, the chunked body was not terminated, or decompression failed. The result is `E-STREAM-TRUNCATED`, unless the bytes that did arrive carry the server's exception and rule 3, 4 or 5 names it, and then it is `E-SERVER`.
+2. **An idle timeout.** If no byte of the body arrives for 30 seconds, the read fails with `E-STREAM-TRUNCATED` and the request is aborted. The clock starts when the response's headers have arrived and starts again at every chunk; the time before the headers is the query's running time, which the budget and the caller's signal bound, not this rule. 30 seconds is the default, and `idleTimeout` in the connection's options sets it per connection.
+3. **The status and the exception-code header.** A status $\ge 400$ is the server's failure, and so is an exception-code header on any status, HTTP 200 included: `E-SERVER`. The code comes from the header if readable, else from the exception text in the body. The body is not assumed to begin with that text: under HTTP compression an error body can be compressed rows followed by the bare exception text.
+4. **Framed tier.** An `exception` packet is the server's failure. A stream that succeeds ends with its final `progress` packet, and the row count in that packet equals the rows received. A stream that ends without that packet, or with another count, is `E-STREAM-TRUNCATED`.
+5. **Tag mode.** Scan the stream for the exception block and verify its length line. The tag comes from the header; when headers are unreadable, match the block's structure. A block found is the server's failure, with its message and code.
+6. **Structural.** A stream that does not end as its format requires is `E-STREAM-TRUNCATED`. For Arrow, chdf walks the IPC messages of the stream itself and requires the end-of-stream marker at a message boundary, as the last bytes of the payload. Neither Arrow library checks the marker, and both return fewer rows with no error when a stream is cut between two messages (E2). RowBinary has no end marker: a cut inside a row fails here, and a cut between two rows does not, which is what rule 7 is for.
+7. **Buffered responses, and the row count of the fallback codec.** Small terminals (`scalar`, small `head`, metadata) and every result in the fallback codec set `wait_end_of_query=1`, a URL parameter that a `readonly = 1` identity may send. The server then holds the result until the query has ended, so a failed query arrives as a real HTTP error (rule 3), and the summary header carries the result's row count, `result_rows`, which is right only under this buffering. The rows received in the fallback codec must equal it; if they do not, the result is `E-STREAM-TRUNCATED`. Where the summary header cannot be read (§9.1) the count is not compared.
 
-**Measured at M0** (E3, decision 0015), on 26.8 and 26.11. After a failure that follows the first row the server answers HTTP 200 with no exception-code header, appends the exception block, and closes the chunked body without its terminating chunk, so `fetch` rejects the read in Node and in Chromium; an `ArrowStream` is left without its end-of-stream marker. Under framing the last packet is `exception` and the body ends correctly. Under `wait_end_of_query=1` the failure is a real HTTP error. The steps above, as written, do not catch every injected failure (§15): they do not say that a rejected read is a failure, they have no clock for a stream that stalls, and they cannot tell that a row format, which has no end marker, is whole. What they should say is proposed in decision 0015 and is not yet decided.
+**The Arrow marker is necessary and not sufficient** (decision 0029, which closed O-10). Over HTTP a failed query leaves no marker (E3: 86 of 86 failed responses on 26.8 and 26.11), so its absence is a sound sign of failure. Its presence is not proof of success, and rule 6 is never the only evidence that a query succeeded: the embedded engine, writing a file, closed the stream of a failed query with the marker (E2), and a result the server cut short under an overflow mode of `break` can carry it (E3), which is §9.5's business. One case runs the other way. On 26.8 a result cut by `max_execution_time` with overflow mode `break` has no marker although the server reports success; 26.11 writes it. There rule 6 raises `E-STREAM-TRUNCATED` on what the server calls a complete response.
+
+**What streams.** Arrow streams, raw or framed. A result in the fallback codec does not: the server holds all of it before the first byte, and `stream()` yields its batches only after the query has ended. E3 measured about 0.2 s to the response headers for a 73 MB result, against milliseconds when streamed. This is what "restrict streaming" in §15 came to: streaming is restricted to Arrow.
+
+**Not detected: damage in transit.** Integrity in transit is the job of the transport security, not of this procedure. A flipped bit that keeps the framing and the row count passes every rule above (E3, over plain HTTP: 29 to 50 such cells per codec), and so does a whole message removed from or repeated in a streamed Arrow result, which has no row count to compare. HTTP compression is not a checksum: Node verifies gzip's and Chromium does not. TLS was not measured. It is expected to make these faults impossible for anything that does not terminate it; an intermediary that does terminate it is the proxy of E3.
+
+**A known limit of the runtime.** Node's `fetch` (undici 6.29.1, in Node 22.23.5) fails an internal assertion, as an uncaught exception, on a gzip response of 4 to 5 MB that is closed halfway (E3: 6 of 6 cells). No library code can catch it; a process with no handler for uncaught exceptions ends. Chromium rejects the same read.
+
+The suite injects failures at chosen stream positions on every tier and requires each one that the rules cover to be detected (§14). The faults under "Not detected" are in the suite as what they are: accepted.
+
+**Measured at M0** (E3, decision 0015), on 26.8 and 26.11. After a failure that follows the first row the server answers HTTP 200 with no exception-code header, appends the exception block, and closes the chunked body without its terminating chunk, so `fetch` rejects the read in Node and in Chromium; an `ArrowStream` is left without its end-of-stream marker. Under framing the last packet is `exception` and the body ends correctly. Under `wait_end_of_query=1` the failure is a real HTTP error. The steps as they stood before decision 0029 were run against 4 438 injected failures and did not catch them all (§15): they did not say that a rejected read is a failure, they had no clock for a stream that stalls, and they could not tell that a row format, which has no end marker, is whole. Rules 1, 2 and 7 are the answers.
 
 ### 9.5 Completeness (L6)
 
@@ -802,7 +818,7 @@ An `AbortSignal` aborts the request. Server-side cancellation then depends on th
 ### 9.7 Scheduling and threads
 
 - A connection runs at most 4 queries at once **[HYP]**, de-duplicates in-flight requests with the same cache key (§11.2), and supports named latest-wins slots.
-- Thread placement is chosen by codec, not payload size. Uncompressed Arrow is framed and decoded on the calling thread, since decoding is view creation: $10^6$ rows of 16 columns open in 4 to 11 ms (decision 0011). Reading every string out as a JS string is separate work, and costs about the same under every codec. Decompression and large JSON parsing run in a worker.
+- Thread placement is chosen by codec, not payload size. Uncompressed Arrow is framed and decoded on the calling thread, since decoding is view creation: $10^6$ rows of 16 columns open in 4 to 11 ms (decision 0011). Reading every string out as a JS string is separate work, and costs about the same under every codec. Decompression runs in a worker. A RowBinary result is decoded in one pass over its rows; whether a large one is decoded in a worker, as large JSON parsing was to be, is not decided.
 - A result buffer has one owner. Tables on one thread share buffers read-only. Crossing a thread moves them and never copies: `table.detach()` hands the buffers to the caller and invalidates the table, after which any use is `E-DETACHED`.
 
 ---
@@ -1011,8 +1027,8 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | :-- | :-- |
 | Frozen own-property namespaces complete without side effects in three runtimes at realistic catalog sizes, with `frame.c` reused across schema-preserving verbs. **Measured, and true within two limits of the consoles** (E1, decision 0013): at 50, 400 and 1 600 columns and at 300 and 3 000 tables, the completers of Node's REPL, of Chrome DevTools (its protocol calls, against Chromium 158 and Node 22) and of Firefox 161 list the names in a median of at most 26 ms a question, and no getter, trap or request runs and nothing is built or changed. Firefox offers at most 1 500 names until a prefix is typed, and no console offers a name that is an integer. A person typing in either browser's console window was not observed, and `db` was built in the experiment, as §4.1 describes it, because the library has no catalog yet | Scoped catalogs, or pure getters (O-1). **Neither is needed.** Getters complete the same and cost more; a Proxy is completed by no console. What an eager catalog costs is by the column: 0.3 to 0.6 µs and about 220 B each (§4.1) |
 | Arrow decodes at least $3\times$ faster than JSON on a stated device and dataset. **Measured (decision 0011):** to open the columns, 200 to 500 times faster. To read every value out as a JS value, 3.5 to 4.4 times in Node and 1.6 to 2.3 times in Chromium with Flechette as shipped; 3.7 to 6.5 times in both when strings are decoded per batch. RowBinary reads values out within 1.6 times of Arrow, in either direction | Arrow becomes optional; RowBinary becomes the default |
-| A `RowBinaryWithNamesAndTypes` decoder fits $< 4$ KB gzipped and removes the JSON data transport projection (O-2). **Measured (decision 0011):** true. 1.5 kB, and no cast for any type in §9.3's table | Keep JSON plus the transport projection |
-| Every injected mid-stream failure is detected on every tier. **Measured, and false as §9.4 is written** (E3, decision 0015): on 26.8 and 26.11, read with `fetch` in Node and in Chromium, of 4 438 injected failures the steps of §9.4 caught 2 845, `fetch` rejecting the read caught 594 more, 232 damaged nothing, 270 stalled without end, 6 ended the Node process inside `fetch`, and 491 were accepted as a complete result. A failure the server reports was caught in every tier and codec except JSON under `http_write_exception_in_output_format = 1`. What was accepted: a RowBinary or JSON response that an intermediary cut on a row boundary and ended correctly (never Arrow, which has its marker), a piece missing or repeated on a boundary, and a flipped bit | Buffer small results; restrict streaming. Small results are buffered already (§9.4 step 5) and there every server failure was a real HTTP error. A row count closes 254 of the 491, and buffered and framed responses carry one; plain streaming does not. How far to restrict streaming is proposed in decision 0015 and waits for the owner |
+| A `RowBinaryWithNamesAndTypes` decoder fits $< 4$ KB gzipped and removes the JSON data transport projection (O-2). **Measured (decision 0011):** true. 1.5 kB, and no cast for any type in §9.3's table. **Taken** (decision 0029): RowBinary is the fallback codec, and JSON is not a result codec | Keep JSON plus the transport projection. **Not needed** |
+| Every injected mid-stream failure is detected on every tier. **Measured, and false as §9.4 is written** (E3, decision 0015): on 26.8 and 26.11, read with `fetch` in Node and in Chromium, of 4 438 injected failures the steps of §9.4 caught 2 845, `fetch` rejecting the read caught 594 more, 232 damaged nothing, 270 stalled without end, 6 ended the Node process inside `fetch`, and 491 were accepted as a complete result. A failure the server reports was caught in every tier and codec except JSON under `http_write_exception_in_output_format = 1`. What was accepted: a RowBinary or JSON response that an intermediary cut on a row boundary and ended correctly (never Arrow, which has its marker), a piece missing or repeated on a boundary, and a flipped bit. **§9.4 has been rewritten** by decision 0029: a rejected read and a stalled stream are failures, a framed stream must end in its `progress` packet with the right row count, and the fallback codec is sent buffered with its row count checked. A flipped bit that keeps the framing and the count is still not detected, and §9.4 says so | Buffer small results; restrict streaming. Small results are buffered already (§9.4 step 5) and there every server failure was a real HTTP error. A row count closes 254 of the 491, and buffered and framed responses carry one; plain streaming does not. **Taken** (decision 0029): streaming is restricted to Arrow |
 | The settings each `readonly` level can change match §9.1 on Cloud and self-managed | Revise the probe table |
 | A row-limited subquery stops reading at its limit, with no settings privilege. **Measured (E5, decision 0016):** true on 26.8 and 26.11 for a read with no criterion: a bound of 10 million read 10.04 to 10.24 million of 20 million rows, under every `readonly` level and settings constraint tried. Not true of rows read when a criterion or an order is inside the bound | Bound discovery with `max_rows_to_read` where changeable; elsewhere it needs `scan: "full"` |
 | `system.constraints` exists on the baseline. **Measured (E6, decision 0017):** true on 26.8, as on 26.11, and on both it is behind a grant of its own: an identity with only `SELECT` on its table is refused (error 497). The table definition carries the constraints on both | Read constraints from the table definition, or drop declared ranges (O-21) |
@@ -1042,7 +1058,6 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | | Question | Decide at |
 | :-- | :-- | :-- |
 | O-1 | Does reusing frozen `frame.c` across schema-preserving verbs keep eager allocation fast enough on 400-column tables, or do schema-changing verbs still need pure getters? E1 measured it and decision 0013 proposes the answer: reuse is enough, and getters are slower than what they would replace. It waits for a person to close it. | M0 |
-| O-2 | Fallback codec: JSON with the transport projection, or `RowBinaryWithNamesAndTypes`? | M0 |
 | O-3 | Alias hygiene. Working answer: internal names in every stage, user names only in the final projection. Confirm on every analyzer in the matrix. | M1 |
 | O-4 | Do parameterized views accept definer security on target versions? | M4 |
 | O-5 | Exact quantiles of `Decimal` columns. | M1 |
@@ -1050,7 +1065,6 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | O-7 | Which deployments accept bearer tokens. | M0 |
 | O-8 | The `fn` namespace: a generated static list, or built at connect? A static list also lets `fn.<name>` type-check under `noUncheckedIndexedAccess`, which an index signature does not. | M1 |
 | O-9 | When framing's base64 cost is worth paying. | M0 |
-| O-10 | Is the Arrow end-of-stream marker reliable enough that its absence signals failure? | M0 |
 | O-11 | Can a time window that excludes later same-timestamp rows be expressed without switching to a `rows:` frame? | M2 |
 | O-14 | Rounding modes beyond half-away and truncation need a remainder-aware division. Specify them or drop them. | M1 |
 | O-15 | Storage for decimals wider than 64 bits: limb arrays or boxed `bigint`. Storage for `UUID`, `IPv6` and `FixedString`, which are fixed-width binary on the wire. | M0 |
@@ -1078,6 +1092,8 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 - *Count-free public options, 2026-11-25 (v0.4).* `distinctValues()` and `values(col, { counts: false })` list values without frequency disclosure (§4.4, §12.2).
 - *Static hint narrowing on `withRoles`, 2026-11-25 (v0.4).* Inline string `values` declared on `TStr` columns via `withRoles` narrow `TStr<Hint>` statically (§4.3).
 - *Guard mode names, 2026-11-25 (v0.5).* `"auto"`, `"preflight"` and `"server"`, as the v0.4 contracts and tests already had them (§11.1).
+- *O-2, 2026-11-26 (decision 0029).* The fallback codec is `RowBinaryWithNamesAndTypes`. JSON is not a result codec (§9.3).
+- *O-10, 2026-11-26 (decision 0029).* The Arrow end-of-stream marker is necessary and not sufficient. chdf checks it by walking the stream's framing; its absence is a failure, and its presence proves nothing (§9.4).
 
 **Adopted with the baseline.** Proposed in v0.5 and adopted by decision 0001. The review gives the reason for each (`docs/history/v0.4-review.md` §6). Any of them can be reopened by an issue and a new decision record.
 - *P-1, positioning.* §1 leads with five commitments. "Pandas-inspired" describes the vocabulary and lives in §5 and §7.
@@ -1121,6 +1137,9 @@ A flat list, to read before trusting a result.
 - A credential in a browser is public. chdf narrows what it can do only through what the server enforces (§12).
 - The `direct` transport and every terminal are M1C work. Until then `sql()` compiles and any ClickHouse client runs the result.
 - A cross-origin page may not see response headers, and then progress and some failure detail degrade (§9).
+- A result in the fallback codec does not stream: the server holds it until the query has ended (§9.4).
+- Damage in transit that keeps a response's framing and its row count is not detected by chdf. That is the transport security's job (§9.4).
+- Node's `fetch` can end the process on one kind of broken compressed response, where no library code can catch it (§9.4).
 - The local subset (`chdf/local`) is intentionally small (no windows, resamples or ASOF joins offline), and there are no writes.
 - Whatever §16 still lists as open.
 

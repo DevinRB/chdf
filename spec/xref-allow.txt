@@ -21,6 +21,7 @@ framing_output_format
 http_write_exception_in_output_format
 join_use_nulls
 log_comment
+max_execution_time
 max_rows_to_read
 merge_asof
 predefined_query_handler
@@ -28,6 +29,8 @@ prefer_column_name_to_alias
 quantileExactInclusive
 query_id
 read_overflow_mode
+result_rows
+send_progress_in_http_headers
 sql_compatible_division_for_integers
 toUInt8
 uniqExact

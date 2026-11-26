@@ -772,6 +772,9 @@ async function guardModes() {
   const mode: GuardMode = "auto";
   await trades.head(10, { budget: { maxScanRows: 1_000_000, guardMode: mode } });
   await connect({ url: "https://ch.example", budget: { guardMode: "preflight" } });
+  // The idle timeout of §9.4 is a fixed length, per connection.
+  await connect({ url: "https://ch.example", idleTimeout: "30s" });
+  await connect({ url: "https://ch.example", idleTimeout: [2, "minute"] });
   // @ts-expect-error invalid guardMode
   await trades.head(10, { budget: { guardMode: "never" } });
 }
