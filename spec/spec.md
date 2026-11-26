@@ -125,7 +125,7 @@ The same plan therefore compiles the same wherever it is loaded, which is what I
 
 **`planHash`** is a Merkle hash. Each node's hash is computed from its own canonical fields and its children's hashes, when it is first asked for, and is then kept with the node in memory for as long as the node lives (decision 0009). Three things follow:
 - Adding a verb costs one hash, not a re-serialisation of the chain.
-- Equal subplans are recognised by hash, so a subplan used twice is typed once and emitted once.
+- Equal subplans are recognised by hash, so a subplan used twice is typed once and emitted once. That saves typing and SQL text, not work. Measured on 26.3 and 26.11 (experiment E9, decision 0019): the server runs a subplan once for each place it is used, whether it is written as a `WITH` name or repeated, so a self-join of a subplan reads its tables twice. Only a CTE marked `MATERIALIZED`, under a server setting that is experimental and off by default, runs once, and chdf does not rely on it.
 - Derived schemas, roles and SQL fragments are memoised per node.
 
 The hash is computed locally, never read from a received plan, and is not a cache key by itself (§11.2). Four properties are fixed here, because `sql()` returns it and two implementations must agree:
@@ -1015,7 +1015,7 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | A synchronous 128-bit hash of canonical node bytes adds no measurable cost to building a chain. **Measured, and false as worded** (E7, decision 0009): the function is not the cost, but a node's canonical bytes are, at about 5 µs a node against 2 to 4 µs for the verb | Hash lazily at `sql()`, and keep structural comparison for subplans. **Taken:** hashes are computed when first asked for and kept per node (§3.1) |
 | Sharing unchanged column expressions between frames keeps a schema-changing verb on a 400-column table to one namespace allocation (§5.1) | Pure getters (O-1) |
 | The server rejects an unset substitution on every seal target, and folds a constant presence flag before index analysis (O-23). **Measured (E8, decision 0018):** true on 26.3 and 26.11 for `direct`, `views` and `handlers`: 4 of 980 marks, flagged and specialised alike, and error 456 for an unset substitution. `endpoints` was not measured | One sealed variant per combination of optional parameters, up to a stated bound |
-| A subplan emitted once is executed once by the server | Recognising equal subplans saves typing and SQL text, not work, and §3.1 says so |
+| A subplan emitted once is executed once by the server. **Measured, and false** (E9, decision 0019): on 26.3 and 26.11 a CTE used twice reads 16 million rows of an 8-million-row table, as the same text written twice does | Recognising equal subplans saves typing and SQL text, not work, and §3.1 says so. **Taken** |
 
 **M1 — Core semantics.**
 - *M1A (Fluent AST & Kernel):* The typed builder surface (`Frame` verbs and expression types), types, S-rules (including S25/S26 and `inRange` expressions/placeholders), compiler, alias hygiene (O-3), `tableRef`, the offline `catalog` with `attach` and `frame(plan)`, the kernel check, the ledger with `expect`, `annotate` and `as` nodes, uniqueness evidence (§8.4), the law file, and the semantics, differential, type, determinism and plan-compile negative suites. Declared domains, `withRoles` static hint narrowing, `info()`, `distinctValues`, `valueCounts`. The normative data files (§14).
