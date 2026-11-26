@@ -51,24 +51,25 @@ test("L8 [fixture]: every value is a parameter and every identifier is quoted", 
   assert.equal(code(() => t.opaque("String) --")), "E-TYPE");
 });
 
-test("L8 [fixture]: a float is bound as the hex of its bytes, so no server has to read float text (decisions/0014)", () => {
+test("L8 [fixture]: a float is bound in a slot of its own type and travels as its canonical text (decisions/0023)", () => {
   const floats = tableRef("x", "y", { d: t.Nullable(t.Float64), s: t.LowCardinality(t.Float32) });
   const q = floats
     .filter((r) => [r.d.eq(1.5), r.s.eq(1.5), r.d.eq(NaN), r.d.eq(-0), r.d.eq(5e-324), r.d.eq(-Infinity), r.s.eq(16777217), r.d.isIn(param("ds")), r.s.isIn(param("ss")), r.d.isIn(param("none"))])
     .bind({ ds: [1, 2, 0.1], ss: [0.1, 3.4028234663852886e38], none: [] })
     .agg((r) => ({ p: r.d.quantile(0.95) }))
     .sql();
-  // The slot is a String wherever the value is a float, and only there. The type the value has is beside it, classified (L8).
+  // The slot has the type the parameter reports, for a literal, a list and the level of a quantile alike (L8).
   assert.equal(
     q.sql,
-    "SELECT quantileExactInclusiveOrNull(reinterpret(unhex({_chdf_p7:String}), 'Float64'))(_chdf_0.`d`) AS `p` FROM `x`.`y` AS _chdf_0 WHERE " +
+    "SELECT quantileExactInclusiveOrNull({_chdf_p7:Float64})(_chdf_0.`d`) AS `p` FROM `x`.`y` AS _chdf_0 WHERE " +
       [
-        ...(["d", "s", "d", "d", "d", "d", "s"] as const).map((column, n) => `(_chdf_0.\`${column}\` = reinterpret(unhex({_chdf_p${n}:String}), 'Float${column === "d" ? 64 : 32}'))`),
-        "(_chdf_0.`d` IN reinterpret(unhex({ds:String}), 'Array(Float64)'))",
-        "(_chdf_0.`s` IN reinterpret(unhex({ss:String}), 'Array(Float32)'))",
-        "(_chdf_0.`d` IN reinterpret(unhex({none:String}), 'Array(Float64)'))",
+        ...(["d", "s", "d", "d", "d", "d", "s"] as const).map((column, n) => `(_chdf_0.\`${column}\` = {_chdf_p${n}:Float${column === "d" ? 64 : 32}})`),
+        "(_chdf_0.`d` IN {ds:Array(Float64)})",
+        "(_chdf_0.`s` IN {ss:Array(Float32)})",
+        "(_chdf_0.`d` IN {none:Array(Float64)})",
       ].join(" AND "),
   );
+  assert.ok(!/reinterpret|unhex/.test(q.sql), "no float goes as bytes: the baseline reads float text exactly (decisions/0023)");
   // What a compiled query says of a parameter is unchanged: its type, and its value in canonical text (§3.1).
   assert.deepEqual(q.params.map((p) => [p.name, p.type, p.value]), [
     ["_chdf_p0", "Float64", "1.5"],
@@ -83,23 +84,25 @@ test("L8 [fixture]: a float is bound as the hex of its bytes, so no server has t
     ["ss", "Array(Float32)", ["0.1", "3.4028235e+38"]],
     ["none", "Array(Float64)", []],
   ]);
-  // On the wire: the eight bytes of a Float64 or the four of a Float32, least significant first, and a list is its items end to end.
+  // On the wire: the canonical text itself, the shortest that reads back as the same float, and a list is one text.
+  // The supported servers read each of these exactly, `NaN`, `-Infinity` and `-0` included (test/engine.test.ts).
   assert.deepEqual(wireParams(q), {
-    _chdf_p0: "000000000000f83f",
-    _chdf_p1: "0000c03f",
-    _chdf_p2: "000000000000f87f",
-    _chdf_p3: "0000000000000080",
-    _chdf_p4: "0100000000000000",
-    _chdf_p5: "000000000000f0ff",
-    _chdf_p6: "0000804b",
-    ds: "000000000000f03f00000000000000409a9999999999b93f",
-    ss: "cdcccc3dffff7f7f",
-    none: "",
-    _chdf_p7: "666666666666ee3f",
+    _chdf_p0: "1.5",
+    _chdf_p1: "1.5",
+    _chdf_p2: "NaN",
+    _chdf_p3: "-0",
+    _chdf_p4: "5e-324",
+    _chdf_p5: "-Infinity",
+    _chdf_p6: "16777216",
+    ds: "[1,2,0.1]",
+    ss: "[0.1,3.4028235e+38]",
+    none: "[]",
+    _chdf_p7: "0.95",
   });
-  // A list of floats has no place for NULL, and `bind` has already refused one (S26). The wire does not send one as something else.
+  // A list of floats has no place for NULL, and a bound one has already been refused (S26). The wire does not send one as something else.
+  assert.equal(code(() => floats.filter((r) => r.d.isIn(param("ds"))).bind({ ds: [1, null] as never }).sql()), "E-TYPE");
   assert.equal(code(() => wireParams({ params: [{ name: "ds", type: "Array(Float64)", value: ["1", null] }] } as never)), "E-CAPABILITY");
-  // Every other number still travels as its canonical text.
+  // Every other number travels the same way.
   const ints = tableRef("x", "z", { n: t.UInt64, m: t.Decimal(18, 4) });
   const plain = ints.filter((r) => [r.n.isIn(param("ns")), r.m.eq("1.5")]).bind({ ns: [1n, 18446744073709551615n] }).sql();
   assert.match(plain.sql, /IN \{ns:Array\(UInt64\)\}\) AND \(_chdf_0\.`m` = \{_chdf_p0:Decimal\(18, 4\)\}\)$/);
@@ -167,7 +170,7 @@ test("S14 [fixture]: neg, abs, widen and pow lower to one function each, and wha
   const q = wide.select((r) => ({ a: r.i.neg().abs(), b: r.i.widen(), c: r.f.widen(), d: r.i.pow(2), e: r.u.pow(r.i) })).sql();
   assert.equal(
     q.sql,
-    "SELECT abs(negate(_chdf_0.`i`)) AS `a`, toInt16(_chdf_0.`i`) AS `b`, toFloat64(_chdf_0.`f`) AS `c`, pow(_chdf_0.`i`, reinterpret(unhex({_chdf_p0:String}), 'Float64')) AS `d`, pow(_chdf_0.`u`, _chdf_0.`i`) AS `e` FROM `x`.`y` AS _chdf_0",
+    "SELECT abs(negate(_chdf_0.`i`)) AS `a`, toInt16(_chdf_0.`i`) AS `b`, toFloat64(_chdf_0.`f`) AS `c`, pow(_chdf_0.`i`, {_chdf_p0:Float64}) AS `d`, pow(_chdf_0.`u`, _chdf_0.`i`) AS `e` FROM `x`.`y` AS _chdf_0",
   );
   assert.deepEqual(q.params, [{ name: "_chdf_p0", type: "Float64", value: "2" }]);
   // A signed operand beside an unsigned one of 64 bits or more has no result type: the contracts' `TInvalid`, at run time.

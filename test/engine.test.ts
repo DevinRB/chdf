@@ -233,10 +233,12 @@ test("§3.1 rule 3, L8: canonical text survives the wire, for every type that ta
   assert.deepEqual(db.query("SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS ms", { p: "-0.500" }), [{ ms: "500" }], "if this fails the server has changed, and the refusal can go");
 });
 
-test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a list (decisions/0014)", () => {
-  // The baseline server reads float text inexactly: of floats drawn like these, three in ten arrive one unit in the
-  // last place off, and 5e-324 arrives as 0 (issue #89). So no float goes as text, and this asks the server for the
-  // bits of what it received. The generator is fixed: the same values on every run and every server.
+test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a list (decisions/0023)", () => {
+  // A float travels as its canonical text, in a slot of its own type. That is exact only if the server reads float
+  // text exactly: ClickHouse 26.3 did not (of floats drawn like these, three in ten arrived one unit in the last place
+  // off, and 5e-324 arrived as 0: issue #89, decisions/0014), and the baseline, 26.8, does. This is the pin of that, on
+  // every server chdf supports: it asks the server for the bits of what it received. The generator is fixed: the same
+  // values on every run and every server.
   let seed = 0x9e3779b9;
   const next = (): number => {
     seed = (seed + 0x6d2b79f5) | 0;
@@ -250,7 +252,7 @@ test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a l
   const bits64 = (x: number): bigint => (view.setFloat64(0, x), view.getBigUint64(0));
   const bits32 = (x: number): bigint => (view.setFloat32(0, x), BigInt(view.getUint32(0)));
 
-  // Float64: the edges of the denormals, of the normals and of the range; values the baseline is known to misread
+  // Float64: the edges of the denormals, of the normals and of the range; values ClickHouse 26.3 was measured to misread
   // as text; decimal-looking values at every size; and bit patterns drawn evenly, which is exponents drawn evenly.
   const doubles = new Map<bigint, number>();
   const add64 = (x: number): void => void (Number.isFinite(x) && x !== 0 && doubles.set(bits64(x), x));
