@@ -102,29 +102,29 @@ interface List { readonly l: Type; readonly c?: true }
 interface Tuple { readonly p: readonly Type[] }
 /** The one value `q`, or else what `t` reads. */
 interface Or { readonly q: unknown; readonly t: Type }
-/** A number is a node of that table of `TABLES`: 0 a plan node, 1 an expression, 2 a measure, 3 a law, 4 a scope. */
-type Type = Leaf | Shape | List | Tuple | Or | 0 | 1 | 2 | 3 | 4;
+/** A number is a node of that table of `TABLES`: 0 a plan node, 1 an expression, 2 a measure, 3 a law, 4 a scope. 5 is a server type, in the tables a catalog snapshot is read against (catalog.ts). */
+export type Type = Leaf | Shape | List | Tuple | Or | 0 | 1 | 2 | 3 | 4 | 5;
 
-const shape = (f: Record<string, Type>, o?: Record<string, Type>, z?: (made: never) => void): Shape => ({ f, o, n: Object.keys(f).length, z: z as Leaf | undefined });
+export const shape = (f: Record<string, Type>, o?: Record<string, Type>, z?: (made: never) => void): Shape => ({ f, o, n: Object.keys(f).length, z: z as Leaf | undefined });
 /** Each node's shape, with its own `kind` as a field of it. */
-const nodes = (table: Record<string, Shape>): Record<string, Shape> => {
+export const nodes = (table: Record<string, Shape>): Record<string, Shape> => {
   for (const kind of Object.keys(table)) table[kind] = shape({ kind: among(kind), ...table[kind]!.f }, table[kind]!.o as Record<string, Type>, table[kind]!.z);
   return table;
 };
-const among = (...allowed: readonly unknown[]): Leaf => (value) => (allowed.includes(value) ? value : wrong(value, allowed.join(" or ")));
+export const among = (...allowed: readonly unknown[]): Leaf => (value) => (allowed.includes(value) ? value : wrong(value, allowed.join(" or ")));
 const string: Leaf = (value) => (typeof value === "string" ? value : wrong(value, "text"));
 /** Text that is kept as it is written: a unit, a suffix, a declared value. It has to have a UTF-8 encoding to arrive as itself. */
-const text: Leaf = (value) => (illFormed(string(value) as string) ? refuse("text with no UTF-8 encoding") : value);
+export const text: Leaf = (value) => (illFormed(string(value) as string) ? refuse("text with no UTF-8 encoding") : value);
 // A grammar is asked only about text: what it says of anything else would mean converting it, which runs its code.
 const id: Leaf = (value) => ident(string(value));
-const name: Leaf = (value) => userName(id(value), "A name");
-const integer: Leaf = (value) => (Number.isSafeInteger(value) ? (value as number) + 0 : wrong(value, "a whole number"));
-const natural: Leaf = (value) => ((integer(value) as number) >= 0 ? integer(value) : wrong(value, "a count"));
+export const name: Leaf = (value) => userName(id(value), "A name");
+export const integer: Leaf = (value) => (Number.isSafeInteger(value) ? (value as number) + 0 : wrong(value, "a whole number"));
+export const natural: Leaf = (value) => ((integer(value) as number) >= 0 ? integer(value) : wrong(value, "a count"));
 const positive: Leaf = (value) => (natural(value) ? value : wrong(value, "a count of at least one"));
 const number: Leaf = (value) => (Number.isFinite(value) ? value : wrong(value, "a number"));
-const flag = among(...FLAGS);
+export const flag = among(...FLAGS);
 const named: Tuple = { p: [name, 1] };
-const orNull = (t: Type): Or => ({ q: null, t });
+export const orNull = (t: Type): Or => ({ q: null, t });
 const some = <T extends { length: number }>(made: T, what: string): T => (made.length ? made : refuse(`${what} with nothing in it`));
 
 /** A length of time in its one form: whole nanoseconds, whole months, or a count of rows, whichever of them may stand here. */
@@ -142,23 +142,22 @@ const BUCKET = shape(
   { tz: (value) => tzName(string(value)) },
 );
 /** Roles as `withRoles` takes them and as an `annotate` node holds them (contracts: `Roles`). Every column name is a name (L8). */
-const ROLES = shape(
-  {},
-  {
-    entityKeys: { l: id, c: true },
-    eventTime: id,
-    tieBreakSeq: id,
-    validInterval: { p: [id, id] },
-    knownAt: shape({ column: id }, { collapsed: among(true) }),
-    assumedLag: FIXED,
-    measures: { l: { p: [id, 2] } },
-    dimensions: { l: { p: [id, shape({}, { values: { l: text, c: true }, labels: shape({ dictionary: text, attribute: text }), enabled: flag })] } },
-    lateness: FIXED,
-    appendOnly: flag,
-    uniqueOrder: flag,
-  },
-  (made: object) => void some(Object.keys(made), "roles"),
-);
+const ROLE: Record<string, Type> = {
+  entityKeys: { l: id, c: true },
+  eventTime: id,
+  tieBreakSeq: id,
+  validInterval: { p: [id, id] },
+  knownAt: shape({ column: id }, { collapsed: among(true) }),
+  assumedLag: FIXED,
+  measures: { l: { p: [id, 2] } },
+  dimensions: { l: { p: [id, shape({}, { values: { l: text, c: true }, labels: shape({ dictionary: text, attribute: text }), enabled: flag })] } },
+  lateness: FIXED,
+  appendOnly: flag,
+  uniqueOrder: flag,
+};
+const ROLES = shape({}, ROLE, (made: object) => void some(Object.keys(made), "roles"));
+/** The roles of a catalog table, which may be none (contracts: `TableRoles`). */
+export const ANY_ROLES = shape({}, ROLE);
 
 /** The closed set: plan nodes, expressions, measures, laws and scopes, each with the fields it must and may have. */
 export const TABLES: readonly Record<string, Shape>[] = [
@@ -264,7 +263,7 @@ function own(from: object, key: string | number): unknown {
   return property && "value" in property ? property.value : refuse(`${show(String(key))} is missing or is not plain data`);
 }
 
-function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: number): T {
+export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: number, tables: readonly Record<string, Shape>[] = TABLES): T {
   const top: { plan?: T } = {};
   const sink: Record<string, unknown> = {};
   // A task is five entries: a value, its type, where the result goes (an object and a key), and the depth it is at.
@@ -290,7 +289,7 @@ function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: number):
     if (value === null || typeof value !== "object") return wrong(value, typeof type === "number" ? "a node" : "f" in type ? "an object" : "a list");
     if (typeof type === "number") {
       const kind = own(value, "kind");
-      const table = TABLES[type]!;
+      const table = tables[type]!;
       if (typeof kind !== "string" || !Object.hasOwn(table, kind)) return wrong(kind, "the kind of a node");
       // Written so that a limit that is not a number refuses everything.
       if (!(++count <= maxNodes && ++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes, or more than ${maxDepth} deep`);
@@ -337,18 +336,22 @@ function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: number):
 export function loadPlan(json: unknown, options: LoadOptions): Plan {
   const { mode, maxNodes = MAX_NODES, maxDepth = MAX_DEPTH } = options ?? {};
   if (mode !== "trusted" && mode !== "safe") fail("E-TYPE", "loadPlan needs a mode.", { suggestion: 'Use { mode: "safe" } for a plan from outside the program (L11).' });
-  let why: unknown;
   try {
     return walk(typeof json === "string" ? JSON.parse(json) : json, PLAN, maxNodes, maxDepth);
   } catch (error) {
-    // Whatever was thrown, it is the plan that is refused. It may itself be hostile, so it is read with care.
-    try {
-      why = error instanceof ChdfError ? error.message.slice(0, -error.suggestion.length - 2) : error instanceof SyntaxError ? "it is not JSON" : error;
-    } catch {
-      // Nothing to add.
-    }
+    return fail("E-IR", `The plan was refused: ${reason(error)}.`);
   }
-  return fail("E-IR", `The plan was refused: ${typeof why === "string" ? why.slice(0, 200) : "it could not be read"}.`);
+}
+
+/** Why untrusted data was refused, from whatever was thrown. That may itself be hostile, so it is read with care. */
+export function reason(error: unknown): string {
+  let why: unknown;
+  try {
+    why = error instanceof ChdfError ? error.message.slice(0, -error.suggestion.length - 2) : error instanceof SyntaxError ? "it is not JSON" : error;
+  } catch {
+    // Nothing to add.
+  }
+  return typeof why === "string" ? why.slice(0, 200) : "it could not be read";
 }
 
 /**

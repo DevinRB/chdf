@@ -24,8 +24,10 @@ export interface RType {
   readonly precision?: number;
   /** A closed domain (spec §4.2): Enum labels. */
   readonly labels?: readonly string[];
-  /** Suggested values. They complete and never restrict. */
+  /** A declared list (spec §4.2), in canonical text: suggested values. They complete, they advise, and they never restrict. */
   readonly hint?: readonly string[];
+  /** The day the catalog snapshot this type came from was pulled, which `E-VALUE` names (spec §4.5). */
+  readonly pulled?: string;
   readonly item?: RType;
   /** A `Map`: the type of its keys. `item` is the type of its values. */
   readonly key?: RType;
@@ -65,6 +67,15 @@ export function quoteLabel(label: string): string {
   return `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
 
+/** An Enum with the value of each label, as the server writes the type. */
+export function enumOf(members: readonly (readonly [label: string, value: number])[], bits = members.length <= 127 ? 8 : 16): TypeSpecImpl {
+  const labels = members.map(([label]) => label);
+  if (labels.length === 0) fail("E-TYPE", "An Enum needs at least one label.");
+  if (new Set(labels).size !== labels.length) fail("E-TYPE", "Enum labels must be distinct.");
+  const most = bits === 8 ? 127 : 32767;
+  return spec(`Enum${bits}(${members.map(([label, value]) => `${quoteLabel(label)} = ${count(value, "An Enum value", -most - 1, most)}`).join(", ")})`, { kind: "enum", labels: Object.freeze(labels) });
+}
+
 export const t = Object.freeze({
   Bool: spec("Bool", { kind: "bool", labels: ["true", "false"] }),
   Int8: int(8, true), Int16: int(16, true), Int32: int(32, true), Int64: int(64, true), Int128: int(128, true), Int256: int(256, true),
@@ -94,10 +105,7 @@ export const t = Object.freeze({
     return spec(`DateTime64(${precision}${tz === undefined ? "" : `, ${zone(tz)}`})`, { kind: "time", precision });
   },
   Enum(...labels: readonly string[]): TypeSpecImpl {
-    if (labels.length === 0) fail("E-TYPE", "An Enum needs at least one label.");
-    if (new Set(labels).size !== labels.length) fail("E-TYPE", "Enum labels must be distinct.");
-    const members = labels.map((label, i) => `${quoteLabel(label)} = ${i + 1}`).join(", ");
-    return spec(`Enum${labels.length <= 127 ? 8 : 16}(${members})`, { kind: "enum", labels: Object.freeze([...labels]) });
+    return enumOf(labels.map((label, i) => [label, i + 1]));
   },
   /** A `String` with suggested values. The server type is still `String`. */
   Hint(...values: readonly string[]): TypeSpecImpl {

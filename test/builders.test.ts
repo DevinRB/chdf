@@ -16,7 +16,7 @@ import { ChdfError, ago, count, law, lit, loadPlan, param, t, tableRef, when, ty
 import { BINARY, KERNELS, UNARY } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile, type Col } from "../src/sql.ts";
-import { other, probe, uses } from "../dogfood/uses.ts";
+import { model, other, probe, uses } from "../dogfood/uses.ts";
 import { surface } from "../tools/surface.ts";
 import { checkL1, checkL2, checkL10, controls, frames, more, odd } from "./builders.ts";
 
@@ -112,6 +112,7 @@ const sources = new Map<string, readonly Col[]>([
   ["probe.probe", cols(probe)],
   ["probe.other", cols(other)],
   ["probe.third", cols(uses["tableRef"]!())],
+  ["probe.listed", cols(model.db.probe.listed)],
   ["x.y", cols(tableRef("x", "y", { then: t.String, constructor: t.String, ["__proto__"]: t.String, c: t.String, filter: t.Float64, join: t.String, "http.route": t.String, "2024": t.UInt8, is: t.String }))],
 ]);
 
@@ -190,7 +191,10 @@ test("what the loader does not read has no builder: the contracts name it, and i
   }
   // What would build one of them refuses by name, so no plan can hold one.
   const library = chdf as unknown as Record<string, (...args: unknown[]) => unknown>;
-  for (const name of ["expr", "sql", "catalog", "connect"]) assert.equal(code(() => library[name]!()), "E-CAPABILITY", name);
+  for (const name of ["expr", "sql", "connect"]) assert.equal(code(() => library[name]!()), "E-CAPABILITY", name);
+  // `catalog` is built, and the frames it makes are scans. A frame over a plan, which could hold any node, is not.
+  assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery" } })), "E-CAPABILITY");
+  assert.equal((model.db.probe.listed.toIR().root as { kind: string }).kind, "scan");
   assert.equal(code(() => (chdf.fn as unknown as Record<string, () => unknown>)["sleep"]!()), "E-CAPABILITY");
   assert.equal(code(() => (chdf.aggFn as unknown as Record<string, () => unknown>)["groupArray"]!()), "E-CAPABILITY");
   // And the operators that wait: `mod` for its result type (O-17), `roll` for the default of `minPeriods`.

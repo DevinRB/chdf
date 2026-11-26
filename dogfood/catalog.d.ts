@@ -1,0 +1,51 @@
+// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 9bf8cc246620da09590911415d46e985). Do not edit: pull again.
+
+import type { ColType, TBool, TEnum, TFloat, TInt, TStr, TTime } from "../src/index.ts";
+
+export type Chdf = {
+  chdf: {
+    issues: {
+      readonly number: ColType<TInt<32, false>, false>;
+      readonly title: ColType<TStr, false>;
+      readonly state: ColType<TEnum<"open" | "closed">, false>;
+      readonly kind: ColType<TStr<"package" | "experiment" | "decision" | "friction" | "bug">, false>;
+      readonly milestone: ColType<TStr, false>;
+      readonly status: ColType<TEnum<"ready" | "doing" | "blocked" | "done" | "dropped">, false>;
+      readonly blocked_by: ColType<TInt<16, false>, false>;
+      readonly assignee: ColType<TStr, false>;
+      readonly pull: ColType<TInt<32, false>, true>;
+      readonly owner: ColType<TBool, false>;
+      readonly created_at: ColType<TTime, false>;
+      readonly active_at: ColType<TTime, false>;
+      readonly closed_at: ColType<TTime, true>;
+    };
+    laws: {
+      readonly id: ColType<TStr, false>;
+      readonly law: ColType<TStr, false>;
+      readonly part: ColType<TStr, false>;
+      readonly kind: ColType<TEnum<"law" | "rule">, false>;
+      readonly evidence: ColType<TStr, false>;
+      readonly check: ColType<TStr, false>;
+      readonly due: ColType<TEnum<"M0" | "M1A" | "M1B" | "M1C" | "M2" | "M3" | "M4" | "M5">, false>;
+      readonly checked: ColType<TBool, false>;
+    };
+    pulls: {
+      readonly number: ColType<TInt<32, false>, false>;
+      readonly title: ColType<TStr, false>;
+      readonly state: ColType<TEnum<"open" | "merged" | "closed">, false>;
+      readonly created_at: ColType<TTime, false>;
+      readonly merged_at: ColType<TTime, true>;
+      readonly hours_open: ColType<TFloat, false>;
+      readonly closes: ColType<TInt<32, false>, true>;
+      readonly ci: ColType<TEnum<"passing" | "failing" | "pending" | "none">, false>;
+    };
+    runs: {
+      readonly id: ColType<TInt<64, false>, false>;
+      readonly workflow: ColType<TStr, false>;
+      readonly event: ColType<TStr, false>;
+      readonly conclusion: ColType<TStr<"success" | "failure" | "cancelled" | "skipped">, false>;
+      readonly created_at: ColType<TTime, false>;
+      readonly duration_s: ColType<TInt<32, false>, false>;
+    };
+  };
+};

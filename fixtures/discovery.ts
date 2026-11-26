@@ -4,11 +4,22 @@
 // identities and a stale snapshot (L14, S25).
 //
 // The value lists the build can already write as plans are computed. What
-// `values()`, `info()` and `catalog()` would answer is stated: none of them is
+// `values()`, `info()` and `connect()` would answer is stated: none of them is
 // built, and an answer of theirs is not a table, so each is flattened to rows
-// as its case says. README.md lists what the `Fixture` type has no place for.
+// as its case says. `catalog()` is built: what it answers of a stale snapshot is
+// an error and not a table, so the build answers that case alone and the
+// test holds it to the stated rows. README.md lists what the `Fixture` type has
+// no place for.
+//
+// `discovery.snapshot.json` is the catalog snapshot of this database, pulled
+// from the engine the declaration below creates (`node tools/pull.ts`).
+// test/catalog.test.ts holds it to a fresh pull.
 
+import type { CatalogSnapshot, FixtureRow } from "../spec/contracts.ts";
+import { versionOf } from "../src/catalog.ts";
 import { catalog, connect, t, tableRef, type SchemaSpec } from "../src/index.ts";
+import { domainOf, dtypeOf } from "../src/pull.ts";
+import pulled from "./discovery.snapshot.json" with { type: "json" };
 import { rows, type DatabaseFixture } from "./shape.ts";
 
 export const spec = {
@@ -59,6 +70,31 @@ const venueRows = rows(["id", "name"], [
 
 /** What a snapshot pulled before `cancelled` became a label knows of `status` (spec §4.5). */
 const staleSnapshot = { pulledAt: "2026-09-01T00:00:00Z", table: "orders", column: "status", typeText: "Enum8('new' = 1, 'filled' = 2)" } as const;
+
+/** The snapshot of this database as it is pulled now. */
+export const snapshot = pulled as unknown as CatalogSnapshot;
+
+/**
+ * The snapshot as it would have been pulled when `stale` says: the same database, on that day,
+ * with that column of the type it had then. Its `catalogVersion` is the one of that model.
+ */
+export function snapshotAsOf(stale: typeof staleSnapshot): CatalogSnapshot {
+  const tables = snapshot.tables.map((table) =>
+    table.table !== stale.table ? table : { ...table, columns: table.columns.map((c) => (c.name !== stale.column ? c : { ...c, typeText: stale.typeText, dtype: dtypeOf(stale.typeText), domain: domainOf(c.name, dtypeOf(stale.typeText)) })) },
+  );
+  return { ...snapshot, pulledAt: stale.pulledAt, tables, catalogVersion: versionOf(tables) };
+}
+
+/** A refusal, flattened: its code, and the day its message names. No rows when nothing was refused. */
+function refusal(build: () => unknown): readonly FixtureRow[] {
+  try {
+    build();
+  } catch (error) {
+    const { code, message } = error as { readonly code?: unknown; readonly message?: unknown };
+    return rows(["code", "names"], [[String(code), /\d{4}-\d{2}-\d{2}/.exec(String(message))?.[0] ?? null]]);
+  }
+  return [];
+}
 
 export const discovery: DatabaseFixture = {
   name: "discovery",
@@ -285,10 +321,11 @@ export const discovery: DatabaseFixture = {
       params: {
         rules: ["L14", "S25"],
         asks: "With a snapshot pulled before `cancelled` was a label: the orders that are cancelled.",
-        build: () => catalog(staleSnapshot as never),
-        waits: { member: "catalog()" },
+        build: () => catalog(snapshotAsOf(staleSnapshot)).db.discovery!.orders!.filter((r) => r.status!.eq("cancelled")),
+        waits: null,
+        flatten: refusal,
         why: "The snapshot's type has no such label, so the comparison is `E-VALUE`, and the error names the day the snapshot was pulled (spec §4.5). Flattened: the error's code and the date it names.",
-        chose: ["The snapshot is given as the facts in `inputs.facts.staleSnapshot` and not as a `CatalogSnapshot`: that value carries a catalog version and client types which only `chdf pull` produces."],
+        chose: ["The stale snapshot is the one pulled from this database (`discovery.snapshot.json`) with the facts of `inputs.facts.staleSnapshot` in place of what it holds: the day it was pulled, and the type `status` had then. The spec gives no stale snapshot of its own."],
       },
       expected: rows(["code", "names"], [["E-VALUE", "2026-09-01"]]),
     },

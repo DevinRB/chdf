@@ -11,7 +11,8 @@
 //     `sql_compatible_division_for_integers` says (S14).
 
 import { ident, paramName, typeText } from "./classify.ts";
-import { fail, nearest, notYet } from "./errors.ts";
+import type { Advisory } from "../spec/contracts.ts";
+import { fail, fixFor, nearest, notYet } from "./errors.ts";
 import { absoluteType, arithmeticType, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode, type SortKey } from "./plan.ts";
 import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
@@ -128,10 +129,26 @@ class Compiler {
   #literals = 0;
   readonly sources: ReadonlyMap<string, readonly Col[]>;
   readonly omitted: ReadonlySet<string>;
+  readonly advice: Advisory[] | undefined;
 
-  constructor(sources: ReadonlyMap<string, readonly Col[]>, omitted: ReadonlySet<string>) {
+  constructor(sources: ReadonlyMap<string, readonly Col[]>, omitted: ReadonlySet<string>, advice?: Advisory[]) {
     this.sources = sources;
     this.omitted = omitted;
+    this.advice = advice;
+  }
+
+  /**
+   * A value beside a column with a declared list (spec §4.2). Outside the list it still compiles, and
+   * `advise()` says so: only a type closes a domain (S25, L14).
+   */
+  declared(rt: RType | undefined, value: Canonical): void {
+    const list = rt?.hint;
+    if (!list || !this.advice) return;
+    for (const one of typeof value === "string" ? [value] : (value ?? [])) {
+      if (typeof one !== "string" || list.includes(one)) continue;
+      const near = nearest(one, list);
+      this.advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is outside the declared list of the column it stands beside (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
+    }
   }
 
   // ---- stages ----------------------------------------------------------------
@@ -283,6 +300,7 @@ class Compiler {
       }
       case "lit": {
         const rt = nodeType.get(node) ?? peer ?? ANY;
+        this.declared(rt.hint ? rt : peer, node.value);
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: node.type, value: node.value });
         return { sql: slot(name, node.type), rt };
@@ -441,7 +459,8 @@ function checkOptionalPlacement(root: PlanNode): void {
   plan(root);
 }
 
-export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>): Compiled {
+/** `advice`, when given, is filled with what `advise()` reports. It changes nothing that is compiled. */
+export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[]): Compiled {
   compiles(root);
   const named = parameters(root);
   for (const name of bindings.keys()) {
@@ -453,7 +472,7 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
   checkOptionalPlacement(root);
   const omitted = new Set([...named].filter(([name, optional]) => optional && bindings.has(name) && bindings.get(name) === undefined).map(([name]) => name));
 
-  const compiler = new Compiler(sources, omitted);
+  const compiler = new Compiler(sources, omitted, advice);
   const sql = compiler.print(compiler.build(root));
 
   const params = [...compiler.params];
@@ -473,6 +492,7 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
     } else {
       params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
     }
+    compiler.declared(info.rt, params.at(-1)!.value);
   }
 
   return Object.freeze({

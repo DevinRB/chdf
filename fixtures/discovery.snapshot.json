@@ -1,0 +1,107 @@
+{
+  "snapshotVersion": "0.5",
+  "serverVersion": "26.11.1.1",
+  "pulledAt": "2026-11-26T11:57:27Z",
+  "catalogVersion": "4d5502776074ca06756231b57f2aaf5b",
+  "tables": [
+    {
+      "database": "discovery",
+      "table": "orders",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "id",
+          "position": 1,
+          "typeText": "UInt32",
+          "dtype": {"kind":"int","bits":32,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "status",
+          "position": 2,
+          "typeText": "Enum8('new' = 1, 'filled' = 2, 'cancelled' = 3)",
+          "dtype": {"kind":"enum","bits":8,"members":[["new",1],["filled",2],["cancelled",3]]},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"new"},{"value":"filled"},{"value":"cancelled"}]}}
+        },
+        {
+          "name": "tier",
+          "position": 3,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"declared","sources":["constraint"],"values":[{"value":"gold"},{"value":"silver"},{"value":"bronze"}]}}
+        },
+        {
+          "name": "region",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "venue_id",
+          "position": 5,
+          "typeText": "UInt8",
+          "dtype": {"kind":"int","bits":8,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "qty",
+          "position": 6,
+          "typeText": "Int32",
+          "dtype": {"kind":"int","bits":32,"signed":true},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "note",
+          "position": 7,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        }
+      ],
+      "constraints": [
+        {"name":"tier_known","kind":"check","expression":"tier IN ('gold', 'silver', 'bronze')","recognised":true},
+        {"name":"note_short","kind":"check","expression":"length(note) <= 16","recognised":false},
+        {"name":"qty_positive","kind":"assume","expression":"qty > 0","recognised":false}
+      ],
+      "roles": {"inferred":{"dimensions":[["status",{}],["region",{}]]},"annotated":{}}
+    },
+    {
+      "database": "discovery",
+      "table": "venues",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "id",
+          "position": 1,
+          "typeText": "UInt8",
+          "dtype": {"kind":"int","bits":8,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "name",
+          "position": 2,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {"inferred":{},"annotated":{}}
+    }
+  ],
+  "dictionaries": [{"database":"discovery","name":"venue_names","keys":[["id","UInt64"]],"attributes":[["name","String"]]}]
+}

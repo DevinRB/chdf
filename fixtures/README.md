@@ -6,6 +6,7 @@ The databases every semantic rule is checked against (spec §14): tables, rows a
 | :-- | :-- |
 | `market.ts` | The trade and quote fixture: 14 trades (12 named, 2 boundary exclusions), 10 quotes, 4 venues |
 | `discovery.ts` | The discovery fixture: an Enum, a LowCardinality column, two CHECKs, an ASSUME, a dictionary, a row policy |
+| `discovery.snapshot.json` | The catalog snapshot of the discovery database, pulled from the engine its declaration creates. Written by `node tools/pull.ts`; `test/catalog.test.ts` holds it to a fresh pull |
 | `shape.ts` | What a fixture is made of, the DDL from a declaration, and `check`, which compares a source with the pinned rows |
 | `sources.json` | Which engine agreed with which case, at which version. Written by `node tools/fixtures.ts record` |
 | `REVIEW.md` | Every table and every case, for a person to read. Written by `node tools/fixtures.ts review` |
@@ -18,6 +19,8 @@ A fixture is a `Fixture<Inputs, Query>` of the contracts. `inputs` is a database
 - **Stated** (`waits: { … }`). The chain type-checks against the contracts and no source can answer it. Its rows are what the spec's rule gives, worked out by hand, and **no source has computed them**. It waits for one of two things, and the case records which:
   - `{ member: "roll()" }`: the member refuses when it is called, so the chain builds no plan.
   - `{ lowering: "asofJoin()" }`: the chain builds a plan, which hashes and loads like any other, and `sql()` refuses it as "Compiling asofJoin()" (decision 0025). The reference interpreter does not know the verb either.
+
+- **Computed by the build alone** (`waits: null` and a `flatten`). The build can answer the chain and the answer is not a table: an error, today. There is no plan to hand an engine or the interpreter, so no source is asked and none is recorded. `flatten` turns what the chain returns or throws into rows as the case says, and `test/fixtures.test.ts` holds those rows to `expected`, cell by cell, on every commit.
 
   `test/fixtures.test.ts` holds each case to what it records. When a member is built the test fails until the case is restated; when `sql()` stops refusing, it fails until the case is moved to `waits: null`, and from then on it is compared like any other. A stated case cannot stay stated once it can be computed.
 
@@ -77,4 +80,4 @@ The spec names the trade and quote fixture ("12 named trades plus 2 boundary exc
 - an error (`E-VALUE` naming a snapshot's date): one row of `code` and `names`;
 - the stamp of an observed list (when it was read, and as whom) has no case at all: the time is not a pinned value.
 
-The stale snapshot is given as plain facts (`inputs.facts`) and not as a `CatalogSnapshot`, which carries a catalog version and client types that only `chdf pull` produces. A float tolerance (spec §14: "compared with a stated tolerance") has no field either; no case here needs one.
+The stale snapshot is given as plain facts (`inputs.facts`): the day it was pulled and the type one column had then. The case builds its `CatalogSnapshot` from the snapshot pulled of the database as it is (`discovery.snapshot.json`) with those facts in place, since the spec gives no stale snapshot of its own. A float tolerance (spec §14: "compared with a stated tolerance") has no field either; no case here needs one.

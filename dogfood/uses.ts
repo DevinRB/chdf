@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { ago, count, law, lit, param, t, tableRef, when, type AnyFrame, type Typed } from "../src/index.ts";
+import { ago, catalog, count, law, lit, param, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -29,6 +29,39 @@ export const probe = tableRef("probe", "probe", {
 /** Something to join: it shares `n`, `ts` and `x` with the probe. */
 export const other = tableRef("probe", "other", { n: t.UInt32, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, x: t.Float64, y: t.String });
 
+const keys = { sorting: false, primary: false, partition: false, sampling: false };
+
+/** A snapshot as `chdf pull` writes one: a table with a closed domain, a declared list and a column with neither. */
+export const snapshot: CatalogSnapshot = {
+  snapshotVersion: "0.5",
+  serverVersion: "26.8.1.1",
+  pulledAt: "2026-11-26T00:00:00Z",
+  catalogVersion: "1f23c7610d4b95a13298fd56945196a0",
+  tables: [
+    {
+      database: "probe",
+      table: "listed",
+      engine: "Memory",
+      sortingKey: [],
+      primaryKey: [],
+      columns: [
+        { name: "e", position: 1, typeText: "Enum8('up' = 1, 'down' = 2)", dtype: { kind: "enum", bits: 8, members: [["up", 1], ["down", 2]] }, keys, domain: { list: { standing: "closed", sources: ["type"], values: [{ value: "up" }, { value: "down" }] } } },
+        { name: "s", position: 2, typeText: "String", dtype: { kind: "string" }, keys, domain: { list: { standing: "declared", sources: ["constraint"], values: [{ value: "a" }, { value: "b" }] } } },
+        { name: "n", position: 3, typeText: "UInt8", dtype: { kind: "int", bits: 8, signed: false }, keys, domain: {} },
+      ],
+      constraints: [{ name: "s_known", kind: "check", expression: "s IN ('a', 'b')", recognised: true }],
+      roles: { inferred: { dimensions: [["e", {}]] }, annotated: {} },
+    },
+  ],
+  dictionaries: [],
+};
+
+/** Its static types, as `chdf pull` writes them beside it (spec §4.6). */
+export type Listed = { probe: { listed: { readonly e: ColType<TEnum<"up" | "down">, false>; readonly s: ColType<TStr<"a" | "b">, false>; readonly n: ColType<TInt<8, false>, false> } } };
+
+/** The data model of that snapshot, offline. */
+export const model = catalog<Listed>(snapshot);
+
 type R = typeof probe.c;
 
 /** The member in a selected column, in a predicate, and in a measure. */
@@ -39,6 +72,7 @@ const measure = (build: (r: R) => Typed<"agg">) => (): AnyFrame => probe.agg((r)
 export const uses: Readonly<Record<string, () => AnyFrame>> = {
   // ---- constructors ---------------------------------------------------------
   tableRef: () => tableRef("probe", "third", { n: t.UInt8 }),
+  catalog: () => catalog<Listed>(snapshot).db.probe.listed.filter((r) => [r.e.is.up, r.s.is.a]),
   count: measure(() => count()),
   lit: criterion((r) => r.x.lt(lit(1.5, t.Float64))),
   param: criterion((r) => r.n.eq(param("n"))),
@@ -81,6 +115,12 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.sql": () => {
     const frame = probe.limit(1);
     frame.sql();
+    return frame;
+  },
+  // A value outside a declared list compiles, and is advised (S25).
+  "Frame.advise": () => {
+    const frame = model.db.probe.listed.filter((r) => r.s.eq("c"));
+    frame.advise();
     return frame;
   },
   "Frame.toIR": () => {

@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { coverage } from "../dogfood/coverage.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
-import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/schema.ts";
+import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/tables.ts";
 import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
@@ -77,6 +77,15 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   canonicalize: "writes a plan; the interpreter is handed every plan as these bytes",
   planHash: "a fingerprint, not a meaning",
   tableRef: "the source of every generated plan, not a verb",
+  catalog: "a source of frames, as tableRef is: test/catalog.test.ts holds its frames to the ones tableRef makes",
+  "Catalog.db": "the namespaces of a catalog, not a part of a plan",
+  "Catalog.catalogVersion": "a fingerprint of the catalog, not a part of a plan",
+  "Catalog.table": "a table by name, not a part of a plan",
+  "TableHandle.database": "the name of a table",
+  "TableHandle.table": "the name of a table",
+  "TableHandle.opened": "a table of a snapshot is always open",
+  "TableHandle.open": "returns the frame it is: there is nothing to read",
+  "Frame.advise": "reads a plan and adds nothing to it: test/catalog.test.ts holds it to S25",
   "guide (chdf/guide)": "documentation, in its own entry point",
   "Builders.ident": "a classifier",
   "Builders.fnName": "a classifier",

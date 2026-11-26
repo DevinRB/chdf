@@ -204,7 +204,8 @@ export function hash128(bytes: Uint8Array): string {
 }
 
 const utf8 = new TextEncoder();
-const hashOf = (value: unknown): string => hash128(utf8.encode(write(value)));
+/** The fingerprint of a value: `hash128` over its canonical JSON. */
+export const hashOf = (value: unknown): string => hash128(utf8.encode(write(value)));
 
 /** The hash of each plan node that has been asked for, kept for as long as the node lives. */
 const hashes = new WeakMap<PlanNode, string>();

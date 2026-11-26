@@ -3,17 +3,21 @@
 chdf is built by using it on the one dataset the project always has: its own issues, pull requests and workflow runs. Decision 0005 says why. This is how it works.
 
 ```
-GitHub REST ──export.ts──▶ rows ──engine.ts──▶ embedded ClickHouse
-                                                     ▲
-queries.ts ──chdf──▶ sql() + params ─────────────────┘
-                                   │
-                              report.ts ──▶ the issue labelled `status`
+GitHub REST ──export.ts──▶ rows ──engine.ts──▶ embedded ClickHouse ◀── tables.ts (the DDL)
+                                                 ▲           │
+                                                 │           └─ tools/pull.ts ──▶ catalog.json, catalog.d.ts
+queries.ts ──chdf, over db.chdf.*──▶ sql() + params                                      │
+     ▲                             │                                                      │
+     │                        report.ts ──▶ the issue labelled `status`                   │
+     └──────────────────── model.ts: catalog(snapshot), offline ◀─────────────────────────┘
 ```
 
 | File | Is |
 | :-- | :-- |
-| `schema.ts` | The four tables, declared once. The frames and the DDL both come from the declaration |
-| `queries.ts` | The questions, in chdf. Add yours here |
+| `tables.ts` | The one declaration that creates the four tables: the DDL, with each column's comment, and the two lists a person declares (the kinds of work, the conclusions of a run) |
+| `catalog.json`, `catalog.d.ts` | The catalog snapshot pulled from the engine those statements create, and its static types (spec §4.6). Written only by `node tools/pull.ts`; `test/dogfood.test.ts` fails when they are not what a fresh pull gives |
+| `model.ts` | `catalog(snapshot)`: the data model, with no connection (spec §4.1). The questions are typed from it, not from `tables.ts` |
+| `queries.ts` | The questions, in chdf, written against `db.chdf.issues` and its neighbours. Add yours here |
 | `export.ts` | Issues, pull requests and runs from the REST API, with who holds each claim, the pull request that closes each issue, what blocks it and what CI says, and the laws of `LAWS.md` with what the `laws` gate found, as rows. Read-only |
 | `fixture.ts` | A fixed picture of a repository in mid-flight, for the tests |
 | `engine.ts` | ClickHouse in the test process, or a server over HTTP when `CHDF_ENGINE_URL` names one (the nightly matrix). Also what the engine tests in `test/` use |
@@ -36,6 +40,10 @@ A question is on one of four rungs. Nobody promotes a question: it climbs when t
 A question that compiles and that the engine refuses is a bug in the compiler, and the tests fail on it.
 
 **Built is not compiled.** `golden/surface.txt` says which members are built, and built means the builder: the member makes its node of the plan, and that plan is a permalink. It does not mean `sql()` can lower the node. The ladder is where that shows: a question whose verbs are all built and not all lowered is still on rung 1, and its "waits for" begins with `Compiling`.
+
+## Changing a table
+
+Edit `tables.ts`, then `node tools/pull.ts`, and read the diff of `catalog.json` and `catalog.d.ts`: that diff is what the questions now see. The pull reads metadata only, from the embedded engine. A snapshot keeps the instant it was first pulled at while the model is the same, so pulling again with nothing changed changes nothing.
 
 ## Adding a question
 

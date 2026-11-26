@@ -11,9 +11,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { built, check, fixtures, market, report, type Source } from "../fixtures/index.ts";
+import { alone, asked, built, check, discovery, fixtures, market, report, type Source } from "../fixtures/index.ts";
 import { ChdfError, canonicalize, loadPlan } from "../src/index.ts";
 import { keyOf, pinOf, readSources, render, REVIEW } from "../tools/fixtures.ts";
+import { COMMITTED, committed, pull } from "../tools/pull.ts";
 import { canonicalRows, engineSource, fromReference, hasAccess, load, referenceSource, toCanonical, toEngine } from "./fixtures.ts";
 import { fromCanonical, parseType } from "./reference.ts";
 
@@ -46,14 +47,22 @@ test("fixtures: each loads on the engine from its own declaration, and the engin
   }
 });
 
+test("fixtures: the snapshot of the discovery database is what a pull of the engine gives", () => {
+  // fixtures/discovery.snapshot.json, which the stale-snapshot case is built from: the same as a fresh pull but for
+  // the server's version, which says what it was pulled from. So the constraints in it are the server's own text.
+  const snapshot = committed(COMMITTED.discovery);
+  const fresh = pull(db, [discovery.inputs.database], { pulledAt: snapshot.pulledAt, stats: false });
+  assert.deepEqual({ ...fresh, serverVersion: snapshot.serverVersion }, snapshot, "fixtures/discovery.snapshot.json is stale. Run: node tools/pull.ts");
+});
+
 test("fixtures: every answer the build can compute is the pinned one, on the engine and under each profile of the case", () => {
   const verdict = check(engine, fixtures);
   assert.equal(report(engine, verdict), "");
   // A case asked as another identity is answered where the engine has identities, and is declined, not passed, where it has none.
-  const identities = fixtures.flatMap((fixture) => fixture.cases.filter((one) => one.params.waits === null && one.params.as !== undefined).map((one) => keyOf(fixture, one)));
+  const identities = fixtures.flatMap((fixture) => fixture.cases.filter((one) => asked(one) && one.params.as !== undefined).map((one) => keyOf(fixture, one)));
   assert.ok(identities.length > 0);
   assert.deepEqual(verdict.declined, hasAccess(db) ? [] : identities.map((what) => ({ what, why: "no identities" })));
-  const computed = fixtures.flatMap((fixture) => fixture.cases.filter((one) => one.params.waits === null).flatMap((one) => (one.params.under ?? [{}]).map(() => keyOf(fixture, one))));
+  const computed = fixtures.flatMap((fixture) => fixture.cases.filter(asked).flatMap((one) => (one.params.under ?? [{}]).map(() => keyOf(fixture, one))));
   assert.equal(verdict.agreed.length + verdict.declined.length, computed.length);
   assert.ok(verdict.agreed.length >= 25, "the engine answered, and was compared");
 });
@@ -74,7 +83,7 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
   // What is recorded of it is what it does now.
   const sources = readSources();
   for (const fixture of fixtures) {
-    for (const one of fixture.cases.filter((c) => c.params.waits === null)) {
+    for (const one of fixture.cases.filter(asked)) {
       const key = keyOf(fixture, one);
       const refused: { readonly why: string } | undefined = verdict.declined.find(({ what }) => what === key);
       const recorded = sources[key]?.["interpreter"];
@@ -97,13 +106,19 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
 
 test("fixtures: a case is computed, or it waits for a member or a lowering this build refuses by name, and every plan survives the wire", () => {
   const loads = (what: string, plan: Parameters<typeof canonicalize>[0]): void => assert.equal(canonicalize(loadPlan(canonicalize(plan), { mode: "safe" })), canonicalize(plan), what);
-  const kinds = { member: 0, lowering: 0 };
+  const kinds = { member: 0, lowering: 0, alone: 0 };
   for (const fixture of fixtures) {
     for (const one of fixture.cases) {
       const what = keyOf(fixture, one);
       const made = built(one.params);
       const waits = one.params.waits;
-      if (waits === null) {
+      if (alone(one)) {
+        // Its answer is not a table: the build gives it with no engine, and it is held to the stated rows here.
+        // No source is asked, because there is no plan to hand one, and none is recorded as having agreed.
+        kinds.alone++;
+        assert.deepEqual(one.params.flatten!(one.params.build), one.expected, what);
+        assert.equal(readSources()[what], undefined, `${what} is answered by the build alone, and fixtures/sources.json records a source for it`);
+      } else if (waits === null) {
         assert.ok("frame" in made, `${what} does not build: ${"refused" in made ? made.refused : ""}`);
         // The plan is all a second source is given: it is data, and loads as itself (L11).
         const plan = made.frame.toIR();
@@ -140,16 +155,17 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
     }
     assert.equal(new Set(fixture.cases.map((one) => one.name)).size, fixture.cases.length, `${fixture.name}: case names are distinct`);
   }
-  assert.deepEqual(kinds, { member: 9, lowering: 6 });
+  assert.deepEqual(kinds, { member: 8, lowering: 6, alone: 1 });
+  assert.deepEqual(check(engine, fixtures).alone, ["discovery / a stale snapshot"]);
 });
 
 test("fixtures: check() passes a source that answers the pinned rows and no other", () => {
   const honest: Source = { name: "the pinned rows", rows: (_inputs, _plan, question) => question.case.expected };
   const cases = fixtures.flatMap((fixture) => fixture.cases);
-  const computed = cases.filter((one) => one.params.waits === null);
-  const asked = computed.reduce((n, one) => n + (one.params.under ?? [{}]).length, 0);
+  const computed = cases.filter(asked);
+  const questions = computed.reduce((n, one) => n + (one.params.under ?? [{}]).length, 0);
   const good = check(honest, fixtures);
-  assert.deepEqual([good.agreed.length, good.disagreed.length, good.declined.length, good.waiting.length], [asked, 0, 0, cases.length - computed.length]);
+  assert.deepEqual([good.agreed.length, good.disagreed.length, good.declined.length, good.waiting.length + good.alone.length], [questions, 0, 0, cases.length - computed.length]);
   // A source is handed the fixture's tables and the plan, and nothing it has to compile.
   const seen: Source = {
     name: "a reader",
@@ -225,7 +241,7 @@ test("fixtures: canonical text goes to the engine and comes back as itself", () 
 test("fixtures: the review sheet is the fixtures, and a recorded agreement is of the case as it is", () => {
   const sources = readSources();
   assert.equal(readFileSync(REVIEW, "utf8"), render(sources), "fixtures/REVIEW.md is stale. Run: node tools/fixtures.ts review");
-  const computed = new Map(fixtures.flatMap((fixture) => fixture.cases.filter((one) => one.params.waits === null).map((one) => [keyOf(fixture, one), one] as const)));
+  const computed = new Map(fixtures.flatMap((fixture) => fixture.cases.filter(asked).map((one) => [keyOf(fixture, one), one] as const)));
   for (const [key, record] of Object.entries(sources)) {
     const one = computed.get(key);
     assert.ok(one, `fixtures/sources.json records "${key}", which is not a computed case`);

@@ -11,6 +11,7 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
+import type { Advisory } from "../spec/contracts.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, choice, count, list, natural, row, sortKey, type Node } from "./expr.ts";
@@ -88,7 +89,8 @@ export class Fr {
     this.c = c ?? namespace(cols);
     this.#sources = sources;
     this.#bindings = bindings;
-    Object.freeze(this);
+    // A table of a catalog has more to say of itself before it is frozen.
+    if (new.target === Fr) Object.freeze(this);
   }
 
   /**
@@ -435,19 +437,53 @@ export class Fr {
   toIR(): Plan {
     return Object.freeze({ irVersion: IR_VERSION, root: this.node });
   }
+
+  /**
+   * What compiles and is worth a second look. What is built of it is S25: a literal or a bound value
+   * outside a declared list (spec §4.2). It compiles the plan to find them, so it refuses what `sql()` refuses.
+   */
+  advise(): readonly Advisory[] {
+    const advice: Advisory[] = [];
+    compile(this.node, this.#sources, this.#bindings, advice);
+    return Object.freeze(advice);
+  }
+}
+
+/** A scan of one table, by its name: what `tableRef` and a catalog both start from. */
+function scan(database: string, table: string): PlanNode {
+  return Object.freeze({ kind: "scan", database: userName(database, "A database"), table: userName(table, "A table"), final: false });
+}
+
+/**
+ * A table of a catalog (contracts: `CatalogTable`): a frame that is also its own handle. One that a
+ * snapshot describes is always open (spec §4.1), so `open()` has nothing to read.
+ */
+export class Table extends Fr {
+  readonly database: string;
+  readonly table: string;
+  readonly opened = true;
+
+  constructor(database: string, table: string, cols: readonly Col[]) {
+    super(scan(database, table), cols, new Map([[`${database}.${table}`, cols]]), new Map());
+    this.database = database;
+    this.table = table;
+    Object.freeze(this);
+  }
+
+  open(): Promise<Fr> {
+    return Promise.resolve(this);
+  }
 }
 
 /** An offline frame (L10). */
 export function tableRef(database: string, table: string, columns?: Record<string, TypeSpecImpl>): Fr {
-  userName(database, "A database");
-  userName(table, "A table");
+  const node = scan(database, table);
   if (columns === undefined) return notYet("tableRef without a column spec (dynamic frames)");
   const cols: Col[] = entries(columns, "A column spec").map(([name, spec]) => {
     if (!spec || typeof spec !== "object" || !("rt" in spec)) fail("E-TYPE", `The column ${JSON.stringify(name)} needs a type from t.`);
     return Object.freeze({ name: userName(name, "A column"), rt: (spec as TypeSpecImpl).rt });
   });
   if (cols.length === 0) fail("E-TYPE", "A table needs at least one column.");
-  const node: PlanNode = Object.freeze({ kind: "scan", database, table, final: false });
   return new Fr(node, Object.freeze(cols), new Map([[`${database}.${table}`, cols]]), new Map());
 }
 
@@ -461,7 +497,8 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
 }
 // What the contracts specify and this build does not have yet. `last` waits for what its filter is, to the
 // operator; `cached` for the cache its grid belongs to (spec §11.3); the rest for roles and the ledger (§8).
-for (const name of ["last", "cached", "advise", "checkCausal", "roles", "ledger", "info"]) {
+for (const name of ["last", "cached", "checkCausal", "roles", "ledger", "info"]) {
   Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
 }
 Object.freeze(Fr.prototype);
+Object.freeze(Table.prototype);

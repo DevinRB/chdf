@@ -6,11 +6,11 @@
 // errors.json (tools/data.ts), and the `xref` gate fails when the two differ.
 // When each code is raised is the guide's to say, in `chdf/guide` (decision 0022).
 
-import type { ErrorCode } from "../spec/contracts.ts";
+import type { AdvisoryCode, ErrorCode } from "../spec/contracts.ts";
 import fixes from "../spec/data/fixes.json" with { type: "json" };
 
 /** The fix `errors.json` gives for a code. */
-export const fixFor = (code: ErrorCode): string => fixes[code];
+export const fixFor = (code: ErrorCode | AdvisoryCode): string => fixes[code];
 
 export class ChdfError extends Error {
   readonly code: ErrorCode;
