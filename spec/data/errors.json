@@ -1,0 +1,138 @@
+{
+  "source": "spec/spec.md §13",
+  "reviewed": null,
+  "codes": {
+    "E-NAME": {
+      "when": "Unknown column, or a user-written name with the reserved prefix (§10); duplicate column",
+      "fix": "Use a column the frame has, and leave the _chdf_ prefix to the compiler."
+    },
+    "E-DUPCOL": {
+      "when": "Unknown column, or a user-written name with the reserved prefix (§10); duplicate column",
+      "fix": "Give each output column its own name: rename one, or set the join's suffix."
+    },
+    "E-TYPE": {
+      "when": "Typing (including S23 non-integer JS number literals at plan compile), reduction validity, missing order, role misuse",
+      "fix": "Pass a value the type can hold exactly, or cast one side so that the types agree."
+    },
+    "E-COMBO": {
+      "when": "Typing (including S23 non-integer JS number literals at plan compile), reduction validity, missing order, role misuse",
+      "fix": "Put a reduction where a reduction is expected and a row expression elsewhere; inside a row expression a reduction needs a scope."
+    },
+    "E-ORDER": {
+      "when": "Typing (including S23 non-integer JS number literals at plan compile), reduction validity, missing order, role misuse",
+      "fix": "Give the operation an order that is total within its partition: an orderBy that ends in a unique key, or annotated eventTime and tieBreakSeq roles."
+    },
+    "E-ROLE": {
+      "when": "Typing (including S23 non-integer JS number literals at plan compile), reduction validity, missing order, role misuse",
+      "fix": "Aggregate the column as its measure allows: sum an additive, take first, last or mean of a snapshot, and aggregate a ratio's numerator and denominator separately."
+    },
+    "E-LAW": {
+      "when": "A stated law is not proved and may not be checked or assumed, or a run-time check found it broken",
+      "fix": "Supply the evidence that proves the law, or say in expect() that it is to be checked or assumed."
+    },
+    "E-VALUE": {
+      "when": "A literal or a bound parameter outside a closed domain (S25)",
+      "fix": "Use one of the values the column's type lists."
+    },
+    "E-CAPABILITY": {
+      "when": "Server or local engine lacks a feature",
+      "fix": "Use a server or an engine that has the feature, or a form of the query that does not need it."
+    },
+    "E-UNSUPPORTED-LOCAL": {
+      "when": "Server or local engine lacks a feature",
+      "fix": "Run it on the server: local execution covers filter, select, sortBy, head and a simple groupBy().agg() only."
+    },
+    "E-UNBOUND": {
+      "when": "A required parameter with no value at execution; a parameter used inconsistently, an optional parameter where nothing can be omitted, or a binding for a name the plan does not use (S26)",
+      "fix": "Bind every required parameter with bind() before the terminal."
+    },
+    "E-PARAM": {
+      "when": "A required parameter with no value at execution; a parameter used inconsistently, an optional parameter where nothing can be omitted, or a binding for a name the plan does not use (S26)",
+      "fix": "Use a parameter one way throughout, keep an optional one inside a filter criterion, and bind only names the plan uses."
+    },
+    "E-OFFLINE": {
+      "when": "A terminal on a frame with no connection (§4.1); any use of a name-only table before `open()`",
+      "fix": "Attach the frame to a connection, or compile it with sql() and run the result with any ClickHouse client."
+    },
+    "E-UNOPENED": {
+      "when": "A terminal on a frame with no connection (§4.1); any use of a name-only table before `open()`",
+      "fix": "Await open() on the table first, or put it in the connection's eager scope."
+    },
+    "E-BUDGET": {
+      "when": "Guard limits",
+      "fix": "Filter on the leading sorting-key columns, or raise the budget for this query."
+    },
+    "E-CATALOG-SIZE": {
+      "when": "Guard limits",
+      "fix": "Narrow the eager scope to the tables in use, or load a chdf pull snapshot."
+    },
+    "E-SERVER": {
+      "when": "Server exception, mapped to a plan node",
+      "fix": "Read the server's message and the verb it is mapped to; the query id finds the run in the server's query log."
+    },
+    "E-STREAM-TRUNCATED": {
+      "when": "Transport truncation; `toFloat64Array` precision loss above $2^{53}$ without opt-in",
+      "fix": "Run the query again: the response ended early, and a partial result is never returned as a whole one."
+    },
+    "E-CODEC-LOSSY": {
+      "when": "Transport truncation; `toFloat64Array` precision loss above $2^{53}$ without opt-in",
+      "fix": "Read the column in its exact form, or pass allowPrecisionLoss to accept rounding above 2^53."
+    },
+    "E-DETACHED": {
+      "when": "Use of a table whose buffers were handed away",
+      "fix": "Use the buffers that detach() returned, or run the query again."
+    },
+    "E-IR": {
+      "when": "Invalid, oversized or unsupported plan",
+      "fix": "Load a plan that this version can read: known nodes only, within the size limits."
+    },
+    "E-INTERNAL": {
+      "when": "The kernel rejected a pass's output: a compiler defect",
+      "fix": "Report it with the plan from toIR(): this is a defect in chdf, not in the chain."
+    },
+    "A-KEY-FILTER": {
+      "when": "No filter on the leading sorting-key columns; a key column wrapped in a non-monotonic function",
+      "fix": "Filter on the leading sorting-key columns, so the server can skip data."
+    },
+    "A-KEY-WRAPPED": {
+      "when": "No filter on the leading sorting-key columns; a key column wrapped in a non-monotonic function",
+      "fix": "Compare the key column itself with a range, not a function of it."
+    },
+    "A-WIDE-STRING": {
+      "when": "An unbounded string scan; an exact distinct or quantile over a large estimate",
+      "fix": "Bound the scan with a filter on a key column."
+    },
+    "A-EXACT-LARGE": {
+      "when": "An unbounded string scan; an exact distinct or quantile over a large estimate",
+      "fix": "Set approx if an approximate answer will do, or filter first."
+    },
+    "A-RIGHT-UNFILTERED": {
+      "when": "An unfiltered right join input; `FINAL` on a large table",
+      "fix": "Filter the right input before the join."
+    },
+    "A-FINAL-LARGE": {
+      "when": "An unfiltered right join input; `FINAL` on a large table",
+      "fix": "Filter on the sorting key first, so FINAL reads less."
+    },
+    "A-FANOUT": {
+      "when": "A join whose right side has no uniqueness evidence (S7, §8.4)",
+      "fix": "State the join's cardinality with expect, or give the right side's keys uniqueness evidence."
+    },
+    "A-INT-WRAP": {
+      "when": "64-bit arithmetic or an integer sum that can wrap (S14)",
+      "fix": "Call widen() on an operand to promote it before the arithmetic."
+    },
+    "A-NONUNIQUE-ORDER": {
+      "when": "A row pick made deterministic by a fallback tie-break (S10)",
+      "fix": "Declare a tieBreakSeq or uniqueOrder role, or end the order in a unique column."
+    },
+    "A-ASSUMED-LAG": {
+      "when": "A causal result that rests on an assumed publication lag (§8.2)",
+      "fix": "Annotate a knownAt column in place of the assumed lag, or accept the assumption as listed."
+    },
+    "A-VALUE-OUTSIDE": {
+      "when": "A literal outside a declared list, or outside an observed list that was complete (S25)",
+      "fix": "Check the value against the column's list, or refresh the list if the data has changed."
+    }
+  }
+}

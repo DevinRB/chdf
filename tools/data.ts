@@ -1,0 +1,334 @@
+// The normative data files of spec §14, under spec/data/, and what each must
+// agree with. The cross-reference gate (tools/xref.ts) runs every check here.
+//
+//   errors.json      transcribed from spec §13: each code, when it is raised, its fix
+//   verbs.json       transcribed from spec §5.2 and §8.1: one row per verb
+//   reductions.json  the cells of spec §5.3, generated from the contracts; none established yet
+//   types.json       the operator and promotion table of spec §6.1, generated from the contracts
+//
+// The checks are functions of text, so a test can hand them a disagreement.
+//
+// usage: node tools/data.ts            the checks alone
+//        node tools/data.ts --write    regenerate reductions.json (keeping established cells) and types.json
+
+import { readFileSync, writeFileSync } from "node:fs";
+import ts from "ts-floor";
+
+const root = new URL("../", import.meta.url);
+const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
+const all = (text: string, pattern: RegExp): string[] => [...text.matchAll(pattern)].map((m) => m[1] ?? m[0]);
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+// ---- Reading the spec -------------------------------------------------------
+
+/** The lines of one numbered section, up to the next heading. */
+export function section(spec: string, number: string): string[] {
+  const lines = spec.split("\n");
+  const start = lines.findIndex((line) => new RegExp(`^#{2,3} ${number.replace(".", "\\.")}[. ]`).test(line));
+  if (start < 0) return [];
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^#{2,3} /.test(line));
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+/** The body rows of every table in a section, as trimmed cells. */
+export function rows(spec: string, number: string): string[][] {
+  const out: string[][] = [];
+  let header = true;
+  for (const line of section(spec, number)) {
+    if (!line.startsWith("|")) header = true; // the next table starts with its own header
+    else if (/^\|\s*:?-+/.test(line)) header = false;
+    else if (!header) out.push(line.slice(1, line.lastIndexOf("|")).split(/(?<!\\)\|/).map((cell) => cell.trim()));
+  }
+  return out;
+}
+
+/** The names a cell lists in backticks. */
+const named = (cell: string): string[] => all(cell, /`([^`]+)`/g);
+/** `groupBy().agg()` and `resample` are the rows of one verb in two tables: the name up to its first call. */
+const stem = (name: string): string => name.replace(/\(.*$/, "");
+const union = (contracts: string, name: string): string => new RegExp(`export type ${name} =([\\s\\S]*?);\\n`).exec(contracts)?.[1] ?? "";
+
+// ---- errors.json (§13) ------------------------------------------------------
+
+export interface ErrorsFile {
+  readonly codes: Readonly<Record<string, { readonly when: string; readonly fix: string }>>;
+}
+
+/** Each code is a code of the contracts and of §13, in that order, with the row's text and a fix. */
+export function errorsProblems(spec: string, contracts: string, file: ErrorsFile): string[] {
+  const problems: string[] = [];
+  const table = new Map<string, string>();
+  for (const [codes = "", when = ""] of rows(spec, "13")) for (const code of named(codes)) table.set(code, when);
+  const inContracts = [...all(union(contracts, "ErrorCode"), /"(E-[A-Z-]+)"/g), ...all(union(contracts, "AdvisoryCode"), /"(A-[A-Z-]+)"/g)];
+  const inFile = Object.keys(file.codes);
+  for (const code of table.keys()) if (!(code in file.codes)) problems.push(`errors.json: no entry for ${code}, which spec §13 lists`);
+  for (const code of inContracts) if (!table.has(code)) problems.push(`spec §13: no row for ${code}, which the contracts list`);
+  for (const [code, entry] of Object.entries(file.codes)) {
+    if (!table.has(code)) problems.push(`errors.json: ${code} is not in the tables of spec §13`);
+    else if (entry.when !== table.get(code)) problems.push(`errors.json: ${code} is raised when ${JSON.stringify(entry.when)}, and spec §13 says ${JSON.stringify(table.get(code))}`);
+    if (!inContracts.includes(code)) problems.push(`errors.json: ${code} is not a code in the contracts`);
+    if (typeof entry.fix !== "string" || !/\S.*\.$/.test(entry.fix)) problems.push(`errors.json: ${code} needs a fix, as a sentence`);
+  }
+  if (!problems.length && !same(inFile, [...table.keys()])) problems.push("errors.json: the codes are not in the order of spec §13");
+  return problems;
+}
+
+// ---- verbs.json (§5.2, §8.1) ------------------------------------------------
+
+export interface VerbRow {
+  readonly name: string;
+  readonly schema: string;
+  readonly order: string;
+  readonly notes: string;
+  /** Null where §8.1 has no row for the verb. */
+  readonly clocks: string | null;
+  readonly measures: string | null;
+  /** Null until the staging pass states it (§10). */
+  readonly staging: string | null;
+}
+
+export interface VerbsFile {
+  readonly verbs: readonly VerbRow[];
+  /** What §8.1 gives a role effect and §5.2 does not list as a verb. */
+  readonly propagation: readonly { readonly name: string; readonly clocks: string; readonly measures: string }[];
+}
+
+/** One row per verb of §5.2 with its cells, each with the role effect §8.1 gives it. */
+export function verbsProblems(spec: string, file: VerbsFile): string[] {
+  const problems: string[] = [];
+  const verbs = new Map<string, readonly string[]>();
+  for (const [names = "", schema = "", order = "", notes = ""] of rows(spec, "5.2")) for (const name of named(names)) verbs.set(name, [schema, order, notes]);
+  const roles = new Map<string, readonly string[]>();
+  for (const [names = "", clocks = "", measures = ""] of rows(spec, "8.1")) for (const name of named(names)) roles.set(stem(name), [clocks, measures]);
+
+  if (!same(file.verbs.map((row) => row.name), [...verbs.keys()])) {
+    problems.push(`verbs.json: the verbs are ${file.verbs.map((row) => row.name).join(", ")}, and spec §5.2 lists ${[...verbs.keys()].join(", ")}`);
+  }
+  for (const row of file.verbs) {
+    const cells = verbs.get(row.name);
+    if (cells && !same([row.schema, row.order, row.notes], cells)) problems.push(`verbs.json: ${row.name} is ${JSON.stringify([row.schema, row.order, row.notes])}, and spec §5.2 says ${JSON.stringify(cells)}`);
+    const effect = roles.get(stem(row.name)) ?? [null, null];
+    if (!same([row.clocks, row.measures], effect)) problems.push(`verbs.json: the roles of ${row.name} are ${JSON.stringify([row.clocks, row.measures])}, and spec §8.1 says ${JSON.stringify(effect)}`);
+  }
+  const stems = new Set([...verbs.keys()].map(stem));
+  const others = [...roles].filter(([name]) => !stems.has(name));
+  if (!same(file.propagation.map((row) => row.name), others.map(([name]) => name))) {
+    problems.push(`verbs.json: propagation lists ${file.propagation.map((row) => row.name).join(", ")}, and spec §8.1 has ${others.map(([name]) => name).join(", ")} besides the verbs`);
+  }
+  for (const row of file.propagation) {
+    const effect = roles.get(row.name);
+    if (effect && !same([row.clocks, row.measures], effect)) problems.push(`verbs.json: the roles of ${row.name} are ${JSON.stringify([row.clocks, row.measures])}, and spec §8.1 says ${JSON.stringify(effect)}`);
+  }
+  return problems;
+}
+
+// ---- reductions.json (§5.3) -------------------------------------------------
+
+export interface Cell {
+  readonly kernel: string;
+  readonly combinators: readonly string[];
+  readonly scope: string;
+}
+
+export interface ReductionsFile {
+  readonly servers: readonly string[];
+  /** Established cells: the contracts' `ReductionCell`, each with its `result`. */
+  readonly cells: readonly (Cell & { readonly result: unknown })[];
+  /** Every other cell. The compiler refuses what it does not know. */
+  readonly unknown: readonly Cell[];
+}
+
+/** Every `(kernel, combinators, scope)` the contracts' `ReductionCell` admits. */
+export function reductionCells(contracts: string): Cell[] {
+  const cell = /export interface ReductionCell \{([\s\S]*?)\n\}/.exec(contracts)?.[1] ?? "";
+  const kernels = all(union(contracts, "Kernel"), /"(\w+)"/g);
+  const [first, second] = all(/combinators:(.*)/.exec(cell)?.[1] ?? "", /"(\w+)"/g);
+  const scopes = all(/scope:(.*)/.exec(cell)?.[1] ?? "", /"([\w.]+)"/g);
+  if (!kernels.length || !first || !second || !scopes.length) throw new Error("The contracts no longer declare Kernel and ReductionCell in the form tools/data.ts reads.");
+  const subsets = [[], [first], [second], [first, second]];
+  return kernels.flatMap((kernel) => subsets.flatMap((combinators) => scopes.map((scope) => ({ kernel, combinators, scope }))));
+}
+
+/** The kernels, combinators and scopes are those of §5.3, and each cell is there once, established or unknown. */
+export function reductionsProblems(spec: string, contracts: string, file: ReductionsFile): string[] {
+  const problems: string[] = [];
+  const expected = reductionCells(contracts);
+  const text = section(spec, "5.3");
+  const list = (label: string, method: boolean): string[] =>
+    named(text.find((line) => line.startsWith(`- **${label}:**`)) ?? "").filter((name) => name.startsWith(".") === method).map((name) => name.replace(/^\./, "").replace(/\(.*$/, ""));
+  const axes: [string, string[], string[]][] = [
+    ["kernels", list("Kernels", false), [...new Set(expected.map((cell) => cell.kernel))]],
+    ["combinators", list("Combinators", true), [...new Set(expected.flatMap((cell) => cell.combinators))]],
+    // The spec's scopes are methods, and "none" is the absence of one. The contracts split `roll` by its frame.
+    ["scopes", list("Scopes", true), [...new Set(expected.map((cell) => cell.scope.replace(/\..*$/, "")))].filter((scope) => scope !== "none")],
+  ];
+  for (const [axis, inSpec, inContracts] of axes) {
+    if (!same(inSpec, inContracts)) problems.push(`reductions: spec §5.3 lists the ${axis} ${inSpec.join(", ")}, and the contracts ${inContracts.join(", ")}`);
+  }
+  const id = (cell: Cell): string => `${cell.kernel} [${cell.combinators.join(", ")}] ${cell.scope}`;
+  const seen = new Map<string, number>();
+  for (const cell of [...file.cells, ...file.unknown]) seen.set(id(cell), (seen.get(id(cell)) ?? 0) + 1);
+  const wanted = new Set(expected.map(id));
+  for (const key of wanted) if (!seen.has(key)) problems.push(`reductions.json: no cell for ${key}`);
+  for (const [key, count] of seen) {
+    if (!wanted.has(key)) problems.push(`reductions.json: ${key} is not a cell of the contracts`);
+    else if (count > 1) problems.push(`reductions.json: ${key} appears ${count} times`);
+  }
+  if (file.cells.length && !file.servers.length) problems.push("reductions.json: a cell is established and no server is named (spec §5.3)");
+  for (const cell of file.cells) if (cell.result === undefined || cell.result === "unknown") problems.push(`reductions.json: ${id(cell)} is among the established cells with no result`);
+  return problems;
+}
+
+// ---- types.json (§6.1) ------------------------------------------------------
+
+export interface TypesFile {
+  readonly source: string;
+  /** The tag of every type in the client lattice. */
+  readonly types: readonly string[];
+  /** What an expression of each type offers, per row and as a reduction. */
+  readonly operators: { readonly row: Readonly<Record<string, readonly string[]>>; readonly agg: Readonly<Record<string, readonly string[]>> };
+  /** Result type by operator, left operand, right operand. */
+  readonly binary: Readonly<Record<string, Readonly<Record<string, Readonly<Record<string, string>>>>>>;
+  /** Result type by operator or kernel, then operand. */
+  readonly unary: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}
+
+const WIDTHS = [8, 16, 32, 64, 128, 256];
+const NUMERIC: Record<string, string> = {
+  ...Object.fromEntries(WIDTHS.map((w) => [`int${w}`, `TInt<${w}, true>`])),
+  ...Object.fromEntries(WIDTHS.map((w) => [`uint${w}`, `TInt<${w}, false>`])),
+  float: "TFloat",
+  decimal: "TDecimal",
+};
+/** One representative per tag: the contracts choose operators by tag alone. */
+const SAMPLE: Record<string, string> = { int: "TInt<32, true>", enum: 'TEnum<"a">', array: "TArray<TStr, false>", map: "TMap<TStr, TStr>" };
+const BINARY: Record<string, (a: string, b: string) => string> = {
+  add: (a, b) => `Arith<"add", ${a}, ${b}>`,
+  sub: (a, b) => `Arith<"sub", ${a}, ${b}>`,
+  mul: (a, b) => `Arith<"mul", ${a}, ${b}>`,
+  div: (a, b) => `Quotient<${a}, ${b}>`,
+};
+const UNARY: Record<string, (a: string) => string> = {
+  ...Object.fromEntries(["neg", "abs", "widen", "floordiv", "mod", "pow"].map((op) => [op, (a: string) => `Out<Expr<${a}, false>["${op}"]>`])),
+  sum: (a) => `SumOf<${a}>`,
+  mean: (a) => `MeanOf<${a}>`,
+};
+
+/**
+ * The table the contracts imply, by asking the floor compiler what each type
+ * resolves to. An integer whose width or sign the contracts leave open is `int`.
+ */
+export function typesTable(path = "spec/contracts.ts"): TypesFile {
+  const contracts = new URL(path, root).pathname;
+  const probe = new URL("types-probe.ts", new URL(path, root)).pathname;
+  const tags = all(union(readFileSync(contracts, "utf8"), "ValidType"), /\b(T[A-Z]\w*)/g);
+  const want: [string, string][] = [];
+  for (const [op, make] of Object.entries(BINARY)) for (const [a, ta] of Object.entries(NUMERIC)) for (const [b, tb] of Object.entries(NUMERIC)) want.push([`${op} ${a} ${b}`, `Name<${make(ta, tb)}>`]);
+  for (const [op, make] of Object.entries(UNARY)) for (const [a, ta] of Object.entries(NUMERIC)) want.push([`${op} ${a}`, `Name<${make(ta)}>`]);
+  const source = [
+    `import type * as C from "./contracts.ts";`,
+    `type TInt<W extends C.IntWidth = C.IntWidth, S extends boolean = boolean> = C.TInt<W, S>; type TFloat = C.TFloat; type TDecimal = C.TDecimal; type TStr = C.TStr;`,
+    `type TEnum<L extends string> = C.TEnum<L>; type TArray<E extends C.ValidType, N extends boolean> = C.TArray<E, N>; type TMap<K extends C.ValidType, V extends C.ValidType> = C.TMap<K, V>;`,
+    `type Arith<Op extends C.ArithOp, A extends TInt | TFloat | TDecimal, B extends TInt | TFloat | TDecimal> = C.Arith<Op, A, B>; type Quotient<A extends TInt | TFloat | TDecimal, B extends TInt | TFloat | TDecimal> = C.Quotient<A, B>;`,
+    `type SumOf<T extends C.ValidType> = C.SumOf<T>; type MeanOf<T extends C.ValidType> = C.MeanOf<T>; type Expr<T extends C.ValidType, N extends boolean> = C.Expr<T, N>;`,
+    `type Out<F> = F extends (...args: never[]) => { readonly [C.dtypeTag]: infer R } ? R : never;`,
+    `type Name<T> = [T] extends [never] ? "never" : [T] extends [C.TInvalid] ? "invalid" : T extends C.TInt<infer W, infer S> ? (C.IntWidth extends W ? "int" : boolean extends S ? "int" : \`\${S extends false ? "u" : ""}int\${W}\`) : T extends { readonly t: infer Tag extends string } ? Tag : "?";`,
+    ...tags.map((tag) => `type tag_${tag} = C.${tag}["t"]; type row_${tag} = C.Expr<${SAMPLE[tag.slice(1).toLowerCase()] ?? `C.${tag}`}, false>; type agg_${tag} = C.Agg<${SAMPLE[tag.slice(1).toLowerCase()] ?? `C.${tag}`}, false>;`),
+    ...want.map(([, type], i) => `type r${i} = ${type};`),
+  ].join("\n");
+
+  const options: ts.CompilerOptions = { noEmit: true, strict: true, target: ts.ScriptTarget.ES2022, lib: ["lib.es2022.d.ts"], types: [], allowImportingTsExtensions: true, skipLibCheck: true };
+  const host = ts.createCompilerHost(options);
+  const fromDisk = host.getSourceFile.bind(host);
+  host.getSourceFile = (name, version, ...rest) => (name === probe ? ts.createSourceFile(name, source, version, true) : fromDisk(name, version, ...rest));
+  const onDisk = host.fileExists.bind(host);
+  host.fileExists = (name) => name === probe || onDisk(name);
+  const program = ts.createProgram([probe], options, host);
+  const checker = program.getTypeChecker();
+  const aliases = new Map<string, ts.Type>();
+  for (const statement of program.getSourceFile(probe)!.statements) if (ts.isTypeAliasDeclaration(statement)) aliases.set(statement.name.text, checker.getTypeFromTypeNode(statement.type));
+  const literal = (name: string): string => {
+    const type = aliases.get(name);
+    if (!type?.isStringLiteral()) throw new Error(`types: ${name} did not resolve to one name (${type ? checker.typeToString(type) : "missing"}).`);
+    return type.value;
+  };
+  const members = (name: string): string[] => checker.getPropertiesOfType(aliases.get(name)!).map((p) => p.name).filter((p) => !p.startsWith("__@")).sort();
+
+  const types = tags.map((tag) => literal(`tag_${tag}`));
+  const operators = { row: {} as Record<string, string[]>, agg: {} as Record<string, string[]> };
+  tags.forEach((tag, i) => {
+    operators.row[types[i]!] = members(`row_${tag}`);
+    operators.agg[types[i]!] = members(`agg_${tag}`);
+  });
+  const binary: Record<string, Record<string, Record<string, string>>> = {};
+  const unary: Record<string, Record<string, string>> = {};
+  want.forEach(([key], i) => {
+    const [op = "", a = "", b] = key.split(" ");
+    if (b === undefined) (unary[op] ??= {})[a] = literal(`r${i}`);
+    else ((binary[op] ??= {})[a] ??= {})[b] = literal(`r${i}`);
+  });
+  return { source: "spec/contracts.ts, by tools/data.ts", types, operators, binary, unary };
+}
+
+/** One line per row keeps a regenerated file readable in a diff. */
+export function render(value: unknown, depth = 0): string {
+  const flat = JSON.stringify(value);
+  if (value === null || typeof value !== "object" || (depth > 0 && flat.length <= 160) || Object.values(value).every((v) => v === null || typeof v !== "object")) {
+    return depth === 0 ? flat : flat.replace(/([,:])(?=(?:[^"]*"[^"]*")*[^"]*$)/g, "$1 ");
+  }
+  const pad = "  ".repeat(depth + 1);
+  const items = Array.isArray(value) ? value.map((v) => render(v, depth + 1)) : Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}: ${render(v, depth + 1)}`);
+  const [open, close] = Array.isArray(value) ? ["[", "]"] : ["{", "}"];
+  return `${open}\n${items.map((item) => pad + item).join(",\n")}\n${"  ".repeat(depth)}${close}`;
+}
+
+/** The file is what the contracts generate. */
+export function typesProblems(file: unknown, generated: TypesFile): string[] {
+  if (same(file, generated)) return [];
+  const where = (a: unknown, b: unknown, path: string): string => {
+    if (a !== null && b !== null && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        const [x, y] = [(a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]];
+        if (!same(x, y)) return where(x, y, path ? `${path}.${key}` : key);
+      }
+    }
+    return `${path} is ${JSON.stringify(a)}, and the contracts give ${JSON.stringify(b)}`;
+  };
+  return [`types.json: ${where(file, generated, "")}. It is generated: node tools/data.ts --write`];
+}
+
+// ---- All of it --------------------------------------------------------------
+
+/** Every disagreement between the files under spec/data/ and what they mirror. */
+export function dataProblems(): string[] {
+  const spec = read("spec/spec.md");
+  const contracts = read("spec/contracts.ts");
+  const file = (name: string): unknown => JSON.parse(read(`spec/data/${name}`));
+  return [
+    ...errorsProblems(spec, contracts, file("errors.json") as ErrorsFile),
+    ...verbsProblems(spec, file("verbs.json") as VerbsFile),
+    ...reductionsProblems(spec, contracts, file("reductions.json") as ReductionsFile),
+    ...typesProblems(file("types.json"), typesTable()),
+  ];
+}
+
+if (import.meta.main) {
+  if (process.argv.includes("--write")) {
+    const contracts = read("spec/contracts.ts");
+    let was: ReductionsFile = { servers: [], cells: [], unknown: [] };
+    try {
+      was = JSON.parse(read("spec/data/reductions.json")) as ReductionsFile;
+    } catch {
+      // The first cut: nothing is established.
+    }
+    const id = (cell: Cell): string => JSON.stringify([cell.kernel, cell.combinators, cell.scope]);
+    const established = new Set(was.cells.map(id));
+    const reductions = { source: "spec/contracts.ts (Kernel, ReductionCell), by tools/data.ts", version: "0", servers: was.servers, cells: was.cells, unknown: reductionCells(contracts).filter((cell) => !established.has(id(cell))) };
+    writeFileSync(new URL("spec/data/reductions.json", root), `${render(reductions)}\n`);
+    writeFileSync(new URL("spec/data/types.json", root), `${render(typesTable())}\n`);
+  }
+  const problems = dataProblems();
+  console.log(problems.length ? problems.join("\n") : "data: the files under spec/data/ agree with the spec and the contracts");
+  process.exit(problems.length ? 1 : 0);
+}

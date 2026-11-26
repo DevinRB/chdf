@@ -1,0 +1,241 @@
+{
+  "source": "spec/spec.md §5.2, §8.1",
+  "reviewed": null,
+  "verbs": [
+    {
+      "name": "filter",
+      "schema": "same",
+      "order": "kept",
+      "notes": "Variadic predicates are ANDed.",
+      "clocks": "Kept for columns that remain.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "select",
+      "schema": "subset / renamed",
+      "order": "kept",
+      "notes": "",
+      "clocks": "Kept for columns that remain.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "drop",
+      "schema": "subset / renamed",
+      "order": "kept",
+      "notes": "",
+      "clocks": "Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role and reports it.",
+      "measures": "Same.",
+      "staging": null
+    },
+    {
+      "name": "rename",
+      "schema": "subset / renamed",
+      "order": "kept",
+      "notes": "",
+      "clocks": "Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role and reports it.",
+      "measures": "Same.",
+      "staging": null
+    },
+    {
+      "name": "assign",
+      "schema": "adds or replaces",
+      "order": "kept",
+      "notes": "Replacing a column removes that column's role.",
+      "clocks": "Kept. A new column has no role unless declared. Replacing a role column drops the role.",
+      "measures": "`additive ± additive` stays additive. A ratio is recognised only where a `ratio` measure is annotated with its numerator and denominator columns.",
+      "staging": null
+    },
+    {
+      "name": "sortBy",
+      "schema": "same",
+      "order": "total if keys are unique",
+      "notes": "S2",
+      "clocks": "Kept for columns that remain.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "limit",
+      "schema": "same",
+      "order": "kept",
+      "notes": "On an unordered frame the result is arbitrary and flagged. The terminal `head(n)` is `limit(n)` with a truncation probe (§9.5).",
+      "clocks": "Kept for columns that remain.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "last",
+      "schema": "same",
+      "order": "kept",
+      "notes": "Sugar for a filter on the event-time column against a relative time (§11.3).",
+      "clocks": "Kept for columns that remain.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "distinct",
+      "schema": "same",
+      "order": "none",
+      "notes": "",
+      "clocks": "Kept for columns that remain.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "distinctValues",
+      "schema": "`value`",
+      "order": "total by `value`",
+      "notes": "One row per distinct value of a column, without counts. NULL is a value unless `dropNull` (S5). §4.4, §12.2",
+      "clocks": "Dropped.",
+      "measures": "`value` keeps a dimension role; `count` has none.",
+      "staging": null
+    },
+    {
+      "name": "valueCounts",
+      "schema": "`value`, `count`",
+      "order": "total: count, then value",
+      "notes": "pandas' `value_counts`: one row per value of a column with its row count. Expands to `groupBy`, `count` and `sortBy`. NULL is a value (S5). §4.4",
+      "clocks": "Dropped.",
+      "measures": "`value` keeps a dimension role; `count` has none.",
+      "staging": null
+    },
+    {
+      "name": "nanToNull",
+      "schema": "float columns become nullable",
+      "order": "kept",
+      "notes": "Converts NaN to NULL in every float column: pandas-style missing values in one call (S3).",
+      "clocks": "Kept for columns that remain.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "groupBy().agg()",
+      "schema": "keys + reductions",
+      "order": "none",
+      "notes": "S4, S5",
+      "clocks": "Dropped unless aggregated explicitly.",
+      "measures": "As above.",
+      "staging": null
+    },
+    {
+      "name": "agg",
+      "schema": "reductions",
+      "order": "one row",
+      "notes": "The whole frame as one group: `groupBy` with no keys (S4).",
+      "clocks": "Dropped unless aggregated explicitly.",
+      "measures": "As above.",
+      "staging": null
+    },
+    {
+      "name": "resample().agg()",
+      "schema": "bucket + keys + reductions",
+      "order": "none",
+      "notes": "S16",
+      "clocks": "`eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if there is none.**",
+      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean` but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately.",
+      "staging": null
+    },
+    {
+      "name": "join",
+      "schema": "merged",
+      "order": "none",
+      "notes": "S6–S9, S20",
+      "clocks": "The left side's. With `knownAt` on both sides the output is the row-wise maximum.",
+      "measures": "Each side's.",
+      "staging": null
+    },
+    {
+      "name": "asofJoin",
+      "schema": "merged",
+      "order": "none",
+      "notes": "S6–S9, S20",
+      "clocks": "The left side's `eventTime`; `knownAt` as for `join`.",
+      "measures": "Each side's.",
+      "staging": null
+    },
+    {
+      "name": "union",
+      "schema": "same",
+      "order": "none",
+      "notes": "Schemas must match by name and type.",
+      "clocks": "Kept where both inputs agree.",
+      "measures": "Kept where both agree.",
+      "staging": null
+    },
+    {
+      "name": "latestBy",
+      "schema": "same",
+      "order": "none",
+      "notes": "S10",
+      "clocks": "Kept only if preceded by a filter $\\text{knownAt} \\le \\text{asOf}$. Otherwise `knownAt` is marked `collapsed`.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "pipe(fn)",
+      "schema": "whatever `fn` returns",
+      "order": "—",
+      "notes": "The extension point (§5.6).",
+      "clocks": null,
+      "measures": null,
+      "staging": null
+    },
+    {
+      "name": "untyped",
+      "schema": "dynamic / as stated",
+      "order": "kept",
+      "notes": "Switch the static schema off and on, for generic code. No effect on the plan.",
+      "clocks": "Unchanged.",
+      "measures": "Unchanged.",
+      "staging": null
+    },
+    {
+      "name": "typed",
+      "schema": "dynamic / as stated",
+      "order": "kept",
+      "notes": "Switch the static schema off and on, for generic code. No effect on the plan.",
+      "clocks": "Unchanged.",
+      "measures": "Unchanged.",
+      "staging": null
+    }
+  ],
+  "propagation": [
+    {
+      "name": "FINAL",
+      "clocks": "Kept only if preceded by a filter $\\text{knownAt} \\le \\text{asOf}$. Otherwise `knownAt` is marked `collapsed`.",
+      "measures": "Kept."
+    },
+    {
+      "name": "fn.*",
+      "clocks": "Dropped for their outputs.",
+      "measures": "Dropped."
+    },
+    {
+      "name": "sql",
+      "clocks": "Dropped for their outputs.",
+      "measures": "Dropped."
+    },
+    {
+      "name": "withRoles",
+      "clocks": "The roles it names replace any earlier ones from this point on, and count as annotated.",
+      "measures": "Same."
+    },
+    {
+      "name": "expect",
+      "clocks": "Unchanged.",
+      "measures": "Unchanged."
+    },
+    {
+      "name": "cached",
+      "clocks": "Unchanged.",
+      "measures": "Unchanged."
+    },
+    {
+      "name": "bind",
+      "clocks": "Unchanged.",
+      "measures": "Unchanged."
+    }
+  ]
+}
