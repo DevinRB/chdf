@@ -92,8 +92,12 @@ npm run status    # the dogfood report, on a fixture
 
 Node 22.18 or later. Tests run against ClickHouse in-process through the [`chdb`](https://www.npmjs.com/package/chdb) package, a development dependency whose name resembles this one by coincidence.
 
+## Licence
+
+Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+
 ## Not yet
 
-No licence has been chosen, so nothing here is licensed for use outside this repository. No package is published. There is no telemetry, and there will not be.
+No package is published, and the repository is private. There is no telemetry, and there will not be.
 
 chdf is not affiliated with ClickHouse, Inc.
