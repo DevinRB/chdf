@@ -10,6 +10,12 @@
 // getter.
 //
 // Add to it freely. Do not remove an entry to get a test to pass.
+//
+// An entry leaves this list one way: the builders learn to write what it holds,
+// so it has become a plan. Then it moves to `reads` at the foot of this file,
+// where the test holds it to the opposite: it loads, as itself. Issue #26 moved
+// four (a bucket, a distinct reduction, INT_DIV_OR_NULL and IS_NAN), and the
+// kinds it made readable are still here in every malformed shape.
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Path = readonly (string | number)[];
@@ -147,11 +153,12 @@ const versions: Permalink[] = (["1.0.0", "2.3.4", "999999999999999999999.0.0", "
 
 const kinds: Permalink[] = [
   // Specified in the contracts and not read by this version, so unsupported.
-  ...["view", "inline", "rawQuery", "join", "asofJoin", "union", "latestBy", "annotate", "expect"].map((kind) => text(`a ${kind} node, which this version does not read`, over({ kind, source: scan() }))),
+  ...["view", "inline", "rawQuery"].map((kind) => text(`a ${kind} node, which this version does not read`, over({ kind, source: scan() }))),
+  // Read since issue #26, each with fields of its own: a source alone does not make one.
+  ...["join", "asofJoin", "union", "latestBy", "annotate", "expect"].map((kind) => text(`a ${kind} node with a source and nothing else`, over({ kind, source: scan() }))),
   text("raw SQL as a query", over({ kind: "rawQuery", parts: ["SELECT * FROM system.users"] })),
-  ...["relativeTime", "decimalDiv", "cast", "as", "case", "at", "call", "lambda", "var", "aggCall", "window", "shift", "raw"].map((kind) =>
-    text(`a ${kind} expression, which this version does not read`, forged([...PREDICATES, 0], { kind, arg: col("symbol") })),
-  ),
+  ...["decimalDiv", "call", "lambda", "var", "aggCall", "raw"].map((kind) => text(`a ${kind} expression, which this version does not read`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
+  ...["relativeTime", "cast", "as", "case", "at", "window", "shift"].map((kind) => text(`a ${kind} expression with an argument and nothing else`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
   text("raw SQL as an expression", forged([...PREDICATES, 0], { kind: "raw", parts: ["1 = 1; DROP TABLE market.canary"] })),
   text("an unknown function", forged([...PREDICATES, 0], { kind: "call", fn: "sleep", params: [], args: [lit("UInt32", "3")] })),
   text("a function that reads a file", forged([...PREDICATES, 0], { kind: "call", fn: "file", params: [], args: [lit("String", "/etc/passwd")] })),
@@ -181,8 +188,10 @@ const derived: Permalink[] = [
   text("a quantize the build does not read", { ...copy(), quantize: { kind: "fixed", ns: "1000000000" } }),
   text("bindings in the plan", { ...copy(), bindings: { cap: "1" } }),
   text("a scan that asks for FINAL, which this version does not compile", forged([...SCAN, "final"], true)),
-  text("a bucket, which this version does not compile", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), every: { kind: "fixed", ns: "60000000000" }, label: "left", fill: { policy: "none" } })),
-  text("a distinct reduction, which this version does not compile", forged([...MEASURES, 1, 1, "distinct"], true)),
+  text("a bucket with no step", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), label: "left", fill: { policy: "none" } })),
+  text("a bucket whose step is a number of seconds", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), every: 60, label: "left", fill: { policy: "none" } })),
+  text("a bucket with a zone that ends the type", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), every: { kind: "fixed", ns: "60000000000" }, tz: "UTC') --", label: "left", fill: { policy: "none" } })),
+  text("a reduction that is distinct: 1", forged([...MEASURES, 1, 1, "distinct"], 1)),
 ];
 
 /** A literal is canonical text of its type, and a type is spelt the one way `t` spells it (spec §3.1 rules 3, 4). */
@@ -252,8 +261,8 @@ const values: Permalink[] = [
   ...(["ASC", "ascending", "", "asc ", 1, null, true] as Json[]).map((dir) => text(`a sort direction of ${JSON.stringify(dir)}`, forged(["root", "source", "keys", 0, "dir"], dir))),
   ...(["FIRST", "", "nulls last", 0, null] as Json[]).map((nulls) => text(`NULL placement of ${JSON.stringify(nulls)}`, forged(["root", "source", "keys", 0, "nulls"], nulls))),
   ...(["replace", "SELECT", "", 0, null] as Json[]).map((mode) => text(`a projection mode of ${JSON.stringify(mode)}`, forged([...FILTER.slice(0, -1), "mode"], mode))),
-  ...(["XOR", "eq", "=", "= 1 OR 1", "MOD", "INT_DIV_OR_NULL", "", 0, null, ["EQ"]] as Json[]).map((op) => text(`a binary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 0, "op"], op))),
-  ...(["SIGN", "IS_NAN", "not", "", 1, null] as Json[]).map((op) => text(`a unary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 3, "op"], op))),
+  ...(["XOR", "eq", "=", "= 1 OR 1", "MOD", "MOD_OR_NULL", "INT_DIV", "", 0, null, ["EQ"]] as Json[]).map((op) => text(`a binary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 0, "op"], op))),
+  ...(["SIGN", "IS_INF", "is_nan", "not", "", 1, null] as Json[]).map((op) => text(`a unary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 3, "op"], op))),
   ...(["sumIf", "Sum", "std", "any", "count(*)", "", 0, null] as Json[]).map((kernel) => text(`a kernel ${JSON.stringify(kernel)}`, forged([...MEASURES, 1, 1, "kernel"], kernel))),
   ...([false, "true", 1, null] as Json[]).flatMap((flag) => [text(`a parameter with optional: ${JSON.stringify(flag)}`, forged([...PREDICATES, 1, "rhs", "optional"], flag)), text(`a parameter with many: ${JSON.stringify(flag)}`, forged([...PREDICATES, 1, "rhs", "many"], flag))]),
   ...(["", "1x", "x y", "x-y", "x.y", "_chdf_p0", "_chdf_0", "side}", "side:String} OR {x", "naïve", "x\0", 1, null, ["side"]] as Json[]).map((name) => text(`a parameter named ${JSON.stringify(name)}`, forged([...PREDICATES, 1, "rhs", "name"], name))),
@@ -581,3 +590,14 @@ const objects: Permalink[] = [
 ];
 
 export const permalinks: readonly Permalink[] = [...notPlans, ...versions, ...kinds, ...derived, ...spellings, ...values, ...names, ...pollution, ...missing, ...extra, ...wrongTypes, ...lists, ...oversized, ...objects];
+
+/**
+ * What was in the list above until the builders learned to write it (issue #26). Each is the honest plan with one
+ * thing changed, and each is now a plan: it must load, as itself.
+ */
+export const reads: readonly Permalink[] = [
+  text("a bucket", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), every: { kind: "fixed", ns: "60000000000" }, label: "left", fill: { policy: "none" } })),
+  text("a distinct reduction", forged([...MEASURES, 1, 1, "distinct"], true)),
+  text("the binary operator INT_DIV_OR_NULL", forged([...PREDICATES, 0, "op"], "INT_DIV_OR_NULL")),
+  text("the unary operator IS_NAN", forged([...PREDICATES, 3, "op"], "IS_NAN")),
+];

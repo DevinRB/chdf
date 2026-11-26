@@ -6,7 +6,7 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 17 714 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
+| `core.gzip` | 23 524 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
 | `core.gzip.max` | 30 000 B | ceiling | The ceiling of spec §3.2. Still a hypothesis: see "Open" below |
 | `guide.gzip` | 8 660 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the four data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
 | `types.current.instantiations` | 267 752 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
@@ -60,13 +60,28 @@ That is no longer how the core is composed. Decision 0022 (issue #82) moved `gui
 
 One bundle that imports both entry points is 26 099 B. That is more than the 25 190 B of before, because the two no longer share `errors.json`: its fixes are in both.
 
+Issue #26 built the rest of the builder surface: 35 more members, 132 of the 245 the contracts specify. The core went from 17 714 B to 23 524 B, which is 5 810 B, about 166 B a member, and is at 78 % of its ceiling. What each group costs is the core's size less its size with that group's source taken out and bundled again, so the groups do not add up to the total: what they share (reading durations, sort keys and options, the closed sets of words a plan may hold, and the hash of a node with two inputs) is the remaining 1.1 kB.
+
+| Group, with the rows `loadPlan` reads it by | gzip |
+| :-- | --: |
+| `join`, `asofJoin` | 1 198 B |
+| `expect`, `withRoles`, `law.*`, and the roles a plan may declare | 1 071 B |
+| `fillNull`, `cast`, `as`, `floordiv`, `isNaN`, `nanToNull`, `at`, `when`, `ago` | 612 B |
+| `resample` and its bucket | 465 B |
+| `sql()` reading a plan once for what has no lowering, to refuse it by name | 402 B |
+| `union`, `latestBy`, the frame's `nanToNull` | 369 B |
+| `first`, `last`, `sumOrNull`, `std`, `var`, `cov`, `corr`, `wavg`, `ewm`, `distinct` | 286 B |
+| `shift`, `diff`, `cum`, `over` | 263 B |
+
+These are builders only: each makes its node of the plan, and the lowerings that turn the nodes into SQL are not in this number.
+
 ## Open
 
 These are budgets the spec states and nothing has measured, because what they bound is not built. None is held by a gate. Each keeps its **[HYP]** in spec §3.2 until the milestone named there builds the entry point.
 
 | Entry point | Spec §3.2 | Standing |
 | :-- | :-- | :-- |
-| `chdf`, complete | 30 KB ceiling **[HYP M1]** | **Open.** Decision 0010 found the entry point at 22.3 kB with 96 of its 238 members built, three quarters of the ceiling spent, and judged the ceiling unlikely to hold as the core was then composed. The spec names the way out, a split, and the first one is made: with the guide and its data in `chdf/guide` (decision 0022) the core is 17.7 kB with 96 of its members built, three fifths of the ceiling, and the ceiling is a ceiling of what importing `chdf` costs. The `expr` parser, canonical source, the catalog, the probe, the transport and the fallback codec are still not started, and how large the complete core will be is still not measured: a straight line by member gave 29.6, 38.4 and 55.3 kB at the three commits of decision 0010, which shows that members do not predict bytes, not what the answer is. M1B measures the complete core |
+| `chdf`, complete | 30 KB ceiling **[HYP M1]** | **Open.** Decision 0010 found the entry point at 22.3 kB with 96 of its 238 members built, three quarters of the ceiling spent, and judged the ceiling unlikely to hold as the core was then composed. The spec names the way out, a split, and the first one is made: with the guide and its data in `chdf/guide` (decision 0022) the core is 17.7 kB with 96 of its members built, three fifths of the ceiling, and the ceiling is a ceiling of what importing `chdf` costs. With every builder that needs no later milestone built (issue #26) it is 23.5 kB with 132 of 245, 78 % of the ceiling, and no lowering for what was added. The `expr` parser, canonical source, the catalog, the probe, the transport and the fallback codec are still not started, and how large the complete core will be is still not measured: a straight line by member gave 29.6, 38.4 and 55.3 kB at the three commits of decision 0010, which shows that members do not predict bytes, not what the answer is. M1B measures the complete core |
 | `chdf/arrow` | To be set at M1C (decision 0011) | Open: not built. Experiment E2 measured Flechette's reader at 9.5 kB and 9.8 kB with a framing check. This experiment measured the reader independently at 9 450 B, and Flechette 2.8.1 whole at 17 050 B |
 | `chdf/packs/ts` | 2–4 KB **[HYP]** | Open: not built |
 | `chdf/advise` | **[HYP M3]** | Open: not built |

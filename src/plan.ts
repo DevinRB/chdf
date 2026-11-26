@@ -1,16 +1,21 @@
-// The plan: structure only (spec §3.1). These are the plan nodes built so far,
-// with the same shapes as `PlanNode` in the contracts.
+// The plan: structure only (spec §3.1). These are the plan nodes that are built,
+// with the same shapes as `PlanNode` in the contracts. `view`, `inline` and
+// `rawQuery` have no builder yet, so they are not here and `loadPlan` refuses them.
 
-import type { Node } from "./expr.ts";
+import type { Duration, FixedDuration, JoinCardinality, LawRequirement, Roles } from "../spec/contracts.ts";
+import type { Node, SortKey } from "./expr.ts";
 
-export interface SortKey {
-  readonly expr: Node;
-  readonly dir: "asc" | "desc";
-  /** Always explicit (S2). */
-  readonly nulls: "first" | "last";
-}
+export type { SortKey };
 
 export type Named = readonly [name: string, value: Node];
+
+export interface Bucket {
+  readonly on: Node;
+  readonly every: Duration;
+  readonly tz?: string;
+  readonly label: "left" | "right";
+  readonly fill: { readonly policy: "none" | "locf" | "zero" | "linear"; readonly stalenessCap?: FixedDuration };
+}
 
 export type PlanNode =
   | { readonly kind: "scan"; readonly database: string; readonly table: string; readonly final: false }
@@ -22,13 +27,43 @@ export type PlanNode =
       readonly kind: "aggregate";
       readonly source: PlanNode;
       readonly keys: readonly Named[];
-      readonly bucket: null;
+      readonly bucket: Bucket | null;
       readonly measures: readonly Named[];
       readonly dropNullKeys: boolean;
     }
   | { readonly kind: "distinct"; readonly source: PlanNode }
   | { readonly kind: "sort"; readonly source: PlanNode; readonly keys: readonly SortKey[] }
-  | { readonly kind: "limit"; readonly source: PlanNode; readonly n: number; readonly offset: number };
+  | { readonly kind: "limit"; readonly source: PlanNode; readonly n: number; readonly offset: number }
+  | {
+      readonly kind: "join";
+      readonly how: "inner" | "left" | "semi" | "anti";
+      readonly left: PlanNode;
+      readonly right: PlanNode;
+      readonly on: readonly string[];
+      readonly where: readonly Node[];
+      readonly nullsEqual: boolean;
+      readonly expect: JoinCardinality;
+      readonly validate: boolean;
+      readonly rightSuffix: string;
+    }
+  | {
+      readonly kind: "asofJoin";
+      readonly how: "left" | "inner";
+      readonly left: PlanNode;
+      readonly right: PlanNode;
+      readonly on: readonly string[];
+      readonly time: readonly [left: string, right: string];
+      readonly direction: "backward" | "forward";
+      readonly allowExact: boolean;
+      readonly tolerance: FixedDuration | null;
+      readonly tieBreak: readonly SortKey[] | "unique";
+      readonly validate: { readonly valid: Node; readonly statusAs: string } | null;
+      readonly rightSuffix: string;
+    }
+  | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }
+  | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly Node[]; readonly orderBy: readonly SortKey[] }
+  | { readonly kind: "annotate"; readonly source: PlanNode; readonly roles: Roles }
+  | { readonly kind: "expect"; readonly source: PlanNode; readonly laws: readonly LawRequirement[] };
 
 export interface Plan {
   readonly irVersion: string;
@@ -105,6 +140,9 @@ export function canonicalize(plan: Plan): string {
   return write(plan);
 }
 
+/** The canonical text of a part of a plan: what puts the laws of an `expect` node in their one order. */
+export const canonicalText: (part: unknown) => string = write;
+
 /**
  * MurmurHash3_x86_128 with seed 0 (Austin Appleby, public domain): the sixteen
  * output bytes in the order the reference writes them, as lower-case hex.
@@ -174,23 +212,31 @@ const hashes = new WeakMap<PlanNode, string>();
 /**
  * A synchronous 128-bit fingerprint of the canonical plan, as 32 hex digits
  * (spec §3.1). It is a Merkle hash: a node's hash is `hash128` of its canonical
- * JSON with its child replaced by the child's hash, and the plan's hash is
- * `hash128` of the canonical plan with `root` replaced by the root's hash.
+ * JSON with each child replaced by that child's hash (`source`; the `left` and
+ * `right` of a join; the `inputs` of a union), and the plan's hash is `hash128`
+ * of the canonical plan with `root` replaced by the root's hash.
  *
  * Hashes are computed when first asked for and remembered per node, so building
  * a chain costs nothing, and hashing a chain whose source was hashed before
  * costs one node (decisions/0009). Nothing may treat it as proof of equality.
  */
 export function planHash(plan: Plan): string {
-  // Down to the first node already hashed, then back up. A loop, so a deep chain cannot exhaust the stack.
+  return hashOf({ ...plan, root: nodeHash(plan.root) });
+}
+
+function nodeHash(root: PlanNode): string {
+  // Down to the first node already hashed, then back up. A loop, so a deep chain cannot exhaust the stack:
+  // only a join or a union calls again, once for each input.
   const pending: PlanNode[] = [];
   let below: string | undefined;
-  for (let node: PlanNode | undefined = plan.root; node && (below = hashes.get(node)) === undefined; node = "source" in node ? node.source : undefined) {
+  for (let node: PlanNode | undefined = root; node && (below = hashes.get(node)) === undefined; node = "source" in node ? node.source : undefined) {
     pending.push(node);
   }
   for (let node = pending.pop(); node; node = pending.pop()) {
-    below = hashOf("source" in node ? { ...node, source: below } : node);
+    below = hashOf(
+      "source" in node ? { ...node, source: below } : "left" in node ? { ...node, left: nodeHash(node.left), right: nodeHash(node.right) } : "inputs" in node ? { ...node, inputs: node.inputs.map(nodeHash) } : node,
+    );
     hashes.set(node, below);
   }
-  return hashOf({ ...plan, root: below });
+  return below!;
 }

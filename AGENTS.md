@@ -61,4 +61,5 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `node tools/data.ts --write` | Regenerate `spec/data/types.json` and `reductions.json` after the contracts change, and `rules.json` after `LAWS.md` does |
 | `npm run laws` | The tests, then one line per row of `LAWS.md`. `-- --at M1A` lists what closing M1A needs; `-- --pin` re-pins the checked rows |
 | `npm run surface` | Every member the contracts specify, and whether it is built |
+| `npm run browsers` | The L1, L2 and L10 fixtures of the builders, bundled and run in Node, Chromium and Firefox, as a table. Not a gate: a run to make and record (`-- --record`, `experiments/A4/`) when the builders or the namespaces change |
 | `npm run support` | Rewrite the README's support table from `test/support.json`, after putting a nightly run's `support` artifact there. `tools/conformance.ts` says how a cell is run on a server |

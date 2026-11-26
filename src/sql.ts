@@ -12,7 +12,7 @@
 
 import { ident, paramName, typeText } from "./classify.ts";
 import { fail, nearest, notYet } from "./errors.ts";
-import { absoluteType, arithmeticType, negatedType, nodeType, powerType, quotientType, sumType, type Node } from "./expr.ts";
+import { absoluteType, arithmeticType, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode, type SortKey } from "./plan.ts";
 import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
@@ -58,6 +58,46 @@ export function userName(name: unknown, what: string): string {
   if (typeof name !== "string" || name.length === 0) return fail("E-NAME", `${what} needs a name.`);
   if (name.startsWith(RESERVED)) fail("E-NAME", `Names that begin with ${RESERVED} are reserved (§10): ${name}.`);
   return name;
+}
+
+// ---- what is built and not compiled yet ------------------------------------------
+//
+// The builders make more than this file lowers (issue #26: the whole builder
+// surface; the lowerings arrive with the packages that verify each on the engine).
+// Before anything is printed the plan is read once for a node, an operator, a
+// kernel or an option that has no lowering here, and the first one found refuses
+// by name. So `sql()` on such a plan is E-CAPABILITY, never SQL that means
+// something else.
+
+/** The node kinds with a lowering. */
+const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|col|param|lit|unary|bin|cast|in|agg)$/;
+const KERNELS = /^(count|sum|mean|min|max|nunique|quantile)$/;
+/** The verb or operator a user wrote, where the node does not carry its name. */
+const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", INT_DIV_OR_NULL: "floordiv" };
+const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
+
+/** A loop over an explicit stack, so a deep plan costs no stack (L13). */
+function compiles(root: PlanNode): void {
+  const todo: unknown[] = [root];
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object") continue;
+    const node = value as { kind?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean };
+    const option = node.kind === "agg" ? Object.keys(node.options!).find((name) => name !== "p") : undefined;
+    const waits =
+      node.kind === undefined || Array.isArray(value) ? undefined
+      : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
+      : node.side ? "a reference to one side of a join"
+      : node.bucket ? "resample()"
+      : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
+      : node.kind !== "agg" ? undefined
+      : !KERNELS.test(node.kernel!) ? `${node.kernel}()`
+      : node.distinct ? "distinct() on a reduction"
+      : option && `${node.kernel}({ ${option} })`;
+    if (waits) notYet(`Compiling ${waits}`);
+    // Pushed one by one: a list may be longer than a call takes arguments.
+    for (const part of Object.values(value)) todo.push(part);
+  }
 }
 
 interface Stage {
@@ -186,6 +226,8 @@ class Compiler {
         stage.limit = { n: node.n, offset: node.offset };
         return stage;
       }
+      default:
+        return notYet(`Compiling ${node.kind}()`);
     }
   }
 
@@ -248,13 +290,15 @@ class Compiler {
           case "IS_NULL": return { sql: `(${arg.sql} IS NULL)`, rt: BOOL };
           case "NEG": return { sql: `negate(${arg.sql})`, rt: negatedType(arg.rt) };
           case "ABS": return { sql: `abs(${arg.sql})`, rt: absoluteType(arg.rt) };
+          default: return notYet(`Compiling ${node.op}`);
         }
       }
       case "cast": {
         // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
+        // What is pinned on the engine is what `widen()` writes: the next size up. Any other cast waits for its own lowering.
         const to = (t as unknown as Record<string, { readonly rt: RType } | undefined>)[node.to];
-        if (!to || !/^(U?Int\d+|Float64)$/.test(node.to)) return notYet(`A cast to ${node.to}`);
         const arg = this.expr(node.arg, stage);
+        if (!to || !/^(U?Int\d+|Float64)$/.test(node.to) || !/int|float/.test(arg.rt.kind) || widenedType(arg.rt).text !== node.to) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`);
         return { sql: `to${node.to}(${arg.sql})`, rt: nullable(to.rt, arg.rt.nullable) };
       }
       case "bin":
@@ -268,6 +312,8 @@ class Compiler {
       }
       case "agg":
         return this.#agg(node, stage);
+      default:
+        return notYet(`Compiling ${node.kind}`);
     }
   }
 
@@ -276,7 +322,7 @@ class Compiler {
     const lhs = untyped(node.lhs) ? null : this.expr(node.lhs, stage);
     const rhs = this.expr(node.rhs, stage, lhs?.rt);
     const left = lhs ?? this.expr(node.lhs, stage, rhs.rt);
-    const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR" } as const;
+    const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "" } as const;
     if (node.op === "DIV") return { sql: `(toFloat64(${left.sql}) / toFloat64(${rhs.sql}))`, rt: quotientType(left.rt, rhs.rt) };
     if (node.op === "POW") return { sql: `pow(${left.sql}, ${rhs.sql})`, rt: powerType(left.rt, rhs.rt) };
     const sql = `(${left.sql} ${symbol[node.op]} ${rhs.sql})`;
@@ -305,6 +351,8 @@ class Compiler {
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
         return { sql: `quantileExactInclusiveOrNull(${slot(name, "Float64")})(${arg})`, rt: nullable(FLOAT) };
       }
+      default:
+        return notYet(`Compiling ${node.kernel}()`);
     }
   }
 
@@ -346,7 +394,7 @@ function parameters(root: PlanNode): Map<string, boolean> {
       case "sort": node.keys.forEach((k) => expr(k.expr)); break;
       default: break;
     }
-    plan(node.source);
+    if ("source" in node) plan(node.source);
   };
   plan(root);
   return found;
@@ -376,12 +424,13 @@ function checkOptionalPlacement(root: PlanNode): void {
       case "sort": node.keys.forEach((k) => refuse(k.expr, "a sort key")); break;
       default: break;
     }
-    plan(node.source);
+    if ("source" in node) plan(node.source);
   };
   plan(root);
 }
 
 export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>): Compiled {
+  compiles(root);
   const named = parameters(root);
   for (const name of bindings.keys()) {
     if (!named.has(name)) {

@@ -18,6 +18,7 @@ queries.ts ──chdf──▶ sql() + params ───────────�
 | `fixture.ts` | A fixed picture of a repository in mid-flight, for the tests |
 | `engine.ts` | ClickHouse in the test process, or a server over HTTP when `CHDF_ENGINE_URL` names one (the nightly matrix). Also what the engine tests in `test/` use |
 | `coverage.ts` | Asks the library about every member the contracts specify: built, specified, or missing |
+| `uses.ts` | One real call of every built verb, operator and reduction, typed by the contracts. What `coverage.ts` means by built: the call returns a frame whose plan loads back from its bytes as itself |
 | `report.ts` | Runs the questions and renders the status issue |
 | `golden/` | What each question sent and what came back on the fixture, and the built surface. Rewritten only by `npm run golden` |
 
@@ -27,12 +28,14 @@ A question is on one of four rungs. Nobody promotes a question: it climbs when t
 
 | Rung | Means | Shown by |
 | :-- | :-- | :-- |
-| 1 written | It type-checks against the contracts. Building it refuses with `E-CAPABILITY`, and the report says what it waits for | `golden/<id>.sql` holds two comment lines |
+| 1 written | It type-checks against the contracts. Building or compiling it refuses with `E-CAPABILITY`, and the report says what it waits for: a verb by name when nothing builds it, `Compiling` that verb when its plan builds and its lowering is missing | `golden/<id>.sql` holds two comment lines |
 | 2 compiles | `sql()` returns | The plan's hash, the SQL and its parameters are pinned |
 | 3 answers | The SQL runs on the engine | The answer on the fixture is pinned |
 | 4 native | `collect()` over chdf's own transport | Arrives with issue D1 |
 
 A question that compiles and that the engine refuses is a bug in the compiler, and the tests fail on it.
+
+**Built is not compiled.** `golden/surface.txt` says which members are built, and built means the builder: the member makes its node of the plan, and that plan is a permalink. It does not mean `sql()` can lower the node. The ladder is where that shows: a question whose verbs are all built and not all lowered is still on rung 1, and its "waits for" begins with `Compiling`.
 
 ## Adding a question
 

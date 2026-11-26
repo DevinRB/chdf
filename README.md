@@ -64,12 +64,12 @@ What to notice:
 - **`symbols` was optional and omitted, so its criterion is gone.** Bound to `["SPY"]`, the same chain adds ``AND (_chdf_0.`symbol` IN {symbols:Array(String)})``.
 - **The parameters took their types from the columns beside them.** `from` is a `DateTime64(3, 'UTC')` because `ts` is.
 - **A sum over no rows is 0 and a division is a true division**, whatever the server's settings say.
-- **Mistakes are caught when the chain is built:**
+- **Mistakes are caught when the chain is built**, and what is built and cannot be compiled yet says so by name:
 
   ```
   E-VALUE: "HOLD" is not a label of the column: BUY, SELL (S25).
   E-NAME: There is no column "prise". Did you mean "price"?
-  E-CAPABILITY: join() is specified but not implemented yet.
+  E-CAPABILITY: Compiling join() is specified but not implemented yet.
   ```
 
 The line breaks in the SQL above are added for reading. `sql()` returns one line.
