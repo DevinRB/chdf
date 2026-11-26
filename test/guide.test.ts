@@ -58,10 +58,12 @@ test("§3.2: guide() names every verb of verbs.json, with its schema, order and 
 test("§3.2: guide() names every law and rule of LAWS.md, as LAWS.md states it", () => {
   const parsed = parseLaws(lawsText);
   assert.deepEqual(parsed.problems, []);
-  assert.equal(parsed.laws.length, 15 + 26);
+  // A law that falls due in two parts has a second row (`L8/wire`), which repeats the statement and is not a law of its own.
+  const own = parsed.laws.filter((law) => !law.part);
+  assert.equal(own.length, 15 + 26);
   const rules = file<RulesFile>("rules.json");
   // The ids the law suite reads are the ids the data file carries, in order.
-  assert.deepEqual([...rules.laws, ...rules.rules].map((row) => row.id), parsed.laws.map((law) => law.id));
+  assert.deepEqual([...rules.laws, ...rules.rules].map((row) => row.id), own.map((law) => law.id));
   for (const law of rules.laws) {
     const line = under("Laws").find((l) => l.startsWith(`${law.id}. `));
     assert.ok(line?.includes(law.forAll) && line.includes(law.holds), `${law.id}: ${line}`);
@@ -103,7 +105,7 @@ test("§14: rules.json is what LAWS.md generates, and a change to either side is
   assert.match(rulesProblems({ ...rules, laws: rules.laws.slice(1) }, generated).join("\n"), /L1 is missing, and LAWS\.md gives/);
   // The other direction: LAWS.md moves and the file stays.
   assert.match(rulesProblems(rules, rulesTable(lawsText.replace("| L3 | plans `p` |", "| L3 | plans `q` |"))).join("\n"), /L3 is .*plans `p`.*and LAWS\.md gives .*plans `q`/);
-  assert.match(rulesProblems(rules, rulesTable(`${lawsText}\n| S27 | A new rule. | \`semantics/S27\` | M2 |`)).join("\n"), /S27 is missing, and LAWS\.md gives/);
+  assert.match(rulesProblems(rules, rulesTable(`${lawsText}\n| S27 | A new rule. | fixture | \`semantics/S27\` | M2 |`)).join("\n"), /S27 is missing, and LAWS\.md gives/);
 });
 
 test("§14: guide() is generated from the data: a change to any data file is a change to the guide", async () => {

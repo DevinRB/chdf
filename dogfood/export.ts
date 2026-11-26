@@ -66,7 +66,7 @@ export function workflowOf(run: Pick<RawRun, "name" | "path">): string {
 
 /** The law suite's verdicts as rows of the `laws` table. */
 export function lawRows(verdicts: readonly Verdict[]): object[] {
-  return verdicts.map((v) => ({ id: v.id, kind: v.kind, evidence: v.evidence.join(", "), check: v.check, due: v.due, checked: v.checked }));
+  return verdicts.map((v) => ({ id: v.id, law: v.law, part: v.part, kind: v.kind, evidence: v.evidence.join(", "), check: v.check, due: v.due, checked: v.checked }));
 }
 
 const FAILED = new Set(["failure", "timed_out", "startup_failure"]);

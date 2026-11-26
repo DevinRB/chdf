@@ -159,11 +159,11 @@ export const questions: readonly Question[] = [
   },
   {
     id: "laws",
-    asks: "How many laws are checked at their recorded evidence?",
+    asks: "How many rows of LAWS.md are checked at their recorded evidence, by the milestone that needs them?",
     frame: () =>
       laws
         .groupBy("due")
-        .agg((r) => ({ checked: count().where(r.checked), laws: count() }))
+        .agg((r) => ({ checked: count().where(r.checked), rows: count() }))
         .sortBy("due"),
   },
 

@@ -74,7 +74,7 @@ test("the report renders from the answers", () => {
   const text = render(answers, coverage(), "Fixture.");
   assert.match(text, /\| milestone \| done \| doing \| ready \| blocked \| dropped \| total \|\n[^\n]*\n\| M0 \| 3 \| 2 \| 4 \| 0 \| 1 \| 10 \|/);
   assert.match(text, /questions answer/);
-  assert.match(text, /### Laws and rules checked at their recorded evidence[^\n]*\n\n\| due \| checked \| laws \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M2 \| 0 \| 1 \|/);
+  assert.match(text, /### Rows of LAWS\.md checked at their recorded evidence[^\n]*\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|/);
 });
 
 test("export: status comes from state, the doing label and open needs", () => {

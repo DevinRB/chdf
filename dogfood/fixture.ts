@@ -39,15 +39,18 @@ const pull = (number: number, title: string, body: string, sha: string, created:
   head: { sha },
 });
 
-// Six rows in the form of LAWS.md, and a test run in the form the reporter prints. L1 and the two
-// rules are checked; L8 has a fixture where a property is recorded; L3 and S16 have nothing.
+// Seven rows in the form of LAWS.md, and a test run in the form the reporter prints. L1 and the two
+// rules are checked; L8 has a fixture where a property is recorded; L3 and S16 have nothing, and
+// neither has the later part of L8, which no test that names L8 can check.
 const LAWS = `
+**Last milestone closed: none.**
 | L1 | frames | no request is made | fixture | \`laws/L01-explicit-execution\` | M1A |
 | L3 | plans | rewrites preserve rows | property | \`laws/L03-rewrites-preserve\` | M1A |
-| L8 | values | a value travels as a parameter | property | \`laws/L08-no-splices\` | M1A, and M1C on the wire |
-| S2 | Every sort emits explicit NULL placement. | \`semantics/S02\` | M1A |
-| S4 | Over no rows, counts are 0. | \`semantics/S04\` | M1A |
-| S16 | Buckets are left-closed. | \`semantics/S16\` | M2 |
+| L8 | values | a value travels as a parameter | property | \`laws/L08-no-splices\` | M1A |
+| L8/wire | values | a value travels as a parameter | property | \`laws/L08-no-splices/wire\` | M1C on the wire |
+| S2 | Every sort emits explicit NULL placement. | fixture | \`semantics/S02\` | M1A |
+| S4 | Over no rows, counts are 0. | fixture | \`semantics/S04\` | M1A |
+| S16 | Buckets are left-closed. | fixture | \`semantics/S16\` | M2 |
 `;
 const RAN = `
 ✔ L1 [fixture]: a frame is not thenable (0.7ms)

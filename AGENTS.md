@@ -6,7 +6,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 
 1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). Take the first row of "Ready to pick up" unless the owner said otherwise. Add the `doing` label.
 2. **Read.** The issue's "Done when" list is the acceptance. The sections of `spec/spec.md` it names are the meaning. `spec/contracts.ts` is the shape. `LAWS.md` is what must stay true. `npm run guide` is the DSL itself in one reading: read it before writing a chain or a test of one.
-3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers and the evidence it gives: `L8 [property]: …`, `S3, S11 [fixture]: …`. The `laws` gate reads those names.
+3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers and the evidence it gives: `L8 [property]: …`, `S3, S11 [fixture]: …`, and `L8/wire [property]: …` for the later part of a law that has two rows. The `laws` gate reads those names. When a law becomes checked, `npm run laws -- --pin` and commit the line it adds.
 4. **Use it.** If you built a capability, a question in `dogfood/queries.ts` must use it: one that was waiting climbs on its own, or you add one. Whatever was awkward becomes a `kind:friction` issue now, not later.
 5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff. If `size` or `type cost` fails on growth the change is for, `npm run budgets -- --pin`, read the diff, and say in the pull request why the number moved.
 6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue and the board update themselves. On the host, `main` requires one check, named `gates`.
@@ -16,6 +16,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 - **Authority.** `LAWS.md`, then `spec/contracts.ts`, then the prose of `spec/spec.md`, then the code. When they disagree, the higher one is right and the lower one has a defect.
 - **The spec is locked.** Changing `spec/spec.md`, `spec/contracts.ts` or `LAWS.md` needs a file in `decisions/` in the same pull request. The gate enforces it. If the spec is wrong, say so in a decision record; do not code around it.
 - **When a check fails, the code changes.** Never weaken a test, a rejection or a golden file to get to green. Weakening or removing a law, and the expected values under `fixtures/`, wait for the owner (@DevinRB).
+- **A milestone is closed by a decision record** that moves the line `Last milestone closed` in `LAWS.md`, and in no other way. The `laws` gate is red until every law due by that milestone has its check.
 - **The public types are the contracts.** `src/index.ts` exports values typed by `spec/contracts.ts`. Do not add public surface the contracts lack.
 - **Specified and not built refuses by name.** Use `notYet("thing()")` from `src/errors.ts`. Never leave something the contracts name undefined: the gates fail on it.
 - **Every value is a parameter and every identifier is quoted** (L8). No string that came from a user is ever spliced into SQL.
@@ -58,5 +59,6 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `npm run status` | The dogfood report on the fixture. `-- --live` uses this repository's data (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`) |
 | `npm run guide` | What `guide()` returns: every verb, operator, law, rule and code, generated from `spec/data/`. `-- --size` measures it |
 | `node tools/data.ts --write` | Regenerate `spec/data/types.json` and `reductions.json` after the contracts change, and `rules.json` after `LAWS.md` does |
+| `npm run laws` | The tests, then one line per row of `LAWS.md`. `-- --at M1A` lists what closing M1A needs; `-- --pin` re-pins the checked rows |
 | `npm run surface` | Every member the contracts specify, and whether it is built |
 | `npm run support` | Rewrite the README's support table from `test/support.json`, after putting a nightly run's `support` artifact there. `tools/conformance.ts` says how a cell is run on a server |

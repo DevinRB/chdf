@@ -18,6 +18,7 @@
     "golden": "node tools/gates.ts --golden",
     "guide": "node tools/guide.ts",
     "budgets": "node tools/budgets.ts",
+    "laws": "node tools/laws.ts",
     "status": "node dogfood/report.ts",
     "surface": "node dogfood/coverage.ts --list",
     "support": "node tools/conformance.ts readme"
