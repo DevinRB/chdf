@@ -1,0 +1,932 @@
+{
+  "trades and quotes / group by venue": {
+    "pin": "191d21554fe83359",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / group by venue, dropping NULL": {
+    "pin": "a4b375880add2626",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / missing values": {
+    "pin": "3b2030044eb38cd2",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / no rows": {
+    "pin": "096634e2d02c2f7e",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / an empty group": {
+    "pin": "185e897ac29f980d",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / sort, NULLs last": {
+    "pin": "b15608bab012a6d3",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / exact statistics": {
+    "pin": "2a908743ffdf94ea",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "declined": "enum-order"
+    }
+  },
+  "trades and quotes / a half-open range, to the nanosecond": {
+    "pin": "425fa919f1fd311f",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / time order, with its tie-break": {
+    "pin": "f07b414d2bc711cd",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / integer arithmetic": {
+    "pin": "3c16355a36c94380",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / a sequence above 2^53": {
+    "pin": "59dbb41fa6b2db29",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / sequences, exactly": {
+    "pin": "81a85c73745ecd26",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / decimal sums": {
+    "pin": "ebb9fa1d80000ec0",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / the sides, counted": {
+    "pin": "342bdeacc4242479",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "trades and quotes / the venues, listed": {
+    "pin": "8e368285af951cfe",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "discovery / status, counted": {
+    "pin": "b29c1fda6bf6f9c9",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "discovery / status, listed": {
+    "pin": "a576a7d831902a35",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "declined": "enum-order"
+    }
+  },
+  "discovery / tier, listed": {
+    "pin": "816f9a1b1377cfa5",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "discovery / tier, counted": {
+    "pin": "9a91b9890785d14c",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "discovery / region, counted": {
+    "pin": "e06fa2a0ca8ec0d7",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "discovery / region, counted by the restricted identity": {
+    "pin": "99fe4d12594226ea",
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "declined": "no identities"
+    },
+    "embedded": {
+      "declined": "no identities"
+    }
+  },
+  "discovery / venue codes, counted": {
+    "pin": "00c2c4cb780b57fe",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "discovery / the regions that remain": {
+    "pin": "40ab6ed3d1153917",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
+  "discovery / an ASSUME is not relied on": {
+    "pin": "677d4cab2dd31883",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.47.5",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.2.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "join_use_nulls=0",
+        "join_use_nulls=1",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  }
+}

@@ -16,5 +16,5 @@
     "skipLibCheck": true,
     "noUnusedLocals": true
   },
-  "include": ["src", "test", "tools", "dogfood", "experiments"]
+  "include": ["src", "test", "tools", "dogfood", "experiments", "fixtures"]
 }

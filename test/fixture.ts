@@ -1,5 +1,8 @@
 // The small trade table every engine test reads. Values are chosen so that each
 // rule under test has a row that would expose a wrong lowering.
+//
+// It stays as it is: the engine tests assert against these four rows. The fixtures
+// of spec §14 are in fixtures/, and test/fixtures.test.ts checks them.
 
 import { Engine } from "../dogfood/engine.ts";
 import { t, tableRef } from "../src/index.ts";

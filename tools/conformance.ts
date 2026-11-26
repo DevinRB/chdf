@@ -43,7 +43,7 @@ export const PROFILES = [
 ] as const;
 
 /** What a cell runs. */
-export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts"] as const;
+export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts"] as const;
 
 /** `absent`: the server has no such setting, so the profile does not exist there (§14: "where they exist"). */
 export type Status = "pass" | "fail" | "absent";

@@ -42,7 +42,8 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `BUDGETS.md` | What chdf may cost, as measured. The gates read their numbers from it. A ceiling there moves only by a decision record |
 | `decisions/` | Why things are the way they are |
 | `src/` | The library. `index.ts` is the entry point |
-| `test/` | Unit, golden and engine tests. `fixture.ts` is the table the engine tests read. `reference.ts` is the reference interpreter, `generate.ts` the plan generator, and `differential.ts` holds the two to each other and lists what is known to disagree |
+| `fixtures/` | The databases the semantic rules are checked against: tables, rows and pinned expected rows, and the sheet the owner reviews them from. See `fixtures/README.md` |
+| `test/` | Unit, golden and engine tests. `fixture.ts` is the small table the engine tests read, and `fixtures.test.ts` holds every source to `fixtures/`. `reference.ts` is the reference interpreter, `generate.ts` the plan generator, and `differential.ts` holds the two to each other and lists what is known to disagree |
 | `dogfood/` | The project's own data as chdf tables, the questions asked of it, and the report. See `dogfood/README.md` |
 | `tools/` | The gates and what they call |
 | `experiments/` | One directory per experiment: the method, the script and the raw results behind a decision |
