@@ -109,7 +109,8 @@ class Compiler {
     if (stage.groupBy.length) parts.push(`GROUP BY ${stage.groupBy.join(", ")}`);
     if (stage.orderBy.length) parts.push(`ORDER BY ${stage.orderBy.join(", ")}`);
     if (stage.limit) parts.push(`LIMIT ${stage.limit.n}${stage.limit.offset ? ` OFFSET ${stage.limit.offset}` : ""}`);
-    return parts.join(" ");
+    // Concatenated, not joined: a join copies the text of every stage inside this one, once for each stage around it.
+    return parts.reduce((sql, part) => `${sql} ${part}`);
   }
 
   #wrap(stage: Stage): Stage {

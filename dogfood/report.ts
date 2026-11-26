@@ -27,6 +27,8 @@ export interface Answer {
   /** Rung 1: what the question waits for, in the library's own words. */
   readonly waits?: string;
   readonly sql?: string;
+  /** Rungs 2 and 3: the hash of the question's plan (spec §3.1). A question that does not build has no plan, so it has none. */
+  readonly planHash?: string;
   readonly params?: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
   readonly rows?: readonly Row[];
   /** Rung 2: why the engine refused. This is a defect, and the tests fail on it. */
@@ -55,11 +57,11 @@ export function ask(question: Question, engine: Engine, now: string): Answer {
     if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
     throw error;
   }
-  const { sql, params } = compiled;
+  const { sql, params, planHash } = compiled;
   try {
-    return { id, asks, rung: 3, sql, params, rows: engine.run(frame) };
+    return { id, asks, rung: 3, sql, planHash, params, rows: engine.run(frame) };
   } catch (error) {
-    return { id, asks, rung: 2, sql, params, error: String(error).split("\n")[0]! };
+    return { id, asks, rung: 2, sql, planHash, params, error: String(error).split("\n")[0]! };
   }
 }
 
@@ -83,7 +85,7 @@ const RUNG = { 1: "written", 2: "compiles", 3: "answers" } as const;
 export function golden(answer: Answer): string {
   const lines = [`-- ${answer.id}: ${answer.asks}`, `-- rung ${answer.rung}, ${RUNG[answer.rung]}${answer.rung === 1 ? `. Waits for: ${answer.waits}` : ""}`];
   if (answer.rung === 1) return `${lines.join("\n")}\n`;
-  lines.push(answer.sql ?? "");
+  lines.push(`-- plan ${answer.planHash}`, answer.sql ?? "");
   for (const p of answer.params ?? []) lines.push(`-- ${p.name} ${p.type} = ${JSON.stringify(p.value)}`);
   if (answer.error) lines.push(`-- the engine refused: ${answer.error}`);
   else {

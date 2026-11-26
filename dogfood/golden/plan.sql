@@ -1,5 +1,6 @@
 -- plan: Where does each milestone stand?
 -- rung 3, answers
+-- plan c3e0a3c770a9de7fbed5ca07e7c45a40
 SELECT _chdf_1.`milestone` AS `milestone`, _chdf_1.`done` AS `done`, _chdf_1.`doing` AS `doing`, _chdf_1.`ready` AS `ready`, _chdf_1.`blocked` AS `blocked`, _chdf_1.`dropped` AS `dropped`, _chdf_1.`total` AS `total` FROM (SELECT _chdf_0.`milestone` AS `milestone`, countIf((_chdf_0.`status` = {_chdf_p1:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `done`, countIf((_chdf_0.`status` = {_chdf_p2:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `doing`, countIf((_chdf_0.`status` = {_chdf_p3:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `ready`, countIf((_chdf_0.`status` = {_chdf_p4:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `blocked`, countIf((_chdf_0.`status` = {_chdf_p5:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `dropped`, count() AS `total` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`milestone` != {_chdf_p0:String}) GROUP BY _chdf_0.`milestone`) AS _chdf_1 ORDER BY _chdf_1.`milestone` ASC NULLS LAST
 -- _chdf_p0 String = ""
 -- _chdf_p1 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5) = "done"

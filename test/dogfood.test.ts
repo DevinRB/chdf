@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
+import { canonicalize, loadPlan, planHash } from "../src/index.ts";
 import { coverage } from "../dogfood/coverage.ts";
 import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
@@ -37,6 +38,24 @@ for (const answer of answers) {
     pinned(`${answer.id}.sql`, golden(answer));
   });
 }
+
+test("L11 [fixture]: every question's plan is a permalink: it loads from its bytes as the same plan, with the hash sql() reported", () => {
+  let loaded = 0;
+  for (const answer of answers) {
+    if (answer.rung === 1) {
+      assert.equal(answer.planHash, undefined, `${answer.id} does not build, so it has no plan`);
+      continue;
+    }
+    const plan = questions.find((q) => q.id === answer.id)!.frame(NOW).toIR();
+    const bytes = canonicalize(plan);
+    const back = loadPlan(bytes, { mode: "safe" });
+    assert.equal(canonicalize(back), bytes, answer.id);
+    assert.equal(planHash(back), answer.planHash, answer.id);
+    assert.match(golden(answer), new RegExp(`^-- plan ${planHash(plan)}$`, "m"), answer.id);
+    loaded++;
+  }
+  assert.ok(loaded >= 12, `${loaded} questions have a plan`);
+});
 
 test("every golden file belongs to a question", () => {
   const known = new Set([...questions.map((q) => `${q.id}.sql`), "surface.txt"]);

@@ -1,0 +1,561 @@
+// loadPlan and the canonical form (spec §3.1, §12.3): a plan is plain data that
+// loads safely from an untrusted source, and has one canonical form and one
+// hash. L11, L13 and L15.
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { test } from "node:test";
+import { types } from "node:util";
+import * as chdf from "../src/index.ts";
+import { ChdfError, count, loadPlan, param, t, type LoadOptions, type Plan } from "../src/index.ts";
+import { MAX_DEPTH, MAX_NODES } from "../src/load.ts";
+import { compile, quote, type Col } from "../src/sql.ts";
+import { t as runtimeTypes } from "../src/types.ts";
+import { corpus } from "./corpus.ts";
+import { trades } from "./fixture.ts";
+import { chainText, forged, honest, namesText, nestedText, permalinks, places, ran, wideText } from "./permalinks.ts";
+import { apply, generate, orders, sources as orderSources, ways, type Step, type Told } from "./ways.ts";
+
+// Some plans here are plain data or come from the implementation's own frames, which the public types do not know.
+const canonicalize = chdf.canonicalize as unknown as (plan: unknown) => string;
+const planHash = chdf.planHash as unknown as (plan: unknown) => string;
+type Row = Record<string, any>;
+
+const SAFE: LoadOptions = { mode: "safe" };
+const ANY_SIZE: LoadOptions = { mode: "safe", maxNodes: 1e9, maxDepth: 1e9 };
+const tradeSources = new Map([["market.trades", (trades as unknown as { cols: readonly Col[] }).cols]]);
+
+/** "loaded", or the code of the ChdfError. Anything else thrown is a failure of the test. */
+function outcome(plan: unknown, options: LoadOptions = SAFE): string {
+  try {
+    loadPlan(plan, options);
+  } catch (error) {
+    if (error instanceof ChdfError) return error.code;
+    throw error;
+  }
+  return "loaded";
+}
+
+/** The canonical form as it was before the writer wrote keys itself: a sorted copy, then JSON. Right wherever no key is integer-like. */
+const sortedCopy = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(sortedCopy);
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortedCopy((value as Record<string, unknown>)[key])]));
+  return value;
+};
+
+/** The same data with the keys of every object in the opposite order. */
+const reversed = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(reversed);
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.keys(value).reverse().map((key) => [key, reversed((value as Record<string, unknown>)[key])]));
+  return value;
+};
+
+const everyNode = (value: unknown, visit: (node: object) => void): void => {
+  const todo = [value];
+  for (let next = todo.pop(); todo.length || next !== undefined; next = todo.pop()) {
+    if (next === null || typeof next !== "object") continue;
+    visit(next);
+    todo.push(...Object.values(next));
+  }
+};
+
+// ---- L11: a plan from outside is data --------------------------------------------
+
+/** The honest permalink, built by verbs. */
+const built = trades
+  .filter((r) => [r.symbol.eq("SPY"), r.side.eq(param.optional("side")), r.venue.isIn(["NYSE", "ARCA"]), r.fee.notNull(), r.ts.ge("2026-01-01T00:00:00Z"), r.qty.gt(1), r.price.lt(param("cap", t.Float64))])
+  .assign((r) => ({ notional: r.price.mul(r.qty) }))
+  .groupBy("symbol")
+  .agg((r) => ({ rows: count(), volume: r.qty.sum().where(r.side.is.BUY), median: r.notional.median(), last_venue: r.venue.max() }))
+  .drop("last_venue")
+  .rename({ rows: "n" })
+  .distinct()
+  .sortBy({ by: "n", dir: "desc" })
+  .limit(10);
+
+test("L11 [fixture]: a loaded plan is the built plan: the same bytes, the same hash, the same SQL and parameters", () => {
+  const plan = built.toIR();
+  const bytes = canonicalize(plan);
+  for (const [what, input] of [["canonical text", bytes], ["a hand-written object", honest], ["hand-written text", JSON.stringify(honest)], ["keys in another order", reversed(honest)], ["indented text", JSON.stringify(honest, null, 2)]] as const) {
+    const loaded = loadPlan(input, SAFE);
+    assert.equal(canonicalize(loaded), bytes, what);
+    assert.equal(planHash(loaded), planHash(plan), what);
+    const bindings = { side: "BUY", cap: 100 };
+    assert.deepEqual(compile(loaded.root as never, tradeSources, new Map(Object.entries(bindings))), built.bind(bindings).sql() as unknown, what);
+    assert.equal(loadPlan(loaded, { mode: "trusted" }) === loaded, false, "loading again makes another plan");
+    assert.equal(canonicalize(loadPlan(loaded, { mode: "trusted" })), bytes, "and the same one");
+  }
+});
+
+test("L11 [fixture]: every operator the builder writes loads: neg, abs, pow and widen compile the same from the loaded plan", () => {
+  const frame = trades.assign((r) => ({ a: r.qty.neg().abs(), b: r.qty.pow(2), c: r.qty.widen() }));
+  const plan = frame.toIR();
+  const loaded = loadPlan(canonicalize(plan), SAFE);
+  assert.equal(canonicalize(loaded), canonicalize(plan));
+  assert.equal(planHash(loaded), planHash(plan));
+  assert.deepEqual(compile(loaded.root as never, tradeSources, new Map()), frame.sql() as unknown);
+  for (const hostile of ["DROP", "neg", ""]) {
+    const bad = JSON.parse(canonicalize(plan).replace('"NEG"', JSON.stringify(hostile))) as unknown;
+    assert.throws(() => loadPlan(bad, SAFE), /E-IR/);
+  }
+  assert.throws(() => loadPlan(JSON.parse(canonicalize(plan).replace(/"to":"[^"]+"/, '"to":"Int64); DROP TABLE t --"')) as unknown, SAFE), /E-IR|E-TYPE/);
+});
+
+test("L11 [fixture]: what loads is a new plan: frozen, plain, and deaf to what it was read from", () => {
+  const source = JSON.parse(JSON.stringify(honest)) as { root: { n: number; source: object } };
+  const loaded = loadPlan(new Proxy(source, {}), SAFE);
+  const bytes = canonicalize(loaded);
+  let nodes = 0;
+  everyNode(loaded, (node) => {
+    nodes++;
+    assert.ok(Object.isFrozen(node));
+    assert.equal(types.isProxy(node), false);
+    assert.ok(Array.isArray(node) || Object.getPrototypeOf(node) === Object.prototype);
+  });
+  assert.equal(nodes, 71, "every object and list of the plan");
+  everyNode(source, (node) => assert.equal(Object.isFrozen(node), false, "the input is left as it was"));
+  source.root.n = 1_000_000;
+  source.root.source = { kind: "rawQuery" };
+  assert.equal(canonicalize(loaded), bytes);
+  assert.throws(() => ((loaded.root as { n: number }).n = 1), TypeError);
+});
+
+test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thrown, nothing runs, nothing hangs", () => {
+  assert.ok(permalinks.length > 1500, `the corpus has ${permalinks.length} entries`);
+  const before = [Object.getOwnPropertyNames(Object.prototype), Object.getOwnPropertyNames(Array.prototype), Object.getOwnPropertyNames(Function.prototype)].map(String);
+  const loaded: string[] = [];
+  let slowest = 0;
+  let big = 0;
+  for (const { what, plan, big: onlyBig } of permalinks) {
+    const value = typeof plan === "function" ? plan() : plan;
+    ran.count = 0;
+    // Text is finite, so it is also tried with the limits out of the way: what is only too big then loads, and
+    // everything else is still refused. A value that contains itself has no end, and only the limits stop it.
+    // The two modes agree on everything this version reads, so the large entries are tried in one.
+    const modes = typeof plan === "string" && plan.length > 100_000 ? [SAFE] : [SAFE, { mode: "trusted" } as const];
+    for (const options of typeof plan === "string" ? [...modes, ANY_SIZE] : modes) {
+      const started = performance.now();
+      const result = outcome(value, options);
+      slowest = Math.max(slowest, performance.now() - started);
+      const expected = onlyBig && options === ANY_SIZE ? "loaded" : "E-IR";
+      if (result !== expected) loaded.push(`${what}: ${result}`);
+    }
+    if (onlyBig) big++;
+    // A getter, a conversion or a method of the input would be its author's code. A proxy's traps cannot be avoided: reading it is running them.
+    if (!what.startsWith("a proxy")) assert.equal(ran.count, 0, `${what}: loading ran code from the input`);
+  }
+  assert.deepEqual(loaded, []);
+  assert.equal(big, 7);
+  assert.ok(slowest < 20_000, `the slowest entry took ${slowest.toFixed(0)} ms`);
+  assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+  assert.equal(([] as { polluted?: unknown }).polluted, undefined);
+  assert.deepEqual([Object.getOwnPropertyNames(Object.prototype), Object.getOwnPropertyNames(Array.prototype), Object.getOwnPropertyNames(Function.prototype)].map(String), before);
+});
+
+/** SQL with every quoted name taken out, read as the server reads one: what is left is the text the compiler wrote. */
+function skeleton(sql: string): { text: string; names: string[] } {
+  let text = "";
+  const names: string[] = [];
+  for (let i = 0; i < sql.length; i++) {
+    if (sql[i] !== "`") {
+      text += sql[i];
+      continue;
+    }
+    let name = "";
+    for (i++; sql[i] !== "`"; i++) {
+      assert.ok(i < sql.length, "a quoted name that does not end");
+      name += sql[i] === "\\" ? sql[++i] : sql[i];
+    }
+    names.push(name);
+    text += "?";
+  }
+  return { text, names };
+}
+
+test("L8, L11 [fixture]: SQL in any string of a plan is refused, or arrives as one quoted name or one bound value", () => {
+  const HARMLESS = "zz_harmless";
+  const bindings = new Map<string, unknown>([["side", "BUY"], ["cap", 100]]);
+  /** What compiling gives: the text the compiler wrote, the names in it and the parameters, or the code it refused with. */
+  const compiled = (plan: Plan): { text: string; names: string[]; params: unknown } | string => {
+    let scan = plan.root as unknown as { source?: never; database: string; table: string };
+    while (scan.source) scan = scan.source;
+    try {
+      const { sql, params } = compile(plan.root as never, new Map([[`${scan.database}.${scan.table}`, tradeSources.get("market.trades")!]]), bindings);
+      return { ...skeleton(sql), params };
+    } catch (error) {
+      return (error as ChdfError).code;
+    }
+  };
+  const strings = places().filter(({ value }) => typeof value === "string");
+  assert.equal(strings.length, 105, "every string of the honest plan");
+  const positions = new Set<string>();
+  let [asName, asValue, refused] = [0, 0, 0];
+  for (const { path } of strings) {
+    // The same plan with a word nobody could object to in that place, if a word may stand there at all.
+    let reference: ReturnType<typeof compiled> | undefined;
+    try {
+      reference = compiled(loadPlan(JSON.stringify(forged(path, HARMLESS)), SAFE));
+    } catch {
+      // Not a place for any text: a kind, an operator, a type, a number written as text.
+    }
+    for (const entry of corpus) {
+      const shown = `${JSON.stringify(entry)} at ${path.join(".")}`;
+      let loaded: Plan;
+      try {
+        loaded = loadPlan(JSON.stringify(forged(path, entry)), SAFE);
+      } catch (error) {
+        assert.equal((error as ChdfError).code, "E-IR", shown);
+        refused++;
+        continue;
+      }
+      // It loaded, so it is in a place where any text is data, and it arrived as itself.
+      assert.notEqual(reference, undefined, `${shown} loaded where a harmless word does not`);
+      let at: unknown = loaded;
+      for (const key of path) at = (at as Record<string | number, unknown>)[key];
+      assert.equal(at, entry, shown);
+      const result = compiled(loaded);
+      // A column that is not in the table is refused by name for the entry as for the harmless word.
+      if (typeof result === "string" || typeof reference === "string") {
+        assert.equal(result, reference, shown);
+        assert.match(String(result), /^E-NAME$/, shown);
+        continue;
+      }
+      // The text the compiler wrote is the same as for the harmless word: the entry is in no part of it.
+      assert.equal(result.text, reference!.text, shown);
+      const swap = (value: unknown): unknown => (value === entry ? HARMLESS : value);
+      assert.deepEqual(result.names.map(swap), reference!.names, shown);
+      assert.deepEqual((result.params as { name: string; type: string; value: unknown }[]).map((p) => ({ ...p, value: swap(p.value) })), reference!.params, shown);
+      if (path.at(-1) === "value") asValue++;
+      else asName++;
+      positions.add(path.filter((key) => typeof key === "string").at(-1)!);
+    }
+  }
+  // An alias that a later verb names (`notional`, `n`) cannot be changed without that verb failing by name, so it never gets as far as SQL.
+  assert.deepEqual([...positions].sort(), ["database", "keys", "measures", "names", "table", "value"]);
+  assert.ok(asName > 500 && asValue > 200 && refused > 5000, `${asName} as names, ${asValue} as values, ${refused} refused`);
+});
+
+test("L11 [fixture]: an IR version of this major loads as it is written, and a newer major is E-IR (spec §3.1)", () => {
+  const scan = { kind: "scan", database: "market", table: "trades", final: false };
+  const hashes = ["0.5.0", "0.5.1", "0.6.0", "0.4.0", "0.0.0", "0.99.12"].map((irVersion) => {
+    const loaded = loadPlan({ irVersion, root: scan }, SAFE);
+    assert.equal(loaded.irVersion, irVersion);
+    return planHash(loaded);
+  });
+  assert.equal(hashes[0], planHash(trades.toIR()));
+  assert.equal(new Set(hashes).size, hashes.length, "the version is under the hash");
+  for (const irVersion of ["1.0.0", "1.5.0", "2.0.0", "10.0.0"]) assert.equal(outcome({ irVersion, root: scan }), "E-IR", irVersion);
+});
+
+test("L11 [fixture]: loadPlan needs a mode, and both modes refuse what this version does not read", () => {
+  for (const options of [null, {}, { mode: "unsafe" }, { mode: true }, { maxNodes: 5 }]) assert.equal(outcome(honest, options as never), "E-TYPE", JSON.stringify(options));
+  assert.throws(() => (loadPlan as (json: unknown) => Plan)(honest), /E-TYPE: loadPlan needs a mode/);
+  for (const mode of ["safe", "trusted"] as const) {
+    assert.equal(outcome(honest, { mode }), "loaded");
+    assert.equal(outcome({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } }, { mode, allowFunctions: ["sleep"] }), "E-IR");
+    assert.equal(outcome(forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "call", fn: "sleep", params: [], args: [] }), { mode, allowFunctions: ["sleep"] }), "E-IR");
+  }
+});
+
+test("L11 [fixture]: a name is any text the server can hold, __proto__ and 2024 included, and a value is any text", () => {
+  // Names travel in lists of pairs, never as keys, so no name can collide with a key or move (spec §3.1 rule 2).
+  for (const name of ["__proto__", "constructor", "prototype", "toString", "2024", "0", "-1", "a b", "sel`ect", "naïve", "日本", "x'; DROP TABLE market.canary; --"]) {
+    const plan = { irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [[name, { kind: "col", name }], ["b", { kind: "col", name: "b" }]], source: { kind: "scan", database: name, table: name, final: false } } };
+    const loaded = loadPlan(JSON.stringify(plan), SAFE);
+    assert.equal(canonicalize(loaded), JSON.stringify(sortedCopy(plan)), name);
+    const cols = [name, "b"].map((n) => ({ name: n, rt: runtimeTypes.String.rt }));
+    const { sql } = compile(loaded.root as never, new Map([[`${name}.${name}`, cols]]), new Map());
+    assert.equal(sql, `SELECT _chdf_0.${quote(name)} AS ${quote(name)}, _chdf_0.\`b\` AS \`b\` FROM ${quote(name)}.${quote(name)} AS _chdf_0`, name);
+  }
+  for (const value of ["", "\0", "a\0b", "'", " ", "x".repeat(1_000_000)]) {
+    const loaded = loadPlan(JSON.stringify(forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0, "rhs", "value"], value)), SAFE);
+    assert.ok(canonicalize(loaded).includes(JSON.stringify(value)));
+  }
+  // JSON has one zero for a count, and -0 is another way to write it.
+  assert.equal(Object.is((loadPlan(JSON.stringify(honest).replace('"offset":0', '"offset":-0'), SAFE).root as { offset: number }).offset, 0), true);
+});
+
+// ---- L13: bounded ------------------------------------------------------------------
+
+test("L13 [fixture]: an oversized plan is refused: at the node limit and the depth limit it loads, one over it is E-IR", () => {
+  assert.deepEqual([MAX_NODES, MAX_DEPTH], [10_000, 256], "the defaults, which the spec does not give");
+  // A chain of n limits over a scan is n + 1 nodes, n + 1 deep.
+  assert.equal(outcome(chainText(MAX_DEPTH - 1)), "loaded");
+  assert.equal(outcome(chainText(MAX_DEPTH)), "E-IR");
+  // An expression under n NOTs in a filter over a scan is n + 2 deep.
+  assert.equal(outcome(nestedText(MAX_DEPTH - 2)), "loaded");
+  assert.equal(outcome(nestedText(MAX_DEPTH - 1)), "E-IR");
+  // A filter with one `in` over n literals is n + 4 nodes.
+  assert.equal(outcome(wideText(MAX_NODES - 4)), "loaded");
+  assert.equal(outcome(wideText(MAX_NODES - 3)), "E-IR");
+  // A name in a drop or a rename counts as a node: a drop of n names over a scan is n + 2.
+  assert.equal(outcome(namesText(MAX_NODES - 2)), "loaded");
+  assert.equal(outcome(namesText(MAX_NODES - 1)), "E-IR");
+
+  // The caller's limits, either way.
+  assert.equal(outcome(chainText(MAX_DEPTH), { mode: "safe", maxDepth: MAX_DEPTH + 1 }), "loaded");
+  assert.equal(outcome(chainText(9), { mode: "safe", maxDepth: 10 }), "loaded");
+  assert.equal(outcome(chainText(10), { mode: "safe", maxDepth: 10 }), "E-IR");
+  assert.equal(outcome(chainText(9), { mode: "safe", maxNodes: 10 }), "loaded");
+  assert.equal(outcome(chainText(10), { mode: "safe", maxNodes: 10 }), "E-IR");
+  assert.equal(outcome(wideText(MAX_NODES), { mode: "trusted", maxNodes: MAX_NODES + 4 }), "loaded");
+  assert.equal(outcome(chainText(0), { mode: "safe", maxNodes: 1, maxDepth: 1 }), "loaded");
+  for (const limit of [0, -1, NaN, "many", null]) {
+    assert.equal(outcome(chainText(0), { mode: "safe", maxNodes: limit as never }), "E-IR", `maxNodes: ${String(limit)}`);
+    assert.equal(outcome(chainText(0), { mode: "safe", maxDepth: limit as never }), "E-IR", `maxDepth: ${String(limit)}`);
+  }
+  assert.equal(outcome(honest, { mode: "safe", maxNodes: 47 }), "E-IR");
+  assert.equal(outcome(honest, { mode: "safe", maxNodes: 48, maxDepth: 11 }), "loaded", "the honest plan is 48 nodes, two of them names, and 11 deep");
+  assert.equal(outcome(honest, { mode: "safe", maxDepth: 10 }), "E-IR");
+});
+
+test("L13 [fixture]: depth costs no stack: a plan 100 000 deep loads when the limits allow it, and has its bytes and its hash", () => {
+  for (const text of [chainText(100_000), nestedText(100_000)]) {
+    const loaded = loadPlan(text, ANY_SIZE);
+    const bytes = canonicalize(loaded);
+    assert.equal(bytes.length, text.length);
+    assert.equal(canonicalize(JSON.parse(text) as Plan), bytes, "plain data has the same canonical form, and that too is written without recursion");
+    assert.match(planHash(loaded), /^[0-9a-f]{32}$/);
+    assert.equal(planHash(loadPlan(bytes, ANY_SIZE)), planHash(loaded));
+  }
+});
+
+/** The time of the fastest of a few runs, in milliseconds. */
+function fastest(run: () => void, runs = 7): number {
+  let best = Infinity;
+  for (let i = 0; i < runs; i++) {
+    const started = performance.now();
+    run();
+    best = Math.min(best, performance.now() - started);
+  }
+  return best;
+}
+
+/**
+ * Whether `large` takes no more than linear time beside `small`, which is `factor` times smaller. A step that is
+ * quadratic takes `factor` times longer than a linear one, so a bound halfway between the two on a log scale
+ * tells the two apart, with room for a machine that is busy: larger inputs also miss the cache more. Measured up to
+ * three times, because one slow run proves nothing and three in a row do.
+ */
+function linear(what: string, factor: number, small: () => void, large: () => void): void {
+  const slack = Math.sqrt(factor);
+  let ratios = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // The small input is run several times over, so that its time is well above what the clock can resolve.
+    const a = fastest(() => { for (let i = 0; i < 8; i++) small(); }) / 8;
+    const b = fastest(large);
+    if (b / a < factor * slack) return;
+    ratios += ` ${a.toFixed(3)} ms then ${b.toFixed(3)} ms;`;
+  }
+  assert.fail(`${what} is not linear: for ${factor} times the nodes,${ratios} a linear step is ${factor} times and a quadratic one ${factor * factor}`);
+}
+
+/** A chain of `n` verbs of constant width: every node has the same few fields, whatever the length. */
+function constantWidth(n: number): typeof trades {
+  let frame = trades.filter((r) => r.qty.gt(0));
+  for (let i = 1; i < n; i++) frame = i % 3 === 0 ? frame.filter((r) => r.qty.gt(i)) : i % 3 === 1 ? frame.sortBy({ by: "ts", dir: i % 2 ? "asc" : "desc" }) : frame.limit(i);
+  return frame;
+}
+
+test("L13 [fixture]: canonicalize, planHash and loadPlan take time linear in the nodes of a constant-width chain", () => {
+  const SMALL = 500;
+  const FACTOR = 32;
+  const small = constantWidth(SMALL).toIR();
+  const large = constantWidth(SMALL * FACTOR).toIR();
+  const text = [canonicalize(small), canonicalize(large)] as const;
+  assert.ok(text[1].length / text[0].length < FACTOR * 1.05, "the bytes are linear in the nodes");
+
+  // Work that can be counted. Every hash encodes its bytes once, and every node is an object that the loader makes and freezes.
+  const counted = (run: () => void): { encoded: number; frozen: number } => {
+    const { encode } = TextEncoder.prototype;
+    const { freeze } = Object;
+    const seen = { encoded: 0, frozen: 0 };
+    TextEncoder.prototype.encode = function (this: TextEncoder, input?: string) {
+      seen.encoded += input?.length ?? 0;
+      return encode.call(this, input);
+    } as typeof encode;
+    Object.freeze = ((value: unknown) => (seen.frozen++, freeze(value))) as typeof freeze;
+    try {
+      run();
+    } finally {
+      TextEncoder.prototype.encode = encode;
+      Object.freeze = freeze;
+    }
+    return seen;
+  };
+  // A plan no hash has been asked of: the same bytes, loaded again.
+  const fresh = (i: 0 | 1): Plan => loadPlan(text[i], ANY_SIZE);
+  const work = ([0, 1] as const).map((i) => {
+    const plan = fresh(i);
+    return { ...counted(() => planHash(plan)), load: counted(() => fresh(i)).frozen };
+  });
+  assert.ok(work[1]!.encoded / work[0]!.encoded < FACTOR * 1.05, `planHash encoded ${work[0]!.encoded} then ${work[1]!.encoded} characters`);
+  assert.ok(work[1]!.load / work[0]!.load < FACTOR * 1.05, `loadPlan froze ${work[0]!.load} then ${work[1]!.load} objects`);
+
+  // And time, where a quadratic step would not show in a count: a serialiser that searches its own stack at every
+  // level, as JSON.stringify does for cycles, is linear in what it writes and quadratic in the depth.
+  linear("canonicalize", FACTOR, () => canonicalize(small), () => canonicalize(large));
+  linear("loadPlan", FACTOR, () => fresh(0), () => fresh(1));
+  // A plan is hashed once and remembered node by node, so each run hashes a copy: the same nodes, made again.
+  const again = (plan: Plan): Plan => {
+    const nodes: { source?: unknown }[] = [];
+    for (let node = plan.root as { source?: never } | undefined; node; node = node.source) nodes.push(node);
+    let root: unknown;
+    for (let node = nodes.pop(); node; node = nodes.pop()) root = root ? { ...node, source: root } : { ...node };
+    return { ...plan, root } as Plan;
+  };
+  assert.equal(canonicalize(again(large)), text[1]);
+  linear("planHash", FACTOR, () => planHash(again(small)), () => planHash(again(large)));
+});
+
+test("L13 [fixture]: sql() takes time linear in the nodes of a constant-width chain, where every verb is a stage of its own", () => {
+  // A limit over a limit cannot share a stage, so n limits are n nested SELECTs: the text of the innermost is inside all
+  // the others. Copying it once for each is quadratic. Deeper than a few thousand, compile() runs out of stack (issue #85).
+  const chain = (n: number): typeof trades => {
+    let frame = trades;
+    for (let i = 0; i < n; i++) frame = i % 2 ? frame.limit(1000 - (i % 7)) : frame.sortBy("ts").limit(2000 + i);
+    return frame;
+  };
+  const [small, large] = [chain(100), chain(1600)];
+  assert.ok(large.sql().sql.length / small.sql().sql.length < 16 * 1.05, "the SQL text is linear in the nodes");
+  assert.equal(large.sql().sql.split("SELECT").length - 1, 1600);
+  linear("sql()", 16, () => small.sql(), () => large.sql());
+});
+
+// ---- L15: one canonical form, one hash ------------------------------------------------
+
+test("L15 [fixture]: canonical keys are in code-unit order, whatever JavaScript would do with a key like 2024", () => {
+  // No node this version builds has a key its author chose: names are in lists (spec §3.1 rule 2). The contracts
+  // have such objects, so the writer must not depend on that. A plan-shaped value stands in for one.
+  const keyed = { irVersion: "0.5.0", root: { kind: "annotate", units: { b: 1, "2024": 2, a: 3, "10": 4, "9": 5, "-1": 6, "01": 7, é: 8, Z: 9, "": 10, "1e3": 11 } } } as unknown as Plan;
+  assert.deepEqual(Object.keys((keyed.root as unknown as { units: object }).units).slice(0, 3), ["9", "10", "2024"], "JavaScript lists integer-like keys first, in numeric order");
+  assert.equal(canonicalize(keyed), '{"irVersion":"0.5.0","root":{"kind":"annotate","units":{"":10,"-1":6,"01":7,"10":4,"1e3":11,"2024":2,"9":5,"Z":9,"a":3,"b":1,"é":8}}}');
+  // The order does not depend on how many keys there are, on how they were inserted, or on the depth.
+  const many = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [String((i * 7919) % 1000), i]));
+  const expected = `{${Object.keys(many).sort().map((key) => `"${key}":${many[key]}`).join(",")}}`;
+  assert.equal(canonicalize(many as unknown as Plan), expected);
+  assert.equal(canonicalize(reversed(many) as Plan), expected);
+  // What JSON cannot hold is written as JSON.stringify writes it, and a key with no value is not written.
+  assert.equal(canonicalize({ b: [undefined, NaN, -0, 1e21, " \ud800\"\\", null, true], a: undefined, c: {}, d: [] } as unknown as Plan), '{"b":[null,null,0,1e+21," \\ud800\\"\\\\",null,true],"c":{},"d":[]}');
+  assert.equal(canonicalize(reversed(built.toIR()) as Plan), canonicalize(built.toIR()));
+});
+
+test("L15 [fixture]: equal plans built two ways give identical bytes and hashes, in separate processes", () => {
+  const script = new URL("./ways.ts", import.meta.url).pathname;
+  const ask = (args: string[], more: { input?: string; env?: Record<string, string>; flags?: string[] } = {}): Record<string, Told> => {
+    const run = spawnSync(process.execPath, [...(more.flags ?? []), script, ...args], { encoding: "utf8", maxBuffer: 1 << 26, input: more.input ?? "", env: { ...process.env, ...more.env } });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout) as Record<string, Told>;
+  };
+  // Every case spelt a different way in each process, under a different zone, locale and hash seed.
+  const told = [
+    ask(["build", "0"]),
+    ask(["build", "1"], { env: { TZ: "Asia/Kolkata", LANG: "tr_TR.UTF-8", LC_ALL: "tr_TR.UTF-8" } }),
+    ask(["build", "2"], { env: { TZ: "America/St_Johns" }, flags: ["--hash-seed=7"] }),
+    ask(["build", "3"], { flags: ["--hash-seed=4242", "--no-opt"] }),
+    ask(["build", "5"], { env: { TZ: "Pacific/Chatham" }, flags: ["--max-lazy"] }),
+  ];
+  const names = Object.keys(told[0]!);
+  assert.deepEqual(names, [...Object.keys(ways), "generated 1", "generated 2", "generated 3", "generated 4", "generated 5"]);
+  for (const name of names) for (const other of told.slice(1)) assert.deepEqual(other[name], told[0]![name], name);
+  assert.equal(new Set(names.map((name) => told[0]![name]!.hash)).size, names.length, "and different plans have different hashes");
+
+  // In this process too, every spelling of every case.
+  for (const [name, spellings] of Object.entries(ways)) {
+    assert.ok(spellings.length >= 2, name);
+    for (const spell of spellings) {
+      const plan = spell().toIR();
+      assert.deepEqual({ bytes: canonicalize(plan), hash: planHash(plan) }, { bytes: told[0]![name]!.bytes, hash: told[0]![name]!.hash }, name);
+    }
+  }
+
+  // Built in one process, loaded in another: the same bytes, the same hash, the same SQL.
+  const loaded = ask(["load"], { input: JSON.stringify(Object.fromEntries(names.map((name) => [name, told[0]![name]!.bytes]))), env: { TZ: "Australia/Lord_Howe" }, flags: ["--hash-seed=99"] });
+  for (const name of names) assert.deepEqual(loaded[name], told[0]![name], name);
+});
+
+test("L15 [fixture]: what the canonical form does not erase is a different plan", () => {
+  const different = [
+    orders.filter((r: Row) => r.qty.gt(1)).filter((r: Row) => r.id.gt(1)),
+    orders.filter((r: Row) => r.id.gt(1)).filter((r: Row) => r.qty.gt(1)),
+    orders.filter((r: Row) => [r.qty.gt(1), r.id.gt(1)]),
+    orders.filter((r: Row) => [r.id.gt(1), r.qty.gt(1)]),
+    orders.filter((r: Row) => r.qty.gt(1).and(r.id.gt(1))),
+    orders.select("id", "qty"),
+    orders.select("qty", "id"),
+    orders.sortBy("id", "qty"),
+    orders.sortBy("qty", "id"),
+    orders.sortBy("id").sortBy("qty"),
+    orders.groupBy(["id", "qty"]).agg(() => ({ n: count() as never })),
+    orders.groupBy(["qty", "id"]).agg(() => ({ n: count() as never })),
+    orders.distinct(),
+    orders.distinct().distinct(),
+    orders.limit(5),
+    orders.limit(5).limit(5),
+  ].map((frame) => planHash(frame.toIR()));
+  assert.equal(new Set(different).size, different.length);
+});
+
+/** What must hold of every plan: built twice it is one plan, and loaded it is the same plan again. Returns what is wrong, or nothing. */
+function sameEveryWay(steps: readonly Step[]): string | undefined {
+  const [first, second] = [apply(steps), apply(steps)];
+  const plan = first.toIR();
+  const bytes = canonicalize(plan);
+  const hash = planHash(plan);
+  const compiled = JSON.stringify(first.sql());
+  if (canonicalize(second.toIR()) !== bytes || planHash(second.toIR()) !== hash) return "built twice, it has two canonical forms or two hashes";
+  if (JSON.stringify(second.sql()) !== compiled) return "built twice, it compiles two ways";
+  if (bytes !== JSON.stringify(sortedCopy(plan))) return "its canonical form is not JSON with sorted keys";
+  for (const [how, input] of [["from its bytes", bytes], ["from plain data", JSON.parse(bytes)], ["with its keys reversed", reversed(JSON.parse(bytes))]] as const) {
+    let loaded: Plan;
+    try {
+      loaded = loadPlan(input, ANY_SIZE);
+    } catch (error) {
+      return `loaded ${how}, it is refused: ${String(error)}`;
+    }
+    if (canonicalize(loaded) !== bytes) return `loaded ${how}, it has other bytes`;
+    if (planHash(loaded) !== hash) return `loaded ${how}, it has another hash`;
+    if (JSON.stringify(compile(loaded.root as never, orderSources, new Map())) !== compiled) return `loaded ${how}, it compiles to other SQL, parameters or settings`;
+  }
+  return undefined;
+}
+
+/** The smallest chain that still fails: steps are removed one at a time while what is left is a chain and fails. */
+function shrink(steps: readonly Step[], fails: (steps: readonly Step[]) => string | undefined): readonly Step[] {
+  let least = steps;
+  for (let before = Infinity; least.length < before; ) {
+    before = least.length;
+    for (let i = least.length - 1; i >= 0; i--) {
+      const without = [...least.slice(0, i), ...least.slice(i + 1)];
+      let failed: string | undefined;
+      try {
+        failed = fails(without);
+      } catch {
+        // Without that step the rest is not a chain: a later step names a column it made.
+      }
+      if (failed) least = without;
+    }
+  }
+  return least;
+}
+
+test("L15 [property]: a generated plan has one canonical form, one hash and one compilation, however it is built or loaded", () => {
+  let verbs = 0;
+  const kinds = new Set<string>();
+  for (let seed = 1; seed <= 400; seed++) {
+    const steps = generate(seed, 1 + (seed % 24));
+    verbs += steps.length;
+    for (const step of steps) kinds.add(step.verb);
+    const wrong = sameEveryWay(steps);
+    if (wrong) {
+      const least = shrink(steps, sameEveryWay);
+      assert.fail(`seed ${seed}: ${sameEveryWay(least) ?? wrong}\nshrunk from ${steps.length} steps to ${least.length}: ${JSON.stringify(least)}`);
+    }
+  }
+  assert.deepEqual([...kinds].sort(), ["agg", "assign", "distinct", "drop", "filter", "limit", "rename", "select", "sort"], "the generator reaches every verb");
+  assert.ok(verbs > 3000, `${verbs} verbs over 400 plans`);
+  // The shrinker finds the step that matters: a property that fails on any chain with a drop shrinks to that drop.
+  const withDrop = Array.from({ length: 400 }, (_, i) => generate(i + 1, 20)).find((steps) => steps.some((step) => step.verb === "drop"))!;
+  const least = shrink(withDrop, (steps) => (apply(steps) && steps.some((step) => step.verb === "drop") ? "has a drop" : undefined));
+  assert.deepEqual(least.map((step) => step.verb), ["drop"]);
+});
