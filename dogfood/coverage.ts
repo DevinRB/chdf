@@ -23,7 +23,7 @@ import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
 import { surface } from "../tools/surface.ts";
-import { probe, uses } from "./uses.ts";
+import { model, probe, uses } from "./uses.ts";
 
 export type Status = "built" | "specified" | "missing";
 export interface Member {
@@ -66,9 +66,9 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   ParamBuilder: ["Types and constructors", () => lib["param"]],
   law: ["Types and constructors", () => lib["law"]],
   Builders: ["Types and constructors", () => lib["build"]],
-  Catalog: ["Catalog and connection", () => (lib["catalog"] as () => unknown)()],
+  Catalog: ["Catalog and connection", () => model],
   Connection: ["Catalog and connection", () => (lib["connect"] as () => unknown)()],
-  TableHandle: ["Catalog and connection", () => (lib["catalog"] as () => unknown)()],
+  TableHandle: ["Catalog and connection", () => model.table("probe", "listed")],
   // Results come from a terminal. When a transport exists, these receivers
   // become a frame attached to the embedded engine.
   Table: ["Results", () => offline["collect"]!()],

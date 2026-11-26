@@ -1,0 +1,368 @@
+{
+  "snapshotVersion": "0.5",
+  "serverVersion": "26.11.1.1",
+  "pulledAt": "2026-11-26T11:57:43Z",
+  "catalogVersion": "9bf8cc246620da09590911415d46e985",
+  "tables": [
+    {
+      "database": "chdf",
+      "table": "issues",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "number",
+          "position": 1,
+          "typeText": "UInt32",
+          "dtype": {"kind":"int","bits":32,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "title",
+          "position": 2,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "state",
+          "position": 3,
+          "typeText": "Enum8('open' = 1, 'closed' = 2)",
+          "dtype": {"kind":"enum","bits":8,"members":[["open",1],["closed",2]]},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"open"},{"value":"closed"}]}}
+        },
+        {
+          "name": "kind",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "comment": "From the kind:* label.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {
+            "list": {
+              "standing": "declared",
+              "sources": ["annotation"],
+              "values": [{"value":"package"},{"value":"experiment"},{"value":"decision"},{"value":"friction"},{"value":"bug"}]
+            }
+          }
+        },
+        {
+          "name": "milestone",
+          "position": 5,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "status",
+          "position": 6,
+          "typeText": "Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)",
+          "dtype": {"kind":"enum","bits":8,"members":[["ready",1],["doing",2],["blocked",3],["done",4],["dropped",5]]},
+          "comment": "Derived on export: closed is done, or dropped when it was closed as not planned or as a duplicate; the doing label is doing; open with an open need is blocked; else ready.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {
+            "list": {"standing":"closed","sources":["type"],"values":[{"value":"ready"},{"value":"doing"},{"value":"blocked"},{"value":"done"},{"value":"dropped"}]}
+          }
+        },
+        {
+          "name": "blocked_by",
+          "position": 7,
+          "typeText": "UInt16",
+          "dtype": {"kind":"int","bits":16,"signed":false},
+          "comment": "How many open issues it needs: the Needs: line of its body and GitHub's blocked-by relation, each issue once.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "assignee",
+          "position": 8,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "comment": "Who holds the claim: the first assignee, or empty when nobody is assigned.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "pull",
+          "position": 9,
+          "typeText": "Nullable(UInt32)",
+          "dtype": {"kind":"nullable","inner":{"kind":"int","bits":32,"signed":false}},
+          "comment": "The pull request that says it closes this: an open one if there is one, else the last merged.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "owner",
+          "position": 10,
+          "typeText": "Bool",
+          "dtype": {"kind":"bool"},
+          "comment": "The owner label: a choice or an account only the repository owner has.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"true"},{"value":"false"}]}}
+        },
+        {
+          "name": "created_at",
+          "position": 11,
+          "typeText": "DateTime('UTC')",
+          "dtype": {"kind":"datetime","timezone":"UTC"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "active_at",
+          "position": 12,
+          "typeText": "DateTime('UTC')",
+          "dtype": {"kind":"datetime","timezone":"UTC"},
+          "comment": "The last activity on the issue, or on the open pull request that closes it.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "closed_at",
+          "position": 13,
+          "typeText": "Nullable(DateTime('UTC'))",
+          "dtype": {"kind":"nullable","inner":{"kind":"datetime","timezone":"UTC"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {"dimensions":[["state",{}],["kind",{}],["milestone",{}],["status",{}],["assignee",{}],["owner",{}]]},
+        "annotated": {"dimensions":[["kind",{"values":["package","experiment","decision","friction","bug"]}]]}
+      }
+    },
+    {
+      "database": "chdf",
+      "table": "laws",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "id",
+          "position": 1,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "comment": "What a test names: L8, or L8/wire for a later part.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "law",
+          "position": 2,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "comment": "The law or rule the row belongs to: L8 for both.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "part",
+          "position": 3,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "comment": "What a later part is called: wire. Empty on a law's own row.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "kind",
+          "position": 4,
+          "typeText": "Enum8('law' = 1, 'rule' = 2)",
+          "dtype": {"kind":"enum","bits":8,"members":[["law",1],["rule",2]]},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"law"},{"value":"rule"}]}}
+        },
+        {
+          "name": "evidence",
+          "position": 5,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "comment": "As recorded: fixture, property, or both.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "check",
+          "position": 6,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "due",
+          "position": 7,
+          "typeText": "Enum8('M0' = 1, 'M1A' = 2, 'M1B' = 3, 'M1C' = 4, 'M2' = 5, 'M3' = 6, 'M4' = 7, 'M5' = 8)",
+          "dtype": {"kind":"enum","bits":8,"members":[["M0",1],["M1A",2],["M1B",3],["M1C",4],["M2",5],["M3",6],["M4",7],["M5",8]]},
+          "comment": "The milestone that cannot be closed until this row is checked. An enum, so it sorts in roadmap order.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": ["type"],
+              "values": [{"value":"M0"},{"value":"M1A"},{"value":"M1B"},{"value":"M1C"},{"value":"M2"},{"value":"M3"},{"value":"M4"},{"value":"M5"}]
+            }
+          }
+        },
+        {
+          "name": "checked",
+          "position": 8,
+          "typeText": "Bool",
+          "dtype": {"kind":"bool"},
+          "comment": "A test that names it ran and passed, at no lower an evidence level than recorded.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"true"},{"value":"false"}]}}
+        }
+      ],
+      "constraints": [],
+      "roles": {"inferred":{"dimensions":[["part",{}],["kind",{}],["evidence",{}],["due",{}],["checked",{}]]},"annotated":{}}
+    },
+    {
+      "database": "chdf",
+      "table": "pulls",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "number",
+          "position": 1,
+          "typeText": "UInt32",
+          "dtype": {"kind":"int","bits":32,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "title",
+          "position": 2,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "state",
+          "position": 3,
+          "typeText": "Enum8('open' = 1, 'merged' = 2, 'closed' = 3)",
+          "dtype": {"kind":"enum","bits":8,"members":[["open",1],["merged",2],["closed",3]]},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"open"},{"value":"merged"},{"value":"closed"}]}}
+        },
+        {
+          "name": "created_at",
+          "position": 4,
+          "typeText": "DateTime('UTC')",
+          "dtype": {"kind":"datetime","timezone":"UTC"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "merged_at",
+          "position": 5,
+          "typeText": "Nullable(DateTime('UTC'))",
+          "dtype": {"kind":"nullable","inner":{"kind":"datetime","timezone":"UTC"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "hours_open",
+          "position": 6,
+          "typeText": "Float64",
+          "dtype": {"kind":"float","bits":64},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "closes",
+          "position": 7,
+          "typeText": "Nullable(UInt32)",
+          "dtype": {"kind":"nullable","inner":{"kind":"int","bits":32,"signed":false}},
+          "comment": "The first issue its body says it closes (Closes #n).",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "ci",
+          "position": 8,
+          "typeText": "Enum8('passing' = 1, 'failing' = 2, 'pending' = 3, 'none' = 4)",
+          "dtype": {"kind":"enum","bits":8,"members":[["passing",1],["failing",2],["pending",3],["none",4]]},
+          "comment": "The workflow runs on its head commit: any failed, else any unfinished, else any passed.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"passing"},{"value":"failing"},{"value":"pending"},{"value":"none"}]}}
+        }
+      ],
+      "constraints": [],
+      "roles": {"inferred":{"dimensions":[["state",{}],["ci",{}]]},"annotated":{}}
+    },
+    {
+      "database": "chdf",
+      "table": "runs",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "id",
+          "position": 1,
+          "typeText": "UInt64",
+          "dtype": {"kind":"int","bits":64,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "workflow",
+          "position": 2,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "event",
+          "position": 3,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "conclusion",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"declared","sources":["annotation"],"values":[{"value":"success"},{"value":"failure"},{"value":"cancelled"},{"value":"skipped"}]}}
+        },
+        {
+          "name": "created_at",
+          "position": 5,
+          "typeText": "DateTime('UTC')",
+          "dtype": {"kind":"datetime","timezone":"UTC"},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "duration_s",
+          "position": 6,
+          "typeText": "UInt32",
+          "dtype": {"kind":"int","bits":32,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {"dimensions":[["workflow",{}],["event",{}],["conclusion",{}]]},
+        "annotated": {"dimensions":[["conclusion",{"values":["success","failure","cancelled","skipped"]}]]}
+      }
+    }
+  ],
+  "dictionaries": []
+}

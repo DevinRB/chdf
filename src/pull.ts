@@ -1,0 +1,721 @@
+// What `chdf pull` does with what the server says (spec §3.2, §4.1, §4.2, §4.6):
+// metadata rows in, a `CatalogSnapshot` and its static types out.
+//
+// This is not part of the core entry point, and nothing in `index.ts` imports
+// it: a page that loads a snapshot does not carry what wrote it. It is the body
+// of the `chdf` command, which is not built; until it is, `tools/pull.ts` is
+// what runs it. Nothing here performs I/O (L10): the caller sends the three
+// statements below and hands over the rows, the server's version and the time.
+//
+// Constraints are read out of the table definition (`create_table_query`),
+// which every identity that can see the table can read. Which source is read is
+// open question O-21 and is the owner's; `recognise` takes a constraint's
+// expression as the server stores it and does not care where it came from
+// (experiment E6, decision 0017: "compare shapes, never expression text").
+
+import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo } from "../spec/contracts.ts";
+import { specOf, versionOf } from "./catalog.ts";
+import { readRoles } from "./load.ts";
+import type { RType } from "./types.ts";
+import { canonical } from "./value.ts";
+
+// ---- the statements ------------------------------------------------------------
+//
+// All metadata: none scans data (spec §4.1). Each takes `{databases:Array(String)}`
+// and answers in text, so a count past 2^53 and a NULL total arrive as they are.
+
+export const STATEMENTS = {
+  tables:
+    "SELECT database, name, engine, comment, sorting_key, primary_key, partition_key, sampling_key, toString(total_rows) AS rows, toString(total_bytes) AS bytes, create_table_query AS definition " +
+    // A dictionary is listed by the third statement, and the storage a materialized view makes for itself is not a table anyone named.
+    "FROM system.tables WHERE database IN {databases:Array(String)} AND engine != 'Dictionary' AND NOT is_temporary AND NOT startsWith(name, '.inner') ORDER BY database, name",
+  columns:
+    "SELECT database, table, name, toString(position) AS ordinal, type, comment, default_kind, toString(is_in_sorting_key) AS sorting, toString(is_in_primary_key) AS `primary`, " +
+    "toString(is_in_partition_key) AS `partition`, toString(is_in_sampling_key) AS sampling, toString(data_compressed_bytes) AS compressed " +
+    "FROM system.columns WHERE database IN {databases:Array(String)} ORDER BY database, table, position",
+  dictionaries:
+    "SELECT database, name, toJSONString(`key.names`) AS key_names, toJSONString(`key.types`) AS key_types, toJSONString(`attribute.names`) AS attribute_names, " +
+    "toJSONString(`attribute.types`) AS attribute_types, toString(element_count) AS elements, comment FROM system.dictionaries WHERE database IN {databases:Array(String)} ORDER BY database, name",
+} as const;
+
+export type Row = Readonly<Record<string, string | null>>;
+
+export interface Pulled {
+  readonly serverVersion: string;
+  /** An instant in UTC, such as `2026-11-26T12:00:00Z`. Given, never read from a clock here (L10). */
+  readonly pulledAt: string;
+  /** The rows of each of `STATEMENTS`. */
+  readonly tables: readonly Row[];
+  readonly columns: readonly Row[];
+  readonly dictionaries: readonly Row[];
+  /**
+   * What a person declares that no schema says (spec §4.3). They are written into the snapshot as
+   * `roles.annotated`, and the declared values of a dimension become that column's declared list.
+   */
+  readonly annotations?: readonly RoleOverlay[];
+  /** False leaves out what changes as data arrives: row and byte totals, compressed sizes, element counts. */
+  readonly stats?: boolean;
+}
+
+// ---- SQL as tokens (from experiments/E6/parse.mjs) -----------------------------------
+
+interface Token {
+  readonly kind: "word" | "quoted" | "string" | "number" | "punct";
+  /** The source slice. */
+  readonly text: string;
+  /** The decoded name or string. */
+  readonly value: string;
+  readonly from: number;
+  readonly to: number;
+}
+
+const OPERATORS = ["<=>", "<=", ">=", "!=", "<>", "==", "::", "||", "->"];
+const ESCAPES: Readonly<Record<string, string>> = { n: "\n", t: "\t", r: "\r", "0": "\0", b: "\b", f: "\f", a: "\x07", v: "\v", e: "\x1b" };
+
+/** SQL text as tokens. Throws on an unterminated quote, a comment or a character it does not know. */
+export function tokens(sql: string): Token[] {
+  const out: Token[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i]!;
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
+    const from = i;
+    if (c === "'" || c === "`" || c === '"') {
+      let value = "";
+      i++;
+      for (;;) {
+        if (i >= sql.length) throw new Error(`unterminated ${c} at ${from}`);
+        const d = sql[i]!;
+        if (d === "\\") {
+          const e = sql[i + 1];
+          if (e === undefined) throw new Error(`unterminated ${c} at ${from}`);
+          if (e === "x") {
+            const hex = sql.slice(i + 2, i + 4);
+            if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new Error(`bad \\x escape at ${i}`);
+            value += String.fromCharCode(parseInt(hex, 16));
+            i += 4;
+          } else {
+            value += ESCAPES[e] ?? e;
+            i += 2;
+          }
+        } else if (d === c) {
+          if (sql[i + 1] === c) {
+            value += c;
+            i += 2;
+          } else {
+            i++;
+            break;
+          }
+        } else {
+          value += d;
+          i++;
+        }
+      }
+      out.push({ kind: c === "'" ? "string" : "quoted", text: sql.slice(from, i), value, from, to: i });
+      continue;
+    }
+    if ((c === "-" && sql[i + 1] === "-") || (c === "/" && sql[i + 1] === "*")) throw new Error(`comment at ${from}`);
+    const number = /^(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/.exec(sql.slice(i));
+    if (number && !/[A-Za-z_]/.test(sql[i + number[0].length] ?? "")) {
+      i += number[0].length;
+      out.push({ kind: "number", text: number[0], value: number[0], from, to: i });
+      continue;
+    }
+    const word = /^[\p{L}_$][\p{L}\p{N}_$]*/u.exec(sql.slice(i));
+    if (word) {
+      i += word[0].length;
+      out.push({ kind: "word", text: word[0], value: word[0], from, to: i });
+      continue;
+    }
+    if (number) throw new Error(`number runs into a name at ${from}`);
+    const op = OPERATORS.find((o) => sql.startsWith(o, i));
+    if (op) i += op.length;
+    else if ("()[]{},.;=<>+-*/%?:!@^|&~".includes(c)) i++;
+    else throw new Error(`unexpected character ${JSON.stringify(c)} at ${from}`);
+    out.push({ kind: "punct", text: sql.slice(from, i), value: sql.slice(from, i), from, to: i });
+  }
+  return out;
+}
+
+const isWord = (token: Token | undefined, word: string): boolean => token?.kind === "word" && token.text.toUpperCase() === word;
+const isPunct = (token: Token | undefined, text: string): boolean => token?.kind === "punct" && token.text === text;
+const OPEN: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
+
+/** The index of the bracket that closes the one at `at`. Throws when there is none. */
+function closing(list: readonly Token[], at: number): number {
+  const stack: string[] = [];
+  for (let i = at; i < list.length; i++) {
+    const token = list[i]!;
+    if (token.kind !== "punct") continue;
+    if (OPEN[token.text]) stack.push(OPEN[token.text]!);
+    else if (token.text === ")" || token.text === "]" || token.text === "}") {
+      if (stack.pop() !== token.text) throw new Error(`unbalanced ${token.text} at ${token.from}`);
+      if (stack.length === 0) return i;
+    }
+  }
+  throw new Error(`unclosed ${list[at]!.text} at ${list[at]!.from}`);
+}
+
+/** The parts of a list between its commas, each as the tokens it holds: brackets are not looked into. */
+function parts(list: readonly Token[], from = 0, to = list.length): Token[][] {
+  const out: Token[][] = [];
+  let start = from;
+  for (let i = from; i <= to; i++) {
+    const token = list[i];
+    if (i < to && token!.kind === "punct" && OPEN[token!.text]) {
+      i = closing(list, i);
+      continue;
+    }
+    if (i === to || isPunct(token, ",")) {
+      out.push(list.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
+/** A key as `system.tables` writes one, `a, toDate(b)`, as its expressions. */
+function keys(text: string | null): string[] {
+  if (!text) return [];
+  return parts(tokens(text)).filter((part) => part.length).map((part) => text.slice(part[0]!.from, part.at(-1)!.to));
+}
+
+// ---- constraints out of a table definition ----------------------------------------
+
+export interface Constraint {
+  readonly name: string;
+  readonly kind: "check" | "assume";
+  /** The server's own text for the expression. */
+  readonly expression: string;
+}
+
+/**
+ * The constraints of a `CREATE TABLE` statement as `system.tables.create_table_query` or `SHOW CREATE TABLE`
+ * prints it. A statement with no column list, or a list with no CONSTRAINT clause, has none. Anything that
+ * is not a CREATE or ATTACH statement it can read to the end, or a CONSTRAINT clause that is not
+ * `CONSTRAINT name CHECK|ASSUME expression`, throws: it never guesses.
+ */
+export function constraintsOf(definition: string): Constraint[] {
+  const list = tokens(definition);
+  if (!(isWord(list[0], "CREATE") || isWord(list[0], "ATTACH"))) throw new Error("not a CREATE statement");
+  // Every bracket in the statement must close, whatever follows the column list.
+  for (let i = 0; i < list.length; i++) if (list[i]!.kind === "punct" && OPEN[list[i]!.text]) i = closing(list, i);
+  // The column list is the first bracket, and it comes before the first AS, ENGINE or SELECT:
+  // `CREATE VIEW v AS (SELECT …)` and `CREATE TABLE t AS other` have none.
+  let open = -1;
+  for (let i = 1; i < list.length; i++) {
+    if (isPunct(list[i], "(")) {
+      open = i;
+      break;
+    }
+    if (isWord(list[i], "AS") || isWord(list[i], "ENGINE") || isWord(list[i], "SELECT")) break;
+  }
+  if (open < 0) return [];
+  const found: Constraint[] = [];
+  for (const element of parts(list, open + 1, closing(list, open))) {
+    if (!isWord(element[0], "CONSTRAINT")) continue;
+    const [, name, type] = element;
+    if (!name || (name.kind !== "word" && name.kind !== "quoted")) throw new Error(`CONSTRAINT with no name at ${element[0]!.from}`);
+    if (!(isWord(type, "CHECK") || isWord(type, "ASSUME"))) throw new Error(`CONSTRAINT ${name.text} is neither CHECK nor ASSUME`);
+    if (element.length < 4) throw new Error(`CONSTRAINT ${name.text} has no expression`);
+    found.push({ name: name.value, kind: isWord(type, "CHECK") ? "check" : "assume", expression: definition.slice(element[3]!.from, element.at(-1)!.to) });
+  }
+  return found;
+}
+
+// ---- the four shapes of spec §4.2 -------------------------------------------------
+
+/** A literal of a constraint. A number keeps its text: 18446744073709551615 and 99.9999 are not JavaScript numbers. */
+export type Literal = { readonly type: "number"; readonly text: string } | { readonly type: "string"; readonly value: string };
+export type Comparison = "=" | "!=" | "<" | "<=" | ">" | ">=";
+
+/**
+ * `col IN (literals)`, a comparison of a column with a literal, `col BETWEEN a AND b`, and an AND of
+ * those. A server stores BETWEEN as two comparisons (decision 0017), so it arrives as an `and`; text
+ * that still says BETWEEN is read too.
+ */
+export type Shape =
+  | { readonly shape: "in"; readonly column: string; readonly values: readonly Literal[] }
+  | { readonly shape: "compare"; readonly column: string; readonly op: Comparison; readonly value: Literal }
+  | { readonly shape: "between"; readonly column: string; readonly low: Literal; readonly high: Literal }
+  | { readonly shape: "and"; readonly parts: readonly Exclude<Shape, { shape: "and" }>[] };
+
+const KEYWORDS = new Set(["AND", "OR", "NOT", "IN", "BETWEEN", "IS", "NULL", "LIKE", "ILIKE", "GLOBAL", "AS", "CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE", "DIV", "MOD", "INTERVAL", "SELECT"]);
+const COMPARE: Readonly<Record<string, Comparison>> = { "=": "=", "==": "=", "!=": "!=", "<>": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=" };
+const FLIP: Readonly<Record<Comparison, Comparison>> = { "=": "=", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<=" };
+
+/** A constraint's expression as one of the four shapes, or null: anything else is kept as text. Never throws. */
+export function recognise(expression: string): Shape | null {
+  let list: Token[];
+  try {
+    list = tokens(expression);
+  } catch {
+    return null;
+  }
+  let at = 0;
+  const peek = (): Token | undefined => list[at];
+  const column = (): string | null => {
+    const token = peek();
+    if (!token) return null;
+    if (token.kind === "quoted" || (token.kind === "word" && !KEYWORDS.has(token.text.toUpperCase()))) {
+      // a.b is a qualified or nested name, and f(…) is a call: neither is a plain column.
+      if (isPunct(list[at + 1], ".") || isPunct(list[at + 1], "(")) return null;
+      at++;
+      return token.value;
+    }
+    return null;
+  };
+  const literal = (): Literal | null => {
+    const token = peek();
+    if (!token) return null;
+    if (token.kind === "string") {
+      at++;
+      return { type: "string", value: token.value };
+    }
+    if (token.kind === "number") {
+      at++;
+      return { type: "number", text: token.text };
+    }
+    const next = list[at + 1];
+    if (isPunct(token, "-") && next?.kind === "number" && next.from === token.to) {
+      at += 2;
+      return { type: "number", text: `-${next.text}` };
+    }
+    return null;
+  };
+  const comparison = (): Comparison | undefined => (peek()?.kind === "punct" ? COMPARE[peek()!.text] : undefined);
+  const atom = (): Exclude<Shape, { shape: "and" }> | null => {
+    const mark = at;
+    const left = literal();
+    if (left) {
+      const op = comparison();
+      if (op) {
+        at++;
+        const name = column();
+        if (name !== null) return { shape: "compare", column: name, op: FLIP[op], value: left };
+      }
+      at = mark;
+      return null;
+    }
+    const name = column();
+    if (name === null) return null;
+    if (isWord(peek(), "IN")) {
+      at++;
+      if (!isPunct(peek(), "(")) return null;
+      at++;
+      const values: Literal[] = [];
+      for (;;) {
+        const value = literal();
+        if (!value) return null;
+        values.push(value);
+        if (isPunct(peek(), ",")) at++;
+        else break;
+      }
+      if (!isPunct(peek(), ")")) return null;
+      at++;
+      return { shape: "in", column: name, values };
+    }
+    if (isWord(peek(), "BETWEEN")) {
+      at++;
+      const low = literal();
+      if (!low || !isWord(peek(), "AND")) return null;
+      at++;
+      const high = literal();
+      return high ? { shape: "between", column: name, low, high } : null;
+    }
+    const op = comparison();
+    if (!op) return null;
+    at++;
+    const value = literal();
+    return value ? { shape: "compare", column: name, op, value } : null;
+  };
+  const operand = (): Shape | null => {
+    if (isPunct(peek(), "(")) {
+      const mark = at;
+      at++;
+      const inner = conjunction();
+      if (inner && isPunct(peek(), ")")) {
+        at++;
+        return inner;
+      }
+      at = mark;
+      return null;
+    }
+    return atom();
+  };
+  const conjunction = (): Shape | null => {
+    const first = operand();
+    if (!first) return null;
+    const found = [first];
+    while (isWord(peek(), "AND")) {
+      at++;
+      const next = operand();
+      if (!next) return null;
+      found.push(next);
+    }
+    return found.length === 1 ? first : { shape: "and", parts: found.flatMap((part) => (part.shape === "and" ? part.parts : [part])) };
+  };
+  try {
+    const shape = conjunction();
+    return shape && at === list.length ? shape : null;
+  } catch {
+    // Brackets nested deeper than the stack: not one of the four shapes anyone wrote.
+    return null;
+  }
+}
+
+// ---- types ----------------------------------------------------------------------------
+
+const INT = /^(U?)Int(8|16|32|64|128|256)$/;
+const BARE: Readonly<Record<string, ChDtype>> = {
+  Bool: { kind: "bool" },
+  String: { kind: "string" },
+  Float32: { kind: "float", bits: 32 },
+  Float64: { kind: "float", bits: 64 },
+  Date: { kind: "date", wide: false },
+  Date32: { kind: "date", wide: true },
+  DateTime: { kind: "datetime" },
+  UUID: { kind: "uuid" },
+  IPv4: { kind: "ipv4" },
+  IPv6: { kind: "ipv6" },
+};
+
+/** One type from the tokens `list`, or null where it is not a type this file models. */
+function typeFrom(list: readonly Token[]): ChDtype | null {
+  const [head, open] = list;
+  if (head?.kind !== "word") return null;
+  const name = head.text;
+  if (list.length === 1) {
+    const int = INT.exec(name);
+    return int ? { kind: "int", bits: Number(int[2]) as 8, signed: int[1] === "" } : (BARE[name] ?? null);
+  }
+  if (!isPunct(open, "(") || closing(list, 1) !== list.length - 1) return null;
+  const args = parts(list, 2, list.length - 1);
+  const number = (part: readonly Token[] | undefined): number | null => (part?.length === 1 && part[0]!.kind === "number" && /^\d+$/.test(part[0]!.text) ? Number(part[0]!.text) : null);
+  const string = (part: readonly Token[] | undefined): string | null => (part?.length === 1 && part[0]!.kind === "string" ? part[0]!.value : null);
+  const types = args.map(typeFrom);
+  const [a, b] = types;
+  switch (name) {
+    case "Nullable": return a && args.length === 1 ? { kind: "nullable", inner: a } : null;
+    case "LowCardinality": return a && args.length === 1 ? { kind: "lowCardinality", inner: a } : null;
+    case "Array": return a && args.length === 1 ? { kind: "array", item: a } : null;
+    case "Map": return a && b && args.length === 2 ? { kind: "map", key: a, value: b } : null;
+    case "FixedString": {
+      const fixed = number(args[0]);
+      return fixed !== null && args.length === 1 ? { kind: "string", fixed } : null;
+    }
+    case "Decimal": {
+      const [precision, scale] = [number(args[0]), number(args[1])];
+      return precision !== null && scale !== null && args.length === 2 ? { kind: "decimal", precision, scale } : null;
+    }
+    case "DateTime": {
+      const timezone = string(args[0]);
+      return timezone !== null && args.length === 1 ? { kind: "datetime", timezone } : null;
+    }
+    case "DateTime64": {
+      const precision = number(args[0]);
+      const timezone = string(args[1]);
+      if (precision === null || precision > 9 || args.length > 2 || (args.length === 2 && timezone === null)) return null;
+      return { kind: "datetime64", precision: precision as 3, ...(timezone === null ? {} : { timezone }) };
+    }
+    case "Enum8":
+    case "Enum16": {
+      const members: [string, number][] = [];
+      for (const part of args) {
+        // 'label' = 1, or 'label' = -1.
+        const [label, equals, ...value] = part;
+        const text = value.map((token) => token.text).join("");
+        if (label?.kind !== "string" || !isPunct(equals, "=") || !/^-?\d+$/.test(text)) return null;
+        members.push([label.value, Number(text)]);
+      }
+      return { kind: "enum", bits: name === "Enum8" ? 8 : 16, members };
+    }
+    case "Tuple": {
+      const elements: { name?: string; dtype: ChDtype }[] = [];
+      for (const part of args) {
+        const whole = typeFrom(part);
+        // `a UInt8`: a name, then a type. A type alone is tried first, since a type is also a word.
+        const named = whole || part.length < 2 || (part[0]!.kind !== "word" && part[0]!.kind !== "quoted") ? null : typeFrom(part.slice(1));
+        if (whole) elements.push({ dtype: whole });
+        else if (named) elements.push({ name: part[0]!.value, dtype: named });
+        else return null;
+      }
+      return elements.length ? { kind: "tuple", elements } : null;
+    }
+    default: return null;
+  }
+}
+
+const quoteName = (name: string): string => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `\`${name.replace(/[\\`]/g, "\\$&")}\``);
+
+/** A `dtype` as the server writes its type. */
+function printed(d: ChDtype): string {
+  const wrap: Readonly<Record<string, string>> = { nullable: "Nullable", lowCardinality: "LowCardinality", array: "Array" };
+  switch (d.kind) {
+    case "nullable": case "lowCardinality": return `${wrap[d.kind]}(${printed(d.inner)})`;
+    case "array": return `Array(${printed(d.item)})`;
+    case "map": return `Map(${printed(d.key)}, ${printed(d.value)})`;
+    case "tuple": return `Tuple(${d.elements.map((element) => `${element.name === undefined ? "" : `${quoteName(element.name)} `}${printed(element.dtype)}`).join(", ")})`;
+    case "opaque": return d.text;
+    default: return specOf(d)!.text;
+  }
+}
+
+/**
+ * The client's model of a server type (contracts: `ChDtype`), from its text. A type is modelled only
+ * when it prints back as exactly the text it was read from; anything else is `opaque`, by its text.
+ */
+export function dtypeOf(typeText: string): ChDtype {
+  try {
+    const read = typeFrom(tokens(typeText));
+    // `specOf` refuses what `t` refuses, such as a Nullable of a Nullable: the server has no such type.
+    if (read && printed(read) === typeText && (specOf(read), true)) return read;
+  } catch {
+    // Not a type as this file reads one.
+  }
+  return { kind: "opaque", text: typeText };
+}
+
+/** The type under `Nullable` and `LowCardinality`: what the values are. */
+function bare(d: ChDtype): ChDtype {
+  return d.kind === "nullable" || d.kind === "lowCardinality" ? bare(d.inner) : d;
+}
+
+// ---- domains (spec §4.2) -----------------------------------------------------------------
+
+/** What an atom of a recognised CHECK says of its column, in canonical text: a list, a lower bound, an upper bound. */
+interface Declared {
+  list?: string[];
+  min?: string;
+  max?: string;
+  readonly sources: Set<DomainSource>;
+}
+
+/** A canonical value as something that has an order, where its type has one this file knows. */
+function ordered(text: string, rt: RType): bigint | number | null {
+  if (rt.kind === "int" || rt.kind === "date" || rt.kind === "time") return BigInt(text);
+  if (rt.kind === "decimal") return BigInt(text.replace(".", ""));
+  return rt.kind === "float" ? Number(text) : null;
+}
+
+/** A constraint's literal as the canonical text of a value of the column's type, or null where it is not one. */
+function canonicalLiteral(literal: Literal, rt: RType): string | null {
+  try {
+    if (literal.type === "string") return /^(string|date|uuid|ip)$/.test(rt.kind) ? canonical(literal.value, rt) : null;
+    if (rt.kind === "int") return /^-?\d+$/.test(literal.text) ? canonical(BigInt(literal.text), rt) : null;
+    // The server writes 1000000. for a float: the same number, and no spelling of a decimal.
+    if (rt.kind === "decimal") return canonical(literal.text.replace(/\.$/, ""), rt);
+    return rt.kind === "float" ? canonical(Number(literal.text), rt) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One step past a canonical value, for a strict bound: only where the type has a next value. */
+function beside(text: string, rt: RType, step: 1 | -1): string | null {
+  if (rt.kind !== "int" && rt.kind !== "date") return null;
+  try {
+    const next = BigInt(text) + BigInt(step);
+    return canonical(rt.kind === "int" ? next : new Date(Number(next) * 86_400_000).toISOString().slice(0, 10), rt);
+  } catch {
+    return null;
+  }
+}
+
+function narrow(into: Declared, atom: Exclude<Shape, { shape: "and" }>, rt: RType): void {
+  const tighten = (side: "min" | "max", bound: string | null): void => {
+    if (bound === null || ordered(bound, rt) === null) return;
+    const now = into[side];
+    if (now === undefined || (side === "min" ? ordered(bound, rt)! > ordered(now, rt)! : ordered(bound, rt)! < ordered(now, rt)!)) into[side] = bound;
+    into.sources.add("constraint");
+  };
+  const listed = (values: readonly Literal[]): void => {
+    const texts = values.map((value) => canonicalLiteral(value, rt));
+    if (texts.includes(null)) return;
+    const unique = [...new Set(texts as string[])];
+    // Every constraint holds, so two lists leave what is in both.
+    into.list = into.list ? into.list.filter((value) => unique.includes(value)) : unique;
+    into.sources.add("constraint");
+  };
+  if (atom.shape === "in") return listed(atom.values);
+  if (atom.shape === "between") {
+    tighten("min", canonicalLiteral(atom.low, rt));
+    return tighten("max", canonicalLiteral(atom.high, rt));
+  }
+  const value = canonicalLiteral(atom.value, rt);
+  if (atom.op === "=") return listed([atom.value]);
+  if (value === null || atom.op === "!=") return;
+  // Bounds are inclusive (contracts: `Domain.range`), so a strict one is stated only where the type has a next value.
+  if (atom.op === ">=") tighten("min", value);
+  else if (atom.op === "<=") tighten("max", value);
+  else tighten(atom.op === ">" ? "min" : "max", beside(value, rt, atom.op === ">" ? 1 : -1));
+}
+
+/** The domain of a column: closed by its type, or declared by the recognised CHECKs on it and by annotation. */
+export function domainOf(name: string, dtype: ChDtype, shapes: readonly Shape[] = [], annotated?: readonly string[]): Domain {
+  const type = bare(dtype);
+  if (type.kind === "enum") return { list: { standing: "closed", sources: ["type"], values: type.members.map(([label]) => ({ value: label })) } };
+  if (type.kind === "bool") return { list: { standing: "closed", sources: ["type"], values: [{ value: "true" }, { value: "false" }] } };
+  const rt = specOf(type)?.rt;
+  const found: Declared = { sources: new Set() };
+  if (rt) for (const shape of shapes) for (const atom of shape.shape === "and" ? shape.parts : [shape]) if (atom.column === name) narrow(found, atom, rt);
+  if (annotated && type.kind === "string") {
+    found.list = found.list ? found.list.filter((value) => annotated.includes(value)) : [...annotated];
+    found.sources.add("annotation");
+  }
+  const sources = (["constraint", "annotation"] as const).filter((source) => found.sources.has(source));
+  return {
+    ...(found.list ? { list: { standing: "declared", sources, values: found.list.map((value) => ({ value })) } } : {}),
+    ...(found.min !== undefined || found.max !== undefined ? { range: { standing: "declared", ...(found.min === undefined ? {} : { min: found.min }), ...(found.max === undefined ? {} : { max: found.max }) } } : {}),
+  };
+}
+
+// ---- the snapshot ---------------------------------------------------------------------------
+
+const need = (row: Row, column: string): string => row[column] ?? "";
+const pairs = (names: string, types: string): [string, string][] => {
+  const [a, b] = [JSON.parse(names) as string[], JSON.parse(types) as string[]];
+  return a.map((name, i) => [name, b[i] ?? ""]);
+};
+
+/**
+ * A `CatalogSnapshot` from the rows of `STATEMENTS`. Tables are in the order of (database, name) and
+ * columns in their own, which is the order `catalogVersion` hashes. Throws when a table definition
+ * cannot be read to the end: a snapshot that silently lacked a constraint would be a wrong model.
+ */
+export function snapshotOf(pulled: Pulled): CatalogSnapshot {
+  const stats = pulled.stats !== false;
+  const optional = (name: string, value: string | null | undefined): Record<string, string> => (value ? { [name]: value } : {});
+  const annotations = new Map((pulled.annotations ?? []).map((overlay) => [`${JSON.stringify(overlay.database)}.${JSON.stringify(overlay.table)}`, readRoles(overlay.roles)]));
+  const used = new Set<string>();
+  const tables = pulled.tables.map((row): TableInfo => {
+    const [database, table] = [need(row, "database"), need(row, "name")];
+    const key = `${JSON.stringify(database)}.${JSON.stringify(table)}`;
+    const annotated: Roles = annotations.get(key) ?? {};
+    used.add(key);
+    const own = pulled.columns.filter((column) => column["database"] === database && column["table"] === table);
+    const names = new Set(own.map((column) => need(column, "name")));
+    const hints = new Map((annotated.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
+    for (const column of hints.keys()) if (!names.has(column)) throw new Error(`${key}: the annotation names a column ${JSON.stringify(column)} the table does not have`);
+    const written = row["definition"] ? constraintsOf(row["definition"]) : [];
+    const shapes = written.map((constraint) => (constraint.kind === "check" ? recognise(constraint.expression) : null));
+    // What a constraint declares is relied on only when it is a CHECK of one of the four shapes; an ASSUME is shown (spec §4.2).
+    const constraints = written.map((constraint, i): ConstraintInfo => ({ ...constraint, recognised: shapes[i] !== null }));
+    const declaring = shapes.filter((shape) => shape !== null);
+    const columns = own.map((column): ColumnInfo => {
+      const name = need(column, "name");
+      const typeText = need(column, "type");
+      const dtype = dtypeOf(typeText);
+      const kind = need(column, "default_kind");
+      return {
+        name,
+        position: Number(need(column, "ordinal")),
+        typeText,
+        dtype,
+        ...optional("comment", column["comment"]),
+        keys: { sorting: column["sorting"] === "1", primary: column["primary"] === "1", partition: column["partition"] === "1", sampling: column["sampling"] === "1" },
+        ...(kind === "DEFAULT" || kind === "MATERIALIZED" || kind === "ALIAS" ? { defaultKind: kind } : {}),
+        ...(stats ? optional("compressedBytes", column["compressed"]) : {}),
+        domain: domainOf(name, dtype, declaring, hints.get(name)),
+      };
+    });
+    // A dimension by its type: an Enum, a Bool or a LowCardinality column (spec §4.3, §8.5). The other rules of §8.5 are not built.
+    const dimensions = columns.filter((column) => column.dtype.kind === "lowCardinality" || /^(enum|bool)$/.test(bare(column.dtype).kind)).map((column) => [column.name, {}] as const);
+    return {
+      database,
+      table,
+      engine: need(row, "engine"),
+      ...optional("comment", row["comment"]),
+      sortingKey: keys(row["sorting_key"] ?? null),
+      primaryKey: keys(row["primary_key"] ?? null),
+      ...optional("partitionKey", row["partition_key"]),
+      ...optional("samplingKey", row["sampling_key"]),
+      ...(stats ? { ...optional("rows", row["rows"]), ...optional("bytes", row["bytes"]) } : {}),
+      columns,
+      constraints,
+      roles: { inferred: dimensions.length ? { dimensions } : {}, annotated },
+    };
+  });
+  for (const key of annotations.keys()) if (!used.has(key)) throw new Error(`the annotation of ${key} is of a table the server did not list`);
+  const dictionaries = pulled.dictionaries.map(
+    (row): DictionaryInfo => ({
+      database: need(row, "database"),
+      name: need(row, "name"),
+      keys: pairs(need(row, "key_names"), need(row, "key_types")),
+      attributes: pairs(need(row, "attribute_names"), need(row, "attribute_types")),
+      ...(stats ? optional("elements", row["elements"]) : {}),
+      ...optional("comment", row["comment"]),
+    }),
+  );
+  return { snapshotVersion: "0.5", serverVersion: pulled.serverVersion, pulledAt: pulled.pulledAt, catalogVersion: versionOf(tables), tables, dictionaries };
+}
+
+// ---- the types `chdf pull` writes beside a snapshot (spec §4.6) ------------------------------
+
+/** The most values a suggestion union is given (spec §4.6, a hypothesis for M1). A longer list still advises; it does not complete. */
+export const MAX_SUGGESTIONS = 200;
+
+const union = (values: readonly string[]): string => values.map((value) => JSON.stringify(value)).join(" | ");
+
+/** The static type of a column (contracts: `ColType`), with the names of the contracts' types it uses added to `used`. */
+function staticType(dtype: ChDtype, domain: Domain | undefined, used: Set<string>): string {
+  const of = (d: ChDtype): string => {
+    const name = (text: string): string => (used.add(/^\w+/.exec(text)![0]), text);
+    switch (d.kind) {
+      case "bool": return name("TBool");
+      case "int": return name(`TInt<${d.bits}, ${d.signed}>`);
+      case "float": return name("TFloat");
+      case "decimal": return name("TDecimal");
+      case "string": {
+        const values = d === bare(dtype) && domain?.list?.standing === "declared" ? domain.list.values.flatMap((one) => (one.value === null ? [] : [one.value])) : [];
+        return name(values.length && values.length <= MAX_SUGGESTIONS ? `TStr<${union(values)}>` : "TStr");
+      }
+      case "date": return name("TDate");
+      case "datetime": case "datetime64": return name("TTime");
+      case "enum": return name(`TEnum<${union(d.members.map(([label]) => label))}>`);
+      case "uuid": return name("TUuid");
+      case "ipv4": case "ipv6": return name("TIp");
+      case "lowCardinality": return of(d.inner);
+      // The server has no Nullable inside a type's own Nullable, so what is under one is a type.
+      case "nullable": return of(d.inner);
+      case "array": return name(`TArray<${of(d.item)}, ${d.item.kind === "nullable" || (d.item.kind === "lowCardinality" && d.item.inner.kind === "nullable")}>`);
+      case "map": return name(`TMap<${of(d.key)}, ${of(d.value)}>`);
+      default: return name("TOpaque");
+    }
+  };
+  used.add("ColType");
+  return `ColType<${of(dtype)}, ${dtype.kind === "nullable" || (dtype.kind === "lowCardinality" && dtype.inner.kind === "nullable")}>`;
+}
+
+const property = (name: string): string => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name));
+
+/**
+ * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
+ * the type `name`: what `catalog<name>(snapshot)` is given. `contracts` is where the contracts'
+ * types are imported from. A closed domain is a union the compiler enforces; a declared list is a
+ * union that suggests (spec §4.4).
+ */
+export function typesOf(snapshot: CatalogSnapshot, name: string, contracts: string): string {
+  const used = new Set<string>();
+  const databases = new Map<string, string[]>();
+  for (const table of snapshot.tables) {
+    const columns = table.columns.map((column) => `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used)};`);
+    const lines = databases.get(table.database) ?? [];
+    databases.set(table.database, lines);
+    lines.push(`    ${property(table.table)}: {\n${columns.join("\n")}\n    };`);
+  }
+  const body = [...databases].map(([database, lines]) => `  ${property(database)}: {\n${lines.join("\n")}\n  };`);
+  return [
+    `// Written by chdf pull: the static types of a catalog snapshot (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
+    "",
+    `import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`,
+    "",
+    `export type ${name} = {`,
+    ...body,
+    "};",
+    "",
+  ].join("\n");
+}

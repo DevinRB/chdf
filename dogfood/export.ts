@@ -5,7 +5,7 @@
 // Read-only: every request is a GET. In CI the workflow's own token is enough.
 
 import type { Verdict } from "../tools/laws.ts";
-import type { TableName } from "./schema.ts";
+import type { TableName } from "./tables.ts";
 
 export type Rows = Record<TableName, object[]>;
 

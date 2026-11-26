@@ -17,7 +17,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { built, check, fixtures, report, waitsFor, type Case, type DatabaseFixture } from "../fixtures/index.ts";
+import { alone, asked, built, check, fixtures, report, waitsFor, type Case, type DatabaseFixture } from "../fixtures/index.ts";
 import type { FixtureRow } from "../spec/contracts.ts";
 
 const root = new URL("../", import.meta.url);
@@ -111,6 +111,7 @@ function instants(fixture: DatabaseFixture): Map<string, string> {
 
 function sourcesLine(fixture: DatabaseFixture, one: Case, sources: Sources): string {
   if (one.params.waits !== null) return `**Stated by the spec, not computed by any source.** Waits: ${waitsFor(one.params.waits)}.`;
+  if (alone(one)) return "**Computed by the build alone.** The answer is not a table, so there is no plan to hand an engine or the interpreter: the library answers the chain below with no connection, and `test/fixtures.test.ts` holds what it answers to these rows on every commit.";
   const record = sources[keyOf(fixture, one)];
   const current = record?.pin === pinOf(one);
   const said = RECORDED.map((source) => {
@@ -125,7 +126,8 @@ function sourcesLine(fixture: DatabaseFixture, one: Case, sources: Sources): str
 
 /** The three lists the owner's merge rule asks for. */
 function summary(sources: Sources): string[] {
-  const computed = fixtures.flatMap((fixture) => fixture.cases.filter((one) => one.params.waits === null).map((one) => [fixture, one] as const));
+  const computed = fixtures.flatMap((fixture) => fixture.cases.filter(asked).map((one) => [fixture, one] as const));
+  const byBuild = fixtures.flatMap((fixture) => fixture.cases.filter(alone).map((one) => [fixture, one] as const));
   const stated = fixtures.flatMap((fixture) => fixture.cases.filter((one) => one.params.waits !== null).map((one) => [fixture, one] as const));
   const all = computed.filter(([fixture, one]) => standing(fixture, one, sources).agreed.length === RECORDED.length);
   const partly = computed.filter(([fixture, one]) => standing(fixture, one, sources).agreed.length !== RECORDED.length);
@@ -144,6 +146,10 @@ function summary(sources: Sources): string[] {
       const { agreed, declined, missing } = standing(fixture, one, sources);
       return `- ${keyOf(fixture, one)}: ${[agreed.length ? `agreed: ${agreed.map((source) => TITLE[source]).join(", ")}` : "", ...declined.map(([source, why]) => `${TITLE[source]} declined: ${why}`), missing.length ? `not run: ${missing.map((source) => TITLE[source]).join(", ")}` : ""].filter(Boolean).join("; ")}`;
     }),
+    "",
+    `**Computed by the build alone, where the answer is not a table: ${byBuild.length}.**`,
+    "",
+    ...byBuild.map(([fixture, one]) => `- ${keyOf(fixture, one)}`),
     "",
     `**Stated by the spec, computed by no source: ${stated.length}.**`,
     "",
@@ -168,6 +174,7 @@ export function render(sources: Sources): string {
     "How to read a case. *Asks* is the question in plain words and the chain below it is the question in chdf, as the fixture has it.",
     "The table is the pinned answer, in order, as canonical text (contracts: `CanonicalText`): a time is its ticks, with the time of day beside it here; a decimal has all its places; NULL is NULL.",
     "*Computed* names the sources that answered the chain and agreed with every cell. *Stated* means no source can answer yet, and the rows are what the spec's rule gives when worked by hand.",
+    "*Computed by the build alone* is a case whose answer is not a table, such as an error: the library gives it with no engine, and the test holds it to the rows.",
     "*Chosen* lists what the spec does not pin: each is a decision this sheet asks for.",
     "",
     ...summary(sources),
@@ -196,7 +203,8 @@ export function render(sources: Sources): string {
     for (const [name, fact] of Object.entries(fixture.inputs.facts ?? {})) out.push(`Fact \`${name}\`: \`${JSON.stringify(fact)}\``, "");
 
     const computed = fixture.cases.filter((one) => one.params.waits === null);
-    out.push(`### Cases: ${computed.length} computed, ${fixture.cases.length - computed.length} stated`, "");
+    const byBuild = fixture.cases.filter(alone).length;
+    out.push(`### Cases: ${computed.length} computed${byBuild ? ` (${byBuild} by the build alone)` : ""}, ${fixture.cases.length - computed.length} stated`, "");
     for (const one of fixture.cases) {
       const q = one.params;
       const columns = [...new Set(one.expected.flatMap((row) => Object.keys(row)))];
@@ -261,7 +269,7 @@ if (import.meta.main) {
       for (const fixture of fixtures) {
         for (const one of fixture.cases) {
           const key = keyOf(fixture, one);
-          if (one.params.waits !== null) continue;
+          if (!asked(one)) continue;
           const pin = pinOf(one);
           const kept = before[key]?.pin === pin ? before[key]! : { pin };
           const was = kept[server!];

@@ -183,7 +183,9 @@ export function canonical(value: unknown, rt: RType, what = "The column"): strin
       const labels = rt.labels ?? [];
       if (typeof value === "string" && labels.includes(value)) return value;
       const near = typeof value === "string" ? nearest(value, labels) : undefined;
-      return fail("E-VALUE", `${show(value)} is not a label of ${what.toLowerCase()}: ${labels.join(", ")} (S25).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+      // A label the server has and a snapshot lacks is a stale snapshot, so the refusal names the day it was pulled (spec §4.5).
+      const stale = rt.pulled ? ` The catalog snapshot was pulled on ${rt.pulled}: pull again if the label is newer.` : "";
+      return fail("E-VALUE", `${show(value)} is not a label of ${what.toLowerCase()}: ${labels.join(", ")} (S25).${stale}`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
     }
     case "time":
       return instant(value, rt, what);

@@ -9,7 +9,9 @@
 // a clock, so the fixture pins the answer and the live report passes the time.
 
 import { count, type CompiledQuery, type Plan } from "../src/index.ts";
-import { issues, laws, pulls, runs } from "./schema.ts";
+import { db } from "./model.ts";
+
+const { issues, laws, pulls, runs } = db.chdf;
 
 /** Any frame, whatever its schema. `AnyFrame` has no `sql()`, so the questions say what they need (friction: see dogfood/README.md). */
 export interface Compilable {

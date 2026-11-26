@@ -6,7 +6,7 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 23 524 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
+| `core.gzip` | 25 780 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
 | `core.gzip.max` | 30 000 B | ceiling | The ceiling of spec §3.2. Still a hypothesis: see "Open" below |
 | `guide.gzip` | 8 660 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the four data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
 | `types.current.instantiations` | 267 752 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |

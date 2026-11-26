@@ -18,7 +18,7 @@ import { Engine, type Row } from "./engine.ts";
 import { fetchRows, lawRows, type Rows } from "./export.ts";
 import { fixture, NOW } from "./fixture.ts";
 import { questions, type Question } from "./queries.ts";
-import { DATABASE, ddl, type TableName } from "./schema.ts";
+import { DATABASE, ddl, type TableName } from "./tables.ts";
 
 export interface Answer {
   readonly id: string;

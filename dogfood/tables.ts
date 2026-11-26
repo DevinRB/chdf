@@ -1,0 +1,96 @@
+// The project's own data, as tables on the engine. This file is the one
+// declaration that creates them: the DDL the engine is loaded with, and what a
+// person says of them that no schema can (the kinds of work and the conclusions
+// of a run, as declared lists).
+//
+// It is not what the questions are typed from. That is the catalog snapshot
+// pulled from the engine these statements create (`catalog.json`, with its
+// types in `catalog.d.ts`; `model.ts` loads it), so the questions meet the
+// tables as any user of chdf meets a database: through `db.chdf.issues`.
+// `node tools/pull.ts` pulls again after this file changes, and
+// test/catalog.test.ts fails until it has.
+
+import type { RoleOverlay } from "../src/index.ts";
+import { MILESTONES } from "../tools/laws.ts";
+
+export const DATABASE = "chdf";
+
+const utc = "DateTime('UTC')";
+const labels = (...names: readonly string[]): string => `Enum8(${names.map((name, i) => `'${name}' = ${i + 1}`).join(", ")})`;
+const column = (text: string, comment?: string): { readonly text: string; readonly comment?: string } => (comment === undefined ? { text } : { text, comment });
+
+/** Each table's columns, in order: the server type of each, and what the column means where its name does not say. */
+export const spec = {
+  issues: {
+    number: column("UInt32"),
+    title: column("String"),
+    state: column(labels("open", "closed")),
+    kind: column("LowCardinality(String)", "From the kind:* label."),
+    milestone: column("LowCardinality(String)"),
+    status: column(
+      labels("ready", "doing", "blocked", "done", "dropped"),
+      "Derived on export: closed is done, or dropped when it was closed as not planned or as a duplicate; the doing label is doing; open with an open need is blocked; else ready.",
+    ),
+    blocked_by: column("UInt16", "How many open issues it needs: the Needs: line of its body and GitHub's blocked-by relation, each issue once."),
+    assignee: column("LowCardinality(String)", "Who holds the claim: the first assignee, or empty when nobody is assigned."),
+    pull: column("Nullable(UInt32)", "The pull request that says it closes this: an open one if there is one, else the last merged."),
+    owner: column("Bool", "The owner label: a choice or an account only the repository owner has."),
+    created_at: column(utc),
+    active_at: column(utc, "The last activity on the issue, or on the open pull request that closes it."),
+    closed_at: column(`Nullable(${utc})`),
+  },
+  pulls: {
+    number: column("UInt32"),
+    title: column("String"),
+    state: column(labels("open", "merged", "closed")),
+    created_at: column(utc),
+    merged_at: column(`Nullable(${utc})`),
+    hours_open: column("Float64"),
+    closes: column("Nullable(UInt32)", "The first issue its body says it closes (Closes #n)."),
+    ci: column(labels("passing", "failing", "pending", "none"), "The workflow runs on its head commit: any failed, else any unfinished, else any passed."),
+  },
+  runs: {
+    id: column("UInt64"),
+    workflow: column("LowCardinality(String)"),
+    event: column("LowCardinality(String)"),
+    conclusion: column("LowCardinality(String)"),
+    created_at: column(utc),
+    duration_s: column("UInt32"),
+  },
+  /** One row of LAWS.md, and what the law suite (`tools/laws.ts`) found for it. A law that falls due in two parts is two rows. */
+  laws: {
+    id: column("String", "What a test names: L8, or L8/wire for a later part."),
+    law: column("String", "The law or rule the row belongs to: L8 for both."),
+    part: column("LowCardinality(String)", "What a later part is called: wire. Empty on a law's own row."),
+    kind: column(labels("law", "rule")),
+    evidence: column("LowCardinality(String)", "As recorded: fixture, property, or both."),
+    check: column("String"),
+    due: column(labels(...MILESTONES), "The milestone that cannot be closed until this row is checked. An enum, so it sorts in roadmap order."),
+    checked: column("Bool", "A test that names it ran and passed, at no lower an evidence level than recorded."),
+  },
+} as const;
+
+export type TableName = keyof typeof spec;
+
+/**
+ * Declared lists (spec §4.2, §4.3): what the values usually are, said by a person. They suggest
+ * and advise and never restrict, because a `kind:*` label nobody listed is still a kind.
+ */
+export const annotations: readonly RoleOverlay[] = [
+  { database: DATABASE, table: "issues", roles: { dimensions: [["kind", { values: ["package", "experiment", "decision", "friction", "bug"] }]] } },
+  { database: DATABASE, table: "runs", roles: { dimensions: [["conclusion", { values: ["success", "failure", "cancelled", "skipped"] }]] } },
+];
+
+const quoted = (text: string): string => `'${text.replace(/[\\']/g, "\\$&")}'`;
+
+/** The statement that creates one table. */
+export function ddl(table: TableName): string {
+  const columns = Object.entries(spec[table] as Record<string, { text: string; comment?: string }>).map(([name, { text, comment }]) => `\`${name}\` ${text}${comment === undefined ? "" : ` COMMENT ${quoted(comment)}`}`);
+  return `CREATE TABLE ${DATABASE}.\`${table}\` (${columns.join(", ")}) ENGINE = Memory`;
+}
+
+/** The database and its four tables, empty, on `engine`. */
+export function create(engine: { create(database: string): void; exec(statement: string): void }): void {
+  engine.create(DATABASE);
+  for (const table of Object.keys(spec) as TableName[]) engine.exec(ddl(table));
+}

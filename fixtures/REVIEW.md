@@ -9,6 +9,7 @@
 How to read a case. *Asks* is the question in plain words and the chain below it is the question in chdf, as the fixture has it.
 The table is the pinned answer, in order, as canonical text (contracts: `CanonicalText`): a time is its ticks, with the time of day beside it here; a decimal has all its places; NULL is NULL.
 *Computed* names the sources that answered the chain and agreed with every cell. *Stated* means no source can answer yet, and the rows are what the spec's rule gives when worked by hand.
+*Computed by the build alone* is a case whose answer is not a table, such as an error: the library gives it with no engine, and the test holds it to the rows.
 *Chosen* lists what the spec does not pin: each is a decision this sheet asks for.
 
 ## Where the sources stand
@@ -45,7 +46,11 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - discovery / status, listed: agreed: embedded, 26.8, newest; reference interpreter declined: enum-order
 - discovery / region, counted by the restricted identity: agreed: 26.8, newest; embedded declined: no identities; reference interpreter declined: no identities
 
-**Stated by the spec, computed by no source: 15.**
+**Computed by the build alone, where the answer is not a table: 1.**
+
+- discovery / a stale snapshot
+
+**Stated by the spec, computed by no source: 14.**
 
 - trades and quotes / as-of join, exact matches allowed: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / as-of join, strictly before: the chain builds a plan; compiling `asofJoin()` is not built
@@ -61,7 +66,6 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - discovery / values(): no counts: `values()` refuses when called, so the chain builds no plan
 - discovery / info(): the domains: `info()` refuses when called, so the chain builds no plan
 - discovery / the constraints, as the catalog shows them: `connect()` refuses when called, so the chain builds no plan
-- discovery / a stale snapshot: `catalog()` refuses when called, so the chain builds no plan
 
 What a declined reason means: `enum-order` is the interpreter's name for sorting by an Enum, which it holds the spec not to decide (`UNSPECIFIED` in `test/reference.ts`, issue #110); `no identities` is a source that cannot ask as another identity, which is the embedded engine and the interpreter.
 
@@ -797,7 +801,7 @@ Row policy `eu_only` on `orders`: the identity `chdf_fixture_eu` sees the rows w
 
 Fact `staleSnapshot`: `{"pulledAt":"2026-09-01T00:00:00Z","table":"orders","column":"status","typeText":"Enum8('new' = 1, 'filled' = 2)"}`
 
-### Cases: 9 computed, 6 stated
+### Cases: 10 computed (1 by the build alone), 5 stated
 
 #### status, counted
 
@@ -1086,10 +1090,10 @@ connect({ url: "http://localhost:8123" })
 *Asks:* With a snapshot pulled before `cancelled` was a label: the orders that are cancelled. *Rules:* L14, S25.
 
 ```ts
-catalog(staleSnapshot         )
+catalog(snapshotAsOf(staleSnapshot)).db.discovery .orders .filter((r) => r.status .eq("cancelled"))
 ```
 
-**Stated by the spec, not computed by any source.** Waits: `catalog()` refuses when called, so the chain builds no plan.
+**Computed by the build alone.** The answer is not a table, so there is no plan to hand an engine or the interpreter: the library answers the chain below with no connection, and `test/fixtures.test.ts` holds what it answers to these rows on every commit.
 
 | code | names |
 | :-- | :-- |
@@ -1099,4 +1103,4 @@ catalog(staleSnapshot         )
 
 *Chosen, for the owner to decide:*
 
-- The snapshot is given as the facts in `inputs.facts.staleSnapshot` and not as a `CatalogSnapshot`: that value carries a catalog version and client types which only `chdf pull` produces.
+- The stale snapshot is the one pulled from this database (`discovery.snapshot.json`) with the facts of `inputs.facts.staleSnapshot` in place of what it holds: the day it was pulled, and the type `status` had then. The spec gives no stale snapshot of its own.

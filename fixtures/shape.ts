@@ -79,6 +79,13 @@ export interface Query {
    * worked out by hand, and no source has computed them.
    */
   readonly waits: Waits | null;
+  /**
+   * For an answer that is not a table (README: "What the `Fixture` type has no place for"): how what
+   * `build` returns or throws is flattened to rows, as the case says. A case with it and `waits: null`
+   * is answered by the build alone. There is no plan to hand a source, so `check` asks none, and
+   * `test/fixtures.test.ts` holds the flattened answer to `expected`, cell by cell, on every commit.
+   */
+  readonly flatten?: (build: () => unknown) => readonly FixtureRow[];
   /** Settings profiles under each of which the rows must be the same (L9). */
   readonly under?: readonly Readonly<Record<string, number>>[];
   /** The identity that asks, when it is not the default one. */
@@ -101,6 +108,11 @@ export const waitsFor = (waits: Waits): string => ("member" in waits ? `\`${wait
 
 export type DatabaseFixture = Fixture<Inputs, Query>;
 export type Case = DatabaseFixture["cases"][number];
+
+/** Whether a case is one a source is asked: the build can compute it, and its answer is a table. */
+export const asked = (one: Case): boolean => one.params.waits === null && one.params.flatten === undefined;
+/** Whether a case is answered by the build alone: its answer is not a table, and the build can give it. */
+export const alone = (one: Case): boolean => one.params.waits === null && one.params.flatten !== undefined;
 
 /** Rows written as a header and lines, so a table reads as a table. */
 export function rows(columns: readonly string[], lines: readonly (readonly (CanonicalText | null)[])[]): readonly FixtureRow[] {
@@ -184,6 +196,8 @@ export interface Verdict {
   readonly declined: readonly { readonly what: string; readonly why: string }[];
   /** Cases no source can answer yet, with what each waits for. */
   readonly waiting: readonly { readonly what: string; readonly waits: Waits }[];
+  /** Cases the build answers alone, which no source is asked. */
+  readonly alone: readonly string[];
 }
 
 const same = (a: readonly FixtureRow[], b: readonly FixtureRow[]): boolean =>
@@ -216,11 +230,16 @@ export function check(source: Source, fixtures: readonly DatabaseFixture[]): Ver
   const disagreed: Verdict["disagreed"][number][] = [];
   const declined: Verdict["declined"][number][] = [];
   const waiting: Verdict["waiting"][number][] = [];
+  const answeredAlone: string[] = [];
   for (const fixture of fixtures) {
     for (const one of fixture.cases) {
       const name = `${fixture.name} / ${one.name}`;
       if (one.params.waits !== null) {
         waiting.push({ what: name, waits: one.params.waits });
+        continue;
+      }
+      if (one.params.flatten) {
+        answeredAlone.push(name);
         continue;
       }
       const made = built(one.params);
@@ -245,7 +264,7 @@ export function check(source: Source, fixtures: readonly DatabaseFixture[]): Ver
       }
     }
   }
-  return { agreed, disagreed, declined, waiting };
+  return { agreed, disagreed, declined, waiting, alone: answeredAlone };
 }
 
 /** A verdict's disagreements, for an assertion message. */

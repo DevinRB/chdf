@@ -12,8 +12,11 @@ import { canonicalize, loadPlan, planHash } from "../src/index.ts";
 import { coverage } from "../dogfood/coverage.ts";
 import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
+import { model } from "../dogfood/model.ts";
 import { daysBefore, questions } from "../dogfood/queries.ts";
 import { ask, golden, load, render } from "../dogfood/report.ts";
+import { DATABASE, annotations, spec } from "../dogfood/tables.ts";
+import { COMMITTED, committed, dogfoodTypes, pull } from "../tools/pull.ts";
 
 const dir = new URL("../dogfood/golden/", import.meta.url).pathname;
 const update = process.env["UPDATE_GOLDEN"] === "1";
@@ -55,6 +58,30 @@ test("L11 [fixture]: every question's plan is a permalink: it loads from its byt
     loaded++;
   }
   assert.ok(loaded >= 12, `${loaded} questions have a plan`);
+});
+
+test("the catalog the questions are typed from is what a pull of the engine gives: the committed snapshot, its types and the tables as they are created", () => {
+  // The engine holds the tables dogfood/tables.ts creates, with the fixture's rows in them. What is committed is the
+  // snapshot of that model: the same but for the server's version, which says what it was pulled from, and the instant.
+  const snapshot = committed(COMMITTED.dogfood);
+  const fresh = pull(engine, [DATABASE], { pulledAt: snapshot.pulledAt, stats: false, annotations });
+  assert.deepEqual({ ...fresh, serverVersion: snapshot.serverVersion }, snapshot, "dogfood/catalog.json is stale. Run: node tools/pull.ts");
+  assert.equal(readFileSync(COMMITTED.dogfoodTypes, "utf8"), dogfoodTypes(snapshot), "dogfood/catalog.d.ts is stale. Run: node tools/pull.ts");
+  // The questions meet the tables through it: `db.chdf.issues`, with the version of what was pulled.
+  assert.equal(model.catalogVersion, snapshot.catalogVersion);
+  assert.deepEqual(Object.keys(model.db), [DATABASE]);
+  assert.deepEqual(Object.keys(model.db.chdf).sort(), Object.keys(spec).sort());
+  for (const [name, columns] of Object.entries(spec)) {
+    const pulled = snapshot.tables.find((table) => table.table === name)!;
+    assert.deepEqual(pulled.columns.map((column) => [column.name, column.typeText, column.comment]), Object.entries(columns).map(([column, declared]: [string, { text: string; comment?: string }]) => [column, declared.text, declared.comment]), name);
+  }
+  // What a person declared arrives as declared lists, and the type's own lists as closed ones.
+  const kind = snapshot.tables.find((table) => table.table === "issues")!.columns.find((column) => column.name === "kind")!;
+  assert.deepEqual(kind.domain, { list: { standing: "declared", sources: ["annotation"], values: ["package", "experiment", "decision", "friction", "bug"].map((value) => ({ value })) } });
+  // A kind nobody listed is still a kind: it compiles, and advise() says it is outside the list (S25).
+  const odd = model.db.chdf.issues.filter((r) => r.kind.eq("chore"));
+  assert.deepEqual(odd.advise().map((advice) => advice.code), ["A-VALUE-OUTSIDE"]);
+  assert.deepEqual(questions.find((q) => q.id === "friction")!.frame(NOW).sql().sql.includes("friction"), false, "the value is bound, not written");
 });
 
 test("every golden file belongs to a question", () => {

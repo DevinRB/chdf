@@ -44,7 +44,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `src/` | The library. `index.ts` is the entry point |
 | `fixtures/` | The databases the semantic rules are checked against: tables, rows and pinned expected rows, and the sheet the owner reviews them from. See `fixtures/README.md` |
 | `test/` | Unit, golden and engine tests. `fixture.ts` is the small table the engine tests read, and `fixtures.test.ts` holds every source to `fixtures/`. `reference.ts` is the reference interpreter, `generate.ts` the plan generator, and `differential.ts` holds the two to each other and lists what is known to disagree |
-| `dogfood/` | The project's own data as chdf tables, the questions asked of it, and the report. See `dogfood/README.md` |
+| `dogfood/` | The project's own data as chdf tables, the catalog snapshot pulled of them, the questions asked of it, and the report. See `dogfood/README.md` |
 | `tools/` | The gates and what they call |
 | `experiments/` | One directory per experiment: the method, the script and the raw results behind a decision |
 | `docs/history/` | The review and the plan that led here. Not maintained |
@@ -63,4 +63,5 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `npm run laws` | The tests, then one line per row of `LAWS.md`. `-- --at M1A` lists what closing M1A needs; `-- --pin` re-pins the checked rows |
 | `npm run surface` | Every member the contracts specify, and whether it is built |
 | `npm run browsers` | The L1, L2 and L10 fixtures of the builders, bundled and run in Node, Chromium and Firefox, as a table. Not a gate: a run to make and record (`-- --record`, `experiments/A4/`) when the builders or the namespaces change |
+| `node tools/pull.ts` | Pull again the catalog snapshots the repository commits, from the embedded engine: `dogfood/catalog.json` with its types, after `dogfood/tables.ts` changes, and `fixtures/discovery.snapshot.json`, after the discovery fixture's declaration does |
 | `npm run support` | Rewrite the README's support table from `test/support.json`, after putting a nightly run's `support` artifact there. `tools/conformance.ts` says how a cell is run on a server |

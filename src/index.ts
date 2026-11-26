@@ -7,6 +7,7 @@
 // and says so by name.
 
 import type * as C from "../spec/contracts.ts";
+import { catalog as catalogImpl } from "./catalog.ts";
 import { fnName, ident } from "./classify.ts";
 import { ChdfError, notYet } from "./errors.ts";
 import { ago as agoImpl, count as countImpl, law as lawImpl, literal, param as paramImpl, when as whenImpl } from "./expr.ts";
@@ -23,6 +24,7 @@ export const param = paramImpl as unknown as C.ParamBuilder;
 export const canonicalize = canonicalizeImpl as unknown as typeof C.canonicalize;
 export const planHash = planHashImpl as unknown as typeof C.planHash;
 export const loadPlan = loadPlanImpl as unknown as typeof C.loadPlan;
+export const catalog = catalogImpl as unknown as typeof C.catalog;
 
 export const lit = literal as unknown as typeof C.lit;
 export const ago = agoImpl as unknown as typeof C.ago;
@@ -43,7 +45,6 @@ const laterNamespace = <T>(name: string): T =>
 export const rolesOf = later<typeof C.rolesOf>("rolesOf");
 export const expr = later<typeof C.expr>("expr");
 export const sql = later<typeof C.sql>("sql");
-export const catalog = later<typeof C.catalog>("catalog");
 export const connect = later<typeof C.connect>("connect");
 export const toSource = later<typeof C.toSource>("toSource");
 export const parseSource = later<typeof C.parseSource>("parseSource");
