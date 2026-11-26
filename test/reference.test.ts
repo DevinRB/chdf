@@ -21,7 +21,7 @@ import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
 import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
 import { engine, trades, wide } from "./fixture.ts";
-import { DATABASE, frameOf, generateCase, reached, show, shrink, sizeOf, type Case } from "./generate.ts";
+import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 
 const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
@@ -31,8 +31,8 @@ const lab = new Lab(db);
 /** Whether a case fails, for the shrinker: a candidate that is no longer a plan does not. */
 const fails = (verdict: (c: Case) => Verdict) => (c: Case): boolean => {
   try {
-    // A parameter left without its bind is not a plan to run either.
-    if (frameOf(c).sql().unbound.length) return false;
+    // A required parameter left without its bind is not a plan to run either.
+    if (frameOf(c).sql().unbound.some((p) => p.required)) return false;
   } catch (error) {
     if (error instanceof ChdfError || error instanceof TypeError) return false;
     throw error;
@@ -81,6 +81,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Catalog.db": "the namespaces of a catalog, not a part of a plan",
   "Catalog.catalogVersion": "a fingerprint of the catalog, not a part of a plan",
   "Catalog.table": "a table by name, not a part of a plan",
+  "Catalog.frame": "a frame over a plan that exists already: test/bind.test.ts holds it to the frame the verbs made",
   "TableHandle.database": "the name of a table",
   "TableHandle.table": "the name of a table",
   "TableHandle.opened": "a table of a snapshot is always open",
@@ -145,6 +146,17 @@ test("the generator reaches every built verb, expression, reduction, constructor
   const sent = cases.map((c) => frameOf(c).sql().sql);
   const converted = { "neg of UInt64 or UInt128": /negate\(toInt(128|256)\(/, "a wide integer beside a float": / [-+*] toFloat64\(|\(toFloat64\((?:[^()]|\([^()]*\))*\) [-+*] /, "pow of a wide base": /pow\(toFloat64\(/, "pow under a wide exponent": /pow\(.*, toFloat64\(/ };
   for (const [what, shape] of Object.entries(converted)) assert.ok(sent.some((sql) => shape.test(sql)), `no generated case holds ${what}`);
+  // Presence flags (spec §10): plans compiled without an optional parameter, which whoever runs them sets in some and omits in others,
+  // with a flag beside an and, beside an or, under a not and in a reduction's where, and never in another form (decision 0030).
+  const late = cases.filter((c) => bindingsOf(c, true).size);
+  assert.ok(late.length >= CASES / 25, `${late.length} cases leave a parameter unbound`);
+  assert.ok(late.some((c) => Object.keys(sentOf(c)).length) && late.some((c) => Object.keys(sentOf(c)).length < bindingsOf(c, true).size), "a parameter left unbound is set in one case and omitted in another");
+  const flag = "\\{_chdf_set_\\w+:UInt8\\}";
+  const flagged = {
+    "beside an and": `\\(${flag} = 0 OR `, "beside an or": `\\(${flag} = 1 AND `, "under a not": `\\(NOT \\(${flag}`, "in a reduction's where": `If\\(\\(${flag}|\\(if\\(\\(${flag}`,
+  };
+  for (const [what, shape] of Object.entries(flagged)) assert.ok(sent.some((sql) => new RegExp(shape).test(sql)), `no generated case holds a presence flag ${what}`);
+  for (const sql of sent) assert.ok(!new RegExp(`${flag} = 0 AND |${flag} = 1 OR `).test(sql), `a presence flag in a form that is not one of the two: ${sql}`);
   // And the edges are in the data: NULL, NaN, both zeros, the infinities, the ends of the integers, the empty string and the empty table.
   const cells = cases.flatMap((c) => c.rows.flat());
   for (const edge of [null, NaN, -0, Infinity, -Infinity, "", 127n, -128n, 18446744073709551615n, -(2n ** 255n)]) assert.ok(cells.some((cell) => Object.is(cell, edge)), `no cell is ${show(edge)}`);
@@ -404,7 +416,7 @@ const ROWS_AT_MOST = 2;
  * Mutants the search does not find within the per-commit bound, with the case that first shows each. Reported, not
  * removed: a run of that many cases must find it, and a run that finds it sooner fails until this says so.
  */
-const FOUND_LATER: Readonly<Record<string, number>> = {};
+const FOUND_LATER: Readonly<Record<string, number>> = { "flag-forms-exchanged": 540 };
 
 test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
   const found: string[] = [];

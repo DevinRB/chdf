@@ -337,11 +337,18 @@ export function loadPlan(json: unknown, options: LoadOptions): Plan {
   const { mode, maxNodes = MAX_NODES, maxDepth = MAX_DEPTH } = options ?? {};
   if (mode !== "trusted" && mode !== "safe") fail("E-TYPE", "loadPlan needs a mode.", { suggestion: 'Use { mode: "safe" } for a plan from outside the program (L11).' });
   try {
-    return walk(typeof json === "string" ? JSON.parse(json) : json, PLAN, maxNodes, maxDepth);
+    return known(walk(typeof json === "string" ? JSON.parse(json) : json, PLAN, maxNodes, maxDepth));
   } catch (error) {
     return fail("E-IR", `The plan was refused: ${reason(error)}.`);
   }
 }
+
+const KNOWN = new WeakSet<object>();
+/**
+ * A plan this program made: `loadPlan` read it, or a frame wrote it. With one argument it marks the plan and
+ * returns it. `catalog.frame` asks with two, and reads anything else as the untrusted data it is (L11).
+ */
+export const known = (plan: Plan, ask?: true): Plan => (ask ? (KNOWN.has(plan) ? plan : loadPlan(plan, { mode: "safe" })) : (KNOWN.add(plan), plan));
 
 /** Why untrusted data was refused, from whatever was thrown. That may itself be hostile, so it is read with care. */
 export function reason(error: unknown): string {

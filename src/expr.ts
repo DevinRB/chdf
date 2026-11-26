@@ -410,8 +410,9 @@ export class Ex {
   /** Restricts the reduction to matching rows. */
   where(predicate: unknown): Ex {
     if (this.node.kind !== "agg") return fail("E-COMBO", "where applies to a single reduction.");
-    if (!(predicate instanceof Ex) || predicate.grain !== "row" || !isBool(predicate.rt)) fail("E-TYPE", "where takes a row predicate.");
-    const condition: Node = this.node.where ? freeze({ kind: "bin", op: "AND", lhs: this.node.where, rhs: predicate.node }) : predicate.node;
+    const { node, rt } = row(predicate, "The predicate of where");
+    if (!isBool(rt)) fail("E-TYPE", "where takes a row predicate.");
+    const condition: Node = this.node.where ? freeze({ kind: "bin", op: "AND", lhs: this.node.where, rhs: node }) : node;
     return this.#derive(freeze({ ...this.node, where: condition }), this.rt);
   }
   distinct(): Ex {
@@ -454,6 +455,8 @@ export class Ex {
     }
     const rhs = this.#operand(other);
     if (!comparable(this.rt, rhs.rt)) fail("E-TYPE", `${this.rt.text || this.rt.kind} is not comparable with ${rhs.rt.text || rhs.rt.kind}.`);
+    // A literal of another type beside a closed domain is still a value the domain must hold (S25).
+    for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.type !== closed.rt.text) canonical(node.value, closed.rt);
     return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable));
   }
 

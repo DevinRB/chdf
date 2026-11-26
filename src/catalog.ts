@@ -19,10 +19,11 @@
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo } from "../spec/contracts.ts";
 import { fail, nearest, notYet } from "./errors.ts";
-import { Table } from "./frame.ts";
-import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, name, natural, nodes, orNull, reason, shape, text, walk, type Type } from "./load.ts";
-import { hashOf } from "./plan.ts";
-import type { Col } from "./sql.ts";
+import { bind } from "./bind.ts";
+import { Fr, Table } from "./frame.ts";
+import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, reason, shape, text, walk, type Type } from "./load.ts";
+import { hashOf, type Plan } from "./plan.ts";
+import { sourceKey, type Col } from "./sql.ts";
 import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
 
 /**
@@ -172,6 +173,7 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
   // Roles declared beside a snapshot are annotations, and wait for roles (spec §8).
   if (options?.roles !== undefined) notYet("catalog({ roles })");
   const db = Object.create(null) as Record<string, Record<string, Table>>;
+  const sources = new Map<string, readonly Col[]>();
   let catalogVersion: string;
   try {
     const read = walk<CatalogSnapshot>(snapshot, SNAPSHOT, MAX_ENTRIES, MAX_DEPTH, READ);
@@ -180,7 +182,9 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       const tables = (db[table.database] ??= Object.create(null) as Record<string, Table>);
       if (table.table in tables) refuse(`the table ${JSON.stringify(table.table)} twice in one database`);
       if (!table.columns.length) refuse(`the table ${JSON.stringify(table.table)} with no column`);
-      tables[table.table] = new Table(table.database, table.table, Object.freeze(table.columns.map((c) => Object.freeze(column(c, pulled)))));
+      const cols = Object.freeze(table.columns.map((c) => Object.freeze(column(c, pulled))));
+      sources.set(sourceKey(table.database, table.table), cols);
+      tables[table.table] = new Table(table.database, table.table, cols);
     }
     catalogVersion = read.catalogVersion;
     if (catalogVersion !== versionOf(read.tables)) refuse("a catalogVersion that is not the hash of its tables");
@@ -200,7 +204,11 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       const near = typeof (tables ? table : database) === "string" ? nearest((tables ? table : database) as string, Object.keys(tables ?? db)) : undefined;
       return fail("E-NAME", `The catalog has no ${tables ? `table ${shown(table)} in ${shown(database)}` : `database ${shown(database)}`}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : { suggestion: "Use a table the snapshot describes, or pull again." });
     },
-    frame: later("frame"),
+    /** A frame over a plan: pass 1 binds every table it names to this catalog, and types it (spec §10, §12.3). Nothing runs (L11). */
+    frame(plan: Plan): Fr {
+      const { root } = known(plan, true);
+      return new Fr(root, bind(root, sources, new Map()).cols, sources, new Map());
+    },
     annotate: later("annotate"),
     info: later("info"),
     guide: later("guide", "Import guide from chdf/guide (decision 0022)."),

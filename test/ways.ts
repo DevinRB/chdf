@@ -14,7 +14,8 @@ import { count, param } from "../src/expr.ts";
 import { tableRef, type Fr } from "../src/frame.ts";
 import { loadPlan } from "../src/load.ts";
 import { canonicalize, IR_VERSION, planHash, type Plan } from "../src/plan.ts";
-import { compile, type Col } from "../src/sql.ts";
+import { compile } from "../src/bind.ts";
+import { sourceKey, type Col } from "../src/sql.ts";
 import { t } from "../src/types.ts";
 import { applySteps, generateSteps, type Step } from "./generate.ts";
 
@@ -33,7 +34,7 @@ export const orders: Fr = tableRef("shop", "orders", {
   "2024": t.Nullable(t.Float64),
 });
 
-export const sources: ReadonlyMap<string, readonly Col[]> = new Map([["shop.orders", orders.cols]]);
+export const sources: ReadonlyMap<string, readonly Col[]> = new Map([[sourceKey("shop", "orders"), orders.cols]]);
 
 type Row = Record<string, any>;
 

@@ -175,9 +175,9 @@ test("table() finds a table by name, and a name the catalog lacks is E-NAME with
   }
 });
 
-test("what a catalog does not have yet refuses by name: frame, annotate, info, guide, and roles beside a snapshot", () => {
+test("what a catalog does not have yet refuses by name: annotate, info, guide, and roles beside a snapshot", () => {
   const model = load(shop()) as unknown as Record<string, () => unknown>;
-  for (const member of ["frame", "annotate", "info", "guide"]) {
+  for (const member of ["annotate", "info", "guide"]) {
     const refused = refusal(() => model[member]!());
     assert.equal(refused?.code, "E-CAPABILITY", member);
     assert.ok(refused!.message.includes(`catalog.${member}()`), refused!.message);
