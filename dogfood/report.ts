@@ -150,9 +150,17 @@ const LABEL = "status";
 
 async function publish(repository: string, token: string, body: string): Promise<string> {
   const api = async (path: string, init: RequestInit = {}): Promise<unknown> => {
-    const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
-      ...init,
-      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "content-type": "application/json" },
+    const request = (): Promise<Response> =>
+      fetch(`https://api.github.com/repos/${repository}/${path}`, {
+        ...init,
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "content-type": "application/json" },
+      });
+    // The questions and the test run sit between the export and this write, and by then the host has closed the
+    // connection the export left in the pool. A request that never reached it is sent once more, on a new one.
+    // Reading the issue and replacing its body can be repeated; creating one cannot, so that is not retried.
+    const response = await request().catch((error: unknown) => {
+      if (!(error instanceof TypeError) || init.method === "POST") throw error;
+      return request();
     });
     if (!response.ok) throw new Error(`GitHub ${response.status} on ${path}: ${(await response.text()).slice(0, 200)}`);
     return response.json();
