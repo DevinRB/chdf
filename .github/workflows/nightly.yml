@@ -35,7 +35,7 @@ jobs:
       # test/conformance.test.ts fails if these two lists are not the ones in tools/conformance.ts.
       matrix:
         server:
-          - { id: baseline, image: "clickhouse/clickhouse-server:26.3" }
+          - { id: baseline, image: "clickhouse/clickhouse-server:26.8" }
           - { id: newest, image: "clickhouse/clickhouse-server:latest" }
         profile:
           - default

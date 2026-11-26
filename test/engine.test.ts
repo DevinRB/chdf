@@ -131,7 +131,7 @@ test("S26 [fixture]: the server folds a presence flag before it reads the key, a
   const omitted = { _chdf_set_sym: 0, sym: "" };
   for (const analyzer of both) {
     const tail = `SETTINGS enable_analyzer = ${analyzer}`;
-    const sum = (where: string, params: Record<string, unknown>) => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${where} ${tail}`, params)[0]?.["s"];
+    const sum = (where: string, params: Record<string, unknown>) => db.query(`SELECT ifNull(sum(qty), 0) AS s FROM market.keyed WHERE ${where} ${tail}`, params)[0]?.["s"];
     /** Granules the primary key selects, as EXPLAIN prints them: "selected/all". */
     const granules = (where: string, params: Record<string, unknown>) => {
       const plan = db.query(`EXPLAIN indexes = 1 SELECT sum(qty) AS s FROM market.keyed WHERE ${where} ${tail}`, params).map((row) => Object.values(row)[0]).join("\n");

@@ -12,7 +12,7 @@
 
 **Ideas taken from Bend 2** are listed in Appendix C.
 
-**Server baseline:** the oldest upstream-supported ClickHouse LTS (26.3 at the time of writing, with 26.8 the newer LTS). Anything newer than the baseline has a probe and a fallback (§9.1).
+**Server baseline:** ClickHouse 26.8, an LTS release (decision 0020). chdf is developed for 26.8 and newer and is not tested below it; the newest release at the time of writing is 26.11. Anything newer than the baseline has a probe and a fallback (§9.1).
 
 **Conventions.** MUST, SHOULD and MAY are normative. Three markers classify statements:
 - **[LAW]** a property with a test. Violating it is a bug whatever else is gained.
