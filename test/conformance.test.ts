@@ -127,7 +127,7 @@ test("matrix: the table says only what ran, and a server with no run is not run"
     "26.11.1.1",
   );
   const text = table(ran);
-  assert.match(text, /\| Settings profile \| Embedded \(chdb\)<br>26\.11\.1\.1 \| 26\.3 LTS \(baseline\)<br>26\.3\.1\.1 \| Newest release<br>26\.11\.2\.4, 26\.12\.1\.1 \|/, "a tag that moved during the run shows both versions");
+  assert.match(text, /\| Settings profile \| Embedded \(chdb\)<br>26\.11\.1\.1 \| 26\.8 LTS \(baseline\)<br>26\.8\.1\.1 \| Newest release<br>26\.11\.2\.4, 26\.12\.1\.1 \|/, "a tag that moved during the run shows both versions");
   assert.match(text, /\| server defaults \| pass \| \*\*fail\*\* \(2 of 46\) \| pass \|/, "the embedded engine is what the gates run, not a cell");
   assert.match(text, /\| `sql_compatible_division_for_integers=1` \| not run \| no such setting \| not run \|/);
   assert.match(text, /\*\*26\.8 LTS \(baseline\)\*\*: run on 2026-11-27 \[by the nightly workflow\]\(https:\/\/example\.test\/runs\/1\)\. Failing: “a test”; “another”\./, "each failing test is named once");
