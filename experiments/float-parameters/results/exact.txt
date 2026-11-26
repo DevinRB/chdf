@@ -1,0 +1,24 @@
+:18123 Decimal(9, 4): 0 of 5000 wrong 
+:18123 Decimal(18, 4): 0 of 5000 wrong 
+:18123 Decimal(18, 18): 0 of 5000 wrong 
+:18123 Decimal(38, 10): 0 of 5000 wrong 
+:18123 Decimal(38, 38): 0 of 5000 wrong 
+:18123 Decimal(76, 38): 0 of 5000 wrong 
+:18123 Decimal(76, 0): 0 of 5000 wrong 
+:18123 Decimal(76, 76): 0 of 5000 wrong 
+:18123 DateTime64(1) epoch seconds with a fraction: 0 of 20000 wrong 
+:18123 DateTime64(3) epoch seconds with a fraction: 0 of 20000 wrong 
+:18123 DateTime64(6) epoch seconds with a fraction: 0 of 20000 wrong 
+:18123 DateTime64(9) epoch seconds with a fraction: 0 of 20000 wrong 
+:18124 Decimal(9, 4): 0 of 5000 wrong 
+:18124 Decimal(18, 4): 0 of 5000 wrong 
+:18124 Decimal(18, 18): 0 of 5000 wrong 
+:18124 Decimal(38, 10): 0 of 5000 wrong 
+:18124 Decimal(38, 38): 0 of 5000 wrong 
+:18124 Decimal(76, 38): 0 of 5000 wrong 
+:18124 Decimal(76, 0): 0 of 5000 wrong 
+:18124 Decimal(76, 76): 0 of 5000 wrong 
+:18124 DateTime64(1) epoch seconds with a fraction: 0 of 20000 wrong 
+:18124 DateTime64(3) epoch seconds with a fraction: 0 of 20000 wrong 
+:18124 DateTime64(6) epoch seconds with a fraction: 0 of 20000 wrong 
+:18124 DateTime64(9) epoch seconds with a fraction: 0 of 20000 wrong 

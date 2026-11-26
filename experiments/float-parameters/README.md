@@ -1,0 +1,30 @@
+# Which floats survive as query parameters, and what to send instead
+
+2026-11-26 · issue #89 · ends in `decisions/0014-float-parameters.md`
+
+**Question.** On the baseline server a `Float64` parameter of `5e-324` arrives as `0`. Which floats do not arrive as themselves, on which server, and is there a form in which all of them do?
+
+**Machines.** `clickhouse/clickhouse-server:26.3` (26.3.71.3) on port 18123 and `clickhouse/clickhouse-server:latest` (26.11.2.4) on port 18124, each started as the nightly workflow starts them (`CLICKHOUSE_SKIP_USER_SETUP=1`), in a cloud container. Node 22. Every generator is seeded: a rerun sends the same values.
+
+**Method.** A value is sent as `param_p` over HTTP and the server is asked for `reinterpretAsUInt64({p:Float64})`. That is compared with the bits that were sent, so no text stands between the two.
+
+| Script | Asks | Result |
+| :-- | :-- | :-- |
+| `text.mjs <port> <Float64\|Float32> [n]` | Four spellings of each value: the shortest that reads back, 17 significant digits, no exponent, the exact decimal expansion. Boundaries, powers, short decimals and random bit patterns | `results/text-*.txt`. `SET=precise_float_parsing=1` adds a URL setting |
+| `where.mjs <port>` | The shortest spelling, by where the value is: plain decimals, integers, values with an exponent | `results/where-*.txt` |
+| `exact.mjs` | The same question for `Decimal(P, S)` and for a `DateTime64` as epoch seconds with a fraction | `results/exact.txt` |
+| `bits.mjs` | `reinterpretAsFloat64({p:UInt64})`, and a list through `arrayMap` | `results/bits.txt` |
+| `lists.mjs` | Three lowerings of `x IN <list>`: text, a subquery over `arrayJoin`, hex | `results/lists.txt` |
+| `reinterpret.mjs` | `reinterpret` of an array and of hex, to an array | `results/reinterpret.txt` |
+| `hex.mjs` | `reinterpret(unhex({p:String}), 'Float64')`: constant, type, special values, quantile level, index use | `results/hex.txt` |
+
+**What was found.**
+
+1. On 26.3.71.3, float text is not read exactly. Of 75 127 `Float64` values in their shortest spelling 22 235 arrive as another value; of 49 983 `Float32` values, 12 457. Nearly all are one unit in the last place off, a few two to four, and the smallest denormals go to zero or to a neighbour.
+2. It is the exponent. A value JavaScript writes without one (`1e-6 ≤ |x| < 1e21`) arrived exactly in every one of 100 000 tries: uniform values in [0, 1) and [0, 1e6), integers up to 2^63, sums of two-decimal prices, three-decimal quantile levels. A value written with one arrives wrong about one time in three, however few digits it has: `9.283e-67`, `1e126`.
+3. No spelling helps. Seventeen digits: 21 219 wrong. No exponent: 2 933 wrong, among them every denormal by a wide margin and some values between `1e-16` and `1e-12`. Exact expansion: 4 120 wrong. A hex float is refused. `precise_float_parsing = 1` in the URL: the same 22 235.
+4. On 26.11.2.4 every value in every spelling arrived exactly.
+5. `Decimal` and the fraction of a `DateTime64` are exact on both servers.
+6. `reinterpret(unhex({p:String}), 'Float64')` is exact by construction, is a constant to both analyzers, keeps the primary key in use, and has one form for a value and for a list. The alternatives each failed somewhere (`results/bits.txt`, `results/reinterpret.txt`); the subquery form works and adds a `SELECT`.
+
+**Not measured.** The native protocol: a parameter there is also text, and is assumed to be read by the same parser. Servers between 26.3 and 26.11.

@@ -50,8 +50,12 @@ export function quote(name: string): string {
   return "`" + ident(name).replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
 }
 
-/** Where a bound value goes. Its name and its type are the only text beside it, and both are classified (L8). */
-const slot = (name: string, type: string): string => `{${paramName(name)}:${typeText(type)}}`;
+/**
+ * Where a bound value goes. Its name and its type are the only text beside it, and both are classified (L8).
+ * A float travels as the hex of its bytes: the baseline server does not read float text exactly (decisions/0014).
+ */
+const slot = (name: string, type: string): string =>
+  /^(Array\()?Float(32|64)\)?$/.test(type) ? `reinterpret(unhex({${paramName(name)}:String}), '${typeText(type)}')` : `{${paramName(name)}:${typeText(type)}}`;
 
 /** A name a user writes: an alias, a renamed column, a key. */
 export function userName(name: unknown, what: string): string {

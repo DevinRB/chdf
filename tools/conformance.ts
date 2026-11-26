@@ -1,6 +1,6 @@
-// The conformance matrix (spec §14, law L9): the engine tests and the dogfood
-// tests, on each server, under each settings profile. One cell is one run of
-// both test files with the profile as the session's settings.
+// The conformance matrix (spec §14, law L9): the engine tests, the dogfood
+// tests and the type table, on each server, under each settings profile. One
+// cell is one run of those test files with the profile as the session's settings.
 //
 //   node tools/conformance.ts run --server baseline --out cells/
 //       one cell, on the engine the environment names (dogfood/engine.ts):
@@ -43,7 +43,7 @@ export const PROFILES = [
 ] as const;
 
 /** What a cell runs. */
-export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts"] as const;
+export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts"] as const;
 
 /** `absent`: the server has no such setting, so the profile does not exist there (§14: "where they exist"). */
 export type Status = "pass" | "fail" | "absent";

@@ -1,7 +1,7 @@
-# The conformance matrix on real servers (spec §14, law L9): the engine tests and
-# the dogfood tests that run on every commit against the embedded ClickHouse,
-# run each night over HTTP against the baseline LTS and the newest release,
-# once under each settings profile.
+# The conformance matrix on real servers (spec §14, law L9): the engine tests,
+# the dogfood tests and the type table that run on every commit against the
+# embedded ClickHouse, run each night over HTTP against the baseline LTS and
+# the newest release, once under each settings profile.
 #
 # One cell is one job with a server of its own, so no two cells share a
 # database. A failing cell is named twice: by its job (server and profile) and

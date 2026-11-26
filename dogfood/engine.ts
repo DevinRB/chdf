@@ -183,6 +183,7 @@ function http(url: string, profile: Profile): Backend {
 export class Engine {
   readonly target: Target;
   readonly #backend: Backend;
+  #known: ReadonlySet<string | null> | undefined;
 
   constructor(target: Target = targetOf()) {
     this.target = target;
@@ -221,11 +222,24 @@ export class Engine {
     return parseRows(this.#backend.select(sql, params));
   }
 
-  /** Compiles a frame and runs it. `settings` is appended, for the settings matrix (L9). */
+  /**
+   * The settings among `pins` that this server has. A profile applies where its settings exist (§14):
+   * a server refuses a statement that names a setting it lacks, and what the pin protects against
+   * cannot happen there. The embedded engine is the newest ClickHouse, so a name it lacks is a
+   * mistake in the test and is refused: a mistyped pin would otherwise pin nothing, everywhere.
+   */
+  existing<S extends Readonly<Record<string, string | number>>>(pins: S): Partial<S> {
+    this.#known ??= new Set(this.query("SELECT name FROM system.settings").map((row) => row["name"] ?? null));
+    const missing = Object.keys(pins).filter((name) => !this.#known!.has(name));
+    if (missing.length && !this.target.url) throw new Error(`ClickHouse ${this.version()} (embedded) has no setting ${missing.join(", ")}`);
+    return Object.fromEntries(Object.entries(pins).filter(([name]) => !missing.includes(name))) as Partial<S>;
+  }
+
+  /** Compiles a frame and runs it. `settings` is appended where the server has them, for the settings matrix (L9). */
   run(frame: Runnable, settings: Record<string, string | number> = {}): Row[] {
     const compiled = frame.sql();
     if (compiled.unbound.length) throw new Error(`unbound: ${compiled.unbound.map((p) => p.name).join(", ")}`);
-    const tail = Object.entries(settings).map(([name, value]) => `${name} = ${value}`).join(", ");
+    const tail = Object.entries(this.existing(settings)).map(([name, value]) => `${name} = ${value}`).join(", ");
     return this.query(tail ? `${compiled.sql} SETTINGS ${tail}` : compiled.sql, wireParams(compiled as never));
   }
 

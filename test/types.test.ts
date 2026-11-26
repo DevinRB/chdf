@@ -5,8 +5,8 @@
 // what the contracts say, what the library infers and what DESCRIBE answers for
 // the SQL the compiler emitted. This file pins what that walk must find.
 //
-// The nightly matrix (issue #3) runs the same walk on the reference servers:
-// `census` takes whatever engine it is handed.
+// The nightly matrix (tools/conformance.ts) runs this file on the reference
+// servers too: `new Engine()` is whichever engine the environment names.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -126,13 +126,17 @@ const OFF_DEFAULT: Settings = {
 };
 
 test("§6.1: no session setting moves a described type (L9), with the analyzer and without it", () => {
-  const defaults = Object.fromEntries(db.query(`SELECT name, value FROM system.settings WHERE name IN (${[...Object.keys(OFF_DEFAULT), "enable_analyzer"].map((name) => `'${name}'`).join(", ")})`).map((row) => [row["name"], row["value"]]));
-  assert.deepEqual(defaults, { ...Object.fromEntries(Object.keys(OFF_DEFAULT).map((name) => [name, "0"])), enable_analyzer: "1" }, "each setting below is moved off its default");
+  // Where the server has them (§14): the baseline LTS has no `sql_compatible_division_for_integers`, and is walked under the rest.
+  const off = db.existing(OFF_DEFAULT) as Settings;
+  assert.ok(Object.keys(off).length >= 3, JSON.stringify(off));
+  // By the server's own default, not the session's value: a profile of the nightly matrix may already have moved one.
+  const defaults = Object.fromEntries(db.query(`SELECT name, default FROM system.settings WHERE name IN (${[...Object.keys(off), "enable_analyzer"].map((name) => `'${name}'`).join(", ")})`).map((row) => [row["name"], row["default"]]));
+  assert.deepEqual(defaults, { ...Object.fromEntries(Object.keys(off).map((name) => [name, "0"])), enable_analyzer: "1" }, "each setting below is moved off its default");
   const summary = ({ cells, agree, refused, disagree, notBuilt }: typeof found): object => ({ cells, agree, refused, disagree, notBuilt });
   // Every cell, in every server type, with its operands all Nullable and all not. The two mixtures add
   // nothing a setting could reach, and leaving them out halves the cost of asking twice more.
   const uniform = (instance: { a: { nullable: boolean }; b?: { nullable: boolean } }): boolean => instance.b === undefined || instance.b.nullable === instance.a.nullable;
-  for (const settings of [OFF_DEFAULT, { ...OFF_DEFAULT, enable_analyzer: 0 }]) {
+  for (const settings of [off, { ...off, enable_analyzer: 0 }]) {
     const moved = census(db, settings, uniform);
     assert.deepEqual(moved.problems, [], JSON.stringify(settings));
     assert.deepEqual(summary(moved), summary(found), JSON.stringify(settings));
@@ -141,9 +145,11 @@ test("§6.1: no session setting moves a described type (L9), with the analyzer a
 
 test("§6.1: types.json cites this run: the engine, and what it found in each cell", () => {
   const file = JSON.parse(readFileSync(new URL("../spec/data/types.json", import.meta.url), "utf8")) as TypesFile;
+  // The run it cites is the embedded engine's, on every commit. A server of the nightly matrix is another engine,
+  // and is held to everything that run found: the same cells, in the same standing.
   assert.deepEqual(
     file.established,
-    { by: "test/typetable.ts", server: found.server, cells: found.cells, instances: found.instances, agree: found.agree, refused: found.refused, disagree: found.disagree, notBuilt: found.notBuilt },
+    { by: "test/typetable.ts", server: db.target.url ? file.established?.server : found.server, cells: found.cells, instances: found.instances, agree: found.agree, refused: found.refused, disagree: found.disagree, notBuilt: found.notBuilt },
     "the run types.json cites is not this one. If the engine or the table moved and that is intended: node tools/data.ts --write",
   );
 });

@@ -94,21 +94,21 @@ Node 22.18 or later. Tests run against ClickHouse in-process through the [`chdb`
 
 ## Which servers
 
-The engine tests and the dogfood tests run on every commit against the embedded engine, and each night over HTTP against server containers at the baseline LTS and the newest release, once under each settings profile the tests name ([`nightly.yml`](.github/workflows/nightly.yml), specification §14). This table is generated from the matrix that ran, and a test fails when the two disagree. A cell says what was run, not what is promised.
+The engine tests, the dogfood tests and the type table run on every commit against the embedded engine, and each night over HTTP against server containers at the baseline LTS and the newest release, once under each settings profile the tests name ([`nightly.yml`](.github/workflows/nightly.yml), specification §14). This table is generated from the matrix that ran, and a test fails when the two disagree. A cell says what was run, not what is promised.
 
 <!-- support: generated from test/support.json by `npm run support`. Do not edit by hand. -->
 | Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.3 LTS (baseline)<br>26.3.71.3 | Newest release<br>26.11.2.4 |
 | :-- | :-- | :-- | :-- |
-| server defaults | pass | **fail** (2 of 46) | pass |
-| `aggregate_functions_null_for_empty=0` | not run | **fail** (2 of 46) | pass |
-| `aggregate_functions_null_for_empty=1` | not run | **fail** (2 of 46) | pass |
-| `prefer_column_name_to_alias=0` | not run | **fail** (2 of 46) | pass |
-| `prefer_column_name_to_alias=1` | not run | **fail** (2 of 46) | pass |
+| server defaults | pass | pass | pass |
+| `aggregate_functions_null_for_empty=0` | not run | pass | pass |
+| `aggregate_functions_null_for_empty=1` | not run | pass | pass |
+| `prefer_column_name_to_alias=0` | not run | pass | pass |
+| `prefer_column_name_to_alias=1` | not run | pass | pass |
 | `sql_compatible_division_for_integers=0` | not run | no such setting | pass |
 | `sql_compatible_division_for_integers=1` | not run | no such setting | pass |
 
 - **Embedded (chdb)**: run on every commit, by `npm run gates`.
-- **26.3 LTS (baseline)**: run on 2026-11-26 by hand on a local container, not yet by the nightly workflow. Failing: “S14 [fixture]: / is true division, whatever the session says about integers”; “§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal”.
+- **26.3 LTS (baseline)**: run on 2026-11-26 by hand on a local container, not yet by the nightly workflow.
 - **Newest release**: run on 2026-11-26 by hand on a local container, not yet by the nightly workflow.
 <!-- /support -->
 

@@ -44,9 +44,18 @@ test("S3, S11 [fixture]: NULL is skipped, rows are counted apart from values, an
 });
 
 test("S14 [fixture]: / is true division, whatever the session says about integers", () => {
+  // 11 over 4, both integers. `intDiv` gives 2, and so would `/` under an integer-division session.
   const frame = trades.agg((r) => ({ per_row: r.qty.sum().div(count()) }));
+  const truly = [{ per_row: "2.75" }];
+  // On every server, under the session as it is: the baseline has no setting that could change `/`, and is held to the same answer.
+  assert.deepEqual(db.run(frame), truly);
+  assert.deepEqual(db.query(`SELECT toTypeName(per_row) AS type FROM (${frame.sql().sql})`, wireParams(frame.sql())), [{ type: "Float64" }]);
+  // And under each value of the setting, on every server that has it (§14: `run` pins a setting where it exists).
+  const pinned = Object.keys(db.existing({ sql_compatible_division_for_integers: 1 })).length;
+  assert.equal(pinned, Number(db.query("SELECT count() AS n FROM system.settings WHERE name = 'sql_compatible_division_for_integers'")[0]?.["n"]), "the pin is dropped only where the server has no such setting");
   for (const value of both) {
-    assert.deepEqual(db.run(frame, { sql_compatible_division_for_integers: value }), [{ per_row: "2.75" }]);
+    assert.deepEqual(db.run(frame, { sql_compatible_division_for_integers: value }), truly);
+    if (pinned) assert.deepEqual(db.query(`SELECT intDiv(11, 4) AS whole, getSetting('sql_compatible_division_for_integers') AS pin SETTINGS sql_compatible_division_for_integers = ${value}`), [{ whole: "2", pin: value ? "true" : "false" }]);
   }
 });
 
@@ -187,6 +196,80 @@ test("§3.1 rule 3, L8: canonical text survives the wire, for every type that ta
   assert.equal(lastSecond.params[0]?.value, "-500");
   assert.throws(() => wireParams(lastSecond), /E-CAPABILITY/);
   assert.deepEqual(db.query("SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS ms", { p: "-0.500" }), [{ ms: "500" }], "if this fails the server has changed, and the refusal can go");
+});
+
+test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a list (decisions/0014)", () => {
+  // The baseline server reads float text inexactly: of floats drawn like these, three in ten arrive one unit in the
+  // last place off, and 5e-324 arrives as 0 (issue #89). So no float goes as text, and this asks the server for the
+  // bits of what it received. The generator is fixed: the same values on every run and every server.
+  let seed = 0x9e3779b9;
+  const next = (): number => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let z = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+    return (z ^ (z >>> 14)) >>> 0;
+  };
+  const view = new DataView(new ArrayBuffer(8));
+  const double = (bits: bigint): number => (view.setBigUint64(0, bits), view.getFloat64(0));
+  const single = (bits: number): number => (view.setUint32(0, bits), view.getFloat32(0));
+  const bits64 = (x: number): bigint => (view.setFloat64(0, x), view.getBigUint64(0));
+  const bits32 = (x: number): bigint => (view.setFloat32(0, x), BigInt(view.getUint32(0)));
+
+  // Float64: the edges of the denormals, of the normals and of the range; values the baseline is known to misread
+  // as text; decimal-looking values at every size; and bit patterns drawn evenly, which is exponents drawn evenly.
+  const doubles = new Map<bigint, number>();
+  const add64 = (x: number): void => void (Number.isFinite(x) && x !== 0 && doubles.set(bits64(x), x));
+  for (let i = 1n; i <= 16n; i++) for (const edge of [0n, 0x000fffffffffffffn - 16n, 0x0010000000000000n - 1n, 0x7fefffffffffffffn - 16n]) add64(double(edge + i));
+  for (const known of [5e-324, 1e126, 9.283e-67, 1.0939578188041527e-196, 4.760398168582469e-8, 9.999999999999999e-307, 1.7976931348623147e308, 0.1, 1e21, 2 ** 53 + 2]) add64(known);
+  for (let e = -1074; e <= 1023; e += 7) add64(2 ** e);
+  for (let i = 0; i < 300; i++) add64(Number(`${next() % 100000}e${(next() % 600) - 300}`));
+  while (doubles.size < 2000) add64((next() & 1 ? -1 : 1) * double(((BigInt(next()) << 32n) | BigInt(next())) & 0x7fffffffffffffffn));
+  // Float32, the same way.
+  const singles = new Map<bigint, number>();
+  const add32 = (x: number): void => void (Number.isFinite(x) && x !== 0 && singles.set(bits32(x), x));
+  for (let i = 1; i <= 16; i++) for (const edge of [0, 0x007fffff - 16, 0x00800000 - 1, 0x7f7fffff - 16]) add32(single(edge + i));
+  for (const known of [1e-45, 3e-45, 8.835837e-39, 2.7164316e38, 2.759e-34, 0.1]) add32(Math.fround(known));
+  for (let i = 0; i < 300; i++) add32(Math.fround(Number(`${next() % 100000}e${(next() % 80) - 45}`)));
+  while (singles.size < 2000) add32((next() & 1 ? -1 : 1) * single(next() & 0x7fffffff));
+
+  // Alone: each value as a literal, 250 to a query, and the server's own account of its bits.
+  const alone = (values: ReadonlyMap<bigint, number>, type: typeof t.Float64 | typeof t.Float32, width: 32 | 64): void => {
+    const special = type === t.Float64 ? [NaN, Infinity, -Infinity, 0, -0] : [];
+    const all: [bigint, number][] = [...values, ...special.map((x): [bigint, number] => [bits64(x), x])];
+    for (let at = 0; at < all.length; at += 250) {
+      const batch = all.slice(at, at + 250);
+      const compiled = trades.filter((r) => r.qty.eq(5)).select(() => Object.fromEntries(batch.map(([, x], i) => [`v${i}`, lit(x, type)]))).sql();
+      const row = db.query(`SELECT ${batch.map((_, i) => `reinterpretAsUInt${width}(\`v${i}\`) AS \`v${i}\``).join(", ")} FROM (${compiled.sql})`, wireParams(compiled))[0];
+      for (const [i, [bits, x]] of batch.entries()) assert.equal(row?.[`v${i}`], String(bits), `${inspect(x)} as ${type.text}`);
+    }
+  };
+  alone(doubles, t.Float64, 64);
+  alone(singles, t.Float32, 32);
+
+  // In a list: a table that holds each value by its bits. A list of all of them finds every row, and a list of
+  // each value's two neighbours finds none: a value that arrived one unit off would be one of those.
+  db.exec("CREATE TABLE market.bits (id UInt32, d UInt64, s UInt32) ENGINE = Memory");
+  const d = [...doubles.keys()];
+  const s = [...singles.keys()];
+  db.exec(`INSERT INTO market.bits VALUES ${d.map((bits, id) => `(${id}, ${bits}, ${s[id]})`).join(", ")}`);
+  db.exec("CREATE TABLE market.floats (id UInt32, d Float64, s Float32) ENGINE = Memory");
+  db.exec("INSERT INTO market.floats SELECT id, reinterpretAsFloat64(d), reinterpretAsFloat32(s) FROM market.bits");
+  const floats = tableRef("market", "floats", { id: t.UInt32, d: t.Float64, s: t.Float32 });
+  const found = (on: "d" | "s", list: readonly number[]): string | null | undefined =>
+    db.run(floats.filter((r) => r[on].isIn(param("list"))).bind({ list: [...list] }).agg(() => ({ n: count() })))[0]?.["n"];
+  const beside = (held: ReadonlyMap<bigint, number>, from: (bits: bigint) => number): number[] =>
+    [...held.keys()].flatMap((bits) => [bits - 1n, bits + 1n]).filter((bits) => !held.has(bits)).map(from).filter((x) => Number.isFinite(x) && x !== 0);
+  assert.equal(found("d", [...doubles.values()]), String(d.length));
+  assert.equal(found("s", [...singles.values()]), String(s.length));
+  const nearD = beside(doubles, double);
+  const nearS = beside(singles, (bits) => single(Number(bits)));
+  assert.ok(nearD.length > 3800 && nearS.length > 3800, "nearly every value has two neighbours that are not in the table");
+  assert.equal(found("d", nearD), "0");
+  assert.equal(found("s", nearS), "0");
+  // And a level between 0 and 1, where an aggregate function takes it: a constant to the server, old analyzer and new.
+  for (const enable_analyzer of both) {
+    assert.deepEqual(db.run(trades.agg((r) => ({ q: r.price.quantile(0.25) })), { enable_analyzer }), [{ q: "17.5" }]);
+  }
 });
 
 test("L8, S25 [fixture]: a bound list reaches the server as a list of its type, numbers included", () => {
