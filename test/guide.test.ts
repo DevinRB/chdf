@@ -1,11 +1,14 @@
 // The guide (spec §3.2, §14): the whole DSL in one reading, generated from the
-// files under spec/data/ so that it cannot drift from them. The edits here are
-// made on copies, never on the files.
+// files under spec/data/ so that it cannot drift from them. It is the entry
+// point `chdf/guide`, and the core entry point carries none of it (decision
+// 0022). The edits here are made on copies, never on the files.
 
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { guide } from "../src/index.ts";
+import * as entry from "../src/guide.ts";
+import { guide } from "../src/guide.ts";
+import * as core from "../src/index.ts";
 import { type RulesFile, type TypesFile, type VerbsFile, type ErrorsFile, rulesProblems, rulesTable } from "../tools/data.ts";
 import { guideSize } from "../tools/guide.ts";
 import { parseLaws } from "../tools/laws.ts";
@@ -23,11 +26,15 @@ const under = (heading: string): string[] => {
 };
 
 /**
- * What issue #37 measured, for open question O-19 (decisions/0012-guide-size.md).
+ * What was measured, for open question O-19. The text is as issue #37 measured
+ * it (decisions/0012-guide-size.md). Issue #82 moved the guide to an entry
+ * point of its own (decisions/0022-guide-entry-point.md), so what was "the
+ * guide's cost in the core" is now two numbers: the entry point `chdf/guide`,
+ * and what importing it adds to a bundle that already has `chdf`.
  * The guide grows with the DSL; past the tolerance, measure again
  * (`npm run guide -- --size`), move these, and say so in the pull request.
  */
-const MEASURED = { chars: 17_472, gzip: 6_717, costInCore: 6_284 };
+const MEASURED = { chars: 17_472, gzip: 6_717, entry: 8_660, besideCore: 8_385 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() names every verb of verbs.json, with its schema, order and role effect", () => {
@@ -144,14 +151,29 @@ test("§3.2: guide() is a function of the data alone: the same text on every cal
   for (const code of new Set(text.match(/\b[EA]-[A-Z][A-Z-]*[A-Z]\b/g))) assert.ok(lines.some((l) => l.startsWith(`${code}. `)), `${code} is mentioned and not explained`);
 });
 
-test("O-19: the guide's size is what was measured, within a tenth", async () => {
+test("§3.2: guide is the one export of chdf/guide, and the core entry point does not have it", () => {
+  const exports = (JSON.parse(read("package.json")) as { exports: Record<string, string> }).exports;
+  assert.deepEqual(exports, { ".": "./src/index.ts", "./guide": "./src/guide.ts" });
+  assert.deepEqual(Object.keys(entry), ["guide"]);
+  assert.equal(typeof entry.guide, "function");
+  assert.ok(!("guide" in core), "guide() is exported from chdf/guide, not from chdf (decision 0022)");
+});
+
+test("O-19: the guide's size is what was measured, within a tenth, and the core entry point pays none of it", async () => {
   const size = await guideSize();
   const near = (actual: number, measured: number, what: string): void =>
     assert.ok(Math.abs(actual - measured) <= measured * TOLERANCE, `${what} is ${actual}, and ${measured} was measured: measure again with \`npm run guide -- --size\``);
   near(size.chars, MEASURED.chars, "the guide's length in characters");
   near(size.gzip, MEASURED.gzip, "the guide's size in gzip bytes");
-  near(size.core - size.coreWithoutGuide, MEASURED.costInCore, "what guide() adds to the core entry point, in gzip bytes");
+  near(size.entry, MEASURED.entry, "the entry point chdf/guide, in gzip bytes");
+  near(size.both - size.core, MEASURED.besideCore, "what importing chdf/guide adds to a bundle that has chdf, in gzip bytes");
   assert.equal(size.tokens, Math.round(size.chars / 4));
-  // An importer that leaves guide() out does not carry its data.
-  assert.ok(size.coreWithoutGuide < size.core - MEASURED.costInCore * (1 - TOLERANCE));
+  // What the guide costs the core is no longer a difference to estimate. It is
+  // nothing, by the bundler's own account of what each bundle carries: the core
+  // has the fixes and no other data, and the four files the guide renders
+  // travel with the guide.
+  assert.deepEqual(size.coreData, ["fixes.json"]);
+  assert.deepEqual(size.entryData, ["errors.json", "rules.json", "types.json", "verbs.json"]);
+  // The two entry points share no bytes, so both together cost about their sum.
+  assert.ok(size.both > size.core && size.both <= size.core + size.entry);
 });

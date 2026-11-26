@@ -1,10 +1,11 @@
-// The budget gates (spec §3.2, §4.6; decision 0010), judged on numbers handed
-// to them: nothing here measures, and nothing here writes to BUDGETS.md.
+// The budget gates (spec §3.2, §4.6; decisions 0010 and 0022), judged on numbers
+// handed to them. One test measures, to show that both entry points are measured
+// alike; nothing here writes to BUDGETS.md.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { heldCompilers, parseBudgets, parseDiagnostics, pin, verdict, type Budget } from "../tools/budgets.ts";
+import { ENTRY_POINTS, bundleEntry, gzipBytes, heldCompilers, measureSize, parseBudgets, parseDiagnostics, pin, verdict, type Budget } from "../tools/budgets.ts";
 import { CASES, wideTable } from "../tools/widecatalog.ts";
 
 const stated = parseBudgets(readFileSync("BUDGETS.md", "utf8"));
@@ -16,7 +17,7 @@ const asPinned = (): Record<string, number> =>
 test("budgets §3.2: BUDGETS.md states every number the gates hold, and passes at what it states", () => {
   // Deleting a row is not a way to pass. The floor compiler's two rows are the owner's to add (BUDGETS.md).
   const optional = ["types.floor.instantiations", "types.floor.seconds.max"];
-  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["core.gzip", "core.gzip.max", "types.current.instantiations", "types.current.seconds.max"]);
+  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["core.gzip", "core.gzip.max", "guide.gzip", "types.current.instantiations", "types.current.seconds.max"]);
   for (const { id, pinned, margin } of stated) {
     assert.ok(Number.isFinite(pinned) && pinned > 0, `${id} is a number`);
     assert.ok(margin === "ceiling" || (margin > 0 && margin <= 0.1), `${id} has a margin of at most 10 %`);
@@ -37,6 +38,32 @@ test("budgets §3.2: a core that grew past the margin fails, and one inside it p
 
   const inside = Math.floor(pinned * (1 + margin / 2));
   assert.equal(verdict(stated, { ...asPinned(), "core.gzip": inside, "core.gzip.max": inside }).ok, true);
+});
+
+test("budgets §3.2: chdf/guide is held like the core: grown past its margin it fails, and the core's rows do not hide it", () => {
+  const { pinned, margin } = at("guide.gzip");
+  assert.equal(margin, 0.1);
+  const grown = Math.ceil(pinned * (1 + margin)) + 1;
+  const worse = verdict(stated, { ...asPinned(), "guide.gzip": grown });
+  assert.equal(worse.ok, false);
+  assert.equal(worse.problems.length, 1);
+  assert.match(worse.problems[0]!, /^guide\.gzip: .* over the .* pinned in BUDGETS\.md/);
+  assert.equal(verdict(stated, { ...asPinned(), "guide.gzip": Math.floor(pinned * (1 + margin / 2)) }).ok, true);
+
+  // A guide that shrank is a stale pin, and a guide nobody measured is a row no gate holds.
+  assert.match(verdict(stated, { ...asPinned(), "guide.gzip": Math.floor(pinned * (1 - margin)) - 1 }).problems.join("\n"), /^guide\.gzip: .* under the .* pinned in BUDGETS\.md/);
+  const { "guide.gzip": _dropped, ...unmeasured } = asPinned();
+  assert.match(verdict(stated, unmeasured).problems.join("\n"), /^guide\.gzip: BUDGETS\.md states it, and no gate measures it/);
+  // Moving the guide out did not move the core's ceiling (decision 0022).
+  assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 30_000, margin: "ceiling" });
+});
+
+test("budgets §3.2: both entry points are measured by one method, and the core's ceiling reads the core alone", async () => {
+  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts" });
+  const measured = await measureSize();
+  assert.deepEqual(Object.keys(measured).sort(), ["core.gzip", "core.gzip.max", "guide.gzip"]);
+  assert.equal(measured["core.gzip.max"], measured["core.gzip"]);
+  for (const entry of ["core", "guide"] as const) assert.equal(measured[`${entry}.gzip`], gzipBytes((await bundleEntry(entry)).code));
 });
 
 test("budgets §3.2: a core over the ceiling fails even when the pin was moved to meet it", () => {

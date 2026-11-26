@@ -71,7 +71,7 @@ const gates: Record<string, () => Promise<Result>> = {
     return { ok, note, output: report, report };
   },
 
-  // The core entry point: no dependencies, and the size BUDGETS.md states.
+  // The entry points that are built: no dependencies, and the sizes BUDGETS.md states.
   size: sizeGate,
 
   // What the contracts cost a compiler on a wide catalog, against BUDGETS.md.

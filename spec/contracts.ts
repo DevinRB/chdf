@@ -2810,7 +2810,12 @@ export declare function toSource(plan: Plan): string;
 /** Parses a chain with the safe evaluator: no `eval`, and the same checks and limits as `loadPlan`. */
 export declare function parseSource(source: string, options: LoadOptions): Plan;
 
-/** Verbs, rules, and error codes with their fixes, sized for a person or a model to read in one pass. */
+/**
+ * `chdf/guide` (§3.2): the one export of that entry point, and not an export
+ * of `chdf`, so that the core does not carry the data the guide is rendered
+ * from. Verbs, rules, and error codes with their fixes, sized for a person or
+ * a model to read in one pass.
+ */
 export declare function guide(): string;
 
 /** Strength of the evidence behind one of chdf's own laws (§2, §14). */

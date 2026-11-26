@@ -1,4 +1,5 @@
-// chdf: the public entry point.
+// chdf: the core entry point. `guide()` is not here: it is the entry point
+// `chdf/guide` (src/guide.ts, decision 0022), with the data it renders.
 //
 // The public types are the contracts (spec/contracts.ts), not whatever the
 // implementation happens to infer: every export here is typed by them. What the
@@ -10,7 +11,6 @@ import { fnName, ident } from "./classify.ts";
 import { ChdfError, notYet } from "./errors.ts";
 import { count as countImpl, literal, param as paramImpl } from "./expr.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
-import { guide as guideImpl } from "./guide.ts";
 import { loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
 import { t as tImpl } from "./types.ts";
@@ -25,8 +25,6 @@ export const planHash = planHashImpl as unknown as typeof C.planHash;
 export const loadPlan = loadPlanImpl as unknown as typeof C.loadPlan;
 
 export const lit = literal as unknown as typeof C.lit;
-/** Rendered from the data files on each call (spec §14). A bundle that does not import it does not carry it. */
-export const guide: typeof C.guide = guideImpl;
 
 // Specified, not built yet. Each exists so that what type-checks also loads,
 // and refuses by name instead of failing as "not a function". dogfood/coverage.ts

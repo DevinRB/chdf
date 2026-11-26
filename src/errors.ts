@@ -1,12 +1,16 @@
 // Errors carry a code and a suggestion (spec §13). Where the place that raises
 // one has nothing more exact to say, the suggestion is the code's fix in
 // spec/data/errors.json, the text the guide is generated from (spec §14).
+//
+// The core imports the fixes alone: spec/data/fixes.json is generated from
+// errors.json (tools/data.ts), and the `xref` gate fails when the two differ.
+// When each code is raised is the guide's to say, in `chdf/guide` (decision 0022).
 
 import type { ErrorCode } from "../spec/contracts.ts";
-import table from "../spec/data/errors.json" with { type: "json" };
+import fixes from "../spec/data/fixes.json" with { type: "json" };
 
 /** The fix `errors.json` gives for a code. */
-export const fixFor = (code: ErrorCode): string => table.codes[code].fix;
+export const fixFor = (code: ErrorCode): string => fixes[code];
 
 export class ChdfError extends Error {
   readonly code: ErrorCode;

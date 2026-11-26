@@ -145,6 +145,7 @@ One package, `chdf`, with one entry point per row (decision 0003). An entry poin
 | Tier | Entry point | Contents | Budget (gzip) |
 | :-- | :-- | :-- | :-- |
 | Core | `chdf` | Builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, fallback codec. No dependencies. | 30 KB ceiling **[HYP M1]**. Measured at M0 (decision 0010): 22.3 KB with 96 of its 238 members built. The `size` gate holds the current figure, which is in `BUDGETS.md` |
+| Core | `chdf/guide` | `guide()`, and the data files it is rendered from (§14). Imports nothing from `chdf`, and `chdf` imports nothing from it: the core carries each code's fix and no other part of those files (decision 0022). | 8.7 kB measured (decision 0022). The `size` gate holds the current figure, which is in `BUDGETS.md` |
 | Core | `chdf/arrow` | ArrowStream framing, Flechette decode, lazy LZ4/ZSTD plug-ins. Flechette's reader alone is 9.5 kB. | 9.8 kB measured for the reader and the framing check, plug-ins not counted (decision 0011) |
 | Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | 2–4 KB **[HYP]** |
 | Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
@@ -164,7 +165,7 @@ One package, `chdf`, with one entry point per row (decision 0003). An entry poin
 | `chdf check` | Compiles every exported frame offline. Fails on errors; prints advisories and the ledger (§8.3). `--run` executes the run-time checks against a server. |
 | `chdf seal` | Emits a manifest and server artifacts (§12.2). |
 | `chdf doctor` | Prints the capability table for a connection (§9.1). |
-| `chdf guide` | Prints the whole DSL for the installed version: verbs, rules, and error codes with their fixes. Sized for a person or a model to read in one pass **[HYP M4]**. `chdf.guide()` returns the same text in a console. |
+| `chdf guide` | Prints the whole DSL for the installed version: verbs, rules, and error codes with their fixes. Sized for a person or a model to read in one pass **[HYP M4]**. `guide()`, the export of `chdf/guide`, returns the same text in a console. |
 
 **The name on npm.** The package and its binary are both `chdf`, so `npx chdf <command>` runs the tool without installing it.
 
