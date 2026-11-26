@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
+import { specLock } from "./speclock.ts";
 
 interface Result {
   readonly ok: boolean;
@@ -37,19 +38,9 @@ const command = async (args: readonly string[], note: (output: string) => string
 };
 
 const lastLine = (output: string): string => output.trim().split("\n").at(-1) ?? "";
-const git = (...args: string[]): Promise<{ code: number; output: string }> =>
-  new Promise((resolve) => {
-    const child = spawn("git", args);
-    let output = "";
-    child.stdout.on("data", (chunk) => (output += chunk));
-    child.on("error", () => resolve({ code: 1, output: "" }));
-    child.on("close", (code) => resolve({ code: code ?? 1, output }));
-  });
 
 /** Gzip budget for the core entry point, in bytes (spec §3.2). */
 const CORE_BUDGET = 30_000;
-/** What only a decision record may change (AGENTS.md). */
-const PROTECTED = ["spec/spec.md", "spec/contracts.ts", "LAWS.md"];
 
 const gates: Record<string, () => Promise<Result>> = {
   // The project itself, on the current compiler.
@@ -83,18 +74,8 @@ const gates: Record<string, () => Promise<Result>> = {
   },
 
   // The spec and the laws change only together with a decision record.
-  "spec lock": async () => {
-    const base = process.env["GITHUB_BASE_REF"] ? `origin/${process.env["GITHUB_BASE_REF"]}` : "origin/main";
-    const merge = await git("merge-base", base, "HEAD");
-    if (merge.code !== 0) return { ok: true, note: `no ${base} to compare with`, output: "" };
-    const changed = (await git("diff", "--name-only", merge.output.trim())).output.split("\n").filter(Boolean);
-    const touched = changed.filter((path) => PROTECTED.includes(path));
-    const decided = changed.some((path) => /^decisions\/\d{4}-.+\.md$/.test(path));
-    if (touched.length && !decided) {
-      return { ok: false, note: "", output: `${touched.join(", ")} changed with no decision record. Add decisions/NNNN-title.md in the same pull request (AGENTS.md).` };
-    }
-    return { ok: true, note: touched.length ? `${touched.length} protected file(s), with a decision` : "", output: "" };
-  },
+  // Untracked files count too (tools/speclock.ts).
+  "spec lock": () => specLock(process.env["GITHUB_BASE_REF"] ? `origin/${process.env["GITHUB_BASE_REF"]}` : "origin/main"),
 };
 
 if (process.argv.includes("--golden")) {
