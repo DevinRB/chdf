@@ -1,0 +1,105 @@
+# The conformance matrix on real servers (spec §14, law L9): the engine tests and
+# the dogfood tests that run on every commit against the embedded ClickHouse,
+# run each night over HTTP against the baseline LTS and the newest release,
+# once under each settings profile.
+#
+# One cell is one job with a server of its own, so no two cells share a
+# database. A failing cell is named twice: by its job (server and profile) and
+# by the lines tools/conformance.ts prints (the version the server reported,
+# the profile, and each failing test).
+#
+# Nothing here writes to the repository. The last job uploads the matrix that
+# ran as `support.json`; publishing it is a pull request that puts it at
+# test/support.json and runs `npm run support`.
+name: nightly
+
+on:
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cell:
+    name: ${{ matrix.server.id }} (${{ matrix.server.image }}) / ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      # test/conformance.test.ts fails if these two lists are not the ones in tools/conformance.ts.
+      matrix:
+        server:
+          - { id: baseline, image: "clickhouse/clickhouse-server:26.3" }
+          - { id: newest, image: "clickhouse/clickhouse-server:latest" }
+        profile:
+          - default
+          - aggregate_functions_null_for_empty=0
+          - aggregate_functions_null_for_empty=1
+          - prefer_column_name_to_alias=0
+          - prefer_column_name_to_alias=1
+          - sql_compatible_division_for_integers=0
+          - sql_compatible_division_for_integers=1
+    services:
+      clickhouse:
+        image: ${{ matrix.server.image }}
+        env:
+          # The default user, with no password, reachable from the runner. The server lives for one job.
+          CLICKHOUSE_SKIP_USER_SETUP: 1
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "clickhouse-client --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      CHDF_ENGINE_URL: http://127.0.0.1:8123
+      CHDF_ENGINE_PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Which server this is
+        run: curl --silent --show-error --fail --data-binary "SELECT 'ClickHouse ' || version()" "$CHDF_ENGINE_URL"
+      - name: Run the cell
+        run: node tools/conformance.ts run --server ${{ matrix.server.id }} --out cells
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: cell-${{ matrix.server.id }}-${{ strategy.job-index }}
+          path: cells/
+          if-no-files-found: ignore
+
+  # The matrix that ran, as the data the README's support table is made from.
+  support:
+    name: support table
+    if: always()
+    needs: cell
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cell-*
+          path: cells
+          merge-multiple: true
+      - run: mkdir -p cells && node tools/conformance.ts merge cells --fresh --out support.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: support
+          path: support.json

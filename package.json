@@ -17,7 +17,8 @@
     "golden": "node tools/gates.ts --golden",
     "guide": "node tools/guide.ts",
     "status": "node dogfood/report.ts",
-    "surface": "node dogfood/coverage.ts --list"
+    "surface": "node dogfood/coverage.ts --list",
+    "support": "node tools/conformance.ts readme"
   },
   "devDependencies": {
     "@types/node": "^26.6.10",

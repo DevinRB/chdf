@@ -1,9 +1,23 @@
-// An embedded ClickHouse, for tests and for the dogfood report. It is the real
-// engine in-process (the `chdb` package), so "does this SQL mean what we say"
-// is answered on every commit with no server to start.
+// A real ClickHouse, for tests and for the dogfood report, behind one type.
+//
+//   embedded   the engine in-process (the `chdb` package). The default: "does
+//              this SQL mean what we say" is answered on every commit with no
+//              server to start.
+//   http       a server, over its HTTP interface, when CHDF_ENGINE_URL names
+//              one. The nightly matrix runs the same tests this way against the
+//              baseline LTS and the newest release (spec §14).
+//
+//   CHDF_ENGINE_URL       http://localhost:8123, or with user:password@. Unset: embedded.
+//   CHDF_ENGINE_PROFILE   a settings profile of §14, as name=value pairs separated
+//                         by commas. It is the session's settings for the whole
+//                         run. A query's own SETTINGS clause still wins, so a
+//                         test that pins a setting keeps its pin.
+//   CHDF_ENGINE_RESET     1 lets `create` drop a database that already exists on
+//                         the server. Without it a used server is refused.
 //
 // This is a development dependency. chdf itself depends on nothing.
 
+import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import { Session } from "chdb";
 import { wireParams } from "../src/index.ts";
 
@@ -14,33 +28,197 @@ export interface Runnable {
   sql(): { readonly sql: string; readonly params: readonly unknown[]; readonly unbound: readonly { readonly name: string }[] };
 }
 
+/** Session settings applied to every statement of a run. */
+export type Profile = Readonly<Record<string, string>>;
+
+/** Which engine, under which settings. */
+export interface Target {
+  /** The server's HTTP interface. Undefined is the embedded engine. */
+  readonly url?: string;
+  readonly profile: Profile;
+  /** Whether `create` may drop a database that is already on the server. */
+  readonly reset: boolean;
+}
+
+// ---- the pieces a test can check without a server ----------------------------
+
+/** `a=1,b=break` as settings. Empty and `default` are no settings. Anything that is not a plain name and a plain value is refused. */
+export function parseProfile(text: string | undefined): Profile {
+  const profile: Record<string, string> = {};
+  if (!text || text === "default") return profile;
+  for (const pair of text.split(",")) {
+    const m = /^([a-z][a-z0-9_]*)=([A-Za-z0-9_.-]+)$/.exec(pair.trim());
+    if (!m) throw new Error(`CHDF_ENGINE_PROFILE: "${pair}" is not name=value`);
+    profile[m[1]!] = m[2]!;
+  }
+  return profile;
+}
+
+/** The name a cell is known by: `default`, or the settings as written. */
+export const profileName = (profile: Profile): string => Object.entries(profile).map(([name, value]) => `${name}=${value}`).join(",") || "default";
+
+export function targetOf(env: Readonly<Record<string, string | undefined>> = process.env): Target {
+  const url = env["CHDF_ENGINE_URL"];
+  return { ...(url ? { url } : {}), profile: parseProfile(env["CHDF_ENGINE_PROFILE"]), reset: env["CHDF_ENGINE_RESET"] === "1" };
+}
+
+const ESCAPES: Readonly<Record<string, string>> = { "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f" };
+const escaped = (text: string, quote: boolean): string => text.replace(quote ? /[\\\t\n\r\0\b\f']/g : /[\\\t\n\r\0\b\f]/g, (c) => (c === "'" ? "\\'" : ESCAPES[c]!));
+const nested = (value: unknown): string => (value === null || value === undefined ? "NULL" : Array.isArray(value) ? `[${value.map(nested).join(",")}]` : `'${escaped(String(value), true)}'`);
+
+/**
+ * One parameter in wire form (`wireParams`) as the text the server parses for `param_<name>`.
+ * The server reads a parameter as an escaped (tab-separated) field: NULL is `\N`, a string is
+ * escaped and not quoted, and a string inside a list is a quoted literal.
+ */
+export function paramText(value: unknown): string {
+  if (value === null || value === undefined) return "\\N";
+  if (Array.isArray(value)) return nested(value);
+  return escaped(String(value), false);
+}
+
+export interface HttpRequest {
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
+/**
+ * One statement as a POST to the HTTP interface: the SQL is the body, each parameter is a
+ * `param_<name>` of the URL, and the profile's settings are URL settings. Credentials in the
+ * base URL travel as a header, never in the request line.
+ */
+export function httpRequest(base: string, sql: string, params: Readonly<Record<string, unknown>> = {}, profile: Profile = {}): HttpRequest {
+  const at = new URL(base);
+  const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
+  if (at.username) headers["authorization"] = `Basic ${Buffer.from(`${decodeURIComponent(at.username)}:${decodeURIComponent(at.password)}`).toString("base64")}`;
+  // Results come back in the form the embedded engine is asked for, and an error is a status, not half a result.
+  const query: [string, string][] = [["default_format", "TabSeparatedWithNames"], ["wait_end_of_query", "1"]];
+  for (const [name, value] of Object.entries(profile)) query.push([name, value]);
+  for (const [name, value] of Object.entries(params)) query.push([`param_${name}`, paramText(value)]);
+  const path = at.pathname.endsWith("/") ? at.pathname : `${at.pathname}/`;
+  return { url: `${at.protocol}//${at.host}${path}?${query.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}`, headers, body: sql };
+}
+
 const unescape = (cell: string): string | null =>
-  cell === "\\N" ? null : cell.replace(/\\([\\tnr0'])/g, (_, c: string) => ({ "\\": "\\", t: "\t", n: "\n", r: "\r", "0": "\0", "'": "'" })[c] ?? c);
+  cell === "\\N" ? null : cell.replace(/\\([\\tnr0'bf])/g, (_, c: string) => ({ "\\": "\\", t: "\t", n: "\n", r: "\r", "0": "\0", "'": "'", b: "\b", f: "\f" })[c] ?? c);
+
+/** A `TabSeparatedWithNames` result as rows. Both engines answer in it. */
+export function parseRows(text: string): Row[] {
+  const [header, ...lines] = text.replace(/\n$/, "").split("\n");
+  if (header === undefined || header === "") return [];
+  const names = header.split("\t").map((name) => unescape(name) ?? "");
+  return lines.map((line) => {
+    const cells = line.split("\t");
+    return Object.fromEntries(names.map((name, i) => [name, unescape(cells[i] ?? "")]));
+  });
+}
+
+/** A setting's value as SQL: a number bare, a word quoted. The words were checked by `parseProfile`. */
+const settingValue = (value: string): string => (/^-?\d+(\.\d+)?$/.test(value) ? value : `'${value}'`);
+
+// ---- the two engines ---------------------------------------------------------
+
+interface Backend {
+  /** A statement with no result. */
+  command(statement: string): void;
+  /** A query, answered as `TabSeparatedWithNames` text. */
+  select(sql: string, params: Record<string, unknown>): string;
+}
+
+function embedded(profile: Profile): Backend {
+  const session = new Session();
+  for (const [name, value] of Object.entries(profile)) session.query(`SET ${name} = ${settingValue(value)}`, "Null");
+  return {
+    command: (statement) => void session.query(statement, "Null"),
+    select: (sql, params) => session.queryBind(sql, params, "TSVWithNames"),
+  };
+}
+
+// The tests are synchronous, as the embedded engine is, and `fetch` is not. So the request is made
+// on a worker thread, and this thread sleeps on a shared cell until the answer is in.
+const WORKER = `
+const { parentPort } = require("node:worker_threads");
+parentPort.on("message", async ({ request, signal, port }) => {
+  let reply;
+  try {
+    const response = await fetch(request.url, { method: "POST", headers: request.headers, body: request.body });
+    reply = { status: response.status, text: await response.text(), code: response.headers.get("x-clickhouse-exception-code") };
+  } catch (error) {
+    reply = { status: 0, text: String((error && error.cause) || error), code: null };
+  }
+  port.postMessage(reply);
+  Atomics.store(signal, 0, 1);
+  Atomics.notify(signal, 0);
+});
+`;
+
+interface Reply {
+  readonly status: number;
+  readonly text: string;
+  readonly code: string | null;
+}
+
+/** How long one statement may take before the run gives up on the server, in milliseconds. */
+const TIMEOUT = 120_000;
+
+function http(url: string, profile: Profile): Backend {
+  const worker = new Worker(WORKER, { eval: true });
+  worker.unref();
+  const where = new URL(url).host;
+  const post = (sql: string, params: Record<string, unknown>): string => {
+    const signal = new Int32Array(new SharedArrayBuffer(4));
+    const { port1, port2 } = new MessageChannel();
+    worker.postMessage({ request: httpRequest(url, sql, params, profile), signal, port: port2 }, [port2]);
+    const waited = Atomics.wait(signal, 0, 0, TIMEOUT);
+    const reply = receiveMessageOnPort(port1)?.message as Reply | undefined;
+    port1.close();
+    if (waited === "timed-out" || !reply) throw new Error(`ClickHouse at ${where} [${profileName(profile)}]: no answer in ${TIMEOUT / 1000}s`);
+    if (reply.status !== 200 || reply.code) throw new Error(`ClickHouse at ${where} [${profileName(profile)}]: ${reply.status ? `HTTP ${reply.status}: ` : ""}${reply.text.trim()}`);
+    return reply.text;
+  };
+  return { command: (statement) => void post(statement, {}), select: post };
+}
 
 export class Engine {
-  readonly #session = new Session();
+  readonly target: Target;
+  readonly #backend: Backend;
+
+  constructor(target: Target = targetOf()) {
+    this.target = target;
+    this.#backend = target.url ? http(target.url, target.profile) : embedded(target.profile);
+  }
 
   /** DDL and inserts: statements with no result. */
   exec(statement: string): void {
-    this.#session.query(statement, "Null");
+    this.#backend.command(statement);
+  }
+
+  /**
+   * The database a run loads its tables into. On a server it must not be there already: the tests
+   * create their tables without IF NOT EXISTS, and a compiled query names its database, so a run
+   * cannot be moved to a database of its own. One run, one fresh server. CHDF_ENGINE_RESET=1
+   * drops what is there instead, for a server that is only ever a test server.
+   */
+  create(database: string): void {
+    const name = "`" + database.replace(/[\\`]/g, "\\$&") + "`";
+    if (!this.target.url) return this.exec(`CREATE DATABASE IF NOT EXISTS ${name}`);
+    if (this.target.reset) this.exec(`DROP DATABASE IF EXISTS ${name} SYNC`);
+    else if (this.query("SELECT count() AS n FROM system.databases WHERE name = {name:String}", { name: database })[0]?.["n"] !== "0") {
+      throw new Error(`ClickHouse at ${new URL(this.target.url).host} already has a database ${database}. A run needs a fresh server; CHDF_ENGINE_RESET=1 drops it.`);
+    }
+    this.exec(`CREATE DATABASE ${name}`);
   }
 
   /** Loads rows as JSON objects, one per row. */
   load(table: string, rows: readonly object[]): void {
     if (rows.length === 0) return;
-    this.#session.query(`INSERT INTO ${table} FORMAT JSONEachRow\n${rows.map((row) => JSON.stringify(row)).join("\n")}`, "Null");
+    this.#backend.command(`INSERT INTO ${table} FORMAT JSONEachRow\n${rows.map((row) => JSON.stringify(row)).join("\n")}`);
   }
 
   /** Runs raw SQL with parameters already in wire form. */
   query(sql: string, params: Record<string, unknown> = {}): Row[] {
-    const text = this.#session.queryBind(sql, params, "TSVWithNames");
-    const [header, ...lines] = text.replace(/\n$/, "").split("\n");
-    if (header === undefined || header === "") return [];
-    const names = header.split("\t").map((name) => unescape(name) ?? "");
-    return lines.map((line) => {
-      const cells = line.split("\t");
-      return Object.fromEntries(names.map((name, i) => [name, unescape(cells[i] ?? "")]));
-    });
+    return parseRows(this.#backend.select(sql, params));
   }
 
   /** Compiles a frame and runs it. `settings` is appended, for the settings matrix (L9). */

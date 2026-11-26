@@ -16,7 +16,7 @@ queries.ts ──chdf──▶ sql() + params ───────────�
 | `queries.ts` | The questions, in chdf. Add yours here |
 | `export.ts` | Issues, pull requests and runs from the REST API, with who holds each claim, the pull request that closes each issue, what blocks it and what CI says, and the laws of `LAWS.md` with what the `laws` gate found, as rows. Read-only |
 | `fixture.ts` | A fixed picture of a repository in mid-flight, for the tests |
-| `engine.ts` | ClickHouse in the test process. Also what the engine tests in `test/` use |
+| `engine.ts` | ClickHouse in the test process, or a server over HTTP when `CHDF_ENGINE_URL` names one (the nightly matrix). Also what the engine tests in `test/` use |
 | `coverage.ts` | Asks the library about every member the contracts specify: built, specified, or missing |
 | `report.ts` | Runs the questions and renders the status issue |
 | `golden/` | What each question sent and what came back on the fixture, and the built surface. Rewritten only by `npm run golden` |
