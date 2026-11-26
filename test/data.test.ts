@@ -8,7 +8,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { test } from "node:test";
 import { ChdfError, t, tableRef } from "../src/index.ts";
 import { fixFor } from "../src/errors.ts";
-import { type ErrorsFile, type ReductionsFile, type VerbsFile, errorsProblems, reductionCells, reductionsProblems, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
+import { type ErrorsFile, type ReductionsFile, type VerbsFile, errorsProblems, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
@@ -76,6 +76,25 @@ test("§6.1: types.json is what the contracts generate (S13, S14)", () => {
   const edited = structuredClone(types) as { binary: Record<string, Record<string, Record<string, string>>> };
   edited.binary["add"]!["int8"]!["uint16"] = "int16";
   assert.match(typesProblems(edited, generated).join("\n"), /binary\.add\.int8\.uint16 is "int16", and the contracts give "int32"/);
+});
+
+test("§6.1: types.json cites the run on a server that covered every cell, and a table that outgrows the run is a disagreement", () => {
+  const generated = typesTable();
+  const types = file<typeof generated>("types.json");
+  const cited = types.established!;
+  assert.equal(typeCells(generated), 4 * 14 * 14 + 8 * 14);
+  assert.equal(cited.cells, typeCells(generated));
+  assert.match(cited.server, /^ClickHouse \d+\.\d+/);
+  assert.equal(generated.established, undefined, "the contracts say nothing of a server: only a run does");
+
+  const { established: _, ...uncited } = types;
+  assert.match(typesProblems(uncited, generated).join("\n"), /no run on a server is cited/);
+  assert.match(typesProblems({ ...types, established: { ...cited, server: "" } }, generated).join("\n"), /no run on a server is cited/);
+  assert.match(typesProblems({ ...types, established: { ...cited, agree: cited.agree + 1 } }, generated).join("\n"), /does not account for its cells/);
+  // The contracts gain a cell after the run: the citation no longer covers the table.
+  const grown = structuredClone(generated) as { unary: Record<string, Record<string, string>> };
+  grown.unary["sqrt"] = { float: "float" };
+  assert.match(typesProblems({ ...grown, established: cited }, grown as typeof generated).join("\n"), /the run it cites covered 896 cells, and the contracts give 897/);
 });
 
 test("§14: the xref gate fails when a data file and the table it mirrors disagree", () => {

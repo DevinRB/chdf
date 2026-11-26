@@ -107,6 +107,22 @@ test("S26 [fixture]: a parameter that cannot be omitted, or does nothing, is E-P
   assert.equal(code(() => filtered.bind({ side: null }).sql()), "E-TYPE");
 });
 
+test("S14 [fixture]: neg, abs, widen and pow lower to one function each, and what has no type is refused before any SQL", () => {
+  const wide = tableRef("x", "y", { u: t.UInt64, i: t.Int8, s: t.String, f: t.Float32 });
+  const q = wide.select((r) => ({ a: r.i.neg().abs(), b: r.i.widen(), c: r.f.widen(), d: r.i.pow(2), e: r.u.pow(r.i) })).sql();
+  assert.equal(
+    q.sql,
+    "SELECT abs(negate(_chdf_0.`i`)) AS `a`, toInt16(_chdf_0.`i`) AS `b`, toFloat64(_chdf_0.`f`) AS `c`, pow(_chdf_0.`i`, {_chdf_p0:Float64}) AS `d`, pow(_chdf_0.`u`, _chdf_0.`i`) AS `e` FROM `x`.`y` AS _chdf_0",
+  );
+  assert.deepEqual(q.params, [{ name: "_chdf_p0", type: "Float64", value: "2" }]);
+  // A signed operand beside an unsigned one of 64 bits or more has no result type: the contracts' `TInvalid`, at run time.
+  for (const op of ["add", "sub", "mul"] as const) assert.equal(code(() => wide.select((r) => ({ x: (r.u[op] as (other: unknown) => never)(r.i) }))), "E-TYPE");
+  assert.equal(code(() => wide.select((r) => ({ x: (r.s as unknown as typeof r.i).neg() }))), "E-TYPE");
+  assert.equal(code(() => wide.select((r) => ({ x: (r.i.pow as () => never)() }))), "E-TYPE");
+  // A parameter inside a conversion is still found: an optional one has no criterion to leave (S26).
+  assert.equal(code(() => wide.select((r) => ({ x: r.i.add(param.optional("k", t.Int8)).widen() })).sql()), "E-PARAM");
+});
+
 test("names: unknown, duplicate and reserved", () => {
   assert.equal(code(() => trades.select("symbl" as "symbol")), "E-NAME");
   assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ symbol: r.qty.sum() }))), "E-DUPCOL");
