@@ -11,6 +11,7 @@
 // "Built" is a floor, not a verdict: how well a member works is the business
 // of the tests and of the questions in queries.ts.
 
+import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, t, tableRef } from "../src/index.ts";
 import { surface } from "../tools/surface.ts";
@@ -80,8 +81,16 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 
 /** What the caller supplies, so there is nothing of ours to probe. */
 const supplied = new Set(["AnyFrame", "Transport", "FixtureLab", "JoinOptions", "AsofOptions", "ExecOptions"]);
-/** Values that belong to another entry point of the package (spec §3.2). */
-const elsewhere: Record<string, string> = { toLocal: "chdf/local" };
+/**
+ * Values that belong to another entry point of the package (spec §3.2). One
+ * that is built is probed in its own module and listed under its entry point,
+ * `guide (chdf/guide)`; the others are specified. The core must not export
+ * either kind: what an entry point is for is that the core does not carry it.
+ */
+const elsewhere: Record<string, { readonly entry: string; readonly group: string; readonly exports?: Record<string, unknown> }> = {
+  toLocal: { entry: "chdf/local", group: "Local frames" },
+  guide: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
+};
 /** Namespaces whose members are counted one by one, so the namespace itself is not. */
 const namespaces = new Set(["t", "law", "build"]);
 
@@ -109,8 +118,11 @@ export function coverage(): Coverage {
 
   for (const name of specified.values) {
     if (namespaces.has(name)) continue;
-    if (elsewhere[name]) {
-      members.push({ group: "Local frames", name, status: "specified" });
+    const other = elsewhere[name];
+    if (other) {
+      if (name in lib) throw new Error(`${name} belongs to the entry point ${other.entry} (spec §3.2), and src/index.ts exports it.`);
+      if (other.exports) members.push({ group: other.group, name: `${name} (${other.entry})`, status: status(other.exports, name) });
+      else members.push({ group: other.group, name, status: "specified" });
       continue;
     }
     const group = name === "catalog" || name === "connect" ? "Catalog and connection" : "Types and constructors";

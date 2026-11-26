@@ -8,7 +8,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { test } from "node:test";
 import { ChdfError, t, tableRef } from "../src/index.ts";
 import { fixFor } from "../src/errors.ts";
-import { type ErrorsFile, type ReductionsFile, type VerbsFile, errorsProblems, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
+import { type ErrorsFile, type FixesFile, type ReductionsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
@@ -31,6 +31,27 @@ test("§14: errors.json is the tables of §13, and a change to either side is a 
   // The other direction: the spec moves and the file stays.
   assert.match(errorsProblems(spec.replace("| Guard limits |", "| Limits of the guard |"), contracts, errors).join("\n"), /E-BUDGET is raised when "Guard limits"/);
   assert.match(errorsProblems(spec.replace("| `E-IR` | Invalid, oversized or unsupported plan |\n", ""), contracts, errors).join("\n"), /no row for E-IR, which the contracts list/);
+});
+
+test("§14: fixes.json is each code's fix from errors.json and nothing else, and a change to either side is a disagreement", () => {
+  const fixes = file<FixesFile>("fixes.json");
+  const generated = fixesTable(errors);
+  assert.deepEqual(fixesProblems(fixes, generated), []);
+  // Every code, in the order of errors.json, and only text the reviewed file holds.
+  assert.deepEqual(Object.keys(fixes), Object.keys(errors.codes));
+  for (const [code, fix] of Object.entries(fixes)) assert.equal(fix, errors.codes[code]!.fix, code);
+  assert.ok(!JSON.stringify(fixes).includes(errors.codes["E-NAME"]!.when), "when a code is raised is the guide's to carry (decision 0022)");
+
+  // The slice moves and errors.json stays.
+  assert.match(fixesProblems({ ...fixes, "E-NAME": "Rename it." }, generated).join("\n"), /fixes\.json: the fix of E-NAME is "Rename it\.", and errors\.json gives "Use a column the frame has/);
+  const { "E-IR": _dropped, ...fewer } = fixes;
+  assert.match(fixesProblems(fewer, generated).join("\n"), /the fix of E-IR is missing, and errors\.json gives "/);
+  assert.match(fixesProblems({ ...fixes, "E-MADE-UP": "Do something." }, generated).join("\n"), /the fix of E-MADE-UP is "Do something\.", and errors\.json gives no such code/);
+  assert.match(fixesProblems(Object.fromEntries(Object.entries(fixes).reverse()), generated).join("\n"), /its codes are not in the order of errors\.json/);
+  assert.match(fixesProblems(null, generated).join("\n"), /the fix of E-NAME is missing/);
+  // The other direction: errors.json moves and the slice stays.
+  const edited: ErrorsFile = { codes: { ...errors.codes, "E-NAME": { ...errors.codes["E-NAME"]!, fix: "Use a column the frame has." } } };
+  assert.match(fixesProblems(fixes, fixesTable(edited)).join("\n"), /the fix of E-NAME is "Use a column the frame has, and leave .*", and errors\.json gives "Use a column the frame has\."/);
 });
 
 test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8.1 (L12), and a change to either side is a disagreement", () => {
@@ -114,6 +135,22 @@ test("§14: the xref gate fails when a data file and the table it mirrors disagr
     const failed = xref();
     assert.equal(failed.status, 1);
     assert.match(failed.output, /verbs\.json: sortBy is \["same","total","S2"\], and spec §5\.2 says \["same","total if keys are unique","S2"\]/);
+
+    // The slice the core imports, against the file it is generated from: an edit to either fails the gate.
+    const fixes = new URL("spec/data/fixes.json", copy);
+    const source = new URL("spec/data/errors.json", copy);
+    const [fixesWas, sourceWas] = [readFileSync(fixes, "utf8"), readFileSync(source, "utf8")];
+    const stale = "Give each output column its own name: rename one, or set the join's suffix.";
+    assert.ok(fixesWas.includes(stale) && sourceWas.includes(stale));
+    writeFileSync(fixes, fixesWas.replace(stale, "Rename one."));
+    const sliced = xref();
+    assert.equal(sliced.status, 1);
+    assert.match(sliced.output, /fixes\.json: the fix of E-DUPCOL is "Rename one\.", and errors\.json gives "Give each output column its own name/);
+    writeFileSync(fixes, fixesWas);
+    writeFileSync(source, sourceWas.replace(stale, "Rename one."));
+    const moved = xref();
+    assert.equal(moved.status, 1);
+    assert.match(moved.output, /fixes\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and errors\.json gives "Rename one\."/);
   } finally {
     rmSync(copy, { recursive: true, force: true });
   }

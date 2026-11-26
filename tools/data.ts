@@ -7,11 +7,13 @@
 //   types.json       the operator and promotion table of spec §6.1, generated from the contracts,
 //                    and the run on a server that held the library to it, cell by cell
 //   rules.json       the statements of L1–L15 and S1–S26, generated from LAWS.md, for the guide (§3.2)
+//   fixes.json       each code's fix and nothing else, generated from errors.json: the slice the core
+//                    entry point imports, so that it does not carry what only the guide renders (decision 0022)
 //
 // The checks are functions of text, so a test can hand them a disagreement.
 //
 // usage: node tools/data.ts            the checks alone
-//        node tools/data.ts --write    regenerate reductions.json (keeping established cells), types.json and rules.json,
+//        node tools/data.ts --write    regenerate reductions.json (keeping established cells), types.json, rules.json and fixes.json,
 //                                      and walk the type table on the embedded engine to cite the run
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -75,6 +77,25 @@ export function errorsProblems(spec: string, contracts: string, file: ErrorsFile
   }
   if (!problems.length && !same(inFile, [...table.keys()])) problems.push("errors.json: the codes are not in the order of spec §13");
   return problems;
+}
+
+// ---- fixes.json (errors.json) ------------------------------------------------
+
+/** Code to fix, in the order of errors.json. */
+export type FixesFile = Readonly<Record<string, string>>;
+
+/** What the core needs of errors.json at run time: each code's fix (decision 0022). */
+export const fixesTable = (errors: ErrorsFile): FixesFile => Object.fromEntries(Object.entries(errors.codes).map(([code, entry]) => [code, entry.fix]));
+
+/** The file is what errors.json generates: every code, its fix word for word, in the same order, and nothing more. */
+export function fixesProblems(file: unknown, generated: FixesFile): string[] {
+  if (same(file, generated)) return [];
+  const was = (file !== null && typeof file === "object" ? file : {}) as Record<string, unknown>;
+  const code = [...new Set([...Object.keys(generated), ...Object.keys(was)])].find((key) => was[key] !== generated[key]);
+  const what = code
+    ? `the fix of ${code} is ${code in was ? JSON.stringify(was[code]) : "missing"}, and errors.json gives ${code in generated ? JSON.stringify(generated[code]) : "no such code"}`
+    : "its codes are not in the order of errors.json";
+  return [`fixes.json: ${what}. It is generated: node tools/data.ts --write`];
 }
 
 // ---- verbs.json (§5.2, §8.1) ------------------------------------------------
@@ -386,6 +407,7 @@ export function dataProblems(): string[] {
     ...reductionsProblems(spec, contracts, file("reductions.json") as ReductionsFile),
     ...typesProblems(file("types.json"), typesTable()),
     ...rulesProblems(file("rules.json"), rulesTable(read("LAWS.md"))),
+    ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
   ];
 }
 
@@ -402,6 +424,8 @@ if (import.meta.main) {
     const established = new Set(was.cells.map(id));
     const reductions = { source: "spec/contracts.ts (Kernel, ReductionCell), by tools/data.ts", version: "0", servers: was.servers, cells: was.cells, unknown: reductionCells(contracts).filter((cell) => !established.has(id(cell))) };
     writeFileSync(new URL("spec/data/reductions.json", root), `${render(reductions)}\n`);
+    // Before the library is loaded: it imports this file.
+    writeFileSync(new URL("spec/data/fixes.json", root), `${JSON.stringify(fixesTable(JSON.parse(read("spec/data/errors.json")) as ErrorsFile), null, 2)}\n`);
     // The walk needs the library and an engine, which the checks above must not: the gate reads this file alone.
     const [{ Engine }, { census, prepare }] = await Promise.all([import("../dogfood/engine.ts"), import("../test/typetable.ts")]);
     const engine = new Engine();

@@ -5,7 +5,8 @@
 //   npm run budgets            measure and print every row
 //   npm run budgets -- --pin   write what was measured into BUDGETS.md
 //
-// Two gates call it (tools/gates.ts): `size` and `type cost`. Which compilers
+// Two gates call it (tools/gates.ts): `size`, for every entry point that is
+// built (decision 0022), and `type cost`. Which compilers
 // `type cost` runs is decided by which rows BUDGETS.md has.
 //
 // What is compared is chosen to be the same on every machine: bytes of a
@@ -124,18 +125,28 @@ export function verdict(budgets: readonly Budget[], measured: Readonly<Record<st
 // Size
 // ---------------------------------------------------------------------------
 
-/** The core entry point as a user's bundler would ship it: one minified ES module. */
-export async function bundleCore(): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
-  const bundle = await build({ entryPoints: ["src/index.ts"], bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", write: false, metafile: true, logLevel: "silent" });
+/** The entry points that are built, each with the file a bundler starts from (spec §3.2; package.json `exports`). */
+export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts" } as const;
+export type EntryPoint = keyof typeof ENTRY_POINTS;
+
+/** One entry point as a user's bundler would ship it: one minified ES module. The same method for each. */
+export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
+  const bundle = await build({ entryPoints: [ENTRY_POINTS[entry]], bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", write: false, metafile: true, logLevel: "silent" });
   return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
 }
+
+/** The core entry point, `chdf`. */
+export const bundleCore = (): ReturnType<typeof bundleEntry> => bundleEntry("core");
 
 /** zlib's default level, as the `size` gate has always measured it. */
 export const gzipBytes = (code: Uint8Array): number => gzipSync(code).length;
 
+/** Every entry point's `<name>.gzip`, and the core against its ceiling. */
 export async function measureSize(): Promise<Record<string, number>> {
-  const bytes = gzipBytes((await bundleCore()).code);
-  return { "core.gzip": bytes, "core.gzip.max": bytes };
+  const names = Object.keys(ENTRY_POINTS) as EntryPoint[];
+  const bytes = await Promise.all(names.map(async (entry) => gzipBytes((await bundleEntry(entry)).code)));
+  const measured: Record<string, number> = Object.fromEntries(names.map((entry, i) => [`${entry}.gzip`, bytes[i]!]));
+  return { ...measured, "core.gzip.max": measured["core.gzip"]! };
 }
 
 // ---------------------------------------------------------------------------
@@ -231,26 +242,25 @@ export interface GateResult {
 }
 
 const stated = (): Budget[] => parseBudgets(readFileSync("BUDGETS.md", "utf8"));
-/** The rows a gate owns. The `size` gate also takes any row that neither gate would, so that none is ignored. */
-const only = (budgets: readonly Budget[], prefix: "core." | "types."): Budget[] =>
-  budgets.filter(({ id }) => id.startsWith(prefix) || (prefix === "core." && !id.startsWith("types.")));
+/** The rows a gate owns: `type cost` has the `types.` rows, and `size` every other, so that none is ignored. */
+const only = (budgets: readonly Budget[], gate: "size" | "types"): Budget[] => budgets.filter(({ id }) => id.startsWith("types.") === (gate === "types"));
 const pinnedAt = (budgets: readonly Budget[], id: string): number => budgets.find((budget) => budget.id === id)?.pinned ?? Number.NaN;
 
-/** The core entry point: no dependencies, and the size BUDGETS.md states. */
+/** The entry points that are built: no dependencies, and the sizes BUDGETS.md states. */
 export async function sizeGate(): Promise<GateResult> {
   const dependencies = Object.keys((JSON.parse(readFileSync("package.json", "utf8")) as { dependencies?: object }).dependencies ?? {});
   if (dependencies.length) return { ok: false, note: "", output: `chdf has no run-time dependencies (spec §3.2). Found: ${dependencies.join(", ")}` };
-  const budgets = only(stated(), "core.");
+  const budgets = only(stated(), "size");
   const measured = await measureSize();
   const result = verdict(budgets, measured);
   const kB = (bytes: number): string => (bytes / 1000).toFixed(1);
-  const note = `core is ${kB(measured["core.gzip"]!)} kB gzip: pinned at ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}`;
+  const note = `core is ${kB(measured["core.gzip"]!)} kB gzip: pinned at ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}; chdf/guide is ${kB(measured["guide.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "guide.gzip"))}`;
   return { ok: result.ok, note, output: [note, ...result.problems].join("\n") };
 }
 
 /** The contracts on a wide catalog: the work the compiler does, on each compiler BUDGETS.md holds. */
 export async function typeCostGate(): Promise<GateResult> {
-  const budgets = only(stated(), "types.");
+  const budgets = only(stated(), "types");
   const compilers = heldCompilers(budgets);
   if (!compilers.length) return { ok: false, note: "", output: "BUDGETS.md holds no type-check cost: it needs a `types.current.instantiations` row (decision 0010)." };
   const { measured, errors } = await measureTypes(compilers);

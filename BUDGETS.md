@@ -6,8 +6,9 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 25 166 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
+| `core.gzip` | 17 714 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
 | `core.gzip.max` | 30 000 B | ceiling | The ceiling of spec §3.2. Still a hypothesis: see "Open" below |
+| `guide.gzip` | 8 660 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the four data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
 | `types.current.instantiations` | 267 752 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
 | `types.current.seconds.max` | 60 s | ceiling | Check time for that program on TypeScript 7.0. Measured: about 0.6 s on a quiet machine, and 12.1 s at worst on an overloaded one |
 
@@ -49,13 +50,23 @@ The core, at the three commits measured in one day:
 
 At b7f336e the four normative data files the bundle imports (`spec/data/types.json`, `rules.json`, `errors.json`, `verbs.json`) are 49 % of the minified bytes. Most of that arrived with `guide()`, which decision 0012 measured at 6.3 kB of the gzip total: an importer that does not call it does not pay for it, and the entry point as a whole does.
 
+That is no longer how the core is composed. Decision 0022 (issue #82) moved `guide()` to an entry point of its own, `chdf/guide`, and left the core one data file, `spec/data/fixes.json`: each code's fix, generated from `errors.json`. Measured on the commit before the move and on the move itself, with the same members built (97 of the 245 the contracts specify, `guide` among them):
+
+| | `chdf` gzip | `chdf/guide` gzip |
+| :-- | --: | --: |
+| Before: `guide()` exported from `chdf` | 25 190 B | none |
+| `guide()` in `chdf/guide`, the core still importing all of `errors.json` | 18 484 B | 8 660 B |
+| After: the core imports `fixes.json` | 17 714 B | 8 660 B |
+
+One bundle that imports both entry points is 26 099 B. That is more than the 25 190 B of before, because the two no longer share `errors.json`: its fixes are in both.
+
 ## Open
 
 These are budgets the spec states and nothing has measured, because what they bound is not built. None is held by a gate. Each keeps its **[HYP]** in spec §3.2 until the milestone named there builds the entry point.
 
 | Entry point | Spec §3.2 | Standing |
 | :-- | :-- | :-- |
-| `chdf`, complete | 30 KB ceiling **[HYP M1]** | **Open, and unlikely to hold as the core is now composed.** The entry point is 22.3 kB with 96 of its 238 members built: three quarters of the ceiling is spent, and the `expr` parser, canonical source, the catalog, the probe, the transport and the fallback codec are not started. That much is measured. How large the complete core will be is not: a straight line by member gave 29.6, 38.4 and 55.3 kB at the three commits, which shows that members do not predict bytes, not what the answer is. M1B measures the complete core. The spec names the way out, a split, and decision 0012 names the first candidate, the guide and its data |
+| `chdf`, complete | 30 KB ceiling **[HYP M1]** | **Open.** Decision 0010 found the entry point at 22.3 kB with 96 of its 238 members built, three quarters of the ceiling spent, and judged the ceiling unlikely to hold as the core was then composed. The spec names the way out, a split, and the first one is made: with the guide and its data in `chdf/guide` (decision 0022) the core is 17.7 kB with 96 of its members built, three fifths of the ceiling, and the ceiling is a ceiling of what importing `chdf` costs. The `expr` parser, canonical source, the catalog, the probe, the transport and the fallback codec are still not started, and how large the complete core will be is still not measured: a straight line by member gave 29.6, 38.4 and 55.3 kB at the three commits of decision 0010, which shows that members do not predict bytes, not what the answer is. M1B measures the complete core |
 | `chdf/arrow` | To be set at M1C (decision 0011) | Open: not built. Experiment E2 measured Flechette's reader at 9.5 kB and 9.8 kB with a framing check. This experiment measured the reader independently at 9 450 B, and Flechette 2.8.1 whole at 17 050 B |
 | `chdf/packs/ts` | 2–4 KB **[HYP]** | Open: not built |
 | `chdf/advise` | **[HYP M3]** | Open: not built |

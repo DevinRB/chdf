@@ -1,8 +1,14 @@
+// chdf/guide: an entry point of its own (spec §3.2, decision 0022).
+//
 // The guide (spec §3.2, §14): the whole DSL in one reading, for a person or a
 // model. Every line below a heading is rendered from a file under spec/data/,
 // so the guide cannot say what the data does not: verbs.json, types.json,
 // rules.json and errors.json. Nothing about the DSL is written here.
+//
+// The data travels with this entry point and not with `chdf`: nothing the core
+// entry point imports may import this file, and this file imports no code.
 
+import type * as C from "../spec/contracts.ts";
 import errors from "../spec/data/errors.json" with { type: "json" };
 import rules from "../spec/data/rules.json" with { type: "json" };
 import types from "../spec/data/types.json" with { type: "json" };
@@ -25,8 +31,7 @@ function operators(table: Readonly<Record<string, readonly string[]>>): string[]
 
 const sentence = (text: string): string => (/[.?!]$/.test(text) ? text : `${text}.`);
 
-/** The whole DSL for this version, as `chdf guide` prints it. */
-export function guide(): string {
+function render(): string {
   const codes = Object.entries(errors.codes);
   return [
     "# chdf guide",
@@ -59,3 +64,6 @@ export function guide(): string {
     "",
   ].join("\n");
 }
+
+/** The whole DSL for this version, as `chdf guide` prints it. Rendered from the data files on each call (spec §14). */
+export const guide: typeof C.guide = render;
