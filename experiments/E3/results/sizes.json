@@ -1,0 +1,21 @@
+{
+ "method": "esbuild bundle, minify, format esm, target es2022, platform neutral; gzipSync default level; as tools/gates.ts",
+ "entries": {
+  "the exception block, by tag and by structure (step 3)": {
+   "minified": 734,
+   "gzip": 444
+  },
+  "the Arrow framing walk (step 4; E2's)": {
+   "minified": 849,
+   "gzip": 456
+  },
+  "the Arrow framing walk and a row count from it": {
+   "minified": 1267,
+   "gzip": 603
+  },
+  "framed packets: split, base64, exception, terminal progress": {
+   "minified": 1008,
+   "gzip": 552
+  }
+ }
+}
