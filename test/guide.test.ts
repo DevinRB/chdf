@@ -1,0 +1,157 @@
+// The guide (spec §3.2, §14): the whole DSL in one reading, generated from the
+// files under spec/data/ so that it cannot drift from them. The edits here are
+// made on copies, never on the files.
+
+import assert from "node:assert/strict";
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { test } from "node:test";
+import { guide } from "../src/index.ts";
+import { type RulesFile, type TypesFile, type VerbsFile, type ErrorsFile, rulesProblems, rulesTable } from "../tools/data.ts";
+import { guideSize } from "../tools/guide.ts";
+import { parseLaws } from "../tools/laws.ts";
+
+const root = new URL("../", import.meta.url);
+const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
+const file = <T>(name: string): T => JSON.parse(read(`spec/data/${name}`)) as T;
+const lawsText = read("LAWS.md");
+const text = guide();
+const lines = text.split("\n");
+/** The lines under one heading. */
+const under = (heading: string): string[] => {
+  const rest = lines.slice(lines.indexOf(`## ${heading}`) + 1);
+  return rest.slice(0, rest.findIndex((line) => line.startsWith("## ")) >>> 0);
+};
+
+/**
+ * What issue #37 measured, for open question O-19 (decisions/0012-guide-size.md).
+ * The guide grows with the DSL; past the tolerance, measure again
+ * (`npm run guide -- --size`), move these, and say so in the pull request.
+ */
+const MEASURED = { chars: 17_472, gzip: 6_717, costInCore: 6_284 };
+const TOLERANCE = 0.1;
+
+test("§3.2: guide() names every verb of verbs.json, with its schema, order and role effect", () => {
+  const { verbs, propagation } = file<VerbsFile>("verbs.json");
+  assert.equal(verbs.length, 22);
+  const section = under("Verbs");
+  for (const verb of verbs) {
+    const line = section.find((l) => l.startsWith(`${verb.name}: `));
+    assert.ok(line, `no line for the verb ${verb.name}`);
+    assert.ok(line.includes(verb.schema) && line.includes(`order ${verb.order}`) && line.includes(verb.notes), line);
+  }
+  const roles = under("Roles");
+  for (const row of [...verbs, ...propagation]) {
+    if (row.clocks === null) continue; // pipe(fn): §8.1 has no row for it
+    const line = roles.find((l) => l.slice(0, l.indexOf(": ")).split(", ").includes(row.name));
+    assert.ok(line, `no role effect for ${row.name}`);
+    assert.ok(line.includes(row.clocks) && line.includes(row.measures!), line);
+  }
+});
+
+test("§3.2: guide() names every law and rule of LAWS.md, as LAWS.md states it", () => {
+  const parsed = parseLaws(lawsText);
+  assert.deepEqual(parsed.problems, []);
+  assert.equal(parsed.laws.length, 15 + 26);
+  const rules = file<RulesFile>("rules.json");
+  // The ids the law suite reads are the ids the data file carries, in order.
+  assert.deepEqual([...rules.laws, ...rules.rules].map((row) => row.id), parsed.laws.map((law) => law.id));
+  for (const law of rules.laws) {
+    const line = under("Laws").find((l) => l.startsWith(`${law.id}. `));
+    assert.ok(line?.includes(law.forAll) && line.includes(law.holds), `${law.id}: ${line}`);
+    assert.ok(lawsText.includes(`| ${law.id} | ${law.forAll} | ${law.holds} |`), `${law.id} is not LAWS.md's text`);
+  }
+  for (const rule of rules.rules) {
+    assert.ok(under("Rules").includes(`${rule.id}. ${rule.rule}`), `no line for ${rule.id}`);
+    assert.ok(lawsText.includes(`| ${rule.id} | ${rule.rule} |`), `${rule.id} is not LAWS.md's text`);
+  }
+});
+
+test("§3.2: guide() names every code of errors.json, with when it is raised and its fix", () => {
+  const { codes } = file<ErrorsFile>("errors.json");
+  assert.equal(Object.keys(codes).length, 33);
+  for (const [code, entry] of Object.entries(codes)) {
+    const line = under("Codes").find((l) => l.startsWith(`${code}. `));
+    assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
+  }
+});
+
+test("§3.2: guide() names every type of types.json and every operator of each, per row and as a reduction", () => {
+  const types = file<TypesFile>("types.json");
+  const section = under("Expressions");
+  assert.ok(section.includes(`Types: ${types.types.join(" ")}.`));
+  const split = section.indexOf("On a reduction:");
+  for (const [part, table] of [[section.slice(0, split), types.operators.row], [section.slice(split), types.operators.agg]] as const) {
+    const offered = (type: string): string[] =>
+      part.filter((l) => l.startsWith("every type: ") || l.slice(0, l.indexOf(": ")).split(", ").includes(type)).flatMap((l) => l.slice(l.indexOf(": ") + 2).split(" ")).filter((name) => name !== "nothing" && name !== "more");
+    for (const [type, operators] of Object.entries(table)) assert.deepEqual(offered(type).sort(), [...operators].sort(), type);
+  }
+});
+
+test("§14: rules.json is what LAWS.md generates, and a change to either side is a disagreement", () => {
+  const rules = file<RulesFile>("rules.json");
+  const generated = rulesTable(lawsText);
+  assert.deepEqual(rulesProblems(rules, generated), []);
+  const edited = { ...rules, rules: rules.rules.map((row) => (row.id === "S5" ? { ...row, rule: "NULL is never a group key." } : row)) };
+  assert.match(rulesProblems(edited, generated).join("\n"), /rules\.json: S5 is .*NULL is never a group key.*and LAWS\.md gives .*NULL is a group key/);
+  assert.match(rulesProblems({ ...rules, laws: rules.laws.slice(1) }, generated).join("\n"), /L1 is missing, and LAWS\.md gives/);
+  // The other direction: LAWS.md moves and the file stays.
+  assert.match(rulesProblems(rules, rulesTable(lawsText.replace("| L3 | plans `p` |", "| L3 | plans `q` |"))).join("\n"), /L3 is .*plans `p`.*and LAWS\.md gives .*plans `q`/);
+  assert.match(rulesProblems(rules, rulesTable(`${lawsText}\n| S27 | A new rule. | \`semantics/S27\` | M2 |`)).join("\n"), /S27 is missing, and LAWS\.md gives/);
+});
+
+test("§14: guide() is generated from the data: a change to any data file is a change to the guide", async () => {
+  // A copy of the module and of what it reads, inside the repository.
+  // One directory per edit: a module graph is loaded once per URL, JSON included.
+  const scratch = new URL(`.scratch/guide-${process.pid}/`, root);
+  const generated = async (edit?: { name: string; from: string; to: string }): Promise<string> => {
+    const copy = new URL(`${edit?.name ?? "as-is"}/`, scratch);
+    mkdirSync(new URL("src/", copy), { recursive: true });
+    cpSync(new URL("src/guide.ts", root), new URL("src/guide.ts", copy));
+    cpSync(new URL("spec/data/", root), new URL("spec/data/", copy), { recursive: true });
+    if (edit) {
+      const path = new URL(`spec/data/${edit.name}`, copy);
+      const was = readFileSync(path, "utf8");
+      assert.ok(was.includes(edit.from), `${edit.name} no longer holds ${edit.from}`);
+      writeFileSync(path, was.replace(edit.from, edit.to));
+    }
+    const module = (await import(new URL("src/guide.ts", copy).href)) as { guide(): string };
+    return module.guide();
+  };
+  try {
+    assert.equal(await generated(), text, "the copy says what the original says");
+    const edits = [
+      { name: "verbs.json", from: '"name": "distinct"', to: '"name": "unique"', gone: "distinct: same; order none.", there: "unique: same; order none." },
+      { name: "errors.json", from: "Use one of the values the column's type lists.", to: "Pick a listed value.", gone: "Fix: Use one of the values the column's type lists.", there: "E-VALUE. A literal or a bound parameter outside a closed domain (S25). Fix: Pick a listed value." },
+      { name: "rules.json", from: "NULL is a group key and forms a group", to: "NULL is a group key", gone: "S5. NULL is a group key and forms a group", there: "S5. NULL is a group key, unless" },
+      { name: "types.json", from: '"uuid": ["as", ', to: '"uuid": ["as", "between", ', gone: "uuid, ip, opaque: nothing more", there: "uuid: between" },
+    ];
+    for (const edit of edits) {
+      const changed = await generated(edit);
+      assert.ok(text.includes(edit.gone) && !changed.includes(edit.gone), `${edit.name}: the guide still says "${edit.gone}"`);
+      assert.ok(changed.includes(edit.there) && !text.includes(edit.there), `${edit.name}: the guide does not say "${edit.there}"`);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("§3.2: guide() is a function of the data alone: the same text on every call, and no reference left open", () => {
+  assert.equal(guide(), text);
+  assert.ok(text.startsWith("# chdf guide\n") && text.endsWith("\n"));
+  assert.ok(!/undefined|\[object|[:;] null\b/.test(text), "a missing cell was rendered");
+  // Every law, rule and code a line mentions is one the guide itself explains.
+  for (const id of new Set(text.match(/(?<![\w/])[LS]\d{1,2}\b(?!-)/g))) assert.ok(lines.some((l) => l.startsWith(`${id}. `)), `${id} is mentioned and not explained`);
+  for (const code of new Set(text.match(/\b[EA]-[A-Z][A-Z-]*[A-Z]\b/g))) assert.ok(lines.some((l) => l.startsWith(`${code}. `)), `${code} is mentioned and not explained`);
+});
+
+test("O-19: the guide's size is what was measured, within a tenth", async () => {
+  const size = await guideSize();
+  const near = (actual: number, measured: number, what: string): void =>
+    assert.ok(Math.abs(actual - measured) <= measured * TOLERANCE, `${what} is ${actual}, and ${measured} was measured: measure again with \`npm run guide -- --size\``);
+  near(size.chars, MEASURED.chars, "the guide's length in characters");
+  near(size.gzip, MEASURED.gzip, "the guide's size in gzip bytes");
+  near(size.core - size.coreWithoutGuide, MEASURED.costInCore, "what guide() adds to the core entry point, in gzip bytes");
+  assert.equal(size.tokens, Math.round(size.chars / 4));
+  // An importer that leaves guide() out does not carry its data.
+  assert.ok(size.coreWithoutGuide < size.core - MEASURED.costInCore * (1 - TOLERANCE));
+});

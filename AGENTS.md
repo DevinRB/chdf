@@ -5,7 +5,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 ## The loop
 
 1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). Take the first row of "Ready to pick up" unless the owner said otherwise. Add the `doing` label.
-2. **Read.** The issue's "Done when" list is the acceptance. The sections of `spec/spec.md` it names are the meaning. `spec/contracts.ts` is the shape. `LAWS.md` is what must stay true.
+2. **Read.** The issue's "Done when" list is the acceptance. The sections of `spec/spec.md` it names are the meaning. `spec/contracts.ts` is the shape. `LAWS.md` is what must stay true. `npm run guide` is the DSL itself in one reading: read it before writing a chain or a test of one.
 3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers and the evidence it gives: `L8 [property]: …`, `S3, S11 [fixture]: …`. The `laws` gate reads those names.
 4. **Use it.** If you built a capability, a question in `dogfood/queries.ts` must use it: one that was waiting climbs on its own, or you add one. Whatever was awkward becomes a `kind:friction` issue now, not later.
 5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff.
@@ -53,5 +53,6 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `npm test` | The tests alone |
 | `npm run golden` | Re-pin `dogfood/golden/` and `spec/rejections.txt` after an intended change |
 | `npm run status` | The dogfood report on the fixture. `-- --live` uses this repository's data (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`) |
-| `node tools/data.ts --write` | Regenerate `spec/data/types.json` and `reductions.json` after the contracts change |
+| `npm run guide` | What `guide()` returns: every verb, operator, law, rule and code, generated from `spec/data/`. `-- --size` measures it |
+| `node tools/data.ts --write` | Regenerate `spec/data/types.json` and `reductions.json` after the contracts change, and `rules.json` after `LAWS.md` does |
 | `npm run surface` | Every member the contracts specify, and whether it is built |

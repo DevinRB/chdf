@@ -5,11 +5,12 @@
 //   verbs.json       transcribed from spec §5.2 and §8.1: one row per verb
 //   reductions.json  the cells of spec §5.3, generated from the contracts; none established yet
 //   types.json       the operator and promotion table of spec §6.1, generated from the contracts
+//   rules.json       the statements of L1–L15 and S1–S26, generated from LAWS.md, for the guide (§3.2)
 //
 // The checks are functions of text, so a test can hand them a disagreement.
 //
 // usage: node tools/data.ts            the checks alone
-//        node tools/data.ts --write    regenerate reductions.json (keeping established cells) and types.json
+//        node tools/data.ts --write    regenerate reductions.json (keeping established cells), types.json and rules.json
 
 import { readFileSync, writeFileSync } from "node:fs";
 import ts from "ts-floor";
@@ -298,6 +299,40 @@ export function typesProblems(file: unknown, generated: TypesFile): string[] {
   return [`types.json: ${where(file, generated, "")}. It is generated: node tools/data.ts --write`];
 }
 
+// ---- rules.json (LAWS.md) ---------------------------------------------------
+
+export interface RulesFile {
+  readonly source: string;
+  /** L1–L15: "for all `forAll`, it holds that `holds`". */
+  readonly laws: readonly { readonly id: string; readonly forAll: string; readonly holds: string }[];
+  /** S1–S26, as LAWS.md states them. */
+  readonly rules: readonly { readonly id: string; readonly rule: string }[];
+}
+
+/** The statement of every row of LAWS.md, without its evidence, check and due date. */
+export function rulesTable(laws: string): RulesFile {
+  const table: { source: string; laws: RulesFile["laws"][number][]; rules: RulesFile["rules"][number][] } = { source: "LAWS.md, by tools/data.ts", laws: [], rules: [] };
+  for (const line of laws.split("\n")) {
+    if (!/^\| [LS]\d+ \|/.test(line)) continue;
+    // The cells as tools/laws.ts splits them: a law row has six and a rule row four.
+    const [id = "", first = "", second = ""] = line.replace(/^\|\s*/, "").replace(/\s*\|\s*$/, "").split(/\s+\|\s+/);
+    if (id.startsWith("L")) table.laws.push({ id, forAll: first, holds: second });
+    else table.rules.push({ id, rule: first });
+  }
+  return table;
+}
+
+/** The file is what LAWS.md generates. */
+export function rulesProblems(file: unknown, generated: RulesFile): string[] {
+  if (same(file, generated)) return [];
+  const was = file as Partial<RulesFile>;
+  const rows = (table: Partial<RulesFile>): Map<string, string> => new Map([...(table.laws ?? []), ...(table.rules ?? [])].map((row) => [row.id, JSON.stringify(row)]));
+  const [inFile, inLaws] = [rows(was), rows(generated)];
+  const id = [...new Set([...inFile.keys(), ...inLaws.keys()])].find((key) => inFile.get(key) !== inLaws.get(key));
+  const what = id ? `${id} is ${inFile.get(id) ?? "missing"}, and LAWS.md gives ${inLaws.get(id) ?? "no such row"}` : "its rows are not in the order of LAWS.md, or its source differs";
+  return [`rules.json: ${what}. It is generated: node tools/data.ts --write`];
+}
+
 // ---- All of it --------------------------------------------------------------
 
 /** Every disagreement between the files under spec/data/ and what they mirror. */
@@ -310,6 +345,7 @@ export function dataProblems(): string[] {
     ...verbsProblems(spec, file("verbs.json") as VerbsFile),
     ...reductionsProblems(spec, contracts, file("reductions.json") as ReductionsFile),
     ...typesProblems(file("types.json"), typesTable()),
+    ...rulesProblems(file("rules.json"), rulesTable(read("LAWS.md"))),
   ];
 }
 
@@ -327,6 +363,7 @@ if (import.meta.main) {
     const reductions = { source: "spec/contracts.ts (Kernel, ReductionCell), by tools/data.ts", version: "0", servers: was.servers, cells: was.cells, unknown: reductionCells(contracts).filter((cell) => !established.has(id(cell))) };
     writeFileSync(new URL("spec/data/reductions.json", root), `${render(reductions)}\n`);
     writeFileSync(new URL("spec/data/types.json", root), `${render(typesTable())}\n`);
+    writeFileSync(new URL("spec/data/rules.json", root), `${render(rulesTable(read("LAWS.md")))}\n`);
   }
   const problems = dataProblems();
   console.log(problems.length ? problems.join("\n") : "data: the files under spec/data/ agree with the spec and the contracts");
