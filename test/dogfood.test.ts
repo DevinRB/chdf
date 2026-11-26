@@ -9,9 +9,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { coverage } from "../dogfood/coverage.ts";
-import { needs, workflowOf } from "../dogfood/export.ts";
-import { fixture } from "../dogfood/fixture.ts";
-import { questions } from "../dogfood/queries.ts";
+import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
+import { fixture, NOW } from "../dogfood/fixture.ts";
+import { daysBefore, questions } from "../dogfood/queries.ts";
 import { ask, golden, load, render } from "../dogfood/report.ts";
 
 const dir = new URL("../dogfood/golden/", import.meta.url).pathname;
@@ -29,7 +29,7 @@ function pinned(name: string, actual: string): void {
 }
 
 const engine = load(fixture);
-const answers = questions.map((question) => ask(question, engine));
+const answers = questions.map((question) => ask(question, engine, NOW));
 
 for (const answer of answers) {
   test(`question ${answer.id}: ${answer.asks}`, () => {
@@ -53,7 +53,7 @@ test("the built surface: everything the contracts specify exists at run time", (
 
 test("the report renders from the answers", () => {
   const text = render(answers, coverage(), "Fixture.");
-  assert.match(text, /\| M0 \| 2 \| 1 \| 3 \| 0 \| 6 \|/);
+  assert.match(text, /\| milestone \| done \| doing \| ready \| blocked \| dropped \| total \|\n[^\n]*\n\| M0 \| 3 \| 2 \| 4 \| 0 \| 1 \| 10 \|/);
   assert.match(text, /questions answer/);
   assert.match(text, /### Laws and rules checked at their recorded evidence[^\n]*\n\n\| due \| checked \| laws \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M2 \| 0 \| 1 \|/);
 });
@@ -64,6 +64,13 @@ test("export: status comes from state, the doing label and open needs", () => {
   assert.equal(status[3], "doing", "the doing label wins over readiness");
   assert.equal(status[4], "ready", "its only need is closed");
   assert.equal(status[7], "blocked", "it needs two open issues");
+  assert.equal(status[18], "dropped", "closed as not planned is dropped, not done");
+  assert.equal(status[19], "ready", "its only need was dropped, and a dropped issue blocks nothing");
+  assert.equal(status[20], "done");
+  assert.equal(status[21], "blocked", "GitHub's blocked-by relation is a need");
+  const blockedBy = Object.fromEntries((fixture.issues as { number: number; blocked_by: number }[]).map((i) => [i.number, i.blocked_by]));
+  assert.equal(blockedBy[21], 1, "of the two issues the relation names, one is open");
+  assert.equal(blockedBy[7], 2, "an issue named by the body and by the relation counts once");
   assert.equal(status[12], undefined, "a pull request is not an issue");
   assert.equal(status[16], undefined, "the status issue is the report, not work");
   assert.deepEqual(needs("Some text.\n\nNeeds: #3, #14 and #5\n"), [3, 14, 5]);
@@ -78,4 +85,148 @@ test("export: a run is grouped by its workflow, not by a name that carries a run
   assert.equal(workflowOf({ name: "npm_and_yarn in /. - Update #1731286604", path: "dynamic/dependabot/dependabot-updates" }), "dependabot-updates");
   const workflows = new Set((fixture.runs as { workflow: string }[]).map((run) => run.workflow));
   assert.deepEqual([...workflows].sort(), ["ci", "dependabot-updates", "dogfood"]);
+});
+
+const row = (id: string, number: string): Record<string, string | null> | undefined => answers.find((a) => a.id === id)?.rows?.find((r) => r["number"] === number);
+
+test("the report writes an issue or a pull request number as #n, so the host links it", () => {
+  const text = render(answers, coverage(), "Fixture.");
+  assert.match(text, /### Ready to pick up\n\n\| number \|[^\n]*\n[^\n]*\n\| #4 \| E2: Codecs \|/);
+  assert.match(text, /\| #3 \| E1: Namespaces and completion \| M0 \| ada \| #14 \| 0 \|/, "the closing pull request is a reference too");
+  assert.match(text, /\| #17 \| E3: The type table \| M0 \| grace \|  \| 1 \|/, "no pull request is an empty cell, not #");
+  assert.doesNotMatch(text, /\| #\d+ \| #?\d+ \| \d+ \| #/, "counts are not references");
+});
+
+test("question doing: a claim shows its holder, its pull request, and whether it is stale", () => {
+  assert.deepEqual({ ...row("doing", "3") }, { number: "3", title: "E1: Namespaces and completion", milestone: "M0", assignee: "ada", pull: "14", stale: "0" }, "its pull request moved yesterday, so the claim is fresh");
+  assert.deepEqual({ ...row("doing", "17") }, { number: "17", title: "E3: The type table", milestone: "M0", assignee: "grace", pull: null, stale: "1" }, "four days with no activity");
+  // Stale is measured from the instant the question is given, not from a clock.
+  const earlier = ask(questions.find((q) => q.id === "doing")!, engine, "2026-11-23T12:00:00Z");
+  assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["0", "0"], "two days after the last activity nothing is stale");
+  assert.equal(daysBefore("2026-11-25T12:00:00Z", 3), "2026-11-22T12:00:00Z");
+});
+
+test("question open-pulls: every open pull request, its age and what CI says", () => {
+  const rows = answers.find((a) => a.id === "open-pulls")?.rows ?? [];
+  assert.deepEqual(rows.map((r) => [r["number"], r["closes"], r["hours_open"], r["ci"]]), [["14", "3", "26", "pending"], ["22", null, "50", "failing"], ["23", "4", "4", "passing"]]);
+});
+
+test("question closed: what closed in the last seven days, done or dropped", () => {
+  const rows = answers.find((a) => a.id === "closed")?.rows ?? [];
+  assert.deepEqual(rows.map((r) => [r["number"], r["status"], r["pull"]]), [["10", "done", null], ["18", "dropped", null], ["2", "done", "13"], ["1", "done", "12"]]);
+  assert.equal(row("closed", "20"), undefined, "closed eleven days before the fixture's instant");
+});
+
+test("questions plan and friction: a dropped issue is not counted as done or fixed", () => {
+  const m0 = answers.find((a) => a.id === "plan")?.rows?.find((r) => r["milestone"] === "M0");
+  assert.deepEqual([m0?.["done"], m0?.["dropped"], m0?.["total"]], ["3", "1", "10"]);
+  assert.deepEqual(answers.find((a) => a.id === "friction")?.rows, [{ found: "3", fixed: "1", dropped: "1", open: "1" }], "#24 was closed as not planned: found, and not fixed");
+});
+
+test("export: a pull request closes what its body says, in GitHub's words", () => {
+  assert.deepEqual(closes("Closes #67"), [67]);
+  assert.deepEqual(closes("This fixes #3 and resolves: #5.\n\nCLOSED #8"), [3, 5, 8]);
+  assert.deepEqual(closes("See #4. Related to #9. Encloses #2? No: disclosed #2"), [], "a mention is not a closure, nor is a word that ends in one");
+  assert.deepEqual(closes("Closes other/repo#4"), [], "another repository's issue is not ours");
+  assert.deepEqual(closes(null), []);
+});
+
+test("export: what CI says is the last run of each workflow on the head commit", () => {
+  const run = (id: number, name: string, conclusion: string | null, created_at: string, head_sha = "abc") => ({ id, name, event: "pull_request", conclusion, status: conclusion ? "completed" : "in_progress", created_at, updated_at: created_at, head_sha });
+  assert.equal(ciOf("abc", []), "none");
+  assert.equal(ciOf(undefined, [run(1, "ci", "success", "2026-11-24T10:00:00Z")]), "none");
+  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z", "other")]), "none", "a run on another commit says nothing");
+  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z")]), "passing");
+  assert.equal(ciOf("abc", [run(1, "ci", "failure", "2026-11-24T10:00:00Z"), run(2, "ci", "success", "2026-11-24T11:00:00Z")]), "passing", "a later run of the same workflow replaces the earlier");
+  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z"), run(2, "ci", null, "2026-11-24T11:00:00Z")]), "pending");
+  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z"), run(2, "lint", "failure", "2026-11-24T09:00:00Z"), run(3, "docs", null, "2026-11-24T11:00:00Z")]), "failing", "one failed workflow is enough");
+  assert.equal(ciOf("abc", [run(1, "ci", "timed_out", "2026-11-24T10:00:00Z")]), "failing");
+  assert.equal(ciOf("abc", [run(1, "ci", "cancelled", "2026-11-24T10:00:00Z"), run(2, "lint", "skipped", "2026-11-24T10:00:00Z")]), "none");
+});
+
+// The shapes below are cut down from what the REST API returns for an issue, a pull request, a
+// workflow run and an item of issues/{n}/dependencies/blocked_by. They were written from the
+// documented schemas, not recorded from a live call.
+test("export: the claim, the closing pull request and the last activity come from the API's own fields", () => {
+  const repository_url = "https://api.github.com/repos/o/r";
+  const issue = (number: number, more: object = {}) => ({ number, title: `issue ${number}`, state: "open", state_reason: null, body: null, repository_url, created_at: "2026-11-20T12:00:00Z", updated_at: "2026-11-21T12:00:00Z", closed_at: null, labels: [{ id: 1, name: "doing" }], assignee: null, assignees: [], milestone: null, ...more });
+  const pull = (number: number, body: string, more: object = {}) => ({ number, title: `pull ${number}`, state: "open", body, created_at: "2026-11-22T12:00:00Z", updated_at: "2026-11-24T12:00:00Z", merged_at: null, closed_at: null, head: { sha: `sha${number}`, ref: "b" }, ...more });
+  const rows = shape(
+    {
+      issues: [
+        issue(1, { assignee: { login: "ada", id: 7 }, assignees: [{ login: "ada", id: 7 }, { login: "bob", id: 8 }] }),
+        issue(2, { assignees: [{ login: "bob", id: 8 }] }),
+        issue(3),
+        issue(4, { state: "closed", state_reason: "completed", closed_at: "2026-11-23T12:00:00Z" }),
+        issue(5, { state: "closed", state_reason: "duplicate", closed_at: "2026-11-23T12:00:00Z" }),
+        issue(6, { state: "closed", state_reason: null, closed_at: "2026-11-23T12:00:00Z" }),
+      ],
+      pulls: [
+        pull(10, "Closes #1"),
+        pull(11, "Closes #1", { updated_at: "2026-11-25T08:00:00Z" }),
+        pull(12, "Fixes #2", { state: "closed", closed_at: "2026-11-23T12:00:00Z" }),
+        pull(13, "Fixes #4", { state: "closed", merged_at: "2026-11-23T10:00:00Z", closed_at: "2026-11-23T10:00:00Z" }),
+        pull(14, "Fixes #4 again", { state: "closed", merged_at: "2026-11-23T11:00:00Z", closed_at: "2026-11-23T11:00:00Z" }),
+      ],
+      runs: [{ id: 1, name: "ci", path: ".github/workflows/ci.yml", event: "pull_request", status: "completed", conclusion: "success", head_sha: "sha11", created_at: "2026-11-25T08:00:00Z", run_started_at: "2026-11-25T08:00:00Z", updated_at: "2026-11-25T08:01:00Z" }],
+    },
+    Date.parse("2026-11-25T12:00:00Z") / 1000,
+  );
+  const issues = Object.fromEntries((rows.issues as { number: number; assignee: string; pull: number | null; active_at: number; status: string }[]).map((i) => [i.number, i]));
+  const at = (iso: string): number => Date.parse(iso) / 1000;
+  assert.deepEqual([issues[1]!.assignee, issues[2]!.assignee, issues[3]!.assignee], ["ada", "bob", ""]);
+  assert.equal(issues[1]!.pull, 11, "of two open pull requests, the newer");
+  assert.equal(issues[1]!.active_at, at("2026-11-25T08:00:00Z"), "activity on the open pull request is activity on the claim");
+  assert.equal(issues[2]!.pull, null, "a pull request closed without merging closes nothing");
+  assert.equal(issues[2]!.active_at, at("2026-11-21T12:00:00Z"));
+  assert.equal(issues[4]!.pull, 14, "of two merged pull requests, the last merged");
+  assert.deepEqual([issues[4]!.status, issues[5]!.status, issues[6]!.status], ["done", "dropped", "done"], "a duplicate was dropped; a closure with no reason is done");
+  const pulls = Object.fromEntries((rows.pulls as { number: number; closes: number | null; ci: string; state: string }[]).map((p) => [p.number, p]));
+  assert.deepEqual([pulls[11]!.closes, pulls[11]!.ci, pulls[10]!.ci, pulls[12]!.state], [1, "passing", "none", "closed"]);
+});
+
+test("export: the blocked-by relation is a need, whichever repository the blocker is in", () => {
+  const repository_url = "https://api.github.com/repos/o/r";
+  const issue = (number: number, more: object = {}) => ({ number, title: `issue ${number}`, state: "open", body: "", repository_url, created_at: "2026-11-20T12:00:00Z", labels: [], ...more });
+  const blocker = (number: number, state: string, url = repository_url) => ({ id: number, number, state, state_reason: state === "open" ? null : "completed", repository_url: url, title: "b" });
+  const rows = shape(
+    {
+      issues: [issue(1), issue(2, { state: "closed", state_reason: "not_planned" }), issue(3, { body: "Needs: #1, #2" }), issue(4), issue(5), issue(6, { labels: ["doing"] })],
+      pulls: [],
+      runs: [],
+      blockedBy: {
+        3: [blocker(1, "open"), blocker(2, "closed")],
+        4: [blocker(1, "open", "https://api.github.com/repos/o/elsewhere"), blocker(1, "open")],
+        5: [blocker(2, "closed"), blocker(9, "closed", "https://api.github.com/repos/o/elsewhere")],
+        6: [blocker(1, "open")],
+      },
+    },
+    0,
+  );
+  const issues = Object.fromEntries((rows.issues as { number: number; status: string; blocked_by: number }[]).map((i) => [i.number, [i.status, i.blocked_by]]));
+  assert.deepEqual(issues[3], ["blocked", 1], "#1 is named twice and counts once; #2 was dropped and blocks nothing");
+  assert.deepEqual(issues[4], ["blocked", 2], "#1 here and #1 in another repository are two issues");
+  assert.deepEqual(issues[5], ["ready", 0], "closed blockers block nothing");
+  assert.deepEqual(issues[6], ["doing", 1], "the doing label still wins");
+});
+
+test("export: the blocked-by relation is asked only where it can exist, and its absence is not an error", async () => {
+  const issue = (number: number, more: object = {}) => ({ number, title: "t", state: "open", created_at: "2026-11-20T12:00:00Z", labels: [], ...more });
+  const summary = (blocked_by: number, total_blocked_by: number) => ({ issue_dependencies_summary: { blocked_by, blocking: 0, total_blocked_by, total_blocking: 0 } });
+  const listed = [issue(1, summary(0, 0)), issue(2, summary(1, 2)), issue(3, summary(0, 1)), issue(4), issue(5, { ...summary(1, 1), state: "closed" }), issue(6, { ...summary(1, 1), pull_request: {} })];
+  assert.deepEqual(withBlockers(listed, 60), [2, 3, 4], "an issue that says it has none is not asked; one that does not say is");
+  assert.deepEqual(withBlockers(listed, 2), [2, 3], "the bound holds");
+
+  const asked: string[] = [];
+  const api = (status: number | unknown[]) => async (path: string) => {
+    asked.push(path);
+    if (typeof status === "number") throw new GitHubError(status, path);
+    return status;
+  };
+  assert.deepEqual(await blockersOf(7, api([{ number: 1, state: "open" }])), [{ number: 1, state: "open" }]);
+  assert.deepEqual(asked, ["issues/7/dependencies/blocked_by?per_page=100"]);
+  assert.deepEqual(await blockersOf(7, api(404)), [], "no such relation on this host");
+  assert.deepEqual(await blockersOf(7, api(410)), []);
+  await assert.rejects(blockersOf(7, api(403)), /GitHub 403/, "a refusal is not silence");
+  await assert.rejects(blockersOf(7, api(500)), /GitHub 500/);
 });

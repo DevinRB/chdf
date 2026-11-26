@@ -16,7 +16,7 @@ import { readLaws, runTests, suite } from "../tools/laws.ts";
 import { coverage, type Coverage } from "./coverage.ts";
 import { Engine, type Row } from "./engine.ts";
 import { fetchRows, lawRows, type Rows } from "./export.ts";
-import { fixture } from "./fixture.ts";
+import { fixture, NOW } from "./fixture.ts";
 import { questions, type Question } from "./queries.ts";
 import { DATABASE, ddl, type TableName } from "./schema.ts";
 
@@ -43,12 +43,13 @@ export function load(rows: Rows): Engine {
   return engine;
 }
 
-export function ask(question: Question, engine: Engine): Answer {
+/** `now` is the instant "stale" and "the last seven days" are measured from: the fixture's, or the time of a live run. */
+export function ask(question: Question, engine: Engine, now: string): Answer {
   const { id, asks } = question;
   let frame;
   let compiled;
   try {
-    frame = question.frame();
+    frame = question.frame(now);
     compiled = frame.sql();
   } catch (error) {
     if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
@@ -66,11 +67,14 @@ export function ask(question: Question, engine: Engine): Answer {
 
 const cell = (value: string | null): string => (value === null ? "" : value.replace(/\|/g, "\\|"));
 
+/** The columns that hold an issue or a pull request number. Written `#n`, the host links them. */
+const REFERENCES = new Set(["number", "pull", "closes"]);
+
 export function table(rows: readonly Row[], empty = "_Nothing._"): string {
   const first = rows[0];
   if (!first) return empty;
   const names = Object.keys(first);
-  return [`| ${names.join(" | ")} |`, `| ${names.map(() => "---").join(" | ")} |`, ...rows.map((row) => `| ${names.map((name) => cell(row[name] ?? null)).join(" | ")} |`)].join("\n");
+  return [`| ${names.join(" | ")} |`, `| ${names.map(() => "---").join(" | ")} |`, ...rows.map((row) => `| ${names.map((name) => (REFERENCES.has(name) && row[name] ? `#${row[name]}` : cell(row[name] ?? null))).join(" | ")} |`)].join("\n");
 }
 
 const RUNG = { 1: "written", 2: "compiles", 3: "answers" } as const;
@@ -107,9 +111,11 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     section("plan", "Milestones", "_No milestones yet._"),
     section("next", "Ready to pick up", "_Nothing is ready: everything open is blocked or in flight._"),
     section("doing", "In flight", "_Nothing is in flight._"),
+    section("open-pulls", "Open pull requests", "_No pull request is open._"),
     section("owner", "Waiting on the owner", "_Nothing needs the owner._"),
     section("triage", "Open and not in the plan", "_Everything open has a milestone._"),
     section("kinds", "Open work by kind"),
+    section("closed", "Closed in the last seven days", "_Nothing closed in the last seven days._"),
     "## The process",
     "",
     section("ci", "CI", "_No completed runs yet._"),
@@ -162,12 +168,14 @@ if (import.meta.main) {
   const token = process.env["GITHUB_TOKEN"];
   if (live && (!repository || !token)) throw new Error("--live needs GITHUB_REPOSITORY (owner/name) and GITHUB_TOKEN.");
   // Live, the laws are LAWS.md against a test run of this checkout, as in the `laws` gate.
-  const rows: Rows = live ? { ...(await fetchRows(repository!, token!)), laws: lawRows(suite(readLaws(), runTests()).verdicts) } : fixture;
+  // The only clock in the report: a live run is measured from when it ran, the fixture from its own instant.
+  const now = live ? new Date().toISOString().replace(/\.\d+Z$/, "Z") : NOW;
+  const rows: Rows = live ? { ...(await fetchRows(repository!, token!, Math.floor(Date.parse(now) / 1000))), laws: lawRows(suite(readLaws(), runTests()).verdicts) } : fixture;
   const engine = load(rows);
-  const answers = questions.map((question) => ask(question, engine));
+  const answers = questions.map((question) => ask(question, engine, now));
   const commit = process.env["GITHUB_SHA"]?.slice(0, 7);
   const source = live
-    ? `Updated ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC${commit ? ` at \`${commit}\`` : ""}, on ClickHouse ${engine.version()}.`
+    ? `Updated ${now.slice(0, 16).replace("T", " ")} UTC${commit ? ` at \`${commit}\`` : ""}, on ClickHouse ${engine.version()}.`
     : "This run used the fixture, not live data.";
   const body = render(answers, coverage(), source);
   console.log(body);

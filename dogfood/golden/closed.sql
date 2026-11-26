@@ -1,0 +1,12 @@
+-- closed: What closed in the last seven days?
+-- rung 3, answers
+SELECT _chdf_1.`number` AS `number`, _chdf_1.`title` AS `title`, _chdf_1.`status` AS `status`, _chdf_1.`pull` AS `pull`, _chdf_1.`closed_at` AS `closed_at` FROM (SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`status` AS `status`, _chdf_0.`pull` AS `pull`, _chdf_0.`closed_at` AS `closed_at` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND ((_chdf_0.`closed_at` >= {_chdf_p1:DateTime('UTC')}) AND (_chdf_0.`closed_at` < {_chdf_p2:DateTime('UTC')}))) AS _chdf_1 ORDER BY _chdf_1.`closed_at` DESC NULLS LAST, _chdf_1.`number` ASC NULLS LAST
+-- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "closed"
+-- _chdf_p1 DateTime('UTC') = "1795003200"
+-- _chdf_p2 DateTime('UTC') = "1795608000"
+-- on the fixture:
+--   number	title	status	pull	closed_at
+--   10	Staging emits more stages than it needs	done	\N	2026-11-24 12:00:00
+--   18	E9: Arrow in the browser	dropped	\N	2026-11-23 12:00:00
+--   2	B3: Conformance harness	done	13	2026-11-22 12:00:00
+--   1	B1: Repository, CI and protected paths	done	12	2026-11-21 12:00:00

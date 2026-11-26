@@ -4,6 +4,9 @@
 // the build does not have yet. Those still have to type-check here, which is
 // rung 1 of the ladder in dogfood/README.md. A question climbs on its own as the
 // tool grows: nobody edits this file to promote it.
+//
+// A question that measures from "now" is given the instant. Nothing here reads
+// a clock, so the fixture pins the answer and the live report passes the time.
 
 import { count, type CompiledQuery } from "../src/index.ts";
 import { issues, laws, pulls, runs } from "./schema.ts";
@@ -16,8 +19,22 @@ export interface Compilable {
 export interface Question {
   readonly id: string;
   readonly asks: string;
-  readonly frame: () => Compilable;
+  /** `now` is an instant with a zone designator, such as `2026-11-25T12:00:00Z` (S15). */
+  readonly frame: (now: string) => Compilable;
 }
+
+/** A claim with no activity for this long is stale. */
+export const STALE_DAYS = 3;
+/** How far back "what closed" looks. */
+export const CLOSED_DAYS = 7;
+
+/**
+ * The instant `days` before `now`. This is arithmetic on a value the caller
+ * gave, in host code, because `param("now", t.DateTime("UTC")).minus("3d")` is
+ * specified and not built. That is friction, and when `minus` is built this
+ * function goes.
+ */
+export const daysBefore = (now: string, days: number): string => new Date(Date.parse(now) - days * 86_400_000).toISOString().replace(/\.\d+Z$/, "Z");
 
 export const questions: readonly Question[] = [
   {
@@ -32,6 +49,7 @@ export const questions: readonly Question[] = [
           doing: count().where(r.status.is.doing),
           ready: count().where(r.status.is.ready),
           blocked: count().where(r.status.is.blocked),
+          dropped: count().where(r.status.is.dropped),
           total: count(),
         }))
         .sortBy("milestone"),
@@ -66,8 +84,27 @@ export const questions: readonly Question[] = [
   },
   {
     id: "doing",
-    asks: "What is in flight?",
-    frame: () => issues.filter((r) => r.status.is.doing).select("number", "title", "milestone").sortBy("number"),
+    asks: "What is in flight, who holds it, and has the claim gone stale?",
+    frame: (now) =>
+      issues
+        .filter((r) => r.status.is.doing)
+        .assign((r) => ({ stale: r.active_at.lt(daysBefore(now, STALE_DAYS)) }))
+        .select("number", "title", "milestone", "assignee", "pull", "stale")
+        .sortBy("number"),
+  },
+  {
+    id: "open-pulls",
+    asks: "Which pull requests are open, for how long, and what does CI say?",
+    frame: () => pulls.filter((r) => r.state.is.open).select("number", "title", "closes", "hours_open", "ci").sortBy("number"),
+  },
+  {
+    id: "closed",
+    asks: "What closed in the last seven days?",
+    frame: (now) =>
+      issues
+        .filter((r) => [r.state.is.closed, r.closed_at.inRange(daysBefore(now, CLOSED_DAYS), now)])
+        .select("number", "title", "status", "pull", "closed_at")
+        .sortBy({ by: "closed_at", dir: "desc" }, "number"),
   },
   {
     id: "kinds",
@@ -80,7 +117,12 @@ export const questions: readonly Question[] = [
     frame: () =>
       issues
         .filter((r) => r.kind.is.friction)
-        .agg((r) => ({ found: count(), fixed: count().where(r.state.is.closed), open: count().where(r.state.is.open) })),
+        .agg((r) => ({
+          found: count(),
+          fixed: count().where(r.status.is.done),
+          dropped: count().where(r.status.is.dropped),
+          open: count().where(r.state.is.open),
+        })),
   },
   {
     id: "ci",

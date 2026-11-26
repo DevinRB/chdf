@@ -15,12 +15,22 @@ export const spec = {
     /** From the `kind:*` label. */
     kind: t.LowCardinality(t.Hint("package", "experiment", "decision", "friction", "bug")),
     milestone: t.LowCardinality(t.String),
-    /** Derived on export: closed is done; open with an open `Needs:` is blocked; the `doing` label is doing; else ready. */
-    status: t.Enum("ready", "doing", "blocked", "done"),
+    /**
+     * Derived on export: closed is done, or dropped when it was closed as not planned or as a duplicate;
+     * the `doing` label is doing; open with an open need is blocked; else ready.
+     */
+    status: t.Enum("ready", "doing", "blocked", "done", "dropped"),
+    /** How many open issues it needs: the `Needs:` line of its body and GitHub's "blocked by" relation, each issue once. */
     blocked_by: t.UInt16,
+    /** Who holds the claim: the first assignee, or "" when nobody is assigned. */
+    assignee: t.LowCardinality(t.String),
+    /** The pull request that says it closes this: an open one if there is one, else the last merged. */
+    pull: t.Nullable(t.UInt32),
     /** The `owner` label: a choice or an account only the repository owner has. */
     owner: t.Bool,
     created_at: utc,
+    /** The last activity on the issue, or on the open pull request that closes it. */
+    active_at: utc,
     closed_at: t.Nullable(utc),
   },
   pulls: {
@@ -30,6 +40,10 @@ export const spec = {
     created_at: utc,
     merged_at: t.Nullable(utc),
     hours_open: t.Float64,
+    /** The first issue its body says it closes (`Closes #n`). */
+    closes: t.Nullable(t.UInt32),
+    /** The workflow runs on its head commit: any failed, else any unfinished, else any passed. */
+    ci: t.Enum("passing", "failing", "pending", "none"),
   },
   runs: {
     id: t.UInt64,

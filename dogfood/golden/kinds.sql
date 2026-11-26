@@ -4,7 +4,7 @@ SELECT _chdf_2.`value` AS `value`, _chdf_2.`count` AS `count` FROM (SELECT _chdf
 -- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"
 -- on the fixture:
 --   value	count
---   experiment	3
---   package	3
+--   experiment	5
+--   package	4
 --   decision	1
 --   friction	1

@@ -14,7 +14,7 @@ queries.ts ──chdf──▶ sql() + params ───────────�
 | :-- | :-- |
 | `schema.ts` | The four tables, declared once. The frames and the DDL both come from the declaration |
 | `queries.ts` | The questions, in chdf. Add yours here |
-| `export.ts` | Issues, pull requests and runs from the REST API, and the laws of `LAWS.md` with what the `laws` gate found, as rows. Read-only |
+| `export.ts` | Issues, pull requests and runs from the REST API, with who holds each claim, the pull request that closes each issue, what blocks it and what CI says, and the laws of `LAWS.md` with what the `laws` gate found, as rows. Read-only |
 | `fixture.ts` | A fixed picture of a repository in mid-flight, for the tests |
 | `engine.ts` | ClickHouse in the test process. Also what the engine tests in `test/` use |
 | `coverage.ts` | Asks the library about every member the contracts specify: built, specified, or missing |
