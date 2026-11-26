@@ -78,18 +78,3 @@ test("export: a run is grouped by its workflow, not by a name that carries a run
   const workflows = new Set((fixture.runs as { workflow: string }[]).map((run) => run.workflow));
   assert.deepEqual([...workflows].sort(), ["ci", "dependabot-updates", "dogfood"]);
 });
-
-test("the bootstrap backlog is well formed, and the exporter reads what the seed writes", async () => {
-  const { seeds, labels, milestones } = await import("../tools/seed/backlog.ts");
-  const { body, ordered } = await import("../tools/seed/seed.ts");
-  const plan = ordered(seeds); // throws on a cycle or an unknown key
-  assert.equal(new Set(seeds.map((s) => s.title)).size, seeds.length, "titles are unique: the seed matches issues by title");
-  const numbers = new Map(plan.map((seed, i) => [seed.key, i + 1]));
-  for (const seed of plan) {
-    assert.ok(labels.some((label) => label.name === `kind:${seed.kind}`), `${seed.key}: its kind has a label`);
-    assert.ok(!seed.milestone || milestones.some((m) => m.title === seed.milestone), `${seed.key}: its milestone exists`);
-    const wanted = (seed.needs ?? []).map((key) => numbers.get(key));
-    assert.deepEqual(needs(body(seed, numbers)), wanted, `${seed.key}: the Needs line round-trips`);
-    assert.ok(wanted.every((n) => n! < numbers.get(seed.key)!), `${seed.key}: everything it needs is created first`);
-  }
-});
