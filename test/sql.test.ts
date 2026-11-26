@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, count, param, t, tableRef, wireParams } from "../src/index.ts";
+import { ChdfError, count, lit, param, t, tableRef, wireParams } from "../src/index.ts";
 import { trades } from "./fixture.ts";
 
 const code = (fn: () => unknown): string => {
@@ -179,6 +179,28 @@ test("S14 [fixture]: neg, abs, widen and pow lower to one function each, and wha
   assert.equal(code(() => wide.select((r) => ({ x: (r.i.pow as () => never)() }))), "E-TYPE");
   // A parameter inside a conversion is still found: an optional one has no criterion to leave (S26).
   assert.equal(code(() => wide.select((r) => ({ x: r.i.add(param.optional("k", t.Int8)).widen() })).sql()), "E-PARAM");
+});
+
+test("S14, S24 [fixture]: a wide integer is converted before a float and under pow, and a UInt64 or UInt128 before it is negated (decisions/0026)", () => {
+  const wide = tableRef("x", "y", { a: t.Int128, b: t.Nullable(t.UInt256), u: t.UInt64, v: t.Nullable(t.UInt128), w: t.UInt256, n: t.UInt32, f: t.Float32, g: t.Nullable(t.Float64) });
+  const q = wide.select((r) => ({ add: r.a.add(r.f), sub: r.g.sub(r.b), mul: r.b.mul(r.f), ints: r.a.add(r.a), neg64: r.u.neg(), neg128: r.v.neg(), neg256: r.w.neg(), neg32: r.n.neg(), base: r.a.pow(r.n), exponent: r.f.pow(r.b), both: r.a.pow(r.b), number: r.b.pow(2) }));
+  assert.equal(
+    q.sql().sql,
+    "SELECT (toFloat64(_chdf_0.`a`) + _chdf_0.`f`) AS `add`, (_chdf_0.`g` - toFloat64(_chdf_0.`b`)) AS `sub`, (toFloat64(_chdf_0.`b`) * _chdf_0.`f`) AS `mul`, (_chdf_0.`a` + _chdf_0.`a`) AS `ints`, " +
+      "negate(toInt128(_chdf_0.`u`)) AS `neg64`, negate(toInt256(_chdf_0.`v`)) AS `neg128`, negate(_chdf_0.`w`) AS `neg256`, negate(_chdf_0.`n`) AS `neg32`, " +
+      "pow(toFloat64(_chdf_0.`a`), _chdf_0.`n`) AS `base`, pow(_chdf_0.`f`, toFloat64(_chdf_0.`b`)) AS `exponent`, pow(toFloat64(_chdf_0.`a`), toFloat64(_chdf_0.`b`)) AS `both`, pow(toFloat64(_chdf_0.`b`), {_chdf_p0:Float64}) AS `number` FROM `x`.`y` AS _chdf_0",
+  );
+  assert.deepEqual(q.sql().params, [{ name: "_chdf_p0", type: "Float64", value: "2" }]);
+  // The types are the contracts': a float beside a wide integer, one size up for a negated unsigned integer, and NULL under pow when either operand is.
+  const types = Object.fromEntries((q as unknown as { cols: { name: string; rt: { text: string; nullable: boolean } }[] }).cols.map((c) => [c.name, c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text]));
+  assert.deepEqual(types, {
+    add: "Float64", sub: "Nullable(Float64)", mul: "Nullable(Float64)", ints: "Int128", neg64: "Int128", neg128: "Nullable(Int256)", neg256: "Int256", neg32: "Int64",
+    base: "Float64", exponent: "Nullable(Float64)", both: "Nullable(Float64)", number: "Nullable(Float64)",
+  });
+  // A literal of a wide type is a parameter of that type, and is converted where it stands like a column (L8).
+  const literal = wide.select((r) => ({ x: r.f.mul(lit(2n ** 100n, t.Int128)) })).sql();
+  assert.equal(literal.sql, "SELECT (_chdf_0.`f` * toFloat64({_chdf_p0:Int128})) AS `x` FROM `x`.`y` AS _chdf_0");
+  assert.deepEqual(literal.params, [{ name: "_chdf_p0", type: "Int128", value: "1267650600228229401496703205376" }]);
 });
 
 test("names: unknown, duplicate and reserved", () => {

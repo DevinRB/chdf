@@ -394,5 +394,6 @@ export const MUTANTS: readonly Mutant[] = [
   { id: "not-dropped", rule: "§5.4 booleans", bug: "not() not emitted", mutate: (sql) => sql.replaceAll("(NOT ", "(") },
   { id: "where-dropped", rule: "§5.3 where", bug: "a reduction's where not applied", mutate: (sql) => rewriteCalls(sql, "if", (args) => (args.endsWith(", NULL") ? args.slice(firstComma(args) + 2, -6) : undefined)) },
   { id: "drop-null-guard", rule: "S5", bug: "dropNull does not drop the NULL key", mutate: (sql) => sql.replace(/\((_chdf_\d+\.`(?:[^`\\]|\\.)*`) IS NOT NULL\)/g, "1") },
-  { id: "widen-dropped", rule: "S14", bug: "widen() not emitted: the arithmetic wraps", mutate: (sql) => sql.replace(/\bto(U?Int(16|32|64|128|256)|Float64)\(/g, "(") },
+  // One mutant for every conversion, because the SQL does not say which is which: `x.widen().neg()` and `neg` of a UInt64 are both negate(toInt128(x)).
+  { id: "conversion-dropped", rule: "S14", bug: "a conversion not emitted: widen(), so the arithmetic wraps, and the one before a float, under pow and before neg (decisions/0026), so the server refuses or wraps", mutate: (sql) => sql.replace(/\bto(U?Int(16|32|64|128|256)|Float64)\(/g, "(") },
 ];

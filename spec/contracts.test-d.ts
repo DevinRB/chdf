@@ -208,6 +208,41 @@ a11.add(1);
 // @ts-expect-error verbs reject invalid values
 ints.assign(() => ({ bad: a11 }));
 
+// pow is a float, NULL when the base or the exponent is; a JavaScript number is never NULL (decisions/0026).
+// The same record holds the other cells it ruled on: a wide integer beside a float, and neg of UInt64 and UInt128.
+const powers = tableRef("x", "powers", {
+  a: t.Int32,
+  an: t.Nullable(t.Int32),
+  u64: t.UInt64,
+  w: t.UInt128,
+  wn: t.Nullable(t.Int256),
+  f: t.Float32,
+});
+const p = powers.c;
+const p1 = p.a.pow(2);
+const p2 = p.a.pow(p.f);
+const p3 = p.a.pow(p.an);      // a NULL exponent gives NULL
+const p4 = p.an.pow(p.a);
+const p5 = p.an.pow(2);
+const p6 = p.w.pow(p.wn);      // 128 bits or more, on either side
+const p7 = p.f.pow(p.w);
+const p8 = p.w.add(p.f);       // a float beside any integer gives a float
+const p9 = p.f.mul(p.wn);
+const p10 = p.u64.neg();       // one size up, so that it cannot wrap
+const p11 = p.w.neg();
+
+assert<Equal<typeof p1, Expr<TFloat, false>>>();
+assert<Equal<typeof p2, Expr<TFloat, false>>>();
+assert<Equal<typeof p3, Expr<TFloat, true>>>();
+assert<Equal<typeof p4, Expr<TFloat, true>>>();
+assert<Equal<typeof p5, Expr<TFloat, true>>>();
+assert<Equal<typeof p6, Expr<TFloat, true>>>();
+assert<Equal<typeof p7, Expr<TFloat, false>>>();
+assert<Equal<typeof p8, Expr<TFloat, false>>>();
+assert<Equal<typeof p9, Expr<TFloat, true>>>();
+assert<Equal<typeof p10, Expr<TInt<128, true>, false>>>();
+assert<Equal<typeof p11, Expr<TInt<256, true>, false>>>();
+
 // Reductions: static nullability follows S4.
 const s1 = n.i8.sum();
 const s2 = n.i8.sum({ minCount: 1 });

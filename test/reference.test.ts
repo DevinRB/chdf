@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, type BindValue } from "../sr
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
 import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
-import { engine, trades } from "./fixture.ts";
+import { engine, trades, wide } from "./fixture.ts";
 import { DATABASE, frameOf, generateCase, reached, show, shrink, sizeOf, type Case } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 
@@ -132,6 +132,10 @@ test("the generator reaches every built verb, expression, reduction, constructor
   for (const verb of ["filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "distinctValues", "valueCounts", "groupBy", "agg", "pipe", "untyped", "typed", "bind"]) {
     assert.ok(reached.has(`Frame.${verb}`) && built.includes(`Frame.${verb}`), verb);
   }
+  // The cells that refused until decisions/0026 are drawn now: each of its conversions is in the SQL of some case.
+  const sent = cases.map((c) => frameOf(c).sql().sql);
+  const converted = { "neg of UInt64 or UInt128": /negate\(toInt(128|256)\(/, "a wide integer beside a float": / [-+*] toFloat64\(|\(toFloat64\((?:[^()]|\([^()]*\))*\) [-+*] /, "pow of a wide base": /pow\(toFloat64\(/, "pow under a wide exponent": /pow\(.*, toFloat64\(/ };
+  for (const [what, shape] of Object.entries(converted)) assert.ok(sent.some((sql) => shape.test(sql)), `no generated case holds ${what}`);
   // And the edges are in the data: NULL, NaN, both zeros, the infinities, the ends of the integers, the empty string and the empty table.
   const cells = cases.flatMap((c) => c.rows.flat());
   for (const edge of [null, NaN, -0, Infinity, -Infinity, "", 127n, -128n, 18446744073709551615n, -(2n ** 255n)]) assert.ok(cells.some((cell) => Object.is(cell, edge)), `no cell is ${show(edge)}`);
@@ -264,6 +268,15 @@ const TRADES: Table = {
   ],
 };
 
+/** The second table of test/fixture.ts, restated the same way. */
+const WIDE: Table = {
+  columns: [["k", "UInt8"], ["u64", "UInt64"], ["u64n", "Nullable(UInt64)"], ["u128", "UInt128"], ["u128n", "Nullable(UInt128)"], ["i128", "Int128"], ["u256", "UInt256"], ["i256n", "Nullable(Int256)"], ["f32", "Float32"], ["f64", "Float64"], ["f64n", "Nullable(Float64)"], ["e", "UInt128"], ["e_n", "Nullable(Int256)"]].map(([name, type]) => ({ name: name!, type: type! })),
+  rows: [
+    ["1", String(2n ** 64n - 1n), String(2n ** 63n), String(2n ** 128n - 1n), String(2n ** 127n), String(2n ** 100n), String(2n ** 200n), "-3", "0.5", "2.5", "1.5", "3", "2"],
+    ["2", "0", null, "1", null, "-7", "10", null, "-2", "0.25", null, "2", null],
+  ],
+};
+
 type Pinned = Record<string, string | null>[];
 const n = (value: number): Pinned => [{ n: String(value) }];
 const ranged = (from: string, to: string) => trades.filter((r) => r.ts.inRange(from, to)).agg(() => ({ n: count() }));
@@ -307,6 +320,31 @@ const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql():
     trades.filter((r) => r.qty.eq(5)).select(() => ({ wrapped: most.add(1), widened: most.widen().add(lit(1, t.Int64)), least: lit(-128, t.Int8).abs() })),
     [{ wrapped: "-9223372036854775808", widened: "9223372036854775808", least: "128" }],
   ],
+  ["the wide table itself", wide.sortBy("k"), null],
+  [
+    "S14: neg of UInt64 and UInt128 (decisions/0026)",
+    wide.select((r) => ({ k: r.k, u64: r.u64.neg(), u64n: r.u64n.neg(), u128: r.u128.neg(), u128n: r.u128n.neg() })).sortBy("k"),
+    [
+      { k: "1", u64: "-18446744073709551615", u64n: "-9223372036854775808", u128: "-340282366920938463463374607431768211455", u128n: "-170141183460469231731687303715884105728" },
+      { k: "2", u64: "0", u64n: null, u128: "-1", u128n: null },
+    ],
+  ],
+  [
+    "S14, S24: a wide integer beside a float (decisions/0026)",
+    wide.select((r) => ({ k: r.k, add: r.i128.add(r.f64), sub: r.u128.sub(r.f64), mul: r.f32.mul(r.u256), nulls: r.i256n.sub(r.f64n), literal: r.f64.add(lit(2n ** 100n, t.Int128)) })).sortBy("k"),
+    [
+      { k: "1", add: "1.2676506002282294e30", sub: "3.402823669209385e38", mul: "8.034690221294951e59", nulls: "-4.5", literal: "1.2676506002282294e30" },
+      { k: "2", add: "-6.75", sub: "0.75", mul: "-20", nulls: null, literal: "1.2676506002282294e30" },
+    ],
+  ],
+  [
+    "S14: pow of and under a wide integer, and under NULL (decisions/0026)",
+    wide.select((r) => ({ k: r.k, base: r.u256.pow(r.f32), exponent: r.f64.pow(r.e), both: r.i128.pow(r.e), number: r.i128.pow(2), nulls: r.f64.pow(r.e_n), narrow: r.f64.pow(r.f64n) })).sortBy("k"),
+    [
+      { k: "1", base: "1.2676506002282294e30", exponent: "15.625", both: "2.037035976334486e90", number: "1.6069380442589903e60", nulls: "6.25", narrow: "3.952847075210474" },
+      { k: "2", base: "0.01", exponent: "0.0625", both: "49", number: "49", nulls: null, narrow: null },
+    ],
+  ],
   ["§10: a reassigned column", trades.filter((r) => r.price.gt(15)).assign((r) => ({ price: r.price.mul(2) })).select("price").sortBy("price"), [{ price: "40" }, { price: "60" }, { price: "80" }]],
   ["§10: a reduced column", trades.agg((r) => ({ qty: r.qty.sum(), px: r.price.mul(r.qty).sum().div(r.qty.sum()) })), [{ qty: "11", px: "22.727272727272727" }]],
   ["S2: NULLs last, ascending", trades.select("venue").sortBy({ by: "venue", dir: "asc" }), [{ venue: "ARCA" }, { venue: "NYSE" }, { venue: null }, { venue: null }]],
@@ -327,7 +365,7 @@ const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql():
 ];
 
 test("the interpreter agrees with the server on the engine fixture: the frames of test/engine.test.ts, against the server and against their pinned answers", () => {
-  const tables = new Map([["market.trades", TRADES]]);
+  const tables = new Map([["market.trades", TRADES], ["market.wide", WIDE]]);
   for (const [name, frame, pinned, bind] of FRAMES) {
     const run = bind ? (frame as typeof bound).bind(bind) : (frame as typeof bound);
     const plan = JSON.parse(JSON.stringify(run.toIR())) as Plan;
@@ -357,7 +395,7 @@ const ROWS_AT_MOST = 2;
  * Mutants the search does not find within the per-commit bound, with the case that first shows each. Reported, not
  * removed: a run of that many cases must find it, and a run that finds it sooner fails until this says so.
  */
-const FOUND_LATER: Readonly<Record<string, number>> = { "widen-dropped": 475 };
+const FOUND_LATER: Readonly<Record<string, number>> = {};
 
 test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
   const found: string[] = [];

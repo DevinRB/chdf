@@ -1297,7 +1297,9 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
   /** NULL on a zero divisor, never an exception (S14). */
   floordiv(other: Lit<T> | Typed<K, NumLike, boolean>): Val<K, FloorQuotient<T>, true>;
   mod(other: Lit<T> | Typed<K, NumLike, boolean>): Val<K, Remainder<T>, true>;
-  pow(exponent: number | Typed<K, NumLike, boolean>): Val<K, FloatOf<T>, N>;
+  /** NULL when the base or the exponent is (decisions/0026). */
+  pow(exponent: number): Val<K, FloatOf<T>, N>;
+  pow<N2 extends boolean>(exponent: Typed<K, NumLike, N2>): Val<K, FloatOf<T>, Or<N, N2>>;
   neg(): Val<K, Negated<T>, N>;
   abs(): Val<K, Absolute<T>, N>;
   /** Promotes to the next wider type, for arithmetic that could wrap (`A-INT-WRAP`). */

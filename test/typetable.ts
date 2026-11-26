@@ -31,9 +31,15 @@ export interface Describer {
 // ---- KNOWN DISAGREEMENTS ----------------------------------------------------
 //
 // Where the server contradicts the contracts. The contracts outrank the code
-// (AGENTS.md), so the library does not follow the server here and does not
-// emit SQL that means something else: each instance below refuses by name
+// (AGENTS.md), so the library does not follow the server there and does not
+// emit SQL that means something else: each listed instance refuses by name
 // (E-CAPABILITY) until the owner decides which side moves.
+//
+// There are none. The forty cells that stood here were ruled on (issue #87,
+// decisions/0026): in thirty the compiler converts an operand first, and in the
+// other ten it does that and the contracts took the server's nullability. A new
+// one is listed here, and cell by cell in test/types.test.ts, and is the
+// owner's to rule on.
 //
 // The list is closed in both directions. An instance listed here must still be
 // refused, and the server must still give exactly `server` for `sql`; an
@@ -55,62 +61,7 @@ export interface Known {
   readonly sql: string;
 }
 
-export const KNOWN: readonly Known[] = [
-  {
-    id: "wide-int-float",
-    ops: ["add", "sub", "mul"],
-    where: "an integer of 128 bits or more beside a float, in either order",
-    match: (a, b) => b !== undefined && ((wide(a) && b.key === "float") || (a.key === "float" && wide(b))),
-    contracts: "float",
-    server: "error 43",
-    sql: "(a + b), (a - b), (a * b)",
-  },
-  {
-    id: "neg-uint64",
-    ops: ["neg"],
-    where: "UInt64",
-    match: (a) => a.key === "uint64",
-    contracts: "int128",
-    server: "Int64",
-    sql: "negate(a)",
-  },
-  {
-    id: "neg-uint128",
-    ops: ["neg"],
-    where: "UInt128",
-    match: (a) => a.key === "uint128",
-    contracts: "int256",
-    server: "Int128",
-    sql: "negate(a)",
-  },
-  {
-    id: "pow-wide-base",
-    ops: ["pow"],
-    where: "a base of 128 bits or more, under any exponent",
-    match: (a) => wide(a),
-    contracts: "float",
-    server: "error 43",
-    sql: "pow(a, b)",
-  },
-  {
-    id: "pow-wide-exponent",
-    ops: ["pow"],
-    where: "an exponent of 128 bits or more, under any base",
-    match: (_, b) => b !== undefined && wide(b),
-    contracts: "float",
-    server: "error 43",
-    sql: "pow(a, b)",
-  },
-  {
-    id: "pow-nullable-exponent",
-    ops: ["pow"],
-    where: "a Nullable exponent under a base that is not Nullable",
-    match: (a, b) => b !== undefined && b.nullable && !a.nullable,
-    contracts: "float, with the nullability of the base alone: not Nullable",
-    server: "Float64",
-    sql: "pow(a, b)",
-  },
-];
+export const KNOWN: readonly Known[] = [];
 
 // ---- The operands -----------------------------------------------------------
 
@@ -148,7 +99,6 @@ const OPERANDS: readonly Operand[] = REPRESENTATIVES.flatMap(([key, name, type])
   { name: `${name}_n`, key, text: type.text, nullable: true },
 ]);
 const of = (key: string): readonly Operand[] => OPERANDS.filter((operand) => operand.key === key);
-const wide = (operand: Operand): boolean => /^u?int(128|256)$/.test(operand.key);
 
 const DATABASE = "typetable";
 const TABLE = "cells";
@@ -255,8 +205,8 @@ export interface Checked extends Instance {
   readonly known?: Known;
 }
 
-const known = (instance: Instance): Known | undefined =>
-  KNOWN.find((entry) => entry.ops.includes(instance.op) && entry.match(instance.a, instance.b ?? (instance.literal ? literal(instance) : undefined)));
+const knownIn = (listed: readonly Known[], instance: Instance): Known | undefined =>
+  listed.find((entry) => entry.ops.includes(instance.op) && entry.match(instance.a, instance.b ?? (instance.literal ? literal(instance) : undefined)));
 /** What a JavaScript number is: a `Float64` under `pow`, and otherwise a value of the column's own type (S23). Never NULL. */
 const literal = (instance: Instance): Operand => (instance.op === "pow" ? { name: "", key: "float", text: "Float64", nullable: false } : { ...instance.a, nullable: false });
 
@@ -274,7 +224,8 @@ const PIECE = 400;
  * Every instance, built and described. The built expressions go to the server
  * as the columns of a few queries, so a walk is a handful of round trips.
  */
-export function walk(db: Describer, settings: Settings = {}, only: (instance: Instance) => boolean = () => true): Checked[] {
+export function walk(db: Describer, settings: Settings = {}, only: (instance: Instance) => boolean = () => true, listed: readonly Known[] = KNOWN): Checked[] {
+  const known = (instance: Instance): Known | undefined => knownIn(listed, instance);
   const all = instances().filter(only);
   const tail = settingsClause(settings);
   const outcomes = new Map<Instance, Outcome>();
@@ -375,9 +326,12 @@ export interface Census {
 
 const nullableOf = (text: string, on: boolean): string => (on && !text.startsWith("error") ? `Nullable(${text})` : text);
 
-/** The verdict on every cell. `only` narrows the walk, for a check that needs a few operators and not the table. */
-export function census(db: Describer, settings: Settings = {}, only?: (instance: Instance) => boolean): Census {
-  const checked = walk(db, settings, only);
+/**
+ * The verdict on every cell. `only` narrows the walk, for a check that needs a few operators and not the table.
+ * `listed` is the list of known disagreements the walk is held to: `KNOWN`, unless a test is showing that the list is closed.
+ */
+export function census(db: Describer, settings: Settings = {}, only?: (instance: Instance) => boolean, listed: readonly Known[] = KNOWN): Census {
+  const checked = walk(db, settings, only, listed);
   const byCell = new Map<string, Checked[]>();
   for (const one of checked) byCell.set(one.cell, [...(byCell.get(one.cell) ?? []), one]);
 
