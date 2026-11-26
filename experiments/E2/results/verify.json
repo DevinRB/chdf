@@ -1,0 +1,300 @@
+{
+  "datasets": {
+    "100000": {
+      "rows": {
+        "json": 100000,
+        "rowbinary": 100000,
+        "arrow-flechette": 100000,
+        "arrow-js": 100000
+      },
+      "columnHashes": {
+        "id": {
+          "json": "240d4749f42912b1",
+          "rowbinary": "240d4749f42912b1",
+          "arrow-flechette": "240d4749f42912b1",
+          "arrow-js": "240d4749f42912b1"
+        },
+        "i32": {
+          "json": "016c5211cb54f643",
+          "rowbinary": "016c5211cb54f643",
+          "arrow-flechette": "016c5211cb54f643",
+          "arrow-js": "016c5211cb54f643"
+        },
+        "u8": {
+          "json": "54398300a6a516fe",
+          "rowbinary": "54398300a6a516fe",
+          "arrow-flechette": "54398300a6a516fe",
+          "arrow-js": "54398300a6a516fe"
+        },
+        "i64": {
+          "json": "c64dfc02d94ff4dd",
+          "rowbinary": "c64dfc02d94ff4dd",
+          "arrow-flechette": "c64dfc02d94ff4dd",
+          "arrow-js": "c64dfc02d94ff4dd"
+        },
+        "f64": {
+          "json": "91cd01c93e50d3a7",
+          "rowbinary": "91cd01c93e50d3a7",
+          "arrow-flechette": "91cd01c93e50d3a7",
+          "arrow-js": "91cd01c93e50d3a7"
+        },
+        "f32": {
+          "json": "ed27dc6cd00ea065",
+          "rowbinary": "ed27dc6cd00ea065",
+          "arrow-flechette": "ed27dc6cd00ea065",
+          "arrow-js": "ed27dc6cd00ea065"
+        },
+        "dec": {
+          "json": "4d87ad1412edae0c",
+          "rowbinary": "4d87ad1412edae0c",
+          "arrow-flechette": "4d87ad1412edae0c",
+          "arrow-js": "4d87ad1412edae0c"
+        },
+        "s": {
+          "json": "bf2077d453db2d88",
+          "rowbinary": "bf2077d453db2d88",
+          "arrow-flechette": "bf2077d453db2d88",
+          "arrow-js": "bf2077d453db2d88"
+        },
+        "ns": {
+          "json": "eed8b61a9ad8e9c7",
+          "rowbinary": "eed8b61a9ad8e9c7",
+          "arrow-flechette": "eed8b61a9ad8e9c7",
+          "arrow-js": "eed8b61a9ad8e9c7"
+        },
+        "ni": {
+          "json": "9b1ef634ff356df0",
+          "rowbinary": "9b1ef634ff356df0",
+          "arrow-flechette": "9b1ef634ff356df0",
+          "arrow-js": "9b1ef634ff356df0"
+        },
+        "lc": {
+          "json": "4cd92f8c87579756",
+          "rowbinary": "4cd92f8c87579756",
+          "arrow-flechette": "4cd92f8c87579756",
+          "arrow-js": "4cd92f8c87579756"
+        },
+        "ts": {
+          "json": "1f261b7c27d8ebfc",
+          "rowbinary": "1f261b7c27d8ebfc",
+          "arrow-flechette": "1f261b7c27d8ebfc",
+          "arrow-js": "1f261b7c27d8ebfc"
+        },
+        "d": {
+          "json": "358a729012017ee1",
+          "rowbinary": "358a729012017ee1",
+          "arrow-flechette": "358a729012017ee1",
+          "arrow-js": "358a729012017ee1"
+        },
+        "e": {
+          "json": "ad420ef0a484df07",
+          "rowbinary": "ad420ef0a484df07",
+          "arrow-flechette": "ad420ef0a484df07",
+          "arrow-js": "ad420ef0a484df07"
+        },
+        "b": {
+          "json": "65d05b749db4ba8e",
+          "rowbinary": "65d05b749db4ba8e",
+          "arrow-flechette": "65d05b749db4ba8e",
+          "arrow-js": "65d05b749db4ba8e"
+        },
+        "arr": {
+          "json": "82365ab2129dd25b",
+          "rowbinary": "82365ab2129dd25b",
+          "arrow-flechette": "82365ab2129dd25b",
+          "arrow-js": "82365ab2129dd25b"
+        }
+      },
+      "agree": {
+        "json": true,
+        "rowbinary": true,
+        "arrow-flechette": true,
+        "arrow-js": true
+      },
+      "engine": {
+        "expected": {
+          "sumI32": "-216050922",
+          "sumI64": "-237770501544746658950",
+          "sumDec": "-43405702504644451040",
+          "nullNs": "25006",
+          "sumArr": "99851182"
+        },
+        "decoded": {
+          "sumI32": "-216050922",
+          "sumI64": "-237770501544746658950",
+          "sumDec": "-43405702504644451040",
+          "nullNs": "25006",
+          "sumArr": "99851182"
+        },
+        "agree": true
+      },
+      "batchedStrings": {
+        "rowbinary+batch": {
+          "stringsCompared": 300000,
+          "different": 0
+        },
+        "arrow-flechette+batch": {
+          "stringsCompared": 300000,
+          "different": 0
+        }
+      }
+    },
+    "1000000": {
+      "rows": {
+        "json": 1000000,
+        "rowbinary": 1000000,
+        "arrow-flechette": 1000000,
+        "arrow-js": 1000000
+      },
+      "columnHashes": {
+        "id": {
+          "json": "7abbad296100398f",
+          "rowbinary": "7abbad296100398f",
+          "arrow-flechette": "7abbad296100398f",
+          "arrow-js": "7abbad296100398f"
+        },
+        "i32": {
+          "json": "7934ae536f5abf72",
+          "rowbinary": "7934ae536f5abf72",
+          "arrow-flechette": "7934ae536f5abf72",
+          "arrow-js": "7934ae536f5abf72"
+        },
+        "u8": {
+          "json": "bb75830391202b0d",
+          "rowbinary": "bb75830391202b0d",
+          "arrow-flechette": "bb75830391202b0d",
+          "arrow-js": "bb75830391202b0d"
+        },
+        "i64": {
+          "json": "88ef64c288c4d45a",
+          "rowbinary": "88ef64c288c4d45a",
+          "arrow-flechette": "88ef64c288c4d45a",
+          "arrow-js": "88ef64c288c4d45a"
+        },
+        "f64": {
+          "json": "5f94e41d634d5026",
+          "rowbinary": "5f94e41d634d5026",
+          "arrow-flechette": "5f94e41d634d5026",
+          "arrow-js": "5f94e41d634d5026"
+        },
+        "f32": {
+          "json": "5df499a93c3c7fee",
+          "rowbinary": "5df499a93c3c7fee",
+          "arrow-flechette": "5df499a93c3c7fee",
+          "arrow-js": "5df499a93c3c7fee"
+        },
+        "dec": {
+          "json": "3d502497bffafa1c",
+          "rowbinary": "3d502497bffafa1c",
+          "arrow-flechette": "3d502497bffafa1c",
+          "arrow-js": "3d502497bffafa1c"
+        },
+        "s": {
+          "json": "3b40a8f94adce226",
+          "rowbinary": "3b40a8f94adce226",
+          "arrow-flechette": "3b40a8f94adce226",
+          "arrow-js": "3b40a8f94adce226"
+        },
+        "ns": {
+          "json": "2495db2e77cdef04",
+          "rowbinary": "2495db2e77cdef04",
+          "arrow-flechette": "2495db2e77cdef04",
+          "arrow-js": "2495db2e77cdef04"
+        },
+        "ni": {
+          "json": "4128fbbd6bfba059",
+          "rowbinary": "4128fbbd6bfba059",
+          "arrow-flechette": "4128fbbd6bfba059",
+          "arrow-js": "4128fbbd6bfba059"
+        },
+        "lc": {
+          "json": "31ccef31b41c4452",
+          "rowbinary": "31ccef31b41c4452",
+          "arrow-flechette": "31ccef31b41c4452",
+          "arrow-js": "31ccef31b41c4452"
+        },
+        "ts": {
+          "json": "f1155645a8b0d11d",
+          "rowbinary": "f1155645a8b0d11d",
+          "arrow-flechette": "f1155645a8b0d11d",
+          "arrow-js": "f1155645a8b0d11d"
+        },
+        "d": {
+          "json": "aa92b3632bb70ab9",
+          "rowbinary": "aa92b3632bb70ab9",
+          "arrow-flechette": "aa92b3632bb70ab9",
+          "arrow-js": "aa92b3632bb70ab9"
+        },
+        "e": {
+          "json": "e3d774a4beaa8242",
+          "rowbinary": "e3d774a4beaa8242",
+          "arrow-flechette": "e3d774a4beaa8242",
+          "arrow-js": "e3d774a4beaa8242"
+        },
+        "b": {
+          "json": "332a88543cfe407e",
+          "rowbinary": "332a88543cfe407e",
+          "arrow-flechette": "332a88543cfe407e",
+          "arrow-js": "332a88543cfe407e"
+        },
+        "arr": {
+          "json": "0993977dc023c0d4",
+          "rowbinary": "0993977dc023c0d4",
+          "arrow-flechette": "0993977dc023c0d4",
+          "arrow-js": "0993977dc023c0d4"
+        }
+      },
+      "agree": {
+        "json": true,
+        "rowbinary": true,
+        "arrow-flechette": true,
+        "arrow-js": true
+      },
+      "engine": {
+        "expected": {
+          "sumI32": "-876732672",
+          "sumI64": "-254682511635453312823",
+          "sumDec": "-268341007552101488906",
+          "nullNs": "250565",
+          "sumArr": "999396808"
+        },
+        "decoded": {
+          "sumI32": "-876732672",
+          "sumI64": "-254682511635453312823",
+          "sumDec": "-268341007552101488906",
+          "nullNs": "250565",
+          "sumArr": "999396808"
+        },
+        "agree": true
+      },
+      "batchedStrings": {
+        "rowbinary+batch": {
+          "stringsCompared": 3000000,
+          "different": 0
+        },
+        "arrow-flechette+batch": {
+          "stringsCompared": 3000000,
+          "different": 0
+        }
+      }
+    }
+  },
+  "unprojectedJson": {
+    "rows": 100000,
+    "valuesNotRecovered": {
+      "id": 0,
+      "i64": 99433,
+      "dec": 79505,
+      "f64": 268
+    },
+    "settings": {
+      "max_block_size": "65409",
+      "output_format_arrow_compression_method": "lz4_frame",
+      "output_format_arrow_low_cardinality_as_dictionary": "0",
+      "output_format_arrow_string_as_string": "1",
+      "output_format_json_quote_64bit_integers": "0",
+      "output_format_json_quote_decimals": "0",
+      "output_format_json_quote_denormals": "0"
+    }
+  }
+}

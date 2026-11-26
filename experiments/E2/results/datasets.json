@@ -1,0 +1,145 @@
+{
+  "seed": 20261126,
+  "engine": "26.11.1.1",
+  "columns": [
+    {
+      "name": "id",
+      "type": "UInt64"
+    },
+    {
+      "name": "i32",
+      "type": "Int32"
+    },
+    {
+      "name": "u8",
+      "type": "UInt8"
+    },
+    {
+      "name": "i64",
+      "type": "Int64"
+    },
+    {
+      "name": "f64",
+      "type": "Float64"
+    },
+    {
+      "name": "f32",
+      "type": "Float32"
+    },
+    {
+      "name": "dec",
+      "type": "Decimal(18, 4)"
+    },
+    {
+      "name": "s",
+      "type": "String"
+    },
+    {
+      "name": "ns",
+      "type": "Nullable(String)"
+    },
+    {
+      "name": "ni",
+      "type": "Nullable(Int32)"
+    },
+    {
+      "name": "lc",
+      "type": "LowCardinality(String)"
+    },
+    {
+      "name": "ts",
+      "type": "DateTime64(3, 'UTC')"
+    },
+    {
+      "name": "d",
+      "type": "Date"
+    },
+    {
+      "name": "e",
+      "type": "Enum8('debug' = 1, 'info' = 2, 'warn' = 3, 'error' = 4)"
+    },
+    {
+      "name": "b",
+      "type": "Bool"
+    },
+    {
+      "name": "arr",
+      "type": "Array(Int32)"
+    }
+  ],
+  "datasets": {
+    "100000": {
+      "engineSays": {
+        "rows": "100000",
+        "sumI32": "-216050922",
+        "sumI64": "-237770501544746658950",
+        "sumDec": "-4340570250464445.104",
+        "nullNs": "25006",
+        "sumArr": "99851182"
+      },
+      "files": {
+        "json": {
+          "bytes": 22087285,
+          "gzip": 8042142
+        },
+        "json_plain": {
+          "bytes": 22486947,
+          "gzip": 8195852
+        },
+        "rowbinary": {
+          "bytes": 11645365,
+          "gzip": 7228801
+        },
+        "arrow": {
+          "bytes": 12061208,
+          "gzip": 6467105
+        },
+        "arrow_default": {
+          "bytes": 9281072,
+          "gzip": 7057348
+        }
+      }
+    },
+    "1000000": {
+      "engineSays": {
+        "rows": "1000000",
+        "sumI32": "-876732672",
+        "sumI64": "-254682511635453312823",
+        "sumDec": "-26834100755210148.8906",
+        "nullNs": "250565",
+        "sumArr": "999396808"
+      },
+      "files": {
+        "json": {
+          "bytes": 221881494,
+          "gzip": 80469249
+        },
+        "json_plain": {
+          "bytes": 225877582,
+          "gzip": 81985995
+        },
+        "rowbinary": {
+          "bytes": 116476205,
+          "gzip": 72293514
+        },
+        "arrow": {
+          "bytes": 120575024,
+          "gzip": 64575450
+        },
+        "arrow_default": {
+          "bytes": 92592624,
+          "gzip": 70439446
+        }
+      }
+    }
+  },
+  "settings": {
+    "max_block_size": "65409",
+    "output_format_arrow_compression_method": "lz4_frame",
+    "output_format_arrow_low_cardinality_as_dictionary": "0",
+    "output_format_arrow_string_as_string": "1",
+    "output_format_json_quote_64bit_integers": "0",
+    "output_format_json_quote_decimals": "0",
+    "output_format_json_quote_denormals": "0"
+  }
+}

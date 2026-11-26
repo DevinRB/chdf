@@ -1,0 +1,275 @@
+{
+  "markerOnSuccess": {
+    "no rows": {
+      "bytes": 184,
+      "messages": 1,
+      "kinds": {
+        "schema": 1
+      },
+      "end": "eos"
+    },
+    "one row": {
+      "bytes": 480,
+      "messages": 2,
+      "kinds": {
+        "schema": 1,
+        "batch": 1
+      },
+      "end": "eos"
+    },
+    "many batches": {
+      "bytes": 6168776,
+      "messages": 501,
+      "kinds": {
+        "schema": 1,
+        "batch": 500
+      },
+      "end": "eos"
+    },
+    "lz4 (the engine's default)": {
+      "bytes": 1264432,
+      "messages": 3,
+      "kinds": {
+        "schema": 1,
+        "batch": 2
+      },
+      "end": "eos"
+    },
+    "zstd": {
+      "bytes": 585416,
+      "messages": 3,
+      "kinds": {
+        "schema": 1,
+        "batch": 2
+      },
+      "end": "eos"
+    },
+    "dictionary": {
+      "bytes": 6528,
+      "messages": 22,
+      "kinds": {
+        "schema": 1,
+        "dictionary": 1,
+        "batch": 20
+      },
+      "end": "eos"
+    },
+    "dataset arrow-100000": {
+      "bytes": 12061208,
+      "messages": 15,
+      "kinds": {
+        "schema": 1,
+        "dictionary": 1,
+        "batch": 13
+      },
+      "end": "eos"
+    },
+    "dataset arrow_default-100000": {
+      "bytes": 9281072,
+      "messages": 14,
+      "kinds": {
+        "schema": 1,
+        "batch": 13
+      },
+      "end": "eos"
+    },
+    "dataset arrow-1000000": {
+      "bytes": 120575024,
+      "messages": 125,
+      "kinds": {
+        "schema": 1,
+        "dictionary": 1,
+        "batch": 123
+      },
+      "end": "eos"
+    },
+    "dataset arrow_default-1000000": {
+      "bytes": 92592624,
+      "messages": 124,
+      "kinds": {
+        "schema": 1,
+        "batch": 123
+      },
+      "end": "eos"
+    }
+  },
+  "cuts": {
+    "stream": "arrow-100000.bin",
+    "bytes": 12061208,
+    "messages": 15,
+    "totalCuts": 390,
+    "completeStream": {
+      "flechette tableFromIPC": "silent, all rows",
+      "apache-arrow tableFromIPC": "silent, all rows",
+      "apache-arrow RecordBatchReader (async, 64 KiB chunks)": "silent, all rows",
+      "walk": "eos",
+      "lastEightBytes": "says complete"
+    },
+    "readers": {
+      "on a message boundary": {
+        "cuts": 14,
+        "flechette tableFromIPC": {
+          "silent, fewer rows": 14
+        },
+        "apache-arrow tableFromIPC": {
+          "silent, fewer rows": 14
+        },
+        "apache-arrow RecordBatchReader (async, 64 KiB chunks)": {
+          "silent, fewer rows": 14
+        }
+      },
+      "near a message boundary": {
+        "cuts": 59,
+        "flechette tableFromIPC": {
+          "throws": 44,
+          "silent, fewer rows": 14,
+          "silent, all rows": 1
+        },
+        "apache-arrow tableFromIPC": {
+          "throws": 15,
+          "silent, fewer rows": 42,
+          "silent, all rows": 2
+        },
+        "apache-arrow RecordBatchReader (async, 64 KiB chunks)": {
+          "throws": 15,
+          "silent, fewer rows": 42,
+          "silent, all rows": 2
+        }
+      },
+      "between a message's metadata and its body": {
+        "cuts": 14,
+        "flechette tableFromIPC": {
+          "throws": 14
+        },
+        "apache-arrow tableFromIPC": {
+          "throws": 14
+        },
+        "apache-arrow RecordBatchReader (async, 64 KiB chunks)": {
+          "throws": 14
+        }
+      },
+      "after the last batch: only the marker is missing": {
+        "cuts": 1,
+        "flechette tableFromIPC": {
+          "silent, all rows": 1
+        },
+        "apache-arrow tableFromIPC": {
+          "silent, all rows": 1
+        },
+        "apache-arrow RecordBatchReader (async, 64 KiB chunks)": {
+          "silent, all rows": 1
+        }
+      },
+      "inside the marker": {
+        "cuts": 1,
+        "flechette tableFromIPC": {
+          "silent, all rows": 1
+        },
+        "apache-arrow tableFromIPC": {
+          "silent, all rows": 1
+        },
+        "apache-arrow RecordBatchReader (async, 64 KiB chunks)": {
+          "silent, all rows": 1
+        }
+      },
+      "empty": {
+        "cuts": 1,
+        "flechette tableFromIPC": {
+          "silent, fewer rows": 1
+        },
+        "apache-arrow tableFromIPC": {
+          "silent, fewer rows": 1
+        },
+        "apache-arrow RecordBatchReader (async, 64 KiB chunks)": {
+          "silent, fewer rows": 1
+        }
+      },
+      "inside a message (seeded random)": {
+        "cuts": 300,
+        "flechette tableFromIPC": {
+          "throws": 300
+        },
+        "apache-arrow tableFromIPC": {
+          "throws": 300
+        },
+        "apache-arrow RecordBatchReader (async, 64 KiB chunks)": {
+          "throws": 300
+        }
+      }
+    },
+    "walk": {
+      "on a message boundary": {
+        "boundary": 14
+      },
+      "near a message boundary": {
+        "partial": 59
+      },
+      "between a message's metadata and its body": {
+        "partial": 14
+      },
+      "after the last batch: only the marker is missing": {
+        "boundary": 1
+      },
+      "inside the marker": {
+        "partial": 1
+      },
+      "empty": {
+        "boundary": 1
+      },
+      "inside a message (seeded random)": {
+        "partial": 300
+      }
+    },
+    "lastEightBytes": {
+      "says complete": 0,
+      "says cut": 390
+    }
+  },
+  "forgedMarker": {
+    "query": "SELECT toInt64(4294967295) AS x FROM numbers(1000)",
+    "streamBytes": 8280,
+    "cutAt": 352,
+    "lastEightBytes": "says complete (wrong)",
+    "walk": "partial",
+    "readers": {
+      "flechette tableFromIPC": "throws",
+      "apache-arrow tableFromIPC": "throws",
+      "apache-arrow RecordBatchReader (async, 64 KiB chunks)": "throws"
+    },
+    "cutPointsInDatasetEndingInMarkerBytes": 8
+  },
+  "exceptionAppended": {
+    "simulated": true,
+    "cuts": 315,
+    "walk": {
+      "invalid": 15,
+      "partial": 300
+    }
+  },
+  "engineFailure": {
+    "query": "SELECT number, throwIf(number = 150000) FROM numbers(200000) INTO OUTFILE ... FORMAT ArrowStream, max_block_size 10000",
+    "error": "Query failed: Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero: while executing 'FUNCTION throwIf(equals(__table1.number, 150000_UInt32)",
+    "fileBytes": 1353064,
+    "batches": 15,
+    "walk": "eos",
+    "lastEightBytes": "marker",
+    "flechette": "silent, 150000 rows"
+  },
+  "fallbackFormats": {
+    "rowbinary": {
+      "halfExportIsPrefixOfWhole": true,
+      "cutOnRowBoundary": "silent, 50000 rows of 100000",
+      "cutsAtSeededRandomOffsets": {
+        "throws": 200
+      }
+    },
+    "json": {
+      "halfExportIsPrefixOfWhole": true,
+      "cutOnRowBoundary": "silent, 50000 rows of 100000",
+      "cutsAtSeededRandomOffsets": {
+        "throws": 199,
+        "silent, fewer rows": 1
+      }
+    }
+  }
+}

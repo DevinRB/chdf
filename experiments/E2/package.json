@@ -1,0 +1,13 @@
+{
+  "name": "chdf-experiment-e2",
+  "private": true,
+  "type": "module",
+  "description": "Experiment E2 (issue #13): codecs. Its dependencies stay here and never enter the root package.",
+  "scripts": {
+    "all": "node gen.mjs && node --max-old-space-size=8192 verify.mjs && node types.mjs && node sizes.mjs && node bench-node.mjs && node bench-browser.mjs && node breakdown.mjs && node eos.mjs && node report.mjs"
+  },
+  "dependencies": {
+    "@uwdata/flechette": "2.8.1",
+    "apache-arrow": "21.2.0"
+  }
+}

@@ -145,7 +145,7 @@ One package, `chdf`, with one entry point per row (decision 0003). An entry poin
 | Tier | Entry point | Contents | Budget (gzip) |
 | :-- | :-- | :-- | :-- |
 | Core | `chdf` | Builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, fallback codec. No dependencies. | 22–30 KB **[HYP M1]** |
-| Core | `chdf/arrow` | ArrowStream framing, Flechette decode, lazy LZ4/ZSTD plug-ins. Flechette alone is about 14 KB. | 18 KB **[HYP M0]** |
+| Core | `chdf/arrow` | ArrowStream framing, Flechette decode, lazy LZ4/ZSTD plug-ins. Flechette's reader alone is 9.5 kB. | 9.8 kB measured for the reader and the framing check, plug-ins not counted (decision 0011) |
 | Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | 2–4 KB **[HYP]** |
 | Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
 | Next | `chdf/console` | Custom element, safe evaluator, grid, and filter controls drawn from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
@@ -750,7 +750,7 @@ One batched metadata request at `connect()`, cached per endpoint and identity, r
 
 **The transport projection** is the last compiler stage (§10). It is the only place SQL may differ by codec, and `sql()` returns both `sql` (semantic) and `wireSql` (as sent). Under JSON it is driven by a complete type table:
 
-| Type | Arrow | RowBinary **[HYP M0]** | JSON |
+| Type | Arrow | RowBinary | JSON |
 | :-- | :-- | :-- | :-- |
 | integers up to 32 bits | native | native | number |
 | floats | native | native | number; non-finite values preserved, never turned into null |
@@ -759,7 +759,7 @@ One batched metadata request at `connect()`, cached per endpoint and identity, r
 | `DateTime64` | native | native, as ticks | integer ticks as text, never `formatDateTime`, whose fractional digits depend on session settings |
 | opaque types | cast to a documented text form | same | same |
 
-`row_binary` is in `Codec` so that M0 can measure it against JSON. Until O-2 is decided it is outside L4's matrix.
+`row_binary` is in `Codec` so that M0 can measure it against JSON. M0 did (decision 0011): on ClickHouse 26.11 every type in the RowBinary column arrives exact with no cast, through a decoder of 1.5 kB gzip. Until O-2 is decided it is outside L4's matrix.
 
 ### 9.4 Failure detection
 
@@ -798,7 +798,7 @@ An `AbortSignal` aborts the request. Server-side cancellation then depends on th
 ### 9.7 Scheduling and threads
 
 - A connection runs at most 4 queries at once **[HYP]**, de-duplicates in-flight requests with the same cache key (§11.2), and supports named latest-wins slots.
-- Thread placement is chosen by codec, not payload size. Uncompressed Arrow is framed and decoded on the calling thread, since decoding is mostly view creation **[HYP M0]**. Decompression and large JSON parsing run in a worker.
+- Thread placement is chosen by codec, not payload size. Uncompressed Arrow is framed and decoded on the calling thread, since decoding is view creation: $10^6$ rows of 16 columns open in 4 to 11 ms (decision 0011). Reading every string out as a JS string is separate work, and costs about the same under every codec. Decompression and large JSON parsing run in a worker.
 - A result buffer has one owner. Tables on one thread share buffers read-only. Crossing a thread moves them and never copies: `table.detach()` hands the buffers to the caller and invalidates the table, after which any use is `E-DETACHED`.
 
 ---
@@ -1006,8 +1006,8 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | Hypothesis | If false |
 | :-- | :-- |
 | Frozen own-property namespaces complete without side effects in three runtimes at realistic catalog sizes, with `frame.c` reused across schema-preserving verbs | Scoped catalogs, or pure getters (O-1) |
-| Arrow decodes at least $3\times$ faster than JSON on a stated device and dataset | Arrow becomes optional; RowBinary becomes the default |
-| A `RowBinaryWithNamesAndTypes` decoder fits $< 4$ KB gzipped and removes the JSON data transport projection (O-2) | Keep JSON plus the transport projection |
+| Arrow decodes at least $3\times$ faster than JSON on a stated device and dataset. **Measured (decision 0011):** to open the columns, 200 to 500 times faster. To read every value out as a JS value, 3.5 to 4.4 times in Node and 1.6 to 2.3 times in Chromium with Flechette as shipped; 3.7 to 6.5 times in both when strings are decoded per batch. RowBinary reads values out within 1.6 times of Arrow, in either direction | Arrow becomes optional; RowBinary becomes the default |
+| A `RowBinaryWithNamesAndTypes` decoder fits $< 4$ KB gzipped and removes the JSON data transport projection (O-2). **Measured (decision 0011):** true. 1.5 kB, and no cast for any type in §9.3's table | Keep JSON plus the transport projection |
 | Every injected mid-stream failure is detected on every tier | Buffer small results; restrict streaming |
 | The settings each `readonly` level can change match §9.1 on Cloud and self-managed | Revise the probe table |
 | A row-limited subquery stops reading at its limit, with no settings privilege | Bound discovery with `max_rows_to_read` where changeable; elsewhere it needs `scan: "full"` |
