@@ -13,6 +13,7 @@ import { compile, quote, type Col } from "../src/sql.ts";
 import { t as runtimeTypes } from "../src/types.ts";
 import { corpus } from "./corpus.ts";
 import { trades } from "./fixture.ts";
+import { bindingsOf } from "./generate.ts";
 import { chainText, forged, honest, namesText, nestedText, permalinks, places, ran, wideText } from "./permalinks.ts";
 import { apply, generate, orders, sources as orderSources, ways, type Step, type Told } from "./ways.ts";
 
@@ -515,7 +516,7 @@ function sameEveryWay(steps: readonly Step[]): string | undefined {
     }
     if (canonicalize(loaded) !== bytes) return `loaded ${how}, it has other bytes`;
     if (planHash(loaded) !== hash) return `loaded ${how}, it has another hash`;
-    if (JSON.stringify(compile(loaded.root as never, orderSources, new Map())) !== compiled) return `loaded ${how}, it compiles to other SQL, parameters or settings`;
+    if (JSON.stringify(compile(loaded.root as never, orderSources, bindingsOf({ steps }))) !== compiled) return `loaded ${how}, it compiles to other SQL, parameters or settings`;
   }
   return undefined;
 }
@@ -552,10 +553,11 @@ test("L15 [property]: a generated plan has one canonical form, one hash and one 
       assert.fail(`seed ${seed}: ${sameEveryWay(least) ?? wrong}\nshrunk from ${steps.length} steps to ${least.length}: ${JSON.stringify(least)}`);
     }
   }
-  assert.deepEqual([...kinds].sort(), ["agg", "assign", "distinct", "drop", "filter", "limit", "rename", "select", "sort"], "the generator reaches every verb");
+  assert.deepEqual([...kinds].sort(), ["agg", "assign", "bind", "distinct", "distinctValues", "drop", "filter", "limit", "pipe", "rename", "select", "selectAs", "sortBy", "valueCounts"], "the generator reaches every verb");
   assert.ok(verbs > 3000, `${verbs} verbs over 400 plans`);
   // The shrinker finds the step that matters: a property that fails on any chain with a drop shrinks to that drop.
-  const withDrop = Array.from({ length: 400 }, (_, i) => generate(i + 1, 20)).find((steps) => steps.some((step) => step.verb === "drop"))!;
+  // (A chain that opens with the drop: every step after it can go, last first, and none before it has to stay for it.)
+  const withDrop = Array.from({ length: 400 }, (_, i) => generate(i + 1, 20)).find((steps) => steps[0]?.verb === "drop" && steps.length > 10)!;
   const least = shrink(withDrop, (steps) => (apply(steps) && steps.some((step) => step.verb === "drop") ? "has a drop" : undefined));
   assert.deepEqual(least.map((step) => step.verb), ["drop"]);
 });

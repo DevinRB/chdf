@@ -285,7 +285,9 @@ class Compiler {
   }
 
   #agg(node: Extract<Node, { kind: "agg" }>, stage: Stage): { sql: string; rt: RType } {
-    const condition = node.where ? this.expr(node.where, stage).sql : null;
+    // An omitted parameter removes its criterion here as in a filter, and a where left with nothing restricts nothing (S26).
+    const kept = node.where && this.#keep(node.where);
+    const condition = kept ? this.expr(kept, stage).sql : null;
     const first = node.args[0];
     if (node.kernel === "count" && !first) return { sql: condition ? `countIf(${condition})` : "count()", rt: UINT64 };
     if (!first) return fail("E-INTERNAL", `${node.kernel} without an argument.`);
