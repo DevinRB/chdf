@@ -154,12 +154,12 @@ const support = (options: { support?: unknown } | undefined): Support => choice(
 // functions to two things, cell by cell: the contracts' answer, and the type the
 // server describes for the SQL the compiler emits. The compiler types its stages
 // with the same functions, so there is one table and not two. Where the server
-// and the contracts disagree the cell refuses by name, and the test lists it.
+// has no such operation, or answers in a narrower type, the compiler converts an
+// operand first so that the contracts' answer holds (decisions/0026).
 
 type Arith = "ADD" | "SUB" | "MUL";
 
 const name = (rt: RType): string => rt.text || rt.kind;
-const wide = (rt: RType): boolean => rt.kind === "int" && (rt.bits ?? 64) >= 128;
 const int = (bits: number, signed: boolean): RType => t[`${signed ? "Int" : "UInt"}${bits}` as "Int8"].rt;
 /** The next size up; 256 bits is the last. */
 const next = (bits: number): number => Math.min(bits * 2, 256);
@@ -170,15 +170,11 @@ function numbers(what: string, ...operands: readonly RType[]): boolean {
   return operands.every((rt) => rt.kind !== "any");
 }
 
-/** `+`, `-` and `*`. Integers follow the server's promotion (S24); a float beside anything is `Float64`. */
+/** `+`, `-` and `*`. Integers follow the server's promotion (S24); a float beside anything is `Float64`, as a float. */
 export function arithmeticType(op: Arith, a: RType, b: RType): RType {
   if (!numbers("Arithmetic", a, b)) return ANY;
   const isNull = a.nullable || b.nullable;
-  if (a.kind === "float" || b.kind === "float") {
-    // The contracts say a float, and the server has no such operation (error 43).
-    if (wide(a) || wide(b)) notYet(`Arithmetic between ${name(a)} and ${name(b)}`);
-    return nullable(FLOAT, isNull);
-  }
+  if (a.kind === "float" || b.kind === "float") return nullable(FLOAT, isNull);
   if (a.kind === "decimal" || b.kind === "decimal") notYet("Decimal arithmetic (S13)");
   const [x, y] = [a.bits ?? 64, b.bits ?? 64];
   if (a.signed !== b.signed && (a.signed === false ? x : y) >= 64) {
@@ -198,10 +194,7 @@ export function quotientType(a: RType, b: RType): RType {
 /** `neg`: signed, and the next size up for an unsigned input. */
 export function negatedType(a: RType): RType {
   if (!numbers("neg", a) || a.kind !== "int" || a.signed !== false) return a;
-  const bits = a.bits ?? 64;
-  // The contracts say the next size up (O-17), and the server keeps 64 and 128 bits.
-  if (bits === 64 || bits === 128) notYet(`neg() of ${name(a)}`);
-  return nullable(int(next(bits), true), a.nullable);
+  return nullable(int(next(a.bits ?? 64), true), a.nullable);
 }
 
 /** `abs`: an integer becomes unsigned at its own width. */
@@ -216,14 +209,9 @@ export function widenedType(a: RType): RType {
   return nullable(a.kind === "float" ? FLOAT : int(next(a.bits ?? 64), a.signed !== false), a.nullable);
 }
 
-/** `pow`: `Float64`, NULL when the base is. */
+/** `pow`: `Float64`, NULL when the base or the exponent is. */
 export function powerType(a: RType, exponent: RType): RType {
-  if (!numbers("pow", a, exponent)) return ANY;
-  // The contracts say a float for every base and exponent, and the server has no pow of 128 bits or more (error 43).
-  if (wide(a) || wide(exponent)) notYet(`pow() with ${name(wide(a) ? a : exponent)}`);
-  // The contracts give the result the nullability of the base alone, and the server's is NULL when the exponent is.
-  if (exponent.nullable && !a.nullable) notYet("pow() with a Nullable exponent under a base that is not Nullable");
-  return nullable(FLOAT, a.nullable);
+  return numbers("pow", a, exponent) ? nullable(FLOAT, a.nullable || exponent.nullable) : ANY;
 }
 
 /** `sum`: 64 bits or the input's width; `Float64`; or a decimal at the widest precision of its size. Never NULL (S4). */

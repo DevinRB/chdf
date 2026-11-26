@@ -69,6 +69,12 @@ export function userName(name: unknown, what: string): string {
 // by name. So `sql()` on such a plan is E-CAPABILITY, never SQL that means
 // something else.
 
+/**
+ * An integer of 128 bits or more, as the `Float64` it is beside a float and under `pow`: the server has no such
+ * arithmetic and no such `pow` (error 43). A conversion function, so Nullable is kept whatever the session says (decisions/0026).
+ */
+const asFloat = (x: { sql: string; rt: RType }): string => (x.rt.kind === "int" && (x.rt.bits ?? 0) >= 128 ? `toFloat64(${x.sql})` : x.sql);
+
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|col|param|lit|unary|bin|cast|in|agg)$/;
 const KERNELS = /^(count|sum|mean|min|max|nunique|quantile)$/;
@@ -288,7 +294,11 @@ class Compiler {
         switch (node.op) {
           case "NOT": return { sql: `(NOT ${arg.sql})`, rt: arg.rt };
           case "IS_NULL": return { sql: `(${arg.sql} IS NULL)`, rt: BOOL };
-          case "NEG": return { sql: `negate(${arg.sql})`, rt: negatedType(arg.rt) };
+          case "NEG": {
+            // The server negates a UInt64 and a UInt128 in a signed type of the same width, which wraps. One size up does not.
+            const rt = negatedType(arg.rt);
+            return { sql: /^UInt(64|128)$/.test(arg.rt.text) ? `negate(to${rt.text}(${arg.sql}))` : `negate(${arg.sql})`, rt };
+          }
           case "ABS": return { sql: `abs(${arg.sql})`, rt: absoluteType(arg.rt) };
           default: return notYet(`Compiling ${node.op}`);
         }
@@ -324,10 +334,12 @@ class Compiler {
     const left = lhs ?? this.expr(node.lhs, stage, rhs.rt);
     const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "" } as const;
     if (node.op === "DIV") return { sql: `(toFloat64(${left.sql}) / toFloat64(${rhs.sql}))`, rt: quotientType(left.rt, rhs.rt) };
-    if (node.op === "POW") return { sql: `pow(${left.sql}, ${rhs.sql})`, rt: powerType(left.rt, rhs.rt) };
-    const sql = `(${left.sql} ${symbol[node.op]} ${rhs.sql})`;
-    if (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") return { sql, rt: arithmeticType(node.op, left.rt, rhs.rt) };
-    return { sql, rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
+    if (node.op === "POW") return { sql: `pow(${asFloat(left)}, ${asFloat(rhs)})`, rt: powerType(left.rt, rhs.rt) };
+    if (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") {
+      const float = left.rt.kind === "float" || rhs.rt.kind === "float";
+      return { sql: `(${float ? asFloat(left) : left.sql} ${symbol[node.op]} ${float ? asFloat(rhs) : rhs.sql})`, rt: arithmeticType(node.op, left.rt, rhs.rt) };
+    }
+    return { sql: `(${left.sql} ${symbol[node.op]} ${rhs.sql})`, rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
   }
 
   #agg(node: Extract<Node, { kind: "agg" }>, stage: Stage): { sql: string; rt: RType } {

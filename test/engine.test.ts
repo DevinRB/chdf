@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { inspect } from "node:util";
 import { count, lit, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
 import { corpus } from "./corpus.ts";
-import { engine, trades } from "./fixture.ts";
+import { engine, trades, wide } from "./fixture.ts";
 
 const db = engine();
 const both = [0, 1] as const;
@@ -77,6 +77,44 @@ test("S14 [fixture]: neg, abs, widen and pow mean what they say, whatever the se
     ]);
     assert.deepEqual(db.run(edge, settings), [{ wrapped: "-9223372036854775808", widened: "9223372036854775808", least: "128" }]);
   }
+});
+
+test("S14, S24 [fixture]: an integer of 128 bits or more beside a float and under pow, and neg of UInt64 and UInt128, give the contracts' answer, whatever the session says (decisions/0026)", () => {
+  // The server has no arithmetic between a wide integer and a float and no pow of one (error 43), and it negates a
+  // UInt64 into Int64 and a UInt128 into Int128, which wraps. The compiler converts an operand first. These are the values.
+  // 5b, 5c: the largest value of each type and the first past the signed range, where the server alone answers 1 and itself.
+  const negated = wide.select((r) => ({ k: r.k, u64: r.u64.neg(), u64n: r.u64n.neg(), u128: r.u128.neg(), u128n: r.u128n.neg() })).sortBy("k");
+  // 5a: i128 is 2^100 and u256 is 2^200, which a Float64 holds exactly; a NULL operand gives NULL.
+  const beside = wide
+    .select((r) => ({ k: r.k, add: r.i128.add(r.f64), sub: r.u128.sub(r.f64), mul: r.f32.mul(r.u256), nulls: r.i256n.sub(r.f64n), literal: r.f64.add(lit(2n ** 100n, t.Int128)) }))
+    .sortBy("k");
+  // 5d, 5e, 5f: a wide base, a wide exponent, both, a JavaScript number as the exponent, and a NULL exponent under a base that is never NULL.
+  const powers = wide
+    .select((r) => ({ k: r.k, base: r.u256.pow(r.f32), exponent: r.f64.pow(r.e), both: r.i128.pow(r.e), number: r.i128.pow(2), nulls: r.f64.pow(r.e_n), narrow: r.f64.pow(r.f64n) }))
+    .sortBy("k");
+  const profiles: Record<string, number>[] = [{}, { cast_keep_nullable: 1, sql_compatible_division_for_integers: 1 }, { enable_analyzer: 0 }];
+  for (const settings of profiles) {
+    assert.deepEqual(db.run(negated, settings), [
+      { k: "1", u64: "-18446744073709551615", u64n: "-9223372036854775808", u128: "-340282366920938463463374607431768211455", u128n: "-170141183460469231731687303715884105728" },
+      { k: "2", u64: "0", u64n: null, u128: "-1", u128n: null },
+    ]);
+    assert.deepEqual(db.run(beside, settings), [
+      { k: "1", add: "1.2676506002282294e30", sub: "3.402823669209385e38", mul: "8.034690221294951e59", nulls: "-4.5", literal: "1.2676506002282294e30" },
+      { k: "2", add: "-6.75", sub: "0.75", mul: "-20", nulls: null, literal: "1.2676506002282294e30" },
+    ]);
+    assert.deepEqual(db.run(powers, settings), [
+      { k: "1", base: "1.2676506002282294e30", exponent: "15.625", both: "2.037035976334486e90", number: "1.6069380442589903e60", nulls: "6.25", narrow: "3.952847075210474" },
+      { k: "2", base: "0.01", exponent: "0.0625", both: "49", number: "49", nulls: null, narrow: null },
+    ]);
+  }
+  // What the conversion is: the wide integer as the server's own toFloat64 of it, and then the server's operator.
+  assert.deepEqual(
+    db.query("SELECT toFloat64(i128) + f64 AS add, toFloat64(u128) - f64 AS sub, f32 * toFloat64(u256) AS mul, pow(toFloat64(u256), f32) AS base, pow(f64, toFloat64(e)) AS exponent FROM market.wide ORDER BY k"),
+    db.run(wide.select((r) => ({ k: r.k, add: r.i128.add(r.f64), sub: r.u128.sub(r.f64), mul: r.f32.mul(r.u256), base: r.u256.pow(r.f32), exponent: r.f64.pow(r.e) })).sortBy("k")).map(({ k: _, ...rest }) => rest),
+  );
+  // And what it replaces: the wrap, and the refusal.
+  assert.deepEqual(db.query("SELECT negate(u64) AS u64, negate(u128) AS u128 FROM market.wide WHERE k = 1"), [{ u64: "1", u128: "1" }]);
+  for (const sql of ["i128 + f64", "f32 * u256", "pow(u256, f32)", "pow(f64, e)"]) assert.throws(() => db.query(`SELECT ${sql} FROM market.wide`), /Code: 43\b/, sql);
 });
 
 test("§10 alias hygiene: an output name never captures an input column (O-3)", () => {
