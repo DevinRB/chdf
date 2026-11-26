@@ -48,3 +48,39 @@
 - No test is added. Discovery is not built, and the compiler emits none of these shapes yet; when it does, the stop is something the embedded engine can show (`statistics.rows_read` of `FORMAT JSON`), and belongs in `test/engine.test.ts` then.
 - Only the slice of E4 (issue #15) this hypothesis needs was run: one setting, `readonly` 1 and 2, one constraint kind, self-managed servers. E4 stays open.
 - What would reopen it: a server version on which the limit is no longer pushed to the read (the control would show it: bounded would equal unbounded); a table engine other than `MergeTree` (not measured: `Distributed`, views, `Merge`); a machine with many cores, where the overshoot should be larger.
+
+## Re-measured on 26.8
+
+2026-11-26 · the verdict does not change · decision 0020 moved the baseline to 26.8; index in decision 0021
+
+Everything above this heading is as it was written, on 26.3.71.3 and 26.11.2.4. 26.3 is now below the baseline. `experiments/E5/run.mjs` was run again, unchanged, on 26.8.47.5, 26.11.2.4 and the embedded 26.11.1.1: 291 measurements and 50 privilege checks, in `experiments/E5/results/`; the first run is in `experiments/E5/results/26.3/`.
+
+**What did not change.** All four points of the decision hold on 26.8.
+
+| `values`, rows read | 26.8.47.5 | 26.11.2.4 (this run) | 26.3.71.3 (as recorded above) |
+| :-- | --: | --: | --: |
+| No bound (control) | 20 000 000 | 20 000 000 | 20 000 000 |
+| Bound 1 000 | 2 000 | 2 000 | 2 000 |
+| Bound 100 000, ten runs | 261 636 to 327 045 | 261 636 to 327 045 | 261 636 to 327 045 |
+| Bound 1 000 000, ten runs | 1 047 687 to 1 244 295 | 1 047 306 to 1 244 295 | 1 113 096 to 1 178 886 |
+| Bound 10 000 000, ten runs | 10 045 637 to 10 241 864 | 10 045 256 to 10 176 455 | 10 035 370 to 10 241 864 |
+| Bound 1 000 000, `max_threads` 1 / 16 | 1 111 953 / 1 635 987 | 1 111 953 / 1 439 379 | 1 111 953 / 1 963 413 |
+| Bound 100 000 inside `WHERE qty = 7` (1 in 1 000) | 20 000 000 | 20 000 000 | 20 000 000 |
+| Bound 100 000 inside `ORDER BY ts DESC` | 20 000 000 | 20 000 000 | 20 000 000 |
+| Bound 1 000 000 with `max_rows_to_read = 1000000` | error 158 | error 158 | error 158 |
+
+- The subquery delivered exactly the bound in all 185 unfiltered bounded reads. The worst overshoot at the default four threads was 244 295 rows; at sixteen threads, 635 987.
+- The privilege table has the same outcome in every cell: the form with no setting ran for all five identities; sending `max_rows_to_read` was error 164 under `readonly = 1` and error 452 under the constraint; set to the bound it was error 158 for the two identities that may set it; the profile capped at a quarter of the table refused the unbounded read with error 158 and ran the bounded one.
+- `enable_analyzer` can still be turned off on 26.8, and it moved nothing beyond the run-to-run spread, as on 26.3.
+
+**What changed.** Two rows, neither of them a verdict. With the criterion inside the bound, 26.8 read 0 rows for a criterion no row passes (26.3: 20 000 000) and 327 426 for a criterion on the second key column (26.3: 3 219 202). 26.11 had already done both. The embedded 26.11.1.1 still reads as 26.3 did, so this is not explained by the version alone, and it was not investigated. The case the proposals rest on, a criterion one row in 1 000 passes, reads the whole table on every engine.
+
+**The proposals, restated for 26.8. They are still proposals.**
+
+1. *A narrowed frame.* As written. The numbers it cites hold on 26.8: 20 000 000 rows read for a bound of 100 000 when one row in 1 000 passes; 139 264 for an equality on the first key column, either way.
+2. *O-22.* As written, and still open. On 26.8, `ORDER BY` the sorting key inside the bound read 786 432 rows for 100 000 delivered and 20 000 000 with `optimize_read_in_order = 0`; newest-first by a column that is not the first key column read 20 000 000.
+3. *A profile's own read limit.* As written. Error 158 on a bounded read under a too-small `max_rows_to_read` is the same on 26.8.
+
+**Spec.** §4.5 and the §15 row now name 26.8 and 26.11. The §15 row's range for a bound of 10 million is 10.04 to 10.24 million, from this run. No other word of either changed.
+
+**Not established on 26.8** beyond what the README lists: the same four-core machine, `MergeTree` only, no Cloud.

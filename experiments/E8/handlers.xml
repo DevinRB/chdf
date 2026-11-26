@@ -2,8 +2,8 @@
   E8: the `handlers` seal target (spec §12.2), as two predefined queries.
   Copy into /etc/clickhouse-server/config.d/ of each server and restart it:
 
-    docker cp experiments/E8/handlers.xml exp-ch263:/etc/clickhouse-server/config.d/exp_e8.xml
-    docker restart exp-ch263
+    docker cp experiments/E8/handlers.xml exp-ch268:/etc/clickhouse-server/config.d/exp_e8.xml
+    docker restart exp-ch268
 
   <defaults/> keeps the ordinary HTTP interface, which the experiment needs for everything else.
   A real deployment of this target removes it: that is what locks the shape.

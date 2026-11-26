@@ -10,11 +10,17 @@
  },
  "engines": {
   "baseline": {
-   "version": "26.3.71.3",
+   "version": "26.8.47.5",
    "sources": {
     "system.constraints": {
-     "exists": false,
-     "error": "Unknown table expression identifier 'system.constraints' in scope SELECT * FROM system.constraints LIMIT 1. (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+     "exists": true,
+     "columns": [
+      "database String",
+      "table String",
+      "name String",
+      "type Enum8('CHECK' = 0, 'ASSUME' = 1)",
+      "expression String"
+     ]
     },
     "information_schema": {
      "tables": [
@@ -84,17 +90,17 @@
     "constraints_recognised": 38,
     "constraints_kept_as_text": 17,
     "server_round_trips": 34,
-    "round_trips_with_identical_text": 31,
+    "round_trips_with_identical_text": 30,
     "naive_control_wrong_on_tables": 5,
-    "definitions_read_on_server": 187,
-    "of": 187,
-    "constraints_found_on_server": 62,
-    "system_constraints_rows": null
+    "definitions_read_on_server": 202,
+    "of": 202,
+    "constraints_found_on_server": 55,
+    "system_constraints_rows": 55
    },
    "quirk": {
     "created": false,
-    "code": 27,
-    "error": "Cannot parse NaN. (CANNOT_PARSE_INPUT_ASSERTION_FAILED) (version 26.3.71.3 (official build))"
+    "code": 72,
+    "error": "Cannot read floating point value here: NYSE. (CANNOT_PARSE_NUMBER) (version 26.8.47.5 (official build))"
    }
   },
   "newest": {
@@ -184,10 +190,10 @@
     "server_round_trips": 34,
     "round_trips_with_identical_text": 30,
     "naive_control_wrong_on_tables": 5,
-    "definitions_read_on_server": 246,
-    "of": 246,
-    "constraints_found_on_server": 62,
-    "system_constraints_rows": 62
+    "definitions_read_on_server": 245,
+    "of": 245,
+    "constraints_found_on_server": 55,
+    "system_constraints_rows": 55
    },
    "quirk": {
     "created": false,
@@ -295,7 +301,7 @@
   }
  },
  "corpus": {
-  "baseline_and_newest_print_the_same": false,
+  "baseline_and_newest_print_the_same": true,
   "embedded_and_newest_print_the_same": true,
   "stored": {
    "shapes": {
@@ -393,13 +399,13 @@
      {
       "name": "and_nested",
       "type": "CHECK",
-      "expression": "(qty >= 1) AND ((price > 0) AND (code != 7))",
+      "expression": "((qty >= 1) AND ((price > 0) AND (code != 7)))",
       "shape": "and"
      },
      {
       "name": "parens",
       "type": "CHECK",
-      "expression": "qty <= 1000",
+      "expression": "(qty <= 1000)",
       "shape": "compare"
      },
      {
@@ -571,7 +577,7 @@
       "shape": null
      }
     ],
-    "definition_bytes": 2588,
+    "definition_bytes": 2592,
     "show_create_is_one_line": false,
     "naive_agrees": false
    },
@@ -614,7 +620,7 @@
    },
    "decoys": {
     "constraints": [],
-    "definition_bytes": 580,
+    "definition_bytes": 582,
     "show_create_is_one_line": false,
     "naive_agrees": false
    },
@@ -645,7 +651,7 @@
       "shape": null
      }
     ],
-    "definition_bytes": 450,
+    "definition_bytes": 452,
     "show_create_is_one_line": false,
     "naive_agrees": false
    },
@@ -681,20 +687,7 @@
     "naive_agrees": true
    }
   },
-  "printed_differently_by_newest": [
-   {
-    "table": "shapes",
-    "name": "and_nested",
-    "baseline": "(qty >= 1) AND ((price > 0) AND (code != 7))",
-    "newest": "((qty >= 1) AND ((price > 0) AND (code != 7)))"
-   },
-   {
-    "table": "shapes",
-    "name": "parens",
-    "baseline": "qty <= 1000",
-    "newest": "(qty <= 1000)"
-   }
-  ],
+  "printed_differently_by_newest": [],
   "shapes_agree_across_servers": true
  },
  "refusals": [
@@ -754,60 +747,59 @@
    "GRANT SELECT ON system.constraints": "ok",
    "exp_e6_table": {
     "system.tables: rows for the table": 1,
-    "system.tables: create_table_query bytes": 2590,
+    "system.tables: create_table_query bytes": 2594,
     "SHOW CREATE TABLE": "ok",
-    "system.constraints: rows for the table": "error 60",
+    "system.constraints: rows for the table": "error 497",
     "system.tables: rows for tables it has no grant on": 0,
-    "system.constraints: rows for tables it has no grant on": "error 60",
-    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "system.constraints error": "exp_e6_table: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.8.47.5 (official build))"
    },
    "exp_e6_column": {
     "system.tables: rows for the table": 1,
-    "system.tables: create_table_query bytes": 2590,
+    "system.tables: create_table_query bytes": 2594,
     "SHOW CREATE TABLE": "error 497",
-    "system.constraints: rows for the table": "error 60",
+    "system.constraints: rows for the table": "error 497",
     "system.tables: rows for tables it has no grant on": 0,
-    "system.constraints: rows for tables it has no grant on": "error 60",
-    "SHOW CREATE TABLE error": "exp_e6_column: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.3.71.3 (official build))",
-    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "SHOW CREATE TABLE error": "exp_e6_column: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.8.47.5 (official build))",
+    "system.constraints error": "exp_e6_column: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.8.47.5 (official build))"
    },
    "exp_e6_ro": {
     "system.tables: rows for the table": 1,
-    "system.tables: create_table_query bytes": 2590,
+    "system.tables: create_table_query bytes": 2594,
     "SHOW CREATE TABLE": "ok",
-    "system.constraints: rows for the table": "error 60",
+    "system.constraints: rows for the table": "error 497",
     "system.tables: rows for tables it has no grant on": 0,
-    "system.constraints: rows for tables it has no grant on": "error 60",
-    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "system.constraints error": "exp_e6_ro: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.8.47.5 (official build))"
    },
    "exp_e6_none": {
     "system.tables: rows for the table": 0,
     "system.tables: create_table_query bytes": 0,
     "SHOW CREATE TABLE": "error 497",
-    "system.constraints: rows for the table": "error 60",
+    "system.constraints: rows for the table": "error 497",
     "system.tables: rows for tables it has no grant on": 0,
-    "system.constraints: rows for tables it has no grant on": "error 60",
-    "SHOW CREATE TABLE error": "exp_e6_none: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.3.71.3 (official build))",
-    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "SHOW CREATE TABLE error": "exp_e6_none: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.8.47.5 (official build))",
+    "system.constraints error": "exp_e6_none: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.8.47.5 (official build))"
    },
    "exp_e6_show": {
     "system.tables: rows for the table": 1,
-    "system.tables: create_table_query bytes": 2590,
+    "system.tables: create_table_query bytes": 2594,
     "SHOW CREATE TABLE": "error 497",
-    "system.constraints: rows for the table": "error 60",
+    "system.constraints: rows for the table": "error 497",
     "system.tables: rows for tables it has no grant on": 0,
-    "system.constraints: rows for tables it has no grant on": "error 60",
-    "SHOW CREATE TABLE error": "exp_e6_show: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.3.71.3 (official build))",
-    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+    "system.constraints: rows for tables it has no grant on": "error 497",
+    "SHOW CREATE TABLE error": "exp_e6_show: Not enough privileges. To execute this query, it's necessary to have the grant SHOW COLUMNS ON exp_e6.shapes. (ACCESS_DENIED) (version 26.8.47.5 (official build))",
+    "system.constraints error": "exp_e6_show: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.constraints. (ACCESS_DENIED) (version 26.8.47.5 (official build))"
    },
    "exp_e6_granted": {
     "system.tables: rows for the table": 1,
-    "system.tables: create_table_query bytes": 2590,
+    "system.tables: create_table_query bytes": 2594,
     "SHOW CREATE TABLE": "ok",
-    "system.constraints: rows for the table": "error 60",
+    "system.constraints: rows for the table": 45,
     "system.tables: rows for tables it has no grant on": 0,
-    "system.constraints: rows for tables it has no grant on": "error 60",
-    "system.constraints error": "Unknown table expression identifier 'system.constraints' in scope SELECT count() AS c FROM system.constraints WHERE (database = 'exp_e6') AND (`table` = 'shapes'). (UNKNOWN_TABLE) (version 26.3.71.3 (official build))"
+    "system.constraints: rows for tables it has no grant on": 0
    }
   },
   "newest": {

@@ -2,11 +2,11 @@
 
 |  | Version | Parts | Rows | Marks |
 | :-- | :-- | --: | --: | --: |
-| baseline | 26.3.71.3 | 4 | 8 000 000 | 984 |
+| baseline | 26.8.47.5 | 4 | 8 000 000 | 984 |
 | newest | 26.11.2.4 | 4 | 8 000 000 | 984 |
 | embedded | 26.11.1.1 | — | — | — |
 
-## Index use: baseline (26.3.71.3), defaults
+## Index use: baseline (26.8.47.5), defaults
 
 | Form | Parameter | Flagged form | Specialised form | Same marks | Same result | PrimaryKey condition, flagged |
 | :-- | :-- | --: | --: | :-- | :-- | :-- |
@@ -36,14 +36,14 @@
 | `sym = 'S0007' OR ({_chdf_set_sym:UInt8} = 1 AND sym = {sym:String})` (with a second criterion on the key) | omitted | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0007', 'S0007']) 4/980` |
 | `(materialize({_chdf_set_sym:UInt8}) = 1 AND sym = {sym:String})` (control: not a constant) | set | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0042', 'S0042']) 4/980` |
 | `(materialize({_chdf_set_sym:UInt8}) = 1 AND sym = {sym:String})` (control: not a constant) | omitted | 0 rows, 0 marks | 0 rows, 0 marks | yes | yes | no key condition |
-| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from set) | 11 | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `and((ts in ['1767232800', +Inf)), (sym in ['S0042', 'S0042'])) 4/980` |
+| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from set) | 11 | 8 192 rows, 1 marks | 8 192 rows, 1 marks | yes | yes | `and((ts in ['1767232800', +Inf)), (sym in ['S0042', 'S0042'])) 1/245` |
 | `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from omitted) | 10 | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0042', 'S0042']) 4/980` |
-| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from set) | 01 | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `(ts in ['1767232800', +Inf)) 980/980` |
+| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from set) | 01 | 2 000 000 rows, 245 marks | 2 000 000 rows, 245 marks | yes | yes | `(ts in ['1767232800', +Inf)) 245/245` |
 | `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from omitted) | 00 | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `true 980/980` |
 | `({_chdf_set_syms:UInt8} = 0 OR sym IN {syms:Array(String)})` | set | 102 912 rows, 16 marks | 102 912 rows, 16 marks | yes | yes | `(sym in 3-element set) 16/980` |
 | `({_chdf_set_syms:UInt8} = 0 OR sym IN {syms:Array(String)})` | omitted | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `true 980/980` |
 
-## Index use: baseline (26.3.71.3), enable_analyzer=0
+## Index use: baseline (26.8.47.5), enable_analyzer=0
 
 | Form | Parameter | Flagged form | Specialised form | Same marks | Same result | PrimaryKey condition, flagged |
 | :-- | :-- | --: | --: | :-- | :-- | :-- |
@@ -73,14 +73,14 @@
 | `sym = 'S0007' OR ({_chdf_set_sym:UInt8} = 1 AND sym = {sym:String})` (with a second criterion on the key) | omitted | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0007', 'S0007']) 4/980` |
 | `(materialize({_chdf_set_sym:UInt8}) = 1 AND sym = {sym:String})` (control: not a constant) | set | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0042', 'S0042']) 4/980` |
 | `(materialize({_chdf_set_sym:UInt8}) = 1 AND sym = {sym:String})` (control: not a constant) | omitted | 0 rows, 0 marks | 0 rows, 0 marks | yes | yes | no key condition |
-| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from set) | 11 | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `and((ts in ['1767232800', +Inf)), (sym in ['S0042', 'S0042'])) 4/980` |
+| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from set) | 11 | 8 192 rows, 1 marks | 8 192 rows, 1 marks | yes | yes | `and((ts in ['1767232800', +Inf)), (sym in ['S0042', 'S0042'])) 1/245` |
 | `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from omitted) | 10 | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0042', 'S0042']) 4/980` |
-| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from set) | 01 | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `(ts in ['1767232800', +Inf)) 980/980` |
+| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from set) | 01 | 2 000 000 rows, 245 marks | 2 000 000 rows, 245 marks | yes | yes | `(ts in ['1767232800', +Inf)) 245/245` |
 | `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from omitted) | 00 | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `true 980/980` |
 | `({_chdf_set_syms:UInt8} = 0 OR sym IN {syms:Array(String)})` | set | 102 912 rows, 16 marks | 102 912 rows, 16 marks | yes | yes | `(sym in 3-element set) 16/980` |
 | `({_chdf_set_syms:UInt8} = 0 OR sym IN {syms:Array(String)})` | omitted | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `true 980/980` |
 
-## Index use: baseline (26.3.71.3), enable_analyzer=1
+## Index use: baseline (26.8.47.5), enable_analyzer=1
 
 | Form | Parameter | Flagged form | Specialised form | Same marks | Same result | PrimaryKey condition, flagged |
 | :-- | :-- | --: | --: | :-- | :-- | :-- |
@@ -110,9 +110,9 @@
 | `sym = 'S0007' OR ({_chdf_set_sym:UInt8} = 1 AND sym = {sym:String})` (with a second criterion on the key) | omitted | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0007', 'S0007']) 4/980` |
 | `(materialize({_chdf_set_sym:UInt8}) = 1 AND sym = {sym:String})` (control: not a constant) | set | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0042', 'S0042']) 4/980` |
 | `(materialize({_chdf_set_sym:UInt8}) = 1 AND sym = {sym:String})` (control: not a constant) | omitted | 0 rows, 0 marks | 0 rows, 0 marks | yes | yes | no key condition |
-| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from set) | 11 | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `and((ts in ['1767232800', +Inf)), (sym in ['S0042', 'S0042'])) 4/980` |
+| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from set) | 11 | 8 192 rows, 1 marks | 8 192 rows, 1 marks | yes | yes | `and((ts in ['1767232800', +Inf)), (sym in ['S0042', 'S0042'])) 1/245` |
 | `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym set, from omitted) | 10 | 32 768 rows, 4 marks | 32 768 rows, 4 marks | yes | yes | `(sym in ['S0042', 'S0042']) 4/980` |
-| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from set) | 01 | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `(ts in ['1767232800', +Inf)) 980/980` |
+| `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from set) | 01 | 2 000 000 rows, 245 marks | 2 000 000 rows, 245 marks | yes | yes | `(ts in ['1767232800', +Inf)) 245/245` |
 | `({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String}) AND ({_chdf_set_from:UInt8} = 0 OR ts >= {from:DateTime64(3, 'UTC')})` (sym omitted, from omitted) | 00 | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `true 980/980` |
 | `({_chdf_set_syms:UInt8} = 0 OR sym IN {syms:Array(String)})` | set | 102 912 rows, 16 marks | 102 912 rows, 16 marks | yes | yes | `(sym in 3-element set) 16/980` |
 | `({_chdf_set_syms:UInt8} = 0 OR sym IN {syms:Array(String)})` | omitted | 8 000 000 rows, 980 marks | 8 000 000 rows, 980 marks | yes | yes | `true 980/980` |
@@ -282,7 +282,7 @@
 ## The form of spec §10 on each seal target
 
 
-baseline (26.3.71.3)
+baseline (26.8.47.5)
 
 | Target | flagged, set | specialised, set | flagged, omitted | specialised, omitted |
 | :-- | --: | --: | --: | --: |

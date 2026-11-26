@@ -7,7 +7,7 @@
 //   EXP_NEWEST_URL     the newest server,   default http://127.0.0.1:28124
 //
 // Start them as the nightly workflow does (.github/workflows/nightly.yml):
-//   docker run -d --name exp-ch263 -e CLICKHOUSE_SKIP_USER_SETUP=1 -p 28123:8123 clickhouse/clickhouse-server:26.3
+//   docker run -d --name exp-ch268 -e CLICKHOUSE_SKIP_USER_SETUP=1 -p 28123:8123 clickhouse/clickhouse-server:26.8
 //   docker run -d --name exp-chnew -e CLICKHOUSE_SKIP_USER_SETUP=1 -p 28124:8123 clickhouse/clickhouse-server:latest
 
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
