@@ -219,7 +219,7 @@ Tables outside the eager scope are name-only handles. `await table.open()` reads
 | :-- | :-- | :-- |
 | Tables: engine, sorting, primary, partition and sampling keys, comment, row and byte totals | `system.tables` | `info()`, the advisor, cost hints |
 | Columns: type, comment, default kind, key flags, compressed size, statistics types | `system.columns` | Types, hover text, domains, cost hints |
-| Constraints: `CHECK` and `ASSUME` expressions | `system.constraints`, where the server has it **[HYP M0]** | Declared domains (§4.2) |
+| Constraints: `CHECK` and `ASSUME` expressions | `system.constraints`, where the server has it and the identity may read it. Measured (experiment E6, decision 0017): 26.3 has no such table; 26.11 has it, and reading it needs `SELECT ON system.constraints`. The definition in `system.tables` (`create_table_query`) carries every constraint on both. Which of the two is read is **[OPEN O-21]** | Declared domains (§4.2) |
 | Dictionaries: keys, attributes, element count, comment | `system.dictionaries` | Labels (§4.3) |
 
 Skipping indices and projections are read on demand by the advisor.
@@ -1011,7 +1011,7 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | Every injected mid-stream failure is detected on every tier | Buffer small results; restrict streaming |
 | The settings each `readonly` level can change match §9.1 on Cloud and self-managed | Revise the probe table |
 | A row-limited subquery stops reading at its limit, with no settings privilege. **Measured (E5, decision 0016):** true on 26.3 and 26.11 for a read with no criterion: a bound of 10 million read 10.03 to 10.25 million of 20 million rows, under every `readonly` level and settings constraint tried. Not true of rows read when a criterion or an order is inside the bound | Bound discovery with `max_rows_to_read` where changeable; elsewhere it needs `scan: "full"` |
-| `system.constraints` exists on the baseline | Read constraints from the table definition, or drop declared ranges (O-21) |
+| `system.constraints` exists on the baseline. **Measured, and false** (E6, decision 0017): 26.3 has no such table; 26.11 has it behind a grant of its own. The table definition carries the constraints on both | Read constraints from the table definition, or drop declared ranges (O-21) |
 | A synchronous 128-bit hash of canonical node bytes adds no measurable cost to building a chain. **Measured, and false as worded** (E7, decision 0009): the function is not the cost, but a node's canonical bytes are, at about 5 µs a node against 2 to 4 µs for the verb | Hash lazily at `sql()`, and keep structural comparison for subplans. **Taken:** hashes are computed when first asked for and kept per node (§3.1) |
 | Sharing unchanged column expressions between frames keeps a schema-changing verb on a 400-column table to one namespace allocation (§5.1) | Pure getters (O-1) |
 | The server rejects an unset substitution on every seal target, and folds a constant presence flag before index analysis (O-23) | One sealed variant per combination of optional parameters, up to a stated bound |
