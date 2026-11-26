@@ -1,0 +1,149 @@
+// One use of every member that is built: a real call through the public surface,
+// typed by the contracts, that returns a frame.
+//
+// This is what "built" means in dogfood/golden/surface.txt. coverage.ts counts a
+// verb or an operator as built when its use here returns a frame whose plan
+// loads back from its canonical bytes as the same plan; a member with no use is
+// counted only if it refuses by name. A stub that throws something else, or
+// returns something that is not a plan, cannot count.
+//
+// It imports nothing but the library, so the same table runs in a browser
+// (tools/browsers.ts) and with the network, the clock, randomness, timers and
+// storage taken away (test/builders.ts, L10).
+
+import { ago, count, law, lit, param, t, tableRef, when, type AnyFrame, type Typed } from "../src/index.ts";
+
+export const probe = tableRef("probe", "probe", {
+  n: t.UInt32,
+  x: t.Float64,
+  q: t.Nullable(t.Float64),
+  b: t.Bool,
+  s: t.String,
+  e: t.Enum("up", "down"),
+  ts: t.DateTime64(3, "UTC"),
+  d: t.Date,
+  m: t.Map(t.String, t.UInt8),
+  a: t.Array(t.UInt8),
+});
+
+/** Something to join: it shares `n`, `ts` and `x` with the probe. */
+export const other = tableRef("probe", "other", { n: t.UInt32, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, x: t.Float64, y: t.String });
+
+type R = typeof probe.c;
+
+/** The member in a selected column, in a predicate, and in a measure. */
+const column = (build: (r: R) => Typed<"row">) => (): AnyFrame => probe.select((r) => ({ v: build(r) }));
+const criterion = (build: (r: R) => Typed<"row", any, boolean>) => (): AnyFrame => probe.filter((r) => build(r) as never);
+const measure = (build: (r: R) => Typed<"agg">) => (): AnyFrame => probe.agg((r) => ({ v: build(r) }));
+
+export const uses: Readonly<Record<string, () => AnyFrame>> = {
+  // ---- constructors ---------------------------------------------------------
+  tableRef: () => tableRef("probe", "third", { n: t.UInt8 }),
+  count: measure(() => count()),
+  lit: criterion((r) => r.x.lt(lit(1.5, t.Float64))),
+  param: criterion((r) => r.n.eq(param("n"))),
+  "ParamBuilder.optional": criterion((r) => r.n.eq(param.optional("n"))),
+  ago: criterion((r) => r.ts.ge(ago("1h"))),
+  when: column((r) => when([[r.n.gt(1), r.s]], "few")),
+  "law.unique": () => probe.expect(law.unique("n", "s"), { assume: true }),
+  "law.notNull": () => probe.expect(law.notNull("n")),
+  "law.causal": () => probe.expect(law.causal(), { check: true }),
+
+  // ---- frames -----------------------------------------------------------------
+  "Frame.c": () => probe.filter(probe.c.n.gt(1)),
+  "Frame.col": () => probe.filter(probe.col("n").gt(1)),
+  "Frame.filter": () => probe.filter((r) => [r.b, r.n.gt(1)]),
+  "Frame.select": () => probe.select("n", "s"),
+  "Frame.drop": () => probe.drop("a", "m"),
+  "Frame.rename": () => probe.rename({ n: "count" }),
+  "Frame.assign": () => probe.assign((r) => ({ twice: r.n.mul(2) })),
+  "Frame.sortBy": () => probe.sortBy("s", { by: "n", dir: "desc", nulls: "first" }),
+  "Frame.limit": () => probe.limit(10, { offset: 5 }),
+  "Frame.distinct": () => probe.distinct(),
+  "Frame.distinctValues": () => probe.distinctValues("s", { dropNull: true }),
+  "Frame.valueCounts": () => probe.valueCounts("s"),
+  "Frame.nanToNull": () => probe.nanToNull(),
+  "Frame.groupBy": () => probe.groupBy(["s", "e"], { dropNull: true }).agg(() => ({ rows: count() })),
+  "Grouped.agg": () => probe.groupBy("s").agg((r) => ({ total: r.n.sum() })),
+  "Frame.agg": () => probe.agg((r) => ({ total: r.n.sum() })),
+  "Frame.resample": () => probe.resample("5m", { on: "ts" }).agg(() => ({ rows: count() })),
+  "Resampled.agg": () => probe.resample("1mo", { on: "ts", by: ["s"], tz: "Europe/Paris", label: "right", fill: { policy: "locf", stalenessCap: "1d" } }).agg((r) => ({ total: r.n.sum() })),
+  "Frame.join": () => probe.join(other, { on: "n", how: "left", where: (l, r) => l.x.lt(r.x) }),
+  "Frame.asofJoin": () => probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq" }),
+  "Frame.union": () => probe.union(probe.filter((r) => r.b), probe.limit(1)),
+  "Frame.latestBy": () => probe.latestBy({ key: ["s", "e"], orderBy: ["ts", { by: "n", dir: "desc" }] }),
+  "Frame.pipe": () => probe.pipe((frame) => frame.limit(1)),
+  "Frame.untyped": () => probe.untyped(),
+  "Frame.typed": () => probe.typed<{ n: { dtype: { t: "any" }; nullable: boolean } }>(),
+  "Frame.bind": () => probe.filter((r) => r.n.gt(param("least"))).bind({ least: 1 }),
+  "Frame.expect": () => probe.groupBy("s").agg(() => ({ rows: count() })).expect(law.unique("s")),
+  "Frame.withRoles": () => probe.withRoles({ entityKeys: ["s"], eventTime: "ts", dimensions: [["s", { values: ["a", "b"] }]] }),
+  "Frame.sql": () => {
+    const frame = probe.limit(1);
+    frame.sql();
+    return frame;
+  },
+  "Frame.toIR": () => {
+    const frame = probe.limit(2);
+    frame.toIR();
+    return frame;
+  },
+
+  // ---- expressions ------------------------------------------------------------
+  "CoreOps.eq": criterion((r) => r.n.eq(1)),
+  "CoreOps.ne": criterion((r) => r.s.ne("x")),
+  "CoreOps.isIn": criterion((r) => r.e.isIn(["up"])),
+  "CoreOps.isNull": criterion((r) => r.q.isNull()),
+  "CoreOps.notNull": criterion((r) => r.q.notNull()),
+  "CoreOps.fillNull": column((r) => r.q.fillNull(0)),
+  "CoreOps.cast": column((r) => r.n.cast(t.Nullable(t.Float64))),
+  "CoreOps.as": column((r) => r.s.as(t.UUID)),
+  "OrderOps.lt": criterion((r) => r.n.lt(1)),
+  "OrderOps.le": criterion((r) => r.n.le(1)),
+  "OrderOps.gt": criterion((r) => r.n.gt(1)),
+  "OrderOps.ge": criterion((r) => r.n.ge(1)),
+  "OrderOps.between": criterion((r) => r.n.between(1, 9)),
+  "NumericOps.add": column((r) => r.n.add(1)),
+  "NumericOps.sub": column((r) => r.n.sub(1)),
+  "NumericOps.mul": column((r) => r.n.mul(r.n)),
+  "NumericOps.div": column((r) => r.n.div(2)),
+  "NumericOps.floordiv": column((r) => r.n.floordiv(2)),
+  "NumericOps.pow": column((r) => r.n.pow(2)),
+  "NumericOps.neg": column((r) => r.n.neg()),
+  "NumericOps.abs": column((r) => r.x.abs()),
+  "NumericOps.widen": column((r) => r.n.widen()),
+  "FloatOps.isNaN": criterion((r) => r.x.isNaN()),
+  "FloatOps.nanToNull": column((r) => r.x.nanToNull()),
+  "BoolOps.and": criterion((r) => r.b.and(r.n.gt(1))),
+  "BoolOps.or": criterion((r) => r.b.or(r.n.gt(1))),
+  "BoolOps.not": criterion((r) => r.b.not()),
+  "TimeAccessors.inRange": criterion((r) => r.ts.inRange("2026-01-01T00:00:00Z", ago("1h"))),
+  "MapAccessors.at": column((r) => r.m.at("key")),
+
+  // ---- reductions -------------------------------------------------------------
+  "CommonKernels.count": measure((r) => r.q.count()),
+  "CommonKernels.nunique": measure((r) => r.s.nunique({ approx: true })),
+  "CommonKernels.first": measure((r) => r.s.first({ orderBy: "ts" })),
+  "CommonKernels.last": measure((r) => r.s.last()),
+  "CommonKernels.shift": column((r) => r.n.shift(1, { by: "s", orderBy: ["ts", { by: r.n, dir: "desc" }] })),
+  "OrderKernels.min": measure((r) => r.ts.min()),
+  "OrderKernels.max": measure((r) => r.s.max()),
+  "NumericKernels.sum": measure((r) => r.n.sum({ minCount: 2 })),
+  "NumericKernels.sumOrNull": measure((r) => r.n.sumOrNull()),
+  "NumericKernels.mean": measure((r) => r.n.mean()),
+  "NumericKernels.median": measure((r) => r.x.median({ approx: true })),
+  "NumericKernels.quantile": measure((r) => r.x.quantile(0.95)),
+  "NumericKernels.std": measure((r) => r.x.std()),
+  "NumericKernels.var": measure((r) => r.x.var({ ddof: 0 })),
+  "NumericKernels.cov": measure((r) => r.x.cov(r.n)),
+  "NumericKernels.corr": measure((r) => r.x.corr(r.n)),
+  "NumericKernels.wavg": measure((r) => r.x.wavg(r.n)),
+  "NumericKernels.ewm": measure((r) => r.x.ewm({ halflife: "1h", orderBy: "ts" })),
+  "NumericKernels.diff": column((r) => r.n.diff(1, { orderBy: "ts" })),
+  "BoolKernels.sum": measure((r) => r.b.sum()),
+  "BoolKernels.mean": measure((r) => r.b.mean()),
+  "AggOps.where": measure((r) => r.n.sum().where(r.b)),
+  "AggOps.distinct": measure((r) => r.s.count().distinct()),
+  "AggOps.cum": column((r) => r.n.sum().cum({ by: "s", orderBy: "ts" })),
+  "AggOps.over": column((r) => r.x.mean().over({ by: ["s", r.e], support: "perLeaf" })),
+};

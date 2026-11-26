@@ -25,7 +25,8 @@ test("README: the errors shown are the errors raised", () => {
   const raised = [
     () => trades.filter((r) => r.side.eq("HOLD" as never)),
     () => trades.select("prise" as never),
-    () => (trades as unknown as { join(): unknown }).join(),
+    // The join is built: it has a plan, a schema and a hash. Its lowering is what is missing.
+    () => trades.join(trades, { on: "side", how: "semi" }).sql(),
   ].map((attempt) => {
     try {
       attempt();

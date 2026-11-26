@@ -27,6 +27,8 @@ export interface RType {
   /** Suggested values. They complete and never restrict. */
   readonly hint?: readonly string[];
   readonly item?: RType;
+  /** A `Map`: the type of its keys. `item` is the type of its values. */
+  readonly key?: RType;
 }
 
 /** A server type as a value. `text` is the declared type; `rt` is what the client models. */
@@ -50,10 +52,12 @@ function count(value: unknown, what: string, min: number, max: number): number {
   return value;
 }
 
-function zone(tz: string): string {
-  if (typeof tz !== "string" || !TZ.test(tz)) fail("E-TYPE", `${JSON.stringify(tz)} is not a time-zone name.`);
-  return `'${tz}'`;
+/** A time-zone name, as it may stand in type text and in a bucket (L8). */
+export function tzName(tz: unknown): string {
+  return typeof tz === "string" && TZ.test(tz) ? tz : fail("E-TYPE", `${JSON.stringify(tz)} is not a time-zone name.`);
 }
+
+const zone = (tz: string): string => `'${tzName(tz)}'`;
 
 /** A string literal inside type text, as the server writes one. */
 export function quoteLabel(label: string): string {
@@ -112,7 +116,7 @@ export const t = Object.freeze({
     return spec(`Array(${item.text})`, { kind: "array", item: item.rt });
   },
   Map(key: TypeSpecImpl, value: TypeSpecImpl): TypeSpecImpl {
-    return spec(`Map(${key.text}, ${value.text})`, { kind: "map", item: value.rt });
+    return spec(`Map(${key.text}, ${value.text})`, { kind: "map", key: key.rt, item: value.rt });
   },
   /** A type outside the modelled subset. Its text passes the type grammar (L8). */
   opaque(text: string): TypeSpecImpl {

@@ -14,7 +14,7 @@ import { t as runtimeTypes } from "../src/types.ts";
 import { corpus } from "./corpus.ts";
 import { trades } from "./fixture.ts";
 import { bindingsOf } from "./generate.ts";
-import { chainText, forged, honest, namesText, nestedText, permalinks, places, ran, wideText } from "./permalinks.ts";
+import { chainText, forged, honest, namesText, nestedText, permalinks, places, ran, reads, wideText } from "./permalinks.ts";
 import { apply, generate, orders, sources as orderSources, ways, type Step, type Told } from "./ways.ts";
 
 // Some plans here are plain data or come from the implementation's own frames, which the public types do not know.
@@ -151,6 +151,16 @@ test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thr
   assert.equal(({} as { polluted?: unknown }).polluted, undefined);
   assert.equal(([] as { polluted?: unknown }).polluted, undefined);
   assert.deepEqual([Object.getOwnPropertyNames(Object.prototype), Object.getOwnPropertyNames(Array.prototype), Object.getOwnPropertyNames(Function.prototype)].map(String), before);
+});
+
+test("L11 [fixture]: what left the malicious list because a builder now writes it loads as itself, and compiling it refuses by name", () => {
+  assert.equal(reads.length, 4);
+  for (const { what, plan } of reads) {
+    const loaded = loadPlan(plan, SAFE);
+    assert.equal(canonicalize(loaded), canonicalize(JSON.parse(plan as string)), what);
+    assert.notEqual(canonicalize(loaded), canonicalize(honest), what);
+    assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
+  }
 });
 
 /** SQL with every quoted name taken out, read as the server reads one: what is left is the text the compiler wrote. */

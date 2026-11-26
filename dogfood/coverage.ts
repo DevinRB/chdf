@@ -2,19 +2,28 @@
 // in a checklist. tools/surface.ts reads the specified surface out of
 // spec/contracts.ts; this file asks the running library about each member.
 //
-//   built      it exists and does not refuse by name
+//   built      it exists and does not refuse by name. For a constructor, a
+//              frame verb, an expression operator or a reduction that is not
+//              enough: its use in dogfood/uses.ts, a real call typed by the
+//              contracts, must return a frame whose plan loads back from its
+//              canonical bytes as the same plan
 //   specified  it exists and refuses with E-CAPABILITY (or needs a transport
 //              that does not exist yet)
 //   missing    the contracts name it and nothing is there: a gate failure,
 //              because code that type-checks would fail as "not a function"
 //
+// "Built" is the builder: the member makes its node of the plan, checked and
+// typed as far as a builder can. It does not say that `sql()` can lower that
+// node yet. Whether a chain compiles and answers is what the ladder of
+// queries.ts measures, and compiling what has no lowering refuses by name.
 // "Built" is a floor, not a verdict: how well a member works is the business
 // of the tests and of the questions in queries.ts.
 
 import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
-import { ChdfError, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
 import { surface } from "../tools/surface.ts";
+import { probe, uses } from "./uses.ts";
 
 export type Status = "built" | "specified" | "missing";
 export interface Member {
@@ -30,15 +39,6 @@ export interface Coverage {
   readonly groups: readonly { readonly group: string; readonly built: number; readonly total: number }[];
 }
 
-const probe = tableRef("probe", "probe", {
-  n: t.UInt32,
-  x: t.Float64,
-  b: t.Bool,
-  s: t.String,
-  ts: t.DateTime64(3, "UTC"),
-  m: t.Map(t.String, t.UInt8),
-  a: t.Array(t.UInt8),
-});
 const offline = probe as unknown as Record<string, (...args: unknown[]) => unknown>;
 const lib = chdf as unknown as Record<string, unknown>;
 
@@ -112,6 +112,27 @@ function status(receiver: unknown, path: string): Status {
   }
 }
 
+/** The groups whose members make a part of a plan: for these, not refusing is not yet being built. */
+const BUILDERS = new Set(["Frame verbs", "Expressions", "Reductions"]);
+
+/**
+ * The use of a member that does not refuse by name: it returns a frame, and the plan of that frame is a
+ * permalink. Anything else is a failure of this probe, not a status: a member that neither refuses by
+ * name nor builds a plan is a stub, and a stub must not be counted.
+ */
+function proven(group: string, name: string): Status {
+  const use = uses[name];
+  if (!use) {
+    if (!BUILDERS.has(group)) return "built";
+    throw new Error(`${name} does not refuse by name, and dogfood/uses.ts has no use of it. A member counts as built when a real call builds a plan: add its use.`);
+  }
+  const plan = use().toIR();
+  const bytes = canonicalize(plan);
+  const back = loadPlan(bytes, { mode: "safe" });
+  if (canonicalize(back) !== bytes || planHash(back) !== planHash(plan)) throw new Error(`${name}: the plan its use builds does not load back as itself.`);
+  return "built";
+}
+
 export function coverage(): Coverage {
   const specified = surface();
   const members: Member[] = [];
@@ -128,7 +149,7 @@ export function coverage(): Coverage {
     const group = name === "catalog" || name === "connect" ? "Catalog and connection" : "Types and constructors";
     const value = lib[name];
     if (value === undefined) members.push({ group, name, status: "missing" });
-    else if (typeof value === "function") members.push({ group, name, status: status(lib, name) });
+    else if (typeof value === "function") members.push({ group, name, status: status(lib, name) === "built" ? proven(group, name) : "specified" });
     else members.push({ group, name, status: status(value, "anything") === "specified" ? "specified" : "built" });
   }
 
@@ -146,7 +167,8 @@ export function coverage(): Coverage {
       refused = true;
     }
     for (const member of specified.interfaces[name] ?? []) {
-      members.push({ group, name: `${name}.${member}`, status: refused ? "specified" : status(receiver, member) });
+      const found = refused ? "specified" : status(receiver, member);
+      members.push({ group, name: `${name}.${member}`, status: found === "built" ? proven(group, `${name}.${member}`) : found });
     }
   }
 

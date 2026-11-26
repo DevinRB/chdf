@@ -9,7 +9,7 @@
 import type * as C from "../spec/contracts.ts";
 import { fnName, ident } from "./classify.ts";
 import { ChdfError, notYet } from "./errors.ts";
-import { count as countImpl, literal, param as paramImpl } from "./expr.ts";
+import { ago as agoImpl, count as countImpl, law as lawImpl, literal, param as paramImpl, when as whenImpl } from "./expr.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
 import { loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
@@ -25,6 +25,9 @@ export const planHash = planHashImpl as unknown as typeof C.planHash;
 export const loadPlan = loadPlanImpl as unknown as typeof C.loadPlan;
 
 export const lit = literal as unknown as typeof C.lit;
+export const ago = agoImpl as unknown as typeof C.ago;
+export const when = whenImpl as unknown as typeof C.when;
+export const law = lawImpl as unknown as typeof C.law;
 
 // Specified, not built yet. Each exists so that what type-checks also loads,
 // and refuses by name instead of failing as "not a function". dogfood/coverage.ts
@@ -38,15 +41,12 @@ const laterNamespace = <T>(name: string): T =>
   }) as T;
 
 export const rolesOf = later<typeof C.rolesOf>("rolesOf");
-export const ago = later<typeof C.ago>("ago");
-export const when = later<typeof C.when>("when");
 export const expr = later<typeof C.expr>("expr");
 export const sql = later<typeof C.sql>("sql");
 export const catalog = later<typeof C.catalog>("catalog");
 export const connect = later<typeof C.connect>("connect");
 export const toSource = later<typeof C.toSource>("toSource");
 export const parseSource = later<typeof C.parseSource>("parseSource");
-export const law = laterNamespace<typeof C.law>("law");
 export const fn = laterNamespace<C.FnNamespace>("fn");
 export const aggFn = laterNamespace<C.AggFnNamespace>("aggFn");
 /** The two classifiers are built (spec §3.1 rule 8); the constructors beside them are not yet. */

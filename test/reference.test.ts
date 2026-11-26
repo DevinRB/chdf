@@ -15,6 +15,7 @@ import { coverage } from "../dogfood/coverage.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/schema.ts";
+import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
@@ -81,9 +82,31 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Builders.fnName": "a classifier",
   "TypeSpecs.Hint": "a String to the server: its suggestions never reach a plan",
   "TypeSpecs.Array": "takes no literal, and no array operator is built",
-  "TypeSpecs.Map": "takes no literal, and no map operator is built",
+  "TypeSpecs.Map": "takes no literal, and its one operator, `at`, is built and not compiled",
   "TypeSpecs.opaque": "a type outside the modelled subset: the interpreter does not model it either",
 };
+
+/**
+ * Built, and not compiled yet (issue #26). Each of these makes its node of the plan, and `sql()` on a plan that holds
+ * the node refuses by name, so there is no SQL to send a server and nothing to hold the interpreter to. The generator
+ * draws none of them: a plan it drew with one would be a case no engine could answer.
+ *
+ * Closed three ways. A member here that the generator reaches, or that is no longer built, fails the test below. So
+ * does a built member that is neither reached nor listed. And so does a member here whose use in dogfood/uses.ts
+ * compiles: the day a lowering lands, its line goes, and the generator and the interpreter take the verb on.
+ */
+const NOT_COMPILED: readonly string[] = [
+  // Verbs: joins (A11), time buckets and row picks (M2), roles and laws (A7).
+  "Frame.join", "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull", "Frame.expect", "Frame.withRoles",
+  // Constructors whose nodes wait with them.
+  "ago", "when", "law.unique", "law.notNull", "law.causal",
+  // Operators: numerics (A10) and the rest of pass 1 (A6).
+  "CoreOps.fillNull", "CoreOps.cast", "CoreOps.as", "NumericOps.floordiv", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
+  // Reductions, combinators and scopes (A9), and what needs an order (M2).
+  "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift",
+  "NumericKernels.sumOrNull", "NumericKernels.std", "NumericKernels.var", "NumericKernels.cov", "NumericKernels.corr", "NumericKernels.wavg", "NumericKernels.ewm", "NumericKernels.diff",
+  "AggOps.distinct", "AggOps.cum", "AggOps.over",
+];
 
 test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
   const types = new Set(cases.flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
@@ -100,7 +123,12 @@ test("the generator reaches every built verb, expression, reduction, constructor
   assert.ok(built.length > 80, `${built.length} members are built`);
   const unreached = built.filter((member) => !reaches(member));
   // A member built after this was written lands here until the generator draws it and the interpreter evaluates it.
-  assert.deepEqual(unreached.sort(), Object.keys(NOT_A_PLAN).sort(), "built and not reached by the generator, against the list of what cannot be");
+  assert.deepEqual(unreached.sort(), [...Object.keys(NOT_A_PLAN), ...NOT_COMPILED].sort(), "built and not reached by the generator, against the lists of what cannot be and of what has no lowering yet");
+  for (const member of NOT_COMPILED) {
+    // Its use builds a plan, as "built" means (dogfood/coverage.ts), and compiling that plan refuses by name.
+    const frame = uses[member]!() as unknown as { sql(): unknown };
+    assert.throws(() => frame.sql(), /^ChdfError: E-CAPABILITY: Compiling /, `${member} compiles now: take it off NOT_COMPILED, and have the generator draw it and the interpreter evaluate it`);
+  }
   for (const verb of ["filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "distinctValues", "valueCounts", "groupBy", "agg", "pipe", "untyped", "typed", "bind"]) {
     assert.ok(reached.has(`Frame.${verb}`) && built.includes(`Frame.${verb}`), verb);
   }

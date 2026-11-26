@@ -21,6 +21,7 @@
     "laws": "node tools/laws.ts",
     "status": "node dogfood/report.ts",
     "surface": "node dogfood/coverage.ts --list",
+    "browsers": "node tools/browsers.ts",
     "support": "node tools/conformance.ts readme"
   },
   "devDependencies": {

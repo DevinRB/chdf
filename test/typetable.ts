@@ -284,7 +284,11 @@ export function walk(db: Describer, settings: Settings = {}, only: (instance: In
       const out: Record<string, Expr> = {};
       for (const instance of batch) {
         try {
-          out[`c${made.length}`] = build(instance, r);
+          const built = build(instance, r);
+          // The builder may make what the compiler has no lowering for yet (issue #26): then it is `sql()` that
+          // refuses by name, and one such expression would refuse the whole piece. So each is compiled alone first.
+          (reductions ? cells.agg(() => ({ c: built })) : cells.select(() => ({ c: built }))).sql();
+          out[`c${made.length}`] = built;
           made.push(instance);
         } catch (error) {
           if (!(error instanceof ChdfError)) throw error;

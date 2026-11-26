@@ -1,17 +1,30 @@
 // Frames: immutable plans with a schema. A frame is not thenable (L1), its
 // column namespace is a frozen null-prototype object of own data properties
 // (L2), and nothing here touches the network, the clock or storage (L10).
+//
+// Every verb here is a builder: it checks what it was handed against the schema,
+// makes its plan node and works out the schema of the result. Whether `sql()`
+// can lower that node yet is the compiler's business (sql.ts), which refuses by
+// name what it cannot.
+//
+// Nothing here reads the keys of `c` in order: `cols` is the order of the
+// columns, and `Object.keys(c)` is not when a column is named like an integer
+// (experiments/E1).
 
+import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, count, type Node } from "./expr.ts";
-import { IR_VERSION, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, choice, count, list, natural, row, sortKey, type Node } from "./expr.ts";
+import { readRoles } from "./load.ts";
+import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { compile, userName, type Col, type Compiled } from "./sql.ts";
-import type { RType, TypeSpecImpl } from "./types.ts";
+import { comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
+import { duration, fixedDuration } from "./value.ts";
 
 type Namespace = Readonly<Record<string, Ex>>;
-type Builder<T> = (row: Namespace) => T;
+type Builder<T> = (...rows: readonly Namespace[]) => T;
 
-function namespace(cols: readonly Col[], reuse?: Namespace): Namespace {
+/** `side` is for the two rows a join's callback is handed: a reference taken from one carries its side (spec §5.1). */
+function namespace(cols: readonly Col[], reuse?: Namespace, side?: "left" | "right"): Namespace {
   const c = Object.create(null) as Record<string, Ex>;
   // Counted, not `for … of`: the iterator costs one 40-byte object a column on V8 (experiments/E1).
   for (let i = 0; i < cols.length; i++) {
@@ -20,16 +33,35 @@ function namespace(cols: readonly Col[], reuse?: Namespace): Namespace {
     if (col.name in c) fail("E-DUPCOL", `The result names ${JSON.stringify(col.name)} twice.`);
     const before = reuse?.[col.name];
     // A column a verb did not change keeps its expression: a reference carries no lineage (spec §5.1).
-    c[col.name] = before && before.rt === col.rt && before.node.kind === "col" ? before : new Ex(Object.freeze({ kind: "col", name: col.name }), "row", col.rt);
+    c[col.name] = before && before.rt === col.rt && before.node.kind === "col" ? before : new Ex(Object.freeze(side ? { kind: "col", name: col.name, side } : { kind: "col", name: col.name }), "row", col.rt);
   }
   return Object.freeze(c);
 }
 
-function row(value: unknown, what: string): Ex {
-  if (!(value instanceof Ex)) return fail("E-TYPE", `${what} must be an expression.`);
-  if (value.grain !== "row") fail("E-COMBO", `${what} is a reduction; in a row expression a reduction needs a scope.`);
-  return value;
+/**
+ * The entries of a record a user wrote. In an object literal a key written `__proto__` sets the
+ * prototype and adds no key, so the column it was meant to name would vanish without a word.
+ * Where the value is an object that can be seen, and is refused; write `["__proto__"]`.
+ */
+function entries(record: unknown, what: string): [string, unknown][] {
+  if (record === null || typeof record !== "object") return fail("E-TYPE", `${what} takes a record.`);
+  const proto: unknown = Object.getPrototypeOf(record);
+  if (proto !== null && Object.getPrototypeOf(proto) !== null) {
+    fail("E-NAME", `${what} takes a plain record, and this one has a prototype of its own: in an object literal a key written __proto__ names no column.`, { suggestion: 'Write the key as ["__proto__"].' });
+  }
+  return Object.entries(record);
 }
+
+/** Criteria, as a callback returns them or as they are passed: each a boolean row expression. */
+function criteria(made: unknown, into: Node[]): void {
+  for (const one of Array.isArray(made) ? made : [made]) {
+    const ex = row(one, "A predicate");
+    if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
+    into.push(ex.node);
+  }
+}
+
+const call = (fn: unknown, what: string, ...rows: readonly Namespace[]): unknown => (typeof fn === "function" ? (fn as Builder<unknown>)(...rows) : fail("E-TYPE", `${what} takes a function of the row.`));
 
 function unique(names: readonly string[], what: string): void {
   const seen = new Set<string>();
@@ -38,6 +70,10 @@ function unique(names: readonly string[], what: string): void {
     seen.add(name);
   }
 }
+
+/** A step of this length or more is a calendar step, and needs a time zone (S15). */
+const DAY = 86_400_000_000_000n;
+const STATUS = t.Enum("valid", "invalid", "unmatched").rt;
 
 export class Fr {
   readonly node: PlanNode;
@@ -55,12 +91,23 @@ export class Fr {
     Object.freeze(this);
   }
 
-  #same(node: PlanNode): Fr {
-    return new Fr(node, this.cols, this.#sources, this.#bindings, this.c);
-  }
-
-  #next(node: PlanNode, cols: readonly Col[]): Fr {
-    return new Fr(node, Object.freeze(cols), this.#sources, this.#bindings, namespace(cols, this.c));
+  /**
+   * The frame a verb returns. Without `cols` the schema is this one's, and so is the namespace (spec §5.1);
+   * with them the namespace is new and shares every expression it can. `others` are the frames a join or a
+   * union reads beside this one: their tables and their bindings come along.
+   */
+  #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = []): Fr {
+    let sources = this.#sources;
+    let bindings = this.#bindings;
+    for (const other of others) {
+      for (const [name, value] of other.#bindings) {
+        if (bindings.has(name) && !Object.is(bindings.get(name), value)) fail("E-PARAM", `The parameter ${JSON.stringify(name)} is bound to one value on each side.`);
+      }
+      sources = new Map([...other.#sources, ...sources]);
+      bindings = new Map([...other.#bindings, ...bindings]);
+    }
+    const same = cols === this.cols;
+    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c));
   }
 
   #has(name: unknown): Col {
@@ -72,11 +119,21 @@ export class Fr {
     return col;
   }
 
+  /** Columns of this frame by name, each once. */
+  #names(value: unknown, what: string, min = 1): string[] {
+    const names = list(value).map((name) => this.#has(name).name);
+    if (names.length < min) fail("E-TYPE", `${what} needs at least one column.`);
+    unique(names, what);
+    return names;
+  }
+
   #record(build: unknown, what: string): [string, Ex][] {
-    if (typeof build !== "function") return fail("E-TYPE", `${what} takes a function of the row.`);
-    const made = (build as Builder<unknown>)(this.c);
-    if (made === null || typeof made !== "object") return fail("E-TYPE", `${what} must return a record of expressions.`);
-    return Object.entries(made).map(([name, value]) => [userName(name, what), value as Ex]);
+    return entries(call(build, what, this.c), what).map(([name, value]) => [userName(name, what), value as Ex]);
+  }
+
+  /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
+  #order(keys: readonly unknown[]): readonly SortKey[] {
+    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.c[this.#has(by).name]! : row(by, "A sort key")).node)));
   }
 
   /** For names that are not identifiers. */
@@ -87,44 +144,40 @@ export class Fr {
   // ---- verbs -----------------------------------------------------------------
   filter(...predicates: unknown[]): Fr {
     const nodes: Node[] = [];
-    for (const predicate of predicates) {
-      const made = typeof predicate === "function" ? (predicate as Builder<unknown>)(this.c) : predicate;
-      for (const one of Array.isArray(made) ? made : [made]) {
-        const ex = row(one, "A predicate");
-        if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
-        nodes.push(ex.node);
-      }
-    }
-    return nodes.length ? this.#same(Object.freeze({ kind: "filter", source: this.node, predicates: Object.freeze(nodes) })) : this;
+    for (const predicate of predicates) criteria(typeof predicate === "function" ? call(predicate, "filter", this.c) : predicate, nodes);
+    return nodes.length ? this.#make({ kind: "filter", source: this.node, predicates: Object.freeze(nodes) }) : this;
   }
 
   select(...args: unknown[]): Fr {
     if (typeof args[0] === "function") {
       const made = this.#record(args[0], "select");
       const exprs: Named[] = made.map(([name, ex]) => [name, row(ex, `The column ${name}`).node]);
-      return this.#next(Object.freeze({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }), made.map(([name, ex]) => ({ name, rt: ex.rt })));
+      return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
     }
     if (args.length === 0) fail("E-TYPE", "select needs at least one name.");
     const cols = args.map((name) => this.#has(name));
     const exprs: Named[] = cols.map((c) => [c.name, this.c[c.name]!.node]);
-    return this.#next(Object.freeze({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }), cols);
+    return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, cols);
   }
 
   drop(...names: string[]): Fr {
     const gone = new Set(names.map((name) => this.#has(name).name));
     if (gone.size === 0) return this;
-    return this.#next(Object.freeze({ kind: "drop", source: this.node, names: Object.freeze([...gone]) }), this.cols.filter((c) => !gone.has(c.name)));
+    return this.#make({ kind: "drop", source: this.node, names: Object.freeze([...gone]) }, this.cols.filter((c) => !gone.has(c.name)));
   }
 
   rename(names: Record<string, string>): Fr {
-    const pairs = Object.entries(names).map(([from, to]) => [this.#has(from).name, userName(to, "rename")] as const);
+    const pairs = entries(names, "rename").map(([from, to]) => [this.#has(from).name, userName(to, "rename")] as const);
     if (pairs.length === 0) return this;
     const map = new Map(pairs);
-    return this.#next(Object.freeze({ kind: "rename", source: this.node, pairs: Object.freeze(pairs) }), this.cols.map((c) => (map.has(c.name) ? { name: map.get(c.name)!, rt: c.rt } : c)));
+    return this.#make({ kind: "rename", source: this.node, pairs: Object.freeze(pairs) }, this.cols.map((c) => (map.has(c.name) ? { name: map.get(c.name)!, rt: c.rt } : c)));
   }
 
   assign(build: unknown): Fr {
-    const made = this.#record(build, "assign");
+    return this.#assign(this.#record(build, "assign"));
+  }
+
+  #assign(made: readonly (readonly [string, Ex])[]): Fr {
     if (made.length === 0) return this;
     const exprs: Named[] = made.map(([name, ex]) => [name, row(ex, `The column ${name}`).node]);
     const replaced = new Map(made.map(([name, ex]) => [name, ex.rt]));
@@ -132,39 +185,30 @@ export class Fr {
       ...this.cols.map((c) => (replaced.has(c.name) ? { name: c.name, rt: replaced.get(c.name)! } : c)),
       ...made.filter(([name]) => !(name in this.c)).map(([name, ex]) => ({ name, rt: ex.rt })),
     ];
-    return this.#next(Object.freeze({ kind: "project", source: this.node, mode: "assign", exprs: Object.freeze(exprs) }), cols);
+    return this.#make({ kind: "project", source: this.node, mode: "assign", exprs: Object.freeze(exprs) }, cols);
+  }
+
+  /** NaN to NULL in every float column: one assignment a column, in the order of the columns (S3). It needs the schema (spec §6.2). */
+  nanToNull(): Fr {
+    if (this.cols.some((col) => col.rt.kind === "any")) fail("E-TYPE", "nanToNull needs to know which columns are floats, and this frame has a column of no known type.");
+    return this.#assign(this.cols.filter((col) => col.rt.kind === "float").map((col) => [col.name, this.c[col.name]!.nanToNull()]));
   }
 
   sortBy(...keys: unknown[]): Fr {
-    if (keys.length === 0) return this;
-    const made: SortKey[] = keys.map((key) => {
-      const spec = key !== null && typeof key === "object" && !(key instanceof Ex) ? (key as { by: unknown; dir?: string; nulls?: string }) : { by: key };
-      const ex = typeof spec.by === "string" ? this.c[this.#has(spec.by).name]! : row(spec.by, "A sort key");
-      if (spec.dir !== undefined && spec.dir !== "asc" && spec.dir !== "desc") fail("E-TYPE", 'A sort direction is "asc" or "desc".');
-      if (spec.nulls !== undefined && spec.nulls !== "first" && spec.nulls !== "last") fail("E-TYPE", 'NULL placement is "first" or "last".');
-      // NULL placement is always explicit, last by default in both directions (S2).
-      return Object.freeze({ expr: ex.node, dir: (spec.dir ?? "asc") as "asc" | "desc", nulls: (spec.nulls ?? "last") as "first" | "last" });
-    });
-    return this.#same(Object.freeze({ kind: "sort", source: this.node, keys: Object.freeze(made) }));
+    return keys.length ? this.#make({ kind: "sort", source: this.node, keys: this.#order(keys) }) : this;
   }
 
   limit(n: number, options: { offset?: number } = {}): Fr {
-    const offset = options.offset ?? 0;
-    for (const [value, what] of [[n, "limit"], [offset, "offset"]] as const) {
-      if (!Number.isSafeInteger(value) || value < 0) fail("E-TYPE", `A ${what} is a non-negative integer, not ${String(value)}.`);
-    }
-    return this.#same(Object.freeze({ kind: "limit", source: this.node, n, offset }));
+    return this.#make({ kind: "limit", source: this.node, n: natural(n, "A limit"), offset: natural(options.offset ?? 0, "An offset") });
   }
 
   distinct(): Fr {
-    return this.#same(Object.freeze({ kind: "distinct", source: this.node }));
+    return this.#make({ kind: "distinct", source: this.node });
   }
 
-  groupBy(keys: string | readonly string[], options: { dropNull?: boolean } = {}): { agg(build: unknown): Fr } {
-    const names = typeof keys === "string" ? [keys] : [...keys];
-    unique(names, "groupBy");
-    const cols = names.map((name) => this.#has(name));
-    return { agg: (build: unknown) => this.#aggregate(cols, build, options.dropNull === true) };
+  groupBy(keys: unknown, options: { dropNull?: boolean } = {}): { agg(build: unknown): Fr } {
+    const names = this.#names(keys, "groupBy", 0);
+    return Object.freeze({ agg: (build: unknown) => this.#aggregate(names, build, options.dropNull === true) });
   }
 
   /** The whole frame as one group (S4). */
@@ -172,35 +216,58 @@ export class Fr {
     return this.#aggregate([], build, false);
   }
 
-  #aggregate(keys: readonly Col[], build: unknown, dropNullKeys: boolean): Fr {
+  /**
+   * One row per bucket of `every` on the time column `on`, and per key (S16). The bucket keeps the name
+   * of `on`, is never NULL and comes first: bucket, keys, reductions (spec §5.2).
+   */
+  resample(every: unknown, options: { on?: unknown; by?: unknown; tz?: unknown; label?: unknown; fill?: unknown }): { agg(build: unknown): Fr } {
+    const step = duration(every);
+    const on = this.#has(options?.on);
+    // The contracts give the bucket of a Date the type of a time, and which server type that is waits for the lowering.
+    if (on.rt.kind === "date") notYet("resample() on a Date column");
+    if (on.rt.kind !== "time") fail("E-TYPE", `resample needs a time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
+    if (options.tz === undefined && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && !on.rt.text.includes("'")) {
+      fail("E-TYPE", `A step of a day or more needs a time zone, and ${on.name} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+    }
+    const given = options.fill ?? "none";
+    const { policy, stalenessCap } = given !== null && typeof given === "object" ? (given as { policy?: unknown; stalenessCap?: unknown }) : { policy: given };
+    if (policy === "none" && stalenessCap !== undefined) fail("E-TYPE", "A staleness cap needs something to fill with.");
+    const bucket: Bucket = Object.freeze({
+      on: this.c[on.name]!.node,
+      every: step,
+      ...(options.tz === undefined ? {} : { tz: tzName(options.tz) }),
+      label: choice(options.label ?? "left", "label", ...LABELS),
+      fill: Object.freeze({ policy: choice(policy, "fill", ...FILLS), ...(stalenessCap === undefined ? {} : { stalenessCap: fixedDuration(stalenessCap) }) }),
+    });
+    const names = this.#names(options.by, "resample", 0);
+    return Object.freeze({ agg: (build: unknown) => this.#aggregate(names, build, false, bucket, { name: on.name, rt: nullable(on.rt, false) }) });
+  }
+
+  #aggregate(keys: readonly string[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {
     const made = this.#record(build, "agg");
-    if (made.length === 0 && keys.length === 0) fail("E-TYPE", "agg needs at least one measure.");
+    if (made.length === 0 && keys.length === 0 && !on) fail("E-TYPE", "agg needs at least one measure.");
     for (const [name, ex] of made) {
       if (!(ex instanceof Ex) || ex.grain !== "agg") fail("E-COMBO", `The measure ${name} is not a reduction.`);
     }
-    const node: PlanNode = Object.freeze({
+    const node: PlanNode = {
       kind: "aggregate",
       source: this.node,
-      keys: Object.freeze(keys.map((k): Named => [k.name, this.c[k.name]!.node])),
-      bucket: null,
+      keys: Object.freeze(keys.map((name): Named => [name, this.c[name]!.node])),
+      bucket,
       measures: Object.freeze(made.map(([name, ex]): Named => [name, ex.node])),
       dropNullKeys,
-    });
-    return this.#next(node, [...keys, ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);
+    };
+    return this.#make(node, [...(on ? [on] : []), ...keys.map((name) => this.#has(name)), ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);
   }
 
   /** One row per value with its row count, most frequent first (spec §4.4). */
   valueCounts(column: string, options: { order?: "count" | "value"; dropNull?: boolean; search?: unknown } = {}): Fr {
     if (options.search !== undefined) notYet("valueCounts({ search })");
     const key = this.#has(column);
-    const counted = this.select(() => ({ value: this.c[key.name]! })).#aggregateValue(options.dropNull === true);
+    const counted = this.select(() => ({ value: this.c[key.name]! })).groupBy("value", { dropNull: options.dropNull === true }).agg(() => ({ count: count() }));
     return options.order === "value"
       ? counted.sortBy("value")
       : counted.sortBy({ by: "count", dir: "desc" }, "value");
-  }
-
-  #aggregateValue(dropNull: boolean): Fr {
-    return this.groupBy("value", { dropNull }).agg(() => ({ count: count() }));
   }
 
   /** One row per distinct value, ordered by value, with no counts (spec §4.4, §12.2). */
@@ -211,6 +278,102 @@ export class Fr {
     return kept.select(() => ({ value: key })).distinct().sortBy("value");
   }
 
+  // ---- two frames ------------------------------------------------------------
+  /**
+   * What `join` and `asofJoin` share: the other frame, the keys, and the names of the result (S9). Keys are
+   * same-named columns and merge; another right column whose name the left has takes the suffix; a left join
+   * makes every right column nullable; a name that still occurs twice is `E-DUPCOL`, where the namespace is made.
+   */
+  #pair<How extends string>(right: unknown, options: { on?: unknown; how?: unknown; suffix?: unknown } | undefined, what: string, min: number, ...hows: readonly How[]) {
+    if (!(right instanceof Fr)) return fail("E-TYPE", `${what} takes a frame.`);
+    const on = this.#names(options?.on, what, min);
+    for (const key of on) {
+      const [mine, theirs] = [this.#has(key).rt, right.#has(key).rt];
+      if (!comparable(mine, theirs)) fail("E-TYPE", `The key ${key} is ${mine.text} on the left and ${theirs.text} on the right.`);
+    }
+    const how = choice(options?.how ?? hows[0], "how", ...hows);
+    const rightSuffix = options?.suffix ?? "_right";
+    if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "A suffix is text.");
+    const added = how === "semi" || how === "anti" ? [] : right.cols.filter((c) => !on.includes(c.name)).map((c) => ({ name: c.name in this.c ? c.name + rightSuffix : c.name, rt: how === "left" ? nullable(c.rt) : c.rt }));
+    return { other: right, on: Object.freeze(on), how, rightSuffix, cols: added.length ? [...this.cols, ...added] : this.cols };
+  }
+
+  join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown }): Fr {
+    const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
+    const where: Node[] = [];
+    if (options.where !== undefined) criteria(call(options.where, "where", namespace(this.cols, undefined, "left"), namespace(other.cols, undefined, "right")), where);
+    const node: PlanNode = {
+      kind: "join",
+      how,
+      left: this.node,
+      right: other.node,
+      on,
+      where: Object.freeze(where),
+      nullsEqual: choice(options.nullsEqual ?? false, "nullsEqual", ...FLAGS),
+      expect: choice(options.expect ?? "m:m", "expect", ...CARDINALITIES),
+      validate: choice(options.validate ?? false, "validate", ...FLAGS),
+      rightSuffix,
+    };
+    return this.#make(node, cols, [other]);
+  }
+
+  asofJoin(
+    right: unknown,
+    options: { on?: unknown; time?: unknown; how?: unknown; direction?: unknown; allowExact?: unknown; tolerance?: unknown; tieBreak?: unknown; validateMatch?: { valid?: unknown; as?: unknown }; suffix?: unknown },
+  ): Fr {
+    const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "asofJoin", 0, ...ASOF_JOINS);
+    const [mine, theirs] = list(options?.time).map((name, i) => (i ? other : this).#has(name));
+    if (!mine || !theirs || !/time|date|any/.test(mine.rt.kind) || !comparable(mine.rt, theirs.rt)) return fail("E-TYPE", "asofJoin needs time: [a date or time column of the left, one of the right], of one kind (S20).");
+    // The right row as the join sees it: what orders it and what validates it are references to the right side.
+    const sided = namespace(other.cols, undefined, "right");
+    const tieBreak = options.tieBreak === "unique" ? "unique" : Object.freeze(other.#names(options.tieBreak, "tieBreak").map((name) => sortKey(name, () => sided[name]!.node)));
+    const status: Col[] = [];
+    let validate: { valid: Node; statusAs: string } | null = null;
+    if (options.validateMatch !== undefined) {
+      const valid: Node[] = [];
+      criteria(call(options.validateMatch?.valid, "valid", sided), valid);
+      if (valid.length !== 1) fail("E-TYPE", "valid returns one predicate.");
+      validate = Object.freeze({ valid: valid[0]!, statusAs: userName(options.validateMatch?.as, "validateMatch") });
+      status.push({ name: validate.statusAs, rt: STATUS });
+    }
+    const node: PlanNode = {
+      kind: "asofJoin",
+      how,
+      left: this.node,
+      right: other.node,
+      on,
+      time: Object.freeze([mine.name, theirs.name] as const),
+      direction: choice(options.direction ?? "backward", "direction", ...DIRECTIONS),
+      allowExact: choice(options.allowExact ?? true, "allowExact", ...FLAGS),
+      tolerance: options.tolerance === undefined ? null : fixedDuration(options.tolerance),
+      tieBreak,
+      validate,
+      rightSuffix,
+    };
+    return this.#make(node, status.length ? [...cols, ...status] : cols, [other]);
+  }
+
+  /** The rows of every frame. The schemas match by name and type, and the result has this frame's (spec §5.2). */
+  union(...others: readonly unknown[]): Fr {
+    if (!others.length) return this;
+    for (const other of others) {
+      const same = (col: Col): boolean => {
+        const rt = (other as Fr).c[col.name]?.rt;
+        return rt !== undefined && rt.text === col.rt.text && rt.nullable === col.rt.nullable;
+      };
+      if (!(other instanceof Fr) || other.cols.length !== this.cols.length || !this.cols.every(same)) fail("E-TYPE", "union takes frames of one schema: the same columns, by name and type.");
+    }
+    return this.#make({ kind: "union", inputs: Object.freeze([this.node, ...(others as Fr[]).map((other) => other.node)]) }, this.cols, others as Fr[]);
+  }
+
+  /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
+  latestBy(options: { key?: unknown; orderBy?: unknown }): Fr {
+    const key = this.#names(options?.key, "latestBy");
+    const orderBy = this.#order(list(options.orderBy));
+    if (!orderBy.length) fail("E-TYPE", "latestBy needs an order.");
+    return this.#make({ kind: "latestBy", source: this.node, key: Object.freeze(key.map((name) => this.c[name]!.node)), orderBy });
+  }
+
   pipe<Out>(fn: (frame: Fr) => Out): Out {
     return fn(this);
   }
@@ -219,10 +382,47 @@ export class Fr {
   untyped(): Fr { return this; }
   typed(): Fr { return this; }
 
+  // ---- declarations: plan nodes ------------------------------------------------
+  /**
+   * States a law about this frame, here in the chain (spec §8.3). The laws of one node are in the order of
+   * their canonical text, each once, and an `expect` on an `expect` is one node: one spelling (spec §3.1 rule 4).
+   */
+  expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): Fr {
+    const given = (spec as { law?: { kind?: unknown; keys?: unknown; columns?: unknown; granularity?: unknown } } | null | undefined)?.law;
+    const kind = choice(given?.kind, "expect takes a law, and the kind of a law", "unique", "notNull", "causal");
+    const columns = (value: unknown): readonly string[] => Object.freeze(this.#names(value, `law.${kind}`));
+    const law = Object.freeze(
+      kind === "causal" ? { kind, granularity: choice(given!.granularity, "granularity", ...GRANULARITIES) } : kind === "unique" ? { kind, keys: columns(given!.keys) } : { kind, columns: columns(given!.columns) },
+    );
+    if (options?.check && options.assume) fail("E-TYPE", "expect takes check or assume, not both.");
+    const stated = Object.freeze({ law, atLeast: options?.check ? "checked" : options?.assume ? "assumed" : "proved" });
+    const before = this.node.kind === "expect" ? this.node : undefined;
+    const laws = new Map([...(before?.laws ?? []), stated].map((one) => [canonicalText(one), one]));
+    return this.#make({ kind: "expect", source: before?.source ?? this.node, laws: Object.freeze([...laws.keys()].sort().map((text) => laws.get(text)!)) } as PlanNode);
+  }
+
+  /**
+   * Declares roles from this point on, as an `annotate` node (spec §4.3, §8). They are read against the table
+   * `loadPlan` reads them against, every column they name is one of this frame's, and the declared values of a
+   * dimension become the suggestions of its string column.
+   */
+  withRoles(roles: unknown): Fr {
+    const read = readRoles(roles);
+    const named: (string | undefined)[] = [...(read.entityKeys ?? []), read.eventTime, read.tieBreakSeq, ...(read.validInterval ?? []), read.knownAt?.column];
+    for (const [column, measure] of read.measures ?? []) named.push(column, ...(measure.kind === "ratio" ? [measure.numerator, measure.denominator] : measure.kind === "snapshot" ? measure.entityKey : []));
+    const hints = new Map((read.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
+    for (const name of [...named, ...hints.keys()]) if (name !== undefined) this.#has(name);
+    const hinted = (col: Col): Col => {
+      const hint = hints.get(col.name);
+      return hint && col.rt.kind === "string" ? { name: col.name, rt: Object.freeze({ ...col.rt, hint }) } : col;
+    };
+    return this.#make({ kind: "annotate", source: this.node, roles: read }, [...hints.values()].some(Boolean) ? this.cols.map(hinted) : this.cols);
+  }
+
   // ---- execution options: beside the plan ------------------------------------
   bind(values: Record<string, unknown>): Fr {
     const next = new Map(this.#bindings);
-    for (const [name, value] of Object.entries(values)) next.set(name, value);
+    for (const [name, value] of entries(values, "bind")) next.set(name, value);
     return new Fr(this.node, this.cols, this.#sources, next, this.c);
   }
 
@@ -242,9 +442,9 @@ export function tableRef(database: string, table: string, columns?: Record<strin
   userName(database, "A database");
   userName(table, "A table");
   if (columns === undefined) return notYet("tableRef without a column spec (dynamic frames)");
-  const cols: Col[] = Object.entries(columns).map(([name, spec]) => {
+  const cols: Col[] = entries(columns, "A column spec").map(([name, spec]) => {
     if (!spec || typeof spec !== "object" || !("rt" in spec)) fail("E-TYPE", `The column ${JSON.stringify(name)} needs a type from t.`);
-    return Object.freeze({ name: userName(name, "A column"), rt: spec.rt as RType });
+    return Object.freeze({ name: userName(name, "A column"), rt: (spec as TypeSpecImpl).rt });
   });
   if (cols.length === 0) fail("E-TYPE", "A table needs at least one column.");
   const node: PlanNode = Object.freeze({ kind: "scan", database, table, final: false });
@@ -259,8 +459,9 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
     },
   });
 }
-// What the contracts specify and this build does not have yet.
-for (const name of ["nanToNull", "last", "resample", "join", "asofJoin", "union", "latestBy", "cached", "expect", "withRoles", "advise", "checkCausal", "roles", "ledger", "info"]) {
+// What the contracts specify and this build does not have yet. `last` waits for what its filter is, to the
+// operator; `cached` for the cache its grid belongs to (spec §11.3); the rest for roles and the ledger (§8).
+for (const name of ["last", "cached", "advise", "checkCausal", "roles", "ledger", "info"]) {
   Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
 }
 Object.freeze(Fr.prototype);

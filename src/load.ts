@@ -6,14 +6,20 @@
 // of verbs would have made, so it has the same canonical bytes, the same hash and
 // the same SQL. Anything else is E-IR. The walk is a loop over an explicit stack,
 // so depth costs no stack, and the node and depth limits stop it before the work.
+//
+// "Builds", not "compiles": a node a verb can make loads, whether or not `sql()`
+// has its lowering yet, and compiling the loaded plan refuses by name exactly as
+// compiling the built one does. The operators and kernels are the builder's own
+// tables (expr.ts), and test/builders.test.ts holds the node kinds to the builder
+// in both directions.
 
-import type { LoadOptions } from "../spec/contracts.ts";
+import type { LoadOptions, Roles } from "../spec/contracts.ts";
 import { ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { checkParamName, nodeType } from "./expr.ts";
-import { IR_VERSION, type Plan } from "./plan.ts";
+import { BINARY, KERNELS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, nodeType } from "./expr.ts";
+import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
-import { nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
+import { nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
 
 /**
@@ -90,12 +96,14 @@ function read(text: string, rt: RType): unknown {
 
 type Leaf = (value: unknown) => unknown;
 /** Fields that must be there, fields that may be, how many must, and a check of the whole once it is made. */
-interface Shape { readonly f: Readonly<Record<string, Type>>; readonly o?: Readonly<Record<string, Type>> | undefined; readonly n: number; readonly z?: Leaf | undefined }
+export interface Shape { readonly f: Readonly<Record<string, Type>>; readonly o?: Readonly<Record<string, Type>> | undefined; readonly n: number; readonly z?: Leaf | undefined }
 /** A list of one type. Its entries count as nodes when they are names. */
 interface List { readonly l: Type; readonly c?: true }
 interface Tuple { readonly p: readonly Type[] }
-/** 0 is a plan node, 1 an expression node, 2 an expression node or null. */
-type Type = Leaf | Shape | List | Tuple | 0 | 1 | 2;
+/** The one value `q`, or else what `t` reads. */
+interface Or { readonly q: unknown; readonly t: Type }
+/** A number is a node of that table of `TABLES`: 0 a plan node, 1 an expression, 2 a measure, 3 a law, 4 a scope. */
+type Type = Leaf | Shape | List | Tuple | Or | 0 | 1 | 2 | 3 | 4;
 
 const shape = (f: Record<string, Type>, o?: Record<string, Type>, z?: (made: never) => void): Shape => ({ f, o, n: Object.keys(f).length, z: z as Leaf | undefined });
 /** Each node's shape, with its own `kind` as a field of it. */
@@ -105,26 +113,91 @@ const nodes = (table: Record<string, Shape>): Record<string, Shape> => {
 };
 const among = (...allowed: readonly unknown[]): Leaf => (value) => (allowed.includes(value) ? value : wrong(value, allowed.join(" or ")));
 const string: Leaf = (value) => (typeof value === "string" ? value : wrong(value, "text"));
+/** Text that is kept as it is written: a unit, a suffix, a declared value. It has to have a UTF-8 encoding to arrive as itself. */
+const text: Leaf = (value) => (illFormed(string(value) as string) ? refuse("text with no UTF-8 encoding") : value);
 // A grammar is asked only about text: what it says of anything else would mean converting it, which runs its code.
 const id: Leaf = (value) => ident(string(value));
 const name: Leaf = (value) => userName(id(value), "A name");
-const natural: Leaf = (value) => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) + 0 : wrong(value, "a count"));
+const integer: Leaf = (value) => (Number.isSafeInteger(value) ? (value as number) + 0 : wrong(value, "a whole number"));
+const natural: Leaf = (value) => ((integer(value) as number) >= 0 ? integer(value) : wrong(value, "a count"));
+const positive: Leaf = (value) => (natural(value) ? value : wrong(value, "a count of at least one"));
+const number: Leaf = (value) => (Number.isFinite(value) ? value : wrong(value, "a number"));
+const flag = among(...FLAGS);
 const named: Tuple = { p: [name, 1] };
+const orNull = (t: Type): Or => ({ q: null, t });
+const some = <T extends { length: number }>(made: T, what: string): T => (made.length ? made : refuse(`${what} with nothing in it`));
 
-const TABLES: readonly Record<string, Shape>[] = [
+/** A length of time in its one form: whole nanoseconds, whole months, or a count of rows, whichever of them may stand here. */
+const length = (...forms: readonly string[]): Shape =>
+  shape({}, { kind: among("fixed", "calendar"), ns: (value) => (/^[1-9]\d*$/.test(string(value) as string) ? value : wrong(value, "whole nanoseconds")), months: positive, rows: positive }, (made: Record<string, unknown>) => {
+    const form = Object.keys(made).sort().join();
+    if (!forms.includes(form) || (made["kind"] ?? "fixed") !== (form === "kind,months" ? "calendar" : "fixed")) refuse("a length of time that is not written the one way");
+  });
+const FIXED = length("kind,ns");
+const SORT_KEY = shape({ expr: 1, dir: among(...DIRS), nulls: among(...NULLS) });
+const order: List = { l: SORT_KEY };
+const SUPPORT = among(...SUPPORTS);
+const BUCKET = shape(
+  { on: 1, every: length("kind,ns", "kind,months"), label: among(...LABELS), fill: shape({ policy: among(...FILLS) }, { stalenessCap: FIXED }, (made: { policy: string; stalenessCap?: unknown }) => void (made.policy === "none" && made.stalenessCap && refuse("a staleness cap with nothing to fill"))) },
+  { tz: (value) => tzName(string(value)) },
+);
+/** Roles as `withRoles` takes them and as an `annotate` node holds them (contracts: `Roles`). Every column name is a name (L8). */
+const ROLES = shape(
+  {},
+  {
+    entityKeys: { l: id, c: true },
+    eventTime: id,
+    tieBreakSeq: id,
+    validInterval: { p: [id, id] },
+    knownAt: shape({ column: id }, { collapsed: among(true) }),
+    assumedLag: FIXED,
+    measures: { l: { p: [id, 2] } },
+    dimensions: { l: { p: [id, shape({}, { values: { l: text, c: true }, labels: shape({ dictionary: text, attribute: text }), enabled: flag })] } },
+    lateness: FIXED,
+    appendOnly: flag,
+    uniqueOrder: flag,
+  },
+  (made: object) => void some(Object.keys(made), "roles"),
+);
+
+/** The closed set: plan nodes, expressions, measures, laws and scopes, each with the fields it must and may have. */
+export const TABLES: readonly Record<string, Shape>[] = [
   nodes({
     scan: shape({ database: name, table: name, final: among(false) }),
     filter: shape({ source: 0, predicates: { l: 1 } }),
     project: shape({ source: 0, mode: among("select", "assign"), exprs: { l: named } }),
     drop: shape({ source: 0, names: { l: id, c: true } }),
     rename: shape({ source: 0, pairs: { l: { p: [id, name] }, c: true } }),
-    aggregate: shape({ source: 0, keys: { l: named }, bucket: among(null), measures: { l: named }, dropNullKeys: among(true, false) }),
+    aggregate: shape({ source: 0, keys: { l: named }, bucket: orNull(BUCKET), measures: { l: named }, dropNullKeys: flag }),
     distinct: shape({ source: 0 }),
-    sort: shape({ source: 0, keys: { l: shape({ expr: 1, dir: among("asc", "desc"), nulls: among("first", "last") }) } }),
+    sort: shape({ source: 0, keys: order }),
     limit: shape({ source: 0, n: natural, offset: natural }),
+    join: shape({ how: among(...JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text }, undefined, (made: { on: string[] }) => void some(made.on, "a join on")),
+    asofJoin: shape({
+      how: among(...ASOF_JOINS),
+      left: 0,
+      right: 0,
+      on: { l: id, c: true },
+      time: { p: [id, id] },
+      direction: among(...DIRECTIONS),
+      allowExact: flag,
+      tolerance: orNull(FIXED),
+      tieBreak: { q: "unique", t: order },
+      validate: orNull(shape({ valid: 1, statusAs: name })),
+      rightSuffix: text,
+    }, undefined, (made: { tieBreak: string | unknown[] }) => void some(made.tieBreak, "a tie-break")),
+    union: shape({ inputs: { l: 0 } }, undefined, (made: { inputs: unknown[] }) => void (made.inputs.length < 2 && refuse("a union of fewer than two frames"))),
+    latestBy: shape({ source: 0, key: { l: 1 }, orderBy: order }, undefined, (made: { key: unknown[]; orderBy: unknown[] }) => void (some(made.key, "a key"), some(made.orderBy, "an order"))),
+    annotate: shape({ source: 0, roles: ROLES }),
+    // The laws are in their one order, and two `expect` nodes in a row are one (contracts: `PlanNode`).
+    expect: shape({ source: 0, laws: { l: shape({ law: 3, atLeast: among("proved", "checked", "assumed") }) } }, undefined, (made: { source: { kind: string }; laws: unknown[] }) => {
+      const texts = some(made.laws, "an expect").map(canonicalText);
+      if (made.source.kind === "expect" || texts.some((text, i) => i > 0 && !(texts[i - 1]! < text))) refuse("laws that are not in their one order, or two expect nodes in a row");
+    }),
   }),
   nodes({
-    col: shape({ name: id }),
+    col: shape({ name: id }, { side: among("left", "right") }),
+    relativeTime: shape({ back: FIXED }),
     param: shape({ name: (value) => checkParamName(string(value)) }, { type: string, many: among(true), optional: among(true) }, (made: { type?: string }) => {
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),
@@ -133,22 +206,49 @@ const TABLES: readonly Record<string, Shape>[] = [
       if (canonical(read(made.value, rt), rt) !== made.value) refuse(`${show(made.value)} is not how a ${made.type} is written`);
       nodeType.set(made as never, rt);
     }),
-    unary: shape({ op: among("NOT", "IS_NULL", "NEG", "ABS"), arg: 1 }),
-    bin: shape({ op: among("ADD", "SUB", "MUL", "DIV", "POW", "EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"), lhs: 1, rhs: 1 }),
-    // What `widen()` writes: a cast to a type, which is read as every other type text is.
+    unary: shape({ op: among(...UNARY), arg: 1 }),
+    bin: shape({ op: among(...BINARY), lhs: 1, rhs: 1 }),
+    // What `cast()` and `widen()` write: a type, which is read as every other type text is. `as` states one.
     cast: shape({ arg: 1, to: string }, undefined, (made: { to: string }) => void typeOf(made.to)),
+    as: shape({ arg: 1, type: string }, undefined, (made: { type: string }) => void typeOf(made.type)),
+    case: shape({ branches: { l: { p: [1, 1] } }, otherwise: orNull(1) }, undefined, (made: { branches: unknown[] }) => void some(made.branches, "a case")),
     in: shape({ arg: 1, values: { l: 1 } }),
+    at: shape({ base: 1, key: 1 }),
     agg: shape(
-      { kernel: among("count", "sum", "mean", "min", "max", "nunique", "quantile"), args: { l: 1 }, options: shape({}, { p: string }), where: 2, distinct: among(false) },
+      { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
       undefined,
-      (made: { kernel: string; args: unknown[]; options: { p?: string } }) => {
-        // `count()` counts rows; every other reduction has one argument. Only a quantile has a level, written as the builder writes it.
+      (made: { kernel: keyof typeof KERNELS; args: unknown[]; options: { p?: string } }) => {
+        // What the builder's table says of this kernel: how many arguments, the options it may carry, and those it always does.
+        // `count()` with none counts rows. A quantile's level is written as the builder writes it.
+        const [args, ...options] = KERNELS[made.kernel].split(" ");
         const p = made.options.p;
         const level = Number(p);
-        const rows = made.kernel === "count" && !made.args.length;
-        if ((made.args.length !== 1 && !rows) || (made.kernel === "quantile" ? !(String(level) === p && level >= 0 && level <= 1) : p !== undefined)) refuse(`a ${made.kernel} with those arguments or that level`);
+        if (
+          (made.args.length !== Number(args) && (made.kernel !== "count" || made.args.length)) ||
+          Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
+          options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1))) ||
+          (p !== undefined && !(String(level) === p && level >= 0 && level <= 1))
+        ) {
+          refuse(`a ${made.kernel} with those arguments or options`);
+        }
       },
     ),
+    window: shape({ body: 1, scope: 4 }),
+    shift: shape({ arg: 1, n: integer, by: { l: 1 }, orderBy: order }),
+  }),
+  nodes({
+    additive: shape({}, { unit: text, currency: text }),
+    ratio: shape({ numerator: id, denominator: id }, { scale: number }),
+    snapshot: shape({ entityKey: { l: id, c: true } }, { unit: text }),
+  }),
+  nodes({
+    unique: shape({ keys: { l: id, c: true } }, undefined, (made: { keys: unknown[] }) => void some(made.keys, "a law")),
+    notNull: shape({ columns: { l: id, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "a law")),
+    causal: shape({ granularity: among(...GRANULARITIES) }),
+  }),
+  nodes({
+    cum: shape({ by: { l: 1 }, orderBy: order, support: SUPPORT }),
+    over: shape({ by: { l: 1 }, support: SUPPORT }),
   }),
 ];
 
@@ -164,11 +264,11 @@ function own(from: object, key: string | number): unknown {
   return property && "value" in property ? property.value : refuse(`${show(String(key))} is missing or is not plain data`);
 }
 
-function walk(json: unknown, maxNodes: number, maxDepth: number): Plan {
-  const top: { plan?: Plan } = {};
+function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: number): T {
+  const top: { plan?: T } = {};
   const sink: Record<string, unknown> = {};
   // A task is five entries: a value, its type, where the result goes (an object and a key), and the depth it is at.
-  const todo: unknown[] = [json, PLAN, top, "plan", 0];
+  const todo: unknown[] = [json, root, top, "plan", 0];
   let count = 0;
   while (todo.length) {
     let depth = todo.pop() as number;
@@ -176,18 +276,21 @@ function walk(json: unknown, maxNodes: number, maxDepth: number): Plan {
     const into = todo.pop() as Record<string, unknown>;
     let type = todo.pop() as Type;
     const value = todo.pop();
+    if (typeof type === "object" && "q" in type) {
+      if (value === type.q) {
+        into[key] = value;
+        continue;
+      }
+      type = type.t as Exclude<Type, Or>;
+    }
     if (typeof type === "function") {
       into[key] = type(value);
-      continue;
-    }
-    if (type === 2 && value === null) {
-      into[key] = null;
       continue;
     }
     if (value === null || typeof value !== "object") return wrong(value, typeof type === "number" ? "a node" : "f" in type ? "an object" : "a list");
     if (typeof type === "number") {
       const kind = own(value, "kind");
-      const table = TABLES[type && 1]!;
+      const table = TABLES[type]!;
       if (typeof kind !== "string" || !Object.hasOwn(table, kind)) return wrong(kind, "the kind of a node");
       // Written so that a limit that is not a number refuses everything.
       if (!(++count <= maxNodes && ++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes, or more than ${maxDepth} deep`);
@@ -236,7 +339,7 @@ export function loadPlan(json: unknown, options: LoadOptions): Plan {
   if (mode !== "trusted" && mode !== "safe") fail("E-TYPE", "loadPlan needs a mode.", { suggestion: 'Use { mode: "safe" } for a plan from outside the program (L11).' });
   let why: unknown;
   try {
-    return walk(typeof json === "string" ? JSON.parse(json) : json, maxNodes, maxDepth);
+    return walk(typeof json === "string" ? JSON.parse(json) : json, PLAN, maxNodes, maxDepth);
   } catch (error) {
     // Whatever was thrown, it is the plan that is refused. It may itself be hostile, so it is read with care.
     try {
@@ -246,4 +349,16 @@ export function loadPlan(json: unknown, options: LoadOptions): Plan {
     }
   }
   return fail("E-IR", `The plan was refused: ${typeof why === "string" ? why.slice(0, 200) : "it could not be read"}.`);
+}
+
+/**
+ * Roles as a verb was handed them, read against the table `loadPlan` reads an `annotate` node
+ * against: so what `withRoles` writes is, by construction, what loads. A new frozen copy, or `E-TYPE`.
+ */
+export function readRoles(roles: unknown): Roles {
+  try {
+    return walk(roles, ROLES, MAX_NODES, MAX_DEPTH);
+  } catch (error) {
+    return fail("E-TYPE", `These are not roles: ${error instanceof ChdfError ? error.message : String(error)}.`);
+  }
 }

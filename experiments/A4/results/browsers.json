@@ -1,0 +1,72 @@
+{
+  "date": "2026-11-26",
+  "bundleBytes": 136458,
+  "rows": [
+    {
+      "runtime": "Node",
+      "version": "v22.23.5 (V8 12.4.254.21-node.57)",
+      "found": {
+        "L1": [],
+        "L2": [],
+        "L10": [],
+        "caught": [
+          "fetch",
+          "Date.now",
+          "new Date()",
+          "Math.random",
+          "setTimeout",
+          "setInterval",
+          "localStorage",
+          "sessionStorage",
+          "indexedDB"
+        ],
+        "unguarded": [],
+        "frames": 112
+      }
+    },
+    {
+      "runtime": "Chromium",
+      "version": "158.0.8127.36, headless",
+      "found": {
+        "L1": [],
+        "L2": [],
+        "L10": [],
+        "caught": [
+          "fetch",
+          "Date.now",
+          "new Date()",
+          "Math.random",
+          "setTimeout",
+          "setInterval",
+          "localStorage",
+          "sessionStorage",
+          "indexedDB"
+        ],
+        "unguarded": [],
+        "frames": 112
+      }
+    },
+    {
+      "runtime": "Firefox",
+      "version": "161.0, headless, over its remote debugging protocol",
+      "found": {
+        "L1": [],
+        "L2": [],
+        "L10": [],
+        "caught": [
+          "fetch",
+          "Date.now",
+          "new Date()",
+          "Math.random",
+          "setTimeout",
+          "setInterval",
+          "localStorage",
+          "sessionStorage",
+          "indexedDB"
+        ],
+        "unguarded": [],
+        "frames": 112
+      }
+    }
+  ]
+}
