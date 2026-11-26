@@ -1,17 +1,24 @@
-// Errors carry a code, and where one exists a suggestion (spec §13).
+// Errors carry a code and a suggestion (spec §13). Where the place that raises
+// one has nothing more exact to say, the suggestion is the code's fix in
+// spec/data/errors.json, the text the guide is generated from (spec §14).
 
 import type { ErrorCode } from "../spec/contracts.ts";
+import table from "../spec/data/errors.json" with { type: "json" };
+
+/** The fix `errors.json` gives for a code. */
+export const fixFor = (code: ErrorCode): string => table.codes[code].fix;
 
 export class ChdfError extends Error {
   readonly code: ErrorCode;
-  readonly suggestion?: string;
+  readonly suggestion: string;
   readonly expression?: string;
 
   constructor(code: ErrorCode, message: string, extra: { suggestion?: string; expression?: string } = {}) {
-    super(extra.suggestion ? `${code}: ${message} ${extra.suggestion}` : `${code}: ${message}`);
+    const suggestion = extra.suggestion ?? fixFor(code);
+    super(`${code}: ${message} ${suggestion}`);
     this.name = "ChdfError";
     this.code = code;
-    if (extra.suggestion !== undefined) this.suggestion = extra.suggestion;
+    this.suggestion = suggestion;
     if (extra.expression !== undefined) this.expression = extra.expression;
   }
 }

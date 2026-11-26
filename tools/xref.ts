@@ -1,11 +1,13 @@
 // Gate G2: the spec, the contracts and the type tests must agree with each other.
 // Every section, law, rule, question and code one of them names has to exist, and
 // an identifier the spec names in backticks has to exist in the contracts, unless
-// spec/xref-allow.txt says it is the server's name and not ours.
+// spec/xref-allow.txt says it is the server's name and not ours. The normative
+// data files under spec/data/ have to agree with the tables they mirror.
 //
 // usage: node tools/xref.ts [--list]
 
 import { readFileSync } from "node:fs";
+import { dataProblems } from "./data.ts";
 
 const read = (path: string): string => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const spec = read("spec/spec.md");
@@ -59,6 +61,9 @@ for (const m of spec.matchAll(/`([^`\n]+)`/g)) {
   }
 }
 for (const [token, line] of unknown) problems.push(`spec:${line}: \`${token}\` is not in the contracts (add it, fix the spec, or list it in spec/xref-allow.txt)`);
+
+// 5. The normative data files and the tables they mirror (spec §14).
+problems.push(...dataProblems());
 
 if (process.argv.includes("--list")) {
   console.log(`laws ${lawIds.size}, rules ${ruleIds.size}, questions ${openIds.size}, codes ${codes.size}, headings ${headings.size}`);

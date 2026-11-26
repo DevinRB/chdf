@@ -36,7 +36,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 
 | Path | Holds |
 | :-- | :-- |
-| `spec/` | The specification, the contracts (the public types), their type tests, and the pinned reasons for each rejection |
+| `spec/` | The specification, the contracts (the public types), their type tests, and the pinned reasons for each rejection. `spec/data/` holds the normative tables as data: the `xref` gate fails when one disagrees with the spec table or the contracts it mirrors |
 | `LAWS.md` | What must always be true, with the check for each |
 | `decisions/` | Why things are the way they are |
 | `src/` | The library. `index.ts` is the entry point |
@@ -53,4 +53,5 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `npm test` | The tests alone |
 | `npm run golden` | Re-pin `dogfood/golden/` and `spec/rejections.txt` after an intended change |
 | `npm run status` | The dogfood report on the fixture. `-- --live` uses this repository's data (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`) |
+| `node tools/data.ts --write` | Regenerate `spec/data/types.json` and `reductions.json` after the contracts change |
 | `npm run surface` | Every member the contracts specify, and whether it is built |
