@@ -10,6 +10,7 @@
 //     says (S4), and `/` is true division whatever
 //     `sql_compatible_division_for_integers` says (S14).
 
+import { ident, paramName, typeText } from "./classify.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode, type SortKey } from "./plan.ts";
@@ -46,9 +47,11 @@ const RESERVED = "_chdf_";
 
 /** An identifier, always quoted (L8). */
 export function quote(name: string): string {
-  if (typeof name !== "string" || name.length === 0 || name.includes("\0")) fail("E-NAME", `${JSON.stringify(name)} is not a name.`);
-  return "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+  return "`" + ident(name).replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
 }
+
+/** Where a bound value goes. Its name and its type are the only text beside it, and both are classified (L8). */
+const slot = (name: string, type: string): string => `{${paramName(name)}:${typeText(type)}}`;
 
 /** A name a user writes: an alias, a renamed column, a key. */
 export function userName(name: unknown, what: string): string {
@@ -233,7 +236,7 @@ class Compiler {
         const rt = nodeType.get(node) ?? peer ?? ANY;
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: node.type, value: node.value });
-        return { sql: `{${name}:${node.type}}`, rt };
+        return { sql: slot(name, node.type), rt };
       }
       case "param":
         return this.#param(node, peer);
@@ -287,7 +290,7 @@ class Compiler {
       case "quantile": {
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
-        return { sql: `quantileExactInclusiveOrNull({${name}:Float64})(${arg})`, rt: nullable(FLOAT) };
+        return { sql: `quantileExactInclusiveOrNull(${slot(name, "Float64")})(${arg})`, rt: nullable(FLOAT) };
       }
     }
   }
@@ -304,7 +307,7 @@ class Compiler {
     if (seen && seen.type !== type) fail("E-TYPE", `The parameter ${JSON.stringify(node.name)} stands beside both ${seen.type} and ${type} (S25).`);
     if (seen && seen.optional !== next.optional) fail("E-PARAM", `The parameter ${JSON.stringify(node.name)} is both required and optional (S26).`);
     this.user.set(node.name, next);
-    return { sql: `{${node.name}:${type}}`, rt: base };
+    return { sql: slot(node.name, type), rt: base };
   }
 }
 

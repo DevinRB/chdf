@@ -1,13 +1,20 @@
 // From a compiled query to what a ClickHouse client sends. The first piece of
 // the transport (spec §9.2): canonical text becomes the text the server parses.
 
+import { notYet } from "./errors.ts";
 import type { BoundParam } from "./sql.ts";
 import type { Canonical } from "./value.ts";
 
 function one(type: string, value: Canonical): unknown {
   if (value === null) return null;
   const array = /^Array\((.*)\)$/.exec(type);
-  if (typeof value !== "string") return value.map((item) => one(array ? array[1]! : type, item));
+  if (typeof value !== "string") {
+    const item = array ? array[1]! : type;
+    // A client quotes a string inside a composite, and the server reads no quoted number. The canonical
+    // text of a number holds nothing to escape, so a list of them is written out here.
+    if (/^(U?Int|Float|Decimal|Bool)/.test(item)) return `[${value.map((v) => (v === null ? "NULL" : String(v))).join(",")}]`;
+    return value.map((v) => one(item, v));
+  }
   // An instant travels as epoch seconds: no session setting can reinterpret it, and the server
   // does not accept the ISO form with a zone designator.
   const precise = /^DateTime64\((\d)/.exec(type);
@@ -16,6 +23,9 @@ function one(type: string, value: Canonical): unknown {
     if (precision === 0) return value;
     const negative = value.startsWith("-");
     const digits = (negative ? value.slice(1) : value).padStart(precision + 1, "0");
+    // The server reads "-0.500" as half a second after the epoch (verified on 26.11), so the one second
+    // of instants that would be written that way has no numeric form. Refusing beats arriving as another instant.
+    if (negative && digits.length === precision + 1 && digits[0] === "0") notYet(`A ${type} parameter in the last second before 1970 (${value} ticks)`, "Until then, compare with a whole second.");
     return `${negative ? "-" : ""}${digits.slice(0, -precision)}.${digits.slice(-precision)}`;
   }
   if (type === "Date" || type === "Date32") return new Date(Number(value) * 86_400_000).toISOString().slice(0, 10);

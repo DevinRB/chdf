@@ -2,6 +2,7 @@
 // lives at ("row" or "agg") and what is known of its type. Its public type is
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
+import { paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
 import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
@@ -255,12 +256,10 @@ export function count(): Ex {
   return new Ex(freeze({ kind: "agg", kernel: "count", args: freeze([]), options: freeze({}), where: null, distinct: false }), "agg", UINT64, false);
 }
 
-const PARAM = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 export function checkParamName(name: unknown): string {
-  if (typeof name !== "string" || !PARAM.test(name)) return fail("E-NAME", `${JSON.stringify(name)} is not a parameter name.`);
-  if (name.startsWith("_chdf_")) fail("E-NAME", `Names that begin with _chdf_ are reserved (§10): ${name}.`);
-  return name;
+  const checked = paramName(name);
+  if (checked.startsWith("_chdf_")) fail("E-NAME", `Names that begin with _chdf_ are reserved (§10): ${checked}.`);
+  return checked;
 }
 
 function makeParam(required: boolean) {

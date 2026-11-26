@@ -2,6 +2,7 @@
 // the compiler share. The static types live in spec/contracts.ts; this file is
 // what they mean at run time. It is a first cut of the type table (spec §6.1).
 
+import { typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 
 export type Kind =
@@ -60,20 +61,6 @@ export function quoteLabel(label: string): string {
   return `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
 
-/** Text outside the modelled subset: letters, digits and type punctuation only, with balanced parentheses (L8). */
-function checkTypeText(text: string): string {
-  if (typeof text !== "string" || !/^[A-Za-z][A-Za-z0-9_ ,()'=.\-/+]*$/.test(text)) {
-    fail("E-TYPE", `${JSON.stringify(text)} is not a type.`);
-  }
-  let depth = 0;
-  for (const ch of text) {
-    if (ch === "(") depth++;
-    if (ch === ")" && --depth < 0) break;
-  }
-  if (depth !== 0) fail("E-TYPE", `${JSON.stringify(text)} has unbalanced parentheses.`);
-  return text;
-}
-
 export const t = Object.freeze({
   Bool: spec("Bool", { kind: "bool", labels: ["true", "false"] }),
   Int8: int(8, true), Int16: int(16, true), Int32: int(32, true), Int64: int(64, true), Int128: int(128, true), Int256: int(256, true),
@@ -127,8 +114,9 @@ export const t = Object.freeze({
   Map(key: TypeSpecImpl, value: TypeSpecImpl): TypeSpecImpl {
     return spec(`Map(${key.text}, ${value.text})`, { kind: "map", item: value.rt });
   },
-  opaque(typeText: string): TypeSpecImpl {
-    return spec(checkTypeText(typeText), { kind: "opaque" });
+  /** A type outside the modelled subset. Its text passes the type grammar (L8). */
+  opaque(text: string): TypeSpecImpl {
+    return spec(typeText(text), { kind: "opaque" });
   },
 });
 
