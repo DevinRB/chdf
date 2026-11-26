@@ -235,8 +235,8 @@ specified Builders.exprOf
 specified Builders.frame
 specified Builders.row
 specified Builders.agg
-specified Builders.ident
-specified Builders.fnName
+built     Builders.ident
+built     Builders.fnName
 specified LocalFrame.filter
 specified LocalFrame.select
 specified LocalFrame.sortBy

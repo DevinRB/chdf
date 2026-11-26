@@ -1,6 +1,9 @@
-// Literals: from a JavaScript value to canonical text (spec §3.1 rules 3 and 4),
-// and from canonical text to what goes on the wire. Strict by design (S15, S23, S25).
+// Literals and durations: from what a user writes to the one canonical spelling
+// of the value (spec §3.1 rules 3 and 4). Strict by design (S15, S23, S25): a
+// value the type cannot hold is refused here, not altered by the server.
 
+import type { Duration, FixedDuration } from "../spec/contracts.ts";
+import { illFormed } from "./classify.ts";
 import { fail, nearest } from "./errors.ts";
 import type { RType } from "./types.ts";
 
@@ -33,15 +36,46 @@ function decimal(value: unknown, rt: RType, what: string): string {
       suggestion: 'Write a fractional decimal as text, such as "0.5" (S23).',
     });
   }
-  const [whole = "0", fraction = ""] = text.split(".");
+  // One spelling (rule 4): no leading zeros, exactly `scale` fractional digits, and no negative zero.
+  const negative = text.startsWith("-");
+  const [digits = "0", decimals = ""] = (negative ? text.slice(1) : text).split(".");
+  const whole = digits.replace(/^0+(?=\d)/, "");
+  const fraction = decimals.replace(/0+$/, "");
   if (fraction.length > scale) fail("E-TYPE", `${text} has more than the ${scale} fractional digits of ${rt.text} (S23).`);
-  return scale === 0 ? whole : `${whole}.${fraction.padEnd(scale, "0")}`;
+  if (rt.bits !== undefined && whole !== "0" && whole.length + scale > rt.bits) fail("E-TYPE", `${text} does not fit in ${rt.text} (S23).`);
+  const out = scale === 0 ? whole : `${whole}.${fraction.padEnd(scale, "0")}`;
+  return negative && /[1-9]/.test(out) ? `-${out}` : out;
+}
+
+/** The shortest text that reads back as the same float, at the width of the type. */
+function float(value: unknown, rt: RType, what: string): string {
+  if (typeof value !== "number") return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a number.`);
+  let n = value;
+  if (rt.bits === 32 && Number.isFinite(value)) {
+    const single = Math.fround(value);
+    if (!Number.isFinite(single)) fail("E-TYPE", `${value} does not fit in ${rt.text}.`);
+    for (let digits = 1; digits <= 9; digits++) {
+      n = Number(single.toPrecision(digits));
+      if (Math.fround(n) === single) break;
+    }
+    if (Object.is(single, -0)) n = -0;
+  }
+  // `String(-0)` is "0", which does not read back as -0.
+  return Object.is(n, -0) ? "-0" : String(n);
 }
 
 const INSTANT = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/;
 
 /** Ticks since the epoch at the type's precision. A string must carry a zone designator (S15). */
 function instant(value: unknown, rt: RType, what: string): string {
+  const ticks = instantTicks(value, rt, what);
+  // `DateTime` is unsigned 32-bit seconds and `DateTime64` signed 64-bit ticks. Past either, the server saturates.
+  const [min, max] = rt.text.startsWith("DateTime64") ? [-(1n << 63n), (1n << 63n) - 1n] : [0n, (1n << 32n) - 1n];
+  if (ticks < min || ticks > max) fail("E-TYPE", `${show(value)} is outside the range of ${rt.text}.`);
+  return ticks.toString();
+}
+
+function instantTicks(value: unknown, rt: RType, what: string): bigint {
   const precision = rt.precision ?? 0;
   const scale = 10n ** BigInt(precision);
   if (value instanceof Date) {
@@ -49,7 +83,7 @@ function instant(value: unknown, rt: RType, what: string): string {
     if (!Number.isFinite(ms)) fail("E-TYPE", `${what}: an invalid Date.`);
     const ticks = BigInt(ms) * scale;
     if (ticks % 1000n !== 0n) fail("E-TYPE", `${value.toISOString()} has more precision than ${rt.text}.`);
-    return (ticks / 1000n).toString();
+    return ticks / 1000n;
   }
   const m = typeof value === "string" ? INSTANT.exec(value) : null;
   if (!m) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a timestamp.`);
@@ -68,7 +102,7 @@ function instant(value: unknown, rt: RType, what: string): string {
   if (fraction.length > precision && /[1-9]/.test(fraction.slice(precision))) {
     fail("E-TYPE", `${show(value)} has more precision than ${rt.text}.`);
   }
-  return (seconds * scale + BigInt(fraction.slice(0, precision).padEnd(precision, "0") || "0")).toString();
+  return seconds * scale + BigInt(fraction.slice(0, precision).padEnd(precision, "0") || "0");
 }
 
 function day(value: unknown, rt: RType, what: string): string {
@@ -76,7 +110,59 @@ function day(value: unknown, rt: RType, what: string): string {
   if (!m) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a calendar date (S15).`);
   const utc = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!);
   if (new Date(utc).toISOString().slice(0, 10) !== value) fail("E-TYPE", `${show(value)} is not a calendar date.`);
-  return String(utc / 86_400_000);
+  const days = utc / 86_400_000;
+  // `Date` is an unsigned 16-bit day number, 1970-01-01 to 2149-06-06. Past either end the server saturates.
+  if (rt.text === "Date" && (days < 0 || days > 65535)) fail("E-TYPE", `${show(value)} is outside the range of Date.`, { suggestion: "Date32 holds it." });
+  return String(days);
+}
+
+const OCTET = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV4 = new RegExp(`^${OCTET}\\.${OCTET}\\.${OCTET}\\.${OCTET}$`);
+
+/** RFC 5952: lower case, no leading zeros, the first longest run of zero groups as `::`, and an IPv4-mapped tail dotted. */
+function ipv6(text: string): string | undefined {
+  let source = text.toLowerCase();
+  const dotted = /^(.*:)([\d.]+)$/.exec(source);
+  if (dotted?.[2]?.includes(".")) {
+    const quad = IPV4.exec(dotted[2]);
+    if (!quad) return undefined;
+    source = `${dotted[1]}${((+quad[1]! << 8) | +quad[2]!).toString(16)}:${((+quad[3]! << 8) | +quad[4]!).toString(16)}`;
+  }
+  const halves = source.split("::");
+  const part = (half: string | undefined): string[] => (half ? half.split(":") : []);
+  const head = part(halves[0]);
+  const tail = part(halves[1]);
+  const missing = 8 - head.length - tail.length;
+  if (halves.length > 2 || (halves.length === 2 ? missing < 1 : missing !== 0)) return undefined;
+  const groups = [...head, ...new Array<string>(missing).fill("0"), ...tail];
+  if (!groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return undefined;
+  const n = groups.map((group) => parseInt(group, 16));
+  let best = -1;
+  let length = 1;
+  for (let i = 0; i < 8; i++) {
+    let j = i;
+    while (n[j] === 0) j++;
+    if (j - i > length) [best, length] = [i, j - i];
+    if (j > i) i = j;
+  }
+  const out = n.map((group) => group.toString(16));
+  if (best === 0 && length === 5 && n[5] === 0xffff) out.splice(6, 2, `${n[6]! >> 8}.${n[6]! & 255}.${n[7]! >> 8}.${n[7]! & 255}`);
+  return best < 0 ? out.join(":") : `${out.slice(0, best).join(":")}::${out.slice(best + length).join(":")}`;
+}
+
+/** Text types. Each has one spelling too: a UUID in lower case, an address in its shortest form, a FixedString at its full width. */
+function text(value: unknown, rt: RType, what: string): string {
+  if (typeof value !== "string") return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a string.`);
+  const refuse = (): never => fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not one.`);
+  if (rt.kind === "uuid") return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : refuse();
+  if (rt.kind === "ip") return (rt.text === "IPv4" ? (IPV4.test(value) ? value : undefined) : ipv6(value)) ?? refuse();
+  if (illFormed(value)) fail("E-TYPE", `${what}: the string holds a lone surrogate, which has no UTF-8 encoding.`);
+  const fixed = /^FixedString\((\d+)\)$/.exec(rt.text);
+  if (!fixed) return value;
+  // The server pads a short value with NUL bytes, so the padded text is the value.
+  const room = Number(fixed[1]) - new TextEncoder().encode(value).length;
+  if (room < 0) fail("E-TYPE", `${show(value)} is longer than the ${fixed[1]} bytes of ${rt.text}.`);
+  return value + "\0".repeat(room);
 }
 
 const show = (value: unknown): string => (typeof value === "bigint" ? `${value}n` : typeof value === "string" ? JSON.stringify(value) : String(value));
@@ -89,8 +175,7 @@ export function canonical(value: unknown, rt: RType, what = "The column"): strin
     case "decimal":
       return decimal(value, rt, what);
     case "float":
-      if (typeof value !== "number") return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a number.`);
-      return Number.isNaN(value) ? "NaN" : value === Infinity ? "Infinity" : value === -Infinity ? "-Infinity" : String(value);
+      return float(value, rt, what);
     case "bool":
       if (typeof value !== "boolean") return fail("E-TYPE", `${what} is Bool, and ${show(value)} is not a boolean.`);
       return String(value);
@@ -107,11 +192,56 @@ export function canonical(value: unknown, rt: RType, what = "The column"): strin
     case "string":
     case "uuid":
     case "ip":
-      if (typeof value !== "string") return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a string.`);
-      return value;
+      return text(value, rt, what);
     default:
       return fail("E-TYPE", `${what} has type ${rt.text || "unknown"}, which takes no literal here.`, {
         suggestion: "Give the frame a schema with tableRef(database, table, columns).",
       });
   }
+}
+
+// ---- durations (spec §3.1 rule 4) ---------------------------------------------
+
+const SECOND = 10n ** 9n;
+const NS: Readonly<Record<string, bigint>> = { ns: 1n, us: 1_000n, ms: 1_000_000n, s: SECOND, m: 60n * SECOND, h: 3_600n * SECOND, d: 86_400n * SECOND, w: 604_800n * SECOND };
+const MONTHS: Readonly<Record<string, bigint>> = { mo: 1n, q: 3n, y: 12n };
+const SUFFIX: Readonly<Record<string, string>> = {
+  nanosecond: "ns", microsecond: "us", millisecond: "ms", second: "s", minute: "m", hour: "h", day: "d", week: "w", month: "mo", quarter: "q", year: "y",
+};
+
+/**
+ * The one form of a length of time, so that `"5m"`, `[5, "minute"]` and `"300s"` are the same
+ * value and hash alike. A fixed length is whole nanoseconds and a calendar length whole months,
+ * worked out in integers: `"1.5h"` is exact, and `"0.5ns"` is refused, not rounded.
+ */
+export function duration(input: unknown): Duration {
+  const refuse = (why: string): never =>
+    fail("E-TYPE", `${Array.isArray(input) ? `[${input.map(show).join(", ")}]` : show(input)} is not a duration: ${why}.`, { suggestion: 'Write "5m" or [5, "minute"].' });
+  let amount: string | undefined;
+  let unit: string | undefined;
+  if (typeof input === "string") {
+    [, amount, unit] = /^(\d+(?:\.\d+)?)(ns|us|ms|s|m|h|d|w|mo|q|y)$/.exec(input) ?? [];
+  } else if (Array.isArray(input) && input.length === 2 && typeof input[0] === "number" && typeof input[1] === "string" && Object.hasOwn(SUFFIX, input[1])) {
+    // The shortest text of the number is what its author wrote: 0.1 is one tenth.
+    amount = /^\d+(\.\d+)?$/.exec(String(input[0]))?.[0];
+    unit = SUFFIX[input[1]];
+  }
+  if (amount === undefined || unit === undefined) return refuse("it needs a plain amount and a unit");
+  const [whole = "", fraction = ""] = amount.split(".");
+  const months = MONTHS[unit];
+  const scaled = BigInt(whole + fraction) * (months ?? NS[unit]!);
+  const divisor = 10n ** BigInt(fraction.length);
+  if (scaled % divisor !== 0n) return refuse(months === undefined ? "it is not a whole number of nanoseconds" : "it is not a whole number of months");
+  const n = scaled / divisor;
+  if (n === 0n) return refuse("it has no length");
+  if (months === undefined) return Object.freeze({ kind: "fixed", ns: n.toString() });
+  if (n > BigInt(Number.MAX_SAFE_INTEGER)) return refuse("it is too long");
+  return Object.freeze({ kind: "calendar", months: Number(n) });
+}
+
+/** Where a fixed length is required: a window, a tolerance, a TTL. A month has no fixed length. */
+export function fixedDuration(input: unknown): FixedDuration {
+  const made = duration(input);
+  if (made.kind !== "fixed") return fail("E-TYPE", `${show(input)} is a calendar length, and a fixed length is needed here.`, { suggestion: 'Use a unit up to a week, such as "30d".' });
+  return made;
 }

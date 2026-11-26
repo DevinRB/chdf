@@ -4,7 +4,9 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { count, param, t, tableRef, type BindValue } from "../src/index.ts";
+import { inspect } from "node:util";
+import { count, lit, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { corpus } from "./corpus.ts";
 import { engine, trades } from "./fixture.ts";
 
 const db = engine();
@@ -111,4 +113,99 @@ test("L8 [fixture]: hostile values and hostile names reach the server intact", (
   db.exec("INSERT INTO market.`od\\`d` VALUES ('/a', 1, 'x', 7)");
   const odd = tableRef("market", "od`d", { "http.route": t.String, "2024": t.UInt8, then: t.String, "sel`ect": t.UInt8 });
   assert.deepEqual(db.run(odd.filter((r) => r["2024"].eq(1)).select("http.route", "then", "sel`ect")), [{ "http.route": "/a", then: "x", "sel`ect": "7" }]);
+});
+
+test("§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal", () => {
+  // The value as written, its canonical text, and the server's own text for what it received.
+  const cases: readonly (readonly [type: unknown, value: unknown, canon: string, server: string])[] = [
+    [t.Int8, -128, "-128", "-128"],
+    [t.UInt64, 18446744073709551615n, "18446744073709551615", "18446744073709551615"],
+    [t.Int256, -(2n ** 255n), "-57896044618658097711785492504343953926634992332820282019728792003956564819968", "-57896044618658097711785492504343953926634992332820282019728792003956564819968"],
+    [t.UInt256, 2n ** 256n - 1n, "115792089237316195423570985008687907853269984665640564039457584007913129639935", "115792089237316195423570985008687907853269984665640564039457584007913129639935"],
+    [t.Float64, 0.1, "0.1", "0.1"],
+    [t.Float64, 1e21, "1e+21", "1e21"],
+    [t.Float64, 5e-324, "5e-324", "5e-324"],
+    [t.Float64, -0, "-0", "-0"],
+    [t.Float64, NaN, "NaN", "nan"],
+    [t.Float64, Infinity, "Infinity", "inf"],
+    [t.Float64, -Infinity, "-Infinity", "-inf"],
+    [t.Float32, 0.1, "0.1", "0.1"],
+    [t.Float32, 16777217, "16777216", "16777216"],
+    [t.Float32, 3.4028234663852886e38, "3.4028235e+38", "3.4028235e38"],
+    [t.Decimal(18, 4), "001.5", "1.5000", "1.5"],
+    [t.Decimal(18, 4), "-0", "0.0000", "0"],
+    [t.Decimal(76, 38), "-12345678901234567890123456789012345678.12345678901234567890123456789012345678", "-12345678901234567890123456789012345678.12345678901234567890123456789012345678", "-12345678901234567890123456789012345678.12345678901234567890123456789012345678"],
+    [t.Bool, true, "true", "true"],
+    [t.Bool, false, "false", "false"],
+    [t.String, "naïve ☃ 𝄞\t\n\\N'`\0", "naïve ☃ 𝄞\t\n\\N'`\0", "naïve ☃ 𝄞\t\n\\N'`\0"],
+    [t.String, "", "", ""],
+    [t.FixedString(4), "ab", "ab\0\0", "ab\0\0"],
+    [t.Enum("BUY", "SELL"), "SELL", "SELL", "SELL"],
+    [t.Date, "2026-10-05", "20731", "2026-10-05"],
+    [t.Date, "2149-06-06", "65535", "2149-06-06"],
+    [t.Date32, "1900-01-01", "-25567", "1900-01-01"],
+    [t.DateTime("UTC"), "2026-10-05T16:30:00+02:00", "1791210600", "2026-10-05 14:30:00"],
+    [t.DateTime("UTC"), "2106-02-07T06:28:15Z", "4294967295", "2106-02-07 06:28:15"],
+    [t.DateTime64(3, "UTC"), "2026-10-05T14:30:00.25Z", "1791210600250", "2026-10-05 14:30:00.250"],
+    [t.DateTime64(9, "UTC"), "2026-10-05T14:30:00.123456789Z", "1791210600123456789", "2026-10-05 14:30:00.123456789"],
+    [t.DateTime64(3, "UTC"), "1969-12-31T23:59:58.500Z", "-1500", "1969-12-31 23:59:58.500"],
+    [t.UUID, "61F0C404-5CB3-11E7-907B-A6006AD3DBA0", "61f0c404-5cb3-11e7-907b-a6006ad3dba0", "61f0c404-5cb3-11e7-907b-a6006ad3dba0"],
+    [t.IPv4, "192.168.0.1", "192.168.0.1", "192.168.0.1"],
+    [t.IPv6, "2001:DB8:0:0:0:0:0:1", "2001:db8::1", "2001:db8::1"],
+    [t.IPv6, "1:0:0:2:0:0:3:4", "1::2:0:0:3:4", "1::2:0:0:3:4"],
+    [t.IPv6, "0:0:0:0:0:ffff:102:304", "::ffff:1.2.3.4", "::ffff:1.2.3.4"],
+    [t.IPv6, "64:ff9b::1.2.3.4", "64:ff9b::102:304", "64:ff9b::102:304"],
+  ];
+  for (const [type, value, canon, server] of cases) {
+    const frame = trades.filter((r) => r.qty.eq(5)).select(() => ({ v: lit(value as never, type as never) }));
+    const what = `${inspect(value)} as ${(type as { text: string }).text}`;
+    assert.equal(frame.sql().params.at(-1)?.value, canon, what);
+    assert.deepEqual(db.run(frame), [{ v: server }], what);
+  }
+  // One second has no wire form yet: the server reads "-0.500" as +0.500. It is refused by name, not sent.
+  const lastSecond = trades.select(() => ({ v: lit("1969-12-31T23:59:59.500Z", t.DateTime64(3, "UTC")) })).sql();
+  assert.equal(lastSecond.params[0]?.value, "-500");
+  assert.throws(() => wireParams(lastSecond), /E-CAPABILITY/);
+  assert.deepEqual(db.query("SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS ms", { p: "-0.500" }), [{ ms: "500" }], "if this fails the server has changed, and the refusal can go");
+});
+
+test("L8, S25 [fixture]: a bound list reaches the server as a list of its type, numbers included", () => {
+  const qty = (list: BindValue, on: "qty" | "price" | "symbol" | "ts") =>
+    db.run(trades.filter((r) => (r[on] as typeof r.qty).isIn(param("list"))).bind({ list }).select("qty").sortBy("qty")).map((row) => row["qty"]);
+  assert.deepEqual(qty([1, 5, 4_000_000_000], "qty"), ["1", "5"]);
+  assert.deepEqual(qty([10, 40, NaN, -Infinity, 1e21, -0], "price"), ["3", "5"]);
+  assert.deepEqual(qty(["QQQ", "it's", "a,b", "[", "\\"], "symbol"), ["2", "3"]);
+  assert.deepEqual(qty(["2026-10-05T14:33:00.500Z", new Date("2026-10-05T14:30:00Z")], "ts"), ["3", "5"]);
+  assert.deepEqual(qty([], "qty"), []);
+});
+
+test("L8 [fixture]: every value in the injection corpus reaches the server as itself", () => {
+  db.exec("CREATE TABLE market.canary (n UInt8) ENGINE = Memory");
+  db.exec("INSERT INTO market.canary VALUES (1)");
+  const values = corpus.filter((entry) => !/\p{Surrogate}/u.test(entry));
+  for (const entry of values) {
+    assert.deepEqual(db.run(trades.filter((r) => r.qty.eq(5)).select(() => ({ v: lit(entry, t.String) }))), [{ v: entry }], JSON.stringify(entry));
+  }
+  // As the labels of a closed domain they are type text, and still arrive whole.
+  const labels = values.filter((entry) => entry !== "");
+  const label = t.Enum(...(labels as [string, ...string[]]));
+  for (const entry of labels) {
+    assert.deepEqual(db.run(trades.filter((r) => r.qty.eq(5)).select(() => ({ v: lit(entry as never, label) }))), [{ v: entry }], JSON.stringify(entry));
+  }
+  assert.deepEqual(db.query("SELECT n FROM market.canary"), [{ n: "1" }]);
+});
+
+test("L8 [fixture]: every name in the injection corpus that is a name reaches the server as itself", () => {
+  const names = corpus.filter((entry) => entry !== "" && !entry.includes("\0") && !/\p{Surrogate}/u.test(entry));
+  // As an alias.
+  for (const name of names) {
+    assert.deepEqual(db.run(trades.filter((r) => r.qty.eq(5)).select((r) => ({ [name]: r.qty }))), [{ [name]: "5" }], JSON.stringify(name));
+  }
+  // As the columns of a table that really has them, all at once.
+  const tick = (name: string) => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+  db.exec(`CREATE TABLE market.hostile (${names.map((name) => `${tick(name)} UInt8`).join(", ")}) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.hostile VALUES (${names.map((_, i) => i % 200).join(", ")})`);
+  const hostile = tableRef("market", "hostile", Object.fromEntries(names.map((name) => [name, t.UInt8])));
+  assert.deepEqual(db.run(hostile.filter((r) => r[names[0]!]!.eq(0))), [Object.fromEntries(names.map((name, i) => [name, String(i % 200)]))]);
+  assert.deepEqual(db.query("SELECT n FROM market.canary"), [{ n: "1" }]);
 });

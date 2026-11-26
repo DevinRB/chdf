@@ -6,6 +6,7 @@
 // and says so by name.
 
 import type * as C from "../spec/contracts.ts";
+import { fnName, ident } from "./classify.ts";
 import { ChdfError, notYet } from "./errors.ts";
 import { count as countImpl, literal, param as paramImpl } from "./expr.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
@@ -47,7 +48,16 @@ export const guide = later<typeof C.guide>("guide");
 export const law = laterNamespace<typeof C.law>("law");
 export const fn = laterNamespace<C.FnNamespace>("fn");
 export const aggFn = laterNamespace<C.AggFnNamespace>("aggFn");
-export const build = laterNamespace<C.Builders>("build");
+/** The two classifiers are built (spec §3.1 rule 8); the constructors beside them are not yet. */
+export const build: C.Builders = Object.freeze({
+  planOf: later<C.Builders["planOf"]>("build.planOf"),
+  exprOf: later<C.Builders["exprOf"]>("build.exprOf"),
+  frame: later<C.Builders["frame"]>("build.frame"),
+  row: later<C.Builders["row"]>("build.row"),
+  agg: later<C.Builders["agg"]>("build.agg"),
+  ident,
+  fnName,
+});
 
 export { ChdfError, wireParams };
 export type * from "../spec/contracts.ts";
