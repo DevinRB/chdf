@@ -6,15 +6,37 @@ import { suite } from "../tools/laws.ts";
 import { lawRows, shape, type Rows } from "./export.ts";
 
 const at = (day: number, hour = 12): string => `2026-11-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00Z`;
-const issue = (number: number, title: string, kind: string, milestone: string, extra: { closed?: number; doing?: boolean; owner?: boolean; needs?: number[] } = {}) => ({
+
+/** The instant the picture was taken. "Stale" and "the last seven days" are measured from it. */
+export const NOW = at(25);
+
+interface Extra {
+  closed?: number; notPlanned?: boolean; doing?: boolean; owner?: boolean; needs?: number[];
+  assignee?: string; created?: number; updated?: number;
+}
+const issue = (number: number, title: string, kind: string, milestone: string, extra: Extra = {}) => ({
   number,
   title,
   state: extra.closed ? "closed" : "open",
+  state_reason: extra.closed ? (extra.notPlanned ? "not_planned" : "completed") : null,
   body: extra.needs ? `Needs: ${extra.needs.map((n) => `#${n}`).join(", ")}` : "",
-  created_at: at(20),
+  created_at: at(extra.created ?? 20),
+  updated_at: at(extra.updated ?? extra.closed ?? extra.created ?? 20),
   closed_at: extra.closed ? at(extra.closed) : null,
   labels: [{ name: `kind:${kind}` }, ...(extra.doing ? [{ name: "doing" }] : []), ...(extra.owner ? [{ name: "owner" }] : [])],
+  assignee: extra.assignee ? { login: extra.assignee } : null,
   milestone: milestone ? { title: milestone } : null,
+});
+const pull = (number: number, title: string, body: string, sha: string, created: string, end: { merged?: string; closed?: string; updated?: string } = {}) => ({
+  number,
+  title,
+  body,
+  state: end.merged || end.closed ? "closed" : "open",
+  created_at: created,
+  updated_at: end.merged ?? end.closed ?? end.updated ?? created,
+  merged_at: end.merged ?? null,
+  closed_at: end.merged ?? end.closed ?? null,
+  head: { sha },
 });
 
 // Six rows in the form of LAWS.md, and a test run in the form the reporter prints. L1 and the two
@@ -38,7 +60,8 @@ const repository = shape(
     issues: [
       issue(1, "B1: Repository, CI and protected paths", "package", "M0", { closed: 21 }),
       issue(2, "B3: Conformance harness", "package", "M0", { closed: 22, needs: [1] }),
-      issue(3, "E1: Namespaces and completion", "experiment", "M0", { doing: true, needs: [1] }),
+      // Claimed, and its pull request moved this morning: the claim is fresh, though the issue itself is quiet.
+      issue(3, "E1: Namespaces and completion", "experiment", "M0", { doing: true, needs: [1], assignee: "ada", updated: 21 }),
       issue(4, "E2: Codecs", "experiment", "M0", { needs: [1] }),
       issue(5, "E7: Plan hash", "experiment", "M0", { needs: [1] }),
       issue(6, "A1: Canonical values", "package", "M1A", { needs: [1] }),
@@ -49,12 +72,28 @@ const repository = shape(
       issue(11, "Choose a licence", "decision", "M0", { owner: true }),
       { ...issue(12, "A pull request, which is not an issue", "package", "M0"), pull_request: {} },
       { ...issue(16, "Status", "package", ""), labels: [{ name: "status" }] },
+      // Claimed four days ago and nothing since: a stale claim, with no pull request.
+      issue(17, "E3: The type table", "experiment", "M0", { doing: true, assignee: "grace", updated: 21 }),
+      // Closed as not planned: dropped, not done, and #19 no longer waits for it.
+      issue(18, "E9: Arrow in the browser", "experiment", "M0", { closed: 23, notPlanned: true }),
+      issue(19, "E4: Wire formats", "experiment", "M0", { needs: [18] }),
+      // Closed more than seven days before NOW.
+      issue(20, "B0: Bootstrap seed", "package", "M0", { created: 10, closed: 14 }),
+      // Nothing in its body: what it needs is GitHub's "blocked by" relation, below.
+      issue(21, "A7: Pass 2, lower", "package", "M1A"),
+      // Friction that turned out to be a misreading: dropped, so it was found and not fixed.
+      issue(24, "sortBy has no descending form", "friction", "", { created: 15, closed: 16, notPlanned: true }),
     ],
+    // #21 is blocked by #8, which is open, and by #1, which is closed. #7 names #6 both ways, and it counts once.
+    blockedBy: { 21: [{ number: 8, state: "open" }, { number: 1, state: "closed" }], 7: [{ number: 6, state: "open" }] },
+    // #14 is waiting on a run, #22 failed and #23 passed. #15 was closed unmerged, so it closes nothing.
     pulls: [
-      { number: 12, title: "B1: scaffold", state: "closed", created_at: at(21, 9), merged_at: at(21, 11), closed_at: at(21, 11) },
-      { number: 13, title: "B3: harness", state: "closed", created_at: at(22, 8), merged_at: at(22, 14), closed_at: at(22, 14) },
-      { number: 14, title: "E1: namespaces", state: "open", created_at: at(24, 10), merged_at: null, closed_at: null },
-      { number: 15, title: "Abandoned", state: "closed", created_at: at(23, 10), merged_at: null, closed_at: at(23, 12) },
+      pull(12, "B1: scaffold", "Closes #1", "c12", at(21, 9), { merged: at(21, 11) }),
+      pull(13, "B3: harness", "Closes #2", "c13", at(22, 8), { merged: at(22, 14) }),
+      pull(14, "E1: namespaces", "Closes #3", "c14", at(24, 10), { updated: at(25, 9) }),
+      pull(15, "Abandoned", "Closes #5", "c15", at(23, 10), { closed: at(23, 12) }),
+      pull(22, "docs: a typo in the README", "", "c22", at(23, 10)),
+      pull(23, "E2: codecs", "Fixes #4", "c23", at(25, 8)),
     ],
     runs: [
       { id: 101, name: "ci", event: "pull_request", conclusion: "success", status: "completed", created_at: at(21, 9), run_started_at: at(21, 9), updated_at: "2026-11-21T09:00:48Z" },
@@ -63,12 +102,14 @@ const repository = shape(
       { id: 104, name: "ci", event: "pull_request", conclusion: "success", status: "completed", created_at: at(22, 13), run_started_at: at(22, 13), updated_at: "2026-11-22T13:00:50Z" },
       { id: 105, name: "dogfood", event: "schedule", conclusion: "success", status: "completed", created_at: at(23, 6), run_started_at: at(23, 6), updated_at: "2026-11-23T06:00:30Z" },
       { id: 106, name: "dogfood", event: "schedule", conclusion: "success", status: "completed", created_at: at(24, 6), run_started_at: at(24, 6), updated_at: "2026-11-24T06:00:34Z" },
-      { id: 107, name: "ci", event: "push", conclusion: null, status: "in_progress", created_at: at(24, 10), run_started_at: at(24, 10), updated_at: at(24, 10) },
+      { id: 107, name: "ci", event: "push", conclusion: null, status: "in_progress", created_at: at(24, 10), run_started_at: at(24, 10), updated_at: at(24, 10), head_sha: "c14" },
       { id: 108, name: "npm_and_yarn in /. - Update #1001", path: "dynamic/dependabot/dependabot-updates", event: "dynamic", conclusion: "success", status: "completed", created_at: at(24, 7), run_started_at: at(24, 7), updated_at: "2026-11-24T07:00:55Z" },
       { id: 109, name: "github_actions in /. - Update #1002", path: "dynamic/dependabot/dependabot-updates", event: "dynamic", conclusion: "success", status: "completed", created_at: at(24, 7), run_started_at: at(24, 7), updated_at: "2026-11-24T07:00:53Z" },
+      { id: 110, name: "ci", event: "pull_request", conclusion: "failure", status: "completed", created_at: at(23, 10), run_started_at: at(23, 10), updated_at: "2026-11-23T10:01:02Z", head_sha: "c22" },
+      { id: 111, name: "ci", event: "pull_request", conclusion: "success", status: "completed", created_at: at(25, 8), run_started_at: at(25, 8), updated_at: "2026-11-25T08:00:49Z", head_sha: "c23" },
     ],
   },
-  Math.floor(Date.parse(at(25)) / 1000),
+  Math.floor(Date.parse(NOW) / 1000),
 );
 
 export const fixture: Rows = { ...repository, laws: lawRows(suite(LAWS, RAN).verdicts) };
