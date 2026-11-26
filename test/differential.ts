@@ -1,0 +1,398 @@
+// The differential harness (spec §14): one case, two answers. The compiler's SQL runs on a real
+// ClickHouse and the reference interpreter evaluates the same plan from its canonical bytes, and
+// the two tables are compared: in order where the plan gives one, as multisets where it does not.
+//
+// Also here: the compiler mutants a search must find, and the disagreements that are known.
+
+import { Engine, type Row } from "../dogfood/engine.ts";
+import { canonicalize, type Plan } from "../src/plan.ts";
+import { canonical } from "../src/value.ts";
+import { wireParams } from "../src/wire.ts";
+import { DATABASE, bindingsOf, frameOf, generateCase, reached, show, spec, tableOf, type Case, type Options, type X } from "./generate.ts";
+import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
+
+// ---- a case as a table, for each side ---------------------------------------------------------
+
+/** The case's table as the interpreter reads one: canonical text per cell. */
+export function tableData(c: Pick<Case, "columns" | "rows">): Table {
+  const types = c.columns.map(([, type]) => spec(type).rt);
+  return {
+    columns: c.columns.map(([name, type]) => ({ name, type })),
+    rows: c.rows.map((row) => row.map((cell, i) => (cell === null ? null : canonical(cell, types[i]!)))),
+  };
+}
+
+/**
+ * The same table with its columns in the order the frame has them. `tableRef` takes its columns as a
+ * record, and JavaScript lists a record's integer-like keys first: a column named `2024` leads the
+ * frame wherever the table has it. The frame's order is the schema the plan is compiled against.
+ */
+function asFramed(c: Pick<Case, "table" | "columns" | "rows">): Table {
+  const data = tableData(c);
+  const order = tableOf(c).cols.map((col) => data.columns.findIndex((column) => column.name === col.name));
+  return { columns: order.map((i) => data.columns[i]!), rows: data.rows.map((row) => order.map((i) => row[i]!)) };
+}
+
+const tick = (name: string): string => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+const hex = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+/** A day number as the server writes a date. */
+const dayText = (days: bigint): string => new Date(Number(days) * 86_400_000).toISOString().slice(0, 10);
+
+/** Ticks since the epoch as the server writes an instant in UTC. */
+function instantText(ticks: bigint, digits: number): string {
+  const per = 10n ** BigInt(digits);
+  const seconds = ticks / per - (ticks % per < 0n ? 1n : 0n);
+  const whole = new Date(Number(seconds) * 1000).toISOString().slice(0, 19).replace("T", " ");
+  return digits ? `${whole}.${String(ticks - seconds * per).padStart(digits, "0")}` : whole;
+}
+
+/** One cell as an expression of an INSERT. Nothing the generator drew is spliced: text travels as hex and floats as their bytes. */
+function cellSql(text: string | null, ty: Ty): string {
+  if (text === null) return "NULL";
+  switch (ty.kind) {
+    case "float": {
+      const view = new DataView(new ArrayBuffer(8));
+      if (ty.bits === 32) view.setFloat32(0, Number(text), true);
+      else view.setFloat64(0, Number(text), true);
+      return `reinterpret(unhex('${hex(new Uint8Array(view.buffer, 0, ty.bits / 8))}'), '${ty.text}')`;
+    }
+    case "string": case "enum": return `CAST(unhex('${hex(new TextEncoder().encode(text))}') AS ${ty.text})`;
+    case "date": return `CAST('${dayText(BigInt(text))}' AS ${ty.text})`;
+    case "time": return `CAST('${instantText(BigInt(text), ty.scale)}' AS ${ty.text})`;
+    default: return `CAST('${text}' AS ${ty.text})`;
+  }
+}
+
+// ---- comparing ----------------------------------------------------------------------------------
+
+/** Floats are compared with a stated tolerance (spec §14): twelve digits. NaN is NaN, and -0 is not 0. */
+const TOLERANCE = 1e-12;
+
+function sameFloat(a: number, b: number): boolean {
+  if (Number.isNaN(a) || Number.isNaN(b)) return Number.isNaN(a) && Number.isNaN(b);
+  if (a === b) return Object.is(a, b);
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= TOLERANCE * Math.max(Math.abs(a), Math.abs(b));
+}
+
+/** The server's text for a value that is not a float. */
+export function serverText(v: Exclude<Value, null>, ty: Ty): string {
+  switch (ty.kind) {
+    case "decimal": {
+      const n = v as bigint;
+      const digits = (n < 0n ? -n : n).toString().padStart(ty.scale + 1, "0");
+      const text = ty.scale ? `${digits.slice(0, -ty.scale)}.${digits.slice(-ty.scale)}`.replace(/\.?0+$/, "") : digits;
+      return n < 0n ? `-${text}` : text;
+    }
+    case "date": return dayText(v as bigint);
+    case "time": return instantText(v as bigint, ty.scale);
+    default: return String(v);
+  }
+}
+
+/**
+ * While the known disagreement `bool-as-uint8` stands, a boolean the server writes as 1 or 0 is taken
+ * for true or false. Otherwise every assigned predicate would disagree and nothing else would be seen.
+ */
+export const allowances = { boolAsUInt8: true };
+
+function sameCell(text: string | null, v: Value, ty: Ty): boolean {
+  if (text === null || v === null) return text === null && v === null;
+  if (ty.kind === "bool" && allowances.boolAsUInt8 && (text === "1" || text === "0")) return (text === "1") === v;
+  if (ty.kind !== "float") return text === serverText(v, ty);
+  const parsed = text === "nan" ? NaN : text === "inf" ? Infinity : text === "-inf" ? -Infinity : Number(text);
+  return sameFloat(ty.bits === 32 ? Math.fround(parsed) : parsed, v as number);
+}
+
+const printed = (row: readonly Value[], answer: Answer): string => answer.columns.map(({ type }, i) => (row[i] === null ? "NULL" : type.kind === "float" ? show(row[i]) : JSON.stringify(serverText(row[i]!, type)))).join(", ");
+
+/** What differs between the server's rows and the interpreter's, or nothing. */
+export function compare(server: readonly Row[], answer: Answer): string | undefined {
+  const names = answer.columns.map((col) => col.name);
+  const both = (): string => `\n  server:    ${server.map((row) => `(${names.map((name) => (row[name] === null ? "NULL" : JSON.stringify(row[name]))).join(", ")})`).join(" ")}\n  reference: ${answer.rows.map((row) => `(${printed(row, answer)})`).join(" ")}`;
+  if (server.length !== answer.rows.length) return `the server gives ${server.length} rows and the reference ${answer.rows.length}${both()}`;
+  if (server.length === 0) return undefined;
+  // A result row is an object, and JavaScript lists its integer-like keys first: the order of names is compared only where it survived.
+  const got = Object.keys(server[0]!);
+  const ordered = !names.some((name) => /^\d+$/.test(name));
+  if (JSON.stringify(ordered ? got : [...got].sort()) !== JSON.stringify(ordered ? names : [...names].sort())) return `the server's columns are ${JSON.stringify(got)} and the reference's ${JSON.stringify(names)}`;
+  // Rows the order does not separate may come either way round: each run of them is compared as a multiset.
+  for (let from = 0; from < server.length; ) {
+    let to = from + 1;
+    while (to < server.length && (answer.ranks === null || answer.ranks[to] === answer.ranks[from])) to++;
+    const left = server.slice(from, to);
+    for (const row of answer.rows.slice(from, to)) {
+      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type)));
+      if (at < 0) return `the reference has the row (${printed(row, answer)})${answer.ranks ? ` at ${from === to - 1 ? `position ${from}` : `positions ${from} to ${to - 1}`}` : ""}, and the server does not${both()}`;
+      left.splice(at, 1);
+    }
+    from = to;
+  }
+  return undefined;
+}
+
+// ---- running a case -----------------------------------------------------------------------------
+
+export type Verdict =
+  | { readonly kind: "agree" }
+  /** The interpreter named something the spec leaves open, so there is nothing to hold the compiler to. */
+  | { readonly kind: "open"; readonly why: readonly string[] }
+  | { readonly kind: "disagree"; readonly what: string; readonly sql: string };
+
+/** The plan as the interpreter is given it: parsed from its canonical bytes, so nothing but data crosses over. */
+export function planData(c: Case): Plan {
+  reached.add("Frame.toIR");
+  return JSON.parse(canonicalize(frameOf(c).toIR())) as Plan;
+}
+
+/** What the reference says a case means. */
+export function reference(c: Case, watch?: Watch): Answer {
+  return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), bindingsOf(c), watch);
+}
+
+/** An engine with the generated tables in it. */
+export class Lab {
+  readonly engine: Engine;
+  readonly #loaded = new Map<string, string>();
+  /** How many queries have been sent. */
+  queries = 0;
+
+  constructor(engine: Engine = new Engine()) {
+    this.engine = engine;
+    engine.create(DATABASE);
+  }
+
+  /** The case's table, on the engine. A table of that name with other contents is replaced. */
+  load(c: Pick<Case, "table" | "columns" | "rows">): void {
+    const key = show([c.columns, c.rows]);
+    if (this.#loaded.get(c.table) === key) return;
+    const name = `${tick(DATABASE)}.${tick(c.table)}`;
+    if (this.#loaded.has(c.table)) this.engine.exec(`DROP TABLE ${name}`);
+    this.engine.exec(`CREATE TABLE ${name} (${c.columns.map(([column, type]) => `${tick(column)} ${type}`).join(", ")}) ENGINE = Memory`);
+    const types = c.columns.map(([, type]) => parseType(type));
+    const rows = tableData(c).rows.map((row) => `(${row.map((cell, i) => cellSql(cell, types[i]!)).join(", ")})`);
+    if (rows.length) this.engine.exec(`INSERT INTO ${name} VALUES ${rows.join(", ")}`);
+    this.#loaded.set(c.table, key);
+  }
+
+  /**
+   * One case, both ways. `mutate` stands in for a compiler bug: it rewrites the SQL before it is sent.
+   * Throws where the case is not a plan; a query the server refuses is a disagreement, not an error.
+   */
+  check(c: Case, mutate: (sql: string) => string = (sql) => sql): Verdict {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    reached.add("Frame.sql");
+    if (compiled.unbound.length) throw new Error(`unbound: ${compiled.unbound.map((p) => p.name).join(", ")}`);
+    const answer = reference(c);
+    if (answer.unspecified.length || answer.indeterminate.length) return { kind: "open", why: [...answer.unspecified, ...answer.indeterminate] };
+    const sql = mutate(compiled.sql);
+    this.load(c);
+    let rows: Row[];
+    try {
+      this.queries++;
+      rows = this.engine.query(sql, wireParams(compiled));
+    } catch (error) {
+      return { kind: "disagree", what: `the server refuses it: ${String(error).split("\n")[0]!.slice(0, 300)}`, sql };
+    }
+    const what = compare(rows, answer);
+    return what ? { kind: "disagree", what, sql } : { kind: "agree" };
+  }
+}
+
+// ---- what is known to disagree --------------------------------------------------------------------
+//
+// One more stands beside this list, because it touches too many plans to be avoided: `bool-as-uint8`,
+// held by `allowances` above and by its own test. A comparison, a NULL test, isIn, and, or and not are
+// typed Bool by the contracts and by the library, and the server gives UInt8: 1 and 0 where a Bool
+// column gives true and false. A literal empty isIn, which lowers to `false`, is the one that arrives Bool.
+//
+// Where the compiler's SQL on the server and the reference interpreter give different answers, and
+// the fix is not small and obvious. Each entry is a finding for the owner to file, shrunk to its
+// smallest case. The list is closed both ways (test/reference.test.ts): every entry must still
+// disagree exactly as pinned, and the generated sample must not disagree anywhere else. The
+// generator avoids what `avoid` matches, which is how the sample stays clean while an entry stands.
+
+export interface Known {
+  readonly id: string;
+  /** The law, rule or section it concerns. */
+  readonly rule: string;
+  readonly title: string;
+  /** Which side is wrong, and whether that is verified or inferred. */
+  readonly read: string;
+  /** Plans the generator does not draw while this stands. */
+  readonly avoid: (c: Case) => boolean;
+  readonly case: Case;
+  /** What `check` says of the case. */
+  readonly what: RegExp;
+}
+
+/** Every expression of a case, with the type text of the columns it could name. */
+function expressions(c: Case): X[] {
+  const out: X[] = [];
+  const walk = (x: X): void => {
+    out.push(x);
+    if (x.x === "is") walk(x.on);
+    if (x.x === "call") {
+      walk(x.on);
+      for (const arg of x.args) if ("x" in arg) walk(arg);
+    }
+  };
+  for (const step of c.steps) {
+    if (step.verb === "filter") step.predicates.forEach(walk);
+    if (step.verb === "selectAs" || step.verb === "assign") step.exprs.forEach(([, x]) => walk(x));
+    if (step.verb === "agg") step.measures.forEach(([, x]) => walk(x));
+    if (step.verb === "sortBy") step.keys.forEach((key) => typeof key.by !== "string" && walk(key.by));
+  }
+  return out;
+}
+
+const calls = (c: Case, method: string): Extract<X, { x: "call" }>[] => expressions(c).filter((x): x is Extract<X, { x: "call" }> => x.x === "call" && x.method === method);
+
+/** Whether a case sends a DateTime, or a DateTime64 with no fraction, in the first 10 000 seconds of 1970. */
+function earlyInstant(c: Case): boolean {
+  return frameOf(c).sql().params.some((p) => /^(Array\()?DateTime(\(|64\(0)/.test(p.type) && [p.value].flat().some((value) => Number(value) >= 0 && Number(value) < 10_000));
+}
+
+const wide = (c: Case): boolean => /Int(128|256)/.test(show([c.columns, c.steps]));
+
+/** Whether a case raises a power so large or so small that it leaves Float64: |y log2 x| past 1000. */
+function hugePower(c: Case): boolean {
+  let huge = false;
+  reference(c, (what, x, y) => (huge ||= what === "pow" && Number.isFinite(x) && Number.isFinite(y) && x !== 0 && Math.abs(y * Math.log2(Math.abs(x))) > 1000));
+  return huge;
+}
+
+/** Whether a case compares a decimal with an integer that, at the decimal's scale, does not fit in 64 bits. */
+function unscalable(c: Case): boolean {
+  let over = false;
+  reference(c, (what, n, scale) => (over ||= what === "decimal-int" && Math.abs(n) * 10 ** scale >= 2 ** 63));
+  return over;
+}
+
+export const KNOWN: readonly Known[] = [
+  {
+    id: "decimal-beside-large-int",
+    rule: "§6.1 (numbers compare with numbers), S13",
+    title: "a Decimal compared with an integer too large to bring to its scale is refused by the server",
+    read: "Verified on ClickHouse 26.11.1.1 (embedded): CAST('1.5' AS Decimal(9, 2)) <= toInt64(9223372036854775807) is error 407, DECIMAL_OVERFLOW, also when the decimal is NULL; Decimal(18, 4) = toUInt64(18446744073709551615) likewise. The builders accept the pair and the compiler emits a plain comparison, so the compiler is wrong: the answer is decided (the integer is larger than any value of the type). Inferred: the server scales the integer by 10^scale in a fixed width before it compares. The generator stays below |n| 10^scale = 2^63, which is stricter than the server needs.",
+    avoid: unscalable,
+    case: { table: "known_decimal", columns: [["c", "Decimal(9, 2)"], ["n", "Int64"]], rows: [["1.5", 9223372036854775807n]], steps: [{ verb: "selectAs", exprs: [["le", { x: "call", method: "le", on: { x: "col", name: "c" }, args: [{ x: "col", name: "n" }] }]] }] },
+    what: /^the server refuses it: .*Code: 407\b.*Can't compare decimal number due to overflow/,
+  },
+  {
+    id: "datetime-first-hours",
+    rule: "L8, S15 (a literal binds as a typed UTC parameter)",
+    title: "a DateTime literal or bound value in the first 10 000 seconds of 1970 is refused by the server",
+    read: "Verified on ClickHouse 26.11.1.1 (embedded): {p:DateTime('UTC')} and {p:DateTime64(0, 'UTC')} refuse the texts 0 to 9999 (error 41, CANNOT_PARSE_DATETIME) and read 10000 and up as epoch seconds. src/wire.ts sends an instant as epoch seconds, so 1970-01-01T00:00:00Z to 02:46:39Z never arrive. The wire form is wrong for those values; a DateTime64 with a fraction is sent as 0.000 and arrives. Inferred: the server takes a short run of digits for a date fragment.",
+    avoid: earlyInstant,
+    case: { table: "known_epoch", columns: [["at", "DateTime('UTC')"]], rows: [], steps: [{ verb: "filter", predicates: [{ x: "call", method: "ge", on: { x: "col", name: "at" }, args: [{ v: "1970-01-01T00:00:00Z" }] }] }] },
+    what: /^the server refuses it: .*Code: 41\b.*Cannot parse DateTime: value 0 cannot be parsed as DateTime\('UTC'\) for query parameter '_chdf_p0'/,
+  },
+  {
+    id: "pow-out-of-range",
+    rule: "S14 (pow gives Float64)",
+    title: "pow that overflows or underflows far enough comes back as garbage from the server",
+    read: "Verified on ClickHouse 26.11.1.1 (embedded): pow(10., 1e18) is -inf, pow(1.5, -1e18) is 2.73594e-319, pow(1e21, -1e14) is 5e-324, where IEEE 754 gives inf, 0 and 0. The server is wrong; the lowering pow(a, b) is the obvious one. Inferred: its pow loses the exponent when y log2 x leaves the range of an integer. The generator stays below |y log2 x| = 1000, which is past every finite result.",
+    avoid: (c) => calls(c, "pow").length > 0 && hugePower(c),
+    case: { table: "known_pow", columns: [["x", "Float64"], ["y", "Float64"]], rows: [[10, 1e18]], steps: [{ verb: "selectAs", exprs: [["p", { x: "call", method: "pow", on: { x: "col", name: "x" }, args: [{ x: "col", name: "y" }] }]] }] },
+    what: /^the reference has the row \("Infinity"\), and the server does not\n  server:    \("-inf"\)\n  reference: \("Infinity"\)$/,
+  },
+  {
+    id: "quantile-wide-int",
+    rule: "S11",
+    title: "quantile and median of an integer of 128 bits or more compile, and the server refuses them",
+    read: "Verified: quantileExactInclusive takes no Int128, UInt128, Int256 or UInt256 (error 43) on ClickHouse 26. The builders accept the call, so the compiler is wrong: it should refuse by name or lower through toFloat64, which is what S11's \"returns Float64\" suggests.",
+    avoid: (c) => (wide(c) || calls(c, "widen").length > 0) && calls(c, "quantile").length + calls(c, "median").length > 0,
+    case: { table: "known_quantile", columns: [["a", "Int128"]], rows: [], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "median", on: { x: "col", name: "a" }, args: [] }]] }] },
+    what: /^the server refuses it: .*Code: 43\b.*Illegal type Int128 of argument for aggregate function quantileExactInclusive/,
+  },
+];
+
+/** What the differential sample is drawn with: nothing the spec leaves open, and nothing that is known to disagree. */
+export function accepts(c: Case): boolean {
+  if (KNOWN.some((known) => known.avoid(c))) return false;
+  const answer = reference(c);
+  for (const why of [...answer.unspecified, ...answer.indeterminate]) refusals.set(why, (refusals.get(why) ?? 0) + 1);
+  return answer.unspecified.length === 0 && answer.indeterminate.length === 0;
+}
+/** How often `accepts` drew again, by reason. */
+export const refusals = new Map<string, number>();
+
+const drawn = new Map<string, Case>();
+/** The case of a seed, as the differential tests draw it. Drawn once: the tests share them. */
+export function sample(seed: number, options: Omit<Options, "accept"> = {}, key = ""): Case {
+  const id = `${key}:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = generateCase(seed, options, accepts)));
+  return found;
+}
+
+// ---- mutants: compiler bugs a search must find ----------------------------------------------------
+
+/** Where the parenthesis opened just before `from` closes. Quoted names and strings are skipped, as the server reads them. */
+function closing(sql: string, from: number): number {
+  let depth = 1;
+  for (let i = from; i < sql.length; i++) {
+    const c = sql[i]!;
+    if (c === "`" || c === "'") {
+      for (i++; sql[i] !== c; i++) if (sql[i] === "\\") i++;
+    } else if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return i;
+  }
+  throw new Error("unbalanced SQL");
+}
+
+/** Every call `name(…)` rewritten from its argument text. A name is matched only where no identifier runs into it. */
+function rewriteCalls(sql: string, name: string, rewrite: (args: string) => string | undefined): string {
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const found = sql.indexOf(`${name}(`, at);
+    if (found < 0) return out + sql.slice(at);
+    const open = found + name.length + 1;
+    const end = closing(sql, open);
+    const made = /[A-Za-z0-9_]/.test(sql[found - 1] ?? "") ? undefined : rewrite(sql.slice(open, end));
+    out += sql.slice(at, found) + (made ?? sql.slice(found, open));
+    at = made === undefined ? open : end + 1;
+  }
+}
+
+/** Where the first argument of a call ends. */
+function firstComma(args: string): number {
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i]!;
+    if (c === "(") i = closing(args, i + 1);
+    else if (c === "`" || c === "'") {
+      for (i++; args[i] !== c; i++) if (args[i] === "\\") i++;
+    } else if (c === ",") return i;
+  }
+  throw new Error("a call with one argument");
+}
+
+export interface Mutant {
+  readonly id: string;
+  /** The rule the bug breaks. */
+  readonly rule: string;
+  readonly bug: string;
+  readonly mutate: (sql: string) => string;
+}
+
+export const MUTANTS: readonly Mutant[] = [
+  { id: "lt-for-le", rule: "§5.4 comparisons", bug: "<= lowered as <", mutate: (sql) => sql.replaceAll(" <= ", " < ") },
+  { id: "sum-null-guard", rule: "S4", bug: "sum without its NULL guard: NULL, not 0, over no values", mutate: (sql) => rewriteCalls(sql, "ifNull", (args) => (args.startsWith("sum(") && args.endsWith(", 0") ? args.slice(0, -3) : undefined)) },
+  { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg(") },
+  { id: "floor-division", rule: "S14", bug: "/ lowered as integer division", mutate: (sql) => rewriteCalls(sql, "", (args) => (/^toFloat64\(.*\) \/ toFloat64\(.*\)$/s.test(args) ? `floor(${args})` : undefined)) },
+  { id: "nulls-first", rule: "S2", bug: "NULLS LAST and NULLS FIRST exchanged", mutate: (sql) => sql.replace(/ NULLS (LAST|FIRST)/g, (_, where: string) => ` NULLS ${where === "LAST" ? "FIRST" : "LAST"}`) },
+  { id: "limit-plus-one", rule: "§5.2 limit", bug: "LIMIT n + 1", mutate: (sql) => sql.replace(/ LIMIT (\d+)/g, (_, n: string) => ` LIMIT ${Number(n) + 1}`) },
+  { id: "offset-plus-one", rule: "§5.2 limit", bug: "OFFSET n + 1", mutate: (sql) => sql.replace(/ OFFSET (\d+)/g, (_, n: string) => ` OFFSET ${Number(n) + 1}`) },
+  { id: "count-rows", rule: "S3", bug: "x.count() lowered as count(): rows, not values", mutate: (sql) => rewriteCalls(sql, "count", (args) => (args === "" ? undefined : "count()")) },
+  { id: "quantile-exclusive", rule: "S11", bug: "quantile as R-6 (quantileExactExclusive)", mutate: (sql) => sql.replaceAll("quantileExactInclusiveOrNull(", "quantileExactExclusiveOrNull(") },
+  { id: "asc-for-desc", rule: "§5.2 sortBy", bug: "DESC lowered as ASC", mutate: (sql) => sql.replaceAll(" DESC NULLS ", " ASC NULLS ") },
+  { id: "distinct-dropped", rule: "§5.2 distinct", bug: "DISTINCT not emitted", mutate: (sql) => sql.replaceAll("SELECT DISTINCT ", "SELECT ") },
+  { id: "and-for-or", rule: "§5.4 booleans", bug: "or lowered as AND", mutate: (sql) => sql.replaceAll(" OR ", " AND ") },
+  { id: "not-dropped", rule: "§5.4 booleans", bug: "not() not emitted", mutate: (sql) => sql.replaceAll("(NOT ", "(") },
+  { id: "where-dropped", rule: "§5.3 where", bug: "a reduction's where not applied", mutate: (sql) => rewriteCalls(sql, "if", (args) => (args.endsWith(", NULL") ? args.slice(firstComma(args) + 2, -6) : undefined)) },
+  { id: "drop-null-guard", rule: "S5", bug: "dropNull does not drop the NULL key", mutate: (sql) => sql.replace(/\((_chdf_\d+\.`(?:[^`\\]|\\.)*`) IS NOT NULL\)/g, "1") },
+  { id: "widen-dropped", rule: "S14", bug: "widen() not emitted: the arithmetic wraps", mutate: (sql) => sql.replace(/\bto(U?Int(16|32|64|128|256)|Float64)\(/g, "(") },
+];

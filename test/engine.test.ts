@@ -156,6 +156,14 @@ test("S26 [fixture]: the server folds a presence flag before it reads the key, a
   assert.throws(() => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${beside.and}`, { sym: "K07" }), /Substitution `_chdf_set_sym` is not set/);
 });
 
+test("S26 [fixture]: an omitted parameter removes its criterion from a reduction's where, and a where left with nothing restricts nothing", () => {
+  // Found by the differential test (test/reference.test.ts): this used to refuse, and to advise the bind that had been made.
+  const frame = trades.agg((r) => ({ all: count().where(r.qty.gt(param.optional("lo"))), buys: r.qty.sum().where(r.side.is.BUY.and(r.qty.le(param.optional("hi")))), either: count().where(r.qty.gt(param.optional("lo")).or(r.side.is.SELL)) }));
+  assert.deepEqual(db.run(frame.bind({ lo: undefined, hi: undefined })), [{ all: "4", buys: "10", either: "1" }]);
+  assert.deepEqual(db.run(frame.bind({ lo: 2, hi: undefined })), [{ all: "2", buys: "10", either: "3" }]);
+  assert.deepEqual(db.run(frame.bind({ lo: undefined, hi: 2 })), [{ all: "4", buys: "2", either: "1" }]);
+});
+
 test("§4.4: value lists are ordinary plans", () => {
   assert.deepEqual(db.run(trades.valueCounts("symbol")), [{ value: "QQQ", count: "2" }, { value: "SPY", count: "2" }]);
   assert.deepEqual(db.run(trades.valueCounts("side")), [{ value: "BUY", count: "3" }, { value: "SELL", count: "1" }]);

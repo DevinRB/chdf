@@ -1,0 +1,508 @@
+// The reference interpreter against the server (spec §14, "Property-based"; issue #34).
+//
+//   - generated cases: the compiler's SQL on a real ClickHouse against test/reference.ts, shrunk when they differ
+//   - the fixtures: every dogfood question and the frames of the engine tests, against their pinned answers
+//   - mutants: compiler bugs injected into the SQL, each found by the search and shrunk to a small plan
+//   - what is known to disagree, pinned and closed both ways
+//
+//   CHDF_REFERENCE_CASES   how many generated cases the differential test runs. Default 250, about two seconds;
+//                          a long run is `CHDF_REFERENCE_CASES=5000 node --test test/reference.test.ts`.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { coverage } from "../dogfood/coverage.ts";
+import { fixture, NOW } from "../dogfood/fixture.ts";
+import { questions } from "../dogfood/queries.ts";
+import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/schema.ts";
+import { ChdfError, count, lit, loadPlan, param, t, type BindValue } from "../src/index.ts";
+import type { Plan } from "../src/plan.ts";
+import { corpus } from "./corpus.ts";
+import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
+import { engine, trades } from "./fixture.ts";
+import { DATABASE, frameOf, generateCase, reached, show, shrink, sizeOf, type Case } from "./generate.ts";
+import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
+
+const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
+const db = engine();
+const lab = new Lab(db);
+
+/** Whether a case fails, for the shrinker: a candidate that is no longer a plan does not. */
+const fails = (verdict: (c: Case) => Verdict) => (c: Case): boolean => {
+  try {
+    // A parameter left without its bind is not a plan to run either.
+    if (frameOf(c).sql().unbound.length) return false;
+  } catch (error) {
+    if (error instanceof ChdfError || error instanceof TypeError) return false;
+    throw error;
+  }
+  return verdict(c).kind === "disagree";
+};
+
+/** A failing case as a report: shrunk, with what differs and the SQL that was sent. */
+function report(seed: number | string, c: Case, verdict: (c: Case) => Verdict): string {
+  const least = shrink(c, fails(verdict));
+  const said = verdict(least);
+  const { verbs, rows, columns } = sizeOf(least);
+  return `seed ${seed}, shrunk to ${verbs} verbs over ${rows} rows of ${columns} columns:\n${show(least)}\n${said.kind === "disagree" ? `${said.what}\n${said.sql}` : said.kind}`;
+}
+
+// ---- the generator ----------------------------------------------------------------------------
+
+reached.clear();
+const cases = Array.from({ length: CASES }, (_, i) => sample(i + 1));
+
+/** The kinds of receiver each interface of the contracts is offered on, and the grain. */
+const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
+  CoreOps: { grain: "row", kinds: /./ },
+  OrderOps: { grain: "row", kinds: /./ },
+  NumericOps: { grain: "row", kinds: /^(int|float|decimal)$/ },
+  BoolOps: { grain: "row", kinds: /^bool$/ },
+  TimeAccessors: { grain: "row", kinds: /^(time|date)$/ },
+  CommonKernels: { grain: "row", kinds: /./ },
+  OrderKernels: { grain: "row", kinds: /./ },
+  NumericKernels: { grain: "row", kinds: /^(int|float|decimal)$/ },
+  BoolKernels: { grain: "row", kinds: /^bool$/ },
+  AggOps: { grain: "agg", kinds: /./ },
+};
+const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", lit: "lit", param: "param", "ParamBuilder.optional": "param.optional" };
+
+/**
+ * Built, and not something a generated plan can reach. Closed both ways: a name here that the generator
+ * reaches, or that is no longer built, fails the test, and so does a built member that is not here and not reached.
+ */
+const NOT_A_PLAN: Readonly<Record<string, string>> = {
+  loadPlan: "reads a plan; the L15 property in test/load.test.ts loads every generated plan",
+  canonicalize: "writes a plan; the interpreter is handed every plan as these bytes",
+  planHash: "a fingerprint, not a meaning",
+  tableRef: "the source of every generated plan, not a verb",
+  "guide (chdf/guide)": "documentation, in its own entry point",
+  "Builders.ident": "a classifier",
+  "Builders.fnName": "a classifier",
+  "TypeSpecs.Hint": "a String to the server: its suggestions never reach a plan",
+  "TypeSpecs.Array": "takes no literal, and no array operator is built",
+  "TypeSpecs.Map": "takes no literal, and no map operator is built",
+  "TypeSpecs.opaque": "a type outside the modelled subset: the interpreter does not model it either",
+};
+
+test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
+  const types = new Set(cases.flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
+  const called = [...reached].map((entry) => entry.split(":"));
+  const reaches = (member: string): boolean => {
+    const [owner, name] = member.split(".") as [string, string | undefined];
+    if (CONSTRUCTORS[member]) return reached.has(CONSTRUCTORS[member]);
+    if (owner === "TypeSpecs") return types.has(name!);
+    if (owner === "Frame" || owner === "Grouped") return reached.has(member);
+    const offered = OFFERED[owner];
+    return offered !== undefined && called.some(([grain, kind, method]) => grain === offered.grain && offered.kinds.test(kind ?? "") && method === name);
+  };
+  const built = coverage().members.filter((m) => m.status === "built").map((m) => m.name);
+  assert.ok(built.length > 80, `${built.length} members are built`);
+  const unreached = built.filter((member) => !reaches(member));
+  // A member built after this was written lands here until the generator draws it and the interpreter evaluates it.
+  assert.deepEqual(unreached.sort(), Object.keys(NOT_A_PLAN).sort(), "built and not reached by the generator, against the list of what cannot be");
+  for (const verb of ["filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "distinctValues", "valueCounts", "groupBy", "agg", "pipe", "untyped", "typed", "bind"]) {
+    assert.ok(reached.has(`Frame.${verb}`) && built.includes(`Frame.${verb}`), verb);
+  }
+  // And the edges are in the data: NULL, NaN, both zeros, the infinities, the ends of the integers, the empty string and the empty table.
+  const cells = cases.flatMap((c) => c.rows.flat());
+  for (const edge of [null, NaN, -0, Infinity, -Infinity, "", 127n, -128n, 18446744073709551615n, -(2n ** 255n)]) assert.ok(cells.some((cell) => Object.is(cell, edge)), `no cell is ${show(edge)}`);
+  assert.ok(cases.some((c) => c.rows.length === 0), "no table is empty");
+  assert.ok(cases.some((c) => new Set(c.rows.map((row) => show(row))).size < c.rows.length), "no table repeats a row");
+});
+
+test("the generator is a function of its seed, and what it draws again is named", () => {
+  for (const seed of [1, 7, 42]) assert.equal(show(generateCase(seed)), show(generateCase(seed)));
+  assert.notEqual(show(generateCase(1)), show(generateCase(2)));
+  for (const why of refusals.keys()) assert.ok(why in UNSPECIFIED || why in INDETERMINATE, why);
+});
+
+// ---- generated cases ------------------------------------------------------------------------------
+
+test("a generated table arrives on the server as the interpreter reads it", () => {
+  for (const [i, c] of cases.slice(0, 60).entries()) {
+    const bare = { ...c, steps: [] };
+    const verdict = lab.check(bare);
+    assert.equal(verdict.kind, "agree", `seed ${i + 1}: ${show(bare)}\n${verdict.kind === "disagree" ? verdict.what : ""}`);
+  }
+});
+
+test("S2, S3, S4, S5, S11, S14, S15, S19, S24, S25, S26 [property]: on generated plans and tables the compiler's SQL on the server gives the rows the reference interpreter gives", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  for (const [i, c] of cases.entries()) {
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(i + 1, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: CASES, open: 0, disagree: 0 });
+});
+
+test("what is known to disagree still does, exactly as pinned", () => {
+  for (const known of KNOWN) {
+    assert.ok(known.avoid(known.case), `${known.id}: the generator does not avoid its own case`);
+    const verdict = lab.check(known.case);
+    assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If the two now agree, the entry goes, with what the generator avoided for it.`);
+  }
+  assert.deepEqual(KNOWN.map((known) => known.id), [...new Set(KNOWN.map((known) => known.id))]);
+});
+
+// ---- what the spec leaves open -----------------------------------------------------------------------
+
+const on = (name: string) => ({ x: "col", name }) as const;
+const one = (method: string, column: string, ...args: Case["rows"][number]) => ({ x: "call", method, on: on(column), args: args.map((v) => ({ v: v! })) }) as const;
+const measured = (method: string, column: string): Case["steps"] => [{ verb: "agg", keys: null, dropNull: false, measures: [["m", one(method, column)]] }];
+
+/** The smallest case of each thing the interpreter names and the generator draws again. A list entry with no case, or a case that is no longer named, fails. */
+const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINATE, Omit<Case, "table">>> = {
+  "nan-compare": { columns: [["a", "Float64"]], rows: [[NaN]], steps: [{ verb: "selectAs", exprs: [["b", one("eq", "a", NaN)]] }] },
+  "nan-order": { columns: [["a", "Float64"]], rows: [[NaN], [1]], steps: [{ verb: "sortBy", keys: [{ by: "a" }] }] },
+  "float-identity": { columns: [["a", "Float64"]], rows: [[-0], [0]], steps: [{ verb: "distinct" }] },
+  "signed-zero": { columns: [["a", "Float64"]], rows: [[-0], [0]], steps: measured("max", "a") },
+  "enum-order": { columns: [["a", "Enum8('open' = 1, 'paid' = 2, 'it\\'s' = 3)"]], rows: [["paid"], ["open"]], steps: [{ verb: "sortBy", keys: [{ by: "a" }] }] },
+  "opaque-order": { columns: [["a", "UUID"]], rows: [["61f0c404-5cb3-11e7-907b-a6006ad3dba0"], ["00000000-0000-0000-0000-000000000000"]], steps: [{ verb: "sortBy", keys: [{ by: "a" }] }] },
+  "decimal-vs-float": { columns: [["a", "Decimal(9, 2)"], ["b", "Float64"]], rows: [["1.5", 1.5]], steps: [{ verb: "selectAs", exprs: [["c", { x: "call", method: "eq", on: on("a"), args: [on("b")] }]] }] },
+  "date-vs-time": { columns: [["a", "Date"], ["b", "DateTime('UTC')"]], rows: [["2026-01-01", "2026-01-01T00:00:00Z"]], steps: [{ verb: "selectAs", exprs: [["c", { x: "call", method: "le", on: on("a"), args: [on("b")] }]] }] },
+  "in-null-empty": { columns: [["a", "Nullable(Int32)"]], rows: [[null]], steps: [{ verb: "selectAs", exprs: [["b", { x: "call", method: "isIn", on: on("a"), args: [{ v: [] }] }]] }] },
+  "mean-overflow": { columns: [["a", "Int64"]], rows: [[9223372036854775807n], [9223372036854775807n]], steps: measured("mean", "a") },
+  "zero-in": { columns: [["a", "Float64"]], rows: [[0]], steps: [{ verb: "selectAs", exprs: [["b", { x: "call", method: "isIn", on: on("a"), args: [{ v: [-0] }] }]] }] },
+  "decimal-overflow": { columns: [["a", "Decimal(38, 10)"]], rows: [["9999999999999999999999999999.9999999999"], ["9999999999999999999999999999.9999999999"]], steps: measured("sum", "a") },
+  "limit-arbitrary": { columns: [["a", "Int32"]], rows: [[1], [2]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
+  "float-sum-order": { columns: [["a", "Float64"]], rows: [[0.1], [0.2], [0.3]], steps: measured("sum", "a") },
+};
+
+test("what the spec leaves open is named, case by case, and nothing else is: every entry of the lists has a smallest case, and each plain neighbour of one is decided", () => {
+  assert.deepEqual(Object.keys(OPEN).sort(), [...Object.keys(UNSPECIFIED), ...Object.keys(INDETERMINATE)].sort());
+  for (const [id, c] of Object.entries(OPEN)) {
+    const answer = reference({ table: "open", ...c });
+    assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [id], id);
+    assert.ok(!accepts({ table: "open", ...c }), `${id}: the generator would draw it`);
+  }
+  // The same plans over plain values are decided.
+  const plain: Case[] = [
+    { table: "open", columns: [["a", "Float64"]], rows: [[1.5], [0.5], [1.5]], steps: [{ verb: "sortBy", keys: [{ by: "a" }] }, { verb: "limit", n: 1, offset: 0 }, { verb: "distinct" }] },
+    { table: "open", columns: [["a", "Float64"]], rows: [[0.5], [0.25], [3]], steps: measured("sum", "a") },
+    { table: "open", columns: [["a", "Int64"]], rows: [[9223372036854775807n], [-1n]], steps: measured("mean", "a") },
+    { table: "open", columns: [["a", "Int32"]], rows: [[1], [1]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
+  ];
+  for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
+});
+
+// ---- the fixtures -----------------------------------------------------------------------------------
+
+/** A row of the dogfood fixture, which is JSON as the engine is loaded with it, as canonical text. */
+function fixtureTable(columns: Readonly<Record<string, { readonly text: string }>>, rows: readonly object[]): Table {
+  const types = Object.entries(columns).map(([name, type]) => ({ name, type: type.text, ty: parseType(type.text) }));
+  const cell = (value: unknown, kind: string): string | null => (value === null || value === undefined ? null : kind === "float" && Object.is(value, -0) ? "-0" : String(value));
+  return { columns: types.map(({ name, type }) => ({ name, type })), rows: rows.map((row) => types.map(({ name, ty }) => cell((row as Record<string, unknown>)[name], ty.kind))) };
+}
+
+/** The answer pinned in a golden file: the rows after "on the fixture". */
+function pinnedRows(id: string): Record<string, string | null>[] | undefined {
+  const text = readFileSync(new URL(`../dogfood/golden/${id}.sql`, import.meta.url), "utf8");
+  const at = text.indexOf("-- on the fixture:\n");
+  if (at < 0) return undefined;
+  const [header = "", ...lines] = text.slice(at).split("\n").slice(1).filter((line) => line.startsWith("--   ")).map((line) => line.slice(5));
+  if (header === "(no rows)") return [];
+  const names = header.split("\t");
+  return lines.map((line) => Object.fromEntries(line.split("\t").map((value, i) => [names[i]!, value === "\\N" ? null : value])));
+}
+
+test("the interpreter agrees with the server on the dogfood fixture: every question that answers, against its pinned answer", () => {
+  const tables = new Map(Object.entries(dogfoodSpec).map(([name, columns]) => [`${DOGFOOD}.${name}`, fixtureTable(columns, fixture[name as keyof typeof fixture])]));
+  /** The questions whose answer rests on something the spec leaves open, and on what. */
+  const open: Record<string, string[]> = { laws: ["enum-order"] };
+  let answered = 0;
+  for (const question of questions) {
+    const pinned = pinnedRows(question.id);
+    if (!pinned) continue;
+    const plan = JSON.parse(JSON.stringify(question.frame(NOW).toIR())) as Plan;
+    const answer = interpret(plan, tables);
+    assert.equal(compare(pinned, answer), undefined, question.id);
+    assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
+    answered++;
+  }
+  assert.equal(answered, questions.filter((q) => pinnedRows(q.id)).length);
+  assert.ok(answered >= 13, `${answered} questions answer`);
+});
+
+/** test/fixture.ts, restated as data. The first frame below holds it to the table the engine was loaded with. */
+const TRADES: Table = {
+  columns: [["symbol", "LowCardinality(String)"], ["side", "Enum8('BUY' = 1, 'SELL' = 2)"], ["ts", "DateTime64(3, 'UTC')"], ["price", "Float64"], ["qty", "UInt32"], ["fee", "Nullable(Float64)"], ["venue", "Nullable(String)"]].map(([name, type]) => ({ name: name!, type: type! })),
+  rows: [
+    ["SPY", "BUY", "1791210600000", "10", "5", null, "NYSE"],
+    ["SPY", "SELL", "1791210660000", "20", "1", "0.5", "ARCA"],
+    ["QQQ", "BUY", "1791210720000", "30", "2", null, null],
+    ["QQQ", "BUY", "1791210780500", "40", "3", "0.25", null],
+  ],
+};
+
+type Pinned = Record<string, string | null>[];
+const n = (value: number): Pinned => [{ n: String(value) }];
+const ranged = (from: string, to: string) => trades.filter((r) => r.ts.inRange(from, to)).agg(() => ({ n: count() }));
+const bound = trades.filter((r) => [r.side.eq(param("side")), r.symbol.isIn(param.optional("symbols")), r.qty.between(param.optional("lo"), param.optional("hi"))]).agg(() => ({ n: count() }));
+const most = lit(9223372036854775807n, t.Int64);
+
+/** The frames of test/engine.test.ts, each with the answer that file pins, and what it binds. */
+const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql(): unknown }, pinned: Pinned | null, bind?: Record<string, BindValue>])[] = [
+  ["the table itself", trades, null],
+  [
+    "filter, group and reduce",
+    trades.groupBy("symbol").agg((r) => ({ n: count(), volume: r.qty.sum(), mean_px: r.price.mean(), fees: r.fee.sum(), with_fee: r.fee.count(), vwap: r.price.mul(r.qty).sum().div(r.qty.sum()) })).sortBy("symbol"),
+    [
+      { symbol: "QQQ", n: "2", volume: "5", mean_px: "35", fees: "0.25", with_fee: "1", vwap: "36" },
+      { symbol: "SPY", n: "2", volume: "6", mean_px: "15", fees: "0.5", with_fee: "1", vwap: "11.666666666666666" },
+    ],
+  ],
+  [
+    "S4: no rows",
+    trades.filter((r) => r.qty.gt(1000)).agg((r) => ({ n: count(), nf: r.fee.count(), u: r.qty.nunique(), s: r.qty.sum(), fs: r.fee.sum(), mean: r.price.mean(), lo: r.qty.min(), hi: r.price.max(), q: r.price.quantile(0.5) })),
+    [{ n: "0", nf: "0", u: "0", s: "0", fs: "0", mean: null, lo: null, hi: null, q: null }],
+  ],
+  [
+    "S3, S11: NULLs, rows and quantiles",
+    trades.agg((r) => ({ rows: count(), fees: r.fee.count(), venues: r.venue.nunique(), median_px: r.price.median(), median_qty: r.qty.quantile(0.5), buys: count().where(r.side.is.BUY), buy_qty: r.qty.sum().where(r.side.is.BUY) })),
+    [{ rows: "4", fees: "2", venues: "2", median_px: "25", median_qty: "2.5", buys: "3", buy_qty: "10" }],
+  ],
+  ["S14: true division", trades.agg((r) => ({ per_row: r.qty.sum().div(count()) })), [{ per_row: "2.75" }]],
+  [
+    "S14: neg, abs, widen and pow",
+    trades.select((r) => ({ qty: r.qty, neg: r.qty.neg(), off: r.qty.sub(3).abs(), wide: r.qty.widen(), square: r.qty.pow(2), root: r.price.pow(0.5), cube: r.qty.pow(r.qty.widen()), fee: r.fee.neg().abs() })).sortBy("qty"),
+    [
+      { qty: "1", neg: "-1", off: "2", wide: "1", square: "1", root: "4.47213595499958", cube: "1", fee: "0.5" },
+      { qty: "2", neg: "-2", off: "1", wide: "2", square: "4", root: "5.477225575051661", cube: "4", fee: null },
+      { qty: "3", neg: "-3", off: "0", wide: "3", square: "9", root: "6.324555320336759", cube: "27", fee: "0.25" },
+      { qty: "5", neg: "-5", off: "2", wide: "5", square: "25", root: "3.1622776601683795", cube: "3125", fee: null },
+    ],
+  ],
+  [
+    "S14: the end of Int64",
+    trades.filter((r) => r.qty.eq(5)).select(() => ({ wrapped: most.add(1), widened: most.widen().add(lit(1, t.Int64)), least: lit(-128, t.Int8).abs() })),
+    [{ wrapped: "-9223372036854775808", widened: "9223372036854775808", least: "128" }],
+  ],
+  ["§10: a reassigned column", trades.filter((r) => r.price.gt(15)).assign((r) => ({ price: r.price.mul(2) })).select("price").sortBy("price"), [{ price: "40" }, { price: "60" }, { price: "80" }]],
+  ["§10: a reduced column", trades.agg((r) => ({ qty: r.qty.sum(), px: r.price.mul(r.qty).sum().div(r.qty.sum()) })), [{ qty: "11", px: "22.727272727272727" }]],
+  ["S2: NULLs last, ascending", trades.select("venue").sortBy({ by: "venue", dir: "asc" }), [{ venue: "ARCA" }, { venue: "NYSE" }, { venue: null }, { venue: null }]],
+  ["S2: NULLs last, descending", trades.select("venue").sortBy({ by: "venue", dir: "desc" }), [{ venue: "NYSE" }, { venue: "ARCA" }, { venue: null }, { venue: null }]],
+  ["S5: NULL is a key", trades.groupBy("venue", { dropNull: false }).agg(() => ({ n: count() })).sortBy("venue"), [{ venue: "ARCA", n: "1" }, { venue: "NYSE", n: "1" }, { venue: null, n: "2" }]],
+  ["S5: dropNull", trades.groupBy("venue", { dropNull: true }).agg(() => ({ n: count() })).sortBy("venue"), [{ venue: "ARCA", n: "1" }, { venue: "NYSE", n: "1" }]],
+  ["S15: a half-open range", ranged("2026-10-05T14:31:00Z", "2026-10-05T14:33:00.500Z"), n(2)],
+  ["S15: one tick more", ranged("2026-10-05T14:31:00Z", "2026-10-05T14:33:00.501Z"), n(3)],
+  ["S15: another zone", ranged("2026-10-05T16:31:00+02:00", "2026-10-05T14:31:00.001Z"), n(1)],
+  ["S26: all omitted", bound, n(3), { side: "BUY", symbols: undefined, lo: undefined, hi: undefined }],
+  ["S26: a list", bound, n(2), { side: "BUY", symbols: ["QQQ"], lo: undefined, hi: undefined }],
+  ["S26: one bound of a range", bound, n(2), { side: "BUY", symbols: ["QQQ", "SPY"], lo: 3, hi: undefined }],
+  ["S26: both bounds", bound, n(2), { side: "BUY", symbols: undefined, lo: 2, hi: 3 }],
+  ["§4.4: valueCounts", trades.valueCounts("symbol"), [{ value: "QQQ", count: "2" }, { value: "SPY", count: "2" }]],
+  ["§4.4: valueCounts of an Enum", trades.valueCounts("side"), [{ value: "BUY", count: "3" }, { value: "SELL", count: "1" }]],
+  ["§4.4: distinctValues", trades.distinctValues("venue"), [{ value: "ARCA" }, { value: "NYSE" }, { value: null }]],
+  ["§4.4: distinctValues, dropNull", trades.distinctValues("venue", { dropNull: true }), [{ value: "ARCA" }, { value: "NYSE" }]],
+];
+
+test("the interpreter agrees with the server on the engine fixture: the frames of test/engine.test.ts, against the server and against their pinned answers", () => {
+  const tables = new Map([["market.trades", TRADES]]);
+  for (const [name, frame, pinned, bind] of FRAMES) {
+    const run = bind ? (frame as typeof bound).bind(bind) : (frame as typeof bound);
+    const plan = JSON.parse(JSON.stringify(run.toIR())) as Plan;
+    const answer = interpret(plan, tables, new Map(Object.entries(bind ?? {})));
+    assert.equal(compare(db.run(run), answer), undefined, `${name}: the server`);
+    if (pinned) assert.equal(compare(pinned, answer), undefined, `${name}: the pinned answer`);
+    assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [], name);
+  }
+  // The comparison can fail: one cell off, one row short, or the order turned, and it says so.
+  const answer = interpret(JSON.parse(JSON.stringify(trades.select("venue").sortBy("venue").toIR())) as Plan, tables);
+  assert.equal(compare([{ venue: "ARCA" }, { venue: "NYSE" }, { venue: null }, { venue: null }], answer), undefined);
+  assert.match(compare([{ venue: "NYSE" }, { venue: "ARCA" }, { venue: null }, { venue: null }], answer) ?? "", /the reference has the row \("ARCA"\) at position 0/);
+  assert.match(compare([{ venue: "ARCA" }, { venue: "NYSE" }, { venue: null }], answer) ?? "", /3 rows and the reference 4/);
+  assert.match(compare([{ venue: "ARCA" }, { venue: "NYSE" }, { venue: null }, { venue: "" }], answer) ?? "", /the reference has the row \(NULL\)/);
+});
+
+// ---- mutants ------------------------------------------------------------------------------------------
+
+/**
+ * Each mutant is found within this many generated cases, and shrunk to a plan of at most this many verbs over at most
+ * this many rows. The bound is the per-commit sample: a long run (CHDF_REFERENCE_CASES) searches as far as it goes.
+ */
+const FOUND_WITHIN = Math.max(250, CASES);
+const VERBS_AT_MOST = 3;
+const ROWS_AT_MOST = 2;
+/**
+ * Mutants the search does not find within the per-commit bound, with the case that first shows each. Reported, not
+ * removed: a run of that many cases must find it, and a run that finds it sooner fails until this says so.
+ */
+const FOUND_LATER: Readonly<Record<string, number>> = { "widen-dropped": 475 };
+
+test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
+  const found: string[] = [];
+  const missed: string[] = [];
+  const sent = new Map<Case, string>();
+  const sqlOf = (c: Case): string => sent.get(c) ?? (sent.set(c, frameOf(c).sql().sql), sent.get(c)!);
+  for (const mutant of MUTANTS) {
+    let hit: { seed: number; c: Case } | undefined;
+    for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
+      const c = sample(seed);
+      // A case the mutation does not touch cannot show it, and is not sent.
+      if (mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
+    }
+    if (!hit) {
+      missed.push(mutant.id);
+      continue;
+    }
+    // Shrunk while the mutant still shows. What is left must be the bug and not something else: the compiler as it is agrees on it.
+    let least = shrink(hit.c, fails((x) => lab.check(x, mutant.mutate)), 100);
+    if (lab.check(least).kind !== "agree") least = shrink(hit.c, fails((x) => (lab.check(x).kind === "agree" ? lab.check(x, mutant.mutate) : { kind: "agree" })), 100);
+    const { verbs, rows } = sizeOf(least);
+    found.push(`${mutant.id} (${mutant.rule}): case ${hit.seed}, ${verbs} verbs, ${rows} rows`);
+    assert.ok(verbs <= VERBS_AT_MOST && rows <= ROWS_AT_MOST, `${mutant.id} (${mutant.bug}) was found at case ${hit.seed} and shrunk only to ${verbs} verbs over ${rows} rows:\n${show(least)}`);
+    assert.equal(lab.check(least, mutant.mutate).kind, "disagree", mutant.id);
+    assert.equal(lab.check(least).kind, "agree", mutant.id);
+  }
+  assert.deepEqual(missed, Object.keys(FOUND_LATER).filter((id) => FOUND_LATER[id]! > FOUND_WITHIN), `found: ${found.join("; ")}`);
+  assert.ok(MUTANTS.length - missed.length >= 5, "at least five distinct mutants are found");
+  assert.ok(new Set(MUTANTS.map((mutant) => mutant.id)).size === MUTANTS.length && Object.keys(FOUND_LATER).every((id) => MUTANTS.some((mutant) => mutant.id === id)));
+  if (process.env["CHDF_REFERENCE_REPORT"]) console.log(found.join("\n"));
+});
+
+// ---- laws ------------------------------------------------------------------------------------------------
+
+/** The SQL with every quoted name, every parameter slot and every float type name (the one string literal the compiler writes) taken out. What is left is the compiler's own text. */
+function skeleton(sql: string): string {
+  let out = "";
+  for (let i = 0; i < sql.length; i++) {
+    const c = sql[i]!;
+    if (c === "`" || c === "'") {
+      const from = i;
+      for (i++; sql[i] !== c; i++) {
+        if (i >= sql.length) throw new Error("an open quote");
+        if (sql[i] === "\\") i++;
+      }
+      if (c === "'" && !/^'(Float(32|64)|Array\(Float(32|64)\))$/.test(sql.slice(from, i))) throw new Error(`a string literal: ${sql.slice(from, i + 1)}`);
+      out += c === "`" ? "N" : "T";
+    } else if (c === "{") {
+      const name = /^\{[A-Za-z_][A-Za-z0-9_]*:/.exec(sql.slice(i));
+      if (!name) throw new Error("a brace that opens no parameter");
+      for (i += name[0].length; sql[i] !== "}"; i++) {
+        if (i >= sql.length) throw new Error("an open parameter");
+        if (sql[i] === "'") for (i++; sql[i] !== "'"; i++) if (sql[i] === "\\") i++;
+      }
+      out += "P";
+    } else out += c;
+  }
+  return out;
+}
+
+const hostileNames = corpus.filter((entry) => entry !== "" && !entry.includes("\0") && !/\p{Surrogate}/u.test(entry) && !entry.startsWith("_chdf_"));
+const hostileValues = corpus.filter((entry) => !/\p{Surrogate}/u.test(entry));
+
+test("L8 [property]: on generated plans over hostile names and values, nothing is spliced: the SQL is the compiler's own text around quoted names and parameter slots, and every name and value arrives as itself", () => {
+  db.exec(`CREATE TABLE ${DATABASE}.canary (n UInt8) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DATABASE}.canary VALUES (1)`);
+  const options = { names: hostileNames, strings: hostileValues };
+  /** What is wrong with a case, or nothing. */
+  const spliced = (c: Case): string | undefined => {
+    const text = frameOf(c).sql().sql;
+    let left: string;
+    try {
+      left = skeleton(text);
+    } catch (error) {
+      return `the SQL holds ${String(error)}`;
+    }
+    const stray = /[^A-Za-z0-9_ .,()=<>!*+\-/]/.exec(left);
+    if (stray) return `outside its quoted names and parameter slots the SQL holds ${JSON.stringify(stray[0])}`;
+    const verdict = lab.check(c);
+    return verdict.kind === "disagree" ? verdict.what : undefined;
+  };
+  let names = 0;
+  let values = 0;
+  const cases = Math.max(60, Math.floor(CASES / 4));
+  for (let seed = 1; seed <= cases; seed++) {
+    const c = sample(seed, options, "hostile");
+    names += c.columns.length;
+    values += c.rows.flat().filter((cell) => typeof cell === "string").length;
+    const wrong = spliced(c);
+    if (wrong) {
+      const least = shrink(c, (x) => fails(() => ({ kind: spliced(x) ? "disagree" : "agree", what: "", sql: "" }) as Verdict)(x));
+      assert.fail(`seed ${seed}: ${spliced(least) ?? wrong}\nshrunk to ${show(least)}\n${frameOf(least).sql().sql}`);
+    }
+  }
+  assert.ok(names > cases && values > cases, `${names} hostile names and ${values} hostile values over ${cases} cases`);
+  assert.deepEqual(db.query(`SELECT n FROM ${DATABASE}.canary`), [{ n: "1" }]);
+  // The check can fail: a spliced value, an unquoted name and a raw string are each seen.
+  assert.throws(() => skeleton("SELECT a FROM t WHERE x = 'it'"), /a string literal/);
+  assert.equal(skeleton("(_chdf_0.`a` IN reinterpret(unhex({p:String}), 'Array(Float32)'))"), "(_chdf_0.N IN reinterpret(unhex(P), T))");
+  assert.match(skeleton("SELECT _chdf_0.`a``b` FROM `d`.`t` AS _chdf_0 WHERE _chdf_0.x = 1; DROP TABLE t"), /;/);
+  assert.equal(skeleton("SELECT _chdf_0.`x\\`; DROP` AS `{p:String}` FROM `d`.`t` AS _chdf_0 WHERE (_chdf_0.`a` = {p:Enum8('a}' = 1)}) AND reinterpret(unhex({q:String}), 'Float64')"), "SELECT _chdf_0.N AS N FROM N.N AS _chdf_0 WHERE (_chdf_0.N = P) AND reinterpret(unhex(P), T)");
+});
+
+/**
+ * The nodes of a plan and its depth, as src/load.ts counts them (L13), counted here from plain data:
+ * a plan node, an expression node, a name of a drop and a pair of a rename are each a node, and depth
+ * is the number of plan and expression nodes on the longest path from the root.
+ */
+function measure(plan: Plan): { nodes: number; depth: number } {
+  let nodes = 0;
+  let depth = 0;
+  const visit = (value: unknown, at: number): void => {
+    if (Array.isArray(value)) return value.forEach((item) => visit(item, at));
+    if (value === null || typeof value !== "object") return;
+    const node = value as Record<string, unknown>;
+    // A sort key is not a node: its expression is.
+    const counts = typeof node["kind"] === "string";
+    const here = counts ? at + 1 : at;
+    if (counts) nodes++;
+    depth = Math.max(depth, here);
+    for (const [key, child] of Object.entries(node)) {
+      if ((node["kind"] === "drop" && key === "names") || (node["kind"] === "rename" && key === "pairs")) nodes += (child as unknown[]).length;
+      else if (key !== "options") visit(child, here);
+    }
+  };
+  visit(plan.root, 0);
+  return { nodes, depth };
+}
+
+test("L13 [property]: a generated plan loads exactly when it is within the node and depth limits it is given, and one node or one level over is E-IR", () => {
+  const outcome = (bytes: string, maxNodes: number, maxDepth: number): string => {
+    try {
+      loadPlan(bytes, { mode: "safe", maxNodes, maxDepth });
+      return "loaded";
+    } catch (error) {
+      if (error instanceof ChdfError) return error.code;
+      throw error;
+    }
+  };
+  /** What is wrong with a case, or nothing. */
+  const unbounded = (c: Case): string | undefined => {
+    const plan = planData(c);
+    const bytes = JSON.stringify(plan);
+    const { nodes, depth } = measure(plan);
+    for (const [maxNodes, maxDepth, wanted] of [[nodes, depth, "loaded"], [nodes - 1, depth, "E-IR"], [nodes, depth - 1, "E-IR"], [nodes + 1, depth + 1, "loaded"]] as const) {
+      if (maxNodes < 1 || maxDepth < 1) continue;
+      const got = outcome(bytes, maxNodes, maxDepth);
+      if (got !== wanted) return `a plan of ${nodes} nodes, ${depth} deep, under maxNodes ${maxNodes} and maxDepth ${maxDepth}: ${got}, not ${wanted}`;
+    }
+    return undefined;
+  };
+  let most = 0;
+  for (const [i, c] of cases.entries()) {
+    most = Math.max(most, measure(planData(c)).nodes);
+    const wrong = unbounded(c);
+    if (wrong) {
+      const least = shrink(c, (x) => fails(() => ({ kind: unbounded(x) ? "disagree" : "agree", what: "", sql: "" }) as Verdict)(x));
+      assert.fail(`seed ${i + 1}: ${unbounded(least) ?? wrong}\nshrunk to ${show(least.steps)}`);
+    }
+  }
+  assert.ok(most > 30, `the largest generated plan has ${most} nodes`);
+});
+
+test("the comparison is strict about a boolean while nothing is known to write one as a number", () => {
+  // The allowance is for one known disagreement. This holds it to that: without it, an assigned comparison disagrees.
+  const c: Case = { table: "known_bool", columns: [["a", "UInt8"]], rows: [[1]], steps: [{ verb: "selectAs", exprs: [["b", { x: "call", method: "eq", on: { x: "col", name: "a" }, args: [{ v: 1 }] }]] }] };
+  assert.equal(lab.check(c).kind, "agree");
+  allowances.boolAsUInt8 = false;
+  try {
+    const verdict = lab.check(c);
+    assert.equal(verdict.kind === "disagree" ? verdict.what : verdict.kind, 'the reference has the row ("true"), and the server does not\n  server:    ("1")\n  reference: ("true")', "bool-as-uint8 (§6.1): a comparison is typed Bool by the contracts and arrives as UInt8. If the two now agree, the allowance goes.");
+  } finally {
+    allowances.boolAsUInt8 = true;
+  }
+  assert.equal(reference(c).columns[0]!.type.kind, "bool");
+});

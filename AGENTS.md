@@ -42,7 +42,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `BUDGETS.md` | What chdf may cost, as measured. The gates read their numbers from it. A ceiling there moves only by a decision record |
 | `decisions/` | Why things are the way they are |
 | `src/` | The library. `index.ts` is the entry point |
-| `test/` | Unit, golden and engine tests. `fixture.ts` is the table the engine tests read |
+| `test/` | Unit, golden and engine tests. `fixture.ts` is the table the engine tests read. `reference.ts` is the reference interpreter, `generate.ts` the plan generator, and `differential.ts` holds the two to each other and lists what is known to disagree |
 | `dogfood/` | The project's own data as chdf tables, the questions asked of it, and the report. See `dogfood/README.md` |
 | `tools/` | The gates and what they call |
 | `experiments/` | One directory per experiment: the method, the script and the raw results behind a decision |
@@ -53,7 +53,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | | |
 | :-- | :-- |
 | `npm run gates` | Every check, about five seconds. Add names to run some: `npm run gates -- tests size` |
-| `npm test` | The tests alone |
+| `npm test` | The tests alone. `CHDF_REFERENCE_CASES=5000 node --test test/reference.test.ts` is the long differential run |
 | `npm run golden` | Re-pin `dogfood/golden/` and `spec/rejections.txt` after an intended change |
 | `npm run budgets` | Measure every row of `BUDGETS.md`, on both compilers. `-- --pin` writes the measured rows after an intended change |
 | `npm run status` | The dogfood report on the fixture. `-- --live` uses this repository's data (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`) |

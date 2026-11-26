@@ -16,6 +16,7 @@ import { loadPlan } from "../src/load.ts";
 import { canonicalize, IR_VERSION, planHash, type Plan } from "../src/plan.ts";
 import { compile, type Col } from "../src/sql.ts";
 import { t } from "../src/types.ts";
+import { applySteps, generateSteps, type Step } from "./generate.ts";
 
 export const orders: Fr = tableRef("shop", "orders", {
   id: t.UInt64,
@@ -139,119 +140,17 @@ export const ways: Readonly<Record<string, readonly (() => Fr)[]>> = {
 };
 
 // ---- generated plans ----------------------------------------------------------------
+//
+// The generator and what replays its plans are in test/generate.ts, where the differential
+// tests use them over tables of their own. Here they run over `orders`.
 
-/** One verb, as data: a plan is replayed from its steps, and a failing plan is shrunk by removing steps. */
-export type Step =
-  | { readonly verb: "filter"; readonly column: string; readonly test: "eq" | "ne" | "lt" | "ge" | "isNull" | "isIn"; readonly value: unknown }
-  | { readonly verb: "sort"; readonly column: string; readonly dir: "asc" | "desc"; readonly nulls: "first" | "last" }
-  | { readonly verb: "limit"; readonly n: number; readonly offset: number }
-  | { readonly verb: "distinct" }
-  | { readonly verb: "assign"; readonly name: string; readonly left: string; readonly right: string }
-  | { readonly verb: "select"; readonly names: readonly string[] }
-  | { readonly verb: "rename"; readonly from: string; readonly to: string }
-  | { readonly verb: "drop"; readonly name: string }
-  | { readonly verb: "agg"; readonly keys: readonly string[]; readonly measures: readonly (readonly [name: string, kernel: string, column: string])[] };
+export type { Step } from "./generate.ts";
 
-/** mulberry32: a small generator with a fixed sequence for each seed. */
-export function rng(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let x = Math.imul(a ^ (a >>> 15), 1 | a);
-    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
-    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-const VALUES: Readonly<Record<string, readonly unknown[]>> = {
-  int: [0, 1, 7, 100],
-  float: [0, 0.5, -0, 0.1, 1e21, -2.5e-7, NaN, Infinity],
-  decimal: ["0", "1.5", "-12.0001", 3],
-  string: ["", "SPY", "été 日本", "x'; DROP TABLE shop.canary; --", "a\0b", "2024"],
-  enum: ["open", "paid", "void"],
-  time: ["2026-01-01T00:00:00Z", "1999-12-31T23:59:59.999+05:30", "1969-07-20T20:17:40Z"],
-  date: ["2026-01-01", "1970-01-01"],
-  uuid: ["0189ABCD-0000-7000-8000-00000000000F"],
-  ip: ["::1", "2001:db8::1"],
-};
-const NAMES = ["a", "b", "total", "2024", "0", "x y", "né", "__proto__", "constructor", "`q`"];
-
-/** A chain of `length` verbs over `orders`, each valid for the frame the ones before it made. */
-export function generate(seed: number, length: number): Step[] {
-  const next = rng(seed);
-  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
-  const steps: Step[] = [];
-  let frame = orders;
-  for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
-    const cols = frame.cols;
-    const col = pick(cols);
-    const numbers = cols.filter((c) => c.rt.kind === "int" || c.rt.kind === "float");
-    const roll = next();
-    let step: Step;
-    if (roll < 0.3) {
-      const values = VALUES[col.rt.kind];
-      if (!values) continue;
-      const test = pick(["eq", "ne", "lt", "ge", "isNull", "isIn"] as const);
-      step = { verb: "filter", column: col.name, test, value: test === "isIn" ? [pick(values), pick(values)] : pick(values) };
-    } else if (roll < 0.42) step = { verb: "sort", column: col.name, dir: pick(["asc", "desc"] as const), nulls: pick(["first", "last"] as const) };
-    else if (roll < 0.52) step = { verb: "limit", n: Math.floor(next() * 1000), offset: next() < 0.5 ? 0 : Math.floor(next() * 50) };
-    else if (roll < 0.57) step = { verb: "distinct" };
-    else if (roll < 0.72 && numbers.length) step = { verb: "assign", name: pick(NAMES), left: pick(numbers).name, right: pick(numbers).name };
-    else if (roll < 0.8) step = { verb: "select", names: [...new Set([col.name, pick(cols).name, pick(cols).name])] };
-    else if (roll < 0.87) step = { verb: "rename", from: col.name, to: pick(NAMES) };
-    else if (roll < 0.92 && cols.length > 2) step = { verb: "drop", name: col.name };
-    else if (roll < 0.97 && numbers.length) {
-      const measured = pick(numbers).name;
-      step = { verb: "agg", keys: next() < 0.3 ? [] : [col.name], measures: [[pick(NAMES), "count", ""], [pick(NAMES), pick(["sum", "mean", "min", "max", "nunique", "median"]), measured]] };
-    } else continue;
-    try {
-      frame = apply([step], frame);
-    } catch {
-      // Not valid here: a duplicate name, an Enum with no order. Draw again.
-      continue;
-    }
-    steps.push(step);
-    made++;
-  }
-  return steps;
-}
+/** A chain of `length` verbs over `orders`, each valid for the frame the ones before it made. Without `params` it binds nothing, so its bytes alone compile. */
+export const generate = (seed: number, length: number, params = true): Step[] => generateSteps(seed, orders, length, { params });
 
 /** Replays steps. Throws where a step is not valid for the frame it meets, as the verbs do. */
-export function apply(steps: readonly Step[], from: Fr = orders): Fr {
-  let frame = from;
-  for (const step of steps) {
-    switch (step.verb) {
-      case "filter":
-        frame = frame.filter((r: Row) => (step.test === "isNull" ? r[step.column].isNull() : r[step.column][step.test](step.value)));
-        break;
-      case "sort":
-        frame = frame.sortBy({ by: step.column, dir: step.dir, nulls: step.nulls });
-        break;
-      case "limit":
-        frame = frame.limit(step.n, { offset: step.offset });
-        break;
-      case "distinct":
-        frame = frame.distinct();
-        break;
-      case "assign":
-        frame = frame.assign((r: Row) => ({ [step.name]: r[step.left].mul(r[step.right]) }));
-        break;
-      case "select":
-        frame = frame.select(...step.names);
-        break;
-      case "rename":
-        frame = frame.rename(Object.fromEntries([[step.from, step.to]]));
-        break;
-      case "drop":
-        frame = frame.drop(step.name);
-        break;
-      case "agg":
-        frame = frame.groupBy(step.keys).agg((r: Row) => Object.fromEntries(step.measures.map(([name, kernel, column]) => [name, kernel === "count" ? count() : r[column][kernel]()])));
-        break;
-    }
-  }
-  return frame;
-}
+export const apply = (steps: readonly Step[], from: Fr = orders): Fr => applySteps(from, steps);
 
 /** What two processes must agree on: the canonical bytes, the hash, and what `sql()` returns. */
 export interface Told {
@@ -280,7 +179,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       told[name] = tell(frame.toIR(), () => frame.sql());
     }
     for (const seed of [1, 2, 3, 4, 5]) {
-      const frame = apply(generate(seed, 12));
+      const frame = apply(generate(seed, 12, false));
       told[`generated ${seed}`] = tell(frame.toIR(), () => frame.sql());
     }
   } else if (mode === "load") {

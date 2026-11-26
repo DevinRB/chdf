@@ -1,0 +1,587 @@
+// The plan generator (spec §14, "Property-based"): schemas, rows and chains of verbs, drawn from
+// a seed, each chain built through the real builders so that it type-checks as a caller's would.
+// A case is plain data: it is replayed from its columns, rows and steps, printed when it fails,
+// and shrunk by removing steps, simplifying expressions and dropping rows and columns.
+//
+// Nothing here reads a clock or Math.random, and nothing loads the engine: `test/ways.ts` runs
+// it in a child process. What it draws is decided by the seed alone.
+
+import { ChdfError } from "../src/errors.ts";
+import { Ex, count, literal, param } from "../src/expr.ts";
+import { tableRef, type Fr } from "../src/frame.ts";
+import { t, type RType, type TypeSpecImpl } from "../src/types.ts";
+
+/** mulberry32: a small generator with a fixed sequence for each seed. */
+export function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let x = Math.imul(a ^ (a >>> 15), 1 | a);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---- a case, as data ---------------------------------------------------------------------
+
+/** A value as a caller writes it. */
+export type V = number | bigint | string | boolean;
+
+/** An expression: which builders to call, on what. */
+export type X =
+  | { readonly x: "col"; readonly name: string }
+  /** `lit(value, type)`. */
+  | { readonly x: "lit"; readonly value: V; readonly type: string }
+  /** `param(name, type)`, or `param.optional`. */
+  | { readonly x: "param"; readonly name: string; readonly type: string; readonly optional: boolean }
+  /** The free `count()`. */
+  | { readonly x: "count" }
+  /** `column.is.label`. */
+  | { readonly x: "is"; readonly on: X; readonly label: string }
+  | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
+
+/** An argument: an expression, a plain value or list of values, or `param(name)` with no type. */
+export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean };
+
+export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
+type NamedX = readonly [name: string, value: X];
+
+/** One verb. A plan is replayed from its steps. */
+export type Step =
+  | { readonly verb: "filter"; readonly predicates: readonly X[] }
+  | { readonly verb: "select"; readonly names: readonly string[] }
+  | { readonly verb: "selectAs"; readonly exprs: readonly NamedX[] }
+  | { readonly verb: "assign"; readonly exprs: readonly NamedX[] }
+  | { readonly verb: "drop"; readonly names: readonly string[] }
+  | { readonly verb: "rename"; readonly pairs: readonly (readonly [from: string, to: string])[] }
+  | { readonly verb: "sortBy"; readonly keys: readonly SortSpec[] }
+  | { readonly verb: "limit"; readonly n: number; readonly offset: number }
+  | { readonly verb: "distinct" }
+  /** `groupBy(keys).agg(...)`, or `agg(...)` when `keys` is null. */
+  | { readonly verb: "agg"; readonly keys: readonly string[] | null; readonly dropNull: boolean; readonly measures: readonly NamedX[] }
+  | { readonly verb: "valueCounts"; readonly column: string; readonly order: "count" | "value"; readonly dropNull: boolean }
+  | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
+  /** `pipe((f) => f.untyped().typed())`: three verbs that change nothing. */
+  | { readonly verb: "pipe" }
+  /** Follows the step whose parameters it binds. `undefined` omits an optional one (S26). */
+  | { readonly verb: "bind"; readonly values: Readonly<Record<string, V | readonly V[] | undefined>> };
+
+export interface Case {
+  readonly table: string;
+  /** Name and type text, in order. */
+  readonly columns: readonly (readonly [name: string, type: string])[];
+  readonly rows: readonly (readonly (V | null)[])[];
+  readonly steps: readonly Step[];
+}
+
+/** The database every generated table is in. */
+export const DATABASE = "ref";
+
+// ---- types ------------------------------------------------------------------------------
+
+const BASE: readonly TypeSpecImpl[] = [
+  t.Int8, t.Int16, t.Int32, t.Int64, t.Int128, t.Int256, t.UInt8, t.UInt16, t.UInt32, t.UInt64, t.UInt128, t.UInt256,
+  t.Float32, t.Float64, t.Decimal(9, 2), t.Decimal(18, 4), t.Decimal(38, 10),
+  t.Bool, t.String, t.FixedString(3), t.Enum("open", "paid", "it's"),
+  t.Date, t.Date32, t.DateTime("UTC"), t.DateTime64(3, "UTC"), t.DateTime64(6, "UTC"), t.UUID, t.IPv4, t.IPv6,
+];
+const REGISTRY = new Map<string, TypeSpecImpl>();
+for (const spec of BASE) for (const made of [spec, t.Nullable(spec)]) REGISTRY.set(made.text, made);
+for (const made of [t.LowCardinality(t.String), t.LowCardinality(t.Nullable(t.String))]) REGISTRY.set(made.text, made);
+
+/** The types a generated column may have, by their text. */
+export const TYPES: readonly string[] = [...REGISTRY.keys()];
+/** Drawn more often than the rest: most of what is built is arithmetic and reductions. */
+const FAVOURED = ["Int32", "Nullable(Int32)", "UInt8", "Int64", "UInt32", "Float64", "Nullable(Float64)", "String", "Nullable(String)", "Int8", "UInt64", "Bool"];
+
+export function spec(text: string): TypeSpecImpl {
+  const found = REGISTRY.get(text);
+  if (!found) throw new Error(`the generator has no type ${text}`);
+  return found;
+}
+
+// ---- values -----------------------------------------------------------------------------
+
+const STRINGS = ["", "a", "b", "SPY", "aa", "A", "a ", "été 日本", "x'; DROP TABLE ref.canary; --", "a\0b", "2024", "tab\there", "\\N", "￥", "\u{1f600}"];
+const NAMES = ["a", "b", "c", "d", "n", "total", "2024", "0", "x y", "né", "__proto__", "constructor", "`q`", "then", "it's"];
+
+/** What a column of this type may hold: the everyday values, drawn three times in four, and the edges. */
+export function pool(rt: RType, strings: readonly string[] = STRINGS): { readonly common: readonly V[]; readonly edge: readonly V[] } {
+  switch (rt.kind) {
+    case "int": {
+      const bits = BigInt(rt.bits ?? 64);
+      const [min, max] = rt.signed === false ? [0n, (1n << bits) - 1n] : [-(1n << (bits - 1n)), (1n << (bits - 1n)) - 1n];
+      return { common: [0, 1, 2, 3, 7, 100, ...(rt.signed === false ? [] : [-1, -3])], edge: [max, max - 1n, min, ...(rt.signed === false ? [] : [min + 1n])] };
+    }
+    case "float":
+      return rt.bits === 32
+        ? { common: [0, 0.5, 1.5, -2.25, 3, 100, 1], edge: [-0, NaN, Infinity, -Infinity, 0.1, 16777216, 3.4028234663852886e38, 1e-45] }
+        : { common: [0, 0.5, 1.5, -2.25, 3, 100, 1, -7.75], edge: [-0, NaN, Infinity, -Infinity, 0.1, 1e21, -2.5e-7, 5e-324, 1.7976931348623157e308] };
+    case "decimal": {
+      const [digits, scale] = [rt.bits ?? 38, rt.scale ?? 0];
+      const most = `${"9".repeat(digits - scale)}.${"9".repeat(scale)}`;
+      return { common: ["0", "1.5", "3", "-12.25", "1.50"], edge: [most, `-${most}`, `0.${"0".repeat(scale - 1)}1`] };
+    }
+    case "string": return rt.text.startsWith("FixedString") ? { common: ["", "a", "ab", "abc"], edge: ["é", "a\0"] } : { common: strings.slice(0, 5), edge: strings.slice(5) };
+    case "enum": return { common: rt.labels ?? [], edge: [] };
+    case "bool": return { common: [true, false], edge: [] };
+    case "date": return { common: ["2026-01-01", "2024-02-29"], edge: rt.text === "Date" ? ["1970-01-01", "2149-06-06"] : ["1900-01-01", "1969-12-31", "2149-06-07"] };
+    case "time":
+      return rt.text.startsWith("DateTime64")
+        ? { common: ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00.001Z"], edge: ["1999-12-31T23:59:59.999Z", "1969-07-20T20:17:40Z", "1970-01-01T00:00:00Z"] }
+        : { common: ["2026-01-01T00:00:00Z", "1999-12-31T23:59:59Z"], edge: ["1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"] };
+    case "uuid": return { common: ["61f0c404-5cb3-11e7-907b-a6006ad3dba0", "0189abcd-0000-7000-8000-00000000000f"], edge: ["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"] };
+    case "ip": return rt.text === "IPv4" ? { common: ["192.168.0.1", "10.0.0.2"], edge: ["0.0.0.0", "255.255.255.255"] } : { common: ["2001:db8::1", "::1"], edge: ["::", "::ffff:1.2.3.4"] };
+    default: return { common: [], edge: [] };
+  }
+}
+
+// ---- replaying a case ---------------------------------------------------------------------
+
+/** What replaying has called since the last `reached.clear()`: `Frame.<verb>`, `<grain>:<kind>:<method>`, and the constructors. */
+export const reached = new Set<string>();
+
+type Row = Record<string, any>;
+
+function build(x: X, row: Row): any {
+  switch (x.x) {
+    case "col": {
+      const found = row[x.name];
+      if (!(found instanceof Ex)) throw new ChdfError("E-NAME", `There is no column ${JSON.stringify(x.name)}.`);
+      return found;
+    }
+    case "lit":
+      reached.add("lit");
+      return literal(x.value, spec(x.type));
+    case "param":
+      reached.add(x.optional ? "param.optional" : "param");
+      return (x.optional ? param.optional : param)(x.name, spec(x.type));
+    case "count":
+      reached.add("count");
+      return count();
+    case "is": {
+      const made = build(x.on, row).is?.[x.label];
+      if (!(made instanceof Ex)) throw new ChdfError("E-NAME", `There is no label ${JSON.stringify(x.label)}.`);
+      reached.add("is");
+      return made;
+    }
+    case "call": {
+      const on = build(x.on, row) as Ex & Record<string, (...args: unknown[]) => unknown>;
+      const args = x.args.map((arg) => {
+        if ("x" in arg) return build(arg, row);
+        if ("v" in arg) return arg.v;
+        reached.add(arg.optional ? "param.optional" : "param");
+        return (arg.optional ? param.optional : param)(arg.p);
+      });
+      const made = on[x.method]!(...args);
+      reached.add(`${on.grain}:${on.rt.kind}:${x.method}`);
+      return made;
+    }
+  }
+}
+
+const record = (row: Row, exprs: readonly NamedX[]): Row => Object.fromEntries(exprs.map(([name, x]) => [name, build(x, row)]));
+
+/** One verb, called as a caller would. Throws, as the verb does, where the step is not valid for this frame. */
+export function applyStep(frame: Fr, step: Step): Fr {
+  reached.add(`Frame.${step.verb === "selectAs" ? "select" : step.verb === "agg" && step.keys ? "groupBy" : step.verb}`);
+  switch (step.verb) {
+    case "filter": return frame.filter(...step.predicates.map((p) => (r: Row) => build(p, r)));
+    case "select": return frame.select(...step.names);
+    case "selectAs": return frame.select((r: Row) => record(r, step.exprs));
+    case "assign": return frame.assign((r: Row) => record(r, step.exprs));
+    case "drop": return frame.drop(...step.names);
+    case "rename": return frame.rename(Object.fromEntries(step.pairs));
+    case "sortBy":
+      return frame.sortBy(
+        ...step.keys.map((key) => {
+          if (typeof key.by !== "string") return { by: build(key.by, frame.c), ...(key.dir ? { dir: key.dir } : {}), ...(key.nulls ? { nulls: key.nulls } : {}) };
+          if (!key.dir && !key.nulls) return key.by;
+          reached.add("Frame.col").add("Frame.c");
+          return { by: frame.col(key.by), ...(key.dir ? { dir: key.dir } : {}), ...(key.nulls ? { nulls: key.nulls } : {}) };
+        }),
+      );
+    case "limit": return frame.limit(step.n, { offset: step.offset });
+    case "distinct": return frame.distinct();
+    case "agg": {
+      reached.add("Grouped.agg");
+      const measures = (r: Row): Row => record(r, step.measures);
+      return step.keys ? frame.groupBy(step.keys, { dropNull: step.dropNull }).agg(measures) : frame.agg(measures);
+    }
+    case "valueCounts": return frame.valueCounts(step.column, { order: step.order, dropNull: step.dropNull });
+    case "distinctValues": return frame.distinctValues(step.column, { dropNull: step.dropNull });
+    case "pipe":
+      reached.add("Frame.untyped").add("Frame.typed");
+      return frame.pipe((f) => f.untyped().typed());
+    case "bind": return frame.bind(step.values as Record<string, unknown>);
+  }
+}
+
+export const applySteps = (frame: Fr, steps: readonly Step[]): Fr => steps.reduce(applyStep, frame);
+
+/** The frame a case's table is: an offline `tableRef` with its columns. */
+export function tableOf(c: Pick<Case, "table" | "columns">): Fr {
+  return tableRef(DATABASE, c.table, Object.fromEntries(c.columns.map(([name, type]) => [name, spec(type)])));
+}
+
+/** The case as a frame. Throws where it is not one: a step that names a column an earlier step no longer makes. */
+export const frameOf = (c: Case): Fr => applySteps(tableOf(c), c.steps);
+
+/** Every bound value of a case, by parameter name. */
+export function bindingsOf(c: Pick<Case, "steps">): Map<string, unknown> {
+  const bound = new Map<string, unknown>();
+  for (const step of c.steps) if (step.verb === "bind") for (const [name, value] of Object.entries(step.values)) bound.set(name, value);
+  return bound;
+}
+
+/** A case as text a person can read and paste: bigints as `1n`, and the rest as JSON. */
+export function show(value: unknown): string {
+  return JSON.stringify(value, (_, v: unknown) => (typeof v === "bigint" ? `${v}n` : typeof v === "number" && !Number.isFinite(v) ? String(v) : Object.is(v, -0) ? "-0" : v === undefined ? "undefined" : v));
+}
+
+// ---- drawing ------------------------------------------------------------------------------
+
+export interface Options {
+  /** Column and alias names. */
+  readonly names?: readonly string[];
+  /** What String columns and literals hold. */
+  readonly strings?: readonly string[];
+  /** Whether to draw parameters. Default true. */
+  readonly params?: boolean;
+  /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
+  readonly accept?: (steps: readonly Step[]) => boolean;
+}
+
+/** A table: 1 to 6 columns and 0 to 8 rows, with NULLs, edge values and repeated rows. One table in ten is empty. */
+export function generateData(seed: number, table: string, options: Options = {}): Pick<Case, "table" | "columns" | "rows"> {
+  const next = rng(seed ^ 0x5bd1e995);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const names = [...(options.names ?? NAMES)];
+  const columns: [string, string][] = [];
+  for (let i = 1 + Math.floor(next() * 6); i > 0 && names.length; i--) {
+    const name = names.splice(Math.floor(next() * names.length), 1)[0]!;
+    columns.push([name, next() < 0.6 ? pick(FAVOURED) : pick(TYPES)]);
+  }
+  // A column is tame or wild: a tame one holds no edge value, so that sums and orders over it are decided.
+  const drawn = columns.map(([, type]) => ({ rt: spec(type).rt, values: pool(spec(type).rt, options.strings), wild: next() < 0.5 }));
+  const rows: (V | null)[][] = [];
+  const count = next() < 0.1 ? 0 : 1 + Math.floor(next() * 8);
+  while (rows.length < count) {
+    if (rows.length && next() < 0.25) {
+      rows.push([...pick(rows)]);
+      continue;
+    }
+    rows.push(drawn.map(({ rt, values, wild }) => (rt.nullable && next() < 0.25 ? null : wild && values.edge.length && next() < 0.35 ? pick(values.edge) : pick(values.common))));
+  }
+  return { table, columns, rows };
+}
+
+const numericKind = (rt: RType): boolean => rt.kind === "int" || rt.kind === "float" || rt.kind === "decimal";
+const family = (rt: RType): string => (numericKind(rt) ? "number" : rt.kind === "enum" ? "string" : rt.kind === "date" ? "time" : rt.kind);
+const call = (method: string, on: X, ...args: Arg[]): X => ({ x: "call", method, on, args });
+
+class Drawing {
+  readonly next: () => number;
+  readonly options: Options;
+  frame: Fr;
+  /** The parameters the step being drawn has made, with what each is bound to. */
+  bound: Record<string, V | readonly V[] | undefined> = {};
+  #params = 0;
+
+  constructor(next: () => number, frame: Fr, options: Options) {
+    this.next = next;
+    this.frame = frame;
+    this.options = options;
+  }
+
+  pick<T>(from: readonly T[]): T {
+    if (from.length === 0) throw new ChdfError("E-TYPE", "nothing to draw from");
+    return from[Math.floor(this.next() * from.length)]!;
+  }
+  chance(p: number): boolean { return this.next() < p; }
+  value(rt: RType): V {
+    const { common, edge } = pool(rt, this.options.strings);
+    return edge.length && this.chance(0.25) ? this.pick(edge) : this.pick(common);
+  }
+  name(): string { return this.pick(this.options.names ?? NAMES); }
+  /** The expression, built on the frame as it stands. Throws where it does not type-check. */
+  ex(x: X): Ex { return build(x, this.frame.c) as Ex; }
+  col(test: (rt: RType) => boolean = () => true): X { return { x: "col", name: this.pick(this.frame.cols.filter((c) => test(c.rt))).name }; }
+
+  #param(value: V | readonly V[], optional: boolean): string {
+    const name = `p${this.#params++}`;
+    this.bound[name] = optional && this.chance(0.5) ? undefined : value;
+    return name;
+  }
+
+  /** What stands beside an expression of type `rt` in a comparison. */
+  operand(rt: RType): Arg {
+    const roll = this.next();
+    const peers = this.frame.cols.filter((c) => family(c.rt) === family(rt));
+    if (roll < 0.15 && peers.length) return { x: "col", name: this.pick(peers).name };
+    if (roll < 0.3 && this.options.params !== false) {
+      const optional = this.chance(0.5);
+      return { p: this.#param(this.value(rt), optional), optional };
+    }
+    if (roll < 0.4 && REGISTRY.has(rt.text)) return { x: "lit", value: this.value(rt), type: rt.text };
+    return { v: this.value(rt) };
+  }
+
+  /** A number: a column, a typed literal, or arithmetic over them. */
+  number(depth: number): X {
+    const base = this.frame.cols.filter((c) => numericKind(c.rt));
+    let x: X = this.col(numericKind);
+    const typed = base.filter((c) => REGISTRY.has(c.rt.text));
+    if (typed.length && this.chance(0.1)) {
+      const rt = this.pick(typed).rt;
+      x = { x: "lit", value: this.value(rt), type: rt.text };
+    }
+    for (let i = 0; i < depth && this.chance(0.7); i++) {
+      const rt = this.ex(x).rt;
+      const op = this.pick(["add", "sub", "mul", "div", "pow", "neg", "abs", "widen"]);
+      let made: X;
+      if (op === "widen" && this.chance(0.7)) {
+        // What widen is for (S14): arithmetic that would leave the type it started in.
+        made = call(this.pick(["add", "mul", "sub"]), call(op, x), this.chance(0.5) ? x : { v: this.pick(pool(rt).common) });
+      } else if (op === "neg" || op === "abs" || op === "widen") made = call(op, x);
+      else {
+        const roll = this.next();
+        let arg: Arg;
+        if (roll < 0.45) arg = { v: op === "pow" ? this.pick([0, 1, 2, 0.5, -1, 3]) : this.value(rt) };
+        else if (roll < 0.75) arg = this.col(numericKind);
+        else if (roll < 0.87 && this.options.params !== false && rt.kind !== "decimal" && REGISTRY.has(rt.text)) arg = { x: "param", name: this.#param(this.value(rt), false), type: rt.text, optional: false };
+        else arg = this.number(depth - 1);
+        made = call(op, x, arg);
+      }
+      try {
+        this.ex(made);
+        x = made;
+      } catch (error) {
+        // Not valid here: a signed 64-bit operand beside an unsigned one, or something specified and not built. Keep what stands.
+        if (!(error instanceof ChdfError)) throw error;
+      }
+    }
+    return x;
+  }
+
+  /** A boolean: a comparison, a NULL test, a membership, a Bool column, or and/or/not over those. */
+  predicate(depth: number): X {
+    if (depth > 0 && this.chance(0.3)) {
+      const how = this.pick(["and", "or", "not"]);
+      const first = this.predicate(depth - 1);
+      return how === "not" ? call("not", first) : call(how, first, this.predicate(depth - 1));
+    }
+    const on: X = this.chance(0.15) && this.frame.cols.some((c) => numericKind(c.rt)) ? this.number(1) : this.col();
+    const rt = this.ex(on).rt;
+    const roll = this.next();
+    if (roll < 0.12) return call(this.pick(["isNull", "notNull"]), on);
+    if (rt.kind === "bool" && roll < 0.5) return this.chance(0.5) ? on : call("not", on);
+    if (rt.kind === "enum" && roll < 0.4) return { x: "is", on, label: this.pick(rt.labels ?? []) };
+    const ordered = rt.kind !== "bool" && rt.kind !== "enum";
+    const ops = ["eq", "ne", "isIn", ...(ordered ? ["lt", "le", "gt", "ge", "between"] : []), ...(rt.kind === "date" || rt.kind === "time" ? ["inRange"] : [])];
+    // A range over time is half the reason a date is there (S15).
+    const op = (rt.kind === "date" || rt.kind === "time") && this.chance(0.3) ? "inRange" : this.pick(ops);
+    if (op === "isIn") {
+      const list = Array.from({ length: Math.floor(this.next() * 4) }, () => this.value(rt));
+      if (this.options.params !== false && this.chance(0.3)) {
+        const optional = this.chance(0.5);
+        return call(op, on, { p: this.#param(list, optional), optional });
+      }
+      return call(op, on, { v: list });
+    }
+    if (op === "between" || op === "inRange") return call(op, on, this.operand(rt), this.operand(rt));
+    return call(op, on, this.operand(rt));
+  }
+
+  /** A reduction: a kernel over a column or a number, perhaps restricted by `where`, perhaps combined with another. */
+  measure(depth: number): X {
+    let x: X;
+    if (this.chance(0.15)) x = { x: "count" };
+    else {
+      const kernel = this.pick(["count", "nunique", "sum", "sum", "mean", "mean", "min", "max", "quantile", "median"]);
+      const numbers = this.frame.cols.some((c) => numericKind(c.rt));
+      const on = numbers && this.chance(0.25) ? this.number(1) : kernel === "count" || kernel === "nunique" || kernel === "min" || kernel === "max" ? this.col() : this.col((rt) => numericKind(rt) || rt.kind === "bool");
+      x = kernel === "quantile" ? call(kernel, on, { v: this.pick([0, 0.25, 0.5, 0.95, 1]) }) : call(kernel, on);
+    }
+    if (this.chance(0.3)) x = call("where", x, this.predicate(1));
+    if (depth > 0 && this.chance(0.15)) x = call(this.pick(["add", "sub", "mul", "div"]), x, this.chance(0.6) ? this.measure(0) : { v: this.value(this.ex(x).rt) });
+    this.ex(x);
+    return x;
+  }
+
+  named(make: () => X, replace: boolean): NamedX[] {
+    const out = new Map<string, X>();
+    for (let i = 1 + Math.floor(this.next() * 3); i > 0; i--) out.set(replace && this.chance(0.3) ? this.pick(this.frame.cols).name : this.name(), make());
+    return [...out];
+  }
+
+  /** One verb for the frame as it stands, with the `bind` that goes with it. A limit usually brings the sort that decides it. */
+  step(): Step[] {
+    const cols = this.frame.cols;
+    const names = cols.map((c) => c.name);
+    const roll = this.next();
+    this.bound = {};
+    let steps: Step[];
+    if (roll < 0.2) steps = [{ verb: "filter", predicates: Array.from({ length: this.chance(0.75) ? 1 : 2 }, () => this.predicate(2)) }];
+    else if (roll < 0.33) steps = [{ verb: "assign", exprs: this.named(() => (this.chance(0.7) ? this.number(2) : this.predicate(1)), true) }];
+    else if (roll < 0.4) steps = [{ verb: "selectAs", exprs: this.named(() => (this.chance(0.5) ? this.col() : this.chance(0.7) ? this.number(2) : this.predicate(1)), false) }];
+    else if (roll < 0.46) steps = [{ verb: "select", names: [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 3) }, () => this.pick(names)))] }];
+    else if (roll < 0.5 && cols.length > 1) steps = [{ verb: "drop", names: [this.pick(names)] }];
+    else if (roll < 0.55) steps = [{ verb: "rename", pairs: [[this.pick(names), this.name()]] }];
+    else if (roll < 0.67) {
+      const key = (): SortSpec => ({
+        by: this.chance(0.15) && cols.some((c) => numericKind(c.rt)) ? this.number(1) : this.pick(names),
+        ...(this.chance(0.5) ? { dir: this.pick(["asc", "desc"] as const) } : {}),
+        ...(this.chance(0.5) ? { nulls: this.pick(["first", "last"] as const) } : {}),
+      });
+      steps = [{ verb: "sortBy", keys: Array.from({ length: 1 + Math.floor(this.next() * 2) }, key) }];
+    } else if (roll < 0.75) {
+      const limit: Step = { verb: "limit", n: Math.floor(this.next() * 6), offset: this.chance(0.6) ? 0 : Math.floor(this.next() * 3) };
+      // Every column as a key: the order is total up to rows that are the same row, so the limit is decided.
+      steps = this.chance(0.8) ? [{ verb: "sortBy", keys: names.map((by) => ({ by, ...(this.chance(0.3) ? { dir: "desc" as const } : {}) })) }, limit] : [limit];
+    } else if (roll < 0.79) steps = [{ verb: "distinct" }];
+    else if (roll < 0.92) {
+      const keys = this.chance(0.4) ? null : [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 2) }, () => this.pick(names)))];
+      steps = [{ verb: "agg", keys, dropNull: keys !== null && this.chance(0.3), measures: this.named(() => this.measure(1), false) }];
+    } else if (roll < 0.95) steps = [{ verb: "valueCounts", column: this.pick(names), order: this.pick(["count", "value"] as const), dropNull: this.chance(0.3) }];
+    else if (roll < 0.98) steps = [{ verb: "distinctValues", column: this.pick(names), dropNull: this.chance(0.3) }];
+    else steps = [{ verb: "pipe" }];
+    return Object.keys(this.bound).length ? [...steps, { verb: "bind", values: this.bound }] : steps;
+  }
+}
+
+/**
+ * A chain of about `length` verbs over a table, each valid for the frame the ones before it made:
+ * every step is applied through the builders and compiled, and one that is refused is drawn again.
+ */
+export function generateSteps(seed: number, start: Fr, length: number, options: Options = {}): Step[] {
+  const drawing = new Drawing(rng(seed), start, options);
+  const steps: Step[] = [];
+  for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
+    let drawn: Step[];
+    let frame: Fr;
+    try {
+      drawn = drawing.step();
+      frame = applySteps(drawing.frame, drawn);
+      // It compiles, or it is not a plan anyone could run: a name that is taken, an operator that is specified and not built.
+      frame.sql();
+      reached.add("Frame.sql");
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      continue;
+    }
+    if (options.accept && !options.accept([...steps, ...drawn])) continue;
+    drawing.frame = frame;
+    steps.push(...drawn);
+    made++;
+  }
+  return steps;
+}
+
+/** A whole case: a table from the seed, and a chain of 1 to 6 verbs over it. `accept` is asked of the case after each step. */
+export function generateCase(seed: number, options: Omit<Options, "accept"> = {}, accept?: (candidate: Case) => boolean): Case {
+  const data = generateData(seed, `t${seed}`, options);
+  return { ...data, steps: generateSteps(seed, tableOf(data), 1 + (seed % 6), { ...options, ...(accept ? { accept: (steps) => accept({ ...data, steps }) } : {}) }) };
+}
+
+// ---- shrinking ------------------------------------------------------------------------------
+
+/** Every expression one step smaller than `x`: an operand in its place, or one of its operands made smaller. */
+function smallerX(x: X): X[] {
+  if (x.x === "is") return [x.on];
+  if (x.x !== "call") return [];
+  const out: X[] = [x.on, ...x.args.filter((arg): arg is X => "x" in arg)];
+  for (const on of smallerX(x.on)) out.push({ ...x, on });
+  x.args.forEach((arg, i) => {
+    if ("x" in arg) for (const less of smallerX(arg)) out.push({ ...x, args: x.args.map((a, j) => (j === i ? less : a)) });
+    else if ("v" in arg && Array.isArray(arg.v) && arg.v.length) out.push({ ...x, args: x.args.map((a, j) => (j === i ? { v: (arg.v as readonly V[]).slice(1) } : a)) });
+  });
+  return out;
+}
+
+const without = <T>(list: readonly T[], i: number): T[] => [...list.slice(0, i), ...list.slice(i + 1)];
+const replaced = <T>(list: readonly T[], i: number, value: T): T[] => list.map((item, j) => (j === i ? value : item));
+
+/** Every step one step smaller than `step`. */
+function smallerStep(step: Step): Step[] {
+  const out: Step[] = [];
+  const named = (exprs: readonly NamedX[], make: (exprs: NamedX[]) => Step, least: number): void => {
+    exprs.forEach(([name, x], i) => {
+      if (exprs.length > least) out.push(make(without(exprs, i)));
+      for (const less of smallerX(x)) out.push(make(replaced(exprs, i, [name, less] as const)));
+    });
+  };
+  switch (step.verb) {
+    case "filter":
+      step.predicates.forEach((p, i) => {
+        if (step.predicates.length > 1) out.push({ ...step, predicates: without(step.predicates, i) });
+        for (const less of smallerX(p)) out.push({ ...step, predicates: replaced(step.predicates, i, less) });
+      });
+      break;
+    case "select": step.names.forEach((_, i) => step.names.length > 1 && out.push({ ...step, names: without(step.names, i) })); break;
+    case "selectAs": named(step.exprs, (exprs) => ({ ...step, exprs }), 1); break;
+    case "assign": named(step.exprs, (exprs) => ({ ...step, exprs }), 1); break;
+    case "agg":
+      if (step.keys) {
+        out.push({ ...step, keys: null, dropNull: false });
+        step.keys.forEach((_, i) => step.keys!.length > 1 && out.push({ ...step, keys: without(step.keys!, i) }));
+      }
+      if (step.dropNull) out.push({ ...step, dropNull: false });
+      named(step.measures, (measures) => ({ ...step, measures }), step.keys ? 0 : 1);
+      break;
+    case "sortBy":
+      step.keys.forEach((key, i) => {
+        if (step.keys.length > 1) out.push({ ...step, keys: without(step.keys, i) });
+        if (key.dir || key.nulls) out.push({ ...step, keys: replaced(step.keys, i, { by: key.by }) });
+        if (typeof key.by !== "string") for (const less of smallerX(key.by)) out.push({ ...step, keys: replaced(step.keys, i, { ...key, by: less }) });
+      });
+      break;
+    case "limit":
+      if (step.offset > 0) out.push({ ...step, offset: 0 }, { ...step, offset: step.offset - 1 });
+      if (step.n > 0) out.push({ ...step, n: step.n - 1 });
+      break;
+    case "valueCounts": case "distinctValues":
+      if (step.dropNull) out.push({ ...step, dropNull: false });
+      break;
+    default: break;
+  }
+  return out;
+}
+
+/** Every case one step smaller than `c`: fewer verbs first, then smaller verbs, then fewer rows, then fewer columns, then plainer types. */
+export function* smaller(c: Case): Generator<Case> {
+  for (let i = c.steps.length - 1; i >= 0; i--) {
+    // A bind goes with the step it follows.
+    const takes = c.steps[i + 1]?.verb === "bind" && c.steps[i]!.verb !== "bind" ? 2 : 1;
+    yield { ...c, steps: [...c.steps.slice(0, i), ...c.steps.slice(i + takes)] };
+  }
+  for (let i = c.steps.length - 1; i >= 0; i--) for (const less of smallerStep(c.steps[i]!)) yield { ...c, steps: replaced(c.steps, i, less) };
+  for (let i = c.rows.length - 1; i >= 0; i--) yield { ...c, rows: without(c.rows, i) };
+  if (c.columns.length > 1) for (let i = c.columns.length - 1; i >= 0; i--) yield { ...c, columns: without(c.columns, i), rows: c.rows.map((row) => without(row, i)) };
+  // A plainer type: without LowCardinality, and without Nullable where the column holds no NULL.
+  for (const [i, [name, type]] of c.columns.entries()) {
+    const plain = /^(LowCardinality|Nullable)\((.*)\)$/s.exec(type);
+    if (plain && REGISTRY.has(plain[2]!) && (plain[1] !== "Nullable" || c.rows.every((row) => row[i] !== null))) yield { ...c, columns: replaced(c.columns, i, [name, plain[2]!] as const) };
+  }
+}
+
+/**
+ * The smallest case that still fails: a smaller one is taken whenever it fails too, until none does
+ * or `budget` checks are spent. `fails` answers false for a case that is no longer a plan.
+ */
+export function shrink(start: Case, fails: (candidate: Case) => boolean, budget = 400): Case {
+  let least = start;
+  search: for (;;) {
+    for (const candidate of smaller(least)) {
+      if (budget-- <= 0) return least;
+      if (fails(candidate)) {
+        least = candidate;
+        continue search;
+      }
+    }
+    return least;
+  }
+}
+
+/** How big a case is, for a test to bound: verbs (a bind is not one), and rows. */
+export const sizeOf = (c: Case): { verbs: number; rows: number; columns: number } => ({ verbs: c.steps.filter((step) => step.verb !== "bind").length, rows: c.rows.length, columns: c.columns.length });
