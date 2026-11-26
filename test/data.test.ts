@@ -8,7 +8,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { test } from "node:test";
 import { ChdfError, t, tableRef } from "../src/index.ts";
 import { fixFor } from "../src/errors.ts";
-import { type ErrorsFile, type FixesFile, type ReductionsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
+import { type ErrorsFile, type FixesFile, type ReductionsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, opaqueProblems, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
@@ -30,7 +30,37 @@ test("§14: errors.json is the tables of §13, and a change to either side is a 
   assert.match(errorsProblems(spec, contracts, { codes: { ...errors.codes, "E-MADE-UP": name! } }).join("\n"), /E-MADE-UP is not in the tables of spec §13/);
   // The other direction: the spec moves and the file stays.
   assert.match(errorsProblems(spec.replace("| Guard limits |", "| Limits of the guard |"), contracts, errors).join("\n"), /E-BUDGET is raised when "Guard limits"/);
-  assert.match(errorsProblems(spec.replace("| `E-IR` | Invalid, oversized or unsupported plan |\n", ""), contracts, errors).join("\n"), /no row for E-IR, which the contracts list/);
+  const row = "| `E-IR` | Invalid, oversized or unsupported plan | Load a plan that this version can read: known nodes only, within the size limits. |\n";
+  assert.ok(spec.includes(row));
+  assert.match(errorsProblems(spec.replace(row, ""), contracts, errors).join("\n"), /no row for E-IR, which the contracts list/);
+});
+
+test("§14: each code's fix in errors.json is the Fix column of §13, and a change to either side is a disagreement (decision 0027)", () => {
+  const problems = (text: string, file: ErrorsFile = errors): string => errorsProblems(text, contracts, file).join("\n");
+  const withFix = (code: string, fix: string): ErrorsFile => ({ codes: { ...errors.codes, [code]: { ...errors.codes[code]!, fix } } });
+  // Every fix is in the spec word for word: alone in its row, or after its code where codes share a row.
+  for (const [code, entry] of Object.entries(errors.codes)) {
+    const written = entry.fix.replaceAll("_", "\\_");
+    assert.ok(spec.includes(`| ${written} |`) || spec.includes(`\`${code}\`: ${written}`), `the fix of ${code} is not in spec §13`);
+  }
+
+  // The file moves and the spec stays: a code alone in its row, and one that shares a row.
+  assert.match(problems(spec, withFix("E-IR", "Load another plan.")), /errors\.json: the fix of E-IR is "Load another plan\.", and spec §13 says "Load a plan that this version can read/);
+  assert.match(problems(spec, withFix("E-DUPCOL", "Rename one.")), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column its own name/);
+  // The spec moves and the file stays.
+  assert.match(problems(spec.replace("| Use one of the values the column's type lists. |", "| Use a listed value. |")), /errors\.json: the fix of E-VALUE is "Use one of the values the column's type lists\.", and spec §13 says "Use a listed value\."/);
+  assert.match(problems(spec.replace("`A-KEY-WRAPPED`: Compare the key column itself", "`A-KEY-WRAPPED`: Compare the column itself")), /the fix of A-KEY-WRAPPED is "Compare the key column itself.*", and spec §13 says "Compare the column itself/);
+  // An escape is Markdown's and not the text's: the cell reads as errors.json does.
+  assert.ok(spec.includes("leave the \\_chdf\\_ prefix") && errors.codes["E-NAME"]!.fix.includes("leave the _chdf_ prefix"));
+  assert.match(problems(spec.replace("the \\_chdf\\_ prefix", "the \\_chdf prefix")), /the fix of E-NAME is .*, and spec §13 says "Use a column the frame has, and leave the _chdf prefix/);
+
+  // Codes that share a row each have a fix of their own, under their own name.
+  assert.match(problems(spec.replace("<br>`E-DUPCOL`: Give each output column its own name: rename one, or set the join's suffix.", "")), /spec §13: no fix for E-DUPCOL/);
+  assert.match(problems(spec.replace("<br>`E-DUPCOL`: Give each", "<br>Give each")), /spec §13: in the row of E-NAME, E-DUPCOL, the fix "Give each output column .*" does not name its code/);
+  assert.match(problems(spec.replace("<br>`E-DUPCOL`: Give each", "<br>`E-TYPE`: Give each")), /spec §13: the row of E-NAME, E-DUPCOL gives a fix for E-TYPE, which is not a code of the row/);
+  assert.match(problems(spec.replace("<br>`E-DUPCOL`: Give each", "<br>`E-NAME`: Give each")), /spec §13: the row of E-NAME, E-DUPCOL gives a fix for E-NAME twice/);
+  // A row with no Fix cell at all.
+  assert.match(problems(spec.replace(" | Use the buffers that detach() returned, or run the query again. |", " |")), /errors\.json: the fix of E-DETACHED is "Use the buffers.*", and spec §13 says ""/);
 });
 
 test("§14: fixes.json is each code's fix from errors.json and nothing else, and a change to either side is a disagreement", () => {
@@ -57,8 +87,12 @@ test("§14: fixes.json is each code's fix from errors.json and nothing else, and
 test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8.1 (L12), and a change to either side is a disagreement", () => {
   assert.deepEqual(verbsProblems(spec, verbs), []);
   assert.equal(verbs.verbs.length, 22);
-  // What L12 iterates over: every verb but the extension point has a role effect.
-  assert.deepEqual(verbs.verbs.filter((row) => row.clocks === null || row.measures === null).map((row) => row.name), ["pipe(fn)"]);
+  // What L12 iterates over: every verb has a role effect, the extension point included (decision 0027).
+  assert.deepEqual(verbs.verbs.filter((row) => typeof row.clocks !== "string" || typeof row.measures !== "string" || !row.clocks || !row.measures).map((row) => row.name), []);
+  const pipe = verbs.verbs.find((row) => row.name === "pipe(fn)")!;
+  assert.deepEqual([pipe.clocks, pipe.measures], ["The effect of the verbs inside `fn`: `pipe(fn)` is `fn(frame)`.", "Same."]);
+  // No table of the spec states a staging effect until the staging pass is built.
+  assert.deepEqual(verbs.verbs.filter((row) => row.staging !== null), []);
 
   const edit = (name: string, change: object): VerbsFile => ({ ...verbs, verbs: verbs.verbs.map((row) => (row.name === name ? { ...row, ...change } : row)) });
   assert.match(verbsProblems(spec, edit("distinct", { order: "kept" })).join("\n"), /distinct is \["same","kept",""\], and spec §5.2 says \["same","none",""\]/);
@@ -66,6 +100,12 @@ test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8
   assert.match(verbsProblems(spec, { ...verbs, verbs: verbs.verbs.slice(1) }).join("\n"), /spec §5.2 lists filter, select/);
   assert.match(verbsProblems(spec, { ...verbs, propagation: verbs.propagation.slice(1) }).join("\n"), /spec §8.1 has FINAL, fn\.\*/);
   assert.match(verbsProblems(spec.replace("| `distinct` | same | none | |", "| `distinct` | same | kept | |"), verbs).join("\n"), /distinct is \["same","none",""\]/);
+  // A verb is one name in both tables, and each verb of §5.2 has a row in §8.1.
+  assert.match(verbsProblems(spec.replace("| `resample().agg()` | `eventTime`", "| `resample` | `eventTime`"), verbs).join("\n"), /spec §8\.1 has no row for resample\(\)\.agg\(\), and L12 holds for every verb/);
+  const noPipe = verbsProblems(spec.replace(/\| `pipe\(fn\)` \| The effect .*\n/, ""), verbs).join("\n");
+  assert.match(noPipe, /spec §8\.1: no row for pipe\(fn\), which spec §5\.2 lists as a verb/);
+  assert.match(verbsProblems(spec, edit("pipe(fn)", { clocks: null, measures: null })).join("\n"), /the roles of pipe\(fn\) are \[null,null\], and spec §8\.1 says \["The effect of the verbs inside/);
+  assert.match(verbsProblems(spec, edit("filter", { staging: "none" })).join("\n"), /filter has a staging effect, and no table of the spec states one yet/);
 });
 
 test("§5.3: reductions.json holds every cell of the contracts once, and none is established yet", () => {
@@ -80,6 +120,9 @@ test("§5.3: reductions.json holds every cell of the contracts once, and none is
   assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [...rest, { ...first!, kernel: "mode" }] }).join("\n"), /mode \[\] none is not a cell of the contracts/);
   assert.match(reductionsProblems(spec, contracts, { ...reductions, cells: [{ ...first!, result: "ok" }], unknown: rest }).join("\n"), /no server is named/);
   assert.match(reductionsProblems(spec.replace("`wavg`, ", ""), contracts, reductions).join("\n"), /spec §5\.3 lists the kernels/);
+  // The scopes are the contracts' five, with `roll` split by its frame (decision 0027).
+  assert.deepEqual([...new Set(reductions.unknown.map((cell) => cell.scope))], ["none", "roll.time", "roll.rows", "cum", "over"]);
+  assert.match(reductionsProblems(spec.replace("`roll.time` and `roll.rows`", "`roll`"), contracts, reductions).join("\n"), /spec §5\.3 lists the scopes none, roll, cum, over, and the contracts none, roll\.time, roll\.rows, cum, over/);
 });
 
 test("§6.1: types.json is what the contracts generate (S13, S14)", () => {
@@ -97,6 +140,11 @@ test("§6.1: types.json is what the contracts generate (S13, S14)", () => {
   const edited = structuredClone(types) as { binary: Record<string, Record<string, Record<string, string>>> };
   edited.binary["add"]!["int8"]!["uint16"] = "int16";
   assert.match(typesProblems(edited, generated).join("\n"), /binary\.add\.int8\.uint16 is "int16", and the contracts give "int32"/);
+
+  // What §6.1 says an opaque column offers is what the contracts give it (decision 0027).
+  assert.deepEqual(opaqueProblems(spec, generated), []);
+  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators as, cast, count, eq, fillNull, first, isIn, isNull, last, ne, nunique, shift, and the contracts as, cast, count, eq, fillNull, first, isIn, isNull, last, ne, notNull, nunique, shift/);
+  assert.match(opaqueProblems(spec.replace(/ Its client-side operators are those every type has:.*/, " It has no client-side operators."), generated).join("\n"), /gives an opaque column the operators \(none\), and the contracts as, cast/);
 });
 
 test("§6.1: types.json cites the run on a server that covered every cell, and a table that outgrows the run is a disagreement", () => {
@@ -131,10 +179,12 @@ test("§14: the xref gate fails when a data file and the table it mirrors disagr
     assert.equal(xref().status, 0, "the copy agrees before it is edited");
 
     const path = new URL("spec/data/verbs.json", copy);
-    writeFileSync(path, readFileSync(path, "utf8").replace('"order": "total if keys are unique"', '"order": "total"'));
+    const verbsWas = readFileSync(path, "utf8");
+    writeFileSync(path, verbsWas.replace('"order": "total if keys are unique"', '"order": "total"'));
     const failed = xref();
     assert.equal(failed.status, 1);
     assert.match(failed.output, /verbs\.json: sortBy is \["same","total","S2"\], and spec §5\.2 says \["same","total if keys are unique","S2"\]/);
+    writeFileSync(path, verbsWas);
 
     // The slice the core imports, against the file it is generated from: an edit to either fails the gate.
     const fixes = new URL("spec/data/fixes.json", copy);
@@ -151,6 +201,20 @@ test("§14: the xref gate fails when a data file and the table it mirrors disagr
     const moved = xref();
     assert.equal(moved.status, 1);
     assert.match(moved.output, /fixes\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and errors\.json gives "Rename one\."/);
+    // The same edit is a disagreement with the Fix column of §13, which errors.json transcribes (decision 0027).
+    assert.match(moved.output, /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column its own name/);
+    writeFileSync(source, sourceWas);
+    assert.equal(xref().status, 0, "the copy agrees again");
+
+    // The other direction: a fix moves in the spec, and errors.json and its slice stay.
+    const document = new URL("spec/spec.md", copy);
+    const documentWas = readFileSync(document, "utf8");
+    assert.ok(documentWas.includes(`\`E-DUPCOL\`: ${stale}`));
+    writeFileSync(document, documentWas.replace(`\`E-DUPCOL\`: ${stale}`, "`E-DUPCOL`: Rename one."));
+    const respecified = xref();
+    assert.equal(respecified.status, 1);
+    assert.match(respecified.output, /errors\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and spec §13 says "Rename one\."/);
+    assert.match(respecified.output, /xref: 1 problem\(s\)/);
   } finally {
     rmSync(copy, { recursive: true, force: true });
   }

@@ -178,8 +178,8 @@
       "schema": "whatever `fn` returns",
       "order": "—",
       "notes": "The extension point (§5.6).",
-      "clocks": null,
-      "measures": null,
+      "clocks": "The effect of the verbs inside `fn`: `pipe(fn)` is `fn(frame)`.",
+      "measures": "Same.",
       "staging": null
     },
     {

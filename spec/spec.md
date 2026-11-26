@@ -384,7 +384,7 @@ const tb = await bars.head(20); // compiles LIMIT 21 to detect truncation
 
 ### 5.2 Verbs and terminals
 
-Each verb is specified by four things: output schema, effect on row order, effect on roles (§8), and effect on SQL staging (§10).
+Each verb is specified by four things: output schema, effect on row order, effect on roles (§8), and effect on SQL staging (§10). No table states the staging effect yet: `verbs.json` leaves it empty for every verb until the staging pass is built.
 
 | Verb | Schema | Order | Notes |
 | :-- | :-- | :-- | :-- |
@@ -426,7 +426,7 @@ Each verb is specified by four things: output schema, effect on row order, effec
 A reduction is a kernel, optional combinators and an optional scope.
 - **Kernels:** `count`, `sum`, `mean`, `min`, `max`, `nunique`, `std`, `var`, `cov`, `corr`, `quantile`, `wavg`, `first`, `last`, `ewm`.
 - **Combinators:** `.where(pred)`, `.distinct()`.
-- **Scopes:** none (inside `agg`), `.roll(...)`, `.cum(...)`, `.over(...)`.
+- **Scopes:** `none` (no scope, inside `.agg(...)`), `roll.time` and `roll.rows` (`.roll(...)` over elapsed time or over a count of rows), `cum` (`.cum(...)`), `over` (`.over(...)`).
 
 A time window runs over one time column, `on`, which defaults to the event-time role. Its length is elapsed time in fixed units, up to weeks. Months, quarters and years are not window lengths, because a `RANGE` frame cannot express them. Calendar-shaped windows come from a pack with a calendar table.
 
@@ -499,7 +499,7 @@ Anything iterative MUST return its diagnostics. A root solver returns `{ value, 
 
 The client models a closed subset: `Bool`; `Int8`–`Int256` and `UInt8`–`UInt256`; `Float32`/`Float64`; `Decimal(P, S)`; `String`/`FixedString`; `Date`/`Date32`; `DateTime(tz)`/`DateTime64(p, tz)` at any precision from 0 to 9; `Enum8`/`Enum16`; `UUID`; `IPv4`/`IPv6`; and the wrappers `Nullable`, `LowCardinality` (over any type the server allows, not only strings), `Array` and `Map`. A `Tuple` is parsed and transported and has no client-side operators.
 
-Every other type is `Opaque(typeString)`. An opaque column can be selected, passed to `fn.*` and transported as text (§9.3). It has no client-side operators.
+Every other type is `Opaque(typeString)`. An opaque column can be selected, passed to `fn.*` and transported as text (§9.3). Its client-side operators are those every type has: `eq`, `ne`, `isIn`, `isNull`, `notNull`, `fillNull`, `cast`, `as` and `shift`, and the reductions `count`, `nunique`, `first` and `last`.
 
 A server type never carries observed values. The static type of a string column may carry suggestions (`TStr<Hint>`), which complete in an editor and constrain nothing (§4.2).
 
@@ -602,13 +602,14 @@ Roles describe what a column *means*: which clock it is, what kind of quantity i
 | `filter`, `select`, `sortBy`, `limit`, `last`, `distinct`, `nanToNull` | Kept for columns that remain. | Kept. |
 | `drop`, `rename` | Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role and reports it. | Same. |
 | `assign` | Kept. A new column has no role unless declared. Replacing a role column drops the role. | `additive ± additive` stays additive. A ratio is recognised only where a `ratio` measure is annotated with its numerator and denominator columns. |
-| `resample` | `eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if there is none.** | `sum` of additive stays additive. A snapshot admits `first`, `last` and `mean` but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately. |
+| `resample().agg()` | `eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if there is none.** | `sum` of additive stays additive. A snapshot admits `first`, `last` and `mean` but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately. |
 | `groupBy().agg()`, `agg` | Dropped unless aggregated explicitly. | As above. |
 | `distinctValues`, `valueCounts` | Dropped. | `value` keeps a dimension role; `count` has none. |
 | `join` | The left side's. With `knownAt` on both sides the output is the row-wise maximum. | Each side's. |
 | `asofJoin` | The left side's `eventTime`; `knownAt` as for `join`. | Each side's. |
 | `latestBy`, `FINAL` | Kept only if preceded by a filter $\text{knownAt} \le \text{asOf}$. Otherwise `knownAt` is marked `collapsed`. | Kept. |
 | `union` | Kept where both inputs agree. | Kept where both agree. |
+| `pipe(fn)` | The effect of the verbs inside `fn`: `pipe(fn)` is `fn(frame)`. | Same. |
 | `fn.*`, `sql` | Dropped for their outputs. | Dropped. |
 | `withRoles` | The roles it names replace any earlier ones from this point on, and count as annotated. | Same. |
 | `expect`, `cached`, `bind`, `untyped`, `typed` | Unchanged. | Unchanged. |
@@ -925,34 +926,34 @@ Requirements:
 
 **Errors** carry a code, the verb's position in the chain, the offending expression rendered as text, and a suggestion where one exists.
 
-| Code | Raised when |
-| :-- | :-- |
-| `E-NAME`, `E-DUPCOL` | Unknown column, or a user-written name with the reserved prefix (§10); duplicate column |
-| `E-TYPE`, `E-COMBO`, `E-ORDER`, `E-ROLE` | Typing (including S23 non-integer JS number literals at plan compile), reduction validity, missing order, role misuse |
-| `E-LAW` | A stated law is not proved and may not be checked or assumed, or a run-time check found it broken |
-| `E-VALUE` | A literal or a bound parameter outside a closed domain (S25) |
-| `E-CAPABILITY`, `E-UNSUPPORTED-LOCAL` | Server or local engine lacks a feature |
-| `E-UNBOUND`, `E-PARAM` | A required parameter with no value at execution; a parameter used inconsistently, an optional parameter where nothing can be omitted, or a binding for a name the plan does not use (S26) |
-| `E-OFFLINE`, `E-UNOPENED` | A terminal on a frame with no connection (§4.1); any use of a name-only table before `open()` |
-| `E-BUDGET`, `E-CATALOG-SIZE` | Guard limits |
-| `E-SERVER` | Server exception, mapped to a plan node |
-| `E-STREAM-TRUNCATED`, `E-CODEC-LOSSY` | Transport truncation; `toFloat64Array` precision loss above $2^{53}$ without opt-in |
-| `E-DETACHED` | Use of a table whose buffers were handed away |
-| `E-IR` | Invalid, oversized or unsupported plan |
-| `E-INTERNAL` | The kernel rejected a pass's output: a compiler defect |
+| Code | Raised when | Fix |
+| :-- | :-- | :-- |
+| `E-NAME`, `E-DUPCOL` | Unknown column, or a user-written name with the reserved prefix (§10); duplicate column | `E-NAME`: Use a column the frame has, and leave the \_chdf\_ prefix to the compiler.<br>`E-DUPCOL`: Give each output column its own name: rename one, or set the join's suffix. |
+| `E-TYPE`, `E-COMBO`, `E-ORDER`, `E-ROLE` | Typing (including S23 non-integer JS number literals at plan compile), reduction validity, missing order, role misuse | `E-TYPE`: Pass a value the type can hold exactly, or cast one side so that the types agree.<br>`E-COMBO`: Put a reduction where a reduction is expected and a row expression elsewhere; inside a row expression a reduction needs a scope.<br>`E-ORDER`: Give the operation an order that is total within its partition: an orderBy that ends in a unique key, or annotated eventTime and tieBreakSeq roles.<br>`E-ROLE`: Aggregate the column as its measure allows: sum an additive, take first, last or mean of a snapshot, and aggregate a ratio's numerator and denominator separately. |
+| `E-LAW` | A stated law is not proved and may not be checked or assumed, or a run-time check found it broken | Supply the evidence that proves the law, or say in expect() that it is to be checked or assumed. |
+| `E-VALUE` | A literal or a bound parameter outside a closed domain (S25) | Use one of the values the column's type lists. |
+| `E-CAPABILITY`, `E-UNSUPPORTED-LOCAL` | Server or local engine lacks a feature | `E-CAPABILITY`: Use a server or an engine that has the feature, or a form of the query that does not need it.<br>`E-UNSUPPORTED-LOCAL`: Run it on the server: local execution covers filter, select, sortBy, head and a simple groupBy().agg() only. |
+| `E-UNBOUND`, `E-PARAM` | A required parameter with no value at execution; a parameter used inconsistently, an optional parameter where nothing can be omitted, or a binding for a name the plan does not use (S26) | `E-UNBOUND`: Bind every required parameter with bind() before the terminal.<br>`E-PARAM`: Use a parameter one way throughout, keep an optional one inside a filter criterion, and bind only names the plan uses. |
+| `E-OFFLINE`, `E-UNOPENED` | A terminal on a frame with no connection (§4.1); any use of a name-only table before `open()` | `E-OFFLINE`: Attach the frame to a connection, or compile it with sql() and run the result with any ClickHouse client.<br>`E-UNOPENED`: Await open() on the table first, or put it in the connection's eager scope. |
+| `E-BUDGET`, `E-CATALOG-SIZE` | Guard limits | `E-BUDGET`: Filter on the leading sorting-key columns, or raise the budget for this query.<br>`E-CATALOG-SIZE`: Narrow the eager scope to the tables in use, or load a chdf pull snapshot. |
+| `E-SERVER` | Server exception, mapped to a plan node | Read the server's message and the verb it is mapped to; the query id finds the run in the server's query log. |
+| `E-STREAM-TRUNCATED`, `E-CODEC-LOSSY` | Transport truncation; `toFloat64Array` precision loss above $2^{53}$ without opt-in | `E-STREAM-TRUNCATED`: Run the query again: the response ended early, and a partial result is never returned as a whole one.<br>`E-CODEC-LOSSY`: Read the column in its exact form, or pass allowPrecisionLoss to accept rounding above 2^53. |
+| `E-DETACHED` | Use of a table whose buffers were handed away | Use the buffers that detach() returned, or run the query again. |
+| `E-IR` | Invalid, oversized or unsupported plan | Load a plan that this version can read: known nodes only, within the size limits. |
+| `E-INTERNAL` | The kernel rejected a pass's output: a compiler defect | Report it with the plan from toIR(): this is a defect in chdf, not in the chain. |
 
 Advisories use `A-` codes and never throw.
 
-| Code | Raised when |
-| :-- | :-- |
-| `A-KEY-FILTER`, `A-KEY-WRAPPED` | No filter on the leading sorting-key columns; a key column wrapped in a non-monotonic function |
-| `A-WIDE-STRING`, `A-EXACT-LARGE` | An unbounded string scan; an exact distinct or quantile over a large estimate |
-| `A-RIGHT-UNFILTERED`, `A-FINAL-LARGE` | An unfiltered right join input; `FINAL` on a large table |
-| `A-FANOUT` | A join whose right side has no uniqueness evidence (S7, §8.4) |
-| `A-INT-WRAP` | 64-bit arithmetic or an integer sum that can wrap (S14) |
-| `A-NONUNIQUE-ORDER` | A row pick made deterministic by a fallback tie-break (S10) |
-| `A-ASSUMED-LAG` | A causal result that rests on an assumed publication lag (§8.2) |
-| `A-VALUE-OUTSIDE` | A literal outside a declared list, or outside an observed list that was complete (S25) |
+| Code | Raised when | Fix |
+| :-- | :-- | :-- |
+| `A-KEY-FILTER`, `A-KEY-WRAPPED` | No filter on the leading sorting-key columns; a key column wrapped in a non-monotonic function | `A-KEY-FILTER`: Filter on the leading sorting-key columns, so the server can skip data.<br>`A-KEY-WRAPPED`: Compare the key column itself with a range, not a function of it. |
+| `A-WIDE-STRING`, `A-EXACT-LARGE` | An unbounded string scan; an exact distinct or quantile over a large estimate | `A-WIDE-STRING`: Bound the scan with a filter on a key column.<br>`A-EXACT-LARGE`: Set approx if an approximate answer will do, or filter first. |
+| `A-RIGHT-UNFILTERED`, `A-FINAL-LARGE` | An unfiltered right join input; `FINAL` on a large table | `A-RIGHT-UNFILTERED`: Filter the right input before the join.<br>`A-FINAL-LARGE`: Filter on the sorting key first, so FINAL reads less. |
+| `A-FANOUT` | A join whose right side has no uniqueness evidence (S7, §8.4) | State the join's cardinality with expect, or give the right side's keys uniqueness evidence. |
+| `A-INT-WRAP` | 64-bit arithmetic or an integer sum that can wrap (S14) | Call widen() on an operand to promote it before the arithmetic. |
+| `A-NONUNIQUE-ORDER` | A row pick made deterministic by a fallback tie-break (S10) | Declare a tieBreakSeq or uniqueOrder role, or end the order in a unique column. |
+| `A-ASSUMED-LAG` | A causal result that rests on an assumed publication lag (§8.2) | Annotate a knownAt column in place of the assumed lag, or accept the assumption as listed. |
+| `A-VALUE-OUTSIDE` | A literal outside a declared list, or outside an observed list that was complete (S25) | Check the value against the column's list, or refresh the list if the data has changed. |
 
 **`Table.meta`:** `queryId`, `planHash`, `complete`, `incomplete`, `order`, `approximate`, `asOf`, `cache` (which tier answered), `schemaDrift`, `ledger`, `advice`, `cancelled`, and `stats` when the server provided them. Rows and bytes read are optional because a browser cannot always obtain them.
 

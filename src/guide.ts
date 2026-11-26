@@ -43,7 +43,7 @@ function render(): string {
     "",
     "## Roles",
     "What each verb, and each of the other operations below them, does to the roles of its input (L12).",
-    ...grouped([...verbs.verbs, ...verbs.propagation].filter((row) => row.clocks !== null).map((row) => [row.name, `clocks: ${row.clocks} Measures: ${row.measures}`])),
+    ...grouped([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, `clocks: ${row.clocks} Measures: ${row.measures}`])),
     "",
     "## Expressions",
     `Types: ${types.types.join(" ")}.`,

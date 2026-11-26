@@ -1,7 +1,7 @@
 // The normative data files of spec §14, under spec/data/, and what each must
 // agree with. The cross-reference gate (tools/xref.ts) runs every check here.
 //
-//   errors.json      transcribed from spec §13: each code, when it is raised, its fix
+//   errors.json      transcribed from spec §13: each code, when it is raised, its fix (decision 0027)
 //   verbs.json       transcribed from spec §5.2 and §8.1: one row per verb
 //   reductions.json  the cells of spec §5.3, generated from the contracts; none established yet
 //   types.json       the operator and promotion table of spec §6.1, generated from the contracts,
@@ -50,8 +50,8 @@ export function rows(spec: string, number: string): string[][] {
 
 /** The names a cell lists in backticks. */
 const named = (cell: string): string[] => all(cell, /`([^`]+)`/g);
-/** `groupBy().agg()` and `resample` are the rows of one verb in two tables: the name up to its first call. */
-const stem = (name: string): string => name.replace(/\(.*$/, "");
+/** A cell of prose as the text it renders: a backslash before punctuation is Markdown's escape. */
+const plain = (cell: string): string => cell.replace(/\\([!-/:-@[-`{-~])/g, "$1");
 const union = (contracts: string, name: string): string => new RegExp(`export type ${name} =([\\s\\S]*?);\\n`).exec(contracts)?.[1] ?? "";
 
 // ---- errors.json (§13) ------------------------------------------------------
@@ -60,11 +60,33 @@ export interface ErrorsFile {
   readonly codes: Readonly<Record<string, { readonly when: string; readonly fix: string }>>;
 }
 
-/** Each code is a code of the contracts and of §13, in that order, with the row's text and a fix. */
+/**
+ * The Fix cell of a row of §13, by code. A row of one code holds its fix. A row
+ * of several shares the "Raised when" and gives each code its own fix, one to a
+ * line of the cell, as "`E-NAME`: its fix<br>`E-DUPCOL`: its fix".
+ */
+function fixesOf(codes: readonly string[], cell: string, problems: string[]): Map<string, string> {
+  const fixes = new Map<string, string>();
+  if (codes.length === 1) return fixes.set(codes[0]!, plain(cell));
+  for (const part of cell.split("<br>")) {
+    const [, code, fix] = /^`([^`]+)`: (.*)$/.exec(part.trim()) ?? [];
+    if (code === undefined || fix === undefined) problems.push(`spec §13: in the row of ${codes.join(", ")}, the fix ${JSON.stringify(part.trim())} does not name its code`);
+    else if (!codes.includes(code) || fixes.has(code)) problems.push(`spec §13: the row of ${codes.join(", ")} gives a fix for ${code}${fixes.has(code) ? " twice" : ", which is not a code of the row"}`);
+    else fixes.set(code, plain(fix));
+  }
+  return fixes;
+}
+
+/** Each code is a code of the contracts and of §13, in that order, with the row's text and the row's fix for it. */
 export function errorsProblems(spec: string, contracts: string, file: ErrorsFile): string[] {
   const problems: string[] = [];
   const table = new Map<string, string>();
-  for (const [codes = "", when = ""] of rows(spec, "13")) for (const code of named(codes)) table.set(code, when);
+  const fixes = new Map<string, string>();
+  for (const [cell = "", when = "", fix = ""] of rows(spec, "13")) {
+    const codes = named(cell);
+    for (const code of codes) table.set(code, when);
+    for (const [code, text] of fixesOf(codes, fix, problems)) fixes.set(code, text);
+  }
   const inContracts = [...all(union(contracts, "ErrorCode"), /"(E-[A-Z-]+)"/g), ...all(union(contracts, "AdvisoryCode"), /"(A-[A-Z-]+)"/g)];
   const inFile = Object.keys(file.codes);
   for (const code of table.keys()) if (!(code in file.codes)) problems.push(`errors.json: no entry for ${code}, which spec §13 lists`);
@@ -74,6 +96,8 @@ export function errorsProblems(spec: string, contracts: string, file: ErrorsFile
     else if (entry.when !== table.get(code)) problems.push(`errors.json: ${code} is raised when ${JSON.stringify(entry.when)}, and spec §13 says ${JSON.stringify(table.get(code))}`);
     if (!inContracts.includes(code)) problems.push(`errors.json: ${code} is not a code in the contracts`);
     if (typeof entry.fix !== "string" || !/\S.*\.$/.test(entry.fix)) problems.push(`errors.json: ${code} needs a fix, as a sentence`);
+    if (table.has(code) && !fixes.has(code)) problems.push(`spec §13: no fix for ${code}`);
+    else if (fixes.has(code) && entry.fix !== fixes.get(code)) problems.push(`errors.json: the fix of ${code} is ${JSON.stringify(entry.fix)}, and spec §13 says ${JSON.stringify(fixes.get(code))}`);
   }
   if (!problems.length && !same(inFile, [...table.keys()])) problems.push("errors.json: the codes are not in the order of spec §13");
   return problems;
@@ -105,10 +129,10 @@ export interface VerbRow {
   readonly schema: string;
   readonly order: string;
   readonly notes: string;
-  /** Null where §8.1 has no row for the verb. */
-  readonly clocks: string | null;
-  readonly measures: string | null;
-  /** Null until the staging pass states it (§10). */
+  /** The row of §8.1 that names the verb. Every verb has one (decision 0027). */
+  readonly clocks: string;
+  readonly measures: string;
+  /** Null on every row until the staging pass is built and states it (§10, decision 0027). */
   readonly staging: string | null;
 }
 
@@ -124,7 +148,7 @@ export function verbsProblems(spec: string, file: VerbsFile): string[] {
   const verbs = new Map<string, readonly string[]>();
   for (const [names = "", schema = "", order = "", notes = ""] of rows(spec, "5.2")) for (const name of named(names)) verbs.set(name, [schema, order, notes]);
   const roles = new Map<string, readonly string[]>();
-  for (const [names = "", clocks = "", measures = ""] of rows(spec, "8.1")) for (const name of named(names)) roles.set(stem(name), [clocks, measures]);
+  for (const [names = "", clocks = "", measures = ""] of rows(spec, "8.1")) for (const name of named(names)) roles.set(name, [clocks, measures]);
 
   if (!same(file.verbs.map((row) => row.name), [...verbs.keys()])) {
     problems.push(`verbs.json: the verbs are ${file.verbs.map((row) => row.name).join(", ")}, and spec §5.2 lists ${[...verbs.keys()].join(", ")}`);
@@ -132,11 +156,13 @@ export function verbsProblems(spec: string, file: VerbsFile): string[] {
   for (const row of file.verbs) {
     const cells = verbs.get(row.name);
     if (cells && !same([row.schema, row.order, row.notes], cells)) problems.push(`verbs.json: ${row.name} is ${JSON.stringify([row.schema, row.order, row.notes])}, and spec §5.2 says ${JSON.stringify(cells)}`);
-    const effect = roles.get(stem(row.name)) ?? [null, null];
-    if (!same([row.clocks, row.measures], effect)) problems.push(`verbs.json: the roles of ${row.name} are ${JSON.stringify([row.clocks, row.measures])}, and spec §8.1 says ${JSON.stringify(effect)}`);
+    const effect = roles.get(row.name);
+    if (!effect) problems.push(`verbs.json: spec §8.1 has no row for ${row.name}, and L12 holds for every verb`);
+    else if (!same([row.clocks, row.measures], effect)) problems.push(`verbs.json: the roles of ${row.name} are ${JSON.stringify([row.clocks, row.measures])}, and spec §8.1 says ${JSON.stringify(effect)}`);
+    if (row.staging !== null) problems.push(`verbs.json: ${row.name} has a staging effect, and no table of the spec states one yet (decision 0027)`);
   }
-  const stems = new Set([...verbs.keys()].map(stem));
-  const others = [...roles].filter(([name]) => !stems.has(name));
+  for (const name of verbs.keys()) if (!roles.has(name)) problems.push(`spec §8.1: no row for ${name}, which spec §5.2 lists as a verb`);
+  const others = [...roles].filter(([name]) => !verbs.has(name));
   if (!same(file.propagation.map((row) => row.name), others.map(([name]) => name))) {
     problems.push(`verbs.json: propagation lists ${file.propagation.map((row) => row.name).join(", ")}, and spec §8.1 has ${others.map(([name]) => name).join(", ")} besides the verbs`);
   }
@@ -179,13 +205,14 @@ export function reductionsProblems(spec: string, contracts: string, file: Reduct
   const problems: string[] = [];
   const expected = reductionCells(contracts);
   const text = section(spec, "5.3");
+  // A name that starts with a dot is a method, and one that does not is the name itself.
   const list = (label: string, method: boolean): string[] =>
     named(text.find((line) => line.startsWith(`- **${label}:**`)) ?? "").filter((name) => name.startsWith(".") === method).map((name) => name.replace(/^\./, "").replace(/\(.*$/, ""));
   const axes: [string, string[], string[]][] = [
     ["kernels", list("Kernels", false), [...new Set(expected.map((cell) => cell.kernel))]],
     ["combinators", list("Combinators", true), [...new Set(expected.flatMap((cell) => cell.combinators))]],
-    // The spec's scopes are methods, and "none" is the absence of one. The contracts split `roll` by its frame.
-    ["scopes", list("Scopes", true), [...new Set(expected.map((cell) => cell.scope.replace(/\..*$/, "")))].filter((scope) => scope !== "none")],
+    // The scopes are the contracts' names for them, `none` and both frames of `roll` among them (decision 0027).
+    ["scopes", list("Scopes", false), [...new Set(expected.map((cell) => cell.scope))]],
   ];
   for (const [axis, inSpec, inContracts] of axes) {
     if (!same(inSpec, inContracts)) problems.push(`reductions: spec §5.3 lists the ${axis} ${inSpec.join(", ")}, and the contracts ${inContracts.join(", ")}`);
@@ -360,6 +387,15 @@ export function typesProblems(whole: unknown, generated: TypesFile): string[] {
   return [`types.json: ${where(file, generated, "")}. It is generated: node tools/data.ts --write`];
 }
 
+/** The operators §6.1 says an opaque column has are the ones the contracts give it (decision 0027). */
+export function opaqueProblems(spec: string, table: TypesFile): string[] {
+  const opening = "Its client-side operators are";
+  const line = section(spec, "6.1").find((text) => text.startsWith("Every other type is `Opaque(typeString)`")) ?? "";
+  const inSpec = line.includes(opening) ? named(line.slice(line.indexOf(opening))).sort() : [];
+  const inContracts = [...(table.operators.row["opaque"] ?? [])].sort();
+  return same(inSpec, inContracts) ? [] : [`types: spec §6.1 gives an opaque column the operators ${inSpec.join(", ") || "(none)"}, and the contracts ${inContracts.join(", ")}`];
+}
+
 // ---- rules.json (LAWS.md) ---------------------------------------------------
 
 export interface RulesFile {
@@ -401,11 +437,13 @@ export function dataProblems(): string[] {
   const spec = read("spec/spec.md");
   const contracts = read("spec/contracts.ts");
   const file = (name: string): unknown => JSON.parse(read(`spec/data/${name}`));
+  const types = typesTable();
   return [
     ...errorsProblems(spec, contracts, file("errors.json") as ErrorsFile),
     ...verbsProblems(spec, file("verbs.json") as VerbsFile),
     ...reductionsProblems(spec, contracts, file("reductions.json") as ReductionsFile),
-    ...typesProblems(file("types.json"), typesTable()),
+    ...typesProblems(file("types.json"), types),
+    ...opaqueProblems(spec, types),
     ...rulesProblems(file("rules.json"), rulesTable(read("LAWS.md"))),
     ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
   ];
