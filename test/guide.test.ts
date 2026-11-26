@@ -48,10 +48,9 @@ test("§3.2: guide() names every verb of verbs.json, with its schema, order and 
   }
   const roles = under("Roles");
   for (const row of [...verbs, ...propagation]) {
-    if (row.clocks === null) continue; // pipe(fn): §8.1 has no row for it
     const line = roles.find((l) => l.slice(0, l.indexOf(": ")).split(", ").includes(row.name));
     assert.ok(line, `no role effect for ${row.name}`);
-    assert.ok(line.includes(row.clocks) && line.includes(row.measures!), line);
+    assert.ok(line.includes(row.clocks) && line.includes(row.measures), line);
   }
 });
 
