@@ -1,0 +1,10 @@
+Float32 on :58123: 49983 values
+server 26.8.47.5
+
+== form canonical: 0 of 49983 did not arrive as sent (0 refused)
+
+== form p17: 0 of 49983 did not arrive as sent (0 refused)
+
+== form plain: 0 of 49983 did not arrive as sent (0 refused)
+
+== form exact: 0 of 49983 did not arrive as sent (0 refused)

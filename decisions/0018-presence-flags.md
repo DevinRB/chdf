@@ -48,3 +48,40 @@ A test pins it: `test/engine.test.ts`, "S26 [fixture]: the server folds a presen
 - A view called with no arguments fails with error 51, not 456. A client that maps server errors to chdf codes should not expect 456 alone.
 - The presence-flag lowering is still `notYet` in `src/sql.ts`. When it is built, the pin already describes what it may rely on.
 - What would reopen it: the nightly pin failing on a new release; a Cloud endpoint that behaves differently; a wish to emit any other spelling of the flag.
+
+## Re-measured on 26.8
+
+2026-11-26 · the verdict does not change · decision 0020 moved the baseline to 26.8; index in decision 0021
+
+Everything above this heading is as it was written, on 26.3.71.3 and 26.11.2.4. 26.3 is now below the baseline. `experiments/E8/run.mjs` was run again, unchanged, on 26.8.47.5, 26.11.2.4 and the embedded 26.11.1.1, with `handlers.xml` installed on both servers: 218 comparisons, 24 target runs and 35 rejection checks, in `experiments/E8/results/`; the first run is in `experiments/E8/results/26.3/`.
+
+**What did not change: everything.** 26.8 gives what 26.3 gave in every cell of the summary, the seal targets and the rejections.
+
+| | 26.8.47.5 | 26.11.2.4 (this run) | 26.3.71.3 (as recorded above) |
+| :-- | :-- | :-- | :-- |
+| `({flag:UInt8} = 0 OR sym = {sym:String})`, set: rows read, marks | 32 768, 4 | 32 768, 4 | 32 768, 4 |
+| The specialised `sym = {sym:String}` | 32 768, 4 | 32 768, 4 | 32 768, 4 |
+| The same form, omitted, against no criterion | 8 000 000 = 8 000 000 | 1 = 1 | 8 000 000 = 8 000 000 |
+| Both spec forms, analyzer default / off / on | fold / fold / fold | fold; the analyzer cannot be turned off | fold / fold / fold |
+| Through a parameterized view; through a predefined handler (defaults) | folds; folds | folds; folds | folds; folds |
+| Two flags on two key columns, four combinations; a list parameter | fold | fold | fold |
+| `if({flag} = 1, <criterion>, true)`, analyzer off | **980 marks, not 4** | folds; no such mode | **980 marks, not 4** |
+| Control: `materialize({flag}) = 0 OR <criterion>`, set | 980 marks, not 4 | 980 marks, not 4 | 980 marks, not 4 |
+| Unset substitution: direct, handler, view with some arguments | error 456 | error 456 | error 456 |
+| … a view with no arguments | error 51 | error 51 | error 51 |
+| … flag 0 and the value sent as an empty string | accepted | accepted | accepted |
+
+- **The analyzer on the baseline.** On 26.8 `enable_analyzer` is an ordinary setting, default 1, not obsolete, so "analyzer off" is a mode of the baseline as it was of 26.3. The one spelling that did not fold on 26.3 with the analyzer off does not fold on 26.8 with the analyzer off either. Moving the baseline did not retire that caveat; it would take a baseline on which the setting is obsolete, as it is on 26.11.
+- **Views and handlers with the analyzer off.** `run.mjs` runs the seal targets under defaults only. By hand on 26.8.47.5, with `enable_analyzer = 0` and `= 1`: through a view the `and` form read 32 768 rows and 4 marks set and 8 000 000 and 980 omitted, and the `or` form 32 768 and 4 set and 0 and 0 omitted, each equal to its specialised query; through the handler the `and` form read 32 768 and 4 set and 8 000 000 and 980 omitted, and the query log showed the setting had been applied. The `or` form was not installed as a handler. These rows are in the README, not in `results.json`.
+- **The pin.** `test/engine.test.ts`, "S26 [fixture]: …", passes over HTTP on 26.8.47.5 under the default profile, as all 19 engine tests do. Its text was changed in the pull request that moved the baseline, not here.
+
+**The decision's table, for 26.8.** §10 pass 3, §12.2 and the §15 row now name 26.8 and 26.11: "on 26.8 with the analyzer on and off and on 26.11 where it cannot be turned off", and "`if(flag = 1, criterion, true)` does not fold on 26.8 with the analyzer off". No other word changed. **[OPEN O-23]** stays where it was.
+
+**Proposed for the owner (O-23), restated for 26.8. Still proposals.**
+
+1. *Close O-23 as "yes" for `handlers`, `views` and `direct`.* The evidence is now on the baseline that applies and on the newest release, with the analyzer on and off on the baseline for all three targets.
+2. *Keep it open for `endpoints`.* Unchanged: no ClickHouse Cloud service was available for either run.
+3. *The lowering emits exactly the two forms of §10 and no other spelling.* Unchanged, and for the same measured reason on the new baseline: seven of eight spellings beside an `and` fold everywhere, and `if({flag} = 1, <criterion>, true)` reads 980 marks against 4 on 26.8 with the analyzer off.
+4. *The `and` form is the one that depends on folding.* Unchanged: on 26.8 the `or` form narrows even with `materialize()` around the flag, and the `and` form does not.
+
+**What would reopen it** is as written: the nightly pin, which now runs on 26.8 and the newest release, failing; a Cloud endpoint that behaves differently; a wish to emit another spelling.

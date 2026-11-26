@@ -41,3 +41,32 @@ So there is no wire-only fix: the SQL has to stop asking the server to read a fl
 - The core grew by about 0.2 kB gzip.
 - Issue #75 has the same shape: the server reads `-0.500` as a `DateTime64` half a second after the epoch, and `wireParams` refuses that second. Sending the tick count as an integer and building the instant in SQL (`fromUnixTimestamp64Milli({p:Int64}, 'UTC')` and its siblings) would remove the refusal the way this removes the float parser. It is not done here.
 - What would reopen this: a baseline whose float parser is exact (26.11's is, on everything measured) makes the text slot correct again, and it is easier to read. The engine test above is the check either way.
+
+## Re-measured on 26.8
+
+2026-11-26 · **the reason for this decision does not hold on the baseline that now applies: 26.8 reads float text exactly. Decision 0023, taken the same day, supersedes this one for that reason** · decision 0020 moved the baseline to 26.8; index in decision 0021
+
+Everything above this heading is as it was written, when the baseline was 26.3.71.3. 26.3 is now below the baseline. `experiments/float-parameters/text.mjs` and `where.mjs` were run again, unchanged, on 26.8.47.5 (`clickhouse/clickhouse-server:26.8`), with the same seeds and so the same values.
+
+| What was sent as `{p:Float64}` / `{p:Float32}` | 26.8.47.5 | 26.11.2.4 | 26.3.71.3 (as recorded above) |
+| :-- | --: | --: | --: |
+| 75 127 `Float64` values (boundaries, powers, short decimals, 60 000 random bit patterns), shortest round-trip text | 0 wrong | 0 | 22 235 wrong |
+| The same in 17 significant digits / with no exponent / as the exact decimal expansion | 0 / 0 / 0 | 0 / 0 / 0 | 21 219 / 2 933 / 4 120 |
+| 49 983 `Float32` values, shortest text / 17 digits / no exponent / exact | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | 12 457 / 14 456 / 33 / 0 |
+| 180 000 `Float64` values in nine classes (`where.mjs`), shortest text | 0 | 0 | 16 631, all in the three classes that include values written with an exponent |
+| 75 127 `Float64` values, four spellings, `precise_float_parsing = 0` in the URL | 0 | not run | not run |
+| Refused | none | none | none |
+
+`node text.mjs 58123 Float64 40000` (49 995 values) was 0 wrong in all four spellings as well. `precise_float_parsing` defaults to 1 on 26.8 and 26.11 (`system.settings`) and to 0 on 26.3 (decision 0020), but a parameter was exact on 26.8 with it at 0 too, and on 26.3 setting it to 1 changed nothing, so the default is not the whole explanation. Three values by hand (`5e-324`, `9.283e-67`, `1e126`): exact as a list parameter at 1 and at 0; `toFloat64('9.283e-67')` exact at 1 and one unit in the last place low at 0.
+
+**What changed.** "So there is no wire-only fix" was true of 26.3. On 26.8 and 26.11 the text slot is exact for everything measured, so the Context of this decision describes a server chdf no longer supports. The last line of the Consequences said what would reopen it: "a baseline whose float parser is exact". That is now the case.
+
+**What was done about it, elsewhere.** While this survey was being re-run, the owner chose: decision 0023 supersedes this one and floats travel as text again, in a slot of their own type. This section decides nothing; it is the measurement 0023 points to as "beside decision 0014". What it adds to 0023's evidence:
+
+- the full survey on 26.8.47.5, with the values the 26.3 files hold: about 125 000 values in four spellings, none wrong, none refused;
+- that a parameter is exact on 26.8 with `precise_float_parsing = 0` as well, so a profile that turns the setting off does not bring the 26.3 behaviour back for a parameter. `toFloat64(String)` is another matter (one value of three was one unit off at 0), and chdf does not lower a float through it;
+- `test/engine.test.ts`, "L8 [fixture]: every float arrives as itself, bit for bit, alone and in a list (decisions/0023)", run by hand over HTTP on 26.8.47.5 after decision 0023 merged: it passes under the default profile and with `precise_float_parsing = 0` as the session's setting (19 of 19 engine tests each time). The same test with the byte lowering of this decision, before 0023 merged, also passed there.
+
+**What the choice costs and buys**, as measured here, for whoever reopens it. The text slot rests on the server reading float text exactly: measured on 26.8.47.5 and 26.11.2.4, false on 26.3, not measured between 26.8 and 26.11 or on Cloud; the engine test is the guard. The byte form does not depend on the server's float parser at all, at the price of a `String` slot, hex in the query log and about 0.2 kB gzip; it is the known way back.
+
+Not re-run on 26.8: `exact.mjs`, `bits.mjs`, `lists.mjs`, `reinterpret.mjs`, `hex.mjs`. Not measured: releases between 26.3 and 26.8, so which one began to read float text exactly is not known.

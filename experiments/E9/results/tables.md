@@ -2,11 +2,11 @@
 
 |  | Version | One run of the subplan: rows read | `enable_materialized_cte` | `enable_scalar_subquery_optimization` | `enable_analyzer` |
 | :-- | :-- | --: | :-- | :-- | :-- |
-| baseline | 26.3.71.3 | 8 000 000 | default 0, Experimental | default 1, Production | default 1, Production |
+| baseline | 26.8.47.5 | 8 000 000 | default 0, Experimental | default 1, Production | default 1, Production |
 | newest | 26.11.2.4 | 8 000 000 | default 0, Experimental | default 1, Production | default 1, Obsolete, obsolete |
 | embedded | 26.11.1.1 | 8 000 000 | — | — | — |
 
-## How many times the subplan ran: baseline (26.3.71.3)
+## How many times the subplan ran: baseline (26.8.47.5)
 
 | Form / settings | once (1) | self-join (2) | three-way join (3) | union all (2) | source and IN (2) | scalar, same text twice (2) | scalar, two different (2) |
 | :-- | --: | --: | --: | --: | --: | --: | --: |
@@ -139,5 +139,5 @@ newest
 | enable_materialized_cte = 1 in the URL | 1× | error 164 | 1× | 1× |
 | the same in a SETTINGS clause | 1× | error 164 | 1× | 1× |
 
-- baseline 164: Cannot modify 'enable_materialized_cte' setting in readonly mode. (READONLY) (version 26.3.71.3 (official build))
+- baseline 164: Cannot modify 'enable_materialized_cte' setting in readonly mode. (READONLY) (version 26.8.47.5 (official build))
 - newest 164: Cannot modify 'enable_materialized_cte' setting in readonly mode. (READONLY) (version 26.11.2.4 (official build))
