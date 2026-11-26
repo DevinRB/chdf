@@ -1,0 +1,1025 @@
+{
+  "machine": {
+    "base": "804c71b",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cores": 4,
+    "memoryGB": 16,
+    "kernel": "6.18.44-fc-v880",
+    "node": "v24.22.3",
+    "zlib": "1.3.2.1-motley-285e94b",
+    "typescript": "7.0.2",
+    "floor": "5.0.4",
+    "esbuild": "0.28.2",
+    "runs": 7,
+    "at": "2026-11-26T02:38:24.028Z"
+  },
+  "size": {
+    "minified": 41682,
+    "gzip": 14697,
+    "gzip9": 14677,
+    "brotli": 13043,
+    "modules": [
+      {
+        "path": "src/sql.ts",
+        "minified": 9377,
+        "gzipShare": 3306
+      },
+      {
+        "path": "src/expr.ts",
+        "minified": 6825,
+        "gzipShare": 2406
+      },
+      {
+        "path": "src/frame.ts",
+        "minified": 6488,
+        "gzipShare": 2288
+      },
+      {
+        "path": "spec/data/errors.json",
+        "minified": 6452,
+        "gzipShare": 2275
+      },
+      {
+        "path": "src/value.ts",
+        "minified": 5781,
+        "gzipShare": 2038
+      },
+      {
+        "path": "src/types.ts",
+        "minified": 2946,
+        "gzipShare": 1039
+      },
+      {
+        "path": "src/classify.ts",
+        "minified": 933,
+        "gzipShare": 329
+      },
+      {
+        "path": "src/errors.ts",
+        "minified": 833,
+        "gzipShare": 294
+      },
+      {
+        "path": "src/wire.ts",
+        "minified": 726,
+        "gzipShare": 256
+      },
+      {
+        "path": "src/index.ts",
+        "minified": 564,
+        "gzipShare": 199
+      },
+      {
+        "path": "src/plan.ts",
+        "minified": 438,
+        "gzipShare": 154
+      }
+    ],
+    "surface": {
+      "built": 91,
+      "total": 245,
+      "coreBuilt": 91,
+      "coreTotal": 238,
+      "groups": [
+        {
+          "group": "Frame verbs",
+          "built": 21,
+          "total": 48
+        },
+        {
+          "group": "Expressions",
+          "built": 18,
+          "total": 59
+        },
+        {
+          "group": "Reductions",
+          "built": 11,
+          "total": 27
+        },
+        {
+          "group": "Types and constructors",
+          "built": 41,
+          "total": 60
+        },
+        {
+          "group": "Catalog and connection",
+          "built": 0,
+          "total": 21
+        },
+        {
+          "group": "Results",
+          "built": 0,
+          "total": 23
+        },
+        {
+          "group": "Local frames",
+          "built": 0,
+          "total": 7
+        }
+      ]
+    },
+    "projection": {
+      "method": "gzip × core members specified ÷ core members built",
+      "bytes": 38438,
+      "bytesPerBuiltMember": 162
+    }
+  },
+  "flechette": {
+    "version": "2.8.1",
+    "everything": {
+      "minified": 50541,
+      "gzip": 17050
+    },
+    "decodeOnly": {
+      "minified": 25723,
+      "gzip": 9450
+    }
+  },
+  "types": {
+    "baseline": {
+      "about": "Importing the contracts only",
+      "sourceBytes": 600,
+      "current": {
+        "instantiations": 37010,
+        "instantiationsVaried": false,
+        "types": 38802,
+        "checkSeconds": {
+          "median": 0.286,
+          "min": 0.256,
+          "max": 0.352
+        },
+        "totalSeconds": {
+          "median": 0.354,
+          "min": 0.323,
+          "max": 0.432
+        },
+        "wallSeconds": {
+          "median": 0.472,
+          "min": 0.419,
+          "max": 0.535
+        },
+        "memoryMB": {
+          "median": 66,
+          "min": 66,
+          "max": 66
+        }
+      },
+      "current-1": {
+        "instantiations": 35935,
+        "instantiationsVaried": false,
+        "types": 35032,
+        "checkSeconds": {
+          "median": 0.296,
+          "min": 0.266,
+          "max": 0.319
+        },
+        "totalSeconds": {
+          "median": 0.377,
+          "min": 0.328,
+          "max": 0.393
+        },
+        "wallSeconds": {
+          "median": 0.491,
+          "min": 0.43,
+          "max": 0.514
+        },
+        "memoryMB": {
+          "median": 63,
+          "min": 63,
+          "max": 64
+        }
+      },
+      "floor": {
+        "instantiations": 11406,
+        "instantiationsVaried": false,
+        "types": 19998,
+        "checkSeconds": {
+          "median": 0.87,
+          "min": 0.72,
+          "max": 3.21
+        },
+        "totalSeconds": {
+          "median": 1.39,
+          "min": 1.11,
+          "max": 4.05
+        },
+        "wallSeconds": {
+          "median": 1.603,
+          "min": 1.3,
+          "max": 4.436
+        },
+        "memoryMB": {
+          "median": 87,
+          "min": 83,
+          "max": 135
+        }
+      }
+    },
+    "table-50": {
+      "about": "A 50-column table, five chains with a left join and an as-of join",
+      "sourceBytes": 4595,
+      "current": {
+        "instantiations": 99152,
+        "instantiationsVaried": false,
+        "types": 51631,
+        "checkSeconds": {
+          "median": 0.537,
+          "min": 0.408,
+          "max": 0.956
+        },
+        "totalSeconds": {
+          "median": 0.632,
+          "min": 0.489,
+          "max": 1.195
+        },
+        "wallSeconds": {
+          "median": 1.253,
+          "min": 0.81,
+          "max": 2.118
+        },
+        "memoryMB": {
+          "median": 76,
+          "min": 76,
+          "max": 77
+        }
+      },
+      "current-1": {
+        "instantiations": 94901,
+        "instantiationsVaried": false,
+        "types": 46044,
+        "checkSeconds": {
+          "median": 0.504,
+          "min": 0.458,
+          "max": 0.577
+        },
+        "totalSeconds": {
+          "median": 0.626,
+          "min": 0.549,
+          "max": 0.722
+        },
+        "wallSeconds": {
+          "median": 0.885,
+          "min": 0.754,
+          "max": 1.078
+        },
+        "memoryMB": {
+          "median": 73,
+          "min": 73,
+          "max": 73
+        }
+      },
+      "floor": {
+        "instantiations": 74570,
+        "instantiationsVaried": false,
+        "types": 30269,
+        "checkSeconds": {
+          "median": 0.97,
+          "min": 0.86,
+          "max": 1.2
+        },
+        "totalSeconds": {
+          "median": 1.4,
+          "min": 1.28,
+          "max": 1.71
+        },
+        "wallSeconds": {
+          "median": 1.613,
+          "min": 1.453,
+          "max": 1.875
+        },
+        "memoryMB": {
+          "median": 111,
+          "min": 105,
+          "max": 114
+        }
+      }
+    },
+    "table-400": {
+      "about": "A 400-column table, the same chains",
+      "sourceBytes": 14117,
+      "current": {
+        "instantiations": 137477,
+        "instantiationsVaried": false,
+        "types": 56881,
+        "checkSeconds": {
+          "median": 0.347,
+          "min": 0.281,
+          "max": 0.395
+        },
+        "totalSeconds": {
+          "median": 0.422,
+          "min": 0.369,
+          "max": 0.495
+        },
+        "wallSeconds": {
+          "median": 0.546,
+          "min": 0.484,
+          "max": 0.645
+        },
+        "memoryMB": {
+          "median": 80,
+          "min": 80,
+          "max": 80
+        }
+      },
+      "current-1": {
+        "instantiations": 133226,
+        "instantiationsVaried": false,
+        "types": 51294,
+        "checkSeconds": {
+          "median": 0.466,
+          "min": 0.45,
+          "max": 0.56
+        },
+        "totalSeconds": {
+          "median": 0.566,
+          "min": 0.541,
+          "max": 0.639
+        },
+        "wallSeconds": {
+          "median": 0.716,
+          "min": 0.682,
+          "max": 0.779
+        },
+        "memoryMB": {
+          "median": 77,
+          "min": 77,
+          "max": 77
+        }
+      },
+      "floor": {
+        "instantiations": 126195,
+        "instantiationsVaried": false,
+        "types": 39369,
+        "checkSeconds": {
+          "median": 1.22,
+          "min": 1.05,
+          "max": 1.46
+        },
+        "totalSeconds": {
+          "median": 1.67,
+          "min": 1.49,
+          "max": 1.95
+        },
+        "wallSeconds": {
+          "median": 1.905,
+          "min": 1.682,
+          "max": 2.169
+        },
+        "memoryMB": {
+          "median": 120,
+          "min": 112,
+          "max": 155
+        }
+      }
+    },
+    "table-1600": {
+      "about": "A 1 600-column table, the same chains",
+      "sourceBytes": 46817,
+      "current": {
+        "instantiations": 268877,
+        "instantiationsVaried": false,
+        "types": 74881,
+        "checkSeconds": {
+          "median": 0.358,
+          "min": 0.341,
+          "max": 0.436
+        },
+        "totalSeconds": {
+          "median": 0.452,
+          "min": 0.412,
+          "max": 0.528
+        },
+        "wallSeconds": {
+          "median": 0.576,
+          "min": 0.543,
+          "max": 0.701
+        },
+        "memoryMB": {
+          "median": 93,
+          "min": 93,
+          "max": 93
+        }
+      },
+      "current-1": {
+        "instantiations": 264626,
+        "instantiationsVaried": false,
+        "types": 69294,
+        "checkSeconds": {
+          "median": 0.505,
+          "min": 0.489,
+          "max": 0.528
+        },
+        "totalSeconds": {
+          "median": 0.582,
+          "min": 0.555,
+          "max": 0.613
+        },
+        "wallSeconds": {
+          "median": 0.721,
+          "min": 0.697,
+          "max": 0.756
+        },
+        "memoryMB": {
+          "median": 90,
+          "min": 89,
+          "max": 90
+        }
+      },
+      "floor": {
+        "instantiations": 303195,
+        "instantiationsVaried": false,
+        "types": 70569,
+        "checkSeconds": {
+          "median": 1.21,
+          "min": 1.09,
+          "max": 1.4
+        },
+        "totalSeconds": {
+          "median": 1.53,
+          "min": 1.46,
+          "max": 1.78
+        },
+        "wallSeconds": {
+          "median": 1.702,
+          "min": 1.647,
+          "max": 1.968
+        },
+        "memoryMB": {
+          "median": 145,
+          "min": 138,
+          "max": 175
+        }
+      }
+    },
+    "catalog-300x40": {
+      "about": "A generated catalog of 300 tables of 40 columns, three chains",
+      "sourceBytes": 588752,
+      "current": {
+        "instantiations": 90961,
+        "instantiationsVaried": false,
+        "types": 50634,
+        "checkSeconds": {
+          "median": 0.284,
+          "min": 0.256,
+          "max": 0.34
+        },
+        "totalSeconds": {
+          "median": 0.364,
+          "min": 0.333,
+          "max": 0.448
+        },
+        "wallSeconds": {
+          "median": 0.505,
+          "min": 0.432,
+          "max": 0.581
+        },
+        "memoryMB": {
+          "median": 92,
+          "min": 92,
+          "max": 92
+        }
+      },
+      "current-1": {
+        "instantiations": 87205,
+        "instantiationsVaried": false,
+        "types": 45387,
+        "checkSeconds": {
+          "median": 0.421,
+          "min": 0.395,
+          "max": 0.473
+        },
+        "totalSeconds": {
+          "median": 0.51,
+          "min": 0.475,
+          "max": 0.575
+        },
+        "wallSeconds": {
+          "median": 0.628,
+          "min": 0.584,
+          "max": 0.693
+        },
+        "memoryMB": {
+          "median": 89,
+          "min": 89,
+          "max": 89
+        }
+      },
+      "floor": {
+        "instantiations": 64505,
+        "instantiationsVaried": false,
+        "types": 29110,
+        "checkSeconds": {
+          "median": 1,
+          "min": 0.97,
+          "max": 1.1
+        },
+        "totalSeconds": {
+          "median": 1.42,
+          "min": 1.37,
+          "max": 1.53
+        },
+        "wallSeconds": {
+          "median": 1.623,
+          "min": 1.556,
+          "max": 1.718
+        },
+        "memoryMB": {
+          "median": 160,
+          "min": 160,
+          "max": 164
+        }
+      }
+    },
+    "catalog-3000x40": {
+      "about": "A generated catalog of 3 000 tables of 40 columns, three chains",
+      "sourceBytes": 5872602,
+      "current": {
+        "instantiations": 90961,
+        "instantiationsVaried": false,
+        "types": 56034,
+        "checkSeconds": {
+          "median": 1.049,
+          "min": 0.922,
+          "max": 1.18
+        },
+        "totalSeconds": {
+          "median": 1.408,
+          "min": 1.231,
+          "max": 1.5
+        },
+        "wallSeconds": {
+          "median": 1.668,
+          "min": 1.427,
+          "max": 1.732
+        },
+        "memoryMB": {
+          "median": 256,
+          "min": 256,
+          "max": 256
+        }
+      },
+      "current-1": {
+        "instantiations": 87205,
+        "instantiationsVaried": false,
+        "types": 50787,
+        "checkSeconds": {
+          "median": 1.208,
+          "min": 1.133,
+          "max": 1.304
+        },
+        "totalSeconds": {
+          "median": 1.634,
+          "min": 1.469,
+          "max": 1.704
+        },
+        "wallSeconds": {
+          "median": 1.877,
+          "min": 1.728,
+          "max": 1.949
+        },
+        "memoryMB": {
+          "median": 251,
+          "min": 251,
+          "max": 251
+        }
+      },
+      "floor": {
+        "instantiations": 64505,
+        "instantiationsVaried": false,
+        "types": 34510,
+        "checkSeconds": {
+          "median": 2.99,
+          "min": 2.83,
+          "max": 3.24
+        },
+        "totalSeconds": {
+          "median": 4.02,
+          "min": 3.86,
+          "max": 4.38
+        },
+        "wallSeconds": {
+          "median": 4.266,
+          "min": 4.085,
+          "max": 4.639
+        },
+        "memoryMB": {
+          "median": 501,
+          "min": 448,
+          "max": 518
+        }
+      }
+    },
+    "hints-5x200": {
+      "about": "Five columns with 200 suggested values each",
+      "sourceBytes": 12694,
+      "current": {
+        "instantiations": 92011,
+        "instantiationsVaried": false,
+        "types": 52152,
+        "checkSeconds": {
+          "median": 0.295,
+          "min": 0.264,
+          "max": 0.362
+        },
+        "totalSeconds": {
+          "median": 0.357,
+          "min": 0.338,
+          "max": 0.428
+        },
+        "wallSeconds": {
+          "median": 0.472,
+          "min": 0.441,
+          "max": 0.534
+        },
+        "memoryMB": {
+          "median": 76,
+          "min": 75,
+          "max": 76
+        }
+      },
+      "current-1": {
+        "instantiations": 88355,
+        "instantiationsVaried": false,
+        "types": 46929,
+        "checkSeconds": {
+          "median": 0.349,
+          "min": 0.326,
+          "max": 0.361
+        },
+        "totalSeconds": {
+          "median": 0.414,
+          "min": 0.384,
+          "max": 0.429
+        },
+        "wallSeconds": {
+          "median": 0.522,
+          "min": 0.491,
+          "max": 0.537
+        },
+        "memoryMB": {
+          "median": 73,
+          "min": 73,
+          "max": 73
+        }
+      },
+      "floor": {
+        "instantiations": 65757,
+        "instantiationsVaried": false,
+        "types": 30659,
+        "checkSeconds": {
+          "median": 0.93,
+          "min": 0.84,
+          "max": 0.97
+        },
+        "totalSeconds": {
+          "median": 1.26,
+          "min": 1.22,
+          "max": 1.32
+        },
+        "wallSeconds": {
+          "median": 1.456,
+          "min": 1.416,
+          "max": 1.532
+        },
+        "memoryMB": {
+          "median": 109,
+          "min": 106,
+          "max": 114
+        }
+      }
+    },
+    "hints-5x50": {
+      "about": "Five columns with 50 suggested values each",
+      "sourceBytes": 4444,
+      "current": {
+        "instantiations": 91261,
+        "instantiationsVaried": false,
+        "types": 50504,
+        "checkSeconds": {
+          "median": 0.275,
+          "min": 0.253,
+          "max": 0.291
+        },
+        "totalSeconds": {
+          "median": 0.338,
+          "min": 0.327,
+          "max": 0.357
+        },
+        "wallSeconds": {
+          "median": 0.437,
+          "min": 0.425,
+          "max": 0.454
+        },
+        "memoryMB": {
+          "median": 75,
+          "min": 75,
+          "max": 75
+        }
+      },
+      "current-1": {
+        "instantiations": 87605,
+        "instantiationsVaried": false,
+        "types": 45281,
+        "checkSeconds": {
+          "median": 0.347,
+          "min": 0.335,
+          "max": 0.472
+        },
+        "totalSeconds": {
+          "median": 0.412,
+          "min": 0.392,
+          "max": 0.543
+        },
+        "wallSeconds": {
+          "median": 0.508,
+          "min": 0.492,
+          "max": 0.64
+        },
+        "memoryMB": {
+          "median": 72,
+          "min": 72,
+          "max": 73
+        }
+      },
+      "floor": {
+        "instantiations": 65007,
+        "instantiationsVaried": false,
+        "types": 29011,
+        "checkSeconds": {
+          "median": 0.89,
+          "min": 0.83,
+          "max": 1.04
+        },
+        "totalSeconds": {
+          "median": 1.21,
+          "min": 1.15,
+          "max": 1.38
+        },
+        "wallSeconds": {
+          "median": 1.379,
+          "min": 1.326,
+          "max": 1.593
+        },
+        "memoryMB": {
+          "median": 105,
+          "min": 102,
+          "max": 149
+        }
+      }
+    },
+    "hints-5x800": {
+      "about": "Five columns with 800 suggested values each",
+      "sourceBytes": 45694,
+      "current": {
+        "instantiations": 95011,
+        "instantiationsVaried": false,
+        "types": 58751,
+        "checkSeconds": {
+          "median": 0.302,
+          "min": 0.279,
+          "max": 0.328
+        },
+        "totalSeconds": {
+          "median": 0.368,
+          "min": 0.336,
+          "max": 0.403
+        },
+        "wallSeconds": {
+          "median": 0.48,
+          "min": 0.441,
+          "max": 0.511
+        },
+        "memoryMB": {
+          "median": 77,
+          "min": 77,
+          "max": 77
+        }
+      },
+      "current-1": {
+        "instantiations": 91355,
+        "instantiationsVaried": false,
+        "types": 53510,
+        "checkSeconds": {
+          "median": 0.349,
+          "min": 0.29,
+          "max": 0.373
+        },
+        "totalSeconds": {
+          "median": 0.413,
+          "min": 0.343,
+          "max": 0.436
+        },
+        "wallSeconds": {
+          "median": 0.508,
+          "min": 0.434,
+          "max": 0.531
+        },
+        "memoryMB": {
+          "median": 74,
+          "min": 74,
+          "max": 74
+        }
+      },
+      "floor": {
+        "instantiations": 68757,
+        "instantiationsVaried": false,
+        "types": 37240,
+        "checkSeconds": {
+          "median": 0.9,
+          "min": 0.87,
+          "max": 1.04
+        },
+        "totalSeconds": {
+          "median": 1.2,
+          "min": 1.17,
+          "max": 1.38
+        },
+        "wallSeconds": {
+          "median": 1.42,
+          "min": 1.355,
+          "max": 1.646
+        },
+        "memoryMB": {
+          "median": 138,
+          "min": 136,
+          "max": 142
+        }
+      }
+    },
+    "hints-5x3200": {
+      "about": "Five columns with 3 200 suggested values each",
+      "sourceBytes": 177694,
+      "current": {
+        "instantiations": 107011,
+        "instantiationsVaried": false,
+        "types": 85151,
+        "checkSeconds": {
+          "median": 0.27,
+          "min": 0.266,
+          "max": 0.315
+        },
+        "totalSeconds": {
+          "median": 0.332,
+          "min": 0.326,
+          "max": 0.389
+        },
+        "wallSeconds": {
+          "median": 0.455,
+          "min": 0.425,
+          "max": 0.492
+        },
+        "memoryMB": {
+          "median": 82,
+          "min": 82,
+          "max": 82
+        }
+      },
+      "current-1": {
+        "instantiations": 103355,
+        "instantiationsVaried": false,
+        "types": 79872,
+        "checkSeconds": {
+          "median": 0.515,
+          "min": 0.466,
+          "max": 0.597
+        },
+        "totalSeconds": {
+          "median": 0.574,
+          "min": 0.527,
+          "max": 0.669
+        },
+        "wallSeconds": {
+          "median": 0.675,
+          "min": 0.621,
+          "max": 0.771
+        },
+        "memoryMB": {
+          "median": 79,
+          "min": 79,
+          "max": 79
+        }
+      },
+      "floor": {
+        "instantiations": 80757,
+        "instantiationsVaried": false,
+        "types": 63602,
+        "checkSeconds": {
+          "median": 1.49,
+          "min": 1.42,
+          "max": 1.59
+        },
+        "totalSeconds": {
+          "median": 1.88,
+          "min": 1.76,
+          "max": 1.92
+        },
+        "wallSeconds": {
+          "median": 2.079,
+          "min": 1.941,
+          "max": 2.103
+        },
+        "memoryMB": {
+          "median": 150,
+          "min": 149,
+          "max": 153
+        }
+      }
+    }
+  },
+  "gate": {
+    "current": {
+      "instantiations": 377820,
+      "instantiationsVaried": false,
+      "types": 100019,
+      "checkSeconds": {
+        "median": 0.394,
+        "min": 0.375,
+        "max": 0.452
+      },
+      "totalSeconds": {
+        "median": 0.494,
+        "min": 0.472,
+        "max": 0.546
+      },
+      "wallSeconds": {
+        "median": 0.635,
+        "min": 0.601,
+        "max": 0.677
+      },
+      "memoryMB": {
+        "median": 129,
+        "min": 129,
+        "max": 129
+      }
+    },
+    "current-1": {
+      "instantiations": 267752,
+      "instantiationsVaried": false,
+      "types": 72700,
+      "checkSeconds": {
+        "median": 0.542,
+        "min": 0.524,
+        "max": 0.635
+      },
+      "totalSeconds": {
+        "median": 0.64,
+        "min": 0.613,
+        "max": 0.729
+      },
+      "wallSeconds": {
+        "median": 0.75,
+        "min": 0.729,
+        "max": 0.845
+      },
+      "memoryMB": {
+        "median": 108,
+        "min": 108,
+        "max": 108
+      }
+    },
+    "floor": {
+      "instantiations": 306622,
+      "instantiationsVaried": false,
+      "types": 73975,
+      "checkSeconds": {
+        "median": 1.41,
+        "min": 1.38,
+        "max": 1.55
+      },
+      "totalSeconds": {
+        "median": 1.89,
+        "min": 1.81,
+        "max": 2.03
+      },
+      "wallSeconds": {
+        "median": 2.094,
+        "min": 1.994,
+        "max": 2.222
+      },
+      "memoryMB": {
+        "median": 172,
+        "min": 171,
+        "max": 173
+      }
+    }
+  },
+  "gateAsRun": {
+    "current": {
+      "errors": "",
+      "instantiations": 267752,
+      "types": 72700,
+      "memoryKB": 110116,
+      "checkSeconds": 0.668,
+      "totalSeconds": 0.771
+    },
+    "floor": {
+      "errors": "",
+      "instantiations": 306622,
+      "types": 73975,
+      "memoryKB": 202745,
+      "checkSeconds": 1.52,
+      "totalSeconds": 2.04
+    }
+  }
+}

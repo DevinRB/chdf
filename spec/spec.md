@@ -140,11 +140,11 @@ The hash is computed locally, never read from a received plan, and is not a cach
 
 ### 3.2 Packages
 
-One package, `chdf`, with one entry point per row (decision 0003). An entry point is imported and tree-shaken on its own, so each has its own budget. Budgets are targets re-set from measurement at the milestone that first builds the entry point. A miss forces an explicit scope or split decision (for example, moving `parseSource`/`toSource` out of the core entry point into one of their own if core exceeds its target at M1).
+One package, `chdf`, with one entry point per row (decision 0003). An entry point is imported and tree-shaken on its own, so each has its own budget. Budgets are targets re-set from measurement at the milestone that first builds the entry point. What has been measured, and what the gates hold on every commit, is in `BUDGETS.md` at the root of the repository, which is the only place those numbers live (decision 0010). A miss forces an explicit scope or split decision (for example, moving `parseSource`/`toSource` out of the core entry point into one of their own if core exceeds its target at M1).
 
 | Tier | Entry point | Contents | Budget (gzip) |
 | :-- | :-- | :-- | :-- |
-| Core | `chdf` | Builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, fallback codec. No dependencies. | 22–30 KB **[HYP M1]** |
+| Core | `chdf` | Builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, fallback codec. No dependencies. | 30 KB ceiling **[HYP M1]**. Measured at M0 (decision 0010): 22.3 KB with 96 of its 238 members built. The `size` gate holds the current figure, which is in `BUDGETS.md` |
 | Core | `chdf/arrow` | ArrowStream framing, Flechette decode, lazy LZ4/ZSTD plug-ins. Flechette's reader alone is 9.5 kB. | 9.8 kB measured for the reader and the framing check, plug-ins not counted (decision 0011) |
 | Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | 2–4 KB **[HYP]** |
 | Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
@@ -342,7 +342,7 @@ Discovery reads data on a shared cluster, so it is bounded and labelled (I2, I5,
 
 **`catalogVersion`** (`schemaHash` in v0.2) is a hash of the visible `(database, table, column, type)` tuples. Enum labels are part of a type, so a new label changes it. It is part of every cache key.
 
-**`chdf pull`** writes a catalog snapshot and `.d.ts`. `catalog(snapshot)` loads the snapshot offline (§4.1). `--profile` adds observations. A snapshot built for a public page omits observations and comments unless allow-listed (§12.2). Two costs are gated: type-check time on a large catalog, and the size of a suggestion union, 200 values **[HYP M1]**.
+**`chdf pull`** writes a catalog snapshot and `.d.ts`. `catalog(snapshot)` loads the snapshot offline (§4.1). `--profile` adds observations. A snapshot built for a public page omits observations and comments unless allow-listed (§12.2). Two costs are gated. The first is type-check cost on a large catalog: a 1 600-column table, a 300-table catalog and five 200-value suggestion lists check in under a second on the current compiler and in about two on TypeScript 5.0, and the `type cost` gate holds the compiler's instantiation count for that program at the number in `BUDGETS.md` (decision 0010). The second is the size of a suggestion union, 200 values **[HYP M1]**. Compile time does not set that limit: 3 200 values a column cost 16 % more instantiations than 200.
 
 ---
 
