@@ -1,0 +1,115 @@
+// The budget gates (spec §3.2, §4.6; decision 0010), judged on numbers handed
+// to them: nothing here measures, and nothing here writes to BUDGETS.md.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { heldCompilers, parseBudgets, parseDiagnostics, pin, verdict, type Budget } from "../tools/budgets.ts";
+import { CASES, wideTable } from "../tools/widecatalog.ts";
+
+const stated = parseBudgets(readFileSync("BUDGETS.md", "utf8"));
+const at = (id: string): Budget => stated.find((budget) => budget.id === id) ?? assert.fail(`BUDGETS.md has no row for ${id}`);
+/** Every measured row at exactly what it states, and every ceiling far away: the day the pin was written. */
+const asPinned = (): Record<string, number> =>
+  Object.fromEntries(stated.map(({ id, pinned, margin }) => [id, id === "core.gzip.max" ? at("core.gzip").pinned : margin === "ceiling" ? pinned / 10 : pinned]));
+
+test("budgets §3.2: BUDGETS.md states every number the gates hold, and passes at what it states", () => {
+  // Deleting a row is not a way to pass. The floor compiler's two rows are the owner's to add (BUDGETS.md).
+  const optional = ["types.floor.instantiations", "types.floor.seconds.max"];
+  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["core.gzip", "core.gzip.max", "types.current.instantiations", "types.current.seconds.max"]);
+  for (const { id, pinned, margin } of stated) {
+    assert.ok(Number.isFinite(pinned) && pinned > 0, `${id} is a number`);
+    assert.ok(margin === "ceiling" || (margin > 0 && margin <= 0.1), `${id} has a margin of at most 10 %`);
+  }
+  // The core's size is below its ceiling in the document itself, whatever the code does.
+  assert.ok(at("core.gzip").pinned < at("core.gzip.max").pinned);
+  assert.deepEqual(verdict(stated, asPinned()).problems, []);
+});
+
+test("budgets §3.2: a core that grew past the margin fails, and one inside it passes", () => {
+  const { pinned, margin } = at("core.gzip");
+  assert.ok(margin !== "ceiling");
+  const grown = Math.ceil(pinned * (1 + margin)) + 1;
+  const worse = verdict(stated, { ...asPinned(), "core.gzip": grown, "core.gzip.max": grown });
+  assert.equal(worse.ok, false);
+  assert.equal(worse.problems.length, 1);
+  assert.match(worse.problems[0]!, /^core\.gzip: .* over the .* pinned in BUDGETS\.md/);
+
+  const inside = Math.floor(pinned * (1 + margin / 2));
+  assert.equal(verdict(stated, { ...asPinned(), "core.gzip": inside, "core.gzip.max": inside }).ok, true);
+});
+
+test("budgets §3.2: a core over the ceiling fails even when the pin was moved to meet it", () => {
+  const ceiling = at("core.gzip.max").pinned;
+  const moved = stated.map((budget) => (budget.id === "core.gzip" ? { ...budget, pinned: ceiling + 1 } : budget));
+  const result = verdict(moved, { ...asPinned(), "core.gzip": ceiling + 1, "core.gzip.max": ceiling + 1 });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join("\n"), /^core\.gzip\.max: .* over the ceiling/);
+});
+
+test("budgets §4.6: more type instantiations than the margin allows fails, on any compiler that has a row", () => {
+  const floor: Budget = { id: "types.floor.instantiations", pinned: 306622, margin: 0.05 };
+  assert.deepEqual(heldCompilers(stated.filter(({ id }) => !id.startsWith("types.floor."))), ["current"]);
+  assert.deepEqual(heldCompilers([...stated, floor]), ["current", "floor"]);
+  assert.equal(verdict([floor], { [floor.id]: 306622 * 1.06 }).ok, false);
+  for (const id of ["types.current.instantiations"]) {
+    const { pinned, margin } = at(id);
+    assert.ok(margin !== "ceiling");
+    const worse = verdict(stated, { ...asPinned(), [id]: Math.ceil(pinned * (1 + margin)) + 1 });
+    assert.equal(worse.ok, false);
+    assert.match(worse.problems.join("\n"), new RegExp(`^${id.replaceAll(".", "\\.")}: .* over the`));
+  }
+});
+
+test("budgets §4.6: a check slower than the ceiling fails, and one just under it does not", () => {
+  const base = asPinned();
+  for (const id of ["types.current.seconds.max"]) {
+    const ceiling = at(id).pinned;
+    assert.equal(verdict(stated, { ...base, [id]: ceiling + 0.01 }).ok, false);
+    assert.equal(verdict(stated, { ...base, [id]: ceiling - 0.01 }).ok, true);
+  }
+});
+
+test("budgets: a gain beyond the margin fails until it is pinned, so the gate holds it", () => {
+  const { pinned, margin } = at("core.gzip");
+  assert.ok(margin !== "ceiling");
+  const smaller = Math.floor(pinned * (1 - margin)) - 1;
+  const result = verdict(stated, { ...asPinned(), "core.gzip": smaller, "core.gzip.max": smaller });
+  assert.equal(result.ok, false);
+  assert.match(result.problems[0]!, /under the .* pinned in BUDGETS\.md/);
+});
+
+test("budgets: a row nobody measures and a measurement with no row both fail", () => {
+  const base = asPinned();
+  const { "types.current.instantiations": _dropped, ...fewer } = base;
+  assert.match(verdict(stated, fewer).problems.join("\n"), /types\.current\.instantiations: BUDGETS\.md states it, and no gate measures it/);
+  assert.match(verdict(stated, { ...base, "arrow.gzip": 1 }).problems.join("\n"), /arrow\.gzip: measured, and BUDGETS\.md has no row for it/);
+});
+
+test("budgets: pinning rewrites the measured rows of a document and leaves ceilings and prose alone", () => {
+  const document = ["# Budgets", "", "| Budget | Pinned | Margin | What |", "| :-- | --: | --: | :-- |", "| `core.gzip` | 11 054 B | 10 % | The core |", "| `core.gzip.max` | 30 000 B | ceiling | Spec |", "| `types.current.instantiations` | 267 752 | 5 % | Wide |", "", "11 054 B is prose.", "```", "| `types.floor.instantiations` | 306 622 | 5 % | An example in a fence is not a row |", "```"].join("\n");
+  const pinned = pin(document, { "core.gzip": 12345, "core.gzip.max": 12345, "types.current.instantiations": 1000000, "types.floor.instantiations": 1 });
+  assert.match(pinned, /\| `types\.floor\.instantiations` \| 306 622 \| 5 % \|/);
+  assert.deepEqual(parseBudgets(pinned), [
+    { id: "core.gzip", pinned: 12345, margin: 0.1 },
+    { id: "core.gzip.max", pinned: 30000, margin: "ceiling" },
+    { id: "types.current.instantiations", pinned: 1000000, margin: 0.05 },
+  ]);
+  assert.match(pinned, /\| `core\.gzip` \| 12 345 B \| 10 % \| The core \|/);
+  assert.match(pinned, /^11 054 B is prose\.$/m);
+  assert.equal(pin(pinned, { "core.gzip": 12345 }), pinned);
+});
+
+test("budgets §4.6: the wide-catalog program is the same bytes every time, and as wide as it says", () => {
+  assert.equal(wideTable(400, "x"), wideTable(400, "x"));
+  assert.equal(wideTable(1600, "x").match(/^ {2}\w+: t\./gm)?.length, 1600 + 6 + 3); // the wide table, then quotes and refs
+  assert.deepEqual(CASES.map(({ name }) => name), ["baseline", "table-50", "table-400", "table-1600", "catalog-300x40", "catalog-3000x40", "hints-5x200"]);
+});
+
+test("budgets: the diagnostics of both compilers are read alike, and an error is not a measurement", () => {
+  const current = parseDiagnostics("Types:           74881\nInstantiations: 268877\nMemory used:    95143K\nCheck time:     0.360s\nTotal time:     0.457s\n");
+  const floor = parseDiagnostics("Types:                       70569\nInstantiations:             303195\nMemory used:               143305K\nCheck time:                  1.52s\nTotal time:                  1.89s\n");
+  assert.deepEqual([current.instantiations, current.checkSeconds, current.memoryKB, current.errors], [268877, 0.36, 95143, ""]);
+  assert.deepEqual([floor.instantiations, floor.checkSeconds, floor.memoryKB, floor.errors], [303195, 1.52, 143305, ""]);
+  assert.match(parseDiagnostics("a.ts(1,1): error TS2322: no\n").errors, /TS2322/);
+});

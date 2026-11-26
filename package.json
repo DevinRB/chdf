@@ -16,6 +16,7 @@
     "test": "node --test \"test/*.test.ts\"",
     "golden": "node tools/gates.ts --golden",
     "guide": "node tools/guide.ts",
+    "budgets": "node tools/budgets.ts",
     "status": "node dogfood/report.ts",
     "surface": "node dogfood/coverage.ts --list",
     "support": "node tools/conformance.ts readme"

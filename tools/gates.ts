@@ -5,9 +5,7 @@
 //   npm run golden            rewrite dogfood/golden/ after an intended change
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
-import { build } from "esbuild";
+import { sizeGate, typeCostGate } from "./budgets.ts";
 import { readLaws, suite } from "./laws.ts";
 import { specLock } from "./speclock.ts";
 
@@ -42,9 +40,6 @@ const command = async (args: readonly string[], note: (output: string) => string
 
 const lastLine = (output: string): string => output.trim().split("\n").at(-1) ?? "";
 
-/** Gzip budget for the core entry point, in bytes (spec §3.2). */
-const CORE_BUDGET = 30_000;
-
 /** One test run, shared by the gates that read it. */
 let tests: ReturnType<typeof run> | undefined;
 const testRun = (): ReturnType<typeof run> => (tests ??= run(["--test", "--test-reporter=spec", "test/*.test.ts"]));
@@ -76,15 +71,11 @@ const gates: Record<string, () => Promise<Result>> = {
     return { ok, note, output: report, report };
   },
 
-  // The core entry point: no dependencies, and inside its size budget.
-  size: async () => {
-    const dependencies = Object.keys((JSON.parse(readFileSync("package.json", "utf8")) as { dependencies?: object }).dependencies ?? {});
-    if (dependencies.length) return { ok: false, note: "", output: `chdf has no run-time dependencies (spec §3.2). Found: ${dependencies.join(", ")}` };
-    const bundle = await build({ entryPoints: ["src/index.ts"], bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", write: false, logLevel: "silent" });
-    const bytes = gzipSync(bundle.outputFiles[0]!.contents).length;
-    const note = `core is ${(bytes / 1000).toFixed(1)} kB gzip of ${CORE_BUDGET / 1000}`;
-    return { ok: bytes <= CORE_BUDGET, note, output: `${note}: over budget.` };
-  },
+  // The core entry point: no dependencies, and the size BUDGETS.md states.
+  size: sizeGate,
+
+  // What the contracts cost a compiler on a wide catalog, against BUDGETS.md.
+  "type cost": typeCostGate,
 
   // The spec and the laws change only together with a decision record.
   // Untracked files count too (tools/speclock.ts).

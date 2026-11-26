@@ -8,7 +8,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 2. **Read.** The issue's "Done when" list is the acceptance. The sections of `spec/spec.md` it names are the meaning. `spec/contracts.ts` is the shape. `LAWS.md` is what must stay true. `npm run guide` is the DSL itself in one reading: read it before writing a chain or a test of one.
 3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers and the evidence it gives: `L8 [property]: …`, `S3, S11 [fixture]: …`. The `laws` gate reads those names.
 4. **Use it.** If you built a capability, a question in `dogfood/queries.ts` must use it: one that was waiting climbs on its own, or you add one. Whatever was awkward becomes a `kind:friction` issue now, not later.
-5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff.
+5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff. If `size` or `type cost` fails on growth the change is for, `npm run budgets -- --pin`, read the diff, and say in the pull request why the number moved.
 6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue and the board update themselves. On the host, `main` requires one check, named `gates`.
 
 ## Rules
@@ -38,11 +38,13 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | :-- | :-- |
 | `spec/` | The specification, the contracts (the public types), their type tests, and the pinned reasons for each rejection. `spec/data/` holds the normative tables as data: the `xref` gate fails when one disagrees with the spec table or the contracts it mirrors |
 | `LAWS.md` | What must always be true, with the check for each |
+| `BUDGETS.md` | What chdf may cost, as measured. The gates read their numbers from it. A ceiling there moves only by a decision record |
 | `decisions/` | Why things are the way they are |
 | `src/` | The library. `index.ts` is the entry point |
 | `test/` | Unit, golden and engine tests. `fixture.ts` is the table the engine tests read |
 | `dogfood/` | The project's own data as chdf tables, the questions asked of it, and the report. See `dogfood/README.md` |
 | `tools/` | The gates and what they call |
+| `experiments/` | One directory per experiment: the method, the script and the raw results behind a decision |
 | `docs/history/` | The review and the plan that led here. Not maintained |
 
 ## Commands
@@ -52,6 +54,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `npm run gates` | Every check, about five seconds. Add names to run some: `npm run gates -- tests size` |
 | `npm test` | The tests alone |
 | `npm run golden` | Re-pin `dogfood/golden/` and `spec/rejections.txt` after an intended change |
+| `npm run budgets` | Measure every row of `BUDGETS.md`, on both compilers. `-- --pin` writes the measured rows after an intended change |
 | `npm run status` | The dogfood report on the fixture. `-- --live` uses this repository's data (`GITHUB_REPOSITORY`, `GITHUB_TOKEN`) |
 | `npm run guide` | What `guide()` returns: every verb, operator, law, rule and code, generated from `spec/data/`. `-- --size` measures it |
 | `node tools/data.ts --write` | Regenerate `spec/data/types.json` and `reductions.json` after the contracts change, and `rules.json` after `LAWS.md` does |
