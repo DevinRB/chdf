@@ -8,7 +8,7 @@
 // A question that measures from "now" is given the instant. Nothing here reads
 // a clock, so the fixture pins the answer and the live report passes the time.
 
-import { count, type CompiledQuery, type Plan } from "../src/index.ts";
+import { count, param, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, pulls, runs } = db.chdf;
@@ -113,6 +113,18 @@ export const questions: readonly Question[] = [
     id: "kinds",
     asks: "What kinds of work are open?",
     frame: () => issues.filter((r) => r.state.is.open).valueCounts("kind"),
+  },
+  {
+    id: "open-by",
+    asks: "How much is open in each milestone, of one kind of work or of every kind?",
+    // One query for both: the kind is optional and left unbound, so it compiles behind its presence flag and
+    // whoever runs it sets it or omits it (S26, spec §10). The report omits it. This refused until issue #53 was fixed.
+    frame: () =>
+      issues
+        .filter((r) => [r.state.is.open, r.milestone.ne(""), r.kind.eq(param.optional("kind"))])
+        .groupBy("milestone")
+        .agg(() => ({ open: count() }))
+        .sortBy("milestone"),
   },
   {
     id: "friction",

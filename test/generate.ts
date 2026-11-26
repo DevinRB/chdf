@@ -63,8 +63,12 @@ export type Step =
   | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
   /** `pipe((f) => f.untyped().typed())`: three verbs that change nothing. */
   | { readonly verb: "pipe" }
-  /** Follows the step whose parameters it binds. `undefined` omits an optional one (S26). */
-  | { readonly verb: "bind"; readonly values: Readonly<Record<string, V | readonly V[] | undefined>> };
+  /**
+   * Follows the step whose parameters it binds. `undefined` omits an optional one (S26). The optional ones named in
+   * `late` are not bound where the plan is compiled: whoever runs it sends each, set to its value or omitted, behind
+   * its presence flag (spec §10).
+   */
+  | { readonly verb: "bind"; readonly values: Readonly<Record<string, V | readonly V[] | undefined>>; readonly late?: readonly string[] };
 
 export interface Case {
   readonly table: string;
@@ -213,7 +217,7 @@ export function applyStep(frame: Fr, step: Step): Fr {
     case "pipe":
       reached.add("Frame.untyped").add("Frame.typed");
       return frame.pipe((f) => f.untyped().typed());
-    case "bind": return frame.bind(step.values as Record<string, unknown>);
+    case "bind": return frame.bind(Object.fromEntries(Object.entries(step.values).filter(([name]) => !step.late?.includes(name))));
   }
 }
 
@@ -227,12 +231,15 @@ export function tableOf(c: Pick<Case, "table" | "columns">): Fr {
 /** The case as a frame. Throws where it is not one: a step that names a column an earlier step no longer makes. */
 export const frameOf = (c: Case): Fr => applySteps(tableOf(c), c.steps);
 
-/** Every bound value of a case, by parameter name. */
-export function bindingsOf(c: Pick<Case, "steps">): Map<string, unknown> {
+/** Every value a case binds where its plan is compiled, by parameter name; with `late`, what is sent when it runs instead. */
+export function bindingsOf(c: Pick<Case, "steps">, late = false): Map<string, unknown> {
   const bound = new Map<string, unknown>();
-  for (const step of c.steps) if (step.verb === "bind") for (const [name, value] of Object.entries(step.values)) bound.set(name, value);
+  for (const step of c.steps) if (step.verb === "bind") for (const [name, value] of Object.entries(step.values)) if ((step.late?.includes(name) ?? false) === late) bound.set(name, value);
   return bound;
 }
+
+/** The parameters a case leaves for whoever runs it and sets, with the value of each. One it omits is not here. */
+export const sentOf = (c: Pick<Case, "steps">): Record<string, unknown> => Object.fromEntries([...bindingsOf(c, true)].filter(([, value]) => value !== undefined));
 
 /** A case as text a person can read and paste: bigints as `1n`, and the rest as JSON. */
 export function show(value: unknown): string {
@@ -248,6 +255,8 @@ export interface Options {
   readonly strings?: readonly string[];
   /** Whether to draw parameters. Default true. */
   readonly params?: boolean;
+  /** Whether to leave optional parameters unbound where the plan is compiled, for whoever runs it to send. Default true. */
+  readonly late?: boolean;
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
   readonly accept?: (steps: readonly Step[]) => boolean;
 }
@@ -286,6 +295,8 @@ class Drawing {
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
   bound: Record<string, V | readonly V[] | undefined> = {};
+  /** Those of them that the plan is compiled without. */
+  late: string[] = [];
   #params = 0;
 
   constructor(next: () => number, frame: Fr, options: Options) {
@@ -311,6 +322,8 @@ class Drawing {
   #param(value: V | readonly V[], optional: boolean): string {
     const name = `p${this.#params++}`;
     this.bound[name] = optional && this.chance(0.5) ? undefined : value;
+    // Two optional parameters in three, so that both sides of an or can be, are left to whoever runs the plan. Nothing is drawn for it, so a seed gives the plan it gave before.
+    if (optional && this.options.late !== false && this.#params % 3) this.late.push(name);
     return name;
   }
 
@@ -421,6 +434,7 @@ class Drawing {
     const names = cols.map((c) => c.name);
     const roll = this.next();
     this.bound = {};
+    this.late = [];
     let steps: Step[];
     if (roll < 0.2) steps = [{ verb: "filter", predicates: Array.from({ length: this.chance(0.75) ? 1 : 2 }, () => this.predicate(2)) }];
     else if (roll < 0.33) steps = [{ verb: "assign", exprs: this.named(() => (this.chance(0.7) ? this.number(2) : this.predicate(1)), true) }];
@@ -446,7 +460,7 @@ class Drawing {
     } else if (roll < 0.95) steps = [{ verb: "valueCounts", column: this.pick(names), order: this.pick(["count", "value"] as const), dropNull: this.chance(0.3) }];
     else if (roll < 0.98) steps = [{ verb: "distinctValues", column: this.pick(names), dropNull: this.chance(0.3) }];
     else steps = [{ verb: "pipe" }];
-    return Object.keys(this.bound).length ? [...steps, { verb: "bind", values: this.bound }] : steps;
+    return Object.keys(this.bound).length ? [...steps, { verb: "bind", values: this.bound, ...(this.late.length ? { late: this.late } : {}) }] : steps;
   }
 }
 
@@ -465,6 +479,8 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
       frame = applySteps(drawing.frame, drawn);
       // It compiles, or it is not a plan anyone could run: a name that is taken, an operator that is specified and not built.
       frame.sql();
+      // And with every parameter bound here, none left for later: a bind of a name the plan does not use is refused wherever it is made.
+      applySteps(drawing.frame, drawn.map((step) => (step.verb === "bind" ? { verb: "bind", values: step.values } : step))).sql();
       reached.add("Frame.sql");
     } catch (error) {
       if (!(error instanceof ChdfError)) throw error;
@@ -542,6 +558,10 @@ function smallerStep(step: Step): Step[] {
       break;
     case "valueCounts": case "distinctValues":
       if (step.dropNull) out.push({ ...step, dropNull: false });
+      break;
+    case "bind":
+      // A parameter bound where the plan is compiled is the plainer case: no flag stands before its criterion.
+      step.late?.forEach((_, i) => out.push({ verb: "bind", values: step.values, ...(step.late!.length > 1 ? { late: without(step.late!, i) } : {}) }));
       break;
     default: break;
   }

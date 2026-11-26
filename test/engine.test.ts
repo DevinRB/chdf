@@ -7,10 +7,21 @@ import { test } from "node:test";
 import { inspect } from "node:util";
 import { count, lit, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
 import { corpus } from "./corpus.ts";
+import { setParams } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
+import { rng } from "./generate.ts";
 
 const db = engine();
 const both = [0, 1] as const;
+
+/** 64 symbols K00 to K63 in a table sorted by them, one granule each, with qty the number: what a presence flag is read on (S26). Made once. */
+let keyedTable: ReturnType<typeof tableRef<{ sym: typeof t.String; qty: typeof t.UInt32 }>> | undefined;
+function flagged() {
+  if (keyedTable) return keyedTable;
+  db.exec("CREATE TABLE market.flagged (sym String, qty UInt32) ENGINE = MergeTree ORDER BY sym SETTINGS index_granularity = 1");
+  db.exec("INSERT INTO market.flagged SELECT concat('K', leftPad(toString(number), 2, '0')), number FROM numbers(64)");
+  return (keyedTable = tableRef("market", "flagged", { sym: t.String, qty: t.UInt32 }));
+}
 
 test("the engine is ClickHouse 26 or later", () => {
   assert.ok(Number(db.version().split(".")[0]) >= 26, db.version());
@@ -192,6 +203,128 @@ test("S26 [fixture]: the server folds a presence flag before it reads the key, a
   // An omitted parameter still needs a value: the substitution is checked before anything is folded.
   assert.throws(() => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${beside.and}`, { _chdf_set_sym: 0 }), /Substitution `sym` is not set/);
   assert.throws(() => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${beside.and}`, { sym: "K07" }), /Substitution `_chdf_set_sym` is not set/);
+});
+
+test("S26 [fixture]: an optional parameter left unbound compiles behind its presence flag: sent as omitted or set it gives the rows of the query with the criterion removed or bound, and reads the key as that query does", () => {
+  // What `sql()` writes for spec §10's presence flags, on real values.
+  const keyed = flagged();
+  const p = (name: string) => param.optional(name);
+  const total = (frame: typeof keyed) => frame.agg((r) => ({ s: r.qty.sum(), n: count() }));
+  const row = (s: number, n: number) => [{ s: String(s), n: String(n) }];
+  /** A frame, the values that set its parameters, and the pinned answer for each set of them that is sent: "" is none. */
+  const cases: readonly (readonly [what: string, frame: ReturnType<typeof total>, values: Record<string, BindValue>, answers: Record<string, ReturnType<typeof row>>])[] = [
+    ["beside an and", total(keyed.filter((r) => r.sym.eq(p("a")))), { a: "K07" }, { "": row(2016, 64), a: row(7, 1) }],
+    ["beside an or", total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq("K01")))), { a: "K07" }, { "": row(1, 1), a: row(8, 2) }],
+    ["under a not", total(keyed.filter((r) => r.sym.eq(p("a")).not())), { a: "K07" }, { "": row(2016, 64), a: row(2009, 63) }],
+    ["a list", total(keyed.filter((r) => r.sym.isIn(p("a")))), { a: ["K07", "K08"] }, { "": row(2016, 64), a: row(15, 2) }],
+    ["a range, each bound on its own", total(keyed.filter((r) => r.sym.between(p("a"), p("b")))), { a: "K10", b: "K12" }, { "": row(2016, 64), a: row(1971, 54), b: row(78, 13), "a,b": row(33, 3) }],
+    ["two parameters in one criterion, which goes when either does", total(keyed.filter((r) => r.qty.add(param.optional("a", t.UInt32)).lt(param.optional("b", t.UInt64)))), { a: 5, b: 20 }, { "": row(2016, 64), a: row(2016, 64), b: row(2016, 64), "a,b": row(105, 15) }],
+    ["an or with an operand that stays, under a not", total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq("K01")).not())), { a: "K07" }, { "": row(2015, 63), a: row(2008, 62) }],
+    ["one parameter in two criteria", total(keyed.filter((r) => [r.sym.ge(p("a")), r.sym.le(p("a")).or(r.qty.gt(60))])), { a: "K30" }, { "": row(186, 3), a: row(216, 4) }],
+    ["an and with an operand that stays, beside an or", total(keyed.filter((r) => r.sym.ge(p("a")).and(r.qty.lt(40)).or(r.sym.eq(p("b")).and(r.qty.gt(1))))), { a: "K38", b: "K50" }, { "": row(2016, 64), a: row(2015, 62), b: row(830, 41), "a,b": row(127, 3) }],
+    ["a reduction's where", keyed.agg((r) => ({ s: r.qty.sum().where(r.sym.eq(p("a"))), n: count().where(r.sym.eq(p("a")).not()) })), { a: "K07" }, { "": row(2016, 64), a: row(7, 63) }],
+  ];
+  /** Granules the primary key selects, as EXPLAIN prints them: "selected/all". A plan with no condition on the key prints none, and reads them all. */
+  const granules = (frame: ReturnType<typeof total>, sent: Record<string, unknown>, tail: string) => {
+    const compiled = frame.sql();
+    const plan = db.query(`EXPLAIN indexes = 1 ${compiled.sql} ${tail}`, { ...wireParams(compiled), ...sent }).map((line) => Object.values(line)[0]).join("\n");
+    return /Granules: (\d+\/\d+)/.exec(plan.slice(plan.indexOf("PrimaryKey")))?.[1] ?? "64/64";
+  };
+  for (const analyzer of both) {
+    const tail = `SETTINGS enable_analyzer = ${analyzer}`;
+    for (const [what, frame, values, answers] of cases) {
+      assert.deepEqual(frame.sql().unbound.map((u) => [u.name, u.required]), Object.keys(values).map((name) => [name, false]), what);
+      for (const [names, answer] of Object.entries(answers)) {
+        const which = `${what}, sent: ${names || "none"}, analyzer ${analyzer}`;
+        const set = Object.fromEntries(Object.entries(values).filter(([name]) => names.split(",").includes(name)));
+        const sent = setParams(frame, set);
+        // The same frame with each parameter bound or omitted where it is compiled: the query that S26 removes criteria from.
+        const specialised = frame.bind(Object.fromEntries(Object.keys(values).map((name) => [name, set[name]])));
+        assert.deepEqual(db.run(frame, { enable_analyzer: analyzer }, sent), answer, which);
+        assert.deepEqual(db.run(specialised, { enable_analyzer: analyzer }), answer, which);
+        assert.equal(granules(frame, sent, tail), granules(specialised, {}, tail), which);
+      }
+    }
+    // The key is read: one symbol is one granule or two of the 64, and nothing sent reads them all.
+    const [, one, value] = cases[0]!;
+    assert.match(granules(one, setParams(one, value), tail), /^[12]\/64$/, `analyzer ${analyzer}`);
+    assert.equal(granules(one, {}, tail), "64/64", `analyzer ${analyzer}`);
+  }
+  // The text itself: the two spellings of spec §10, and no other spelling of a flag.
+  const where = (frame: { sql(): { sql: string } }) => / WHERE (.*)$/.exec(frame.sql().sql)?.[1];
+  assert.equal(where(cases[0]![1]), "({_chdf_set_a:UInt8} = 0 OR (_chdf_0.`sym` = {a:String}))");
+  assert.equal(where(cases[1]![1]), "(({_chdf_set_a:UInt8} = 1 AND (_chdf_0.`sym` = {a:String})) OR (_chdf_0.`sym` = {_chdf_p0:String}))");
+  // Whoever runs it sends every flag, and a value for a parameter that is omitted too: the server reads each substitution.
+  const [, frame] = cases[0]!;
+  assert.deepEqual(wireParams(frame.sql()), { _chdf_set_a: "0", a: "" });
+  assert.throws(() => db.query(frame.sql().sql, { _chdf_set_a: "0" }), /Substitution `a` is not set/);
+
+  // What the two forms cannot say is refused by name (decision 0031): an or whose every operand may go, beside an and.
+  // S26 says the or goes with its operands, which is true there; the forms make it false.
+  const either = total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq(p("b")))));
+  assert.throws(() => either.sql(), /^ChdfError: E-CAPABILITY: sql\(\) with "a", "b" unbound where every operand of an or/);
+  // With one of the two bound, or omitted where the plan is compiled, an operand stays or the or is one criterion: it compiles.
+  const half = either.bind({ b: "K09" });
+  assert.deepEqual(db.run(half, {}, setParams(half, { a: "K07" })), row(16, 2));
+  assert.deepEqual(db.run(half), row(9, 1));
+  assert.deepEqual(db.run(either.bind({ b: undefined })), row(2016, 64));
+  // Measured for whoever rules on it, and not written by `sql()`: a condition on the flags alone before the or says when it
+  // has gone. It gives the rows S26 gives and reads the key as the specialised query does, with the analyzer on and off.
+  const [fa, fb] = ["{_chdf_set_a:UInt8}", "{_chdf_set_b:UInt8}"];
+  const guarded = `((${fa} = 0 AND ${fb} = 0) OR ((${fa} = 1 AND sym = {a:String}) OR (${fb} = 1 AND sym = {b:String})))`;
+  const raw = (where: string, params: Record<string, unknown>, tail: string) => {
+    const sum = db.query(`SELECT ifNull(sum(qty), 0) AS s FROM market.flagged WHERE ${where} ${tail}`, params)[0]?.["s"];
+    const plan = db.query(`EXPLAIN indexes = 1 SELECT sum(qty) AS s FROM market.flagged WHERE ${where} ${tail}`, params).map((line) => Object.values(line)[0]).join("\n");
+    return [sum, /Granules: (\d+\/\d+)/.exec(plan.slice(plan.indexOf("PrimaryKey")))?.[1] ?? "64/64"];
+  };
+  for (const analyzer of both) {
+    const tail = `SETTINGS enable_analyzer = ${analyzer}`;
+    const sent = (a: number, b: number) => ({ _chdf_set_a: a, a: a ? "K07" : "", _chdf_set_b: b, b: b ? "K09" : "" });
+    assert.deepEqual(raw(guarded, sent(0, 0), tail), ["2016", "64/64"], `analyzer ${analyzer}`);
+    assert.deepEqual(raw(guarded, sent(1, 0), tail), raw("sym = {a:String}", { a: "K07" }, tail), `analyzer ${analyzer}`);
+    assert.deepEqual(raw(guarded, sent(0, 1), tail), raw("sym = {b:String}", { b: "K09" }, tail), `analyzer ${analyzer}`);
+    assert.deepEqual(raw(guarded, sent(1, 1), tail), raw("(sym = {a:String} OR sym = {b:String})", { a: "K07", b: "K09" }, tail), `analyzer ${analyzer}`);
+    assert.equal(raw(guarded, sent(1, 1), tail)[0], "16");
+  }
+});
+
+test("presence flags: on drawn trees of and, or and not over criteria on optional parameters, what is sent with each set of them is what the query with the other criteria removed gives", () => {
+  // The server is to make the removal S26 makes (spec §10). Every tree a seed draws is run flagged, once for each set of its
+  // parameters, beside the same frame with those bound and the others omitted where it is compiled.
+  const keyed = flagged();
+  const values: Record<string, BindValue> = { a: "K07", b: 20, c: "K50" };
+  const next = rng(26);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  type R = (typeof keyed)["c"];
+  const criterion = (r: R) => pick([() => r.sym.eq(param.optional("a")), () => r.sym.ge(param.optional("a")), () => r.qty.lt(param.optional("b")), () => r.sym.le(param.optional("c")), () => r.qty.add(param.optional("b", t.UInt32)).gt(70), () => r.sym.eq("K01"), () => r.qty.gt(40)])();
+  const tree = (r: R, depth: number): ReturnType<typeof criterion> => {
+    const roll = next();
+    if (depth === 0 || roll < 0.25) return criterion(r);
+    if (roll < 0.4) return tree(r, depth - 1).not();
+    return roll < 0.7 ? tree(r, depth - 1).and(tree(r, depth - 1)) : tree(r, depth - 1).or(tree(r, depth - 1));
+  };
+  let [refused, compared] = [0, 0];
+  for (let drawn = 0; drawn < 60; drawn++) {
+    const frame = keyed.filter((r) => Array.from({ length: 1 + Math.floor(next() * 2) }, () => tree(r, 3))).agg((r) => ({ s: r.qty.sum(), n: count(), lo: r.sym.min() }));
+    let compiled: ReturnType<typeof frame.sql>;
+    try {
+      compiled = frame.sql();
+    } catch (error) {
+      // A tree the two forms cannot say: refused by name, never written another way.
+      assert.match(String(error), /^ChdfError: E-CAPABILITY: sql\(\) with .* unbound where every operand of an or/, `tree ${drawn}`);
+      refused++;
+      continue;
+    }
+    assert.ok(!/_chdf_set_\w+:UInt8\} = 0 AND |_chdf_set_\w+:UInt8\} = 1 OR /.test(compiled.sql), `tree ${drawn}: a flag in a form that is not one of the two\n${compiled.sql}`);
+    const names = compiled.unbound.map((u) => u.name);
+    for (let set = 0; set < 1 << names.length; set++) {
+      const sent = Object.fromEntries(names.filter((_, i) => set & (1 << i)).map((name) => [name, values[name]!]));
+      const specialised = frame.bind(Object.fromEntries(names.map((name) => [name, sent[name]])));
+      assert.deepEqual(db.run(frame, {}, setParams(frame, sent)), db.run(specialised), `tree ${drawn}, sent: ${Object.keys(sent).join(",") || "none"}\n${compiled.sql}`);
+      compared++;
+    }
+  }
+  assert.ok(refused >= 3 && refused <= 30 && compared >= 100, `${refused} trees refused, ${compared} comparisons`);
 });
 
 test("S26 [fixture]: an omitted parameter removes its criterion from a reduction's where, and a where left with nothing restricts nothing", () => {

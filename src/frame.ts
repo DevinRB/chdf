@@ -3,21 +3,23 @@
 // (L2), and nothing here touches the network, the clock or storage (L10).
 //
 // Every verb here is a builder: it checks what it was handed against the schema,
-// makes its plan node and works out the schema of the result. Whether `sql()`
-// can lower that node yet is the compiler's business (sql.ts), which refuses by
-// name what it cannot.
+// makes its plan node and works out the schema of the result. Pass 1 of the
+// compiler (bind.ts) gives a plan to these same verbs again, so what is checked
+// here is what a plan from anywhere is held to. Whether `sql()` can lower a node
+// yet is the compiler's business, which refuses by name what it cannot.
 //
 // Nothing here reads the keys of `c` in order: `cols` is the order of the
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
 import type { Advisory } from "../spec/contracts.ts";
+import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, choice, count, list, natural, row, sortKey, type Node } from "./expr.ts";
-import { readRoles } from "./load.ts";
+import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
-import { compile, userName, type Col, type Compiled } from "./sql.ts";
+import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { duration, fixedDuration } from "./value.ts";
 
@@ -45,6 +47,7 @@ function namespace(cols: readonly Col[], reuse?: Namespace, side?: "left" | "rig
  * Where the value is an object that can be seen, and is refused; write `["__proto__"]`.
  */
 function entries(record: unknown, what: string): [string, unknown][] {
+  if (LISTED.has(record as object)) return record as [string, unknown][];
   if (record === null || typeof record !== "object") return fail("E-TYPE", `${what} takes a record.`);
   const proto: unknown = Object.getPrototypeOf(record);
   if (proto !== null && Object.getPrototypeOf(proto) !== null) {
@@ -52,6 +55,13 @@ function entries(record: unknown, what: string): [string, unknown][] {
   }
   return Object.entries(record);
 }
+
+const LISTED = new WeakSet<object>();
+/**
+ * A record as the list of its entries, for pass 1: a plan holds its names in an order of its own, which may
+ * hold one twice, and a record can say neither.
+ */
+export const listed = <T extends object>(pairs: T): T => (LISTED.add(pairs), pairs);
 
 /** Criteria, as a callback returns them or as they are passed: each a boolean row expression. */
 function criteria(made: unknown, into: Node[]): void {
@@ -109,6 +119,7 @@ export class Fr {
       bindings = new Map([...other.#bindings, ...bindings]);
     }
     const same = cols === this.cols;
+    if (!cols.length) fail("E-TYPE", "A frame needs at least one column.");
     return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c));
   }
 
@@ -171,6 +182,7 @@ export class Fr {
   rename(names: Record<string, string>): Fr {
     const pairs = entries(names, "rename").map(([from, to]) => [this.#has(from).name, userName(to, "rename")] as const);
     if (pairs.length === 0) return this;
+    unique(pairs.map(([from]) => from), "rename");
     const map = new Map(pairs);
     return this.#make({ kind: "rename", source: this.node, pairs: Object.freeze(pairs) }, this.cols.map((c) => (map.has(c.name) ? { name: map.get(c.name)!, rt: c.rt } : c)));
   }
@@ -181,6 +193,7 @@ export class Fr {
 
   #assign(made: readonly (readonly [string, Ex])[]): Fr {
     if (made.length === 0) return this;
+    unique(made.map(([name]) => name), "assign");
     const exprs: Named[] = made.map(([name, ex]) => [name, row(ex, `The column ${name}`).node]);
     const replaced = new Map(made.map(([name, ex]) => [name, ex.rt]));
     const cols = [
@@ -435,16 +448,16 @@ export class Fr {
   }
 
   toIR(): Plan {
-    return Object.freeze({ irVersion: IR_VERSION, root: this.node });
+    return known(Object.freeze({ irVersion: IR_VERSION, root: this.node }));
   }
 
   /**
    * What compiles and is worth a second look. What is built of it is S25: a literal or a bound value
-   * outside a declared list (spec §4.2). It compiles the plan to find them, so it refuses what `sql()` refuses.
+   * outside a declared list (spec §4.2). Pass 1 finds them and no SQL is written, so it refuses what pass 1 refuses.
    */
   advise(): readonly Advisory[] {
     const advice: Advisory[] = [];
-    compile(this.node, this.#sources, this.#bindings, advice);
+    bind(this.node, this.#sources, this.#bindings, advice);
     return Object.freeze(advice);
   }
 }
@@ -464,7 +477,7 @@ export class Table extends Fr {
   readonly opened = true;
 
   constructor(database: string, table: string, cols: readonly Col[]) {
-    super(scan(database, table), cols, new Map([[`${database}.${table}`, cols]]), new Map());
+    super(scan(database, table), cols, new Map([[sourceKey(database, table), cols]]), new Map());
     this.database = database;
     this.table = table;
     Object.freeze(this);
@@ -484,7 +497,7 @@ export function tableRef(database: string, table: string, columns?: Record<strin
     return Object.freeze({ name: userName(name, "A column"), rt: (spec as TypeSpecImpl).rt });
   });
   if (cols.length === 0) fail("E-TYPE", "A table needs at least one column.");
-  return new Fr(node, Object.freeze(cols), new Map([[`${database}.${table}`, cols]]), new Map());
+  return new Fr(node, Object.freeze(cols), new Map([[sourceKey(database, table), cols]]), new Map());
 }
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1). There is no transport yet.

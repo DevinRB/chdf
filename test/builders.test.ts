@@ -15,7 +15,8 @@ import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, t, tableRef, when, type AnyFrame } from "../src/index.ts";
 import { BINARY, KERNELS, UNARY } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
-import { compile, type Col } from "../src/sql.ts";
+import { compile } from "../src/bind.ts";
+import { sourceKey, type Col } from "../src/sql.ts";
 import { model, other, probe, uses } from "../dogfood/uses.ts";
 import { surface } from "../tools/surface.ts";
 import { checkL1, checkL2, checkL10, controls, frames, more, odd } from "./builders.ts";
@@ -108,13 +109,13 @@ const everyNode = (value: unknown, visit: (node: Record<string, Json>, key: stri
   }
 };
 
-const sources = new Map<string, readonly Col[]>([
+const sources = new Map<string, readonly Col[]>(([
   ["probe.probe", cols(probe)],
   ["probe.other", cols(other)],
   ["probe.third", cols(uses["tableRef"]!())],
   ["probe.listed", cols(model.db.probe.listed)],
   ["x.y", cols(tableRef("x", "y", { then: t.String, constructor: t.String, ["__proto__"]: t.String, c: t.String, filter: t.Float64, join: t.String, "http.route": t.String, "2024": t.UInt8, is: t.String }))],
-]);
+] as const).map(([name, columns]) => [sourceKey(...(name.split(".") as [string, string])), columns]));
 
 test("L11 [fixture]: every plan a builder makes is a permalink: it loads from its bytes as the same plan, frozen, with the same hash, and compiles or refuses as the built one does", () => {
   for (const [name, make] of Object.entries(frames)) {
@@ -192,8 +193,8 @@ test("what the loader does not read has no builder: the contracts name it, and i
   // What would build one of them refuses by name, so no plan can hold one.
   const library = chdf as unknown as Record<string, (...args: unknown[]) => unknown>;
   for (const name of ["expr", "sql", "connect"]) assert.equal(code(() => library[name]!()), "E-CAPABILITY", name);
-  // `catalog` is built, and the frames it makes are scans. A frame over a plan, which could hold any node, is not.
-  assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery" } })), "E-CAPABILITY");
+  // `catalog` is built, and the frames it makes are scans. A frame over a plan reads the plan as `loadPlan` does, which reads no such node.
+  assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery" } })), "E-IR");
   assert.equal((model.db.probe.listed.toIR().root as { kind: string }).kind, "scan");
   assert.equal(code(() => (chdf.fn as unknown as Record<string, () => unknown>)["sleep"]!()), "E-CAPABILITY");
   assert.equal(code(() => (chdf.aggFn as unknown as Record<string, () => unknown>)["groupArray"]!()), "E-CAPABILITY");
@@ -686,7 +687,7 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
   let compile = 0;
   for (const [name, make] of Object.entries(frames)) {
     const text = sqlOf(make());
-    assert.match(text, /^(SELECT |E-CAPABILITY: (Compiling |sql\(\) with the optional parameter))/, name);
+    assert.match(text, /^(SELECT |E-CAPABILITY: Compiling )/, name);
     if (text.startsWith("SELECT ")) compile++;
   }
   assert.ok(compile >= 45, `${compile} of the plans here compile`);

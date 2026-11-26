@@ -9,7 +9,8 @@ import { types } from "node:util";
 import * as chdf from "../src/index.ts";
 import { ChdfError, count, loadPlan, param, t, type LoadOptions, type Plan } from "../src/index.ts";
 import { MAX_DEPTH, MAX_NODES } from "../src/load.ts";
-import { compile, quote, type Col } from "../src/sql.ts";
+import { compile } from "../src/bind.ts";
+import { quote, sourceKey, type Col } from "../src/sql.ts";
 import { t as runtimeTypes } from "../src/types.ts";
 import { corpus } from "./corpus.ts";
 import { trades } from "./fixture.ts";
@@ -24,7 +25,7 @@ type Row = Record<string, any>;
 
 const SAFE: LoadOptions = { mode: "safe" };
 const ANY_SIZE: LoadOptions = { mode: "safe", maxNodes: 1e9, maxDepth: 1e9 };
-const tradeSources = new Map([["market.trades", (trades as unknown as { cols: readonly Col[] }).cols]]);
+const tradeSources = new Map([[sourceKey("market", "trades"), (trades as unknown as { cols: readonly Col[] }).cols]]);
 
 /** "loaded", or the code of the ChdfError. Anything else thrown is a failure of the test. */
 function outcome(plan: unknown, options: LoadOptions = SAFE): string {
@@ -191,7 +192,7 @@ test("L8, L11 [fixture]: SQL in any string of a plan is refused, or arrives as o
     let scan = plan.root as unknown as { source?: never; database: string; table: string };
     while (scan.source) scan = scan.source;
     try {
-      const { sql, params } = compile(plan.root as never, new Map([[`${scan.database}.${scan.table}`, tradeSources.get("market.trades")!]]), bindings);
+      const { sql, params } = compile(plan.root as never, new Map([[sourceKey(scan.database, scan.table), tradeSources.get(sourceKey("market", "trades"))!]]), bindings);
       return { ...skeleton(sql), params };
     } catch (error) {
       return (error as ChdfError).code;
@@ -242,8 +243,10 @@ test("L8, L11 [fixture]: SQL in any string of a plan is refused, or arrives as o
     }
   }
   // An alias that a later verb names (`notional`, `n`) cannot be changed without that verb failing by name, so it never gets as far as SQL.
-  assert.deepEqual([...positions].sort(), ["database", "keys", "measures", "names", "table", "value"]);
-  assert.ok(asName > 500 && asValue > 200 && refused > 5000, `${asName} as names, ${asValue} as values, ${refused} refused`);
+  // Nor can a name a `drop` lists: pass 1 holds it to the columns of the frame, as the verb does (issue #96).
+  assert.deepEqual([...positions].sort(), ["database", "keys", "measures", "table", "value"]);
+  // 375 arrive as names now that a text in the names of a `drop` is refused by name: the floor was 500 while those were counted.
+  assert.ok(asName > 350 && asValue > 200 && refused > 5000, `${asName} as names, ${asValue} as values, ${refused} refused`);
 });
 
 test("L11 [fixture]: an IR version of this major loads as it is written, and a newer major is E-IR (spec §3.1)", () => {
@@ -275,7 +278,7 @@ test("L11 [fixture]: a name is any text the server can hold, __proto__ and 2024 
     const loaded = loadPlan(JSON.stringify(plan), SAFE);
     assert.equal(canonicalize(loaded), JSON.stringify(sortedCopy(plan)), name);
     const cols = [name, "b"].map((n) => ({ name: n, rt: runtimeTypes.String.rt }));
-    const { sql } = compile(loaded.root as never, new Map([[`${name}.${name}`, cols]]), new Map());
+    const { sql } = compile(loaded.root as never, new Map([[sourceKey(name, name), cols]]), new Map());
     assert.equal(sql, `SELECT _chdf_0.${quote(name)} AS ${quote(name)}, _chdf_0.\`b\` AS \`b\` FROM ${quote(name)}.${quote(name)} AS _chdf_0`, name);
   }
   for (const value of ["", "\0", "a\0b", "'", " ", "x".repeat(1_000_000)]) {

@@ -218,7 +218,7 @@ built     TableHandle.open
 built     Catalog.db
 built     Catalog.catalogVersion
 built     Catalog.table
-specified Catalog.frame
+built     Catalog.frame
 specified Catalog.annotate
 specified Catalog.info
 specified Catalog.guide

@@ -4,11 +4,11 @@
 //
 // Also here: the compiler mutants a search must find, and the disagreements that are known.
 
-import { Engine, type Row } from "../dogfood/engine.ts";
+import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, bindingsOf, frameOf, generateCase, reached, show, spec, tableOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, spec, tableOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -145,9 +145,12 @@ export function planData(c: Case): Plan {
   return JSON.parse(canonicalize(frameOf(c).toIR())) as Plan;
 }
 
-/** What the reference says a case means. */
+/**
+ * What the reference says a case means. A parameter set when the plan runs is a parameter that is bound, and one
+ * omitted then is one that is omitted (S26): the interpreter is handed both as bindings, and knows no flag.
+ */
 export function reference(c: Case, watch?: Watch): Answer {
-  return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), bindingsOf(c), watch);
+  return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), new Map([...bindingsOf(c), ...bindingsOf(c, true)]), watch);
 }
 
 /** An engine with the generated tables in it. */
@@ -183,7 +186,9 @@ export class Lab {
     const frame = frameOf(c);
     const compiled = frame.sql();
     reached.add("Frame.sql");
-    if (compiled.unbound.length) throw new Error(`unbound: ${compiled.unbound.map((p) => p.name).join(", ")}`);
+    const required = compiled.unbound.filter((p) => p.required);
+    if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
+    if (compiled.unbound.length) reached.add("presence flags");
     const answer = reference(c);
     if (answer.unspecified.length || answer.indeterminate.length) return { kind: "open", why: [...answer.unspecified, ...answer.indeterminate] };
     const sql = mutate(compiled.sql);
@@ -191,7 +196,8 @@ export class Lab {
     let rows: Row[];
     try {
       this.queries++;
-      rows = this.engine.query(sql, wireParams(compiled));
+      // An optional parameter the plan was compiled without is sent as omitted, unless the case sets it: its flag, and its value.
+      rows = this.engine.query(sql, { ...wireParams(compiled), ...setParams(frame, sentOf(c)) });
     } catch (error) {
       return { kind: "disagree", what: `the server refuses it: ${String(error).split("\n")[0]!.slice(0, 300)}`, sql };
     }
@@ -251,7 +257,7 @@ const calls = (c: Case, method: string): Extract<X, { x: "call" }>[] => expressi
 
 /** Whether a case sends a DateTime, or a DateTime64 with no fraction, in the first 10 000 seconds of 1970. */
 function earlyInstant(c: Case): boolean {
-  return frameOf(c).sql().params.some((p) => /^(Array\()?DateTime(\(|64\(0)/.test(p.type) && [p.value].flat().some((value) => Number(value) >= 0 && Number(value) < 10_000));
+  return frameOf(c).bind(sentOf(c)).sql().params.some((p) => /^(Array\()?DateTime(\(|64\(0)/.test(p.type) && [p.value].flat().some((value) => Number(value) >= 0 && Number(value) < 10_000));
 }
 
 const wide = (c: Case): boolean => /Int(128|256)/.test(show([c.columns, c.steps]));
@@ -380,6 +386,8 @@ export interface Mutant {
 
 export const MUTANTS: readonly Mutant[] = [
   { id: "lt-for-le", rule: "§5.4 comparisons", bug: "<= lowered as <", mutate: (sql) => sql.replaceAll(" <= ", " < ") },
+  { id: "flag-unread", rule: "S26, §10", bug: "a presence flag beside an and that is not read: an omitted parameter restricts, by the value sent in its place", mutate: (sql) => sql.replace(/\{_chdf_set_\w+:UInt8\} = 0 OR /g, "1 = 0 OR ") },
+  { id: "flag-forms-exchanged", rule: "S26, §10", bug: "beside an or, the form that belongs beside an and: an omitted parameter lets every row through", mutate: (sql) => sql.replace(/\{(_chdf_set_\w+):UInt8\} = 1 AND /g, "{$1:UInt8} = 0 OR ") },
   { id: "sum-null-guard", rule: "S4", bug: "sum without its NULL guard: NULL, not 0, over no values", mutate: (sql) => rewriteCalls(sql, "ifNull", (args) => (args.startsWith("sum(") && args.endsWith(", 0") ? args.slice(0, -3) : undefined)) },
   { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg(") },
   { id: "floor-division", rule: "S14", bug: "/ lowered as integer division", mutate: (sql) => rewriteCalls(sql, "", (args) => (/^toFloat64\(.*\) \/ toFloat64\(.*\)$/s.test(args) ? `floor(${args})` : undefined)) },

@@ -2,7 +2,8 @@
 // the transport (spec §9.2): canonical text becomes the text the server parses.
 
 import { notYet } from "./errors.ts";
-import type { BoundParam } from "./sql.ts";
+import { typeOf } from "./load.ts";
+import type { BoundParam, ParamInfo } from "./sql.ts";
 import type { Canonical } from "./value.ts";
 
 function one(type: string, value: Canonical): unknown {
@@ -34,9 +35,31 @@ function one(type: string, value: Canonical): unknown {
   return value;
 }
 
-/** The parameters of a compiled query, by name, in the text form the server reads. */
-export function wireParams(query: { readonly params: readonly BoundParam[] }): Record<string, unknown> {
+/**
+ * A value the type holds, for a parameter that is omitted: the server reads every substitution, and uses this one
+ * for nothing (spec §10). It is the zero of the type where there is one and the wire carries it: an Enum has its
+ * first label, and an instant is 100 000 seconds after the epoch, because the server does not read a DateTime
+ * sent as a number below 10 000.
+ */
+function zero(type: string): Canonical {
+  if (type.startsWith("Array(")) return [];
+  const { kind, labels, precision = 0 } = typeOf(type);
+  if (kind === "time") return `1${"0".repeat(5 + precision)}`;
+  return kind === "enum" ? labels![0]! : kind === "bool" ? "false" : kind === "string" ? "" : kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : kind === "ip" ? (type === "IPv4" ? "0.0.0.0" : "::") : "0";
+}
+
+/**
+ * The parameters of a compiled query, by name, in the text form the server reads. An optional parameter the
+ * query leaves unbound is omitted (S26): its presence flag is sent as 0, and with it a value of its type.
+ * Whoever sets one sends its flag as 1 and its value.
+ */
+export function wireParams(query: { readonly params: readonly BoundParam[]; readonly unbound?: readonly ParamInfo[] }): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const p of query.params) out[p.name] = one(p.type, p.value);
+  for (const p of query.unbound ?? []) {
+    if (p.required) continue;
+    out[`_chdf_set_${p.name}`] = "0";
+    out[p.name] = one(p.type, zero(p.type));
+  }
   return out;
 }

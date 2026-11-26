@@ -25,7 +25,17 @@ import { wireParams } from "../src/index.ts";
 export type Row = Record<string, string | null>;
 
 export interface Runnable {
-  sql(): { readonly sql: string; readonly params: readonly unknown[]; readonly unbound: readonly { readonly name: string }[] };
+  sql(): { readonly sql: string; readonly params: readonly unknown[]; readonly unbound: readonly { readonly name: string; readonly required: boolean }[] };
+}
+
+/**
+ * What whoever runs a query sends to set optional parameters the query left unbound (spec §10): for each, its
+ * presence flag as 1 and its value, in the text `bind` gives that value. One that is not named stays omitted,
+ * which is what `wireParams` sends.
+ */
+export function setParams(frame: { bind(values: Record<string, never>): Runnable }, values: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const bound = wireParams(frame.bind(values as Record<string, never>).sql() as never);
+  return Object.fromEntries(Object.keys(values).flatMap((name) => [[name, bound[name]], [`_chdf_set_${name}`, "1"]]));
 }
 
 /** Session settings applied to every statement of a run. */
@@ -235,12 +245,16 @@ export class Engine {
     return Object.fromEntries(Object.entries(pins).filter(([name]) => !missing.includes(name))) as Partial<S>;
   }
 
-  /** Compiles a frame and runs it. `settings` is appended where the server has them, for the settings matrix (L9). */
-  run(frame: Runnable, settings: Record<string, string | number> = {}): Row[] {
+  /**
+   * Compiles a frame and runs it. `settings` is appended where the server has them, for the settings matrix (L9).
+   * An optional parameter the frame leaves unbound is omitted, unless `sent` sets it (`setParams`).
+   */
+  run(frame: Runnable, settings: Record<string, string | number> = {}, sent: Readonly<Record<string, unknown>> = {}): Row[] {
     const compiled = frame.sql();
-    if (compiled.unbound.length) throw new Error(`unbound: ${compiled.unbound.map((p) => p.name).join(", ")}`);
+    const required = compiled.unbound.filter((p) => p.required);
+    if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
     const tail = Object.entries(this.existing(settings)).map(([name, value]) => `${name} = ${value}`).join(", ");
-    return this.query(tail ? `${compiled.sql} SETTINGS ${tail}` : compiled.sql, wireParams(compiled as never));
+    return this.query(tail ? `${compiled.sql} SETTINGS ${tail}` : compiled.sql, { ...wireParams(compiled as never), ...sent });
   }
 
   version(): string {
