@@ -1,0 +1,39 @@
+<!--
+  E8: the `handlers` seal target (spec §12.2), as two predefined queries.
+  Copy into /etc/clickhouse-server/config.d/ of each server and restart it:
+
+    docker cp experiments/E8/handlers.xml exp-ch263:/etc/clickhouse-server/config.d/exp_e8.xml
+    docker restart exp-ch263
+
+  <defaults/> keeps the ordinary HTTP interface, which the experiment needs for everything else.
+  A real deployment of this target removes it: that is what locks the shape.
+-->
+<clickhouse>
+  <http_handlers>
+    <rule>
+      <url>/q/flagged</url>
+      <methods>GET,POST</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>SELECT sum(qty) AS s, count() AS c FROM exp_e8.trades WHERE ({_chdf_set_sym:UInt8} = 0 OR sym = {sym:String})</query>
+      </handler>
+    </rule>
+    <rule>
+      <url>/q/present</url>
+      <methods>GET,POST</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>SELECT sum(qty) AS s, count() AS c FROM exp_e8.trades WHERE sym = {sym:String}</query>
+      </handler>
+    </rule>
+    <rule>
+      <url>/q/absent</url>
+      <methods>GET,POST</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>SELECT sum(qty) AS s, count() AS c FROM exp_e8.trades</query>
+      </handler>
+    </rule>
+    <defaults/>
+  </http_handlers>
+</clickhouse>

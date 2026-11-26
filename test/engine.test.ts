@@ -121,6 +121,41 @@ test("S25, S26 [fixture]: parameters bind by type, and an omitted one removes it
   assert.equal(n({ side: "BUY", symbols: undefined, lo: 2, hi: 3 }), "2");
 });
 
+test("S26 [fixture]: the server folds a presence flag before it reads the key, and refuses an unset substitution", () => {
+  // What the presence-flag lowering of spec §10 will rely on (experiment E8, decision 0018). 64 symbols, one granule each.
+  db.exec("CREATE TABLE market.keyed (sym String, qty UInt32) ENGINE = MergeTree ORDER BY sym SETTINGS index_granularity = 1");
+  db.exec("INSERT INTO market.keyed SELECT concat('K', leftPad(toString(number), 2, '0')), number FROM numbers(64)");
+  const flag = "{_chdf_set_sym:UInt8}";
+  const beside = { and: `(${flag} = 0 OR sym = {sym:String})`, or: `(${flag} = 1 AND sym = {sym:String})`, unfoldable: `(materialize(${flag}) = 0 OR sym = {sym:String})` };
+  const set = { _chdf_set_sym: 1, sym: "K07" };
+  const omitted = { _chdf_set_sym: 0, sym: "" };
+  for (const analyzer of both) {
+    const tail = `SETTINGS enable_analyzer = ${analyzer}`;
+    const sum = (where: string, params: Record<string, unknown>) => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${where} ${tail}`, params)[0]?.["s"];
+    /** Granules the primary key selects, as EXPLAIN prints them: "selected/all". */
+    const granules = (where: string, params: Record<string, unknown>) => {
+      const plan = db.query(`EXPLAIN indexes = 1 SELECT sum(qty) AS s FROM market.keyed WHERE ${where} ${tail}`, params).map((row) => Object.values(row)[0]).join("\n");
+      return /Granules: (\d+\/\d+)/.exec(plan.slice(plan.indexOf("PrimaryKey")))?.[1];
+    };
+    const specialised = granules("sym = {sym:String}", { sym: "K07" });
+    assert.match(specialised ?? "", /^[12]\/64$/, `analyzer ${analyzer}`);
+    // Set: the flagged form selects what the specialised form selects, beside an `and` and beside an `or`.
+    assert.equal(granules(beside.and, set), specialised, `analyzer ${analyzer}`);
+    assert.equal(granules(beside.or, set), specialised, `analyzer ${analyzer}`);
+    assert.equal(sum(beside.and, set), "7");
+    assert.equal(sum(beside.or, set), "7");
+    // Omitted: true beside an `and`, false beside an `or`.
+    assert.equal(sum(beside.and, omitted), "2016");
+    assert.equal(sum(beside.or, omitted), "0");
+    // The control: a flag that is not a constant gives the same rows and loses the key, so this test can see a form that does not fold.
+    assert.equal(sum(beside.unfoldable, set), "7");
+    assert.equal(granules(beside.unfoldable, set), "64/64", `analyzer ${analyzer}`);
+  }
+  // An omitted parameter still needs a value: the substitution is checked before anything is folded.
+  assert.throws(() => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${beside.and}`, { _chdf_set_sym: 0 }), /Substitution `sym` is not set/);
+  assert.throws(() => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${beside.and}`, { sym: "K07" }), /Substitution `_chdf_set_sym` is not set/);
+});
+
 test("§4.4: value lists are ordinary plans", () => {
   assert.deepEqual(db.run(trades.valueCounts("symbol")), [{ value: "QQQ", count: "2" }, { value: "SPY", count: "2" }]);
   assert.deepEqual(db.run(trades.valueCounts("side")), [{ value: "BUY", count: "3" }, { value: "SELL", count: "1" }]);
