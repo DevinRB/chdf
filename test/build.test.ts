@@ -1,6 +1,8 @@
 // The laws that hold before any SQL exists: L1, L2, L10, L15.
 
 import assert from "node:assert/strict";
+import { start } from "node:repl";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { canonicalize, count, param, planHash, t, tableRef } from "../src/index.ts";
 import { trades } from "./fixture.ts";
@@ -33,6 +35,33 @@ test("L2 [fixture]: a schema-preserving verb reuses the namespace, and a schema-
   assert.notEqual(assigned.c, trades.c);
   assert.equal(assigned.c.price, trades.c.price);
   assert.equal(assigned.c.symbol, trades.c.symbol);
+});
+
+test("L2 [fixture]: Node's completer offers the names of a namespace, and the namespace is as it was", async () => {
+  // What Tab calls in Node's REPL. The browsers' consoles are measured in experiments/E1.
+  const odd = tableRef("x", "y", { constructor: t.String, ["__proto__"]: t.String, then: t.String, ts: t.String, c: t.String, filter: t.String, "http.route": t.String, "2024": t.UInt8 });
+  const before = Object.entries(Object.getOwnPropertyDescriptors(odd.c));
+  const server = start({ input: new PassThrough(), output: new PassThrough(), terminal: false, prompt: "" });
+  server.context.odd = odd;
+  const complete = (line: string) => new Promise<string[]>((resolve, reject) => server.completer(line, (error, result) => (error || !result ? reject(error) : resolve(result[0].filter(Boolean)))));
+  try {
+    // After a dot a completer offers identifiers: `http.route` and `2024` are reached with brackets (spec §4.1).
+    assert.deepEqual((await complete("odd.c.")).sort(), ["odd.c.__proto__", "odd.c.c", "odd.c.constructor", "odd.c.filter", "odd.c.then", "odd.c.ts"]);
+    assert.deepEqual(await complete("odd.c.th"), ["odd.c.then"]);
+    // The frame offers its verbs, and no column: `ts` is a column only.
+    const onFrame = await complete("odd.");
+    assert.ok(onFrame.includes("odd.filter") && onFrame.includes("odd.c") && !onFrame.includes("odd.ts"));
+  } finally {
+    server.close();
+  }
+  assert.ok(Object.isFrozen(odd.c));
+  assert.equal(Object.getPrototypeOf(odd.c), null);
+  const after = Object.entries(Object.getOwnPropertyDescriptors(odd.c));
+  assert.equal(after.length, before.length);
+  for (const [i, [name, descriptor]] of after.entries()) {
+    assert.equal(name, before[i]![0]);
+    assert.ok("value" in descriptor && descriptor.value === before[i]![1].value && !descriptor.writable && !descriptor.configurable, `${name} is the data property it was`);
+  }
 });
 
 test("L10 [fixture]: building and compiling need no network, clock, randomness, timer or storage", () => {

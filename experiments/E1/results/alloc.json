@@ -1,0 +1,145 @@
+{
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "logicalCores": 4,
+  "memoryGiB": 16,
+  "os": "Linux 6.18.44-fc-v880 x64",
+  "hypervisor": true,
+  "loadAverage": [
+   2.5,
+   4.3,
+   8.2
+  ],
+  "commit": "331aa2f",
+  "date": "2026-11-26"
+ },
+ "node": "Node v22.23.5 (V8 12.4.254.21-node.57)",
+ "flags": [
+  "--expose-gc",
+  "--max-semi-space-size=64",
+  "--min-semi-space-size=64"
+ ],
+ "calibration": {
+  "100 objects {a, b} pushed to an array: 4 000 B and the array": {
+   "heap": {
+    "median": 6361,
+    "min": 6361,
+    "max": 6361,
+    "callsPerRun": 990
+   },
+   "sampled": {
+    "objects": 104.1,
+    "bytes": 6365,
+    "calls": 500,
+    "largestShares": [{"size":40,"perCall":99.01},{"size":1136,"perCall":1},{"size":672,"perCall":1},{"size":360,"perCall":1},{"size":152,"perCall":1.002},{"size":72,"perCall":1.004}]
+   }
+  },
+  "one array of 12 290 holes: 98 352 B": {
+   "heap": {
+    "median": 128300,
+    "min": 128300,
+    "max": 128300,
+    "callsPerRun": 51
+   },
+   "sampled": {
+    "objects": 1.048,
+    "bytes": 98390,
+    "calls": 500,
+    "largestShares": [{"size":98384,"perCall":1}]
+   }
+  }
+ },
+ "widths": {
+  "50": {
+   "verbs": {
+    "tableRef": {"bytes":{"median":26160,"min":21110,"max":28230,"callsPerRun":223},"sampled":{"objects":325.5,"bytes":23720,"calls":200,"largestShares":[{"size":56,"perCall":85.08},{"size":40,"perCall":96.02},{"size":32,"perCall":106},{"size":3136,"perCall":1},{"size":1600,"perCall":1},{"size":1320,"perCall":1}]},"retained":{"median":11056,"min":11056,"max":11060}},
+    "chain": {"bytes":{"median":24100,"min":23550,"max":26060,"callsPerRun":239},"sampled":{"objects":167.8,"bytes":23480,"calls":200,"largestShares":[{"size":3136,"perCall":2},{"size":1600,"perCall":2},{"size":56,"perCall":40.24},{"size":832,"perCall":2},{"size":48,"perCall":22.02},{"size":72,"perCall":14.05}]},"retained":{"median":6209,"min":6187,"max":6269}},
+    "filter": {"bytes":{"median":752.4,"min":752.4,"max":803.9,"callsPerRun":7691},"sampled":{"objects":12.35,"bytes":785.9,"calls":200,"largestShares":[{"size":56,"perCall":4.025},{"size":152,"perCall":1.005},{"size":96,"perCall":1.02},{"size":48,"perCall":2.015},{"size":72,"perCall":1.03},{"size":64,"perCall":1.02}]},"retained":{"median":433.9,"min":433.9,"max":434}},
+    "sortBy": {"bytes":{"median":504.2,"min":504.2,"max":505.5,"callsPerRun":10754},"sampled":{"objects":10.18,"bytes":515.6,"calls":200,"largestShares":[{"size":96,"perCall":1.01},{"size":48,"perCall":2.02},{"size":88,"perCall":1},{"size":72,"perCall":1.025},{"size":32,"perCall":2.03},{"size":24,"perCall":2.005}]},"retained":{"median":226.8,"min":226.8,"max":232.4}},
+    "limit": {"bytes":{"median":312,"min":312,"max":312.8,"callsPerRun":17379},"sampled":{"objects":4.155,"bytes":322.1,"calls":200,"largestShares":[{"size":128,"perCall":1},{"size":56,"perCall":2.025},{"size":72,"perCall":1.015}]},"retained":{"median":129.1,"min":129.1,"max":129.2}},
+    "assign": {"bytes":{"median":10680,"min":10550,"max":11080,"callsPerRun":568},"sampled":{"objects":51.23,"bytes":10640,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":1600,"perCall":1},{"size":832,"perCall":1},{"size":416,"perCall":2},{"size":752,"perCall":1},{"size":56,"perCall":10.03}]},"retained":{"median":4531,"min":4475,"max":4531}},
+    "rename": {"bytes":{"median":7973,"min":7968,"max":8137,"callsPerRun":768},"sampled":{"objects":26.21,"bytes":7982,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":1600,"perCall":1},{"size":832,"perCall":1},{"size":448,"perCall":1},{"size":416,"perCall":1},{"size":256,"perCall":1}]},"retained":{"median":4058,"min":4058,"max":4062}},
+    "drop": {"bytes":{"median":8664,"min":8585,"max":8689,"callsPerRun":727},"sampled":{"objects":26.45,"bytes":8681,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":1600,"perCall":1},{"size":832,"perCall":1},{"size":672,"perCall":1},{"size":448,"perCall":1},{"size":360,"perCall":1.01}]},"retained":{"median":4113,"min":4040,"max":4201}},
+    "select3": {"bytes":{"median":1262,"min":1234,"max":1279,"callsPerRun":4674},"sampled":{"objects":15.24,"bytes":1297,"calls":200,"largestShares":[{"size":336,"perCall":1},{"size":56,"perCall":4.025},{"size":160,"perCall":1.005},{"size":72,"perCall":2.02},{"size":64,"perCall":2.01},{"size":40,"perCall":3.015}]},"retained":{"median":716.3,"min":650.8,"max":743}},
+    "selectFn3": {"bytes":{"median":2782,"min":2501,"max":2937,"callsPerRun":1994},"sampled":{"objects":58.2,"bytes":3100,"calls":200,"largestShares":[{"size":40,"perCall":18.02},{"size":56,"perCall":10.03},{"size":48,"perCall":9.015},{"size":32,"perCall":13.03},{"size":360,"perCall":1},{"size":160,"perCall":1.005}]},"retained":{"median":1115,"min":1059,"max":1152}}
+   },
+   "designs": {
+    "share": {"fresh":{"bytes":{"median":11360,"min":11360,"max":11360,"callsPerRun":545},"sampled":{"objects":108.1,"bytes":11340,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":56,"perCall":50.02},{"size":40,"perCall":50.02},{"size":1600,"perCall":1},{"size":832,"perCall":1},{"size":448,"perCall":1}]},"retained":{"median":8032,"min":8032,"max":8032}},"plus1":{"bytes":{"median":6676,"min":6676,"max":6676,"callsPerRun":947},"sampled":{"objects":10.13,"bytes":6633,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":1600,"perCall":1},{"size":832,"perCall":1},{"size":448,"perCall":1},{"size":256,"perCall":1},{"size":160,"perCall":1}]},"retained":{"median":3328,"min":3327,"max":3382}},"freshReadAll":{"retained":{"median":8032,"min":8032,"max":8048}}},
+    "copy": {"fresh":{"bytes":{"median":11360,"min":11360,"max":11360,"callsPerRun":554},"sampled":{"objects":108.1,"bytes":11340,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":56,"perCall":50.02},{"size":40,"perCall":50.02},{"size":1600,"perCall":1},{"size":832,"perCall":1},{"size":448,"perCall":1}]},"retained":{"median":8032,"min":7974,"max":8032}},"plus1":{"bytes":{"median":11440,"min":11440,"max":11440,"callsPerRun":549},"sampled":{"objects":110.2,"bytes":11480,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":56,"perCall":51.02},{"size":40,"perCall":51.02},{"size":1600,"perCall":1},{"size":832,"perCall":1},{"size":448,"perCall":1}]},"retained":{"median":8128,"min":8128,"max":8128}},"freshReadAll":{"retained":{"median":8032,"min":8032,"max":8046}}},
+    "getters": {"fresh":{"bytes":{"median":18690,"min":18690,"max":18690,"callsPerRun":336},"sampled":{"objects":165.2,"bytes":18730,"calls":200,"largestShares":[{"size":96,"perCall":50.01},{"size":3136,"perCall":1},{"size":48,"perCall":50.02},{"size":1832,"perCall":1},{"size":1600,"perCall":1},{"size":24,"perCall":51.01}]},"retained":{"median":11536,"min":11530,"max":11594}},"plus1":{"bytes":{"median":18860,"min":18860,"max":18860,"callsPerRun":333},"sampled":{"objects":218.1,"bytes":18900,"calls":200,"largestShares":[{"size":3136,"perCall":1},{"size":56,"perCall":50.01},{"size":48,"perCall":51},{"size":40,"perCall":51.02},{"size":1832,"perCall":1},{"size":1600,"perCall":1}]},"retained":{"median":6464,"min":6461,"max":6522}},"freshReadAll":{"retained":{"median":16350,"min":16350,"max":16350}}},
+    "proxy": {"fresh":{"bytes":{"median":1113,"min":1113,"max":1181,"callsPerRun":5414},"sampled":{"objects":6.135,"bytes":1121,"calls":200,"largestShares":[{"size":760,"perCall":1},{"size":152,"perCall":1.005},{"size":96,"perCall":1.005},{"size":32,"perCall":2.025},{"size":40,"perCall":1.015}]},"retained":{"median":1112,"min":1112,"max":1112}},"plus1":{"bytes":{"median":1113,"min":1113,"max":1144,"callsPerRun":5414},"sampled":{"objects":6.135,"bytes":1121,"calls":200,"largestShares":[{"size":760,"perCall":1},{"size":152,"perCall":1.005},{"size":96,"perCall":1.005},{"size":32,"perCall":2.025},{"size":40,"perCall":1.015}]},"retained":{"median":1112,"min":1112,"max":1112}},"freshReadAll":{"retained":{"median":9529,"min":9529,"max":9571}}}
+   }
+  },
+  "400": {
+   "verbs": {
+    "tableRef": {"bytes":{"median":196900,"min":184212,"max":203800,"callsPerRun":28},"sampled":{"objects":2060,"bytes":161800,"calls":200,"largestShares":[{"size":40,"perCall":808},{"size":32,"perCall":806},{"size":24640,"perCall":1},{"size":56,"perCall":409},{"size":12352,"perCall":1},{"size":10280,"perCall":1}]},"retained":{"median":82960,"min":82940,"max":83110}},
+    "chain": {"bytes":{"median":128000,"min":128000,"max":128300,"callsPerRun":50},"sampled":{"objects":172.5,"bytes":122100,"calls":200,"largestShares":[{"size":24640,"perCall":2},{"size":12352,"perCall":2},{"size":6208,"perCall":2},{"size":3216,"perCall":2},{"size":3136,"perCall":2},{"size":4952,"perCall":1}]},"retained":{"median":30520,"min":30513,"max":30910}},
+    "filter": {"bytes":{"median":752.4,"min":752.4,"max":752.4,"callsPerRun":7525},"sampled":{"objects":12.19,"bytes":817.6,"calls":200,"largestShares":[{"size":56,"perCall":4.03},{"size":152,"perCall":1.005},{"size":96,"perCall":1.015},{"size":48,"perCall":2.015},{"size":72,"perCall":1.025},{"size":64,"perCall":1.02}]},"retained":{"median":433.9,"min":433.9,"max":433.9}},
+    "sortBy": {"bytes":{"median":504.2,"min":504.2,"max":504.2,"callsPerRun":10433},"sampled":{"objects":10.22,"bytes":521.2,"calls":200,"largestShares":[{"size":96,"perCall":1.015},{"size":48,"perCall":2.02},{"size":88,"perCall":1.005},{"size":72,"perCall":1.03},{"size":32,"perCall":2.04},{"size":24,"perCall":2.005}]},"retained":{"median":232.4,"min":226.8,"max":232.4}},
+    "limit": {"bytes":{"median":312,"min":312,"max":312,"callsPerRun":17379},"sampled":{"objects":4.155,"bytes":322.1,"calls":200,"largestShares":[{"size":128,"perCall":1},{"size":56,"perCall":2.025},{"size":72,"perCall":1.015}]},"retained":{"median":129.1,"min":129.1,"max":129.2}},
+    "assign": {"bytes":{"median":64420,"min":64420,"max":64520,"callsPerRun":98},"sampled":{"objects":54.19,"bytes":63610,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":12352,"perCall":1},{"size":3216,"perCall":2},{"size":6208,"perCall":1},{"size":4952,"perCall":1},{"size":3136,"perCall":1}]},"retained":{"median":30230,"min":30230,"max":30240}},
+    "rename": {"bytes":{"median":55260,"min":55260,"max":55270,"callsPerRun":113},"sampled":{"objects":29.21,"bytes":53980,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":12352,"perCall":1},{"size":6208,"perCall":1},{"size":3216,"perCall":1},{"size":3136,"perCall":1},{"size":1600,"perCall":1}]},"retained":{"median":28360,"min":28360,"max":28360}},
+    "drop": {"bytes":{"median":64220,"min":64210,"max":64350,"callsPerRun":100},"sampled":{"objects":33.23,"bytes":62180,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":12352,"perCall":1},{"size":6208,"perCall":1},{"size":4448,"perCall":1},{"size":3136,"perCall":1},{"size":2880,"perCall":1}]},"retained":{"median":29380,"min":29320,"max":29490}},
+    "select3": {"bytes":{"median":1234,"min":1233,"max":1235,"callsPerRun":4777},"sampled":{"objects":15.22,"bytes":1249,"calls":200,"largestShares":[{"size":336,"perCall":1},{"size":56,"perCall":4.025},{"size":160,"perCall":1},{"size":72,"perCall":2.025},{"size":64,"perCall":2.015},{"size":40,"perCall":3.015}]},"retained":{"median":721.1,"min":700,"max":727.5}},
+    "selectFn3": {"bytes":{"median":2705,"min":2169,"max":2870,"callsPerRun":2004},"sampled":{"objects":58.18,"bytes":3100,"calls":200,"largestShares":[{"size":56,"perCall":13.03},{"size":40,"perCall":15.02},{"size":48,"perCall":9.03},{"size":32,"perCall":13.03},{"size":360,"perCall":1},{"size":160,"perCall":1}]},"retained":{"median":1122,"min":1058,"max":1217}}
+   },
+   "designs": {
+    "share": {"fresh":{"bytes":{"median":89480,"min":89480,"max":89480,"callsPerRun":69},"sampled":{"objects":811.1,"bytes":88140,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":56,"perCall":400},{"size":40,"perCall":400},{"size":12352,"perCall":1},{"size":6208,"perCall":1},{"size":3136,"perCall":1}]},"retained":{"median":63136,"min":63130,"max":63136}},"plus1":{"bytes":{"median":51440,"min":51440,"max":51440,"callsPerRun":125},"sampled":{"objects":13.1,"bytes":49830,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":12352,"perCall":1},{"size":6208,"perCall":1},{"size":3136,"perCall":1},{"size":1600,"perCall":1},{"size":832,"perCall":1}]},"retained":{"median":24832,"min":24832,"max":24830}},"freshReadAll":{"retained":{"median":63136,"min":63136,"max":63150}}},
+    "copy": {"fresh":{"bytes":{"median":89480,"min":89480,"max":89480,"callsPerRun":69},"sampled":{"objects":811.1,"bytes":88140,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":56,"perCall":400},{"size":40,"perCall":400},{"size":12352,"perCall":1},{"size":6208,"perCall":1},{"size":3136,"perCall":1}]},"retained":{"median":63136,"min":63130,"max":63136}},"plus1":{"bytes":{"median":89700,"min":89700,"max":89700,"callsPerRun":69},"sampled":{"objects":813.1,"bytes":88230,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":56,"perCall":401},{"size":40,"perCall":401},{"size":12352,"perCall":1},{"size":6208,"perCall":1},{"size":3136,"perCall":1}]},"retained":{"median":63232,"min":63230,"max":63232}},"freshReadAll":{"retained":{"median":63136,"min":63136,"max":63150}}},
+    "getters": {"fresh":{"bytes":{"median":150400,"min":150400,"max":150400,"callsPerRun":41},"sampled":{"objects":1221,"bytes":145900,"calls":200,"largestShares":[{"size":96,"perCall":400},{"size":24640,"perCall":1},{"size":48,"perCall":400},{"size":14376,"perCall":1},{"size":12352,"perCall":1},{"size":24,"perCall":401}]},"retained":{"median":90384,"min":90380,"max":90384}},"plus1":{"bytes":{"median":150400,"min":150400,"max":150400,"callsPerRun":41},"sampled":{"objects":1624,"bytes":146100,"calls":200,"largestShares":[{"size":24640,"perCall":1},{"size":56,"perCall":400},{"size":48,"perCall":401},{"size":40,"perCall":401},{"size":14376,"perCall":1},{"size":12352,"perCall":1}]},"retained":{"median":48912,"min":48910,"max":48912}},"freshReadAll":{"retained":{"median":128800,"min":128800,"max":128800}}},
+    "proxy": {"fresh":{"bytes":{"median":1113,"min":1113,"max":1113,"callsPerRun":5567},"sampled":{"objects":6.135,"bytes":1121,"calls":200,"largestShares":[{"size":760,"perCall":1},{"size":152,"perCall":1.005},{"size":96,"perCall":1.005},{"size":32,"perCall":2.025},{"size":40,"perCall":1.015}]},"retained":{"median":1112,"min":1112,"max":1112}},"plus1":{"bytes":{"median":1113,"min":1113,"max":1113,"callsPerRun":5567},"sampled":{"objects":6.135,"bytes":1121,"calls":200,"largestShares":[{"size":760,"perCall":1},{"size":152,"perCall":1.005},{"size":96,"perCall":1.005},{"size":32,"perCall":2.025},{"size":40,"perCall":1.015}]},"retained":{"median":1112,"min":1112,"max":1112}},"freshReadAll":{"retained":{"median":68220,"min":68220,"max":68230}}}
+   }
+  },
+  "1600": {
+   "verbs": {
+    "tableRef": {"bytes":{"median":643700,"min":643700,"max":643700,"callsPerRun":9},"sampled":{"objects":8035,"bytes":638500,"calls":200,"largestShares":[{"size":40,"perCall":3199},{"size":32,"perCall":3205},{"size":98368,"perCall":1},{"size":56,"perCall":1602},{"size":49216,"perCall":1},{"size":41000,"perCall":1}]},"retained":{"median":329472,"min":329500,"max":329472}},
+    "chain": {"bytes":{"median":507000,"min":507000,"max":507374,"callsPerRun":12},"sampled":{"objects":174,"bytes":460400,"calls":200,"largestShares":[{"size":98368,"perCall":2},{"size":49216,"perCall":2},{"size":24640,"perCall":2},{"size":12816,"perCall":2},{"size":12352,"perCall":2},{"size":19352,"perCall":1}]},"retained":{"median":113900,"min":113800,"max":113900}},
+    "filter": {"bytes":{"median":752.4,"min":752.4,"max":752.5,"callsPerRun":7525},"sampled":{"objects":12.13,"bytes":763.2,"calls":200,"largestShares":[{"size":56,"perCall":4.025},{"size":152,"perCall":1.005},{"size":96,"perCall":1.015},{"size":48,"perCall":2.015},{"size":72,"perCall":1.025},{"size":64,"perCall":1.02}]},"retained":{"median":433.9,"min":433.9,"max":433.9}},
+    "sortBy": {"bytes":{"median":504.2,"min":504.2,"max":548.8,"callsPerRun":10018},"sampled":{"objects":10.17,"bytes":515.2,"calls":200,"largestShares":[{"size":96,"perCall":1.015},{"size":48,"perCall":2.015},{"size":88,"perCall":1},{"size":72,"perCall":1.02},{"size":32,"perCall":2.03},{"size":24,"perCall":2.005}]},"retained":{"median":231.6,"min":226,"max":231.6}},
+    "limit": {"bytes":{"median":312,"min":312,"max":312,"callsPerRun":17379},"sampled":{"objects":4.155,"bytes":322.1,"calls":200,"largestShares":[{"size":128,"perCall":1},{"size":56,"perCall":2.025},{"size":72,"perCall":1.015}]},"retained":{"median":129.1,"min":129.1,"max":129.1}},
+    "assign": {"bytes":{"median":257269,"min":256300,"max":257700,"callsPerRun":24},"sampled":{"objects":66.17,"bytes":244900,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":49216,"perCall":1},{"size":12816,"perCall":2},{"size":24640,"perCall":1},{"size":19352,"perCall":1},{"size":12352,"perCall":1}]},"retained":{"median":118400,"min":118400,"max":118400}},
+    "rename": {"bytes":{"median":253500,"min":253500,"max":253500,"callsPerRun":25},"sampled":{"objects":38.16,"bytes":211300,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":49216,"perCall":1},{"size":24640,"perCall":1},{"size":12816,"perCall":1},{"size":12352,"perCall":1},{"size":6208,"perCall":1}]},"retained":{"median":111689,"min":111689,"max":111700}},
+    "drop": {"bytes":{"median":255982,"min":255982,"max":256700,"callsPerRun":24},"sampled":{"objects":35.2,"bytes":242400,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":49216,"perCall":1},{"size":24640,"perCall":1},{"size":15624,"perCall":1},{"size":12352,"perCall":1},{"size":10328,"perCall":1}]},"retained":{"median":114300,"min":114300,"max":114300}},
+    "select3": {"bytes":{"median":1233,"min":1233,"max":1278,"callsPerRun":4268},"sampled":{"objects":15.15,"bytes":1242,"calls":200,"largestShares":[{"size":336,"perCall":1},{"size":56,"perCall":4.025},{"size":160,"perCall":1},{"size":72,"perCall":2.015},{"size":64,"perCall":2.01},{"size":40,"perCall":3.015}]},"retained":{"median":721.1,"min":715.5,"max":726.7}},
+    "selectFn3": {"bytes":{"median":2660,"min":2327,"max":2878,"callsPerRun":2036},"sampled":{"objects":58.16,"bytes":3050,"calls":200,"largestShares":[{"size":40,"perCall":18.02},{"size":56,"perCall":10.03},{"size":48,"perCall":9.015},{"size":32,"perCall":13.03},{"size":360,"perCall":1},{"size":160,"perCall":1}]},"retained":{"median":1130,"min":1114,"max":1204}}
+   },
+   "designs": {
+    "share": {"fresh":{"bytes":{"median":385276,"min":385276,"max":385276,"callsPerRun":16},"sampled":{"objects":3213,"bytes":350900,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":56,"perCall":1600},{"size":40,"perCall":1600},{"size":49216,"perCall":1},{"size":24640,"perCall":1},{"size":12352,"perCall":1}]},"retained":{"median":252064,"min":252100,"max":252064}},"plus1":{"bytes":{"median":251700,"min":251700,"max":251700,"callsPerRun":26},"sampled":{"objects":15.1,"bytes":197400,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":49216,"perCall":1},{"size":24640,"perCall":1},{"size":12352,"perCall":1},{"size":6208,"perCall":1},{"size":3136,"perCall":1}]},"retained":{"median":98560,"min":98560,"max":98560}},"freshReadAll":{"retained":{"median":252064,"min":252064,"max":252100}}},
+    "copy": {"fresh":{"bytes":{"median":385260,"min":385260,"max":385260,"callsPerRun":16},"sampled":{"objects":3213,"bytes":350900,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":56,"perCall":1600},{"size":40,"perCall":1600},{"size":49216,"perCall":1},{"size":24640,"perCall":1},{"size":12352,"perCall":1}]},"retained":{"median":252064,"min":252100,"max":252064}},"plus1":{"bytes":{"median":385266,"min":385266,"max":385266,"callsPerRun":16},"sampled":{"objects":3215,"bytes":351000,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":56,"perCall":1601},{"size":40,"perCall":1601},{"size":49216,"perCall":1},{"size":24640,"perCall":1},{"size":12352,"perCall":1}]},"retained":{"median":252160,"min":252200,"max":252160}},"freshReadAll":{"retained":{"median":252064,"min":252064,"max":252100}}},
+    "getters": {"fresh":{"bytes":{"median":637700,"min":637700,"max":637700,"callsPerRun":9},"sampled":{"objects":4825,"bytes":581200,"calls":200,"largestShares":[{"size":96,"perCall":1600},{"size":98368,"perCall":1},{"size":48,"perCall":1600},{"size":57384,"perCall":1},{"size":49216,"perCall":1},{"size":24,"perCall":1601}]},"retained":{"median":360720,"min":360700,"max":360720}},"plus1":{"bytes":{"median":637700,"min":637700,"max":637700,"callsPerRun":9},"sampled":{"objects":6428,"bytes":581300,"calls":200,"largestShares":[{"size":98368,"perCall":1},{"size":56,"perCall":1600},{"size":48,"perCall":1601},{"size":40,"perCall":1601},{"size":57384,"perCall":1},{"size":49216,"perCall":1}]},"retained":{"median":194448,"min":194400,"max":194448}},"freshReadAll":{"retained":{"median":514300,"min":514300,"max":514300}}},
+    "proxy": {"fresh":{"bytes":{"median":1113,"min":1113,"max":1115,"callsPerRun":5657},"sampled":{"objects":6.135,"bytes":1121,"calls":200,"largestShares":[{"size":760,"perCall":1},{"size":152,"perCall":1.005},{"size":96,"perCall":1.005},{"size":32,"perCall":2.025},{"size":40,"perCall":1.015}]},"retained":{"median":1112,"min":1112,"max":1112}},"plus1":{"bytes":{"median":1113,"min":1113,"max":1115,"callsPerRun":5657},"sampled":{"objects":6.135,"bytes":1121,"calls":200,"largestShares":[{"size":760,"perCall":1},{"size":152,"perCall":1.005},{"size":96,"perCall":1.005},{"size":32,"perCall":2.025},{"size":40,"perCall":1.015}]},"retained":{"median":1112,"min":1112,"max":1112}},"freshReadAll":{"retained":{"median":269400,"min":269400,"max":269500}}}
+   }
+  }
+ },
+ "db": {
+  "300": {
+   "eager20": {
+    "retained": {"median":1355000,"min":1355000,"max":1360000}
+   },
+   "eager100": {
+    "retained": {"median":6424112,"min":6424000,"max":6424112}
+   },
+   "handles": {
+    "retained": {"median":47680,"min":45470,"max":48750}
+   },
+   "proxy": {
+    "retained": {"median":3245,"min":3024,"max":3891}
+   }
+  },
+  "3000": {
+   "eager20": {
+    "retained": {"median":13621176,"min":13621176,"max":13627736}
+   },
+   "eager100": {
+    "retained": {"median":64309176,"min":64309176,"max":64310000}
+   },
+   "handles": {
+    "retained": {"median":541300,"min":541300,"max":541352}
+   },
+   "proxy": {
+    "retained": {"median":2968,"min":2968,"max":2973}
+   }
+  }
+ },
+ "sink": 2
+}

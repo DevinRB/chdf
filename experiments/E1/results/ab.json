@@ -1,0 +1,405 @@
+{
+ "machine": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "logicalCores": 4,
+  "memoryGiB": 16,
+  "os": "Linux 6.18.44-fc-v880 x64",
+  "hypervisor": true,
+  "loadAverage": [
+   1,
+   2.8,
+   6.2
+  ],
+  "commit": "331aa2f",
+  "date": "2026-11-26"
+ },
+ "node": "Node v22.23.5 (V8 12.4.254.21-node.57)",
+ "base": "331aa2f",
+ "rounds": 11,
+ "load": [
+  1,
+  2.8,
+  6.2
+ ],
+ "sink": 48,
+ "results": {
+  "tableRef/50/before": {
+   "ns": {
+    "median": 12390,
+    "min": 11640,
+    "max": 13350
+   },
+   "bytes": 24200,
+   "objects": 328.3
+  },
+  "assign/50/before": {
+   "ns": {
+    "median": 9063,
+    "min": 8715,
+    "max": 11320
+   },
+   "bytes": 18980,
+   "objects": 160.3
+  },
+  "rename/50/before": {
+   "ns": {
+    "median": 6206,
+    "min": 5872,
+    "max": 6659
+   },
+   "bytes": 16020,
+   "objects": 136.2
+  },
+  "drop/50/before": {
+   "ns": {
+    "median": 7425,
+    "min": 7009,
+    "max": 9680
+   },
+   "bytes": 13832,
+   "objects": 82.3
+  },
+  "select3/50/before": {
+   "ns": {
+    "median": 727.1,
+    "min": 638.1,
+    "max": 931.6
+   },
+   "bytes": 1746,
+   "objects": 28.56
+  },
+  "filter/50/before": {
+   "ns": {
+    "median": 817.1,
+    "min": 708.6,
+    "max": 1048
+   },
+   "bytes": 825.6,
+   "objects": 12.13
+  },
+  "chain/50/before": {
+   "ns": {
+    "median": 21500,
+    "min": 18950,
+    "max": 23150
+   },
+   "bytes": 39270,
+   "objects": 372.6
+  },
+  "tableRef/50/after": {
+   "ns": {
+    "median": 12180,
+    "min": 10450,
+    "max": 13480
+   },
+   "bytes": 21810,
+   "objects": 276.2
+  },
+  "assign/50/after": {
+   "ns": {
+    "median": 5732,
+    "min": 5155,
+    "max": 8509
+   },
+   "bytes": 10670,
+   "objects": 51.01
+  },
+  "rename/50/after": {
+   "ns": {
+    "median": 4587,
+    "min": 4125,
+    "max": 5421
+   },
+   "bytes": 8027,
+   "objects": 27.21
+  },
+  "drop/50/after": {
+   "ns": {
+    "median": 5959,
+    "min": 5043,
+    "max": 6745
+   },
+   "bytes": 8634,
+   "objects": 23.31
+  },
+  "select3/50/after": {
+   "ns": {
+    "median": 610,
+    "min": 536.1,
+    "max": 736.4
+   },
+   "bytes": 1316,
+   "objects": 19.25
+  },
+  "filter/50/after": {
+   "ns": {
+    "median": 844.3,
+    "min": 713.4,
+    "max": 1007
+   },
+   "bytes": 825.6,
+   "objects": 12.13
+  },
+  "chain/50/after": {
+   "ns": {
+    "median": 16610,
+    "min": 15290,
+    "max": 20250
+   },
+   "bytes": 22980,
+   "objects": 148.4
+  },
+  "tableRef/400/before": {
+   "ns": {
+    "median": 103000,
+    "min": 92300,
+    "max": 116700
+   },
+   "bytes": 183800,
+   "objects": 2434
+  },
+  "assign/400/before": {
+   "ns": {
+    "median": 63320,
+    "min": 60680,
+    "max": 76740
+   },
+   "bytes": 126300,
+   "objects": 870.3
+  },
+  "rename/400/before": {
+   "ns": {
+    "median": 46100,
+    "min": 40770,
+    "max": 55290
+   },
+   "bytes": 117900,
+   "objects": 842.2
+  },
+  "drop/400/before": {
+   "ns": {
+    "median": 57150,
+    "min": 49910,
+    "max": 61190
+   },
+   "bytes": 102548,
+   "objects": 442.3
+  },
+  "select3/400/before": {
+   "ns": {
+    "median": 732.8,
+    "min": 627.8,
+    "max": 778.6
+   },
+   "bytes": 1746,
+   "objects": 28.23
+  },
+  "filter/400/before": {
+   "ns": {
+    "median": 838.8,
+    "min": 683.3,
+    "max": 1082
+   },
+   "bytes": 825.6,
+   "objects": 12.18
+  },
+  "chain/400/before": {
+   "ns": {
+    "median": 133500,
+    "min": 125400,
+    "max": 147100
+   },
+   "bytes": 247000,
+   "objects": 1785
+  },
+  "tableRef/400/after": {
+   "ns": {
+    "median": 100100,
+    "min": 93130,
+    "max": 107800
+   },
+   "bytes": 167500,
+   "objects": 2032
+  },
+  "assign/400/after": {
+   "ns": {
+    "median": 39730,
+    "min": 35690,
+    "max": 54200
+   },
+   "bytes": 63890,
+   "objects": 54.16
+  },
+  "rename/400/after": {
+   "ns": {
+    "median": 36090,
+    "min": 32040,
+    "max": 43710
+   },
+   "bytes": 55350,
+   "objects": 30.21
+  },
+  "drop/400/after": {
+   "ns": {
+    "median": 47510,
+    "min": 43000,
+    "max": 52150
+   },
+   "bytes": 62580,
+   "objects": 30.31
+  },
+  "select3/400/after": {
+   "ns": {
+    "median": 593.2,
+    "min": 557.9,
+    "max": 686.9
+   },
+   "bytes": 1283,
+   "objects": 19.2
+  },
+  "filter/400/after": {
+   "ns": {
+    "median": 839.4,
+    "min": 735.6,
+    "max": 1017
+   },
+   "bytes": 825.6,
+   "objects": 12.18
+  },
+  "chain/400/after": {
+   "ns": {
+    "median": 95570,
+    "min": 86240,
+    "max": 99370
+   },
+   "bytes": 124100,
+   "objects": 154.3
+  },
+  "tableRef/1600/before": {
+   "ns": {
+    "median": 521500,
+    "min": 471600,
+    "max": 610100
+   },
+   "bytes": 761100,
+   "objects": 9638
+  },
+  "assign/1600/before": {
+   "ns": {
+    "median": 289500,
+    "min": 268900,
+    "max": 313500
+   },
+   "bytes": 508500,
+   "objects": 3274
+  },
+  "rename/1600/before": {
+   "ns": {
+    "median": 241700,
+    "min": 215600,
+    "max": 283500
+   },
+   "bytes": 500700,
+   "objects": 3246
+  },
+  "drop/1600/before": {
+   "ns": {
+    "median": 274800,
+    "min": 258500,
+    "max": 300400
+   },
+   "bytes": 431552,
+   "objects": 1649
+  },
+  "select3/1600/before": {
+   "ns": {
+    "median": 736.2,
+    "min": 694.9,
+    "max": 911.6
+   },
+   "bytes": 1746,
+   "objects": 28.27
+  },
+  "filter/1600/before": {
+   "ns": {
+    "median": 812,
+    "min": 692.5,
+    "max": 941.9
+   },
+   "bytes": 825.6,
+   "objects": 12.18
+  },
+  "chain/1600/before": {
+   "ns": {
+    "median": 651800,
+    "min": 575800,
+    "max": 766900
+   },
+   "bytes": 1017000,
+   "objects": 6593
+  },
+  "tableRef/1600/after": {
+   "ns": {
+    "median": 547100,
+    "min": 465400,
+    "max": 642700
+   },
+   "bytes": 669600,
+   "objects": 8036
+  },
+  "assign/1600/after": {
+   "ns": {
+    "median": 188200,
+    "min": 157000,
+    "max": 233500
+   },
+   "bytes": 253900,
+   "objects": 56.13
+  },
+  "rename/1600/after": {
+   "ns": {
+    "median": 173800,
+    "min": 147500,
+    "max": 216500
+   },
+   "bytes": 246980,
+   "objects": 32.21
+  },
+  "drop/1600/after": {
+   "ns": {
+    "median": 222500,
+    "min": 198900,
+    "max": 261000
+   },
+   "bytes": 254000,
+   "objects": 35.35
+  },
+  "select3/1600/after": {
+   "ns": {
+    "median": 608.3,
+    "min": 543.7,
+    "max": 742.8
+   },
+   "bytes": 1316,
+   "objects": 19.27
+  },
+  "filter/1600/after": {
+   "ns": {
+    "median": 824.6,
+    "min": 721.2,
+    "max": 896.6
+   },
+   "bytes": 825.6,
+   "objects": 12.18
+  },
+  "chain/1600/after": {
+   "ns": {
+    "median": 443700,
+    "min": 394000,
+    "max": 534300
+   },
+   "bytes": 505400,
+   "objects": 158.3
+  }
+ }
+}
