@@ -174,9 +174,8 @@ test("§5.1: functions.json is what the contracts generate, each built-in once, 
   assert.deepEqual(Object.keys(functions.functions), Object.keys(BUILTINS), "the names of Builtin, in its order, are the library's");
   // What a plan holds in `args` after the receiver, and in `options`, is what the builder's table says of each.
   for (const [name, row] of Object.entries(functions.functions)) {
-    const [count, ...options] = BUILTINS[name as keyof typeof BUILTINS].split(" ");
-    const [least, most = least] = count!.split("-").map(Number);
-    assert.deepEqual([least, most], [1 + row.args.filter((p) => !p.optional).length, 1 + row.args.length], `${name}: its arguments`);
+    const { args, options } = BUILTINS[name as keyof typeof BUILTINS] as { args: readonly string[]; options: readonly string[] };
+    assert.deepEqual(args.map((token) => token.endsWith("?")), row.args.map((p) => p.optional === true), `${name}: its arguments`);
     assert.deepEqual(options.map((o) => o.replace("!", "")).sort(), row.options.map((p) => p.name).sort(), `${name}: its options`);
     assert.deepEqual(options.filter((o) => o.endsWith("!")).map((o) => o.slice(0, -1)), row.options.filter((p) => !p.optional).map((p) => p.name), `${name}: the options it always carries`);
   }

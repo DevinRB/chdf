@@ -25,18 +25,36 @@ export const KERNELS = {
   std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", ewm: "1 halflife! orderBy",
 } as const;
 
+/** What a built-in holds in `args` after its receiver, and the options it may carry. */
+export interface BuiltinShape {
+  /**
+   * One entry each, in order, `?` marking one that may be left out: `Int64` or `String`, a literal of that type; `lit`, a
+   * literal whose type is the receiver's element type, checked at plan compile; `fn`, a lambda of one variable.
+   */
+  readonly args: readonly string[];
+  /** `!` marks one it always carries. */
+  readonly options: readonly string[];
+}
+const shapeOf = (args: string, options = ""): BuiltinShape => Object.freeze({ args: Object.freeze(args ? args.split(" ") : []), options: Object.freeze(options ? options.split(" ") : []) });
+
 /**
- * Each built-in (contracts: `Builtin`, spec §5.1): how many entries of `args` it holds, the receiver first, as
- * `n` or `least-most`; then the options it may carry, `!` marking one it always carries. `arr.map` and
- * `arr.filter` hold a lambda of one variable as their second, and no other built-in holds a lambda.
+ * Each built-in (contracts: `Builtin`, spec §5.1), as the builder writes it and `loadPlan` reads it. `arr.map` and
+ * `arr.filter` hold a lambda as their second entry of `args`, and no other built-in holds one.
  */
 export const BUILTINS = {
-  "str.len": "1", "str.lower": "1", "str.upper": "1", "str.slice": "2-3", "str.contains": "2", "str.startsWith": "2", "str.endsWith": "2", "str.like": "2",
-  "bytes.len": "1", "bytes.slice": "2-3",
-  "dt.floor": "1 every! tz", "dt.year": "1 tz", "dt.month": "1 tz", "dt.day": "1 tz", "dt.hour": "1 tz", "dt.minute": "1", "dt.second": "1",
-  "arr.len": "1", "arr.at": "2", "arr.contains": "2", "arr.map": "2", "arr.filter": "2",
-  keys: "1", plus: "1 length!", minus: "1 length!",
-} as const;
+  "str.len": shapeOf(""), "str.lower": shapeOf(""), "str.upper": shapeOf(""), "str.slice": shapeOf("Int64 Int64?"),
+  "str.contains": shapeOf("String"), "str.startsWith": shapeOf("String"), "str.endsWith": shapeOf("String"), "str.like": shapeOf("String"),
+  "bytes.len": shapeOf(""), "bytes.slice": shapeOf("Int64 Int64?"),
+  "dt.floor": shapeOf("", "every! tz"), "dt.year": shapeOf("", "tz"), "dt.month": shapeOf("", "tz"), "dt.day": shapeOf("", "tz"), "dt.hour": shapeOf("", "tz"), "dt.minute": shapeOf(""), "dt.second": shapeOf(""),
+  "arr.len": shapeOf(""), "arr.at": shapeOf("Int64"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"),
+  keys: shapeOf(""), plus: shapeOf("", "length!"), minus: shapeOf("", "length!"),
+} as const satisfies Record<string, BuiltinShape>;
+
+/** The literal a built-in holds as its argument `index` (from 1), of the type its shape fixes, or of `element`'s for `lit`. */
+export function argument(name: keyof typeof BUILTINS, index: number, value: unknown, element: RType = ANY): Node {
+  const token = BUILTINS[name].args[index - 1]!.replace("?", "");
+  return lit(value, token === "lit" ? element : t[token as "Int64" | "String"].rt);
+}
 /** The built-ins that take a function of the element. */
 export const LAMBDAS: readonly string[] = ["arr.map", "arr.filter"];
 /** The name of the variable a lambda binds at `level`: how many lambda variables are already in scope there (spec §3.1 rule 5). */
@@ -269,11 +287,11 @@ const arrayOf = (item: RType): RType =>
   freeze({ kind: "array", nullable: false, text: item.kind === "any" ? "" : `Array(${item.nullable ? `Nullable(${item.text})` : item.text})`, item });
 
 /** The start and the length of a slice: positions count from 1, and a length is 0 or more (spec §5.1). Each is an `Int64` literal. */
-function slice(start: unknown, length: unknown): Node[] {
-  const at = lit(start, t.Int64.rt);
+function slice(name: "str.slice" | "bytes.slice", start: unknown, length: unknown): Node[] {
+  const at = argument(name, 1, start);
   if (BigInt(canonicalOf(at)) < 1n) fail("E-TYPE", `A slice starts at 1 or later: positions count from 1, as arr.at does, not ${String(start)}.`);
   if (length === undefined) return [at];
-  const n = lit(length, t.Int64.rt);
+  const n = argument(name, 2, length);
   if (BigInt(canonicalOf(n)) < 0n) fail("E-TYPE", `A slice is 0 or more long, not ${String(length)}.`);
   return [at, n];
 }
@@ -524,12 +542,12 @@ export class Ex {
   /** UTF-8 aware (S19): by character. */
   get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
-    const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, lit(value, t.String.rt));
+    const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, argument(name, 1, value));
     return freeze({
       len: () => of("str.len", UINT64),
       lower: () => of("str.lower", t.String.rt),
       upper: () => of("str.upper", t.String.rt),
-      slice: (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice(start, length)),
+      slice: (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice("str.slice", start, length)),
       contains: (needle: unknown) => text("str.contains", needle),
       startsWith: (prefix: unknown) => text("str.startsWith", prefix),
       endsWith: (suffix: unknown) => text("str.endsWith", suffix),
@@ -541,7 +559,7 @@ export class Ex {
   get bytes(): Readonly<Record<string, (...args: never[]) => Ex>> {
     return freeze({
       len: () => this.#builtin("bytes.len", "string", "a string", UINT64),
-      slice: (start: unknown, length?: unknown) => this.#builtin("bytes.slice", "string", "a string", t.String.rt, slice(start, length)),
+      slice: (start: unknown, length?: unknown) => this.#builtin("bytes.slice", "string", "a string", t.String.rt, slice("bytes.slice", start, length)),
     });
   }
 
@@ -585,8 +603,8 @@ export class Ex {
     const item = this.rt.item ?? ANY;
     return freeze({
       len: () => this.#builtin("arr.len", "array", "an array", UINT64),
-      at: (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [lit(index, t.Int64.rt)]),
-      contains: (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [lit(value, item)]),
+      at: (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [argument("arr.at", 1, index)]),
+      contains: (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [argument("arr.contains", 1, value, item)]),
       map: (fn: unknown) => {
         const { lambda, body } = this.#lambda("arr.map", fn);
         return this.#builtin("arr.map", "array", "an array", arrayOf(body.rt), [lambda]);

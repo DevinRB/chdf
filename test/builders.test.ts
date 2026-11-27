@@ -148,7 +148,11 @@ function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels
       else if (["bucket", "fill", "roles", "knownAt", "labels", "validate"].includes(key)) add(shapes, key, Object.keys(node));
       if (typeof node["op"] === "string") ops.add(node["op"]);
       if (typeof node["kernel"] === "string") add(kernels, node["kernel"], [`${(node["args"] as Json[]).length}`, ...Object.keys(node["options"] as object)]);
-      if (node["kind"] === "builtin") add(builtins, node["name"] as string, [`${(node["args"] as Json[]).length}`, ...Object.keys(node["options"] as object)]);
+      if (node["kind"] === "builtin") {
+        // The count of its arguments, the kind and the type of each after the receiver, and its options.
+        const given = (node["args"] as { kind: string; type?: string }[]).slice(1);
+        add(builtins, node["name"] as string, [`${given.length} after the receiver`, ...given.map((arg, i) => `${i + 1}: ${arg.kind === "lit" ? `lit ${arg.type}` : arg.kind}`), ...Object.keys(node["options"] as object)]);
+      }
     });
   }
   return { fields, ops, kernels, builtins, shapes };
@@ -178,12 +182,18 @@ test("the loader reads what the builders write and nothing else: every kind, eve
     assert.deepEqual(sorted(seen.kernels.get(kernel) ?? []), sorted(expected), `the kernel ${kernel}: its arguments and every option it may carry`);
   }
   assert.deepEqual(sorted(seen.kernels.keys()), sorted(Object.keys(KERNELS)));
-  // The built-ins likewise (decisions/0037): every name, every count of arguments it may hold, and every option.
-  for (const [name, row] of Object.entries(BUILTINS)) {
-    const [count, ...options] = row.split(" ");
-    const [least, most = least] = count!.split("-");
-    const expected = new Set([least!, most ?? least!, ...options.map((option) => option.replace("!", ""))]);
-    assert.deepEqual(sorted(seen.builtins.get(name) ?? []), sorted(expected), `the built-in ${name}: its arguments and every option it may carry`);
+  // The built-ins likewise (decisions/0037): every name, every count of arguments it may hold, the kind and the type of
+  // each argument as the builder's table gives it, and every option.
+  for (const [name, row] of Object.entries(BUILTINS) as [string, { args: readonly string[]; options: readonly string[] }][]) {
+    const least = row.args.filter((token) => !token.endsWith("?")).length;
+    const kinds = row.args.map((token, i) => {
+      const plain = token.replace("?", "");
+      return `${i + 1}: ${plain === "fn" ? "lambda" : plain === "lit" ? "lit" : `lit ${plain}`}`;
+    });
+    // Where the type is the element's (`lit`), any literal type is the table's: the plans here have arrays of several.
+    const seenHere = new Set([...(seen.builtins.get(name) ?? [])].map((entry) => entry.replace(/^(\d+): lit .*$/, (whole, at: string) => (row.args[Number(at) - 1]?.replace("?", "") === "lit" ? `${at}: lit` : whole))));
+    const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...row.options.map((option) => option.replace("!", ""))]);
+    assert.deepEqual(sorted(seenHere), sorted(expected), `the built-in ${name}: its arguments, their kinds and types, and every option it may carry`);
   }
   assert.deepEqual(sorted(seen.builtins.keys()), sorted(Object.keys(BUILTINS)));
   // The parts that are not nodes are held to the contracts' own interfaces.
@@ -968,6 +978,18 @@ test("L11 [fixture]: a lambda's variables are named by their level, the same cha
     ["plus of no length", { kind: "builtin", name: "plus", args: [{ kind: "col", name: "ts" }], options: { length: { kind: "fixed", ns: "0" } } }],
     ["a zone that ends the type", { kind: "builtin", name: "dt.hour", args: [{ kind: "col", name: "ts" }], options: { tz: "UTC') --" } }],
     ["a built-in with no receiver", { kind: "builtin", name: "keys", args: [], options: {} }],
+    // An argument is what the builder writes there: a literal, of the type the builder's table fixes (finding 3 of the review).
+    ["str.slice from a column", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "col", name: "n" }], options: {} }],
+    ["str.slice from an Int8", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int8", value: "1" }], options: {} }],
+    ["str.slice from text", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "String", value: "1" }], options: {} }],
+    ["str.slice of a length that is a column", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }, { kind: "col", name: "n" }], options: {} }],
+    ["str.contains a column", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
+    ["str.contains a number", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
+    ["str.like a parameter", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "String" }], options: {} }],
+    ["arr.at a column", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
+    ["arr.at a UInt8", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "UInt8", value: "1" }], options: {} }],
+    ["arr.contains a column", { kind: "builtin", name: "arr.contains", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
+    ["arr.map with a lambda of two variables", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "lambda", params: ["v0", "v1"], body: { kind: "var", name: "v0" } }], options: {} }],
   ] as const) {
     plain.root.exprs[0]![1] = expr as Json;
     assert.equal(outcome(plain), "E-IR", what);
