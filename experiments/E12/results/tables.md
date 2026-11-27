@@ -734,7 +734,7 @@ SELECT toString(mapKeys(m)) AS keys, toString(m['b']) AS at_absent, ifNull(toStr
 
 All three servers: keys `['a']`, at_absent `0`, at_absent_guarded `NULL`
 
-Statements whose answers differ between servers: 4. Statements refused that were expected to answer, or answered that were expected to be refused: none.
+Statements whose answers differ between servers: 4. Asked of two servers and not three, because they change a setting: 3 (`zero-or-chain-no-rewrite`, `date-vs-time-session`, `datetime-param-session`); they agree. So 73 of 80 give one answer on all three. Statements refused that were expected to answer, or answered that were expected to be refused: none.
 
 ## Presence flags and the guard on the flags alone (#125 row 1, O-23)
 Asked 2026-11-27T03:00:40Z. `EXPLAIN indexes = 1 SELECT sum(bid) FROM <table> WHERE <form>`: nothing is read. The table is the same currency-pair data on both services, 11 581 517 103 rows ordered by `(base, quote, datetime)`. Granules are selected/all.
@@ -763,7 +763,7 @@ Asked 2026-11-27T03:00:40Z. `EXPLAIN indexes = 1 SELECT sum(bid) FROM <table> WH
 - play.clickhouse.com, `blogs.forex` (`ReplicatedMergeTree`). A substitution left unset while its flag is 0: error 456, "Substitution `a` is not set.".
 - sql-clickhouse.clickhouse.com, `forex.forex_v2` (`SharedMergeTree`). A substitution left unset while its flag is 0: error 456, "Substitution `a` is not set.".
 
-The key of those tables is a `LowCardinality(String)`. On play.clickhouse.com the conditional form was asked again on `default.dns`, whose key is `domain String`:
+The key columns, as `system.columns` gives them (asked 2026-11-27T05:41:54Z): `blogs.forex.base LowCardinality(String), blogs.forex.quote LowCardinality(String), default.dns.domain String`. On play.clickhouse.com the conditional form was asked again on `default.dns`, whose key is `domain String`. The two tables differ in more than the type of their key, so this shows where the form folds and not why:
 
 | Form | Granules | Condition the key was given |
 | :-- | :-- | :-- |
@@ -943,3 +943,159 @@ The answer of the probes that differs for it is the type of a month bucket. On t
 | `input_format_read_datetime_number_as_raw_value` | `1` | `0` | 26.8 | From 26.8, an unquoted number for a `DateTime`/`DateTime64` column in the `JSON` and `Values`/`Quoted` paths ( |
 | `array_count_legacy_uint32_result` | `1` | `0` | 26.10 | `arrayCount` now returns `UInt64` instead of `UInt32`, so that the result is exact for arrays with more than ` |
 | `optimize_rewrite_array_filter_length_to_array_count` | `0` | `1` | 26.10 | New setting to rewrite `length(arrayFilter(func, arr))` into `arrayCount(func, arr)`, which does not build the |
+
+## Asked by name, after an audit
+Asked 2026-11-27T05:41:54Z, one statement to each service. The first write-up spoke of these from exploratory statements that were not kept.
+
+|  | play.clickhouse.com | sql-clickhouse.clickhouse.com |
+| :-- | :-- | :-- |
+| `to_start_of_interval_preserves_argument_type` is listed in `system.settings` | `1` | `0` |
+| its value | `1` | — |
+| changed from its default | `0` | — |
+| the type of a month bucket | `DateTime('UTC')` | `Date` |
+| tables with a dot in the name | `0` | `1` |
+| databases with a dot in the name | `0` | `0` |
+| those tables | — | `SharedSummingMergeTree: .inner_id.<uuid>` |
+| columns with a dot in the name | `0` | `111` |
+| of those, arrays | `0` | `102` |
+| the prefixes they share | `0` | `25` |
+| the types of the rest | — | `LowCardinality \| String` |
+| the sorting key of `stockhouse.trades` | — | `sym, t - (t % 60000)` |
+| the engine of `stackoverflow.search_stackoverflow` | — | `View` |
+| its definition holds `{text:String}` | — | `1` |
+| columns `system.columns` lists for it | `0` | `0` |
+| the key columns of the tables the flags were measured on | `blogs.forex.base LowCardinality(String), blogs.forex.quote LowCardinality(String), default.dns.domain String` | `forex.forex_v2.base LowCardinality(String), forex.forex_v2.quote LowCardinality(String)` |
+
+## On the embedded engine alone
+Run 2026-11-27T06:06:09Z on 26.11.1.1, by `local.ts`. No hosted service is asked. Each part widens something the hosted run tried on a few points.
+
+### An instant as a parameter (#125 row 3, #109)
+
+| Sent as a number | Tried | Whole seconds refused | Read as another instant |
+| :-- | :-- | :-- | :-- |
+| `{p:DateTime('UTC')}` | 10 011 | 0 to 9999, every one | none |
+| `{p:DateTime64(3, 'UTC')}` | 20 022 | 1000 to 9999, every one | none |
+
+Before the epoch, as a number in `{p:DateTime64(3, 'UTC')}`, in milliseconds as read: `-0.001` is 1, `-0.500` is 500, `-0.999` is 999, `-1.000` is -1000, `-1.500` is -1500, `-999.000` is -999000, `-1000.000` is -1000000, `-9999.000` is -9999000, `-10000.000` is -10000000, `-86400.000` is -86400000.
+
+| Instant | ms | As text, `DateTime64(3)` | As a number, `DateTime64(3)` | As text, `DateTime`, in seconds |
+| :-- | :-- | :-- | :-- | :-- |
+| 0001-01-01T00:00:00.000Z | -62135596800000 | -62135596800000 | -62135596800000 | 0 |
+| 1000-01-01T00:00:00.000Z | -30610224000000 | -30610224000000 | -30610224000000 | 0 |
+| 1677-09-21T00:12:43.145Z | -9223372036855 | -9223372036855 | -9223372036855 | — |
+| 1899-12-31T23:59:59.999Z | -2208988800001 | -2208988800001 | -2208988800001 | — |
+| 1900-01-01T00:00:00.000Z | -2208988800000 | -2208988800000 | -2208988800000 | 0 |
+| 1969-12-31T23:59:59.999Z | -1 | -1 | 1 | — |
+| 1970-01-01T00:00:00.000Z | 0 | 0 | 0 | 0 |
+| 1970-01-01T00:16:40.000Z | 1000000 | 1000000 | error 41 | 1000 |
+| 1970-01-01T02:46:39.999Z | 9999999 | 9999999 | error 41 | — |
+| 2038-01-19T03:14:08.000Z | 2147483648000 | 2147483648000 | 2147483648000 | 2147483648 |
+| 2106-02-07T06:28:15.000Z | 4294967295000 | 4294967295000 | 4294967295000 | 4294967295 |
+| 2262-04-11T23:47:16.854Z | 9223372036854 | 9223372036854 | 9223372036854 | — |
+| 2299-12-31T23:59:59.999Z | 10413791999999 | 10413791999999 | 10413791999999 | — |
+| 2300-01-01T00:00:00.000Z | 10413792000000 | 10413792000000 | 10413792000000 | 4294967295 |
+| 3000-01-01T00:00:00.000Z | 32503680000000 | 32503680000000 | 32503680000000 | 4294967295 |
+| 9999-12-31T23:59:59.999Z | 253402300799999 | 253402300799999 | 253402300799999 | — |
+
+As text, 7 000 instants (5 000 between 1900-01-01 and 2299-12-31, with seed 12, and 2 000 inside the first 10 000 seconds): misread 0. Under 4 session zones (`UTC`, `Asia/Tokyo`, `America/New_York`, `Asia/Kolkata`) and 3 values of `date_time_input_format` (`basic`, `best_effort`, `best_effort_us`), 120 cells: moved none.
+
+The control: the text `2026-03-04 05:06:07` in `{p:DateTime}`, a slot with no zone, read as seconds by session zone: UTC 1772600767, Asia/Tokyo 1772568367, America/New_York 1772618767, Asia/Kolkata 1772580967.
+
+### A parameter typed in UTC beside a column of another zone, or of none (#125 row 3)
+6 400 rows, one a minute, in four tables each ordered by one of the columns, 100 granules each. The instant is 2026-01-03 05:20:00.000 UTC, the 3 201st of 6 400 rows. The session is `America/New_York`. Rows are those from the instant on.
+
+| Key column | By arithmetic | Text, slot typed in UTC: rows | granules | A number, slot of the column's type, as today: rows | granules | Text, slot of the column's type: rows |
+| :-- | :-- | :-- | :-- | :-- | :-- | :-- |
+| `DateTime` | 3200 | 3200 | 51/100 | 3200 | 51/100 | 2900 |
+| `DateTime('Asia/Tokyo')` | 3200 | 3200 | 51/100 | 3200 | 51/100 | 3740 |
+| `DateTime64(3)` | 3200 | 3200 | 51/100 | 3200 | 51/100 | 2900 |
+| `DateTime64(6, 'America/New_York')` | 3200 | 3200 | 51/100 | 3200 | 51/100 | 2900 |
+
+### The floored pair, from the server's truncating pair (#114 row 4)
+Against exact arithmetic. NULL is expected on a zero divisor and for the one pair whose quotient the type cannot hold.
+
+```
+mod      = toInt8(if(((moduloOrNull(a, b) != 0) AND ((moduloOrNull(a, b) < 0) != (b < 0))), moduloOrNull(a, b) + b, moduloOrNull(a, b)))
+floordiv = toInt8(intDivOrNull(a, b) - ((moduloOrNull(a, b) != 0) AND ((moduloOrNull(a, b) < 0) != (b < 0))))
+```
+
+| Pairs | Count | Zero divisors, NULL | `mod` wrong | `floordiv` wrong | The form first proposed, wrong | Types | Noted |
+| :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
+| Int8, every pair | 65 536 | 256 | none | none | 0 | Nullable(Int8), Nullable(Int8) | floordiv(-128, -1) is 128, which the type does not hold: NULL is expected of both |
+| UInt8, every pair | 65 536 | 256 | none | none | not run: unsigned | Nullable(UInt8), Nullable(UInt8) | — |
+| Int8, at its ends | 169 | 13 | none | none | 0 | Nullable(Int8), Nullable(Int8) | floordiv(-128, -1) is 128, which the type does not hold: NULL is expected of both |
+| UInt8, at its ends | 81 | 9 | none | none | not run: unsigned | Nullable(UInt8), Nullable(UInt8) | — |
+| Int16, at its ends | 169 | 13 | none | none | 0 | Nullable(Int16), Nullable(Int16) | floordiv(-32768, -1) is 32768, which the type does not hold: NULL is expected of both |
+| UInt16, at its ends | 81 | 9 | none | none | not run: unsigned | Nullable(UInt16), Nullable(UInt16) | — |
+| Int32, at its ends | 169 | 13 | none | none | 0 | Nullable(Int32), Nullable(Int32) | floordiv(-2147483648, -1) is 2147483648, which the type does not hold: NULL is expected of both |
+| UInt32, at its ends | 81 | 9 | none | none | not run: unsigned | Nullable(UInt32), Nullable(UInt32) | — |
+| Int64, at its ends | 169 | 13 | none | none | 18, such as -9223372036854775807, -9223372036854775808: 1, not -9223372036854775807 | Nullable(Int64), Nullable(Int64) | floordiv(-9223372036854775808, -1) is 9223372036854775808, which the type does not hold: NULL is expected of both |
+| UInt64, at its ends | 81 | 9 | none | none | not run: unsigned | Nullable(UInt64), Nullable(UInt64) | — |
+| Int128, at its ends | 169 | 13 | none | none | 18, such as -170141183460469231731687303715884105727, -170141183460469231731687303715884105728: 1, not -170141183460469231731687303715884105727 | Nullable(Int128), Nullable(Int128) | floordiv(-170141183460469231731687303715884105728, -1) is 170141183460469231731687303715884105728, which the type does not hold: NULL is expected of both |
+| UInt128, at its ends | 81 | 9 | none | none | not run: unsigned | Nullable(UInt128), Nullable(UInt128) | — |
+| Int256, at its ends | 169 | 13 | none | none | 18, such as -57896044618658097711785492504343953926634992332820282019728792003956564819967, -57896044618658097711785492504343953926634992332820282019728792003956564819968: 1, not -57896044618658097711785492504343953926634992332820282019728792003956564819967 | Nullable(Int256), Nullable(Int256) | floordiv(-57896044618658097711785492504343953926634992332820282019728792003956564819968, -1) is 57896044618658097711785492504343953926634992332820282019728792003956564819968, which the type does not hold: NULL is expected of both |
+| UInt256, at its ends | 81 | 9 | none | none | not run: unsigned | Nullable(UInt256), Nullable(UInt256) | — |
+
+Where the quotient leaves the type, the server's own pair: `intDivOrNull(toInt8(-128), toInt8(-1))` is NULL; `moduloOrNull(toInt8(-128), toInt8(-1))` is NULL; `intDivOrNull(toInt64('-9223372036854775808'), toInt64(-1))` is NULL; `moduloOrNull(toInt64('-9223372036854775808'), toInt64(-1))` is NULL.
+
+A float, −7.5 by 2: server intDivOrNull `-3`, its type `Nullable(Int64)`, server remainder `-1.5`, floor of the quotient `-4`, floor type `Float64`, what the floor leaves `0.5`. A decimal, −7.50 by 2.00: **error 43**: Illegal types Decimal(18, 2) and Decimal(18, 2) of arguments of function intDivOrNull: In scope SELECT toString(intDivOr.
+
+### The guard on the flags alone, in its position (#125 row 1)
+8 192 rows, 64 symbols of one granule each, ordered by (sym, venue). Each guard stands where it belongs: the `or` as the whole filter, which is beside an `and`; the `and` beside an `or` with one fixed neighbour, `sym = 'S60'`. Rows, sum and granules.
+
+| Shape | Flags | Must equal | Specialised | Direct query | Parameterized view |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| an or of two optional criteria, beside an and | (1, 1) | `(sym = 'S07') OR (sym = 'S40')` | 256 rows, sum 786304; 4/64 | 256 rows, sum 786304; 4/64 | 256 rows, sum 786304; 4/64 |
+| an and of two optional criteria, beside an or | (1, 1) | `(sym = 'S60') OR ((sym = 'S07') AND (venue = 'V2'))` | 160 rows, sum 1022384; 4/64 | 160 rows, sum 1022384; 4/64 | 160 rows, sum 1022384; 4/64 |
+| an or of two optional criteria, beside an and | (1, 0) | `(sym = 'S07')` | 128 rows, sum 122816; 2/64 | 128 rows, sum 122816; 2/64 | 128 rows, sum 122816; 2/64 |
+| an and of two optional criteria, beside an or | (1, 0) | `(sym = 'S60') OR (sym = 'S07')` | 256 rows, sum 1113984; 4/64 | 256 rows, sum 1113984; 4/64 | 256 rows, sum 1113984; 4/64 |
+| an or of two optional criteria, beside an and | (0, 1) | `(sym = 'S40')` | 128 rows, sum 663488; 2/64 | 128 rows, sum 663488; 2/64 | 128 rows, sum 663488; 2/64 |
+| an and of two optional criteria, beside an or | (0, 1) | `(sym = 'S60') OR (venue = 'V2')` | 2144 rows, sum 9163216; 64/64 | 2144 rows, sum 9163216; 64/64 | 2144 rows, sum 9163216; 64/64 |
+| an or of two optional criteria, beside an and | (0, 0) | `no criterion` | 8192 rows, sum 33550336; 64/64 | 8192 rows, sum 33550336; 64/64 | 8192 rows, sum 33550336; 64/64 |
+| an and of two optional criteria, beside an or | (0, 0) | `(sym = 'S60')` | 128 rows, sum 991168; 2/64 | 128 rows, sum 991168; 2/64 | 128 rows, sum 991168; 2/64 |
+
+The rule in general, on trees of `and`, `or` and `not` over the same table. Each tree is the whole filter, so it stands beside an `and`. Every set of its parameters is compared with the predicate S26 leaves, in rows and in granules, as a direct query and through a parameterized view. `a` stands for the flag of the parameter `{a}`.
+
+| Tree | Written | Sets | Rows that differ | Granules that differ | View: rows | View: granules | Nothing read, said two ways |
+| :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
+| `or(a, b)` | `(((a = 0) AND (b = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b}))))` | 4 | none | none | none | none | 0 |
+| `and(a, c)` | `((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))` | 4 | none | none | none | none | 0 |
+| `not(or(a, b))` | `(NOT ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b}))))` | 4 | none | none | none | none | 0 |
+| `not(and(a, c))` | `(NOT (((a = 1) OR (c = 1)) AND ((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))))` | 4 | none | none | none | none | 0 |
+| `or(or(a, b), d)` | `((((a = 0) AND (b = 0)) AND (d = 0)) OR (((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b}))) OR (d = 1 AND (sym = {d}))))` | 8 | none | none | none | none | 0 |
+| `or(a, b, d)` | `(((a = 0) AND (b = 0) AND (d = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b})) OR (d = 1 AND (sym = {d}))))` | 8 | none | none | none | none | 0 |
+| `or(fixed, and(a, c))` | `((sym = 'S60') OR (((a = 1) OR (c = 1)) AND ((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))))` | 4 | none | none | none | none | 0 |
+| `or(a, fixed)` | `((a = 1 AND (sym = {a})) OR (sym = 'S60'))` | 2 | none | none | none | none | 0 |
+| `or(one criterion of f and g, d)` | `(((f = 0 OR g = 0) AND (d = 0)) OR ((f = 1 AND (g = 1 AND (sym = concat({f}, {g})))) OR (d = 1 AND (sym = {d}))))` | 8 | none | none | none | none | 0 |
+| `or(and(a, c), d)` | `((((a = 0) AND (c = 0)) AND (d = 0)) OR ((((a = 1) OR (c = 1)) AND ((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))) OR (d = 1 AND (sym = {d}))))` | 8 | none | none | none | none | 0 |
+| `and(or(a, b), or(d, e))` | `((((a = 0) AND (b = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b})))) AND (((d = 0) AND (e = 0)) OR ((d = 1 AND (sym = {d})) OR (e = 1 AND (venue = {e})))))` | 16 | none | none | none | none | 2 |
+| `and(or(a, b), not(or(d, e)))` | `((((a = 0) AND (b = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b})))) AND (NOT ((d = 1 AND (sym = {d})) OR (e = 1 AND (venue = {e})))))` | 16 | none | none | none | none | 0 |
+
+The last column counts sets whose specialised query contradicts itself (`sym = 'S07' AND sym = 'S21'`): the server folds it to a constant and shows no index step, and the flagged form selects 0 granules. Both read nothing.
+
+### A decimal beside a float, at several scales (#110 row 8)
+0.1 and 0.7 as a `Decimal(38, S)` beside the same as a `Float64`: the server's own comparison, and with the decimal converted by `toFloat64` first.
+
+| Scale | 0.1: server `=` | server `<` | server `>` | `toFloat64(d) = f` | 0.7: server `=` | `toFloat64(d) = f` |
+| :-- | :-- | :-- | :-- | :-- | :-- | :-- |
+| 1 | 1 | 0 | 0 | 1 | 1 | 1 |
+| 2 | 1 | 0 | 0 | 1 | 1 | 1 |
+| 9 | 1 | 0 | 0 | 1 | 1 | 1 |
+| 10 | 1 | 0 | 0 | 1 | 1 | 1 |
+| 18 | 1 | 0 | 0 | 1 | 1 | 1 |
+| 19 | 1 | 0 | 0 | 1 | 1 | 1 |
+| 30 | 0 | 1 | 0 | 0 | 1 | 1 |
+| 37 | 1 | 0 | 0 | 1 | 1 | 1 |
+
+### The smaller facts
+
+- A NaN among three values, in the other reductions (#110 row 2): var `nan`, std `nan`, cov `nan`, corr `nan`, wavg `nan`, first by k `nan`, last by k `3`, count `3`, nunique `3`, median `2`, min `1`, max `3`.
+- A lambda of two variables around one of one, named by level (#114 row 6b): `[[111,112],[221,222]]`.
+- A length added to a date (#114 row 6d): plus 3 days `2026-02-03`, its type `Date`, plus 1 month `2026-02-28`, month type `Date`, leap day plus 1 year `2029-02-28`, minus 1 month `2026-02-28`, plus 1 hour type `DateTime`, date32 type `Date32`.
+
+A dictionary, by where it is read (#120 row 8a, gap 3):
+
+| Dictionary | Its definition in `system.tables` | `system.columns` | `system.dictionaries`: keys, attributes |
+| :-- | :-- | :-- | :-- |
+| `rates` | `CREATE DICTIONARY e12d.rates (`base` String, `quote` String, `rate` Float64) PRIMARY KEY base, quote SOURCE(CLICKHOUSE(DATABASE 'e12d' TABLE 'pairs')) LIFETIME(MIN 0 MAX 0) LAYOUT(COMPLEX_KEY_HASHED())` | base String, quote String, rate Float64 | ['base','quote'] ['String','String']; ['rate'] ['Float64'] |
+| `venue_names` | `CREATE DICTIONARY e12d.venue_names (`id` UInt8, `name` String) PRIMARY KEY id SOURCE(CLICKHOUSE(DATABASE 'e12d' TABLE 'venues')) LIFETIME(MIN 0 MAX 0) LAYOUT(FLAT()) COMMENT 'Names of venues'` | id UInt64, name String | ['id'] ['UInt64']; ['name'] ['String'] |

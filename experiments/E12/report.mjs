@@ -7,6 +7,8 @@ import { n, table } from "../lib/ch.mjs";
 
 const read = (name) => JSON.parse(readFileSync(new URL(`./results/${name}.json`, import.meta.url), "utf8"));
 const [servers, semantics, embedded, flags, settings, data, floats, catalog, compatibility] = ["servers", "semantics", "embedded", "flags", "settings", "data", "floats", "catalog", "compatibility"].map(read);
+// Added after the first write-up: one statement to each service that asks for what it had named from memory, and the embedded engine alone.
+const [named, alone] = ["named", "local"].map(read);
 
 const code = (text) => `\`${String(text).replace(/\|/g, "\\|")}\``;
 const cell = (text) => String(text).replace(/\|/g, "\\|").replace(/\n/g, " ");
@@ -75,7 +77,8 @@ for (const issue of [...new Set(semantics.probes.map((probe) => probe.issue))]) 
     else say(...Object.entries(answers).map(([id, answer]) => `- ${where[id]}: ${shown(answer)}`));
   }
 }
-say(`Statements whose answers differ between servers: ${disagreements}. Statements refused that were expected to answer, or answered that were expected to be refused: ${unexpected.length ? unexpected.join(", ") : "none"}.`);
+const ofTwo = semantics.probes.filter((probe) => !probe.answers.play).map((probe) => probe.id);
+say(`Statements whose answers differ between servers: ${disagreements}. Asked of two servers and not three, because they change a setting: ${ofTwo.length} (${ofTwo.map(code).join(", ")}); they agree. So ${semantics.probes.length - disagreements - ofTwo.length} of ${semantics.probes.length} give one answer on all three. Statements refused that were expected to answer, or answered that were expected to be refused: ${unexpected.length ? unexpected.join(", ") : "none"}.`);
 
 // ---- presence flags ------------------------------------------------------------------------------------------
 
@@ -98,7 +101,7 @@ say(...ids.map((id) => `- ${where[id]}, \`${flags.servers[id].table}\` (\`${flag
 for (const id of ids) {
   const plain = flags.servers[id].stringKey;
   if (!plain) continue;
-  say(`The key of those tables is a \`LowCardinality(String)\`. On ${where[id]} the conditional form was asked again on \`${plain.table}\`, whose key is \`${plain.key}\`:`);
+  say(`The key columns, as \`system.columns\` gives them (asked ${named.ranAt}): ${code(named.servers[id].key_columns_of_the_flag_tables)}. On ${where[id]} the conditional form was asked again on \`${plain.table}\`, whose key is \`${plain.key}\`. The two tables differ in more than the type of their key, so this shows where the form folds and not why:`);
   say(table(["Form", "Granules", "Condition the key was given"], plain.forms.map((form) => [cell(form.id), form.granules ?? "none read", code(form.condition ?? form.error)])));
 }
 // The check a reader would make by eye, made here: every form that names what it must equal does.
@@ -236,6 +239,66 @@ say("## What `compatibility` holds back on the Cloud service", `Asked ${compatib
 say(`The answer of the probes that differs for it is the type of a month bucket. On the embedded engine, by \`compatibility\`: ${Object.entries(compatibility.monthBucketOnEmbeddedUnderCompatibility).map(([version, type]) => `${version === "not set" ? "not set" : code(version)} gives ${code(type)}`).join(", ")}. The setting behind it is ${code(compatibility.settingBehindIt.name)}, whose default went from ${compatibility.settingBehindIt.before} to ${compatibility.settingBehindIt.after} in ${compatibility.settingBehindIt.version}: so the 26.8 baseline answers as the Cloud service does.`);
 const touching = /null|enum|date|time|cast|decimal|float|tuple|array_count|variant|json_quote|http_write|count_matches|group_by_all/;
 say(table(["Setting", "Cloud service", "Embedded default", "Changed in", "Why it changed"], compatibility.held.filter((row) => touching.test(row.name) && !/timeout|parquet|iceberg|delta|csv|pretty|runtime_filter|s3_|azure|cache|lightweight|insert/.test(row.name)).map((row) => [code(row.name), code(row.cloud), code(row.embedded), row.changedIn, cell(row.why.slice(0, 110))])));
+
+// ---- asked by name ---------------------------------------------------------------------------------------------
+
+say("## Asked by name, after an audit", `Asked ${named.ranAt}, one statement to each service. The first write-up spoke of these from exploratory statements that were not kept.`);
+const label = { month_bucket_setting_is_listed: "`to_start_of_interval_preserves_argument_type` is listed in `system.settings`", month_bucket_setting: "its value", month_bucket_setting_changed: "changed from its default", month_bucket_type: "the type of a month bucket",
+  tables_with_a_dot_in_the_name: "tables with a dot in the name", databases_with_a_dot_in_the_name: "databases with a dot in the name", those_tables: "those tables", columns_with_a_dot_in_the_name: "columns with a dot in the name", of_those_arrays: "of those, arrays",
+  prefixes_they_share: "the prefixes they share", types_of_the_rest: "the types of the rest", sorting_key_of_stockhouse_trades: "the sorting key of `stockhouse.trades`", engine_of_the_table_with_no_column: "the engine of `stackoverflow.search_stackoverflow`",
+  its_definition_takes_a_parameter: "its definition holds `{text:String}`", columns_listed_for_it: "columns `system.columns` lists for it", key_columns_of_the_flag_tables: "the key columns of the tables the flags were measured on" };
+say(table(["", ...ids.map((id) => where[id])], Object.keys(named.servers[ids[0]]).map((key) => [label[key] ?? key, ...ids.map((id) => (named.servers[id][key] === "" ? "—" : code(named.servers[id][key])))])));
+
+// ---- the embedded engine alone -------------------------------------------------------------------------------
+
+say("## On the embedded engine alone", `Run ${alone.ranAt} on ${alone.version}, by \`local.ts\`. No hosted service is asked. Each part widens something the hosted run tried on a few points.`);
+
+const inst = alone.instants;
+say("### An instant as a parameter (#125 row 3, #109)");
+say(table(["Sent as a number", "Tried", "Whole seconds refused", "Read as another instant"], [
+  [code("{p:DateTime('UTC')}"), n(inst["number form, DateTime('UTC')"].tried), inst["number form, DateTime('UTC')"]["whole seconds refused"], cell(String(inst["number form, DateTime('UTC')"]["read as another instant"]))],
+  [code("{p:DateTime64(3, 'UTC')}"), n(inst["number form, DateTime64(3, 'UTC')"].tried), inst["number form, DateTime64(3, 'UTC')"]["whole seconds refused"], cell(String(inst["number form, DateTime64(3, 'UTC')"]["read as another instant"]))],
+]));
+say(`Before the epoch, as a number in ${code("{p:DateTime64(3, 'UTC')}")}, in milliseconds as read: ${Object.entries(inst["number form before the epoch, DateTime64(3, 'UTC')"]).map(([sent, got]) => `${code(sent)} is ${got}`).join(", ")}.`);
+say(table(["Instant", "ms", "As text, `DateTime64(3)`", "As a number, `DateTime64(3)`", "As text, `DateTime`, in seconds"], inst["at the edges"].map((row) => [row.instant, row.ms, row["text, DateTime64(3)"], row["number, DateTime64(3)"], row["text, DateTime"] ?? "—"])));
+const drawn = inst["text form, drawn"];
+const under = inst["text form under session settings"];
+say(`As text, ${n(drawn.tried)} instants (${drawn.drawn}): misread ${drawn.misreadCount}. Under ${under.zones.length} session zones (${under.zones.map(code).join(", ")}) and ${under.formats.length} values of \`date_time_input_format\` (${under.formats.map(code).join(", ")}), ${under.cells} cells: moved ${under.moved === "none" ? "none" : cell(JSON.stringify(under.moved))}.`);
+say(`The control: the text ${code("2026-03-04 05:06:07")} in ${code("{p:DateTime}")}, a slot with no zone, read as seconds by session zone: ${Object.entries(inst["the same text in a slot with no zone, by session zone"]).map(([zone, got]) => `${zone} ${got}`).join(", ")}.`);
+
+const slots = alone.slots;
+say("### A parameter typed in UTC beside a column of another zone, or of none (#125 row 3)", `${n(slots.rows)} rows, one a minute, in four tables each ordered by one of the columns, ${slots["granules of each table"]} granules each. The instant is ${slots["the instant"]}. The session is ${code(slots.session)}. Rows are those from the instant on.`);
+say(table(["Key column", "By arithmetic", "Text, slot typed in UTC: rows", "granules", "A number, slot of the column's type, as today: rows", "granules", "Text, slot of the column's type: rows"],
+  ["plain", "tokyo", "fine", "finer"].map((key) => { const row = slots[key]; return [code(row.type), row["rows from the instant on, by arithmetic"], row["text in a slot typed in UTC: rows"], row["text in a slot typed in UTC: granules"], row["a number in a slot of the column's own type, as today: rows"], row["a number in a slot of the column's own type, as today: granules"], row["text in a slot of the column's own type: rows"]]; })));
+
+const div = alone.division;
+say("### The floored pair, from the server's truncating pair (#114 row 4)", "Against exact arithmetic. NULL is expected on a zero divisor and for the one pair whose quotient the type cannot hold.");
+say("```", `mod      = ${div["Int8, every pair"].form.mod}`, `floordiv = ${div["Int8, every pair"].form.floordiv}`, "```");
+say(table(["Pairs", "Count", "Zero divisors, NULL", "`mod` wrong", "`floordiv` wrong", "The form first proposed, wrong", "Types", "Noted"],
+  Object.keys(div).filter((key) => /every pair|at its ends/.test(key)).map((key) => { const row = div[key]; if (row.refused) return [key, "—", "—", cell(row.refused), "—", "—", "—", "—"]; return [key, n(row.pairs), row["with a zero divisor, NULL expected"], cell(row["mod wrong, count"] ? `${row["mod wrong, count"]}: ${row["mod wrong"].join("; ")}` : "none"), cell(row["floordiv wrong, count"] ? `${row["floordiv wrong, count"]}` : "none"),
+    row["the form first proposed, wrong"] === "not run" ? "not run: unsigned" : cell(`${row["the form first proposed, wrong, count"]}${row["the form first proposed, wrong, count"] ? `, such as ${row["the form first proposed, wrong"].slice(0, 1).join("; ")}` : ""}`), cell(`${row.types.mod}, ${row.types.floordiv}`), cell(row.notes.join("; ") || "—")]; })));
+say(`Where the quotient leaves the type, the server's own pair: ${Object.entries(div["the server, where the quotient leaves the type"]).map(([sql, got]) => `${code(sql)} is ${got === null ? "NULL" : got}`).join("; ")}.`);
+const pairs = (answer) => (answer.rows ? Object.entries(answer.rows[0]).map(([name, value]) => `${name.replace(/_/g, " ")} ${code(value)}`).join(", ") : `**error ${answer.code}**: ${cell(answer.error.slice(0, 120))}`);
+say(`A float, −7.5 by 2: ${pairs(div["a float, -7.5 by 2"])}. A decimal, −7.50 by 2.00: ${pairs(div["a decimal, -7.50 by 2.00"])}.`);
+
+say("### The guard on the flags alone, in its position (#125 row 1)", `${alone.guard.table}. Each guard stands where it belongs: the \`or\` as the whole filter, which is beside an \`and\`; the \`and\` beside an \`or\` with one fixed neighbour, \`sym = 'S60'\`. Rows, sum and granules.`);
+say(table(["Shape", "Flags", "Must equal", "Specialised", "Direct query", "Parameterized view"], alone.guard.cases.map((one) => [one.shape, one.flags, code(one["must equal"]), `${one.specialised.answer}; ${one.specialised.granules}`, `${one["direct query"].answer}; ${one["direct query"].granules}`, `${one["parameterized view"].answer}; ${one["parameterized view"].granules}`])));
+
+say("The rule in general, on trees of `and`, `or` and `not` over the same table. Each tree is the whole filter, so it stands beside an `and`. Every set of its parameters is compared with the predicate S26 leaves, in rows and in granules, as a direct query and through a parameterized view. `a` stands for the flag of the parameter `{a}`.");
+say(table(["Tree", "Written", "Sets", "Rows that differ", "Granules that differ", "View: rows", "View: granules", "Nothing read, said two ways"], alone.guard["the rule on trees"].map((one) => [code(one.tree), code(one.written), one["sets of parameters"], cell(String(one["rows that differ"])), cell(String(one["granules that differ"])), cell(String(one["through a view, rows that differ"])), cell(String(one["through a view, granules that differ"])), one["sets where nothing is read, and the specialised query has no index step to say so"]])));
+say("The last column counts sets whose specialised query contradicts itself (`sym = 'S07' AND sym = 'S21'`): the server folds it to a constant and shows no index step, and the flagged form selects 0 granules. Both read nothing.");
+
+const b = alone.beside;
+say("### A decimal beside a float, at several scales (#110 row 8)", "0.1 and 0.7 as a `Decimal(38, S)` beside the same as a `Float64`: the server's own comparison, and with the decimal converted by `toFloat64` first.");
+say(table(["Scale", "0.1: server `=`", "server `<`", "server `>`", "`toFloat64(d) = f`", "0.7: server `=`", "`toFloat64(d) = f`"], b["a decimal beside a float, 0.1 and 0.7 at each scale of a Decimal(38, S)"].map((row) => [row.scale, row.server_eq, row.server_lt, row.server_gt, row.converted_eq, row.server_eq_0_7, row.converted_eq_0_7])));
+say("### The smaller facts");
+say(`- A NaN among three values, in the other reductions (#110 row 2): ${Object.entries(b["a NaN among the values of the other reductions"]).map(([name, value]) => `${name.replace(/_/g, " ")} ${code(value)}`).join(", ")}.`,
+  `- A lambda of two variables around one of one, named by level (#114 row 6b): ${code(b["a lambda of two variables around one of one, named by level"].a)}.`,
+  `- A length added to a date (#114 row 6d): ${Object.entries(b["a length added to a date"]).map(([name, value]) => `${name.replace(/_/g, " ")} ${code(value)}`).join(", ")}.`);
+say("A dictionary, by where it is read (#120 row 8a, gap 3):");
+const types = (rows, tableName) => rows.filter((row) => row.table === tableName).map((row) => `${row.name} ${row.type}`).join(", ");
+say(table(["Dictionary", "Its definition in `system.tables`", "`system.columns`", "`system.dictionaries`: keys, attributes"], b["dictionaries, as system.tables shows them"].map((row) => [code(row.name), code(row.definition), cell(types(b["their columns, as system.columns shows them"], row.name)),
+  cell((() => { const d = b["the same, as system.dictionaries shows them"].find((x) => x.name === row.name); return `${d.key_names} ${d.key_types}; ${d.attribute_names} ${d.attribute_types}`; })())])));
 
 writeFileSync(new URL("./results/tables.md", import.meta.url), lines.join("\n").replace(/\n{3,}/g, "\n\n"));
 console.log(`results/tables.md: ${lines.length} lines; ${disagreements} probes differ between servers; ${broken.length} flag forms off`);

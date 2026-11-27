@@ -1,0 +1,41 @@
+{
+ "ranAt": "2026-11-27T05:41:54Z",
+ "servers": {
+  "play": {
+   "month_bucket_setting_is_listed": "1",
+   "month_bucket_setting": "1",
+   "month_bucket_setting_changed": "0",
+   "month_bucket_type": "DateTime('UTC')",
+   "tables_with_a_dot_in_the_name": "0",
+   "databases_with_a_dot_in_the_name": "0",
+   "those_tables": "",
+   "columns_with_a_dot_in_the_name": "0",
+   "of_those_arrays": "0",
+   "prefixes_they_share": "0",
+   "types_of_the_rest": "",
+   "sorting_key_of_stockhouse_trades": "",
+   "engine_of_the_table_with_no_column": "",
+   "its_definition_takes_a_parameter": "",
+   "columns_listed_for_it": "0",
+   "key_columns_of_the_flag_tables": "blogs.forex.base LowCardinality(String), blogs.forex.quote LowCardinality(String), default.dns.domain String"
+  },
+  "cloud": {
+   "month_bucket_setting_is_listed": "0",
+   "month_bucket_setting": "",
+   "month_bucket_setting_changed": "",
+   "month_bucket_type": "Date",
+   "tables_with_a_dot_in_the_name": "1",
+   "databases_with_a_dot_in_the_name": "0",
+   "those_tables": "SharedSummingMergeTree: .inner_id.<uuid>",
+   "columns_with_a_dot_in_the_name": "111",
+   "of_those_arrays": "102",
+   "prefixes_they_share": "25",
+   "types_of_the_rest": "LowCardinality | String",
+   "sorting_key_of_stockhouse_trades": "sym, t - (t % 60000)",
+   "engine_of_the_table_with_no_column": "View",
+   "its_definition_takes_a_parameter": "1",
+   "columns_listed_for_it": "0",
+   "key_columns_of_the_flag_tables": "forex.forex_v2.base LowCardinality(String), forex.forex_v2.quote LowCardinality(String)"
+  }
+ }
+}
