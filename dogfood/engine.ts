@@ -124,24 +124,49 @@ export function parseRows(text: string): Row[] {
   });
 }
 
-/** A setting's value as SQL: a number bare, a word quoted. The words were checked by `parseProfile`. */
+/** A setting's value as SQL: a number bare, a word quoted. The words were checked by `parseProfile` or by `sessionOf`. */
 const settingValue = (value: string): string => (/^-?\d+(\.\d+)?$/.test(value) ? value : `'${value}'`);
+
+/**
+ * Settings a test gives: a plain name and a plain value, which may be a zone such as `America/New_York`.
+ * Anything else is refused where it is given, as `parseProfile` refuses it.
+ */
+function sessionOf(settings: Profile): Profile {
+  for (const [name, value] of Object.entries(settings)) {
+    if (!/^[a-z][a-z0-9_]*$/.test(name) || !/^[A-Za-z0-9_.\/+-]+$/.test(value)) throw new Error(`a setting: "${name}=${value}" is not name=value`);
+  }
+  return settings;
+}
 
 // ---- the two engines ---------------------------------------------------------
 
 interface Backend {
   /** A statement with no result. */
   command(statement: string): void;
-  /** A query, answered as `TabSeparatedWithNames` text. */
-  select(sql: string, params: Record<string, unknown>): string;
+  /**
+   * A query, answered as `TabSeparatedWithNames` text. `session` is settings of the request itself, which hold
+   * while its parameters are read: a `SETTINGS` clause of the statement does not on every engine (over HTTP a
+   * parameter is read before the clause applies).
+   */
+  select(sql: string, params: Record<string, unknown>, session: Profile): string;
 }
 
 function embedded(profile: Profile): Backend {
   const session = new Session();
-  for (const [name, value] of Object.entries(profile)) session.query(`SET ${name} = ${settingValue(value)}`, "Null");
+  const set = (name: string, value: string | undefined): void => void session.query(`SET ${name} = ${value === undefined ? "DEFAULT" : settingValue(value)}`, "Null");
+  for (const [name, value] of Object.entries(profile)) set(name, value);
   return {
     command: (statement) => void session.query(statement, "Null"),
-    select: (sql, params) => session.queryBind(sql, params, "TSVWithNames"),
+    select: (sql, params, asked) => {
+      const names = Object.keys(asked);
+      for (const name of names) set(name, asked[name]);
+      try {
+        return session.queryBind(sql, params, "TSVWithNames");
+      } finally {
+        // Back to what the run holds: the profile's value, or the server's own.
+        for (const name of names) set(name, profile[name]);
+      }
+    },
   };
 }
 
@@ -176,10 +201,10 @@ function http(url: string, profile: Profile): Backend {
   const worker = new Worker(WORKER, { eval: true });
   worker.unref();
   const where = new URL(url).host;
-  const post = (sql: string, params: Record<string, unknown>): string => {
+  const post = (sql: string, params: Record<string, unknown>, session: Profile = {}): string => {
     const signal = new Int32Array(new SharedArrayBuffer(4));
     const { port1, port2 } = new MessageChannel();
-    worker.postMessage({ request: httpRequest(url, sql, params, profile), signal, port: port2 }, [port2]);
+    worker.postMessage({ request: httpRequest(url, sql, params, { ...profile, ...session }), signal, port: port2 }, [port2]);
     const waited = Atomics.wait(signal, 0, 0, TIMEOUT);
     const reply = receiveMessageOnPort(port1)?.message as Reply | undefined;
     port1.close();
@@ -227,9 +252,12 @@ export class Engine {
     this.#backend.command(`INSERT INTO ${table} FORMAT JSONEachRow\n${rows.map((row) => JSON.stringify(row)).join("\n")}`);
   }
 
-  /** Runs raw SQL with parameters already in wire form. */
-  query(sql: string, params: Record<string, unknown> = {}): Row[] {
-    return parseRows(this.#backend.select(sql, params));
+  /**
+   * Runs raw SQL with parameters already in wire form. `session` is settings of the request, as a client sets
+   * them (a zone, a date format): they hold while the parameters are read, on both engines.
+   */
+  query(sql: string, params: Record<string, unknown> = {}, session: Profile = {}): Row[] {
+    return parseRows(this.#backend.select(sql, params, sessionOf(session)));
   }
 
   /**
@@ -247,14 +275,17 @@ export class Engine {
 
   /**
    * Compiles a frame and runs it. `settings` is appended where the server has them, for the settings matrix (L9).
-   * An optional parameter the frame leaves unbound is omitted, unless `sent` sets it (`setParams`).
+   * An optional parameter the frame leaves unbound is omitted, unless `sent` sets it (`setParams`). `session` is
+   * settings of the request (`query`).
    */
-  run(frame: Runnable, settings: Record<string, string | number> = {}, sent: Readonly<Record<string, unknown>> = {}): Row[] {
+  run(frame: Runnable, settings: Record<string, string | number> = {}, sent: Readonly<Record<string, unknown>> = {}, session: Profile = {}): Row[] {
     const compiled = frame.sql();
     const required = compiled.unbound.filter((p) => p.required);
     if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
-    const tail = Object.entries(this.existing(settings)).map(([name, value]) => `${name} = ${value}`).join(", ");
-    return this.query(tail ? `${compiled.sql} SETTINGS ${tail}` : compiled.sql, { ...wireParams(compiled as never), ...sent });
+    // A number is written bare and a word quoted, and what is neither is refused, as a profile's are.
+    const pins = sessionOf(Object.fromEntries(Object.entries(this.existing(settings)).map(([name, value]) => [name, String(value)])));
+    const tail = Object.entries(pins).map(([name, value]) => `${name} = ${settingValue(value)}`).join(", ");
+    return this.query(tail ? `${compiled.sql} SETTINGS ${tail}` : compiled.sql, { ...wireParams(compiled as never), ...sent }, session);
   }
 
   version(): string {

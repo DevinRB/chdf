@@ -33,9 +33,9 @@ function flagged(key: (typeof KEYS)[number] = "String"): Keyed {
 }
 
 /** Granules the primary key selects, as EXPLAIN prints them: "selected/all". A plan with no condition on the key prints none, and reads them all. */
-function granules(frame: { sql(): { sql: string } }, sent: Record<string, unknown>, tail: string, all = "64/64"): string {
+function granules(frame: { sql(): { sql: string } }, sent: Record<string, unknown>, tail: string, all = "64/64", session: Record<string, string> = {}): string {
   const compiled = frame.sql();
-  const plan = db.query(`EXPLAIN indexes = 1 ${compiled.sql} ${tail}`, { ...wireParams(compiled as never), ...sent }).map((line) => Object.values(line)[0]).join("\n");
+  const plan = db.query(`EXPLAIN indexes = 1 ${compiled.sql} ${tail}`, { ...wireParams(compiled as never), ...sent }, session).map((line) => Object.values(line)[0]).join("\n");
   return /Granules: (\d+\/\d+)/.exec(plan.slice(plan.indexOf("PrimaryKey")))?.[1] ?? all;
 }
 
@@ -212,24 +212,25 @@ test("S15, S25 [fixture]: an instant is sent as text in a slot typed in UTC: bes
     assert.deepEqual(optional.sql().unbound, [{ name: "from", type: utc, required: false, many: false }], name);
     for (const zone of sessions) {
       for (const format of formats) {
-        const settings = { session_timezone: `'${zone}'`, date_time_input_format: `'${format}'` };
+        // Settings of the request, as a client sets them: they hold while the parameters are read, which is where a zone could move an instant.
+        const session = { session_timezone: zone, date_time_input_format: format };
         const which = `${text}, a session in ${zone} reading dates as ${format}`;
-        assert.deepEqual(db.run(range, settings), row(51, 6), which);
-        assert.deepEqual(db.run(listed, settings), row(43, 2), which);
-        assert.deepEqual(db.run(bound, settings), row(11, 1), which);
-        assert.deepEqual(db.run(typed, settings), row(15, 6), which);
+        assert.deepEqual(db.run(range, {}, {}, session), row(51, 6), which);
+        assert.deepEqual(db.run(listed, {}, {}, session), row(43, 2), which);
+        assert.deepEqual(db.run(bound, {}, {}, session), row(11, 1), which);
+        assert.deepEqual(db.run(typed, {}, {}, session), row(15, 6), which);
         // Omitted, the parameter still travels: the first instant of the epoch, which a number could not carry. Set, it is the rows from 40 on.
-        assert.deepEqual(db.run(optional, settings), row(1128, 48), which);
-        assert.deepEqual(db.run(optional, settings, setParams(optional, { from: "2026-10-07T06:30:00Z" })), row(348, 8), which);
+        assert.deepEqual(db.run(optional, {}, {}, session), row(1128, 48), which);
+        assert.deepEqual(db.run(optional, {}, setParams(optional, { from: "2026-10-07T06:30:00Z" }), session), row(348, 8), which);
         // The key is read: six rows of 48 are six granules or seven.
-        assert.match(granules(range, {}, `SETTINGS session_timezone = '${zone}', date_time_input_format = '${format}'`, "48/48"), /^[67]\/48$/, which);
+        assert.match(granules(range, {}, "", "48/48", session), /^[67]\/48$/, which);
       }
     }
   }
   // The control: the same text in a slot of the column's own type is read in the session's zone, or in the column's, and selects
   // other rows. So this test can see a slot that is not typed in UTC.
   const text = { a: "2026-10-05 20:30:00", b: "2026-10-06 02:30:00" };
-  assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_plain WHERE at >= {a:DateTime} AND at < {b:DateTime} SETTINGS session_timezone = 'America/New_York'", text), [{ s: "75" }]);
+  assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_plain WHERE at >= {a:DateTime} AND at < {b:DateTime}", text, { session_timezone: "America/New_York" }), [{ s: "75" }]);
   assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_tokyo WHERE at >= {a:DateTime('Asia/Tokyo')} AND at < {b:DateTime('Asia/Tokyo')}", text), [{ s: "3" }]);
 });
 
@@ -253,7 +254,7 @@ test("S15 [fixture]: an instant that is selected and not only compared keeps the
       const compiled = frame.sql();
       for (const zone of ["UTC", "America/New_York", "Asia/Kolkata"]) {
         for (const keep of both) {
-          const got = db.query(`SELECT toTypeName(v) AS type, toString(${text.startsWith("DateTime64") ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${compiled.sql}) SETTINGS session_timezone = '${zone}', cast_keep_nullable = ${keep}`, wireParams(compiled));
+          const got = db.query(`SELECT toTypeName(v) AS type, toString(${text.startsWith("DateTime64") ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${compiled.sql}) SETTINGS cast_keep_nullable = ${keep}`, wireParams(compiled), { session_timezone: zone });
           assert.deepEqual(got, [{ type: text, ticks }], `${text}, a session in ${zone}, cast_keep_nullable ${keep}: ${compiled.sql}`);
         }
       }
@@ -266,7 +267,7 @@ test("S15 [fixture]: an instant that is selected and not only compared keeps the
     [t.DateTime64(9), "1677-09-21T00:12:43.145224192Z", "-9223372036854775808"], [t.DateTime64(9), "2262-04-11T23:47:16.854775807Z", "9223372036854775807"],
   ] as const) {
     const compiled = one.select(() => ({ v: lit(value as never, type as never) })).sql();
-    const got = db.query(`SELECT toTypeName(v) AS type, toString(${type.text.startsWith("DateTime64") ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${compiled.sql}) SETTINGS session_timezone = 'America/New_York'`, wireParams(compiled));
+    const got = db.query(`SELECT toTypeName(v) AS type, toString(${type.text.startsWith("DateTime64") ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${compiled.sql})`, wireParams(compiled), { session_timezone: "America/New_York" });
     assert.deepEqual(got, [{ type: type.text, ticks }], `${inspect(value)} as ${type.text}`);
   }
 });

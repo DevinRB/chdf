@@ -86,6 +86,21 @@ test("§14: a pin applies where the server has the setting, and is run without w
   }
 });
 
+test("§14: a setting of the request holds while its parameters are read, and the session is as it was afterwards", () => {
+  // A zone decides how a date text with none is read. Given with the request, as a client gives one, it is in force for the
+  // parameter on both engines: a SETTINGS clause of the statement is not, over HTTP.
+  const read = "SELECT toString(toUnixTimestamp({p:DateTime})) AS s, timezone() AS zone, getSetting('aggregate_functions_null_for_empty') AS profile";
+  const before = profiled.query("SELECT timezone() AS zone");
+  assert.deepEqual(profiled.query(read, { p: "1970-01-02 00:00:00" }, { session_timezone: "Asia/Kolkata" }), [{ s: "66600", zone: "Asia/Kolkata", profile: "true" }]);
+  assert.deepEqual(profiled.query(read, { p: "1970-01-02 00:00:00" }, { session_timezone: "UTC" }), [{ s: "86400", zone: "UTC", profile: "true" }]);
+  assert.deepEqual(profiled.query("SELECT timezone() AS zone"), before, "the next request has the session it had");
+  // Through `run` too, beside a pin; a word is quoted, and what is not a plain name and a plain value is refused where it is given (issue #138).
+  const asked = { sql: () => ({ sql: "SELECT getSetting('date_time_input_format') AS format, timezone() AS zone", params: [], unbound: [] }) };
+  assert.deepEqual(profiled.run(asked, { date_time_input_format: "best_effort" }, {}, { session_timezone: "America/New_York" }), [{ format: "best_effort", zone: "America/New_York" }]);
+  assert.throws(() => profiled.run(asked, { date_time_input_format: "best effort" }), /"date_time_input_format=best effort" is not name=value/);
+  assert.throws(() => profiled.query("SELECT 1", {}, { session_timezone: "UTC', readonly = '0" }), /is not name=value/);
+});
+
 test("§14: a profile is the session's settings, and a query's own SETTINGS clause wins over it", () => {
   const sum = "SELECT sum(number) AS s, getSetting('aggregate_functions_null_for_empty') AS setting FROM numbers(0)";
   assert.deepEqual(profiled.query(sum), [{ s: null, setting: "true" }], "the profile reaches a statement that does not name the setting");

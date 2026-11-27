@@ -79,7 +79,7 @@ So on real tables a filter of `not` over an optional range read the whole table 
 - `test/engine.test.ts`, the wire test: the instants a number could not carry, the years 1 and 9999 and the ends of 64 bits of nanoseconds arrive as themselves, each held to the server's text and to the ticks it stores. A literal past either end of a type is refused, and the server's clamping of such a text is pinned.
 - `test/sql.test.ts`: the slot types in the SQL and in what the query reports; the text of an instant against JavaScript's calendar on 4 000 instants drawn over the years 1 to 9999, and at pinned edges.
 - `test/reference.test.ts`: the compiler's SQL on the server gives the rows the reference interpreter gives, on 250 generated cases a commit and on 5 000 in a long run made for this record, guards and omitted instants among them. Every mutant is still found and shrunk within the stated bounds.
-- `core.gzip` is 27 588 B, from 27 245 B, inside the margin of its pin: the guard, the slot type and the conversions, and the calendar arithmetic of the wire, less the refusal that went. The `type cost` gate did not move: no type of the contracts changed.
+- `core.gzip` is 27 579 B, from 27 245 B, inside the margin of its pin: the guard, the slot type and the conversions, and the calendar arithmetic of the wire, less the refusal that went. The `type cost` gate did not move: no type of the contracts changed.
 
 **Consequences.**
 
