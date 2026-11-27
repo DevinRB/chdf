@@ -164,6 +164,24 @@ export function natural(value: unknown, what: string, min = 0): number {
   return Number.isSafeInteger(value) && (value as number) >= min ? (value as number) : fail("E-TYPE", `${what} is a whole number of at least ${min}, not ${String(value)}.`);
 }
 
+/**
+ * A member that takes at most `most` arguments: one more is refused, never dropped, as an option a member does not
+ * know is (`given`). What `collate` was, before it refused by name, is what this keeps from happening again.
+ */
+export function takes<A extends unknown[], R>(what: string, most: number, fn: (...args: A) => R): (...args: A) => R {
+  return (...args: A): R => (args.length > most ? fail("E-TYPE", `${what} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}, and was given ${args.length}.`) : fn(...args));
+}
+
+/** The options record a member takes, each key one it knows, or `E-TYPE`. Undefined is no options. */
+export function given(options: unknown, what: string, ...known: readonly string[]): Record<string, unknown> {
+  if (options === undefined) return {};
+  if (options === null || typeof options !== "object" || Array.isArray(options) || options instanceof Ex) return fail("E-TYPE", `${what} takes a record of options.`);
+  for (const key of Object.keys(options)) {
+    if (!known.includes(key)) fail("E-TYPE", `${what} takes no option ${JSON.stringify(key)}${known.length ? `: it takes ${known.join(", ")}` : ""}.`);
+  }
+  return options as Record<string, unknown>;
+}
+
 /** One thing, or a list of them. */
 export const list = (value: unknown): readonly unknown[] => (value === undefined ? [] : Array.isArray(value) ? value : [value]);
 
@@ -177,6 +195,20 @@ export function row(value: unknown, what: string): Ex {
   if (!(value instanceof Ex)) return fail("E-TYPE", `${what} must be an expression.`);
   if (value.grain !== "row") fail("E-COMBO", `${what} is a reduction; in a row expression a reduction needs a scope.`);
   return value;
+}
+
+/**
+ * The one time column a window runs over (contracts: `RollOptions.on`). A column of the frame, by name or as itself: by
+ * name its type is known where the plan compiles, and pass 1 holds it there. A column that is not a time is `E-TYPE`,
+ * an expression that is not a column too, and a `Date` refuses by name, as `last`, `resample` and `dt.floor` on one do.
+ */
+function timeColumn(on: unknown): Node {
+  if (typeof on === "string") return freeze({ kind: "col", name: ident(on) });
+  const column = row(on, "The column of a window");
+  if (column.node.kind !== "col") fail("E-TYPE", "A window runs over one time column, not an expression.");
+  if (column.rt.kind === "date") notYet("roll() over a Date column");
+  if (column.rt.kind !== "time" && column.rt.kind !== "any") fail("E-TYPE", `A window runs over a time column, not ${column.rt.text || column.rt.kind}.`);
+  return column.node;
 }
 
 /** A column by name, or a row expression (contracts: `ColumnRef`). A name is resolved where the plan compiles (`E-NAME`). */
@@ -517,7 +549,10 @@ export class Ex {
    */
   floordiv(other: unknown): Ex { return this.#division("INT_DIV_OR_NULL", "floordiv", other); }
   /** What `floordiv` leaves: `a − b · floordiv(a, b)`, with the sign of the divisor. The dividend's type (S14). */
-  mod(other: unknown): Ex { return this.#division("MOD_OR_NULL", "mod", other); }
+  mod(other: unknown, ...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `mod takes one divisor, and was given ${1 + more.length} arguments.`);
+    return this.#division("MOD_OR_NULL", "mod", other);
+  }
   neg(): Ex { return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt)); }
   abs(): Ex { return this.#derive(freeze({ kind: "unary", op: "ABS", arg: this.node }), absoluteType(this.rt)); }
   /** The next wider type, for arithmetic that could wrap (S14). A conversion, so it needs to know the type (§6.2). */
@@ -544,22 +579,22 @@ export class Ex {
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
     const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, argument(name, 1, value));
     return freeze({
-      len: () => of("str.len", UINT64),
-      lower: () => of("str.lower", t.String.rt),
-      upper: () => of("str.upper", t.String.rt),
-      slice: (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice("str.slice", start, length)),
-      contains: (needle: unknown) => text("str.contains", needle),
-      startsWith: (prefix: unknown) => text("str.startsWith", prefix),
-      endsWith: (suffix: unknown) => text("str.endsWith", suffix),
-      like: (pattern: unknown) => text("str.like", pattern),
+      len: takes("str.len", 0, () => of("str.len", UINT64)),
+      lower: takes("str.lower", 0, () => of("str.lower", t.String.rt)),
+      upper: takes("str.upper", 0, () => of("str.upper", t.String.rt)),
+      slice: takes("str.slice", 2, (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice("str.slice", start, length))),
+      contains: takes("str.contains", 1, (needle: unknown) => text("str.contains", needle)),
+      startsWith: takes("str.startsWith", 1, (prefix: unknown) => text("str.startsWith", prefix)),
+      endsWith: takes("str.endsWith", 1, (suffix: unknown) => text("str.endsWith", suffix)),
+      like: takes("str.like", 1, (pattern: unknown) => text("str.like", pattern)),
     });
   }
 
   /** Byte-wise. A slice can cut a character. */
   get bytes(): Readonly<Record<string, (...args: never[]) => Ex>> {
     return freeze({
-      len: () => this.#builtin("bytes.len", "string", "a string", UINT64),
-      slice: (start: unknown, length?: unknown) => this.#builtin("bytes.slice", "string", "a string", t.String.rt, slice("bytes.slice", start, length)),
+      len: takes("bytes.len", 0, () => this.#builtin("bytes.len", "string", "a string", UINT64)),
+      slice: takes("bytes.slice", 2, (start: unknown, length?: unknown) => this.#builtin("bytes.slice", "string", "a string", t.String.rt, slice("bytes.slice", start, length))),
     });
   }
 
@@ -569,8 +604,8 @@ export class Ex {
    * begins at, as `resample` on a `Date` does.
    */
   get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
-    const part = (name: Builtin, rt: RType, zoned: boolean) => (options?: { tz?: unknown }): Ex => {
-      const tz = options?.tz;
+    const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned ? 1 : 0, (options?: unknown): Ex => {
+      const { tz } = given(options, name, "tz");
       if (this.rt.kind === "date") {
         if (!zoned || name === "dt.hour") fail("E-TYPE", `${name} of a Date: a date has no time of day.`);
         if (tz !== undefined) fail("E-TYPE", `${name} of a Date reads the calendar date, and takes no time zone.`);
@@ -578,17 +613,17 @@ export class Ex {
         fail("E-TYPE", `${name} needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
       }
       return this.#builtin(name, "time", "a date or a time", rt, [], zoned && tz !== undefined ? { tz: tzName(tz) } : {});
-    };
+    });
     return freeze({
-      floor: (every: unknown, options?: { tz?: unknown }): Ex => {
+      floor: takes("dt.floor", 2, (every: unknown, options?: unknown): Ex => {
         if (this.rt.kind === "date") notYet("dt.floor() on a Date");
         const step = duration(every);
-        const tz = options?.tz;
+        const { tz } = given(options, "dt.floor", "tz");
         if (tz === undefined && this.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && zoneOf(this.rt) === undefined) {
           fail("E-TYPE", `A step of a day or more needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
         }
         return this.#builtin("dt.floor", "time", "a time", nullable(this.rt, this.rt.nullable), [], { every: step, ...(tz === undefined ? {} : { tz: tzName(tz) }) });
-      },
+      }),
       year: part("dt.year", t.UInt16.rt, true),
       month: part("dt.month", t.UInt8.rt, true),
       day: part("dt.day", t.UInt8.rt, true),
@@ -602,29 +637,30 @@ export class Ex {
   get arr(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const item = this.rt.item ?? ANY;
     return freeze({
-      len: () => this.#builtin("arr.len", "array", "an array", UINT64),
-      at: (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [argument("arr.at", 1, index)]),
-      contains: (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [argument("arr.contains", 1, value, item)]),
-      map: (fn: unknown) => {
+      len: takes("arr.len", 0, () => this.#builtin("arr.len", "array", "an array", UINT64)),
+      at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [argument("arr.at", 1, index)])),
+      contains: takes("arr.contains", 1, (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [argument("arr.contains", 1, value, item)])),
+      map: takes("arr.map", 1, (fn: unknown) => {
         const { lambda, body } = this.#lambda("arr.map", fn);
         return this.#builtin("arr.map", "array", "an array", arrayOf(body.rt), [lambda]);
-      },
-      filter: (fn: unknown) => {
+      }),
+      filter: takes("arr.filter", 1, (fn: unknown) => {
         const { lambda, body } = this.#lambda("arr.filter", fn);
         if (!isBool(body.rt)) fail("E-TYPE", `arr.filter takes a function that returns a boolean, not ${name(body.rt)}.`);
         return this.#builtin("arr.filter", "array", "an array", this.rt, [lambda]);
-      },
+      }),
     });
   }
 
   /** The keys of a map, in its order. */
-  keys(): Ex {
+  keys(...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `keys takes no argument, and was given ${more.length}.`);
     return this.#builtin("keys", "map", "a Map", arrayOf(nullable(this.rt.key ?? ANY, false)));
   }
 
   /** A time moved by a length: a fixed length, or a calendar length counted in the column's zone (S15). */
-  plus(length: unknown): Ex { return this.#moved("plus", length); }
-  minus(length: unknown): Ex { return this.#moved("minus", length); }
+  plus(length: unknown, ...more: unknown[]): Ex { return this.#moved("plus", length, more); }
+  minus(length: unknown, ...more: unknown[]): Ex { return this.#moved("minus", length, more); }
 
   // ---- reductions: offered on row expressions --------------------------------
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
@@ -654,9 +690,10 @@ export class Ex {
    * `x − prev` is, so the quotient rounds once. A decimal quotient would be a decimal (S13), so for a decimal each
    * side of the division is a `Float64` first.
    */
-  pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
+  pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }, ...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `pctChange takes at most 2 arguments, and was given ${2 + more.length}.`);
     if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange needs a number, not ${name(this.rt)}.`);
-    const prev = this.shift(n, options);
+    const prev = this.shift(n, given(options, "pctChange", "by", "orderBy"));
     const change = this.sub(prev);
     return this.rt.kind === "decimal" ? change.cast(t.Float64).div(prev.cast(t.Float64)) : change.div(prev);
   }
@@ -710,15 +747,19 @@ export class Ex {
    * A sliding window, over elapsed time on one column or over a count of rows. `minPeriods` is 0 unless given, and
    * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
    */
-  roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }): Ex {
-    const timed = options?.window !== undefined;
-    if (timed === (options?.rows !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
+  roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }, ...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `roll takes one record of options, and was given ${1 + more.length} arguments.`);
+    const all = given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
+    const timed = all["window"] !== undefined;
+    if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
+    // What one form takes and the other does not is refused, never dropped: `closed` with rows, `orderBy` with a window.
+    given(all, timed ? "roll over a window of time" : "roll over rows", ...(timed ? ["window", "on", "closed"] : ["rows", "orderBy"]), "by", "minPeriods", "support");
     // A time window's default column is the event-time role, which only roles can give (spec §8.4).
-    if (timed && options.on === undefined) notYet("roll() over time without on");
+    if (timed && all["on"] === undefined) notYet("roll() over time without on");
     const frame = timed
-      ? freeze({ kind: "time" as const, on: ref(options.on), length: fixedDuration(options.window), closed: choice<"right" | "both">(options.closed ?? "right", "closed", "right", "both") })
-      : freeze({ kind: "rows" as const, orderBy: order(options.orderBy), n: natural(options.rows, "A window of rows", 1) });
-    const scope = { kind: "roll" as const, by: keys(options.by), frame, minPeriods: natural(options.minPeriods ?? 0, "minPeriods"), support: support(options) };
+      ? freeze({ kind: "time" as const, on: timeColumn(all["on"]), length: fixedDuration(all["window"]), closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both") })
+      : freeze({ kind: "rows" as const, orderBy: order(all["orderBy"]), n: natural(all["rows"], "A window of rows", 1) });
+    const scope = { kind: "roll" as const, by: keys(all["by"]), frame, minPeriods: natural(all["minPeriods"] ?? 0, "minPeriods"), support: support(all) };
     return this.#scope(scope, nullable(this.rt));
   }
   cum(options?: { by?: unknown; orderBy?: unknown; support?: unknown }): Ex {
@@ -841,7 +882,8 @@ export class Ex {
   }
 
   /** `plus` and `minus`. On a time, in a type fine enough to hold the length; on a `Date`, by whole days or calendar months. */
-  #moved(name: "plus" | "minus", length: unknown): Ex {
+  #moved(name: "plus" | "minus", length: unknown, more: readonly unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `${name} takes one length, and was given ${1 + more.length} arguments.`);
     const by = duration(length);
     let rt = this.rt;
     if (rt.kind === "date") {

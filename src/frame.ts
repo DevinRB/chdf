@@ -16,7 +16,7 @@ import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, closed, count, list, natural, row, sortKey, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, closed, count, given, list, natural, row, sortKey, type Node } from "./expr.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
@@ -247,10 +247,12 @@ export class Fr {
    * relative time at each end (S15, S26). Sugar: it expands here, and a plan holds no node of its own for it (spec §3.1
    * rule 7). Without `on` it needs the event-time role; on a `Date`, the instant a date begins at.
    */
-  last(back: unknown, options?: { on?: unknown }): Fr {
+  last(back: unknown, options?: { on?: unknown }, ...more: unknown[]): Fr {
+    if (more.length) fail("E-TYPE", `last takes at most 2 arguments, and was given ${2 + more.length}.`);
     const from = ago(back);
-    if (options?.on === undefined) return notYet("last() without on");
-    const on = this.#has(options.on);
+    const { on: name } = given(options, "last", "on");
+    if (name === undefined) return notYet("last() without on");
+    const on = this.#has(name);
     if (on.rt.kind === "date") notYet("last() on a Date column");
     if (on.rt.kind !== "time") fail("E-TYPE", `last needs a time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
     return this.filter(this.c[on.name]!.inRange(from, NOW));
@@ -492,8 +494,10 @@ export class Fr {
    * The server's query cache for `ttl` (spec §11.2). Beside the plan, as bindings are; the grid it implies is written
    * into the plan where the plan is finished (spec §11.3, decisions/0037). A later call replaces an earlier one.
    */
-  cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
-    const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(options?.quantize === undefined ? {} : { quantize: fixedDuration(options.quantize) }) });
+  cached(ttl: unknown, options?: { quantize?: unknown }, ...more: unknown[]): Fr {
+    if (more.length) fail("E-TYPE", `cached takes at most 2 arguments, and was given ${2 + more.length}.`);
+    const { quantize } = given(options, "cached", "quantize");
+    const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(quantize === undefined ? {} : { quantize: fixedDuration(quantize) }) });
     return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache);
   }
 

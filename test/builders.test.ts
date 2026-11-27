@@ -229,6 +229,61 @@ test("what the loader does not read has no builder: the contracts name it, and i
   assert.equal(code(() => probe.cached("1m")), "no error");
 });
 
+test("issue #114: an argument or an option a member does not take is refused, never dropped, for each of the 30 members; and a window runs over a time column (review findings 6 and 7)", () => {
+  const r = probe.c;
+  const any = <T>(value: T): Record<string, (...args: unknown[]) => unknown> => value as never;
+  const dynamic = (value: unknown): Record<string, (...args: unknown[]) => unknown> => value as never;
+  const cases: Record<string, () => unknown> = {
+    "mod: two divisors": () => any(r.n).mod!(2, 3),
+    "pctChange: a third argument": () => any(r.x).pctChange!(1, {}, 2),
+    "pctChange: an option it does not take": () => any(r.x).pctChange!(1, { window: "1h" }),
+    "roll: a second argument": () => any(r.n.sum()).roll!({ rows: 2 }, {}),
+    "roll: closed, with rows": () => any(r.n.sum()).roll!({ rows: 2, closed: "both" }),
+    "roll: orderBy, with a window": () => any(r.n.sum()).roll!({ window: "1h", on: "ts", orderBy: "ts" }),
+    "roll: on, with rows": () => any(r.n.sum()).roll!({ rows: 2, on: "ts" }),
+    "roll: an option nobody takes": () => any(r.n.sum()).roll!({ rows: 2, min_periods: 1 }),
+    "roll: options that are not a record": () => any(r.n.sum()).roll!("1h"),
+    "roll: over a column that is not a time": () => r.n.sum().roll({ window: "1h", on: r.s }),
+    "roll: over an expression": () => r.n.sum().roll({ window: "1h", on: r.ts.plus("1s") }),
+    "str.len: an argument": () => dynamic(r.s.str).len!(1),
+    "str.lower: an argument": () => dynamic(r.s.str).lower!("tr"),
+    "str.upper: an argument": () => dynamic(r.s.str).upper!("tr"),
+    "str.slice: a third argument": () => dynamic(r.s.str).slice!(1, 2, 3),
+    "str.contains: a second argument": () => dynamic(r.s.str).contains!("a", { caseless: true }),
+    "str.startsWith: a second argument": () => dynamic(r.s.str).startsWith!("a", 1),
+    "str.endsWith: a second argument": () => dynamic(r.s.str).endsWith!("a", 1),
+    "str.like: a second argument": () => dynamic(r.s.str).like!("a%", "\\"),
+    "bytes.len: an argument": () => dynamic(r.s.bytes).len!(1),
+    "bytes.slice: a third argument": () => dynamic(r.s.bytes).slice!(1, 2, 3),
+    "dt.floor: a third argument": () => dynamic(r.ts.dt).floor!("1h", {}, 1),
+    "dt.floor: an option it does not take": () => dynamic(r.ts.dt).floor!("1h", { origin: "2026-01-01" }),
+    "dt.year: an option it does not take": () => dynamic(r.ts.dt).year!({ zone: "UTC" }),
+    "dt.month: a second argument": () => dynamic(r.ts.dt).month!({}, 1),
+    "dt.day: options that are not a record": () => dynamic(r.ts.dt).day!("UTC"),
+    "dt.hour: an option it does not take": () => dynamic(r.ts.dt).hour!({ tz: "UTC", dst: false }),
+    "dt.minute: a zone, from an untyped caller": () => dynamic(r.ts.dt).minute!({ tz: "Asia/Kolkata" }),
+    "dt.second: a zone, from an untyped caller": () => dynamic(r.ts.dt).second!({ tz: "Asia/Kolkata" }),
+    "arr.len: an argument": () => dynamic(r.a.arr).len!(1),
+    "arr.at: a second argument": () => dynamic(r.a.arr).at!(1, 2),
+    "arr.contains: a second argument": () => dynamic(r.a.arr).contains!(1, 2),
+    "arr.map: a second argument": () => dynamic(r.a.arr).map!((x: typeof r.n) => x, 1),
+    "arr.filter: a second argument": () => dynamic(r.a.arr).filter!((x: typeof r.n) => x.gt(1), 1),
+    "keys: an argument": () => any(r.m).keys!(1),
+    "plus: a second argument": () => any(r.ts).plus!("1h", "UTC"),
+    "minus: a second argument": () => any(r.d).minus!("1d", 1),
+    "last: a third argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts" }, 1),
+    "last: an option it does not take": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts", closed: "both" }),
+    "cached: a third argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", {}, 1),
+    "cached: an option it does not take": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", { ttl: "1h" }),
+  };
+  assert.deepEqual(Object.fromEntries(Object.entries(cases).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(cases).map((what) => [what, "E-TYPE"])));
+  // A Date is not refused as a type: the instant a date begins at is ruled for no window yet (provisional, decisions/0037).
+  assert.equal(code(() => r.n.sum().roll({ window: "1d", on: r.d })), "E-CAPABILITY");
+  // What each member takes still builds.
+  assert.equal(code(() => r.n.sum().roll({ window: "1h", on: r.ts, closed: "both", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
+  assert.equal(code(() => r.n.sum().roll({ rows: 2, orderBy: "ts", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
+});
+
 test("issue #114: what it ruled refuses by name does, each with its name: last without on, last, resample and dt.floor on a Date, roll over time without on, a sort key's collate", () => {
   const refused = (attempt: () => unknown): string => {
     try {
