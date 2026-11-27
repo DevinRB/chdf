@@ -153,8 +153,8 @@ export function planData(c: Case): Plan {
  * What the reference says a case means. A parameter set when the plan runs is a parameter that is bound, and one
  * omitted then is one that is omitted (S26): the interpreter is handed both as bindings, and knows no flag.
  */
-export function reference(c: Case, watch?: Watch): Answer {
-  return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), new Map([...bindingsOf(c), ...bindingsOf(c, true)]), watch);
+export function reference(c: Case, watch?: Watch, exact = false): Answer {
+  return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), new Map([...bindingsOf(c), ...bindingsOf(c, true)]), watch, exact);
 }
 
 /** An engine with the generated tables in it. */
@@ -163,6 +163,21 @@ export class Lab {
   readonly #loaded = new Map<string, string>();
   /** How many queries have been sent. */
   queries = 0;
+  /** The cases a known limit of the server let through, by its issue (`LIMITS`): counted, and printed by the tests. */
+  readonly limited = new Map<string, number>();
+  #oldAnalyzerOff: boolean | undefined;
+
+  /**
+   * Whether the server has the old analyzer and this run turns it off: `enable_analyzer` is not obsolete there, as it is from
+   * 26.9 and on the embedded engine, and the run's own value of it is 0. Asked of the server once, through the run's profile.
+   */
+  get oldAnalyzerOff(): boolean {
+    if (this.#oldAnalyzerOff === undefined) {
+      const row = this.engine.query("SELECT value, is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0];
+      this.#oldAnalyzerOff = row?.["is_obsolete"] === "0" && row["value"] === "0";
+    }
+    return this.#oldAnalyzerOff;
+  }
 
   constructor(engine: Engine = new Engine()) {
     this.engine = engine;
@@ -206,12 +221,44 @@ export class Lab {
       // Where the spec says the query fails, the server is held to failing with the error it names (S13).
       const said = String(error).split("\n")[0]!;
       if (answer.failure && new RegExp(`Code: ${answer.failure.code}\\b`).test(said)) return { kind: "agree" };
+      const limit = LIMITS.find((known) => known.applies(this, c, said));
+      if (limit) {
+        this.limited.set(limit.issue, (this.limited.get(limit.issue) ?? 0) + 1);
+        return { kind: "agree" };
+      }
       return { kind: "disagree", what: `the server refuses it: ${said.slice(0, 300)}`, sql };
     }
-    const what = compare(rows, answer);
+    // S13 is "exact, or the query fails with the server's overflow error": a server that answers is held to the exact answer. It
+    // cannot give one where the value past the type is itself an output, so there it is still held to failing.
+    const exact = answer.failure ? reference(c, undefined, true) : answer;
+    const what = compare(rows, exact.failure ? answer : exact);
     return what ? { kind: "disagree", what, sql } : { kind: "agree" };
   }
 }
+
+// ---- known limits of a server ----------------------------------------------------------------------
+//
+// What a server does that chdf does not route around, named in spec §17 and let through here exactly and no wider. Unlike
+// KNOWN, the generator draws these cases: each depends on the server and its settings, not on the plan, and on every other
+// engine the same case is held as any other is. test/reference.test.ts holds the smallest case of each to still failing so
+// where the limit applies, and to agreeing where it does not.
+
+export interface Limit {
+  readonly issue: string;
+  readonly title: string;
+  /** Whether a refusal the server gave for a case is this limit. */
+  readonly applies: (lab: Lab, c: Case, said: string) => boolean;
+  readonly case: Case;
+}
+
+export const LIMITS: readonly Limit[] = [
+  {
+    issue: "#162",
+    title: "on a server with the old analyzer, run with it off, a filter that folds to false is carried into the stage that only moves a table's columns, where a column named 0 is taken for it: error 59 where that column's type cannot be a filter",
+    applies: (lab, c, said) => lab.oldAnalyzerOff && c.columns.some(([name]) => name === "0") && /\bCode: 59\b/.test(said),
+    case: { table: "limit_162", columns: [["0", "String"], ["n", "Float32"]], rows: [["a", 1.5]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "isNull", on: { x: "col", name: "n" }, args: [] }] }] },
+  },
+];
 
 // ---- what is known to disagree --------------------------------------------------------------------
 //

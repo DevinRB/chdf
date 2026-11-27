@@ -16,10 +16,10 @@ import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/tables.ts";
 import { uses } from "../dogfood/uses.ts";
-import { ChdfError, count, lit, loadPlan, param, t, type BindValue } from "../src/index.ts";
+import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -301,6 +301,39 @@ test("S2, S3, S4, S5, S11, S14, S15, S19, S24, S25, S26 [property]: on generated
     if (verdict.kind === "disagree") assert.fail(report(i + 1, c, (x) => lab.check(x)));
   }
   assert.deepEqual(verdicts, { agree: CASES, open: 0, disagree: 0 });
+  // What a known limit of this server let through (spec §17), counted: none on the embedded engine or under the defaults.
+  for (const issue of lab.limited.keys()) assert.ok(LIMITS.some((limit) => limit.issue === issue), issue);
+  if (!lab.oldAnalyzerOff) assert.equal(lab.limited.size, 0);
+  console.log(`known limits let through: ${JSON.stringify(Object.fromEntries(lab.limited))} over ${CASES} cases, ${lab.oldAnalyzerOff ? "on a server with the old analyzer, run with it off" : "where no limit applies"}`);
+});
+
+test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
+  for (const limit of LIMITS) {
+    const frame = frameOf(limit.case);
+    const before = lab.limited.get(limit.issue) ?? 0;
+    assert.equal(lab.check(limit.case).kind, "agree", limit.issue);
+    if (lab.oldAnalyzerOff) {
+      assert.equal(lab.limited.get(limit.issue), before + 1, `${limit.issue}: let through, and counted`);
+      assert.throws(() => db.query(frame.sql().sql, wireParams(frame.sql())), /\bCode: 59\b/, `${limit.issue}: ${limit.title}. If it no longer fails, the limit goes from LIMITS and spec §17.`);
+    } else {
+      // Anywhere else the case is held as any other: it agrees, and nothing is let through.
+      assert.equal(lab.limited.get(limit.issue) ?? 0, before, `${limit.issue}: nothing let through where the limit does not apply`);
+    }
+  }
+});
+
+test("S13 [property]: a decimal sum past its type is exact or the query fails with the server's overflow error, and the comparison holds a server that answers to the exact answer", () => {
+  // Hostile seed 2908: the sum leaves 128 bits, and the comparison over it is a range no number is in, so the server answers false
+  // without computing the sum. That is the exact answer, which S13 allows as it allows the error.
+  const folded: Case = { table: "s13_folded", columns: [["x", "Decimal(38, 10)"]], rows: [[MAX38], [MAX38]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["s", { x: "call", method: "sum", on: { x: "col", name: "x" }, args: [] }]] }, { verb: "assign", exprs: [["t", { x: "call", method: "between", on: { x: "col", name: "s" }, args: [{ v: 7 }, { v: 0 }] }]] }, { verb: "select", names: ["t"] }] };
+  assert.equal(reference(folded).failure?.code, 407);
+  assert.equal(compare([{ t: "false" }], reference(folded, undefined, true)), undefined);
+  assert.equal(lab.check(folded).kind, "agree");
+  // Where the sum past the type is itself the output, no row the server gives can be it: a server that answered would disagree.
+  const selected: Case = { table: "s13_selected", ...decimalSum(MAX38, MAX38) };
+  assert.equal(lab.check(selected).kind, "agree", "it fails with 407");
+  const answered = lab.check(selected, () => "SELECT toDecimal128(1, 10) AS m");
+  assert.equal(answered.kind, "disagree");
 });
 
 test("what is known to disagree still does, exactly as pinned", () => {

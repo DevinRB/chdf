@@ -537,6 +537,10 @@ test("golden: isNull() and notNull() of a column that cannot be NULL are constan
   const nullable = tableRef("market", "n", { a: t.Int8, b: t.Nullable(t.Int8) });
   assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT (0 = 1) AS `x`, (0 = 0) AS `y` FROM `market`.`n` AS _chdf_0");
   assert.equal(nullable.select((r) => ({ x: r.b.isNull(), y: r.b.notNull() })).sql().sql, "SELECT (_chdf_0.`b` IS NULL) AS `x`, (NOT (_chdf_0.`b` IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
+  // Of any argument whose type the printer knows cannot be NULL, a column or not; the parameter the folded text held is taken back.
+  const folded = nullable.select((r) => ({ x: r.a.add(1).isNull(), y: r.b.add(2).notNull() })).sql();
+  assert.equal(folded.sql, "SELECT (0 = 1) AS `x`, (NOT ((_chdf_0.`b` + {_chdf_p0:Int8}) IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
+  assert.deepEqual(folded.params.map((p) => [p.name, p.value]), [["_chdf_p0", "2"]]);
   assert.equal(nullable.select((r) => ({ v: r.a.isIn([]) })).sql().sql, "SELECT CAST(false AS Bool) AS `v` FROM `market`.`n` AS _chdf_0");
   assert.equal(nullable.filter((r) => [r.a.gt(0), r.a.isIn([])]).sql().sql, "SELECT _chdf_0.`a` AS `a`, _chdf_0.`b` AS `b` FROM `market`.`n` AS _chdf_0 WHERE (_chdf_0.`a` > {_chdf_p0:Int8}) AND CAST(false AS Bool)");
 });

@@ -766,15 +766,25 @@ class Printer {
         return { sql: stated(slot(node.name, type), rt.text, type, compared), rt };
       }
       case "unary": {
-        // isNull() and notNull() of a column whose type cannot hold NULL are what pass 1 already knows, as a constant of the type
-        // `x IS NULL` has: on 26.8 without the analyzer the server folds the text that names the column, and where it stands twice in
-        // one SELECT the query fails (error 44). A column's type is known here; of anything else the text stays (decision 0040).
-        const tested = node.op === "IS_NULL" ? node.arg : node.op === "NOT" && node.arg.kind === "unary" && node.arg.op === "IS_NULL" ? node.arg.arg : undefined;
-        if (tested?.kind === "col" && !this.#col(stage, tested.name).rt.nullable && this.#col(stage, tested.name).rt.kind !== "any") return { sql: node.op === "IS_NULL" ? "(0 = 1)" : "(0 = 0)", rt: BOOL };
+        // isNull() and notNull() of an argument whose type cannot hold NULL are what pass 1 already knows, as a constant of the type
+        // `x IS NULL` has: on 26.8 without the analyzer the server folds the text, and where it stands twice in one SELECT the query
+        // fails (error 44). The argument is printed once, to know its type: where it folds, its text and its parameters are taken
+        // back, and where it does not, that text is the one written. Where the type is not known (`any`), the text stays (decision 0040).
+        if (node.op === "IS_NULL" || (node.op === "NOT" && node.arg.kind === "unary" && node.arg.op === "IS_NULL")) {
+          const test = node.op === "IS_NULL" ? { node, at } : { node: node.arg as Extract<Node, { kind: "unary" }>, at: this.#child(node, at, "arg") };
+          const [params, literals] = [this.params.length, this.#literals];
+          const tested = this.expr(test.node.arg, this.#child(test.node, test.at, "arg"), stage);
+          if (!tested.rt.nullable && tested.rt.kind !== "any") {
+            this.params.length = params;
+            this.#literals = literals;
+            return { sql: node.op === "IS_NULL" ? "(0 = 1)" : "(0 = 0)", rt: BOOL };
+          }
+          const isNull: Frag = ["(", tested.sql, " IS NULL)"];
+          return node.op === "IS_NULL" ? { sql: isNull, rt: BOOL } : { sql: ["(NOT ", span(test.at, isNull), ")"], rt: BOOL };
+        }
         const arg = this.expr(node.arg, this.#child(node, at, "arg"), stage);
         switch (node.op) {
           case "NOT": return { sql: ["(NOT ", arg.sql, ")"], rt: arg.rt };
-          case "IS_NULL": return { sql: ["(", arg.sql, " IS NULL)"], rt: BOOL };
           case "NEG": {
             // The server negates a UInt64 and a UInt128 in a signed type of the same width, which wraps. One size up does not.
             const rt = negatedType(arg.rt);
