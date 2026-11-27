@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, t, tableRef, when, type AnyFrame } from "../src/index.ts";
-import { BINARY, KERNELS, UNARY } from "../src/expr.ts";
+import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
 import { sourceKey, type Col } from "../src/sql.ts";
@@ -135,10 +135,11 @@ test("L11 [fixture]: every plan a builder makes is a permalink: it loads from it
 });
 
 /** Everything the plans here carry: each kind with the fields seen on it, and each operator, kernel and option. */
-function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels: Map<string, Set<string>>; shapes: Map<string, Set<string>> } {
+function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels: Map<string, Set<string>>; builtins: Map<string, Set<string>>; shapes: Map<string, Set<string>> } {
   const fields = new Map<string, Set<string>>();
   const ops = new Set<string>();
   const kernels = new Map<string, Set<string>>();
+  const builtins = new Map<string, Set<string>>();
   const shapes = new Map<string, Set<string>>();
   const add = (into: Map<string, Set<string>>, key: string, names: readonly string[]): void => void names.forEach((name) => into.set(key, (into.get(key) ?? new Set()).add(name)));
   for (const make of Object.values(frames)) {
@@ -147,9 +148,14 @@ function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels
       else if (["bucket", "fill", "roles", "knownAt", "labels", "validate"].includes(key)) add(shapes, key, Object.keys(node));
       if (typeof node["op"] === "string") ops.add(node["op"]);
       if (typeof node["kernel"] === "string") add(kernels, node["kernel"], [`${(node["args"] as Json[]).length}`, ...Object.keys(node["options"] as object)]);
+      if (node["kind"] === "builtin") {
+        // The count of its arguments, the kind and the type of each after the receiver, and its options.
+        const given = (node["args"] as { kind: string; type?: string }[]).slice(1);
+        add(builtins, node["name"] as string, [`${given.length} after the receiver`, ...given.map((arg, i) => `${i + 1}: ${arg.kind === "lit" ? `lit ${arg.type}` : arg.kind}`), ...Object.keys(node["options"] as object)]);
+      }
     });
   }
-  return { fields, ops, kernels, shapes };
+  return { fields, ops, kernels, builtins, shapes };
 }
 
 test("the loader reads what the builders write and nothing else: every kind, every field, every operator, every kernel and every option, in both directions", () => {
@@ -161,10 +167,12 @@ test("the loader reads what the builders write and nothing else: every kind, eve
   for (const [kind, shape] of Object.entries(rows)) {
     assert.deepEqual(sorted(seen.fields.get(kind) ?? []), sorted([...Object.keys(shape.f), ...Object.keys(shape.o ?? {})]), `the ${kind} node`);
   }
-  // And nothing a builder made has no row: `fixed` and `calendar` are lengths of time, not nodes.
-  assert.deepEqual(sorted(seen.fields.keys()), sorted([...Object.keys(rows), "fixed", "calendar"]));
+  // And nothing a builder made has no row: `fixed` and `calendar` are lengths of time, and `time` and `rows` the frames of a window, not nodes.
+  assert.deepEqual(sorted(seen.fields.keys()), sorted([...Object.keys(rows), "fixed", "calendar", "time", "rows"]));
   assert.deepEqual(sorted(seen.fields.get("fixed")!), ["kind", "ns"]);
   assert.deepEqual(sorted(seen.fields.get("calendar")!), ["kind", "months"]);
+  assert.deepEqual(sorted(seen.fields.get("time")!), ["closed", "kind", "length", "on"]);
+  assert.deepEqual(sorted(seen.fields.get("rows")!), ["kind", "n", "orderBy"]);
   // The operators and kernels are one table (expr.ts), which the loader imports: what is in it is built, and what is built is in it.
   assert.deepEqual(sorted(seen.ops), sorted([...UNARY, ...BINARY]));
   for (const [kernel, row] of Object.entries(KERNELS)) {
@@ -174,6 +182,20 @@ test("the loader reads what the builders write and nothing else: every kind, eve
     assert.deepEqual(sorted(seen.kernels.get(kernel) ?? []), sorted(expected), `the kernel ${kernel}: its arguments and every option it may carry`);
   }
   assert.deepEqual(sorted(seen.kernels.keys()), sorted(Object.keys(KERNELS)));
+  // The built-ins likewise (decisions/0037): every name, every count of arguments it may hold, the kind and the type of
+  // each argument as the builder's table gives it, and every option.
+  for (const [name, row] of Object.entries(BUILTINS) as [string, { args: readonly string[]; options: readonly string[] }][]) {
+    const least = row.args.filter((token) => !token.endsWith("?")).length;
+    const kinds = row.args.map((token, i) => {
+      const plain = token.replace("?", "");
+      return `${i + 1}: ${plain === "fn" ? "lambda" : plain === "lit" ? "lit" : `lit ${plain}`}`;
+    });
+    // Where the type is the element's (`lit`), any literal type is the table's: the plans here have arrays of several.
+    const seenHere = new Set([...(seen.builtins.get(name) ?? [])].map((entry) => entry.replace(/^(\d+): lit .*$/, (whole, at: string) => (row.args[Number(at) - 1]?.replace("?", "") === "lit" ? `${at}: lit` : whole))));
+    const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...row.options.map((option) => option.replace("!", ""))]);
+    assert.deepEqual(sorted(seenHere), sorted(expected), `the built-in ${name}: its arguments, their kinds and types, and every option it may carry`);
+  }
+  assert.deepEqual(sorted(seen.builtins.keys()), sorted(Object.keys(BUILTINS)));
   // The parts that are not nodes are held to the contracts' own interfaces.
   const contracts = surface().interfaces;
   assert.deepEqual(sorted(seen.shapes.get("roles")!), sorted(contracts["Roles"]!));
@@ -186,7 +208,7 @@ test("the loader reads what the builders write and nothing else: every kind, eve
 
 test("what the loader does not read has no builder: the contracts name it, and it refuses by name", () => {
   const read = new Set(Object.keys(Object.assign({}, TABLES[0], TABLES[1])));
-  for (const kind of ["view", "inline", "rawQuery", "decimalDiv", "call", "lambda", "var", "aggCall", "raw"]) {
+  for (const kind of ["view", "inline", "rawQuery", "decimalDiv", "call", "aggCall", "raw"]) {
     assert.equal(read.has(kind), false, kind);
     assert.throws(() => loadPlan({ irVersion: "0.5.0", root: { kind } }, { mode: "trusted" }), /E-IR/);
   }
@@ -198,12 +220,189 @@ test("what the loader does not read has no builder: the contracts name it, and i
   assert.equal((model.db.probe.listed.toIR().root as { kind: string }).kind, "scan");
   assert.equal(code(() => (chdf.fn as unknown as Record<string, () => unknown>)["sleep"]!()), "E-CAPABILITY");
   assert.equal(code(() => (chdf.aggFn as unknown as Record<string, () => unknown>)["groupArray"]!()), "E-CAPABILITY");
-  // And the operators that wait: `mod` for its result type (O-17), `roll` for the default of `minPeriods`.
-  assert.equal(code(() => probe.c.n.mod(2)), "E-CAPABILITY");
-  assert.equal(code(() => probe.c.n.sum().roll({ rows: 2 })), "E-CAPABILITY");
-  assert.equal(code(() => probe.c.n.pctChange()), "E-CAPABILITY");
-  assert.equal(code(() => probe.last("1h", { on: "ts" })), "E-CAPABILITY");
-  assert.equal(code(() => probe.cached("1m")), "E-CAPABILITY");
+  // What issue #114 ruled builds (decisions/0037), and what it ruled still refuses by name: each waits for a role
+  // (A7), for the instant a date begins at, or for the fixture of S19.
+  assert.equal(code(() => probe.c.n.mod(2)), "no error");
+  assert.equal(code(() => probe.c.n.sum().roll({ rows: 2 })), "no error");
+  assert.equal(code(() => probe.c.n.pctChange()), "no error");
+  assert.equal(code(() => probe.last("1h", { on: "ts" })), "no error");
+  assert.equal(code(() => probe.cached("1m")), "no error");
+});
+
+test("issue #114: an argument or an option a member does not take is refused, never dropped, for each of the 30 members; and a window runs over a time column (review findings 6 and 7)", () => {
+  const r = probe.c;
+  const any = <T>(value: T): Record<string, (...args: unknown[]) => unknown> => value as never;
+  const dynamic = (value: unknown): Record<string, (...args: unknown[]) => unknown> => value as never;
+  const cases: Record<string, () => unknown> = {
+    "mod: two divisors": () => any(r.n).mod!(2, 3),
+    "pctChange: a third argument": () => any(r.x).pctChange!(1, {}, 2),
+    "pctChange: an option it does not take": () => any(r.x).pctChange!(1, { window: "1h" }),
+    "roll: a second argument": () => any(r.n.sum()).roll!({ rows: 2 }, {}),
+    "roll: closed, with rows": () => any(r.n.sum()).roll!({ rows: 2, closed: "both" }),
+    "roll: orderBy, with a window": () => any(r.n.sum()).roll!({ window: "1h", on: "ts", orderBy: "ts" }),
+    "roll: on, with rows": () => any(r.n.sum()).roll!({ rows: 2, on: "ts" }),
+    "roll: an option nobody takes": () => any(r.n.sum()).roll!({ rows: 2, min_periods: 1 }),
+    "roll: options that are not a record": () => any(r.n.sum()).roll!("1h"),
+    "roll: over a column that is not a time": () => r.n.sum().roll({ window: "1h", on: r.s }),
+    "roll: over an expression": () => r.n.sum().roll({ window: "1h", on: r.ts.plus("1s") }),
+    "str.len: an argument": () => dynamic(r.s.str).len!(1),
+    "str.lower: an argument": () => dynamic(r.s.str).lower!("tr"),
+    "str.upper: an argument": () => dynamic(r.s.str).upper!("tr"),
+    "str.slice: a third argument": () => dynamic(r.s.str).slice!(1, 2, 3),
+    "str.contains: a second argument": () => dynamic(r.s.str).contains!("a", { caseless: true }),
+    "str.startsWith: a second argument": () => dynamic(r.s.str).startsWith!("a", 1),
+    "str.endsWith: a second argument": () => dynamic(r.s.str).endsWith!("a", 1),
+    "str.like: a second argument": () => dynamic(r.s.str).like!("a%", "\\"),
+    "bytes.len: an argument": () => dynamic(r.s.bytes).len!(1),
+    "bytes.slice: a third argument": () => dynamic(r.s.bytes).slice!(1, 2, 3),
+    "dt.floor: a third argument": () => dynamic(r.ts.dt).floor!("1h", {}, 1),
+    "dt.floor: an option it does not take": () => dynamic(r.ts.dt).floor!("1h", { origin: "2026-01-01" }),
+    "dt.year: an option it does not take": () => dynamic(r.ts.dt).year!({ zone: "UTC" }),
+    "dt.month: a second argument": () => dynamic(r.ts.dt).month!({}, 1),
+    "dt.day: options that are not a record": () => dynamic(r.ts.dt).day!("UTC"),
+    "dt.hour: an option it does not take": () => dynamic(r.ts.dt).hour!({ tz: "UTC", dst: false }),
+    "dt.minute: a zone, from an untyped caller": () => dynamic(r.ts.dt).minute!({ tz: "Asia/Kolkata" }),
+    "dt.second: a zone, from an untyped caller": () => dynamic(r.ts.dt).second!({ tz: "Asia/Kolkata" }),
+    "arr.len: an argument": () => dynamic(r.a.arr).len!(1),
+    "arr.at: a second argument": () => dynamic(r.a.arr).at!(1, 2),
+    "arr.contains: a second argument": () => dynamic(r.a.arr).contains!(1, 2),
+    "arr.map: a second argument": () => dynamic(r.a.arr).map!((x: typeof r.n) => x, 1),
+    "arr.filter: a second argument": () => dynamic(r.a.arr).filter!((x: typeof r.n) => x.gt(1), 1),
+    "keys: an argument": () => any(r.m).keys!(1),
+    "plus: a second argument": () => any(r.ts).plus!("1h", "UTC"),
+    "minus: a second argument": () => any(r.d).minus!("1d", 1),
+    "last: a third argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts" }, 1),
+    "last: an option it does not take": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts", closed: "both" }),
+    "cached: a third argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", {}, 1),
+    "cached: an option it does not take": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", { ttl: "1h" }),
+  };
+  assert.deepEqual(Object.fromEntries(Object.entries(cases).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(cases).map((what) => [what, "E-TYPE"])));
+  // A Date is not refused as a type: the instant a date begins at is ruled for no window yet (provisional, decisions/0037).
+  assert.equal(code(() => r.n.sum().roll({ window: "1d", on: r.d })), "E-CAPABILITY");
+  // What each member takes still builds.
+  assert.equal(code(() => r.n.sum().roll({ window: "1h", on: r.ts, closed: "both", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
+  assert.equal(code(() => r.n.sum().roll({ rows: 2, orderBy: "ts", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
+});
+
+test("L13 [fixture]: a lambda in a deep expression costs no stack: 20 000 deep below it, above it, or inside its function, each closes, and loads back as itself where the limits allow (second review, finding 1)", () => {
+  const r = probe.c;
+  const DEEP = 20_000;
+  const big = { mode: "safe" as const, maxNodes: 1_000_000, maxDepth: 1_000_000 };
+  const loadsAsItself = (frame: AnyFrame, what: string): void => {
+    const plan = frame.toIR();
+    const back = loadPlan(canonicalize(plan), big);
+    assert.equal(canonicalize(back), canonicalize(plan), what);
+    assert.equal(planHash(back), planHash(plan), what);
+  };
+  // The lambda at the bottom of the chain, and the depth above it.
+  let above: typeof r.n = r.a.arr.map((x) => x.add(1)).arr.len().widen() as never;
+  for (let i = 0; i < DEEP; i++) above = above.add(1) as never;
+  loadsAsItself(probe.select(() => ({ v: above })), "a lambda at the bottom of a deep expression");
+  // The depth below it: a deep expression of the element, inside its function.
+  const inside = probe.select((row) => ({
+    v: row.a.arr.map((x) => {
+      let e = x.widen().widen().widen();
+      for (let i = 0; i < DEEP; i++) e = e.add(1) as never;
+      return e;
+    }),
+  }));
+  loadsAsItself(inside, "the depth inside a lambda's function");
+  // A lambda at the top of a deep expression, lifted into another lambda's function.
+  let deepColumn: typeof r.n = r.n.widen() as never;
+  for (let i = 0; i < DEEP; i++) deepColumn = deepColumn.add(1) as never;
+  const lifted = r.a.arr.filter((x) => x.widen().widen().widen().lt(deepColumn as never));
+  loadsAsItself(probe.select((row) => ({ v: row.a.arr.map((y) => lifted.arr.len().add(y.widen().widen().widen() as never)) })), "a deep lambda lifted into another");
+  // Under the loader's own limits such a plan is refused as too big, by name, and nothing throws a RangeError.
+  assert.equal(code(() => loadPlan(canonicalize(probe.select(() => ({ v: above })).toIR()), { mode: "safe" })), "E-IR");
+});
+
+test("issue #114: the function of arr.map or arr.filter returns no reduction, scope or shift, which range over the rows of a frame; and a loaded plan holding one in a lambda is E-IR (second review, finding 2)", () => {
+  const r = probe.c;
+  const refused: Record<string, () => unknown> = {
+    "a scope of the element's reduction": () => r.a.arr.map((x) => x.sum().over() as never),
+    "a scope of the count of rows": () => r.a.arr.map(() => count().over() as never),
+    "a shift of the element": () => r.a.arr.map((x) => x.shift(1)),
+    "a scope partitioned by the element": () => r.a.arr.map((x) => r.n.sum().over({ by: x })),
+    "a cum, built outside and used inside": () => {
+      const running = r.n.sum().cum();
+      return r.a.arr.map((x) => x.widen().widen().add(running as never));
+    },
+    "a difference, which is a shift": () => r.a.arr.filter(() => r.x.diff().gt(0)),
+    "a rolling window": () => r.a.arr.map(() => r.n.sum().roll({ rows: 2 })),
+    "a reduction alone, which a row expression refuses": () => r.a.arr.map((x) => x.sum() as never),
+  };
+  assert.deepEqual(Object.fromEntries(Object.entries(refused).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(refused).map((what) => [what, "E-COMBO"])));
+  // A column of the row used inside the function stays as it is.
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map((x) => x.widen().add(row.n.widen().widen() as never)) }))), "no error");
+  // As data: a lambda's body holding a reduction, a scope or a shift is E-IR in both modes.
+  const plain = JSON.parse(bytes(probe.select((row) => ({ v: row.a.arr.map((x) => x.add(1)) })))) as { root: { exprs: [string, { args: [Json, { body: Json }] }][] } };
+  const sum = { kind: "agg", kernel: "sum", args: [{ kind: "col", name: "n" }], options: {}, where: null, distinct: false };
+  for (const [what, body] of [
+    ["a reduction", sum],
+    ["a scope", { kind: "window", body: sum, scope: { kind: "over", by: [], support: "joint" } }],
+    ["a shift", { kind: "shift", arg: { kind: "var", name: "v0" }, n: 1, by: [], orderBy: [] }],
+    ["a shift deep in the body", { kind: "bin", op: "ADD", lhs: { kind: "var", name: "v0" }, rhs: { kind: "shift", arg: { kind: "col", name: "n" }, n: 1, by: [], orderBy: [] } }],
+  ] as const) {
+    const forged = structuredClone(plain);
+    forged.root.exprs[0]![1].args[1].body = body as never;
+    for (const mode of ["safe", "trusted"] as const) assert.equal(code(() => loadPlan(forged, { mode })), "E-IR", `${what}, ${mode}`);
+  }
+});
+
+test("issue #114: what the second review found: floordiv refuses an argument more, an element of no known type is unknown, and a message says what the receiver takes (findings 4, 5 and 6)", () => {
+  const r = probe.c;
+  assert.equal(code(() => (r.n as unknown as { floordiv(a: number, b: number): unknown }).floordiv(3, 99)), "E-TYPE");
+  // A relative time has no type text, and an array of it is of unknown type: not "Array()".
+  const times = r.a.arr.map(() => ago("1h"));
+  assert.equal(inside(times).rt.text, "");
+  assert.equal(inside(times).rt.kind, "array");
+  // Messages that say what is wrong.
+  const message = (attempt: () => unknown): string => {
+    try {
+      attempt();
+    } catch (error) {
+      if (error instanceof ChdfError) return error.message;
+      throw error;
+    }
+    return "no error";
+  };
+  assert.match(message(() => r.a.arr.contains(r.n as never)), /^E-TYPE: arr\.contains takes a value here, not an expression\./);
+  assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at takes a key, a value, and not an expression\./);
+  assert.match(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /^E-TYPE: dt\.year of a Date takes no option "foo"\./);
+  assert.doesNotMatch(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /it takes tz/);
+  assert.match(message(() => r.ts.dt.year({ foo: 1 } as never)), /^E-TYPE: dt\.year takes no option "foo": it takes tz\./);
+});
+
+test("issue #114: what it ruled refuses by name does, each with its name: last without on, last, resample and dt.floor on a Date, roll over time without on, a sort key's collate", () => {
+  const refused = (attempt: () => unknown): string => {
+    try {
+      attempt();
+    } catch (error) {
+      if (error instanceof ChdfError && error.code === "E-CAPABILITY") return error.message.split(" is specified")[0]!;
+      throw error;
+    }
+    return "no error";
+  };
+  assert.deepEqual(
+    {
+      "last without on": refused(() => (probe as unknown as { last(back: string): unknown }).last("1h")),
+      "last on a Date": refused(() => probe.last("1d", { on: "d" })),
+      "resample on a Date": refused(() => probe.resample("1d", { on: "d", tz: "UTC" })),
+      "dt.floor on a Date": refused(() => probe.c.d.dt.floor("1d")),
+      "roll over time without on": refused(() => probe.c.n.sum().roll({ window: "1h" })),
+      "a sort key's collate": refused(() => probe.sortBy({ by: "s", collate: "en" })),
+      "a collate in a reduction's order": refused(() => probe.c.n.first({ orderBy: [{ by: "s", collate: "en" }] })),
+    },
+    {
+      "last without on": "E-CAPABILITY: last() without on",
+      "last on a Date": "E-CAPABILITY: last() on a Date column",
+      "resample on a Date": "E-CAPABILITY: resample() on a Date column",
+      "dt.floor on a Date": "E-CAPABILITY: dt.floor() on a Date",
+      "roll over time without on": "E-CAPABILITY: roll() over time without on",
+      "a sort key's collate": "E-CAPABILITY: A sort key with collate",
+      "a collate in a reduction's order": "E-CAPABILITY: A sort key with collate",
+    },
+  );
 });
 
 const OTHER: Json[] = [null, true, 7, "seven", [], [7], {}, { kind: "scan" }];
@@ -307,7 +506,7 @@ test("L11 [fixture]: what a loaded plan may say in the new nodes is what a build
     ["a cast to something that is not a type", plan(uses["CoreOps.cast"]!, (text) => text.replace('"to":"Nullable(Float64)"', '"to":"Float64; DROP TABLE t"'))],
     ["a relative time of a month", plan(uses["ago"]!, (text) => text.replace('{"kind":"fixed","ns":"3600000000000"}', '{"kind":"calendar","months":1}'))],
     ["a unary operator the contracts lack", plan(uses["FloatOps.isNaN"]!, (text) => text.replace('"IS_NAN"', '"IS_INF"'))],
-    ["MOD_OR_NULL, which nothing builds yet", plan(uses["NumericOps.floordiv"]!, (text) => text.replace('"INT_DIV_OR_NULL"', '"MOD_OR_NULL"'))],
+    ["an operator spelt as the server's", plan(uses["NumericOps.mod"]!, (text) => text.replace('"MOD_OR_NULL"', '"MODULO_OR_NULL"'))],
   ];
   for (const [what, forged] of refused) {
     assert.notEqual(canonicalize(forged), "", what);
@@ -638,8 +837,329 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "lt on a UUID (S2)": ["E-TYPE", () => (tableRef("x", "ids", { u: t.UUID }).c.u as unknown as { lt(other: unknown): unknown }).lt("61f0c404-5cb3-11e7-907b-a6006ad3dba0")],
     "max of an address (S2)": ["E-TYPE", () => (tableRef("x", "ips", { ip: t.IPv6 }).c.ip as unknown as { max(): unknown }).max()],
     "a decimal beside a float (S27)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), f: t.Float64 }).c.p.eq(probe.c.x as never)],
+    "ago: of no length, which only last writes": ["E-TYPE", () => ago("0s")],
+    // Issue #114 (decisions/0037).
+    "mod: by another integer type (S14)": ["E-TYPE", () => r.n.mod(r.n.widen() as never)],
+    "mod: by a float, beside an integer": ["E-TYPE", () => r.n.mod(r.x as never)],
+    "floordiv: by another integer type (S14)": ["E-TYPE", () => r.n.floordiv(r.n.add(1) as never)],
+    "mod: by a fraction, beside an integer (S23)": ["E-TYPE", () => r.n.mod(1.5)],
+    "mod: by text": ["E-TYPE", () => r.x.mod(r.s as never)],
+    "pctChange: of text": ["E-TYPE", () => (r.s as unknown as { pctChange(): unknown }).pctChange()],
+    "pctChange: of a decimal, whose difference waits for S13": ["E-CAPABILITY", () => tableRef("x", "dec", { p: t.Decimal(18, 4) }).c.p.pctChange()],
+    "roll: both a window and rows": ["E-TYPE", () => r.n.sum().roll({ window: "1h", on: "ts", rows: 2 } as never)],
+    "roll: neither": ["E-TYPE", () => r.n.sum().roll({} as never)],
+    "roll: no rows": ["E-TYPE", () => r.n.sum().roll({ rows: 0 })],
+    "roll: a window in months": ["E-TYPE", () => r.n.sum().roll({ window: "1mo" as never, on: "ts" })],
+    "roll: a negative minPeriods": ["E-TYPE", () => r.n.sum().roll({ rows: 2, minPeriods: -1 })],
+    "roll: a closure that is neither": ["E-TYPE", () => r.n.sum().roll({ window: "1h", on: "ts", closed: "left" as never })],
+    "roll: of a row expression": ["E-COMBO", () => (r.n as unknown as { roll(options: unknown): unknown }).roll({ rows: 2 })],
+    "str.slice: from 0, where positions count from 1": ["E-TYPE", () => r.s.str.slice(0)],
+    "str.slice: a negative length": ["E-TYPE", () => r.s.str.slice(1, -1)],
+    "str.slice: half a character": ["E-TYPE", () => r.s.str.slice(1.5)],
+    "bytes.slice: from 0": ["E-TYPE", () => r.s.bytes.slice(0, 1)],
+    "str.contains: a number": ["E-TYPE", () => r.s.str.contains(1 as never)],
+    "str: of a number": ["E-TYPE", () => (r.n as unknown as { str: { len(): unknown } }).str.len()],
+    "str: of a reduction": ["E-COMBO", () => (r.s.max() as unknown as { str: { len(): unknown } }).str.len()],
+    "dt.year: a time with no zone, and none given (S15)": ["E-TYPE", () => narrow.c.plain.dt.year()],
+    "dt.hour: a zone that is not one": ["E-TYPE", () => r.ts.dt.hour({ tz: "UTC'); --" })],
+    // The static types refuse these on a Date (decisions/0037); an untyped caller is refused where it calls.
+    "dt.year: a zone given for a Date": ["E-TYPE", () => (r.d.dt as unknown as { year(options: object): unknown }).year({ tz: "UTC" })],
+    "dt.hour: of a Date, which has no time of day": ["E-TYPE", () => (r.d.dt as unknown as { hour(): unknown }).hour()],
+    "dt.minute: of a Date": ["E-TYPE", () => (r.d.dt as unknown as { minute(): unknown }).minute()],
+    "dt.second: of a Date": ["E-TYPE", () => (r.d.dt as unknown as { second(): unknown }).second()],
+    "dt.floor: a day on a time with no zone (S15)": ["E-TYPE", () => narrow.c.plain.dt.floor("1d")],
+    "dt.floor: not a duration": ["E-TYPE", () => r.ts.dt.floor("hourly" as never)],
+    "dt: of text": ["E-TYPE", () => (r.s as unknown as { dt: { year(): unknown } }).dt.year()],
+    "plus: a calendar length on a time with no zone (S15)": ["E-TYPE", () => narrow.c.plain.plus("1mo")],
+    "plus: an hour on a Date": ["E-TYPE", () => r.d.plus("1h")],
+    "minus: a day and a half on a Date": ["E-TYPE", () => r.d.minus("36h")],
+    "plus: not a duration": ["E-TYPE", () => r.ts.plus(5 as never)],
+    "plus: of a number": ["E-TYPE", () => (r.n as unknown as { plus(length: string): unknown }).plus("1h")],
+    "arr.at: half a position": ["E-TYPE", () => r.a.arr.at(0.5)],
+    "arr.contains: a value the element cannot hold": ["E-TYPE", () => r.a.arr.contains(256)],
+    "arr.map: not a function": ["E-TYPE", () => r.a.arr.map(1 as never)],
+    "arr.map: a function that returns a reduction": ["E-COMBO", () => r.a.arr.map((item) => item.sum() as never)],
+    "arr.filter: a function that returns a number": ["E-TYPE", () => r.a.arr.filter((item) => item as never)],
+    "arr: of a map": ["E-TYPE", () => (r.m as unknown as { arr: { len(): unknown } }).arr.len()],
+    "keys: of an array": ["E-TYPE", () => (r.a as unknown as { keys(): unknown }).keys()],
+    "last: a month": ["E-TYPE", () => probe.last("1mo" as never, { on: "ts" })],
+    "last: a column it lacks": ["E-NAME", () => probe.last("1h", { on: "z" as never })],
+    "last: a column that is no time": ["E-TYPE", () => probe.last("1h", { on: "s" as never })],
+    "cached: a ttl of a month": ["E-TYPE", () => probe.cached("1mo" as never)],
+    "cached: no ttl": ["E-TYPE", () => (probe as unknown as { cached(): unknown }).cached()],
+    "cached: a grid of a month": ["E-TYPE", () => probe.cached("1m", { quantize: "1mo" as never })],
   };
   assert.deepEqual(Object.fromEntries(Object.entries(refusals).map(([what, [, attempt]]) => [what, code(attempt)])), Object.fromEntries(Object.entries(refusals).map(([what, [wanted]]) => [what, wanted])));
+});
+
+test("issue #114: the members it ruled: the node each writes, the type it gives, and its grain (decisions/0037)", () => {
+  const r = probe.c;
+  const plain = tableRef("x", "p", { at: t.DateTime(), d32: t.Date32, at9: t.Nullable(t.DateTime64(9, "Asia/Tokyo")) }).c;
+  const found = Object.fromEntries(
+    Object.entries({
+      "n.mod(3)": r.n.mod(3),
+      "x.mod(n)": r.x.mod(r.n),
+      "x.pctChange()": r.x.pctChange(),
+      "n.pctChange()": r.n.pctChange(),
+      "n.sum().roll(rows)": r.n.sum().roll({ rows: 2 }),
+      "x.mean().roll(time)": r.x.mean().roll({ window: "1h", on: "ts" }),
+      "s.str.len()": r.s.str.len(),
+      "s.str.upper()": r.s.str.upper(),
+      "s.str.slice(1)": r.s.str.slice(1),
+      "s.str.like()": r.s.str.like("a%"),
+      "s.bytes.len()": r.s.bytes.len(),
+      "ts.dt.floor(1h)": r.ts.dt.floor("1h"),
+      "at9.dt.floor(1d)": plain.at9.dt.floor("1d"),
+      "ts.dt.year()": r.ts.dt.year(),
+      "d.dt.year()": r.d.dt.year(),
+      "at.dt.minute()": plain.at.dt.minute(),
+      "at.dt.hour(tz)": plain.at.dt.hour({ tz: "UTC" }),
+      "at.plus(1s)": plain.at.plus("1s"),
+      "at.plus(5ms)": plain.at.plus("5ms"),
+      "at.plus(1.5s)": plain.at.plus("1.5s"),
+      "ts.plus(1ns)": r.ts.plus("1ns"),
+      "ts.minus(1mo)": r.ts.minus("1mo"),
+      "at9.plus(1y)": plain.at9.plus("1y"),
+      "d.plus(3d)": r.d.plus("3d"),
+      "d32.minus(1q)": plain.d32.minus("1q"),
+      "a.arr.len()": r.a.arr.len(),
+      "a.arr.at(1)": r.a.arr.at(1),
+      "a.arr.contains(1)": r.a.arr.contains(1),
+      "a.arr.map(add)": r.a.arr.map((item) => item.add(1)),
+      "a.arr.map(fillNull)": r.a.arr.map((item) => when([[item.gt(1), item]])),
+      "a.arr.filter()": r.a.arr.filter((item) => item.gt(1)),
+      "m.keys()": r.m.keys(),
+    }).map(([name, expr]) => [name, typed(expr)]),
+  );
+  assert.deepEqual(found, {
+    "n.mod(3)": "row Nullable(UInt32)",
+    "x.mod(n)": "row Nullable(Float64)",
+    "x.pctChange()": "row Nullable(Float64)",
+    "n.pctChange()": "row Nullable(Float64)",
+    "n.sum().roll(rows)": "row Nullable(UInt64)",
+    "x.mean().roll(time)": "row Nullable(Float64)",
+    "s.str.len()": "row UInt64",
+    "s.str.upper()": "row String",
+    "s.str.slice(1)": "row String",
+    "s.str.like()": "row Bool",
+    "s.bytes.len()": "row UInt64",
+    "ts.dt.floor(1h)": "row DateTime64(3, 'UTC')",
+    "at9.dt.floor(1d)": "row Nullable(DateTime64(9, 'Asia/Tokyo'))",
+    "ts.dt.year()": "row UInt16",
+    "d.dt.year()": "row UInt16",
+    "at.dt.minute()": "row UInt8",
+    "at.dt.hour(tz)": "row UInt8",
+    "at.plus(1s)": "row DateTime",
+    "at.plus(5ms)": "row DateTime64(3)",
+    "at.plus(1.5s)": "row DateTime64(1)",
+    "ts.plus(1ns)": "row DateTime64(9, 'UTC')",
+    "ts.minus(1mo)": "row DateTime64(3, 'UTC')",
+    "at9.plus(1y)": "row Nullable(DateTime64(9, 'Asia/Tokyo'))",
+    "d.plus(3d)": "row Date",
+    "d32.minus(1q)": "row Date32",
+    "a.arr.len()": "row UInt64",
+    "a.arr.at(1)": "row Nullable(UInt8)",
+    "a.arr.contains(1)": "row Bool",
+    "a.arr.map(add)": "row Array(UInt16)",
+    "a.arr.map(fillNull)": "row Array(Nullable(UInt8))",
+    "a.arr.filter()": "row Array(UInt8)",
+    "m.keys()": "row Array(String)",
+  });
+  const exprOf = (frame: AnyFrame): unknown => (JSON.parse(bytes(frame)) as { root: { exprs: [string, unknown][] } }).root.exprs[0]![1];
+  const col = (name: string): Json => ({ kind: "col", name });
+  const lit = (type: string, value: string): Json => ({ kind: "lit", type, value });
+  // A built-in is a node of its own, named by chdf's name: the receiver and every value given in `args`, each value a
+  // literal of the type the ruling gives it, and what is not an expression in `options`.
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.s.str.slice(2, 3) }))), { kind: "builtin", name: "str.slice", args: [col("s"), lit("Int64", "2"), lit("Int64", "3")], options: {} });
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.s.str.contains("é") }))), { kind: "builtin", name: "str.contains", args: [col("s"), lit("String", "é")], options: {} });
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.a.arr.at(-1) }))), { kind: "builtin", name: "arr.at", args: [col("a"), lit("Int64", "-1")], options: {} });
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.a.arr.contains(3) }))), { kind: "builtin", name: "arr.contains", args: [col("a"), lit("UInt8", "3")], options: {} });
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.ts.dt.floor("1d", { tz: "UTC" }) }))), { kind: "builtin", name: "dt.floor", args: [col("ts")], options: { every: { kind: "fixed", ns: "86400000000000" }, tz: "UTC" } });
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.ts.dt.year() }))), { kind: "builtin", name: "dt.year", args: [col("ts")], options: {} });
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.d.plus("1q") }))), { kind: "builtin", name: "plus", args: [col("d")], options: { length: { kind: "calendar", months: 3 } } });
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.m.keys() }))), { kind: "builtin", name: "keys", args: [col("m")], options: {} });
+  // mod and floordiv: the binary operators of the contracts.
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.n.mod(3) }))), { kind: "bin", op: "MOD_OR_NULL", lhs: col("n"), rhs: lit("UInt32", "3") });
+  // pctChange: (x − prev) / prev, with the nodes there are (row 3).
+  const prev = { kind: "shift", arg: col("x"), n: 1, by: [], orderBy: [] };
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.x.pctChange() }))), { kind: "bin", op: "DIV", lhs: { kind: "bin", op: "SUB", lhs: col("x"), rhs: prev }, rhs: prev });
+  // roll: minPeriods is 0 unless given, and always written (row 2); closed is right unless given.
+  const sum = { kind: "agg", kernel: "sum", args: [col("n")], options: {}, where: null, distinct: false };
+  assert.deepEqual(exprOf(probe.select((row) => ({ v: row.n.sum().roll({ window: "1h", on: "ts" }) }))), {
+    kind: "window",
+    body: sum,
+    scope: { kind: "roll", by: [], frame: { kind: "time", on: col("ts"), length: { kind: "fixed", ns: "3600000000000" }, closed: "right" }, minPeriods: 0, support: "joint" },
+  });
+  assert.deepEqual((exprOf(probe.select((row) => ({ v: row.n.sum().roll({ rows: 5 }) }))) as { scope: unknown }).scope, { kind: "roll", by: [], frame: { kind: "rows", orderBy: [], n: 5 }, minPeriods: 0, support: "joint" });
+});
+
+test("issue #114, row 1: last(back) is the filter now − back ≤ t < now, with a relative time of no length above, and writes no node of its own (decisions/0037, row 1)", () => {
+  const last = JSON.parse(bytes(probe.last("1h", { on: "ts" }))) as { root: { kind: string; predicates: unknown[] } };
+  const relative = (ns: string): Json => ({ kind: "relativeTime", back: { kind: "fixed", ns } });
+  assert.deepEqual(last.root.predicates, [{ kind: "bin", op: "AND", lhs: { kind: "bin", op: "GTE", lhs: { kind: "col", name: "ts" }, rhs: relative("3600000000000") }, rhs: { kind: "bin", op: "LT", lhs: { kind: "col", name: "ts" }, rhs: relative("0") } }]);
+  // The same plan as inRange between two relative times, one of which only last can write: sugar, one spelling.
+  assert.equal(bytes(probe.last("60m", { on: "ts" })), bytes(probe.filter((r) => r.ts.inRange(ago("1h"), NOW as never))));
+  // The loader reads a relative time of no length, and no other length of none (L11).
+  assert.equal(outcome(JSON.parse(bytes(probe.last("1h", { on: "ts" })))), "no error");
+  assert.equal(outcome(JSON.parse(bytes(probe.filter((r) => r.ts.ge(ago("1h")))).replace('"3600000000000"', '"0"'))), "no error");
+  for (const [what, make, from] of [
+    ["a window", more["windows with everything said"]!, '"ns":"5400000000000"'],
+    ["a grid", uses["Frame.cached"]!, '"ns":"60000000000"'],
+    ["a step", uses["Frame.resample"]!, '"ns":"300000000000"'],
+    ["a length to move by", uses["TimeAccessors.plus"]!, '"ns":"5000000"'],
+  ] as const) {
+    const text = bytes(make());
+    assert.ok(text.includes(from), what);
+    assert.equal(outcome(JSON.parse(text.replace(from, '"ns":"0"'))), "E-IR", `${what} of no length`);
+  }
+});
+
+test("issue #114, row 5: a cached frame's plan carries its grid: quantize, or the smaller of the ttl and the outermost fixed step, or the ttl; and a frame without cached has none (decisions/0037, row 5)", () => {
+  const grid = (frame: AnyFrame): unknown => (frame.toIR() as { quantize?: unknown }).quantize;
+  const fixed = (ns: string): Json => ({ kind: "fixed", ns });
+  const buckets = (every: "5m" | "1mo") => probe.resample(every, { on: "ts", tz: "UTC" }).agg(() => ({ rows: count() }));
+  assert.equal(grid(probe), undefined);
+  assert.equal(grid(buckets("5m")), undefined);
+  assert.deepEqual(grid(probe.cached("1m")), fixed("60000000000"), "no resample: the ttl");
+  assert.deepEqual(grid(probe.cached("10m").resample("5m", { on: "ts" }).agg(() => ({ rows: count() }))), fixed("300000000000"), "the step is smaller");
+  assert.deepEqual(grid(buckets("5m").cached("1m")), fixed("60000000000"), "the ttl is smaller, and cached may come after the resample");
+  assert.deepEqual(grid(buckets("1mo").cached("1h")), fixed("3600000000000"), "a calendar step has no fixed length: the ttl");
+  assert.deepEqual(grid(buckets("5m").cached("1h", { quantize: "1s" })), fixed("1000000000"), "quantize wins");
+  // The outermost resample, the one nearest the root.
+  const twice = probe.resample("1m", { on: "ts" }).agg((r) => ({ n: r.n.sum() })).resample("1h", { on: "ts" }).agg((r) => ({ n: r.n.sum() }));
+  assert.deepEqual(grid(twice.cached("1d")), fixed("3600000000000"));
+  // Beside the plan, as bindings: it travels through the verbs after it, a later call replaces it, and a join brings the other side's.
+  assert.deepEqual(grid(probe.cached("1m").filter((r) => r.b).limit(5)), fixed("60000000000"));
+  assert.deepEqual(grid(probe.cached("1m").cached("2m")), fixed("120000000000"));
+  assert.deepEqual(grid(probe.join(other.cached("1m"), { on: "n" })), fixed("60000000000"));
+  assert.deepEqual(grid(probe.cached("2m").join(other.cached("1m"), { on: "n" })), fixed("120000000000"));
+  assert.equal(probe.cached("1m").c, probe.c, "it keeps the namespace (spec §5.1)");
+  // The plan as data says it, so it loads as itself, and a frame made of it keeps it.
+  const plan = probe.cached("1m").toIR();
+  assert.equal(canonicalize(loadPlan(canonicalize(plan), { mode: "safe" })), canonicalize(plan));
+  assert.notEqual(planHash(plan), planHash(probe.toIR()), "the grid is under the hash");
+  const kept = (model as unknown as { frame(plan: unknown): AnyFrame }).frame({ ...model.db.probe.listed.cached("90s").toIR() });
+  assert.deepEqual(grid(kept), fixed("90000000000"));
+  assert.equal((model.db.probe.listed.cached("90s") as unknown as { sql(): { planHash: string } }).sql().planHash, planHash(model.db.probe.listed.cached("90s").toIR()), "sql() reports the hash of the finished plan");
+});
+
+test("L11 [fixture]: a lambda's variables are named by their level, the same chain gives the same plan, and a variable used outside its lambda is refused (decisions/0037, row 6b)", () => {
+  const r = probe.c;
+  const lambdas: string[] = [];
+  const visit = (frame: AnyFrame): string[] => {
+    lambdas.length = 0;
+    everyNode(JSON.parse(bytes(frame)), (node) => void (node["kind"] === "lambda" && lambdas.push(`${(node["params"] as string[]).join()}`)));
+    return [...lambdas];
+  };
+  // Nested: the inner goes on counting. Side by side: each starts from the same number.
+  const nested = probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => y.add(x))) }));
+  assert.deepEqual(visit(nested), ["v0", "v1"]);
+  const sideBySide = probe.select((row) => ({ v: row.a.arr.map((x) => x.add(1)), w: row.a.arr.filter((x) => x.gt(1)) }));
+  assert.deepEqual(visit(sideBySide), ["v0", "v0"]);
+  assert.equal(bytes(nested), bytes(probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => y.add(x))) }))));
+  // A map of a map inside a map: the third level.
+  assert.deepEqual(visit(probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => row.a.arr.filter((z) => z.gt(x).and(z.gt(y))).arr.len())) }))), ["v0", "v1", "v2"]);
+  // Leaked by a closure into another lambda, or out of its own, a variable is refused where that lambda closes.
+  let leaked: unknown;
+  r.a.arr.map((x) => ((leaked = x), x));
+  assert.equal(code(() => r.a.arr.map(() => leaked as never)), "E-TYPE");
+  assert.equal(code(() => r.a.arr.map((x) => r.a.arr.map(() => leaked as never).arr.len().add(x.widen()))), "E-TYPE");
+  // The names follow where a lambda stands in the plan, not when it was built: a lambda built outside a function and used
+  // inside one, and one built inside a function and used outside every one, each load as themselves (decision 0025).
+  const loads = (frame: AnyFrame): string[] => {
+    const plan = frame.toIR();
+    const back = loadPlan(canonicalize(plan), { mode: "safe" });
+    assert.equal(canonicalize(back), canonicalize(plan));
+    assert.equal(planHash(back), planHash(plan));
+    return visit(frame);
+  };
+  const lifted = probe.select((row) => {
+    const doubled = row.a.arr.map((y) => y.mul(2));
+    return { v: row.a.arr.map((x) => x.add(doubled.arr.len())), w: doubled };
+  });
+  assert.deepEqual(loads(lifted), ["v0", "v1", "v0"], "the lifted lambda is v1 inside the other, and v0 alone");
+  let inside: unknown;
+  r.a.arr.map((x) => ((inside = r.a.arr.map((y) => y.add(1))), x));
+  assert.deepEqual(loads(probe.select(() => ({ w: inside as typeof r.a }))), ["v0"]);
+  // What a verb wrote, read back out of its plan and closed again, is the same node: a renamed lambda binds the
+  // variable nodes its body holds, so naming it again finds each of them bound and changes nothing.
+  for (const frame of [lifted, probe.select(() => ({ w: inside as typeof r.a }))]) {
+    for (const [, written] of (frame.toIR().root as unknown as { exprs: [string, never][] }).exprs) assert.equal(closed(written, "again"), written);
+  }
+  // Three deep, with the innermost lifted out of the two around it, and the same chain built twice.
+  const deep = () =>
+    probe.select((row) => {
+      const inner = row.a.arr.filter((z) => z.gt(1));
+      return { v: row.a.arr.map((x) => row.a.arr.map((y) => inner.arr.map((z) => z.add(x).add(y)).arr.len()).arr.len()) };
+    });
+  // The filter lifted out stands inside the two maps, so it binds v2; the map over it stands beside it, not inside it, and binds v2 too.
+  assert.deepEqual(loads(deep()).sort(), ["v0", "v1", "v2", "v2"]);
+  // Lifted out of three: a map built alone, then used in the function of a map inside the function of another.
+  const third = probe.c.a.arr.map((z) => z.mul(3));
+  assert.deepEqual(loads(probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => third.arr.len().add(x).add(y)).arr.len()) }))).sort(), ["v0", "v1", "v2"]);
+  assert.equal(bytes(deep()), bytes(deep()), "the same chain gives the same plan (rule 5)");
+  // A variable used outside the function that binds it is E-TYPE where the expression is handed to a verb or to another
+  // lambda's function, and is never a plan that fails to load nor a capture by a variable of the same name.
+  let escaped: unknown;
+  r.a.arr.map((x) => ((escaped = x), x));
+  assert.equal(code(() => probe.select(() => ({ w: escaped as typeof r.n }))), "E-TYPE", "into a verb");
+  assert.equal(code(() => probe.filter(() => (escaped as typeof r.n).gt(1))), "E-TYPE", "into a filter");
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map(() => escaped as typeof r.n) }))), "E-TYPE", "into a sibling lambda at the same level, whose own variable has its name");
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map((x) => (other.filter((o) => o.n.gt(x.widen().widen())), x)) }))), "E-TYPE", "into an unrelated frame's verb called from inside the function");
+  assert.equal(code(() => probe.sortBy(escaped as typeof r.n)), "E-TYPE", "into a sort key");
+  assert.equal(code(() => probe.agg(() => ({ m: (escaped as typeof r.n).max() }))), "E-TYPE", "into a measure");
+  // The loader holds a lambda to exactly those names, and a variable to one in scope (L11).
+  const text = bytes(nested);
+  assert.equal(outcome(JSON.parse(text)), "no error");
+  for (const [what, change] of [
+    ["the outer lambda named from 1", (t: string) => t.replace('"params":["v0"]', '"params":["v1"]')],
+    ["the inner lambda named as the outer", (t: string) => t.replace('"params":["v1"]', '"params":["v0"]').replace('"name":"v1"', '"name":"v0"')],
+    ["a variable named otherwise", (t: string) => t.replace(/"name":"v1"/g, '"name":"item"').replace('"params":["v1"]', '"params":["item"]')],
+    ["a variable with a leading zero", (t: string) => t.replace('{"kind":"var","name":"v0"}', '{"kind":"var","name":"v00"}')],
+    ["a variable of a lambda not in scope", (t: string) => t.replace('{"kind":"var","name":"v1"}', '{"kind":"var","name":"v2"}')],
+    ["a lambda of two variables where one is bound", (t: string) => t.replace('"params":["v0"]', '"params":["v0","v1"]')],
+    ["a lambda of none", (t: string) => t.replace('"params":["v0"]', '"params":[]')],
+  ] as const) {
+    const forged = change(text);
+    assert.notEqual(forged, text, what);
+    assert.equal(outcome(JSON.parse(forged)), "E-IR", what);
+  }
+  // A lambda stands only as the function of arr.map and arr.filter, and a variable only inside one.
+  const plain = JSON.parse(bytes(probe.select((row) => ({ v: row.n })))) as { root: { exprs: [string, Json][] } };
+  const lambda = { kind: "lambda", params: ["v0"], body: { kind: "var", name: "v0" } };
+  for (const [what, expr] of [
+    ["a lambda where a column belongs", lambda],
+    ["a variable where a column belongs", { kind: "var", name: "v0" }],
+    ["a lambda as the index of arr.at", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, lambda], options: {} }],
+    ["arr.map with no lambda", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "col", name: "a" }], options: {} }],
+    ["arr.map with its lambda first", { kind: "builtin", name: "arr.map", args: [lambda, { kind: "col", name: "a" }], options: {} }],
+    ["a lambda in the receiver of arr.map", { kind: "builtin", name: "arr.map", args: [{ kind: "builtin", name: "arr.map", args: [lambda, lambda], options: {} }, lambda], options: {} }],
+    ["a built-in this version does not know", { kind: "builtin", name: "str.reverse", args: [{ kind: "col", name: "s" }], options: {} }],
+    ["a built-in named as the server names it", { kind: "builtin", name: "lowerUTF8", args: [{ kind: "col", name: "s" }], options: {} }],
+    ["str.slice with no start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }], options: {} }],
+    ["str.len with an argument", { kind: "builtin", name: "str.len", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
+    ["dt.floor with no step", { kind: "builtin", name: "dt.floor", args: [{ kind: "col", name: "ts" }], options: {} }],
+    ["dt.minute with a zone", { kind: "builtin", name: "dt.minute", args: [{ kind: "col", name: "ts" }], options: { tz: "UTC" } }],
+    ["plus with no length", { kind: "builtin", name: "plus", args: [{ kind: "col", name: "ts" }], options: {} }],
+    ["plus of no length", { kind: "builtin", name: "plus", args: [{ kind: "col", name: "ts" }], options: { length: { kind: "fixed", ns: "0" } } }],
+    ["a zone that ends the type", { kind: "builtin", name: "dt.hour", args: [{ kind: "col", name: "ts" }], options: { tz: "UTC') --" } }],
+    ["a built-in with no receiver", { kind: "builtin", name: "keys", args: [], options: {} }],
+    // An argument is what the builder writes there: a literal, of the type the builder's table fixes (finding 3 of the review).
+    ["str.slice from a column", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "col", name: "n" }], options: {} }],
+    ["str.slice from an Int8", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int8", value: "1" }], options: {} }],
+    ["str.slice from text", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "String", value: "1" }], options: {} }],
+    ["str.slice of a length that is a column", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }, { kind: "col", name: "n" }], options: {} }],
+    ["str.contains a column", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
+    ["str.contains a number", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
+    ["str.like a parameter", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "String" }], options: {} }],
+    ["arr.at a column", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
+    ["arr.at a UInt8", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "UInt8", value: "1" }], options: {} }],
+    ["arr.contains a column", { kind: "builtin", name: "arr.contains", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
+    ["arr.map with a lambda of two variables", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "lambda", params: ["v0", "v1"], body: { kind: "var", name: "v0" } }], options: {} }],
+  ] as const) {
+    plain.root.exprs[0]![1] = expr as Json;
+    assert.equal(outcome(plain), "E-IR", what);
+  }
 });
 
 test("issue #51: a key written __proto__ in an object literal is refused by name where it can be seen, and never drops a column silently", () => {
@@ -674,7 +1194,7 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling expect()": probe.expect(law.notNull("n")),
     "Compiling withRoles()": probe.withRoles({ eventTime: "ts" }),
     "Compiling resample()": probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })),
-    "Compiling ago()": probe.filter((r) => r.ts.ge(ago("1h"))),
+    "Compiling ago() and last()": probe.filter((r) => r.ts.ge(ago("1h"))),
     "Compiling when() and fillNull()": probe.select((r) => ({ v: r.q.fillNull(0) })),
     "Compiling as()": probe.select((r) => ({ v: r.s.as(t.UUID) })),
     "Compiling at()": probe.select((r) => ({ v: r.m.at("k") })),

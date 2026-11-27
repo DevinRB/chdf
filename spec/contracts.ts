@@ -64,7 +64,7 @@ export type ParamName = Brand<string, "ParamName">;
 /** An IANA time-zone name. */
 export type TzName = Brand<string, "TzName">;
 
-/** A collation name. */
+/** A collation name: a word, `/^[A-Za-z][A-Za-z0-9_]*$/` (decisions/0037). */
 export type CollationName = Brand<string, "CollationName">;
 
 /** Raw SQL text from the `sql` template. Refused in safe mode and by `seal` unless allow-listed. */
@@ -590,6 +590,48 @@ export type Kernel =
   | "last"
   | "ewm";
 
+/**
+ * The closed set of built-in functions (§5.1): chdf's own names, as a user
+ * writes them. A plan names a built-in by this name, never by the server
+ * function that lowers it (§3.1 rule 6). Anything else is a `call`.
+ */
+export type Builtin =
+  | "str.len"
+  | "str.lower"
+  | "str.upper"
+  | "str.slice"
+  | "str.contains"
+  | "str.startsWith"
+  | "str.endsWith"
+  | "str.like"
+  | "bytes.len"
+  | "bytes.slice"
+  | "dt.floor"
+  | "dt.year"
+  | "dt.month"
+  | "dt.day"
+  | "dt.hour"
+  | "dt.minute"
+  | "dt.second"
+  | "arr.len"
+  | "arr.at"
+  | "arr.contains"
+  | "arr.map"
+  | "arr.filter"
+  | "keys"
+  | "plus"
+  | "minus";
+
+/** What a built-in takes that is not an expression. Each is written only where it is given. */
+export interface BuiltinOptions {
+  /** `dt.floor`: the step. */
+  readonly every?: Duration;
+  /** `dt.floor`, and `dt.year`, `dt.month`, `dt.day` and `dt.hour` on a time. */
+  readonly tz?: TzName;
+  /** `plus` and `minus`. */
+  readonly length?: Duration;
+}
+
 export interface KernelOptions {
   /** Opt into the approximate variant (S11). */
   readonly approx?: true;
@@ -674,7 +716,13 @@ export type ExprNode =
       readonly optional?: true;
     }
   | { readonly kind: "lit"; readonly type: TypeText; readonly value: LiteralValue }
-  /** "Now" minus `back`, snapped to the plan's grid and bound at execution (§11.3). */
+  /**
+   * "Now" minus `back`, snapped to the plan's grid and bound at execution
+   * (§11.3). `back` may be of no length, which is now: the upper bound
+   * `last` writes. Every other fixed length in a plan is more than zero, and
+   * `ago()` refuses a length of zero as every length a user writes is
+   * refused; `loadPlan` reads `ns` of `"0"` here and nowhere else.
+   */
   | { readonly kind: "relativeTime"; readonly back: FixedDuration }
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: ExprNode }
   | { readonly kind: "bin"; readonly op: BinaryOp; readonly lhs: ExprNode; readonly rhs: ExprNode }
@@ -698,8 +746,19 @@ export type ExprNode =
   | { readonly kind: "at"; readonly base: ExprNode; readonly key: ExprNode }
   /** A server function. Opaque to roles and causality unless the client's type table knows it. */
   | { readonly kind: "call"; readonly fn: FnName; readonly params: readonly ExprNode[]; readonly args: readonly ExprNode[] }
-  /** Lets `arrayMap`, `arrayFilter` and `arrayFold` be core calls, so a solver needs no node of its own. */
+  /**
+   * A built-in, by chdf's name (§5.1). `args` holds the receiver, then every
+   * argument that is a value or an expression, in the order written; a
+   * JavaScript value is a `lit`. An argument left out is left out.
+   */
+  | { readonly kind: "builtin"; readonly name: Builtin; readonly args: readonly ExprNode[]; readonly options: BuiltinOptions }
+  /**
+   * Lets `arr.map`, `arr.filter` and a `call` take a function, so a solver
+   * needs no node of its own. A variable is named by its level: `v` and the
+   * number of lambda variables already in scope where it is bound (§3.1 rule 5).
+   */
   | { readonly kind: "lambda"; readonly params: readonly ParamName[]; readonly body: ExprNode }
+  /** A variable of a lambda this node is inside. */
   | { readonly kind: "var"; readonly name: ParamName }
   | {
       readonly kind: "agg";
@@ -991,7 +1050,7 @@ type QuotientNull<Q extends DType, N extends boolean> =
   [Q] extends [TAny] ? boolean :
   Q extends TDecimal ? true : N;
 
-/** Always signed, as documented. That an unsigned input also takes the next width is assumed (O-17). */
+/** Always signed, and the next width for an unsigned input (O-17, decisions/0026). */
 type Negated<T extends NumLike> =
   T extends TInt<infer W, infer S>
     ? IntWidth extends W
@@ -1006,9 +1065,11 @@ type Negated<T extends NumLike> =
 type Absolute<T extends NumLike> = T extends TInt<infer W, boolean> ? TInt<W, false> : T;
 type Widened<T extends NumLike> = T extends TInt<infer W, infer S> ? TInt<NextWidth[W], S> : T;
 
-/** `intDiv` keeps the dividend's width. The result width of `modulo` is not pinned yet, so it stays unknown (O-17). */
+/** `floordiv` and `mod` keep the dividend's type (O-17, decisions/0037). */
 type FloorQuotient<T extends NumLike> = T extends TInt<infer W, infer S> ? TInt<W, S> : T;
-type Remainder<T extends NumLike> = T extends TInt ? TInt : T;
+type Remainder<T extends NumLike> = T;
+/** The divisor of `floordiv` and `mod`: the dividend's own type for an integer, any number for a float or a decimal. */
+type Divisor<T extends NumLike> = T extends TInt ? T : NumLike;
 
 /** `sum` of integers is 64-bit, or the input width when that is wider. */
 export type SumOf<T extends ValidType> =
@@ -1244,7 +1305,7 @@ export type RollOptions = (
     }
 ) & {
   readonly by?: ColumnRef | readonly ColumnRef[];
-  /** NULL below this many values. Counts the joint sample (S21). */
+  /** NULL below this many values. Counts the joint sample (S21). 0 when not given: a window is a set of rows, and S4 says the rest. */
   readonly minPeriods?: number;
   readonly support?: Support;
 };
@@ -1316,9 +1377,14 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
   /** True division. `Float64` whatever `sql_compatible_division_for_integers` says; decimal for decimals (S13, S14). */
   div(other: Lit<T>): Val<K, Quotient<T, T>, QuotientNull<Quotient<T, T>, N>>;
   div<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
-  /** NULL on a zero divisor, never an exception (S14). */
-  floordiv(other: Lit<T> | Typed<K, NumLike, boolean>): Val<K, FloorQuotient<T>, true>;
-  mod(other: Lit<T> | Typed<K, NumLike, boolean>): Val<K, Remainder<T>, true>;
+  /**
+   * Rounds toward minus infinity. NULL on a zero divisor, never an exception,
+   * and where the quotient leaves the type (S14). An integer takes a divisor
+   * of its own type.
+   */
+  floordiv(other: Lit<T> | Typed<K, Divisor<T>, boolean>): Val<K, FloorQuotient<T>, true>;
+  /** What `floordiv` leaves, `a − b · floordiv(a, b)`: it has the sign of the divisor (S14). */
+  mod(other: Lit<T> | Typed<K, Divisor<T>, boolean>): Val<K, Remainder<T>, true>;
   /** NULL when the base or the exponent is (decisions/0026). */
   pow(exponent: number): Val<K, FloatOf<T>, N>;
   pow<N2 extends boolean>(exponent: Typed<K, NumLike, N2>): Val<K, FloatOf<T>, Or<N, N2>>;
@@ -1377,6 +1443,7 @@ export interface NumericKernels<T extends NumLike> {
   wavg(weight: Typed<"row", NumLike, boolean>): Agg<MeanOf<T>, true>;
   ewm(options: { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly orderBy?: OrderSpec }): Agg<FloatOf<T>, true>;
   diff(n?: number, options?: PartitionOrder): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
+  /** `(x − prev) / prev`, where `prev` is `shift(n)`, as a `Float64`. */
   pctChange(n?: number, options?: PartitionOrder): Expr<FloatOf<T>, true>;
 }
 
@@ -1410,6 +1477,7 @@ export interface StringAccessors<N extends boolean> {
     len(): Expr<TInt<64, false>, N>;
     lower(): Expr<TStr, N>;
     upper(): Expr<TStr, N>;
+    /** By character. `start` counts from 1, as `arr.at` does, and is 1 or more; `length` is 0 or more. */
     slice(start: number, length?: number): Expr<TStr, N>;
     contains(needle: string): Expr<TBool, N>;
     startsWith(prefix: string): Expr<TBool, N>;
@@ -1449,17 +1517,41 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
     from: Lit<T> | Placeholder<string> | TimeBoundExpr<N1, T>,
     to: Lit<T> | Placeholder<string> | TimeBoundExpr<N2, T>,
   ): Expr<TBool, Or<N, Or<N1, N2>>>;
+  /** A fixed length, in a type fine enough to hold it, or a calendar length counted in the column's zone (decisions/0037). */
   plus(length: DurationInput): Expr<TTime, N>;
   minus(length: DurationInput): Expr<TTime, N>;
   readonly dt: {
     /** Day-or-coarser steps need `tz` unless the column has a zone (S15). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
+    /**
+     * `year` to `hour` are read in `tz`, else in the column's zone; a time with
+     * neither is `E-TYPE`. `minute` and `second` are read in the column's zone,
+     * else UTC.
+     */
     year(options?: { readonly tz?: string }): Expr<TInt<16, false>, N>;
     month(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
     day(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
     hour(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
     minute(): Expr<TInt<8, false>, N>;
     second(): Expr<TInt<8, false>, N>;
+  };
+}
+
+/**
+ * What a `Date` offers (decisions/0037): a date has no time of day and no zone.
+ * Its parts read the calendar date, and moving it by whole days or a calendar
+ * length gives a `Date`.
+ */
+export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDate, N>, "inRange"> {
+  /** A whole number of days or a calendar length; any other length is `E-TYPE`. */
+  plus(length: DurationInput): Expr<TDate, N>;
+  minus(length: DurationInput): Expr<TDate, N>;
+  readonly dt: {
+    /** Refuses by name for now: it needs the instant a date begins at, as `resample` on a `Date` does. */
+    floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
+    year(): Expr<TInt<16, false>, N>;
+    month(): Expr<TInt<8, false>, N>;
+    day(): Expr<TInt<8, false>, N>;
   };
 }
 
@@ -1472,7 +1564,7 @@ export interface MapAccessors<MK extends ValidType, MV extends ValidType, N exte
 export interface ArrayAccessors<E extends ValidType, EN extends boolean, N extends boolean> {
   readonly arr: {
     len(): Expr<TInt<64, false>, N>;
-    /** One-based, as on the server. NULL when out of range. */
+    /** One-based, as on the server, and from the end below 0. NULL when out of range, 0 included. */
     at(index: number): Expr<E, true>;
     contains(value: Lit<E>): Expr<TBool, N>;
     map<U extends ValidType, UN extends boolean>(fn: (item: Expr<E, EN>) => Typed<"row", U, UN>): Expr<TArray<U, UN>, N>;
@@ -1510,7 +1602,9 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
     ? OrderOps<K, TStr<H>, N> & IfRow<K, OrderKernels<TStr<H>> & StringAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
   : T extends TEnum<infer L>
     ? IfRow<K, EnumAccessors<L, N>>
-  : T extends TDate | TTime
+  : T extends TDate
+    ? OrderOps<K, T, N> & IfRow<K, OrderKernels<T> & DateAccessors<N>>
+  : T extends TTime
     ? OrderOps<K, T, N> & IfRow<K, OrderKernels<T> & TimeAccessors<T, N>>
   : T extends TMap<infer MK, infer MV>
     ? IfRow<K, MapAccessors<MK, MV, N>>
@@ -2044,7 +2138,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
    * so it needs the schema: on a dynamic frame it is `E-TYPE` (§6.2).
    */
   nanToNull(): Frame<NanToNull<S>>;
-  /** Rows of the last `back` of time on the event-time column, as a relative filter (§11.3). */
+  /** Rows of the last `back` of time on the event-time column: the filter `now − back ≤ t < now`, of two relative times (§11.3). */
   last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S> }): Frame<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: { readonly dropNull?: boolean }): Grouped<S, K>;
   /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
@@ -2092,7 +2186,11 @@ export interface Frame<S extends Schema = DynamicSchema> {
   typed<S2 extends Schema>(): Frame<S2>;
 
   // ---- execution options: beside the plan, never in it (§3.1) ----
-  /** Uses the server query cache, snapping relative times to a grid (§11.3). */
+  /**
+   * Uses the server query cache, snapping relative times to a grid (§11.3).
+   * Where the plan is finished, `Plan.quantize` is `quantize`, or the smaller
+   * of `ttl` and the fixed step of the outermost `resample`, or `ttl`.
+   */
   cached(ttl: FixedDurationInput, options?: { readonly quantize?: FixedDurationInput }): Frame<S>;
   /** Binds parameters. A name the plan does not use is `E-PARAM`, so a misspelt name cannot silently drop a filter (S26). */
   bind(values: { readonly [param: string]: BindValue }): Frame<S>;

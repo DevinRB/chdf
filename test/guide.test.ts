@@ -9,7 +9,7 @@ import { test } from "node:test";
 import * as entry from "../src/guide.ts";
 import { guide } from "../src/guide.ts";
 import * as core from "../src/index.ts";
-import { type RulesFile, type TypesFile, type VerbsFile, type ErrorsFile, rulesProblems, rulesTable } from "../tools/data.ts";
+import { type FunctionsFile, type RulesFile, type TypesFile, type VerbsFile, type ErrorsFile, rulesProblems, rulesTable } from "../tools/data.ts";
 import { guideSize } from "../tools/guide.ts";
 import { parseLaws } from "../tools/laws.ts";
 
@@ -33,8 +33,10 @@ const under = (heading: string): string[] => {
  * and what importing it adds to a bundle that already has `chdf`.
  * The guide grows with the DSL; past the tolerance, measure again
  * (`npm run guide -- --size`), move these, and say so in the pull request.
+ * Issue #114 added functions.json and the section that renders it, and
+ * re-measured (decisions/0037).
  */
-const MEASURED = { chars: 17_472, gzip: 6_717, entry: 8_660, besideCore: 8_385 };
+const MEASURED = { chars: 20_027, gzip: 7_543, entry: 9_827, besideCore: 9_488 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() names every verb of verbs.json, with its schema, order and role effect", () => {
@@ -52,6 +54,28 @@ test("§3.2: guide() names every verb of verbs.json, with its schema, order and 
     assert.ok(line, `no role effect for ${row.name}`);
     assert.ok(line.includes(row.clocks) && line.includes(row.measures), line);
   }
+});
+
+test("§3.2: guide() names every built-in of functions.json, once for each receiver's signature, with what it takes and what it gives (decisions/0037)", () => {
+  const { functions } = file<FunctionsFile>("functions.json");
+  assert.equal(Object.keys(functions).length, 25);
+  const section = under("Built-ins");
+  const signatures = Object.values(functions).flat();
+  assert.equal(section.filter((line) => line && !line.startsWith("name(")).length, signatures.length);
+  for (const [name, rows] of Object.entries(functions)) {
+    for (const row of rows) {
+      const line = section.find((l) => l.startsWith(`${name}(`) && l.includes(` on ${row.receivers.join(" ")}: ${row.result}`));
+      assert.ok(line, `no line for the built-in ${name} on ${row.receivers.join(" ")}`);
+      for (const p of [...row.args, ...row.options]) assert.ok(line.includes(`${p.name}${p.optional ? "?" : ""}: ${p.type}`), `${name}: ${p.name} is not on its line`);
+    }
+  }
+  // Each line says one receiver's truth: a Date has no time of day and no zone (6c), and is moved to a Date (6d).
+  assert.ok(section.includes("dt.year() on date: TInt<16, false>"));
+  assert.ok(section.includes("dt.year({ tz?: string }) on time: TInt<16, false>"));
+  assert.ok(section.includes("dt.hour({ tz?: string }) on time: TInt<8, false>"));
+  assert.ok(!section.some((line) => /^dt\.(hour|minute|second)\(.* on .*date/.test(line)));
+  assert.ok(section.includes("plus(length: DurationInput) on date: TDate"));
+  assert.ok(section.includes("plus(length: DurationInput) on time: TTime"));
 });
 
 test("§3.2: guide() names every law and rule of LAWS.md, as LAWS.md states it", () => {
@@ -171,10 +195,10 @@ test("O-19: the guide's size is what was measured, within a tenth, and the core 
   assert.equal(size.tokens, Math.round(size.chars / 4));
   // What the guide costs the core is no longer a difference to estimate. It is
   // nothing, by the bundler's own account of what each bundle carries: the core
-  // has the fixes and no other data, and the four files the guide renders
+  // has the fixes and no other data, and the five files the guide renders
   // travel with the guide.
   assert.deepEqual(size.coreData, ["fixes.json"]);
-  assert.deepEqual(size.entryData, ["errors.json", "rules.json", "types.json", "verbs.json"]);
+  assert.deepEqual(size.entryData, ["errors.json", "functions.json", "rules.json", "types.json", "verbs.json"]);
   // The two entry points share no bytes, so both together cost about their sum.
   assert.ok(size.both > size.core && size.both <= size.core + size.entry);
 });

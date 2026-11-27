@@ -206,8 +206,9 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     },
     /** A frame over a plan: pass 1 binds every table it names to this catalog, and types it (spec §10, §12.3). Nothing runs (L11). */
     frame(plan: Plan): Fr {
-      const { root } = known(plan, true);
-      return new Fr(root, bind(root, sources, new Map()).cols, sources, new Map());
+      const { root, quantize } = known(plan, true);
+      // A plan's grid is part of the plan, and stays with the frame made of it (spec §11.3).
+      return new Fr(root, bind(root, sources, new Map()).cols, sources, new Map(), undefined, quantize ? { quantize } : undefined);
     },
     annotate: later("annotate"),
     info: later("info"),

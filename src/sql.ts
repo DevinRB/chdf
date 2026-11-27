@@ -12,6 +12,7 @@
 //     says (S4), and `/` is true division whatever
 //     `sql_compatible_division_for_integers` says (S14).
 
+import type { FixedDuration } from "../spec/contracts.ts";
 import { ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { absoluteType, arithmeticType, negatedType, nodeType, powerType, quotientType, sumType, type Node } from "./expr.ts";
@@ -403,7 +404,7 @@ class Printer {
     const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
     const left = this.expr(node.lhs, stage, compared);
     const rhs = this.expr(node.rhs, stage, compared);
-    const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "" } as const;
+    const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "", MOD_OR_NULL: "" } as const;
     if (node.op === "DIV") return { sql: `(toFloat64(${left.sql}) / toFloat64(${rhs.sql}))`, rt: quotientType(left.rt, rhs.rt) };
     if (node.op === "POW") return { sql: `pow(${asFloat(left)}, ${asFloat(rhs)})`, rt: powerType(left.rt, rhs.rt) };
     if (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") {
@@ -507,11 +508,12 @@ function guard(criteria: readonly (readonly string[])[], is: 0 | 1, joined: " AN
 const defect = (what: string): never => fail("E-INTERNAL", `Pass 1 let ${what} through to the printer.`);
 
 /** Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. */
-export function print(bound: Bound): Compiled {
+export function print(bound: Bound, quantize?: FixedDuration): Compiled {
   const printer = new Printer(bound);
   const sql = printer.print(printer.build(bound.root));
   return Object.freeze({
-    planHash: planHash({ irVersion: IR_VERSION, root: bound.root }),
+    // The hash of the plan as `toIR()` finishes it: a cached frame's grid is in it (spec §11.3).
+    planHash: planHash(quantize ? { irVersion: IR_VERSION, root: bound.root, quantize } : { irVersion: IR_VERSION, root: bound.root }),
     irVersion: IR_VERSION,
     compilerVersion: COMPILER_VERSION,
     sql,

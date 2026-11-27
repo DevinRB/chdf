@@ -1,6 +1,6 @@
 {
   "source": "spec/contracts.ts, by tools/data.ts",
-  "established": {"by": "test/typetable.ts", "server": "ClickHouse 26.11.1.1", "cells": 896, "instances": 9504, "agree": 658, "refused": 108, "disagree": 0, "notBuilt": 130},
+  "established": {"by": "test/typetable.ts", "server": "ClickHouse 26.11.1.1", "cells": 896, "instances": 7872, "agree": 658, "refused": 108, "disagree": 0, "notBuilt": 130},
   "types": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "opaque", "any"],
   "operators": {
     "row": {
@@ -107,7 +107,7 @@
     "abs": {"int8": "uint8", "int16": "uint16", "int32": "uint32", "int64": "uint64", "int128": "uint128", "int256": "uint256", "uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64", "uint128": "uint128", "uint256": "uint256", "float": "float", "decimal": "decimal"},
     "widen": {"int8": "int16", "int16": "int32", "int32": "int64", "int64": "int128", "int128": "int256", "int256": "int256", "uint8": "uint16", "uint16": "uint32", "uint32": "uint64", "uint64": "uint128", "uint128": "uint256", "uint256": "uint256", "float": "float", "decimal": "decimal"},
     "floordiv": {"int8": "int8", "int16": "int16", "int32": "int32", "int64": "int64", "int128": "int128", "int256": "int256", "uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64", "uint128": "uint128", "uint256": "uint256", "float": "float", "decimal": "decimal"},
-    "mod": {"int8": "int", "int16": "int", "int32": "int", "int64": "int", "int128": "int", "int256": "int", "uint8": "int", "uint16": "int", "uint32": "int", "uint64": "int", "uint128": "int", "uint256": "int", "float": "float", "decimal": "decimal"},
+    "mod": {"int8": "int8", "int16": "int16", "int32": "int32", "int64": "int64", "int128": "int128", "int256": "int256", "uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64", "uint128": "uint128", "uint256": "uint256", "float": "float", "decimal": "decimal"},
     "pow": {"int8": "float", "int16": "float", "int32": "float", "int64": "float", "int128": "float", "int256": "float", "uint8": "float", "uint16": "float", "uint32": "float", "uint64": "float", "uint128": "float", "uint256": "float", "float": "float", "decimal": "float"},
     "sum": {"int8": "int64", "int16": "int64", "int32": "int64", "int64": "int64", "int128": "int128", "int256": "int256", "uint8": "uint64", "uint16": "uint64", "uint32": "uint64", "uint64": "uint64", "uint128": "uint128", "uint256": "uint256", "float": "float", "decimal": "decimal"},
     "mean": {"int8": "float", "int16": "float", "int32": "float", "int64": "float", "int128": "float", "int256": "float", "uint8": "float", "uint16": "float", "uint32": "float", "uint64": "float", "uint128": "float", "uint256": "float", "float": "float", "decimal": "decimal"}

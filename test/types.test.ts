@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
+import { ChdfError, t, tableRef } from "../src/index.ts";
 import type { TypesFile } from "../tools/data.ts";
 import { KNOWN, census, prepare, type Describer, type Known, type Settings } from "./typetable.ts";
 
@@ -62,7 +63,34 @@ test("S14, S24 [fixture]: in every cell of the type table, the contracts, the li
     { cells: 896, agree: 658, refused: 108, disagree: 0, notBuilt: 130 },
   );
   assert.equal(found.agree + found.refused + found.disagree + found.notBuilt, found.cells);
-  assert.equal(found.instances, 9504, "each cell in every server type its keys stand for, with each operand Nullable and not");
+  // 9 504 until decision 0037: an integer dividend of floordiv and mod takes a divisor of its own type and no other,
+  // so the walk asks those cells with that divisor alone. The test below holds every other divisor to E-TYPE.
+  assert.equal(found.instances, 7872, "each cell in every server type its keys stand for, with each operand Nullable and not");
+});
+
+test("S14 [fixture]: an integer's floordiv and mod take a divisor of the integer's own type, and any other is E-TYPE at plan compile (decisions/0037)", () => {
+  const types = [...INTS.map((key) => key.replace(/^u?int/, (prefix) => (prefix === "uint" ? "UInt" : "Int"))), "Float32", "Float64", "Decimal(18, 4)"];
+  const specs = t as unknown as Record<string, { readonly text: string }>;
+  const spec = (text: string): unknown => (text.startsWith("Decimal") ? t.Decimal(18, 4) : specs[text]!);
+  const frame = tableRef("x", "divisors", Object.fromEntries(types.map((text, i) => [`c${i}`, spec(text)])) as never) as unknown as { c: Record<string, Record<string, (other: unknown) => unknown>> };
+  const outcomes: string[] = [];
+  types.forEach((dividend, i) => {
+    if (!/Int/.test(dividend)) return;
+    types.forEach((divisor, j) => {
+      for (const op of ["floordiv", "mod"]) {
+        let outcome = "built";
+        try {
+          frame.c[`c${i}`]![op]!(frame.c[`c${j}`]);
+        } catch (error) {
+          outcome = error instanceof ChdfError ? error.code : String(error);
+        }
+        if (outcome !== (i === j ? "built" : "E-TYPE")) outcomes.push(`${op}(${dividend}, ${divisor}): ${outcome}`);
+      }
+    });
+    // A literal takes the dividend's type (S23), so it is a divisor of that type.
+    for (const op of ["floordiv", "mod"]) frame.c[`c${i}`]![op]!(3);
+  });
+  assert.deepEqual(outcomes, []);
 });
 
 test("§6.1: the cells where the server contradicts the contracts are the listed ones, and no others", () => {

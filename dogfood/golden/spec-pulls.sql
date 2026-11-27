@@ -1,0 +1,2 @@
+-- spec-pulls: How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?
+-- rung 1, written. Waits for: Compiling str.startsWith()

@@ -96,6 +96,32 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       j: lit(1, t.UInt8),
       k: param("k", t.String),
     })),
+  "windows with everything said": () =>
+    probe.assign((r) => ({
+      rows: r.x.mean().roll({ rows: 3, orderBy: ["ts", { by: "n", dir: "desc" }], by: ["s"], minPeriods: 2, support: "perLeaf" }),
+      time: r.x.cov(r.n).roll({ window: [90, "minute"], on: r.ts, closed: "both", minPeriods: 1 }),
+      bare: r.n.count().roll({ rows: 1 }),
+      change: r.n.pctChange(),
+    })),
+  "built-ins with every option": () =>
+    probe.select((r) => ({
+      a: r.s.str.slice(1),
+      k: r.s.bytes.slice(3, 0),
+      b: r.ts.dt.floor("1mo", { tz: "UTC" }),
+      c: r.ts.dt.floor([15, "minute"]),
+      d: r.ts.dt.hour({ tz: "Asia/Kolkata" }),
+      e: r.ts.minus("1y"),
+      f: r.d.plus("2w"),
+      g: r.d.dt.year(),
+      h: r.a.arr.map((item) => r.a.arr.map((inner) => inner.add(item)).arr.len()).arr.filter((count) => count.gt(r.n.widen())),
+      i: r.m.keys().arr.contains("k"),
+      j: r.a.arr.at(0),
+      l: r.ts.dt.month({ tz: "UTC" }),
+      m: r.ts.dt.day({ tz: "America/New_York" }),
+    })),
+  "a grid given by quantize": () => probe.filter((r) => r.ts.ge(ago("1h"))).cached("10m", { quantize: "30s" }),
+  "a grid that is the ttl, under buckets of a month": () => probe.cached("1h").resample("1mo", { on: "ts", tz: "UTC" }).agg(() => ({ rows: count() })),
+  "the last day, cached": () => probe.last("1d", { on: "ts" }).cached("15m"),
   "a list for a parameter": () => probe.filter((r) => [r.e.isIn(param("sides")), r.s.isIn(param.optional("names"))]),
   "names that are not identifiers": () => odd().assign((r) => ({ "2025": r["2024"].add(1) })).rename({ c: "see" } as never).nanToNull(),
 };

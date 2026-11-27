@@ -8,7 +8,8 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { test } from "node:test";
 import { ChdfError, t, tableRef } from "../src/index.ts";
 import { fixFor } from "../src/errors.ts";
-import { type ErrorsFile, type FixesFile, type ReductionsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, opaqueProblems, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
+import { BUILTINS } from "../src/expr.ts";
+import { type ErrorsFile, type FixesFile, type FunctionsFile, type ReductionsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, functionsProblems, functionsTable, opaqueProblems, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
@@ -164,6 +165,38 @@ test("§6.1: types.json cites the run on a server that covered every cell, and a
   const grown = structuredClone(generated) as { unary: Record<string, Record<string, string>> };
   grown.unary["sqrt"] = { float: "float" };
   assert.match(typesProblems({ ...grown, established: cited }, grown as typeof generated).join("\n"), /the run it cites covered 896 cells, and the contracts give 897/);
+});
+
+test("§5.1: functions.json is what the contracts generate, each built-in once, and the library's table of built-ins agrees with it (decisions/0037)", () => {
+  const generated = functionsTable(contracts, typesTable());
+  const functions = file<FunctionsFile>("functions.json");
+  assert.deepEqual(functionsProblems(functions, generated), []);
+  assert.deepEqual(Object.keys(functions.functions), Object.keys(BUILTINS), "the names of Builtin, in its order, are the library's");
+  // What a plan holds in `args` after the receiver, and in `options`, is what the builder's table says of each: the
+  // arguments in every signature, and the options of all of them together (a Date's parts take none of a time's zone).
+  for (const [name, rows] of Object.entries(functions.functions)) {
+    const { args, options } = BUILTINS[name as keyof typeof BUILTINS] as { args: readonly string[]; options: readonly string[] };
+    for (const row of rows) {
+      assert.deepEqual(args.map((token) => token.endsWith("?")), row.args.map((p) => p.optional === true), `${name} on ${row.receivers}: its arguments`);
+      for (const p of row.options) assert.ok(options.some((o) => o.replace("!", "") === p.name), `${name} on ${row.receivers}: the option ${p.name}`);
+      assert.deepEqual(options.filter((o) => o.endsWith("!")).map((o) => o.slice(0, -1)), row.options.filter((p) => !p.optional).map((p) => p.name), `${name} on ${row.receivers}: the options it always carries`);
+    }
+    assert.deepEqual(options.map((o) => o.replace("!", "")).sort(), [...new Set(rows.flatMap((row) => row.options.map((p) => p.name)))].sort(), `${name}: its options`);
+  }
+  // Spot checks against the rulings: one row per receiver where a Date and a time differ (6c, 6d).
+  const on = (name: string, receiver: string) => functions.functions[name]!.find((row) => row.receivers.includes(receiver));
+  assert.equal(on("plus", "date")!.result, "TDate", "a Date moved is a Date (row 6d)");
+  assert.equal(on("plus", "time")!.result, "TTime");
+  assert.deepEqual(on("dt.year", "date")!.options, [], "a Date's parts take no zone (row 6c)");
+  assert.deepEqual(on("dt.year", "time")!.options.map((p) => p.name), ["tz"]);
+  for (const part of ["dt.hour", "dt.minute", "dt.second"]) assert.deepEqual(functions.functions[part]!.map((row) => row.receivers), [["time"]], `${part}: a Date has no time of day`);
+  assert.equal(functions.functions["arr.at"]![0]!.nullable, "always");
+  // An edit either way is a disagreement, and a built-in the contracts do not declare among the accessors cannot be generated.
+  const edited = structuredClone(functions) as unknown as { functions: Record<string, { result: string }[]> };
+  edited.functions["str.len"]![0]!.result = "TInt<32, false>";
+  assert.match(functionsProblems(edited, generated).join("\n"), /functions\.json: str\.len is .*"TInt<32, false>".*, and the contracts give .*"TInt<64, false>"/);
+  assert.throws(() => functionsTable(contracts.replace('| "keys"', '| "keys"\n  | "str.reverse"'), typesTable()), /the built-in str\.reverse is offered by no type of the lattice/);
+  assert.throws(() => functionsTable(contracts.replace('  | "str.like"\n', ""), typesTable()), /str\.like is offered and is not in Builtin/);
 });
 
 test("§14: the xref gate fails when a data file and the table it mirrors disagree", () => {

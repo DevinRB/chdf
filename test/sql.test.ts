@@ -283,14 +283,16 @@ test("names: unknown, duplicate and reserved", () => {
 });
 
 test("what is specified and not built says so, and a terminal with no connection is E-OFFLINE", () => {
-  // A verb the contracts specify and nothing builds refuses where it is called.
-  assert.equal(code(() => trades.last("1h", { on: "ts" })), "E-CAPABILITY");
-  assert.equal(code(() => trades.c.price.sum().roll({ rows: 3 })), "E-CAPABILITY");
+  // A verb the contracts specify and nothing builds refuses where it is called: `last` waits for the event-time role without `on`.
+  assert.equal(code(() => (trades as unknown as { last(back: string): unknown }).last("1h")), "E-CAPABILITY");
+  assert.equal(code(() => trades.checkCausal()), "E-CAPABILITY");
   // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
   assert.equal(trades.join(trades, { on: "symbol", how: "semi" }).toIR().root.kind, "join");
   assert.equal(code(() => trades.join(trades, { on: "symbol", how: "semi" }).sql()), "E-CAPABILITY");
   assert.equal(code(() => trades.agg((r) => ({ s: r.price.std() })).sql()), "E-CAPABILITY");
-  assert.equal(code(() => trades.c.symbol.str), "E-CAPABILITY");
+  assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => trades.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => trades.last("1h", { on: "ts" }).sql()), "E-CAPABILITY");
   assert.equal(code(() => trades.head(5)), "E-OFFLINE");
   assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ x: r.qty.sum().add(r.qty as never) }))), "E-COMBO");
 });

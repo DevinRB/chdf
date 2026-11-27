@@ -1,2 +1,2 @@
 -- ci-week: How has CI behaved over the last seven days?
--- rung 1, written. Waits for: last()
+-- rung 1, written. Waits for: Compiling ago() and last()

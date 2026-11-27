@@ -128,6 +128,9 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
     frame.toIR();
     return frame;
   },
+  "Frame.last": () => probe.last("7d", { on: "ts" }),
+  // The grid is the smaller of the ttl and the step of the resample (spec §11.3): 1 minute.
+  "Frame.cached": () => probe.cached("1m").resample("5m", { on: "ts" }).agg(() => ({ rows: count() })),
 
   // ---- expressions ------------------------------------------------------------
   "CoreOps.eq": criterion((r) => r.n.eq(1)),
@@ -148,6 +151,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "NumericOps.mul": column((r) => r.n.mul(r.n)),
   "NumericOps.div": column((r) => r.n.div(2)),
   "NumericOps.floordiv": column((r) => r.n.floordiv(2)),
+  "NumericOps.mod": criterion((r) => r.n.mod(3).eq(0)),
   "NumericOps.pow": column((r) => r.n.pow(2)),
   "NumericOps.neg": column((r) => r.n.neg()),
   "NumericOps.abs": column((r) => r.x.abs()),
@@ -159,6 +163,37 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "BoolOps.not": criterion((r) => r.b.not()),
   "TimeAccessors.inRange": criterion((r) => r.ts.inRange("2026-01-01T00:00:00Z", ago("1h"))),
   "MapAccessors.at": column((r) => r.m.at("key")),
+  "MapAccessors.keys": column((r) => r.m.keys()),
+  "StringAccessors.str.len": column((r) => r.s.str.len()),
+  "StringAccessors.str.lower": column((r) => r.s.str.lower()),
+  "StringAccessors.str.upper": column((r) => r.s.str.upper()),
+  "StringAccessors.str.slice": column((r) => r.s.str.slice(2, 3)),
+  "StringAccessors.str.contains": criterion((r) => r.s.str.contains("ab")),
+  "StringAccessors.str.startsWith": criterion((r) => r.s.str.startsWith("a")),
+  "StringAccessors.str.endsWith": criterion((r) => r.s.str.endsWith("z")),
+  "StringAccessors.str.like": criterion((r) => r.s.str.like("a_%")),
+  "StringAccessors.bytes.len": column((r) => r.s.bytes.len()),
+  "StringAccessors.bytes.slice": column((r) => r.s.bytes.slice(1)),
+  "TimeAccessors.plus": column((r) => r.ts.plus("5ms")),
+  "TimeAccessors.minus": column((r) => r.ts.minus("1mo")),
+  "TimeAccessors.dt.floor": column((r) => r.ts.dt.floor("1d", { tz: "Europe/Paris" })),
+  "TimeAccessors.dt.year": column((r) => r.ts.dt.year({ tz: "Europe/Paris" })),
+  "TimeAccessors.dt.month": column((r) => r.ts.dt.month({ tz: "UTC" })),
+  "TimeAccessors.dt.day": column((r) => r.ts.dt.day()),
+  "TimeAccessors.dt.hour": column((r) => r.ts.dt.hour()),
+  "TimeAccessors.dt.minute": column((r) => r.ts.dt.minute()),
+  "TimeAccessors.dt.second": column((r) => r.ts.dt.second()),
+  // A Date's own (decisions/0037): no time of day, and no zone. Its `dt.floor` refuses by name for now.
+  "DateAccessors.plus": column((r) => r.d.plus("3d")),
+  "DateAccessors.minus": column((r) => r.d.minus("1mo")),
+  "DateAccessors.dt.year": column((r) => r.d.dt.year()),
+  "DateAccessors.dt.month": column((r) => r.d.dt.month()),
+  "DateAccessors.dt.day": column((r) => r.d.dt.day()),
+  "ArrayAccessors.arr.len": column((r) => r.a.arr.len()),
+  "ArrayAccessors.arr.at": column((r) => r.a.arr.at(-1)),
+  "ArrayAccessors.arr.contains": criterion((r) => r.a.arr.contains(3)),
+  "ArrayAccessors.arr.map": column((r) => r.a.arr.map((item) => item.mul(2))),
+  "ArrayAccessors.arr.filter": column((r) => r.a.arr.filter((item) => item.gt(1))),
 
   // ---- reductions -------------------------------------------------------------
   "CommonKernels.count": measure((r) => r.q.count()),
@@ -180,10 +215,12 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "NumericKernels.wavg": measure((r) => r.x.wavg(r.n)),
   "NumericKernels.ewm": measure((r) => r.x.ewm({ halflife: "1h", orderBy: "ts" })),
   "NumericKernels.diff": column((r) => r.n.diff(1, { orderBy: "ts" })),
+  "NumericKernels.pctChange": column((r) => r.x.pctChange(1, { orderBy: "ts" })),
   "BoolKernels.sum": measure((r) => r.b.sum()),
   "BoolKernels.mean": measure((r) => r.b.mean()),
   "AggOps.where": measure((r) => r.n.sum().where(r.b)),
   "AggOps.distinct": measure((r) => r.s.count().distinct()),
   "AggOps.cum": column((r) => r.n.sum().cum({ by: "s", orderBy: "ts" })),
+  "AggOps.roll": column((r) => r.n.sum().roll({ window: "1h", on: "ts", by: "s" })),
   "AggOps.over": column((r) => r.x.mean().over({ by: ["s", r.e], support: "perLeaf" })),
 };

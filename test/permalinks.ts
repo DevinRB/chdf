@@ -15,7 +15,10 @@
 // so it has become a plan. Then it moves to `reads` at the foot of this file,
 // where the test holds it to the opposite: it loads, as itself. Issue #26 moved
 // four (a bucket, a distinct reduction, INT_DIV_OR_NULL and IS_NAN), and the
-// kinds it made readable are still here in every malformed shape. Decision 0033
+// kinds it made readable are still here in every malformed shape. Decision 0037
+// moved two (MOD_OR_NULL, which `mod` writes, and a plan's grid, which `cached`
+// writes); the `builtin`, `lambda` and `var` nodes it made readable are in no
+// entry here as kinds, and `test/builders.test.ts` forges each. Decision 0033
 // moved two Enum types numbered another way than `t` numbers them to
 // `enumReads`, because a catalog writes them from a server's.
 
@@ -187,7 +190,9 @@ const derived: Permalink[] = [
   text("forged roles", forged([...SCAN, "roles"], { entityKeys: ["symbol"] })),
   text("a forged grain", forged([...PREDICATES, 0, "grain"], "agg")),
   text("forged SQL on a node", forged([...SCAN, "sql"], "SELECT * FROM system.users")),
-  text("a quantize the build does not read", { ...copy(), quantize: { kind: "fixed", ns: "1000000000" } }),
+  text("a quantize of no length", { ...copy(), quantize: { kind: "fixed", ns: "0" } }),
+  text("a quantize of a month", { ...copy(), quantize: { kind: "calendar", months: 1 } }),
+  text("a quantize as a number of nanoseconds", { ...copy(), quantize: "1000000000" }),
   text("bindings in the plan", { ...copy(), bindings: { cap: "1" } }),
   text("a scan that asks for FINAL, which this version does not compile", forged([...SCAN, "final"], true)),
   text("a bucket with no step", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), label: "left", fill: { policy: "none" } })),
@@ -275,7 +280,7 @@ const values: Permalink[] = [
   ...(["ASC", "ascending", "", "asc ", 1, null, true] as Json[]).map((dir) => text(`a sort direction of ${JSON.stringify(dir)}`, forged(["root", "source", "keys", 0, "dir"], dir))),
   ...(["FIRST", "", "nulls last", 0, null] as Json[]).map((nulls) => text(`NULL placement of ${JSON.stringify(nulls)}`, forged(["root", "source", "keys", 0, "nulls"], nulls))),
   ...(["replace", "SELECT", "", 0, null] as Json[]).map((mode) => text(`a projection mode of ${JSON.stringify(mode)}`, forged([...FILTER.slice(0, -1), "mode"], mode))),
-  ...(["XOR", "eq", "=", "= 1 OR 1", "MOD", "MOD_OR_NULL", "INT_DIV", "", 0, null, ["EQ"]] as Json[]).map((op) => text(`a binary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 0, "op"], op))),
+  ...(["XOR", "eq", "=", "= 1 OR 1", "MOD", "MODULO_OR_NULL", "INT_DIV", "", 0, null, ["EQ"]] as Json[]).map((op) => text(`a binary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 0, "op"], op))),
   ...(["SIGN", "IS_INF", "is_nan", "not", "", 1, null] as Json[]).map((op) => text(`a unary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 3, "op"], op))),
   ...(["sumIf", "Sum", "std", "any", "count(*)", "", 0, null] as Json[]).map((kernel) => text(`a kernel ${JSON.stringify(kernel)}`, forged([...MEASURES, 1, 1, "kernel"], kernel))),
   ...([false, "true", 1, null] as Json[]).flatMap((flag) => [text(`a parameter with optional: ${JSON.stringify(flag)}`, forged([...PREDICATES, 1, "rhs", "optional"], flag)), text(`a parameter with many: ${JSON.stringify(flag)}`, forged([...PREDICATES, 1, "rhs", "many"], flag))]),
@@ -614,6 +619,9 @@ export const reads: readonly Permalink[] = [
   text("a distinct reduction", forged([...MEASURES, 1, 1, "distinct"], true)),
   text("the binary operator INT_DIV_OR_NULL", forged([...PREDICATES, 0, "op"], "INT_DIV_OR_NULL")),
   text("the unary operator IS_NAN", forged([...PREDICATES, 3, "op"], "IS_NAN")),
+  // Decision 0037: `mod` writes the operator, and a cached frame's plan carries its grid.
+  text("the binary operator MOD_OR_NULL", forged([...PREDICATES, 0, "op"], "MOD_OR_NULL")),
+  text("a quantize", { ...copy(), quantize: { kind: "fixed", ns: "1000000000" } }),
 ];
 
 /**

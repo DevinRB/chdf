@@ -155,12 +155,14 @@ test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thr
 });
 
 test("L11 [fixture]: what left the malicious list because a builder now writes it loads as itself, and compiling it refuses by name", () => {
-  assert.equal(reads.length, 4);
+  assert.equal(reads.length, 6);
   for (const { what, plan } of reads) {
     const loaded = loadPlan(plan, SAFE);
     assert.equal(canonicalize(loaded), canonicalize(JSON.parse(plan as string)), what);
     assert.notEqual(canonicalize(loaded), canonicalize(honest), what);
-    assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
+    // A grid is beside the root, not in it (decision 0037): the honest plan's root, which compiles.
+    if (what === "a quantize") assert.equal(canonicalize(loaded.root as never), canonicalize(honest["root"] as never), what);
+    else assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
   }
 });
 

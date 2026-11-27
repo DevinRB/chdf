@@ -33,9 +33,10 @@ export const CLOSED_DAYS = 7;
 
 /**
  * The instant `days` before `now`. This is arithmetic on a value the caller
- * gave, in host code, because `param("now", t.DateTime("UTC")).minus("3d")` is
- * specified and not built. That is friction, and when `minus` is built this
- * function goes.
+ * gave, in host code, because `param("now", t.DateTime("UTC")).minus("3d")`
+ * builds and has no lowering yet (decision 0037): the questions that use this
+ * would drop from rung 3 to rung 1. That is friction, and when `minus` is
+ * lowered this function goes.
  */
 export const daysBefore = (now: string, days: number): string => new Date(Date.parse(now) - days * 86_400_000).toISOString().replace(/\.\d+Z$/, "Z");
 
@@ -192,7 +193,7 @@ export const questions: readonly Question[] = [
         .sortBy("due"),
   },
 
-  // ---- Specified, not built yet. The report says what each waits for. ------
+  // ---- Not compiled yet. The report says what each waits for. ------------------
   {
     id: "throughput",
     asks: "How many issues close each week?",
@@ -206,6 +207,36 @@ export const questions: readonly Question[] = [
     id: "ci-week",
     asks: "How has CI behaved over the last seven days?",
     frame: () => runs.last("7d", { on: "created_at" }).groupBy("conclusion").agg(() => ({ runs: count() })),
+  },
+  {
+    id: "ci-hours",
+    asks: "At which hour of the day, in UTC, do CI runs start, and how many of them fail?",
+    frame: () =>
+      runs
+        .assign((r) => ({ hour: r.created_at.dt.hour() }))
+        .groupBy("hour")
+        .agg((r) => ({ runs: count(), failed: count().where(r.conclusion.is.failure) }))
+        .sortBy("hour"),
+  },
+  {
+    id: "ci-trend",
+    asks: "How does each workflow's run time move: the mean of the week up to each run, and the change from the run before it?",
+    frame: () =>
+      runs
+        .assign((r) => ({
+          week_mean_s: r.duration_s.mean().roll({ window: "7d", on: "created_at", by: "workflow" }),
+          change: r.duration_s.pctChange(1, { by: "workflow", orderBy: ["created_at", "id"] }),
+        }))
+        .select("id", "workflow", "created_at", "duration_s", "week_mean_s", "change")
+        .sortBy("workflow", "created_at", "id"),
+  },
+  {
+    id: "spec-pulls",
+    asks: "How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?",
+    frame: () =>
+      pulls
+        .filter((r) => [r.state.is.merged, r.title.str.startsWith("spec:")])
+        .agg((r) => ({ merged: count(), median_hours: r.hours_open.median() })),
   },
   {
     id: "slow-days",

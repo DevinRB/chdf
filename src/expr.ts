@@ -2,11 +2,11 @@
 // lives at ("row" or "agg") and what is known of its type. Its public type is
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
-import type { FixedDuration } from "../spec/contracts.ts";
+import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { ident, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
-import { canonical, fixedDuration, type Canonical } from "./value.ts";
+import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
+import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
 
@@ -18,12 +18,48 @@ export type Grain = "row" | "agg";
 // directions for the node kinds as well.
 
 export const UNARY = ["NOT", "IS_NULL", "NEG", "ABS", "IS_NAN", "NAN_TO_NULL"] as const;
-export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "POW", "EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
+export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "MOD_OR_NULL", "POW", "EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
 /** Each kernel: how many arguments it takes, then the options it may carry. `!` marks an option it always carries. */
 export const KERNELS = {
   count: "1", sum: "1 minCount", mean: "1", min: "1", max: "1", nunique: "1 approx", quantile: "1 p! approx",
   std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", ewm: "1 halflife! orderBy",
 } as const;
+
+/** What a built-in holds in `args` after its receiver, and the options it may carry. */
+export interface BuiltinShape {
+  /**
+   * One entry each, in order, `?` marking one that may be left out: `Int64` or `String`, a literal of that type; `lit`, a
+   * literal whose type is the receiver's element type, checked at plan compile; `fn`, a lambda of one variable.
+   */
+  readonly args: readonly string[];
+  /** `!` marks one it always carries. */
+  readonly options: readonly string[];
+}
+const shapeOf = (args: string, options = ""): BuiltinShape => Object.freeze({ args: Object.freeze(args ? args.split(" ") : []), options: Object.freeze(options ? options.split(" ") : []) });
+
+/**
+ * Each built-in (contracts: `Builtin`, spec §5.1), as the builder writes it and `loadPlan` reads it. `arr.map` and
+ * `arr.filter` hold a lambda as their second entry of `args`, and no other built-in holds one.
+ */
+export const BUILTINS = {
+  "str.len": shapeOf(""), "str.lower": shapeOf(""), "str.upper": shapeOf(""), "str.slice": shapeOf("Int64 Int64?"),
+  "str.contains": shapeOf("String"), "str.startsWith": shapeOf("String"), "str.endsWith": shapeOf("String"), "str.like": shapeOf("String"),
+  "bytes.len": shapeOf(""), "bytes.slice": shapeOf("Int64 Int64?"),
+  "dt.floor": shapeOf("", "every! tz"), "dt.year": shapeOf("", "tz"), "dt.month": shapeOf("", "tz"), "dt.day": shapeOf("", "tz"), "dt.hour": shapeOf("", "tz"), "dt.minute": shapeOf(""), "dt.second": shapeOf(""),
+  "arr.len": shapeOf(""), "arr.at": shapeOf("Int64"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"),
+  keys: shapeOf(""), plus: shapeOf("", "length!"), minus: shapeOf("", "length!"),
+} as const satisfies Record<string, BuiltinShape>;
+
+/** The literal a built-in holds as its argument `index` (from 1), of the type its shape fixes, or of `element`'s for `lit`. */
+export function argument(name: keyof typeof BUILTINS, index: number, value: unknown, element: RType = ANY): Node {
+  if (value instanceof Ex) return fail("E-TYPE", `${name} takes a value here, not an expression.`, { suggestion: "Pass a JavaScript value; the plan holds it as a literal (spec §5.1)." });
+  const token = BUILTINS[name].args[index - 1]!.replace("?", "");
+  return lit(value, token === "lit" ? element : t[token as "Int64" | "String"].rt);
+}
+/** The built-ins that take a function of the element. */
+export const LAMBDAS: readonly string[] = ["arr.map", "arr.filter"];
+/** The name of the variable a lambda binds at `level`: how many lambda variables are already in scope there (spec §3.1 rule 5). */
+export const variable = (level: number): string => `v${level}`;
 
 // The closed sets of words a plan may hold. A builder chooses from one, and `loadPlan` reads against the same one.
 export const DIRS = ["asc", "desc"] as const;
@@ -42,6 +78,7 @@ export const FLAGS = [true, false] as const;
 export type UnaryOp = (typeof UNARY)[number];
 export type BinOp = (typeof BINARY)[number];
 export type Kernel = keyof typeof KERNELS;
+export type Builtin = keyof typeof BUILTINS;
 export type Support = "joint" | "perLeaf";
 
 export interface SortKey {
@@ -49,6 +86,12 @@ export interface SortKey {
   readonly dir: "asc" | "desc";
   /** Always explicit (S2). */
   readonly nulls: "first" | "last";
+}
+
+export interface BuiltinOptions {
+  readonly every?: Duration;
+  readonly tz?: string;
+  readonly length?: Duration;
 }
 
 export interface Options {
@@ -60,8 +103,17 @@ export interface Options {
   readonly orderBy?: readonly SortKey[];
 }
 
-/** `cum` and `over`. `roll` is specified and not built: see `LATER` below. */
+/** `roll`, `cum` and `over`. */
 export type Scope =
+  | {
+      readonly kind: "roll";
+      readonly by: readonly Node[];
+      readonly frame:
+        | { readonly kind: "time"; readonly on: Node; readonly length: FixedDuration; readonly closed: "right" | "both" }
+        | { readonly kind: "rows"; readonly orderBy: readonly SortKey[]; readonly n: number };
+      readonly minPeriods: number;
+      readonly support: Support;
+    }
   | { readonly kind: "cum"; readonly by: readonly Node[]; readonly orderBy: readonly SortKey[]; readonly support: Support }
   | { readonly kind: "over"; readonly by: readonly Node[]; readonly support: Support };
 
@@ -78,6 +130,9 @@ export type Node =
   | { readonly kind: "case"; readonly branches: readonly (readonly [when: Node, then: Node])[]; readonly otherwise: Node | null }
   | { readonly kind: "in"; readonly arg: Node; readonly values: readonly Node[] }
   | { readonly kind: "at"; readonly base: Node; readonly key: Node }
+  | { readonly kind: "builtin"; readonly name: Builtin; readonly args: readonly Node[]; readonly options: BuiltinOptions }
+  | { readonly kind: "lambda"; readonly params: readonly string[]; readonly body: Node }
+  | { readonly kind: "var"; readonly name: string }
   | { readonly kind: "agg"; readonly kernel: Kernel; readonly args: readonly Node[]; readonly options: Options; readonly where: Node | null; readonly distinct: boolean }
   | { readonly kind: "window"; readonly body: Node; readonly scope: Scope }
   | { readonly kind: "shift"; readonly arg: Node; readonly n: number; readonly by: readonly Node[]; readonly orderBy: readonly SortKey[] };
@@ -110,6 +165,24 @@ export function natural(value: unknown, what: string, min = 0): number {
   return Number.isSafeInteger(value) && (value as number) >= min ? (value as number) : fail("E-TYPE", `${what} is a whole number of at least ${min}, not ${String(value)}.`);
 }
 
+/**
+ * A member that takes at most `most` arguments: one more is refused, never dropped, as an option a member does not
+ * know is (`given`). What `collate` was, before it refused by name, is what this keeps from happening again.
+ */
+export function takes<A extends unknown[], R>(what: string, most: number, fn: (...args: A) => R): (...args: A) => R {
+  return (...args: A): R => (args.length > most ? fail("E-TYPE", `${what} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}, and was given ${args.length}.`) : fn(...args));
+}
+
+/** The options record a member takes, each key one it knows, or `E-TYPE`. Undefined is no options. */
+export function given(options: unknown, what: string, ...known: readonly string[]): Record<string, unknown> {
+  if (options === undefined) return {};
+  if (options === null || typeof options !== "object" || Array.isArray(options) || options instanceof Ex) return fail("E-TYPE", `${what} takes a record of options.`);
+  for (const key of Object.keys(options)) {
+    if (!known.includes(key)) fail("E-TYPE", `${what} takes no option ${JSON.stringify(key)}${known.length ? `: it takes ${known.join(", ")}` : ""}.`);
+  }
+  return options as Record<string, unknown>;
+}
+
 /** One thing, or a list of them. */
 export const list = (value: unknown): readonly unknown[] => (value === undefined ? [] : Array.isArray(value) ? value : [value]);
 
@@ -123,6 +196,20 @@ export function row(value: unknown, what: string): Ex {
   if (!(value instanceof Ex)) return fail("E-TYPE", `${what} must be an expression.`);
   if (value.grain !== "row") fail("E-COMBO", `${what} is a reduction; in a row expression a reduction needs a scope.`);
   return value;
+}
+
+/**
+ * The one time column a window runs over (contracts: `RollOptions.on`). A column of the frame, by name or as itself: by
+ * name its type is known where the plan compiles, and pass 1 holds it there. A column that is not a time is `E-TYPE`,
+ * an expression that is not a column too, and a `Date` refuses by name, as `last`, `resample` and `dt.floor` on one do.
+ */
+function timeColumn(on: unknown): Node {
+  if (typeof on === "string") return freeze({ kind: "col", name: ident(on) });
+  const column = row(on, "The column of a window");
+  if (column.node.kind !== "col") fail("E-TYPE", "A window runs over one time column, not an expression.");
+  if (column.rt.kind === "date") notYet("roll() over a Date column");
+  if (column.rt.kind !== "time" && column.rt.kind !== "any") fail("E-TYPE", `A window runs over a time column, not ${column.rt.text || column.rt.kind}.`);
+  return column.node;
 }
 
 /** A column by name, or a row expression (contracts: `ColumnRef`). A name is resolved where the plan compiles (`E-NAME`). */
@@ -222,6 +309,224 @@ export function sumType(a: RType): RType {
   return a.kind === "decimal" ? t.Decimal((a.bits ?? 38) > 38 ? 76 : 38, a.scale ?? 0).rt : FLOAT;
 }
 
+/** A step of this length or more is a calendar step, and needs a time zone (S15). */
+const DAY = 86_400_000_000_000n;
+
+/** The zone a time type names, or undefined. */
+export const zoneOf = (rt: RType): string | undefined => /'([^']*)'\)$/.exec(rt.text)?.[1];
+
+/** An array of `item`: `Array(T)`, or `Array(Nullable(T))`. Of unknown type when its item is: an element type with no text, such as a relative time's, is an unknown one. */
+const arrayOf = (item: RType): RType =>
+  freeze({ kind: "array", nullable: false, text: item.kind === "any" || !item.text ? "" : `Array(${item.nullable ? `Nullable(${item.text})` : item.text})`, item: item.text ? item : ANY });
+
+/** The start and the length of a slice: positions count from 1, and a length is 0 or more (spec §5.1). Each is an `Int64` literal. */
+function slice(name: "str.slice" | "bytes.slice", start: unknown, length: unknown): Node[] {
+  const at = argument(name, 1, start);
+  if (BigInt(canonicalOf(at)) < 1n) fail("E-TYPE", `A slice starts at 1 or later: positions count from 1, as arr.at does, not ${String(start)}.`);
+  if (length === undefined) return [at];
+  const n = argument(name, 2, length);
+  if (BigInt(canonicalOf(n)) < 0n) fail("E-TYPE", `A slice is 0 or more long, not ${String(length)}.`);
+  return [at, n];
+}
+const canonicalOf = (node: Node): string => (node as { value: string }).value;
+
+/** The variable of each lambda being built, innermost last. Pushed and popped within one call of `arr.map` or `arr.filter`. */
+const ACTIVE: Node[] = [];
+/** The variables each lambda the builder made binds, by identity. Its names are given where it stands in a plan. */
+const BINDS = new WeakMap<object, readonly Node[]>();
+/** The nodes the builder made that hold a lambda or a variable somewhere inside them, and those that hold none. */
+const SCOPED = new WeakSet<object>();
+const CLOSED = new WeakSet<object>();
+
+/**
+ * Whether a value holds a lambda or a variable. A node the builder made is known; anything else is looked into, by a
+ * loop over an explicit stack, so depth costs no stack (L13).
+ */
+function holds(value: unknown): boolean {
+  const todo: unknown[] = [value];
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object" || CLOSED.has(part)) continue;
+    if (SCOPED.has(part)) return true;
+    const kind = (part as { kind?: unknown }).kind;
+    if (kind === "var" || kind === "lambda") return true;
+    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+  return false;
+}
+
+/** What `unbound` meets on its stack once a lambda's body is done: the variables to take out of scope again. */
+class Leave {
+  readonly vars: readonly object[];
+  constructor(vars: readonly object[]) {
+    this.vars = vars;
+  }
+}
+
+/** The variables in `value` that no lambda inside it binds, by identity. A loop over an explicit stack. */
+function unbound(value: unknown): Set<Node> {
+  const bound = new Set<object>();
+  const found = new Set<Node>();
+  const todo: unknown[] = [value];
+  while (todo.length) {
+    const part = todo.pop();
+    if (part instanceof Leave) {
+      for (const v of part.vars) bound.delete(v);
+      continue;
+    }
+    if (part === null || typeof part !== "object" || CLOSED.has(part)) continue;
+    const node = part as { kind?: unknown; body?: unknown };
+    if (node.kind === "var") {
+      if (!bound.has(part)) found.add(part as Node);
+    } else if (node.kind === "lambda") {
+      const vars = (BINDS.get(part) ?? []).filter((v) => !bound.has(v));
+      for (const v of vars) bound.add(v);
+      todo.push(new Leave(vars), node.body);
+    } else for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+  return found;
+}
+
+/** A kind of node that ranges over the rows of a frame: a reduction, a scope over one, a shift (S21). */
+export const OVER_ROWS: readonly string[] = ["agg", "aggCall", "window", "shift"];
+
+/** Whether a value holds a node that ranges over rows, anywhere inside it. A loop over an explicit stack. */
+function overRows(value: unknown): boolean {
+  const todo: unknown[] = [value];
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object") continue;
+    if (OVER_ROWS.includes((part as { kind?: unknown }).kind as string)) return true;
+    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+  return false;
+}
+
+const outside = "a variable of a function handed to arr.map or arr.filter, outside that function";
+
+/**
+ * An expression as a verb puts it into a plan: each lambda's variables named by where the lambda stands, `v` and the
+ * number of lambda variables already in scope there (spec §3.1 rule 5), whenever and wherever it was built. A variable no
+ * lambda in it binds is `E-TYPE`: a plan never holds one, and never binds it to another lambda's variable of the same name.
+ */
+export function closed(node: Node, what: string): Node {
+  return SCOPED.has(node) ? (rename(node, 0, new Map(), what) as Node) : node;
+}
+
+/**
+ * `closed`, below a level, with each variable in scope mapped to the node that stands for it in the plan. A renamed
+ * lambda binds the variable nodes its body holds, one node a variable shared by every use, and what this makes is
+ * known to hold a lambda: so the result read back and closed again is the same node.
+ */
+function rename(root: unknown, level: number, names: ReadonlyMap<object, Node>, what: string): unknown {
+  // A loop over an explicit stack, so depth costs no stack (L13). A frame is a node whose parts are being renamed; each
+  // part is entered in turn, and the frame is finished, its node made again only if a part changed, once all are done.
+  interface Frame {
+    readonly value: object;
+    readonly level: number;
+    readonly names: ReadonlyMap<object, Node>;
+    readonly parts: readonly unknown[];
+    readonly out: unknown[];
+    i: number;
+    readonly set: (made: unknown) => void;
+    /** For a lambda: the variables it bound when it was built, and the nodes that stand for them in the plan. */
+    readonly vars?: readonly Node[];
+    readonly bound?: readonly Node[];
+  }
+  let result: unknown;
+  const stack: Frame[] = [];
+  const enter = (value: unknown, at: number, scope: ReadonlyMap<object, Node>, set: (made: unknown) => void): void => {
+    if (value === null || typeof value !== "object" || CLOSED.has(value)) return set(value);
+    const node = value as Record<string, unknown>;
+    if (node["kind"] === "var") return set(scope.get(value) ?? fail("E-TYPE", `${what} holds ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." }));
+    if (node["kind"] === "lambda") {
+      const vars = BINDS.get(value) ?? [];
+      const inner = new Map(scope);
+      const bound = vars.map((v, i) => {
+        const name = variable(at + i);
+        const named: Node = (v as { name: string }).name === name ? v : freeze({ kind: "var", name });
+        SCOPED.add(named);
+        inner.set(v, named);
+        return named;
+      });
+      stack.push({ value, level: at + vars.length, names: inner, parts: [node["body"]], out: [], i: 0, set, vars, bound });
+      return;
+    }
+    stack.push({ value, level: at, names: scope, parts: Array.isArray(value) ? value : Object.values(value), out: [], i: 0, set });
+  };
+  enter(root, level, names, (made) => (result = made));
+  while (stack.length) {
+    const top = stack[stack.length - 1]!;
+    if (top.i < top.parts.length) {
+      const index = top.i++;
+      enter(top.parts[index], top.level, top.names, (made) => (top.out[index] = made));
+      continue;
+    }
+    stack.pop();
+    const changed = top.out.some((made, i) => made !== top.parts[i]);
+    if (top.vars) {
+      const body = top.out[0];
+      if (!changed && top.bound!.every((v, i) => v === top.vars![i])) {
+        top.set(top.value);
+        continue;
+      }
+      const made = freeze({ kind: "lambda", params: freeze(top.bound!.map((v) => (v as { name: string }).name)), body });
+      BINDS.set(made, top.bound!);
+      SCOPED.add(made);
+      top.set(made);
+      continue;
+    }
+    if (!changed) {
+      top.set(top.value);
+      continue;
+    }
+    let made: object;
+    if (Array.isArray(top.value)) made = freeze([...top.out]);
+    else {
+      const copy: Record<string, unknown> = {};
+      Object.keys(top.value).forEach((key, i) => (copy[key] = top.out[i]));
+      made = freeze(copy);
+    }
+    SCOPED.add(made);
+    top.set(made);
+  }
+  return result;
+}
+
+/**
+ * Where a lambda or a variable stands where it cannot, in `root`, with `level` lambda variables in scope: undefined when
+ * nowhere. A lambda stands only as the function of `arr.map` or `arr.filter` and binds the variables named by its level
+ * (spec §3.1 rule 5), and a variable is one in scope. A loop over an explicit stack, so a deep plan costs no stack.
+ * `loadPlan` asks it of a whole plan that holds a lambda or a variable.
+ */
+export function misplaced(root: unknown, level = 0): string | undefined {
+  const todo: unknown[] = [root, level, false];
+  while (todo.length) {
+    const fn = todo.pop() as boolean;
+    const at = todo.pop() as number;
+    const value = todo.pop() as Record<string, unknown> | null;
+    if (value === null || typeof value !== "object") continue;
+    if (value["kind"] === "lambda") {
+      const params = value["params"] as readonly string[];
+      if (!fn) return "a lambda outside arr.map and arr.filter";
+      if (params.some((param, i) => param !== variable(at + i))) return `a lambda whose variables are not named by their level, from ${variable(at)}`;
+      todo.push(value["body"], at + params.length, false);
+      continue;
+    }
+    if (value["kind"] === "var") {
+      const index = /^v(0|[1-9]\d{0,8})$/.exec(value["name"] as string)?.[1];
+      if (index === undefined || Number(index) >= at) return "a variable outside the lambda that binds it";
+      continue;
+    }
+    if (at > level && OVER_ROWS.includes(value["kind"] as string)) return "a reduction, a scope or a shift inside the function of arr.map or arr.filter";
+    // The function of `arr.map` and `arr.filter` is the second of its `args`, and the one place a lambda stands.
+    const takes = value["kind"] === "builtin" && LAMBDAS.includes(value["name"] as string);
+    const entries = takes ? (value["args"] as unknown[]) : Array.isArray(value) ? value : Object.values(value);
+    for (let i = entries.length; i-- > 0; ) todo.push(entries[i], at, takes && i === 1);
+  }
+  return undefined;
+}
+
 export class Ex {
   readonly node: Node;
   readonly grain: Grain;
@@ -246,6 +551,7 @@ export class Ex {
       Object.defineProperty(this, "is", { value: freeze(is), enumerable: true });
       Object.defineProperty(this, "values", { value: freeze(values), enumerable: true });
     }
+    (holds(node) ? SCOPED : CLOSED).add(node);
     Object.freeze(this);
   }
 
@@ -328,10 +634,18 @@ export class Ex {
     const rhs = typeof exponent === "number" ? new Ex(lit(exponent, FLOAT), this.grain, FLOAT, false) : this.#operand(exponent);
     return this.#derive(freeze({ kind: "bin", op: "POW", lhs: this.node, rhs: rhs.node }), powerType(this.rt, rhs.rt));
   }
-  /** NULL on a zero divisor (S14). The dividend's type, as the contracts say (`FloorQuotient`). */
-  floordiv(other: unknown): Ex {
-    const rhs = this.#operand(other);
-    return this.#derive(freeze({ kind: "bin", op: "INT_DIV_OR_NULL", lhs: this.node, rhs: rhs.node }), numbers("floordiv", this.rt, rhs.rt) ? nullable(this.rt) : ANY);
+  /**
+   * The largest whole number not above the quotient. NULL on a zero divisor, and where the quotient leaves the type
+   * (S14). The dividend's type, and an integer takes a divisor of its own type (decisions/0037).
+   */
+  floordiv(other: unknown, ...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `floordiv takes one divisor, and was given ${1 + more.length} arguments.`);
+    return this.#division("INT_DIV_OR_NULL", "floordiv", other);
+  }
+  /** What `floordiv` leaves: `a − b · floordiv(a, b)`, with the sign of the divisor. The dividend's type (S14). */
+  mod(other: unknown, ...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `mod takes one divisor, and was given ${1 + more.length} arguments.`);
+    return this.#division("MOD_OR_NULL", "mod", other);
   }
   neg(): Ex { return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt)); }
   abs(): Ex { return this.#derive(freeze({ kind: "unary", op: "ABS", arg: this.node }), absoluteType(this.rt)); }
@@ -350,8 +664,102 @@ export class Ex {
   at(key: unknown): Ex {
     const { key: keyType, item } = this.rt;
     if (!keyType || !item) return fail("E-TYPE", `at needs a Map, not ${name(this.rt)}.`);
+    if (key instanceof Ex) fail("E-TYPE", "at takes a key, a value, and not an expression.", { suggestion: "Pass a JavaScript value of the map's key type." });
     return this.#derive(freeze({ kind: "at", base: this.node, key: lit(key, keyType) }), nullable(item));
   }
+
+  // ---- built-ins: one node each, named by chdf's name (spec §5.1) --------------
+  /** UTF-8 aware (S19): by character. */
+  get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
+    const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, argument(name, 1, value));
+    return freeze({
+      len: takes("str.len", 0, () => of("str.len", UINT64)),
+      lower: takes("str.lower", 0, () => of("str.lower", t.String.rt)),
+      upper: takes("str.upper", 0, () => of("str.upper", t.String.rt)),
+      slice: takes("str.slice", 2, (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice("str.slice", start, length))),
+      contains: takes("str.contains", 1, (needle: unknown) => text("str.contains", needle)),
+      startsWith: takes("str.startsWith", 1, (prefix: unknown) => text("str.startsWith", prefix)),
+      endsWith: takes("str.endsWith", 1, (suffix: unknown) => text("str.endsWith", suffix)),
+      like: takes("str.like", 1, (pattern: unknown) => text("str.like", pattern)),
+    });
+  }
+
+  /** Byte-wise. A slice can cut a character. */
+  get bytes(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    return freeze({
+      len: takes("bytes.len", 0, () => this.#builtin("bytes.len", "string", "a string", UINT64)),
+      slice: takes("bytes.slice", 2, (start: unknown, length?: unknown) => this.#builtin("bytes.slice", "string", "a string", t.String.rt, slice("bytes.slice", start, length))),
+    });
+  }
+
+  /**
+   * The parts of a time, read in a zone, and the start of its bucket (S15). On a `Date`, `year`, `month` and `day`
+   * read the calendar date and take no zone; a date has no time of day; and `floor` waits for the instant a date
+   * begins at, as `resample` on a `Date` does.
+   */
+  get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned ? 1 : 0, (options?: unknown): Ex => {
+      if (this.rt.kind === "date") {
+        if (!zoned || name === "dt.hour") fail("E-TYPE", `${name} of a Date: a date has no time of day.`);
+        if (options !== null && typeof options === "object" && "tz" in options) fail("E-TYPE", `${name} of a Date reads the calendar date, and takes no time zone.`);
+        // What a Date's part takes is nothing: the message names that, and not the zone a time's part takes.
+        given(options, `${name} of a Date`);
+        return this.#builtin(name, "time", "a date or a time", rt);
+      }
+      const { tz } = given(options, name, ...(zoned ? ["tz"] : []));
+      if (zoned && tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
+        fail("E-TYPE", `${name} needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+      }
+      return this.#builtin(name, "time", "a date or a time", rt, [], tz !== undefined ? { tz: tzName(tz) } : {});
+    });
+    return freeze({
+      floor: takes("dt.floor", 2, (every: unknown, options?: unknown): Ex => {
+        if (this.rt.kind === "date") notYet("dt.floor() on a Date");
+        const step = duration(every);
+        const { tz } = given(options, "dt.floor", "tz");
+        if (tz === undefined && this.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && zoneOf(this.rt) === undefined) {
+          fail("E-TYPE", `A step of a day or more needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+        }
+        return this.#builtin("dt.floor", "time", "a time", nullable(this.rt, this.rt.nullable), [], { every: step, ...(tz === undefined ? {} : { tz: tzName(tz) }) });
+      }),
+      year: part("dt.year", t.UInt16.rt, true),
+      month: part("dt.month", t.UInt8.rt, true),
+      day: part("dt.day", t.UInt8.rt, true),
+      hour: part("dt.hour", t.UInt8.rt, true),
+      minute: part("dt.minute", t.UInt8.rt, false),
+      second: part("dt.second", t.UInt8.rt, false),
+    });
+  }
+
+  /** The array functions. A position counts from 1, and from the end below 0. */
+  get arr(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    const item = this.rt.item ?? ANY;
+    return freeze({
+      len: takes("arr.len", 0, () => this.#builtin("arr.len", "array", "an array", UINT64)),
+      at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [argument("arr.at", 1, index)])),
+      contains: takes("arr.contains", 1, (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [argument("arr.contains", 1, value, item)])),
+      map: takes("arr.map", 1, (fn: unknown) => {
+        const { lambda, body } = this.#lambda("arr.map", fn);
+        return this.#builtin("arr.map", "array", "an array", arrayOf(body.rt), [lambda]);
+      }),
+      filter: takes("arr.filter", 1, (fn: unknown) => {
+        const { lambda, body } = this.#lambda("arr.filter", fn);
+        if (!isBool(body.rt)) fail("E-TYPE", `arr.filter takes a function that returns a boolean, not ${name(body.rt)}.`);
+        return this.#builtin("arr.filter", "array", "an array", this.rt, [lambda]);
+      }),
+    });
+  }
+
+  /** The keys of a map, in its order. */
+  keys(...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `keys takes no argument, and was given ${more.length}.`);
+    return this.#builtin("keys", "map", "a Map", arrayOf(nullable(this.rt.key ?? ANY, false)));
+  }
+
+  /** A time moved by a length: a fixed length, or a calendar length counted in the column's zone (S15). */
+  plus(length: unknown, ...more: unknown[]): Ex { return this.#moved("plus", length, more); }
+  minus(length: unknown, ...more: unknown[]): Ex { return this.#moved("minus", length, more); }
 
   // ---- reductions: offered on row expressions --------------------------------
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
@@ -376,6 +784,18 @@ export class Ex {
   }
   /** This row less the one `n` rows earlier. */
   diff(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex { return this.sub(this.shift(n, options)); }
+  /**
+   * `(x − prev) / prev`, where `prev` is the value `n` rows earlier, as a `Float64`. The difference is exact where
+   * `x − prev` is, so the quotient rounds once. A decimal quotient would be a decimal (S13), so for a decimal each
+   * side of the division is a `Float64` first.
+   */
+  pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }, ...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `pctChange takes at most 2 arguments, and was given ${2 + more.length}.`);
+    if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange needs a number, not ${name(this.rt)}.`);
+    const prev = this.shift(n, given(options, "pctChange", "by", "orderBy"));
+    const change = this.sub(prev);
+    return this.rt.kind === "decimal" ? change.cast(t.Float64).div(prev.cast(t.Float64)) : change.div(prev);
+  }
   /** NULL for no rows (S4). */
   mean(): Ex {
     if (this.rt.kind === "decimal") notYet("mean of a Decimal (S13)");
@@ -423,6 +843,25 @@ export class Ex {
   }
 
   // ---- scopes: a reduction, or a composite of them, becomes a row expression (S21) ----
+  /**
+   * A sliding window, over elapsed time on one column or over a count of rows. `minPeriods` is 0 unless given, and
+   * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
+   */
+  roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }, ...more: unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `roll takes one record of options, and was given ${1 + more.length} arguments.`);
+    const all = given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
+    const timed = all["window"] !== undefined;
+    if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
+    // What one form takes and the other does not is refused, never dropped: `closed` with rows, `orderBy` with a window.
+    given(all, timed ? "roll over a window of time" : "roll over rows", ...(timed ? ["window", "on", "closed"] : ["rows", "orderBy"]), "by", "minPeriods", "support");
+    // A time window's default column is the event-time role, which only roles can give (spec §8.4).
+    if (timed && all["on"] === undefined) notYet("roll() over time without on");
+    const frame = timed
+      ? freeze({ kind: "time" as const, on: timeColumn(all["on"]), length: fixedDuration(all["window"]), closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both") })
+      : freeze({ kind: "rows" as const, orderBy: order(all["orderBy"]), n: natural(all["rows"], "A window of rows", 1) });
+    const scope = { kind: "roll" as const, by: keys(all["by"]), frame, minPeriods: natural(all["minPeriods"] ?? 0, "minPeriods"), support: support(all) };
+    return this.#scope(scope, nullable(this.rt));
+  }
   cum(options?: { by?: unknown; orderBy?: unknown; support?: unknown }): Ex {
     return this.#scope({ kind: "cum", by: keys(options?.by), orderBy: order(options?.orderBy), support: support(options) });
   }
@@ -505,9 +944,67 @@ export class Ex {
     return freeze({ kind: "unary", op, arg: this.node });
   }
 
-  #scope(scope: Scope): Ex {
+  #scope(scope: Scope, rt: RType = this.rt): Ex {
     if (this.grain !== "agg") fail("E-COMBO", `${scope.kind} applies to a reduction: there is nothing here to give a scope.`);
-    return this.#derive(freeze({ kind: "window", body: this.node, scope: freeze(scope) }), this.rt, "row");
+    return this.#derive(freeze({ kind: "window", body: this.node, scope: freeze(scope) }), rt, "row");
+  }
+
+  /** `floordiv` and `mod`. Beside an integer dividend the divisor is a literal of its type or an expression of that type (S14, S23). */
+  #division(op: "INT_DIV_OR_NULL" | "MOD_OR_NULL", what: string, other: unknown): Ex {
+    const rhs = this.#operand(other);
+    const known = numbers(what, this.rt, rhs.rt);
+    if (known && this.rt.kind === "int" && rhs.rt.text !== this.rt.text) {
+      fail("E-TYPE", `${what} of ${name(this.rt)} takes a divisor of that type, not ${name(rhs.rt)} (S14).`, { suggestion: "Convert one side with cast() or widen() first." });
+    }
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), known ? nullable(this.rt) : ANY);
+  }
+
+  /** A built-in on this expression: the receiver first in `args`, then what was given (spec §5.1). */
+  #builtin(name: Builtin, kind: "string" | "time" | "array" | "map", what: string, rt: RType, args: readonly Node[] = [], options: BuiltinOptions = {}): Ex {
+    if (this.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
+    if (this.rt.kind !== kind && this.rt.kind !== "any" && !(kind === "time" && this.rt.kind === "date")) fail("E-TYPE", `${name} needs ${what}, not ${this.rt.text || this.rt.kind}.`);
+    return this.#derive(freeze({ kind: "builtin", name, args: freeze([this.node, ...args]), options: freeze(options) }), nullable(rt, rt.nullable || this.rt.nullable));
+  }
+
+  /**
+   * The function a user handed `arr.map` or `arr.filter`, called once on a variable that stands for the element. The
+   * variable is held by identity, and named where the lambda stands once a verb puts it into a plan (`closed`). What
+   * the function returns may hold its own variable, those of the functions it is called inside, and what lambdas
+   * inside it bind; any other is a variable used outside the function that binds it, `E-TYPE`.
+   */
+  #lambda(what: string, fn: unknown): { lambda: Node; body: Ex } {
+    if (typeof fn !== "function") fail("E-TYPE", `${what} takes a function of the element.`);
+    if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `${what} needs an array, not ${this.rt.text || this.rt.kind}.`);
+    const v: Node = freeze({ kind: "var", name: variable(ACTIVE.length) });
+    ACTIVE.push(v);
+    try {
+      const body = row((fn as (item: Ex) => unknown)(new Ex(v, "row", this.rt.item ?? ANY)), `What the function of ${what} returns`);
+      for (const free of unbound(body.node)) if (!ACTIVE.includes(free)) fail("E-TYPE", `The function of ${what} returns ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." });
+      // A lambda maps the elements of one row; a reduction, a scope over one and a shift range over the rows of a frame
+      // (S21), and nothing gives one inside the other a meaning. `row()` refuses an unscoped reduction with the same code.
+      if (overRows(body.node)) fail("E-COMBO", `The function of ${what} returns a reduction, a scope or a shift: it maps the elements of one row, and those range over the rows of a frame (S21).`);
+      const lambda: Node = freeze({ kind: "lambda", params: freeze([v.name]), body: body.node });
+      BINDS.set(lambda, [v]);
+      return { lambda, body };
+    } finally {
+      ACTIVE.pop();
+    }
+  }
+
+  /** `plus` and `minus`. On a time, in a type fine enough to hold the length; on a `Date`, by whole days or calendar months. */
+  #moved(name: "plus" | "minus", length: unknown, more: readonly unknown[]): Ex {
+    if (more.length) fail("E-TYPE", `${name} takes one length, and was given ${1 + more.length} arguments.`);
+    const by = duration(length);
+    let rt = this.rt;
+    if (rt.kind === "date") {
+      if (by.kind === "fixed" && BigInt(by.ns) % DAY !== 0n) fail("E-TYPE", `${name} of a Date takes whole days or a calendar length, not ${by.ns} ns.`, { suggestion: "Convert the date to a time first." });
+    } else if (rt.kind === "time") {
+      const zone = zoneOf(rt);
+      if (by.kind === "calendar" && zone === undefined) fail("E-TYPE", `A calendar length is counted in a time zone, and ${rt.text} has none (S15).`);
+      const digits = by.kind === "fixed" ? 9 - /0*$/.exec(by.ns.slice(-9).padStart(9, "0"))![0].length : 0;
+      if (digits > (rt.precision ?? 0)) rt = nullable(t.DateTime64(digits, zone).rt, rt.nullable);
+    }
+    return this.#builtin(name, "time", "a date or a time", rt, [], { length: by });
   }
 }
 
@@ -556,6 +1053,9 @@ const INSTANT: RType = freeze({ kind: "time", nullable: false, text: "" });
 export function ago(back: unknown): Ex {
   return new Ex(freeze({ kind: "relativeTime", back: fixedDuration(back) }), "row", INSTANT, false);
 }
+
+/** Now: a relative time of no length, the upper bound `last` writes (decisions/0037). `ago()` refuses a length of zero, as every length a user writes. */
+export const NOW = new Ex(freeze({ kind: "relativeTime", back: freeze({ kind: "fixed", ns: "0" }) }), "row", INSTANT, false);
 
 /** `if / else if / else` over row expressions of one type. With no `otherwise`, NULL where no branch holds. */
 export function when(branches: unknown, otherwise?: unknown): Ex {
@@ -614,15 +1114,4 @@ function makeParam(required: boolean) {
 /** A placeholder bound later with `frame.bind` (S25, S26). */
 export const param = Object.assign(makeParam(true), { optional: makeParam(false) });
 
-// What the contracts specify and this build does not have yet. Each says so by name.
-// Each waits for something the builder cannot settle: `mod` for its result type (O-17), `pctChange` for its
-// formula, `roll` for the default of `minPeriods`, and `plus`, `minus`, `keys` and the accessors below for
-// how a built-in function is written in a plan.
-const LATER = ["mod", "pctChange", "roll", "plus", "minus", "keys"];
-for (const name of LATER) {
-  Object.defineProperty(Ex.prototype, name, { value: () => notYet(`${name}()`), writable: false });
-}
-for (const name of ["str", "bytes", "dt", "arr"]) {
-  Object.defineProperty(Ex.prototype, name, { get: () => notYet(`The .${name} accessor`) });
-}
 Object.freeze(Ex.prototype);

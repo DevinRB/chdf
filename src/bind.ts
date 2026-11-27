@@ -12,7 +12,7 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory } from "../spec/contracts.ts";
+import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { fail, fixFor, nearest, notYet } from "./errors.ts";
 import { Ex, Placeholder, count, noNaN, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
 import { Fr, listed } from "./frame.ts";
@@ -34,7 +34,7 @@ import { canonical, type Canonical } from "./value.ts";
 const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|col|param|lit|unary|bin|cast|in|agg)$/;
 const KERNELS = /^(count|sum|mean|min|max|nunique|quantile)$/;
 /** The verb or operator a user wrote, where the node does not carry its name. */
-const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", INT_DIV_OR_NULL: "floordiv" };
+const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago() and last", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod" };
 const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
 
 /** A loop over an explicit stack, so a deep plan costs no stack (L13). */
@@ -43,11 +43,11 @@ function compiles(root: PlanNode): void {
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
-    const node = value as { kind?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean };
+    const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean };
     const option = node.kind === "agg" ? Object.keys(node.options!).find((name) => name !== "p") : undefined;
     const waits =
       node.kind === undefined || Array.isArray(value) ? undefined
-      : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
+      : !LOWERED.test(node.kind) ? written(node.kind === "builtin" ? node.name! : node.scope?.kind ?? node.kind)
       : node.side ? "a reference to one side of a join"
       : node.bucket ? "resample()"
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
@@ -279,6 +279,6 @@ export function bothZeros(items: readonly string[]): readonly string[] {
 }
 
 /** The whole compiler: pass 1, then the SQL of what it bound. Every plan pass 1 binds has a lowering, so nothing refuses between the two. */
-export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>): Compiled {
-  return print(bind(root, sources, bindings));
+export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration): Compiled {
+  return print(bind(root, sources, bindings), quantize);
 }

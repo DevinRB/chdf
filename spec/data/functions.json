@@ -1,0 +1,78 @@
+{
+  "source": "spec/contracts.ts (Builtin, and what Expr<T> offers of it for each type), by tools/data.ts",
+  "functions": {
+    "str.len": [{"receivers": ["string"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
+    "str.lower": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.upper": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.slice": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "start", "type": "number"}, {"name": "length", "type": "number", "optional": true}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
+    "str.contains": [{"receivers": ["string"], "args": [{"name": "needle", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.startsWith": [{"receivers": ["string"], "args": [{"name": "prefix", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.endsWith": [{"receivers": ["string"], "args": [{"name": "suffix", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.like": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "bytes.len": [{"receivers": ["string"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
+    "bytes.slice": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "start", "type": "number"}, {"name": "length", "type": "number", "optional": true}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
+    "dt.floor": [
+      {
+        "receivers": ["date"],
+        "args": [],
+        "options": [{"name": "every", "type": "DurationInput"}, {"name": "tz", "type": "string", "optional": true}],
+        "result": "TTime",
+        "nullable": "receiver"
+      },
+      {
+        "receivers": ["time"],
+        "args": [],
+        "options": [{"name": "every", "type": "DurationInput"}, {"name": "tz", "type": "string", "optional": true}],
+        "result": "TTime",
+        "nullable": "receiver"
+      }
+    ],
+    "dt.year": [
+      {"receivers": ["date"], "args": [], "options": [], "result": "TInt<16, false>", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<16, false>", "nullable": "receiver"}
+    ],
+    "dt.month": [
+      {"receivers": ["date"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<8, false>", "nullable": "receiver"}
+    ],
+    "dt.day": [
+      {"receivers": ["date"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<8, false>", "nullable": "receiver"}
+    ],
+    "dt.hour": [{"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<8, false>", "nullable": "receiver"}],
+    "dt.minute": [{"receivers": ["time"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"}],
+    "dt.second": [{"receivers": ["time"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"}],
+    "arr.len": [{"receivers": ["array"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
+    "arr.at": [{"receivers": ["array"], "args": [{"name": "index", "type": "number"}], "options": [], "result": "E", "nullable": "always"}],
+    "arr.contains": [{"receivers": ["array"], "args": [{"name": "value", "type": "Lit<E>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "arr.map": [
+      {"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => Typed<\"row\", U, UN>"}], "options": [], "result": "TArray<U, UN>", "nullable": "receiver"}
+    ],
+    "arr.filter": [{"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => BoolValue"}], "options": [], "result": "TArray<E, EN>", "nullable": "receiver"}],
+    "keys": [{"receivers": ["map"], "args": [], "options": [], "result": "TArray<MK, false>", "nullable": "receiver"}],
+    "plus": [
+      {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TTime", "nullable": "receiver"}
+    ],
+    "minus": [
+      {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TTime", "nullable": "receiver"}
+    ]
+  }
+}

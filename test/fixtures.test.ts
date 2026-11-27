@@ -153,7 +153,8 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
     }
     assert.equal(new Set(fixture.cases.map((one) => one.name)).size, fixture.cases.length, `${fixture.name}: case names are distinct`);
   }
-  assert.deepEqual(kinds, { member: 8, lowering: 6, alone: 1 });
+  // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037).
+  assert.deepEqual(kinds, { member: 6, lowering: 8, alone: 1 });
   assert.deepEqual(check(engine, fixtures).alone, ["discovery / a stale snapshot"]);
 });
 

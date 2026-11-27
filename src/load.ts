@@ -16,7 +16,7 @@
 import type { LoadOptions, Roles } from "../spec/contracts.ts";
 import { ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, KERNELS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, nodeType } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -137,13 +137,17 @@ const named: Tuple = { p: [name, 1] };
 export const orNull = (t: Type): Or => ({ q: null, t });
 const some = <T extends { length: number }>(made: T, what: string): T => (made.length ? made : refuse(`${what} with nothing in it`));
 
-/** A length of time in its one form: whole nanoseconds, whole months, or a count of rows, whichever of them may stand here. */
+/**
+ * A length of time in its one form: whole nanoseconds, whole months, or a count of rows, whichever of them may stand
+ * here. Every length is more than zero, but for the `back` of a relative time, where no length is now (decisions/0037).
+ */
 const length = (...forms: readonly string[]): Shape =>
-  shape({}, { kind: among("fixed", "calendar"), ns: (value) => (/^[1-9]\d*$/.test(string(value) as string) ? value : wrong(value, "whole nanoseconds")), months: positive, rows: positive }, (made: Record<string, unknown>) => {
+  shape({}, { kind: among("fixed", "calendar"), ns: (value) => (/^[1-9]\d*$/.test(string(value) as string) || (forms[0] === "now" && value === "0") ? value : wrong(value, "whole nanoseconds")), months: positive, rows: positive }, (made: Record<string, unknown>) => {
     const form = Object.keys(made).sort().join();
     if (!forms.includes(form) || (made["kind"] ?? "fixed") !== (form === "kind,months" ? "calendar" : "fixed")) refuse("a length of time that is not written the one way");
   });
 const FIXED = length("kind,ns");
+const DURATION = length("kind,ns", "kind,months");
 const SORT_KEY = shape({ expr: 1, dir: among(...DIRS), nulls: among(...NULLS) });
 const order: List = { l: SORT_KEY };
 const SUPPORT = among(...SUPPORTS);
@@ -206,7 +210,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
   }),
   nodes({
     col: shape({ name: id }, { side: among("left", "right") }),
-    relativeTime: shape({ back: FIXED }),
+    relativeTime: shape({ back: length("now", "kind,ns") }),
     param: shape({ name: (value) => checkParamName(string(value)) }, { type: string, many: among(true), optional: among(true) }, (made: { type?: string }) => {
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),
@@ -223,6 +227,29 @@ export const TABLES: readonly Record<string, Shape>[] = [
     case: shape({ branches: { l: { p: [1, 1] } }, otherwise: orNull(1) }, undefined, (made: { branches: unknown[] }) => void some(made.branches, "a case")),
     in: shape({ arg: 1, values: { l: 1 } }),
     at: shape({ base: 1, key: 1 }),
+    // chdf's own functions, from a closed list, in safe mode too (L11): what the builder's table says of each (expr.ts).
+    builtin: shape({ name: among(...Object.keys(BUILTINS)), args: { l: 1 }, options: shape({}, { every: DURATION, tz: (value) => tzName(string(value)), length: DURATION }) }, undefined, (made: { name: keyof typeof BUILTINS; args: { kind: string; type?: string; params?: unknown[] }[]; options: object }) => {
+      // Each entry of `args` after the receiver is what the builder's table says it writes there: a literal, of the type
+      // the table fixes where it fixes one, or a lambda of one variable. What depends on the receiver or the value (the
+      // element's type, a start of 1 or more) is a plan-compile check (spec §5.1).
+      const { args, options } = BUILTINS[made.name];
+      const given = made.args.slice(1);
+      const fits = (arg: (typeof given)[number], token: string): boolean =>
+        token === "fn" ? arg.kind === "lambda" && arg.params?.length === 1 : arg.kind === "lit" && (token === "lit" || arg.type === token);
+      if (
+        made.args.length === 0 ||
+        given.length < args.filter((token) => !token.endsWith("?")).length ||
+        given.length > args.length ||
+        given.some((arg, i) => !fits(arg, args[i]!.replace("?", ""))) ||
+        Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
+        options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1)))
+      ) {
+        refuse(`a ${made.name} with those arguments or options`);
+      }
+    }),
+    // Where each stands, and what each is named, is read once the plan is made: `misplaced` (expr.ts).
+    lambda: shape({ params: { l: (value) => checkParamName(string(value)) }, body: 1 }, undefined, (made: { params: unknown[] }) => void (some(made.params, "a lambda"), (scoped = true))),
+    var: shape({ name: (value) => checkParamName(string(value)) }, undefined, () => void (scoped = true)),
     agg: shape(
       { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
       undefined,
@@ -256,16 +283,32 @@ export const TABLES: readonly Record<string, Shape>[] = [
     causal: shape({ granularity: among(...GRANULARITIES) }),
   }),
   nodes({
+    // A window over elapsed time on one column, or over a count of rows: the fields of the one, or of the other.
+    roll: shape({
+      by: { l: 1 },
+      frame: shape({ kind: among("time", "rows") }, { on: 1, length: FIXED, closed: among("right", "both"), orderBy: order, n: positive }, (made: Record<string, unknown>) => {
+        if (Object.keys(made).sort().join() !== (made["kind"] === "time" ? "closed,kind,length,on" : "kind,n,orderBy")) refuse("a window that is neither of time nor of rows");
+      }),
+      minPeriods: natural,
+      support: SUPPORT,
+    }),
     cum: shape({ by: { l: 1 }, orderBy: order, support: SUPPORT }),
     over: shape({ by: { l: 1 }, support: SUPPORT }),
   }),
 ];
 
-const PLAN = shape({
-  // A newer major version may mean something else by the same node (spec §3.1).
-  irVersion: (value) => (typeof value === "string" && parseInt(/^\d+\.\d+\.\d+$/.exec(value)?.[0] ?? "x") <= parseInt(IR_VERSION) ? value : wrong(value, "an IR version this build reads")),
-  root: 0,
-});
+const PLAN = shape(
+  {
+    // A newer major version may mean something else by the same node (spec §3.1).
+    irVersion: (value) => (typeof value === "string" && parseInt(/^\d+\.\d+\.\d+$/.exec(value)?.[0] ?? "x") <= parseInt(IR_VERSION) ? value : wrong(value, "an IR version this build reads")),
+    root: 0,
+  },
+  // The grid a cached frame's plan was finished with (spec §11.3).
+  { quantize: FIXED },
+);
+
+/** Whether the plan being read holds a lambda or a variable, whose places are checked once it is made. */
+let scoped = false;
 
 /** An own data property and nothing else: no getter runs, and nothing inherited is seen. */
 function own(from: object, key: string | number): unknown {
@@ -341,13 +384,17 @@ export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: n
  * this version reads. Never executes (L11).
  *
  * This version reads no `raw`, `rawQuery`, `call` or `aggCall` node, so the two modes agree
- * and `allowFunctions` has nothing to allow yet.
+ * and `allowFunctions` has nothing to allow yet. A `builtin` is chdf's own, from a closed list,
+ * and is read in both modes.
  */
 export function loadPlan(json: unknown, options: LoadOptions): Plan {
   const { mode, maxNodes = MAX_NODES, maxDepth = MAX_DEPTH } = options ?? {};
   if (mode !== "trusted" && mode !== "safe") fail("E-TYPE", "loadPlan needs a mode.", { suggestion: 'Use { mode: "safe" } for a plan from outside the program (L11).' });
   try {
-    return known(walk(typeof json === "string" ? JSON.parse(json) : json, PLAN, maxNodes, maxDepth));
+    scoped = false;
+    const plan = walk<Plan>(typeof json === "string" ? JSON.parse(json) : json, PLAN, maxNodes, maxDepth);
+    const wrong = scoped ? misplaced(plan) : undefined;
+    return wrong ? refuse(wrong) : known(plan);
   } catch (error) {
     return fail("E-IR", `The plan was refused: ${reason(error)}.`);
   }

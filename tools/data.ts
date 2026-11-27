@@ -6,6 +6,8 @@
 //   reductions.json  the cells of spec §5.3, generated from the contracts; none established yet
 //   types.json       the operator and promotion table of spec §6.1, generated from the contracts,
 //                    and the run on a server that held the library to it, cell by cell
+//   functions.json   each built-in of spec §5.1: its receivers, arguments, options and result type,
+//                    generated from the contracts (`Builtin` and the accessors), and nothing about SQL
 //   rules.json       the statements of L1–L15 and S1–S27, generated from LAWS.md, for the guide (§3.2)
 //   fixes.json       each code's fix and nothing else, generated from errors.json: the slice the core
 //                    entry point imports, so that it does not carry what only the guide renders (decision 0022)
@@ -13,7 +15,7 @@
 // The checks are functions of text, so a test can hand them a disagreement.
 //
 // usage: node tools/data.ts            the checks alone
-//        node tools/data.ts --write    regenerate reductions.json (keeping established cells), types.json, rules.json and fixes.json,
+//        node tools/data.ts --write    regenerate reductions.json (keeping established cells), types.json, functions.json, rules.json and fixes.json,
 //                                      and walk the type table on the embedded engine to cite the run
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -396,6 +398,112 @@ export function opaqueProblems(spec: string, table: TypesFile): string[] {
   return same(inSpec, inContracts) ? [] : [`types: spec §6.1 gives an opaque column the operators ${inSpec.join(", ") || "(none)"}, and the contracts ${inContracts.join(", ")}`];
 }
 
+// ---- functions.json (§5.1) ----------------------------------------------------
+
+/** A parameter of a built-in as the contracts declare it: its name and its type, as written. */
+export interface FunctionParam {
+  readonly name: string;
+  readonly type: string;
+  readonly optional?: true;
+}
+
+export interface FunctionRow {
+  /** The types whose expressions offer it with this signature (types.json, `operators.row`). A dynamic expression offers it too, and is checked at plan compile. */
+  readonly receivers: readonly string[];
+  /** What a plan holds in `args` after the receiver: values and expressions, in the order written. */
+  readonly args: readonly FunctionParam[];
+  /** What a plan holds in `options`: a length, or the fields of an options record. */
+  readonly options: readonly FunctionParam[];
+  /** The type of the result, as the contracts write it. */
+  readonly result: string;
+  /** `receiver` when the result is NULL where the receiver is, `always` when it may be NULL whatever the receiver. */
+  readonly nullable: "receiver" | "always";
+}
+
+export interface FunctionsFile {
+  readonly source: string;
+  /** Each built-in, with one row per signature: a `Date` and a time offer `dt.year` with different options. */
+  readonly functions: Readonly<Record<string, readonly FunctionRow[]>>;
+}
+
+/**
+ * Each built-in of the contracts' `Builtin`, as the expression of each type offers it: the compiler is asked which
+ * declaration `Expr<T>` reaches for `str.slice` (the method `slice` of the property `str`) or `keys`, for every type of
+ * the lattice, and the receivers that reach one declaration share a row. A parameter typed as a length of time is an
+ * option, and so is each field of a parameter that is an options record; any other is an argument.
+ */
+export function functionsTable(contracts: string, types: TypesFile): FunctionsFile {
+  const names = all(union(contracts, "Builtin"), /"([\w.]+)"/g);
+  if (!names.length) throw new Error("The contracts no longer declare Builtin in the form tools/data.ts reads.");
+  const path = new URL("spec/contracts.ts", root).pathname;
+  const probe = new URL("spec/functions-probe.ts", root).pathname;
+  // The types of the lattice in the order types.json lists their tags, which is the order of `ValidType`.
+  const names_ = all(union(contracts, "ValidType"), /\b(T[A-Z]\w*)/g);
+  const tags = types.types.filter((tag) => tag !== "any");
+  const sample = (tag: string): string => (SAMPLE[tag] ?? names_[types.types.indexOf(tag)]!).replace(/\bT(?=[A-Z])/g, "C.T");
+  const source = [`import type * as C from "./contracts.ts";`, ...tags.map((tag) => `type row_${tag} = C.Expr<${sample(tag)}, false>;`)].join("\n");
+  const options: ts.CompilerOptions = { noEmit: true, strict: true, target: ts.ScriptTarget.ES2022, lib: ["lib.es2022.d.ts"], types: [], allowImportingTsExtensions: true, skipLibCheck: true };
+  const host = ts.createCompilerHost(options);
+  const fromDisk = host.getSourceFile.bind(host);
+  host.getSourceFile = (name, version, ...rest) => (name === probe ? ts.createSourceFile(name, source, version, true) : name === path ? ts.createSourceFile(name, contracts, version, true) : fromDisk(name, version, ...rest));
+  const onDisk = host.fileExists.bind(host);
+  host.fileExists = (name) => name === probe || onDisk(name);
+  const program = ts.createProgram([probe], options, host);
+  const checker = program.getTypeChecker();
+  const rows = new Map<string, ts.Type>();
+  for (const statement of program.getSourceFile(probe)!.statements) if (ts.isTypeAliasDeclaration(statement)) rows.set(statement.name.text.slice(4), checker.getTypeFromTypeNode(statement.type));
+
+  const one = (named: string, type: string, optional: boolean): FunctionParam => ({ name: named, type, ...(optional ? { optional: true as const } : {}) });
+  const functions: Record<string, FunctionRow[]> = {};
+  for (const name of names) {
+    const [space, member] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];
+    const found = new Map<ts.Node, string[]>();
+    for (const tag of tags) {
+      const type = rows.get(tag)!;
+      const holder = checker.getPropertyOfType(type, space ?? member);
+      const symbol = holder && space !== undefined ? checker.getPropertyOfType(checker.getTypeOfSymbol(holder), member) : holder;
+      const declaration = symbol?.declarations?.[0];
+      if (declaration && ts.isMethodSignature(declaration)) found.set(declaration, [...(found.get(declaration) ?? []), tag]);
+    }
+    if (!found.size) throw new Error(`functions: the built-in ${name} is offered by no type of the lattice.`);
+    functions[name] = [...found].map(([declaration, receivers]) => {
+      const signature = declaration as ts.MethodSignature;
+      const args: FunctionParam[] = [];
+      const opts: FunctionParam[] = [];
+      for (const param of signature.parameters) {
+        const typeNode = param.type!;
+        if (ts.isTypeLiteralNode(typeNode)) for (const field of typeNode.members) opts.push(one(field.name!.getText(), (field as ts.PropertySignature).type!.getText(), true));
+        else (/DurationInput$/.test(typeNode.getText()) ? opts : args).push(one(param.name.getText(), typeNode.getText(), param.questionToken !== undefined));
+      }
+      const out = signature.type;
+      if (!out || !ts.isTypeReferenceNode(out) || out.typeName.getText() !== "Expr" || out.typeArguments?.length !== 2) throw new Error(`functions: ${name} does not return Expr<T, N>.`);
+      const [result, isNull] = out.typeArguments.map((arg) => arg.getText()) as [string, string];
+      return { receivers, args, options: opts, result, nullable: isNull === "true" ? "always" : "receiver" };
+    });
+  }
+  // Every member of an accessor's namespace is a built-in: nothing is offered that a plan cannot name.
+  const file = program.getSourceFile(path)!;
+  for (const face of file.statements) {
+    if (!ts.isInterfaceDeclaration(face) || !/Accessors$/.test(face.name.text) || /^(Dynamic|Enum)/.test(face.name.text)) continue;
+    for (const holder of face.members) {
+      if (ts.isPropertySignature(holder) && holder.type && ts.isTypeLiteralNode(holder.type)) {
+        for (const m of holder.type.members) if (!names.includes(`${holder.name.getText()}.${m.name!.getText()}`)) throw new Error(`functions: ${holder.name.getText()}.${m.name!.getText()} is offered and is not in Builtin.`);
+      }
+    }
+  }
+  return { source: "spec/contracts.ts (Builtin, and what Expr<T> offers of it for each type), by tools/data.ts", functions };
+}
+
+/** The file is what the contracts generate. */
+export function functionsProblems(file: unknown, generated: FunctionsFile): string[] {
+  if (same(file, generated)) return [];
+  const was = (file ?? {}) as Partial<FunctionsFile>;
+  const names = [...new Set([...Object.keys(was.functions ?? {}), ...Object.keys(generated.functions)])];
+  const name = names.find((key) => !same(was.functions?.[key], generated.functions[key]));
+  const what = name ? `${name} is ${JSON.stringify(was.functions?.[name] ?? "missing")}, and the contracts give ${JSON.stringify(generated.functions[name] ?? "no such built-in")}` : "its built-ins are not in the order of Builtin, or its source differs";
+  return [`functions.json: ${what}. It is generated: node tools/data.ts --write`];
+}
+
 // ---- rules.json (LAWS.md) ---------------------------------------------------
 
 export interface RulesFile {
@@ -444,6 +552,7 @@ export function dataProblems(): string[] {
     ...reductionsProblems(spec, contracts, file("reductions.json") as ReductionsFile),
     ...typesProblems(file("types.json"), types),
     ...opaqueProblems(spec, types),
+    ...functionsProblems(file("functions.json"), functionsTable(contracts, types)),
     ...rulesProblems(file("rules.json"), rulesTable(read("LAWS.md"))),
     ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
   ];
@@ -473,6 +582,7 @@ if (import.meta.main) {
     const { source, ...table } = typesTable();
     const cited: Established = { by: "test/typetable.ts", server: run.server, cells: run.cells, instances: run.instances, agree: run.agree, refused: run.refused, disagree: run.disagree, notBuilt: run.notBuilt };
     writeFileSync(new URL("spec/data/types.json", root), `${render({ source, established: cited, ...table })}\n`);
+    writeFileSync(new URL("spec/data/functions.json", root), `${render(functionsTable(contracts, { source, ...table }))}\n`);
     writeFileSync(new URL("spec/data/rules.json", root), `${render(rulesTable(read("LAWS.md")))}\n`);
   }
   const problems = dataProblems();

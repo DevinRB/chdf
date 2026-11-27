@@ -59,7 +59,8 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   OrderOps: { grain: "row", kinds: /./ },
   NumericOps: { grain: "row", kinds: /^(int|float|decimal)$/ },
   BoolOps: { grain: "row", kinds: /^bool$/ },
-  TimeAccessors: { grain: "row", kinds: /^(time|date)$/ },
+  TimeAccessors: { grain: "row", kinds: /^time$/ },
+  DateAccessors: { grain: "row", kinds: /^date$/ },
   CommonKernels: { grain: "row", kinds: /./ },
   OrderKernels: { grain: "row", kinds: /./ },
   NumericKernels: { grain: "row", kinds: /^(int|float|decimal)$/ },
@@ -116,6 +117,15 @@ const NOT_COMPILED: readonly string[] = [
   "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift",
   "NumericKernels.sumOrNull", "NumericKernels.std", "NumericKernels.var", "NumericKernels.cov", "NumericKernels.corr", "NumericKernels.wavg", "NumericKernels.ewm", "NumericKernels.diff",
   "AggOps.distinct", "AggOps.cum", "AggOps.over",
+  // What issue #114 ruled (decisions/0037): numerics (A10), windows and relative times (M2), and the built-ins, whose
+  // printer table is A8's. `cached` writes a grid that only a relative time reads, and its use resamples.
+  "Frame.last", "Frame.cached", "NumericOps.mod", "NumericKernels.pctChange", "AggOps.roll",
+  "StringAccessors.str.len", "StringAccessors.str.lower", "StringAccessors.str.upper", "StringAccessors.str.slice",
+  "StringAccessors.str.contains", "StringAccessors.str.startsWith", "StringAccessors.str.endsWith", "StringAccessors.str.like",
+  "StringAccessors.bytes.len", "StringAccessors.bytes.slice",
+  "TimeAccessors.plus", "TimeAccessors.minus", "DateAccessors.plus", "DateAccessors.minus", "DateAccessors.dt.year", "DateAccessors.dt.month", "DateAccessors.dt.day",
+  "TimeAccessors.dt.floor", "TimeAccessors.dt.year", "TimeAccessors.dt.month", "TimeAccessors.dt.day", "TimeAccessors.dt.hour", "TimeAccessors.dt.minute", "TimeAccessors.dt.second",
+  "MapAccessors.keys", "ArrayAccessors.arr.len", "ArrayAccessors.arr.at", "ArrayAccessors.arr.contains", "ArrayAccessors.arr.map", "ArrayAccessors.arr.filter",
 ];
 
 test("the generator reaches every built verb, expression, reduction, constructor and type", () => {

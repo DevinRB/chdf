@@ -58,9 +58,9 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - trades and quotes / the latest quote of each symbol: the chain builds a plan; compiling `latestBy()` is not built
 - trades and quotes / left join to venues: the chain builds a plan; compiling `join()` is not built
 - trades and quotes / decimal quotients: `Decimal division (S13)` refuses when called, so the chain builds no plan
-- trades and quotes / whole division by zero: `mod()` refuses when called, so the chain builds no plan
+- trades and quotes / whole division by zero: the chain builds a plan; compiling `mod()` is not built
 - trades and quotes / one-second buckets: the chain builds a plan; compiling `resample()` is not built
-- trades and quotes / a rolling quantity: `roll()` refuses when called, so the chain builds no plan
+- trades and quotes / a rolling quantity: the chain builds a plan; compiling `roll()` is not built
 - discovery / values(): a complete list: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): a list cut by its limit: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): no counts: `values()` refuses when called, so the chain builds no plan
@@ -680,16 +680,16 @@ trades.select((r) => ({ name: r.name, per_unit: r.price.div(r.qty) })).sortBy("n
 ```ts
 trades
   .filter((r) => r.qty.eq(0))
-  .select((r) => ({ name: r.name, whole: r.qty.add(7).floordiv(r.qty), rest: r.qty.add(7).mod(r.qty) }))
+  .select((r) => ({ name: r.name, whole: r.qty.add(7).floordiv(r.qty.widen()), rest: r.qty.add(7).mod(r.qty.widen()) }))
 ```
 
-**Stated by the spec, not computed by any source.** Waits: `mod()` refuses when called, so the chain builds no plan.
+**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `mod()` is not built.
 
 | name | whole | rest |
 | :-- | :-- | :-- |
 | `sub_ms_before` | NULL | NULL |
 
-*Why:* A zero divisor gives NULL, never an exception (S14). `floordiv` builds its node and `mod` does not yet; when it does, this case waits for the lowering of both.
+*Why:* A zero divisor gives NULL, never an exception (S14). An integer's `floordiv` and `mod` take a divisor of the dividend's own type, so the `Int32` quantity is widened beside the `Int64` it divides (decision 0037, row 4). Both build their nodes, and the case waits for the lowering of both.
 
 #### one-second buckets
 
@@ -737,7 +737,7 @@ trades
 trades.select((r) => ({ name: r.name, rolled: r.qty.sum().roll({ window: "1500ms", on: "ts", by: "symbol" }) })).sortBy("name")
 ```
 
-**Stated by the spec, not computed by any source.** Waits: `roll()` refuses when called, so the chain builds no plan.
+**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `roll()` is not built.
 
 | name | rolled |
 | :-- | :-- |
