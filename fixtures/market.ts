@@ -550,9 +550,9 @@ export const market: DatabaseFixture = {
         build: () =>
           trades
             .filter((r) => r.qty.eq(0))
-            .select((r) => ({ name: r.name, whole: r.qty.add(7).floordiv(r.qty), rest: r.qty.add(7).mod(r.qty) })),
-        waits: { member: "mod()" },
-        why: "A zero divisor gives NULL, never an exception (S14). `floordiv` builds its node and `mod` does not yet; when it does, this case waits for the lowering of both.",
+            .select((r) => ({ name: r.name, whole: r.qty.add(7).floordiv(r.qty.widen()), rest: r.qty.add(7).mod(r.qty.widen()) })),
+        waits: { lowering: "mod()" },
+        why: "A zero divisor gives NULL, never an exception (S14). An integer's `floordiv` and `mod` take a divisor of the dividend's own type, so the `Int32` quantity is widened beside the `Int64` it divides (decision 0037, row 4). Both build their nodes, and the case waits for the lowering of both.",
       },
       expected: rows(["name", "whole", "rest"], [["sub_ms_before", null, null]]),
     },
