@@ -17,6 +17,7 @@ import { trades } from "./fixture.ts";
 import { bindingsOf } from "./generate.ts";
 import { chainText, enumReads, forged, honest, namesText, nestedText, permalinks, places, ran, reads, wideText } from "./permalinks.ts";
 import { apply, generate, orders, sources as orderSources, ways, type Step, type Told } from "./ways.ts";
+import { snapshotOf, table as snapshotTable } from "./snapshots.ts";
 
 // Some plans here are plain data or come from the implementation's own frames, which the public types do not know.
 const canonicalize = chdf.canonicalize as unknown as (plan: unknown) => string;
@@ -462,42 +463,50 @@ test("L13 [fixture]: sql() takes time linear in the nodes of a constant-width ch
  * text at every level of such nesting, which no bound on a computed column sees: it counts columns, not the depth of one
  * expression. A recipe that is refused today (E-CAPABILITY) is measured by itself the day it compiles.
  */
-type Nest = { readonly from: string; readonly nest: (e: any, r: any, level: number) => any };
+type Nest = { readonly from: string; readonly nest: (e: any, r: any, level: number) => any; readonly side?: "argument"; readonly asData?: true };
+/** A recipe over the plan's own nodes, for what only a plan that arrived as data holds (a parameter inside a written list, S27). */
+const asData = (from: string, nest: (node: object, level: number) => object): Nest => ({ from, nest, asData: true });
+/** A recipe that nests on the argument: the expression so far is the operand an operator takes, beside a column as its receiver. */
+const argument = (from: string, nest: Nest["nest"]): Nest => ({ from, nest, side: "argument" });
 const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   abs: [{ from: "f", nest: (e) => e.abs() }],
   neg: [{ from: "f", nest: (e) => e.neg() }],
-  add: [{ from: "f", nest: (e, r) => e.add(r.f) }, { from: "d", nest: (e, r) => e.add(r.d) }],
-  sub: [{ from: "f", nest: (e, r) => e.sub(r.f) }, { from: "d", nest: (e, r) => e.sub(r.d) }],
-  mul: [{ from: "f", nest: (e, r) => e.mul(r.f) }, { from: "d", nest: (e, r) => e.mul(r.d) }],
-  div: [{ from: "f", nest: (e, r) => e.div(r.f) }, { from: "d", nest: (e, r) => e.div(r.d) }],
-  mod: [{ from: "f", nest: (e, r) => e.mod(r.f) }, { from: "n", nest: (e, r) => e.mod(r.i) }],
-  floordiv: [{ from: "f", nest: (e, r) => e.floordiv(r.f) }, { from: "n", nest: (e, r) => e.floordiv(r.i) }],
-  pow: [{ from: "f", nest: (e, r) => e.pow(r.f) }],
+  add: [{ from: "f", nest: (e, r) => e.add(r.f) }, { from: "d", nest: (e, r) => e.add(r.d) }, argument("f", (e, r) => r.f.add(e)), argument("d", (e, r) => r.d.add(e))],
+  sub: [{ from: "f", nest: (e, r) => e.sub(r.f) }, { from: "d", nest: (e, r) => e.sub(r.d) }, argument("f", (e, r) => r.f.sub(e)), argument("d", (e, r) => r.d.sub(e))],
+  mul: [{ from: "f", nest: (e, r) => e.mul(r.f) }, { from: "d", nest: (e, r) => e.mul(r.d) }, argument("f", (e, r) => r.f.mul(e)), argument("d", (e, r) => r.d.mul(e))],
+  // S13 masks a divisor that is zero: a doubling there shows only on the argument side.
+  div: [{ from: "f", nest: (e, r) => e.div(r.f) }, { from: "d", nest: (e, r) => e.div(r.d) }, argument("f", (e, r) => r.f.div(e)), argument("d", (e, r) => r.d.div(e))],
+  mod: [{ from: "f", nest: (e, r) => e.mod(r.f) }, { from: "n", nest: (e, r) => e.mod(r.i) }, argument("f", (e, r) => r.f.mod(e)), argument("n", (e, r) => r.i.mod(e))],
+  floordiv: [{ from: "f", nest: (e, r) => e.floordiv(r.f) }, { from: "n", nest: (e, r) => e.floordiv(r.i) }, argument("f", (e, r) => r.f.floordiv(e)), argument("n", (e, r) => r.i.floordiv(e))],
+  pow: [{ from: "f", nest: (e, r) => e.pow(r.f) }, argument("f", (e, r) => r.f.pow(e))],
   // A type has a widest size: each widen is cast back, so the depth is not bounded by the sizes.
   widen: [{ from: "i", nest: (e) => e.widen().cast(t.Int32) }],
   cast: [{ from: "i", nest: (e) => e.cast(t.Int64).cast(t.Int32) }],
   as: [{ from: "f", nest: (e) => e.as(t.Float64) }],
-  and: [{ from: "nb", nest: (e, r) => e.and(r.b) }],
-  or: [{ from: "nb", nest: (e, r) => e.or(r.b) }],
+  and: [{ from: "nb", nest: (e, r) => e.and(r.b) }, argument("nb", (e, r) => r.b.and(e))],
+  or: [{ from: "nb", nest: (e, r) => e.or(r.b) }, argument("nb", (e, r) => r.b.or(e))],
   not: [{ from: "nb", nest: (e) => e.not() }],
-  eq: [{ from: "nb", nest: (e, r) => e.eq(r.b) }],
-  ne: [{ from: "nb", nest: (e, r) => e.ne(r.b) }],
+  eq: [{ from: "nb", nest: (e, r) => e.eq(r.b) }, argument("nb", (e, r) => r.b.eq(e))],
+  ne: [{ from: "nb", nest: (e, r) => e.ne(r.b) }, argument("nb", (e, r) => r.b.ne(e))],
   isIn: [
     { from: "nb", nest: (e) => e.isIn([]) },
     { from: "nb", nest: (e, _, level) => e.isIn(param(`l${level}`)) },
     { from: "nb", nest: (e) => e.isIn([true]) },
     { from: "b", nest: (e) => e.isIn([]) },
+    // Beside a float a value that is not a literal is written as an equality with the argument (S27): the argument once more for each.
+    // The builders refuse a parameter inside a written list (E-TYPE); a plan that arrived as data may hold one.
+    ...["f", "nf"].map((from) => asData(from, (node, level) => ({ kind: "cast", to: "Float64", arg: { kind: "in", arg: node, values: [{ kind: "param", name: `v${level}`, type: "Float64" }] } }))),
   ],
   isNull: [{ from: "nb", nest: (e) => e.isNull() }, { from: "nb", nest: (e) => e.isNull().isIn([]) }],
   notNull: [{ from: "nb", nest: (e) => e.notNull() }],
-  fillNull: [{ from: "nf", nest: (e, r) => e.fillNull(r.nf) }, { from: "nf", nest: (e) => e.fillNull(0).nanToNull() }],
+  fillNull: [{ from: "nf", nest: (e, r) => e.fillNull(r.nf) }, { from: "nf", nest: (e) => e.fillNull(0).nanToNull() }, argument("nf", (e, r) => r.nf.fillNull(e))],
   nanToNull: [{ from: "nf", nest: (e) => e.nanToNull().fillNull(0) }],
   // A test of a number is a Bool, which a cast brings back to a number.
   isNaN: [{ from: "f", nest: (e) => e.isNaN().cast(t.Float64) }],
-  ge: [{ from: "f", nest: (e, r) => e.ge(r.f).cast(t.Float64) }],
-  gt: [{ from: "f", nest: (e, r) => e.gt(r.f).cast(t.Float64) }],
-  le: [{ from: "f", nest: (e, r) => e.le(r.f).cast(t.Float64) }],
-  lt: [{ from: "f", nest: (e, r) => e.lt(r.f).cast(t.Float64) }],
+  ge: [{ from: "f", nest: (e, r) => e.ge(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.ge(e).cast(t.Float64))],
+  gt: [{ from: "f", nest: (e, r) => e.gt(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.gt(e).cast(t.Float64))],
+  le: [{ from: "f", nest: (e, r) => e.le(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.le(e).cast(t.Float64))],
+  lt: [{ from: "f", nest: (e, r) => e.lt(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.lt(e).cast(t.Float64))],
   between: [{ from: "f", nest: (e) => e.between(0, 1).cast(t.Float64) }],
   plus: [{ from: "day", nest: (e) => e.plus("1d") }, { from: "at", nest: (e) => e.plus("1h") }],
   minus: [{ from: "day", nest: (e) => e.minus("1d") }, { from: "at", nest: (e) => e.minus("1h") }],
@@ -509,6 +518,16 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   shift: [{ from: "f", nest: (e) => e.shift(1) }],
   diff: [{ from: "f", nest: (e) => e.diff(1) }],
   pctChange: [{ from: "f", nest: (e) => e.pctChange(1) }],
+};
+/**
+ * Operators that take an expression as an argument besides their receiver, where a lowering may write that operand twice (a divisor
+ * masked, a fallback guarded): each has a recipe on the argument side as well, or the reason it cannot. The guide's data does not say
+ * which operators these are, so they are named here, and checked against its names.
+ */
+const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "between", "inRange"] as const;
+const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
+  between: "its bounds are literals or parameters, never an expression",
+  inRange: "an expression bound is a date or a time, and the result is a Bool, which no operator turns back into either",
 };
 /** Operators that cannot take their own result, or reach it through another operator that compiles or is specified, and why. */
 const NOT_NESTED: Readonly<Record<string, string>> = {
@@ -524,22 +543,33 @@ test("L13 [fixture]: an operator nested inside itself grows the SQL linearly in 
   const listed = new Set(Object.values((await import("../spec/data/types.json", { with: { type: "json" } })).default.operators.row).flat() as string[]);
   // Complete against the guide, and nothing here the guide no longer lists.
   for (const name of listed) assert.ok(name in NESTED || name in NOT_NESTED, `the guide lists ${name}() on a row expression: say how to nest it (NESTED) or why it cannot be (NOT_NESTED)`);
-  for (const name of [...Object.keys(NESTED), ...Object.keys(NOT_NESTED)]) assert.ok(listed.has(name), `${name} is not an operator the guide lists`);
+  for (const name of [...Object.keys(NESTED), ...Object.keys(NOT_NESTED), ...TAKES_EXPRESSION]) assert.ok(listed.has(name), `${name} is not an operator the guide lists`);
+  for (const name of TAKES_EXPRESSION) assert.ok((NESTED[name] ?? []).some((recipe) => recipe.side === "argument") || name in ARGUMENT_NOT_NESTED, `${name}() takes an expression as an argument: nest it on that side too, or say why it cannot be`);
+  for (const name of Object.keys(ARGUMENT_NOT_NESTED)) assert.ok((TAKES_EXPRESSION as readonly string[]).includes(name), `${name} is not listed as taking an expression`);
   const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) });
+  const model = chdf.catalog(snapshotOf([snapshotTable("x", "y", [["n", "Nullable(Int32)"], ["i", "Int32"], ["f", "Float64"], ["nf", "Nullable(Float64)"], ["d", "Decimal(18, 4)"], ["b", "Bool"], ["nb", "Nullable(Bool)"], ["s", "String"], ["day", "Date"], ["at", "DateTime('UTC')"], ["a", "Array(Int32)"]])]));
+  const nested = (recipe: Nest, depth: number): { sql(): { sql: string } } => {
+    if (recipe.asData) {
+      let node: object = { kind: "col", name: recipe.from };
+      for (let level = 0; level < depth; level++) node = recipe.nest(node, undefined, level);
+      return model.frame(loadPlan(JSON.stringify({ irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [["z", node]], source: { kind: "scan", database: "x", table: "y", final: false } } }), { mode: "safe" })) as never;
+    }
+    return table.select((r: any) => {
+      let e = r[recipe.from];
+      for (let level = 0; level < depth; level++) e = recipe.nest(e, r, level);
+      return { z: e };
+    });
+  };
   const DEPTHS = [4, 8, 16] as const;
   const grown: string[] = [];
   const refused: string[] = [];
   const faster: string[] = [];
   for (const [name, recipes] of Object.entries(NESTED)) {
     recipes.forEach((recipe, which) => {
-      const what = `${name}() #${which + 1}`;
+      const what = `${name}() #${which + 1}${recipe.side === "argument" ? " on the argument" : ""}`;
       let length: number[];
       try {
-        length = DEPTHS.map((depth) => table.select((r: any) => {
-          let e = r[recipe.from];
-          for (let level = 0; level < depth; level++) e = recipe.nest(e, r, level);
-          return { z: e };
-        }).sql().sql.length);
+        length = DEPTHS.map((depth) => nested(recipe, depth).sql().sql.length);
       } catch (error) {
         assert.ok(error instanceof ChdfError && error.code === "E-CAPABILITY", `${what}: ${String(error)}`);
         refused.push(what);
@@ -553,6 +583,7 @@ test("L13 [fixture]: an operator nested inside itself grows the SQL linearly in 
       if (late > 1.5 * early + 4) faster.push(`${what} grows ${early.toFixed(0)} characters per level from depth 4 to 8 and ${late.toFixed(0)} from 8 to 16: lengths ${length.join(", ")}`);
     });
   }
+  if (process.env["CHDF_NEST_REPORT"]) console.log(`nested: ${grown.join("; ")}\nrefused today: ${refused.join(", ")}`);
   assert.deepEqual(faster, [], "every nested operator grows the SQL linearly");
   // Not vacuous: the list tests behind the guard of S27, which once doubled (decision 0040), are measured.
   assert.ok(grown.some((g) => g.startsWith("isIn() #1 ")) && grown.some((g) => g.startsWith("isIn() #2 ")), `nested: ${grown.join("; ")}; refused today: ${refused.join(", ")}`);
