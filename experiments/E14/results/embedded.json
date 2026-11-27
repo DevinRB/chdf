@@ -1,0 +1,383 @@
+{
+ "ranAt": "2026-11-27T06:56:34Z",
+ "version": "26.11.1.1",
+ "table": "64 rows, one granule each, ordered by sym",
+ "forms": [
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 0,
+   "id": "specialised: NOT (key >= a)",
+   "like": null,
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 0,
+   "id": "the flag under the not: NOT (flag = 1 AND key >= a)",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 0,
+   "id": "the not on the criterion: (flag = 0 OR NOT (key >= a))",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 0,
+   "id": "specialised: NOT (key >= a AND key <= b)",
+   "like": null,
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 0,
+   "id": "the flags under the not: NOT (guarded and)",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 0,
+   "id": "the not on the criteria: guarded or of the negated",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "and((sym in (-Inf, 'K50']), (sym in ['K07', 'K07']))",
+   "granules": "2/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 1,
+   "id": "specialised: NOT (key >= a)",
+   "like": null,
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 1,
+   "id": "the flag under the not: NOT (flag = 1 AND key >= a)",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 1,
+   "id": "the not on the criterion: (flag = 0 OR NOT (key >= a))",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 1,
+   "id": "specialised: NOT (key >= a AND key <= b)",
+   "like": null,
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 1,
+   "id": "the flags under the not: NOT (guarded and)",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "String",
+   "analyzer": 1,
+   "id": "the not on the criteria: guarded or of the negated",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "String",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "and((sym in (-Inf, 'K50']), (sym in ['K07', 'K07']))",
+   "granules": "2/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "id": "specialised: NOT (key >= a)",
+   "like": null,
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "id": "the flag under the not: NOT (flag = 1 AND key >= a)",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "id": "the not on the criterion: (flag = 0 OR NOT (key >= a))",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "id": "specialised: NOT (key >= a AND key <= b)",
+   "like": null,
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "id": "the flags under the not: NOT (guarded and)",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "id": "the not on the criteria: guarded or of the negated",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "true",
+   "granules": "64/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 0,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "and((sym in (-Inf, 'K50']), (sym in ['K07', 'K07']))",
+   "granules": "2/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "id": "specialised: NOT (key >= a)",
+   "like": null,
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "id": "the flag under the not: NOT (flag = 1 AND key >= a)",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "id": "the not on the criterion: (flag = 0 OR NOT (key >= a))",
+   "like": "specialised: NOT (key >= a)",
+   "condition": "(sym in (-Inf, 'K10'))",
+   "granules": "10/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "id": "specialised: NOT (key >= a AND key <= b)",
+   "like": null,
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "id": "the flags under the not: NOT (guarded and)",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "64/64"
+  },
+  {
+   "section": "not",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "id": "the not on the criteria: guarded or of the negated",
+   "like": "specialised: NOT (key >= a AND key <= b)",
+   "condition": "or((sym in ('K12', +Inf)), (sym in (-Inf, 'K10')))",
+   "granules": "62/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 1,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "true",
+   "granules": "64/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a",
+   "like": null,
+   "condition": "(sym in ['K07', 'K07'])",
+   "granules": "2/64"
+  },
+  {
+   "section": "redundant",
+   "key": "LowCardinality(String)",
+   "analyzer": 1,
+   "optimize_redundant_comparisons": 0,
+   "id": "key = a AND key <= b, which the first implies",
+   "like": "key = a",
+   "condition": "and((sym in (-Inf, 'K50']), (sym in ['K07', 'K07']))",
+   "granules": "2/64"
+  }
+ ]
+}

@@ -14,13 +14,29 @@ import { rng } from "./generate.ts";
 const db = engine();
 const both = [0, 1] as const;
 
-/** 64 symbols K00 to K63 in a table sorted by them, one granule each, with qty the number: what a presence flag is read on (S26). Made once. */
-let keyedTable: ReturnType<typeof tableRef<{ sym: typeof t.String; qty: typeof t.UInt32 }>> | undefined;
-function flagged() {
-  if (keyedTable) return keyedTable;
-  db.exec("CREATE TABLE market.flagged (sym String, qty UInt32) ENGINE = MergeTree ORDER BY sym SETTINGS index_granularity = 1");
-  db.exec("INSERT INTO market.flagged SELECT concat('K', leftPad(toString(number), 2, '0')), number FROM numbers(64)");
-  return (keyedTable = tableRef("market", "flagged", { sym: t.String, qty: t.UInt32 }));
+/**
+ * 64 symbols K00 to K63 in a table sorted by them, one granule each, with qty the number: what a presence flag is read on (S26).
+ * Made once for each type of key: a `String`, and a `LowCardinality(String)`, which the server encodes and compares its own way.
+ */
+type Keyed = ReturnType<typeof tableRef<{ sym: typeof t.String; qty: typeof t.UInt32 }>>;
+const KEYS = ["String", "LowCardinality(String)"] as const;
+const keyedTables = new Map<string, Keyed>();
+function flagged(key: (typeof KEYS)[number] = "String"): Keyed {
+  const made = keyedTables.get(key);
+  if (made) return made;
+  const name = key === "String" ? "flagged" : "flagged_lc";
+  db.exec(`CREATE TABLE market.${name} (sym ${key}, qty UInt32) ENGINE = MergeTree ORDER BY sym SETTINGS index_granularity = 1`);
+  db.exec(`INSERT INTO market.${name} SELECT concat('K', leftPad(toString(number), 2, '0')), number FROM numbers(64)`);
+  const table: Keyed = tableRef("market", name, { sym: key === "String" ? t.String : t.LowCardinality(t.String), qty: t.UInt32 });
+  keyedTables.set(key, table);
+  return table;
+}
+
+/** Granules the primary key selects, as EXPLAIN prints them: "selected/all". A plan with no condition on the key prints none, and reads them all. */
+function granules(frame: { sql(): { sql: string } }, sent: Record<string, unknown>, tail: string, all = "64/64", session: Record<string, string> = {}): string {
+  const compiled = frame.sql();
+  const plan = db.query(`EXPLAIN indexes = 1 ${compiled.sql} ${tail}`, { ...wireParams(compiled as never), ...sent }, session).map((line) => Object.values(line)[0]).join("\n");
+  return /Granules: (\d+\/\d+)/.exec(plan.slice(plan.indexOf("PrimaryKey")))?.[1] ?? all;
 }
 
 test("the engine is ClickHouse 26 or later", () => {
@@ -161,6 +177,101 @@ test("S15 [fixture]: a range is half-open, to the tick", () => {
   assert.equal(n("2026-10-05T16:31:00+02:00", "2026-10-05T14:31:00.001Z"), "1");
 });
 
+/** The four ways a time column is zoned: not at all, in a zone that is not UTC, and each again at a finer precision. */
+const ZONED = [
+  ["plain", "DateTime", t.DateTime()],
+  ["tokyo", "DateTime('Asia/Tokyo')", t.DateTime("Asia/Tokyo")],
+  ["fine", "DateTime64(3)", t.DateTime64(3)],
+  ["ny", "DateTime64(6, 'America/New_York')", t.DateTime64(6, "America/New_York")],
+] as const;
+
+test("S15, S25 [fixture]: an instant is sent as text in a slot typed in UTC: beside a column of any zone or of none it is the same instant and reads the key, whatever zone the session has and however it reads dates", () => {
+  // 48 rows an hour apart from 2026-10-05T14:30:00Z, written from epoch numbers, which no zone can move, and sorted by the instant, one granule each.
+  const sessions = ["UTC", "America/New_York", "Asia/Kolkata"];
+  const formats = ["basic", "best_effort", "best_effort_us"];
+  const row = (s: number, n: number) => [{ s: String(s), n: String(n) }];
+  for (const [name, text, type] of ZONED) {
+    const seconds = "1791210600 + number * 3600";
+    db.exec(`CREATE TABLE market.zoned_${name} (k UInt32, at ${text}) ENGINE = MergeTree ORDER BY at SETTINGS index_granularity = 1`);
+    db.exec(`INSERT INTO market.zoned_${name} SELECT number, CAST(${text.startsWith("DateTime64") ? `toDecimal64(${seconds}, ${text[11]})` : seconds} AS ${text}) FROM numbers(48)`);
+    const zoned = tableRef("market", `zoned_${name}`, { k: t.UInt32, at: type });
+    const total = (frame: typeof zoned) => frame.agg((r) => ({ s: r.k.sum(), n: count() }));
+    const utc = text.startsWith("DateTime64") ? `DateTime64(${text[11]}, 'UTC')` : "DateTime('UTC')";
+    // Six hours from 20:30 UTC are the rows 6 to 11. Every way an instant is sent: a literal, a list of them, a parameter bound where the
+    // plan is compiled, one typed with a zone of its own, and an optional one left to whoever runs the query.
+    const range = total(zoned.filter((r) => r.at.inRange("2026-10-05T20:30:00Z", "2026-10-06T02:30:00Z")));
+    const listed = total(zoned.filter((r) => r.at.isIn(["2026-10-05T17:30:00Z", "2026-10-07T08:30:00+02:00"])));
+    const bound = total(zoned.filter((r) => [r.at.ge(param("from")), r.at.isIn(param("these"))])).bind({ from: "2026-10-05T20:30:00Z", these: ["2026-10-05T17:30:00Z", new Date("2026-10-06T01:30:00Z")] });
+    const typed = total(zoned.filter((r) => r.at.lt(param("to", t.DateTime("Asia/Tokyo"))))).bind({ to: "2026-10-05T20:30:00Z" });
+    const optional = total(zoned.filter((r) => r.at.ge(param.optional("from"))));
+    // The slot is the column's precision in UTC, in the SQL and in what the query reports of its parameters.
+    assert.equal(/ WHERE (.*)$/.exec(range.sql().sql)?.[1], `((_chdf_0.\`at\` >= {_chdf_p0:${utc}}) AND (_chdf_0.\`at\` < {_chdf_p1:${utc}}))`, name);
+    assert.deepEqual(range.sql().params.map((one) => one.type), [utc, utc], name);
+    assert.deepEqual(bound.sql().params.map((one) => [one.name, one.type]), [["from", utc], ["these", `Array(${utc})`]], name);
+    assert.deepEqual(typed.sql().params.map((one) => one.type), ["DateTime('UTC')"], name);
+    assert.deepEqual(optional.sql().unbound, [{ name: "from", type: utc, required: false, many: false }], name);
+    for (const zone of sessions) {
+      for (const format of formats) {
+        // Settings of the request, as a client sets them: they hold while the parameters are read, which is where a zone could move an instant.
+        const session = { session_timezone: zone, date_time_input_format: format };
+        const which = `${text}, a session in ${zone} reading dates as ${format}`;
+        assert.deepEqual(db.run(range, {}, {}, session), row(51, 6), which);
+        assert.deepEqual(db.run(listed, {}, {}, session), row(43, 2), which);
+        assert.deepEqual(db.run(bound, {}, {}, session), row(11, 1), which);
+        assert.deepEqual(db.run(typed, {}, {}, session), row(15, 6), which);
+        // Omitted, the parameter still travels: the first instant of the epoch, which a number could not carry. Set, it is the rows from 40 on.
+        assert.deepEqual(db.run(optional, {}, {}, session), row(1128, 48), which);
+        assert.deepEqual(db.run(optional, {}, setParams(optional, { from: "2026-10-07T06:30:00Z" }), session), row(348, 8), which);
+        // The key is read: six rows of 48 are six granules or seven.
+        assert.match(granules(range, {}, "", "48/48", session), /^[67]\/48$/, which);
+      }
+    }
+  }
+  // The control: the same text in a slot of the column's own type is read in the session's zone, or in the column's, and selects
+  // other rows. So this test can see a slot that is not typed in UTC.
+  const text = { a: "2026-10-05 20:30:00", b: "2026-10-06 02:30:00" };
+  assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_plain WHERE at >= {a:DateTime} AND at < {b:DateTime}", text, { session_timezone: "America/New_York" }), [{ s: "75" }]);
+  assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_tokyo WHERE at >= {a:DateTime('Asia/Tokyo')} AND at < {b:DateTime('Asia/Tokyo')}", text), [{ s: "3" }]);
+});
+
+test("S15 [fixture]: an instant that is selected and not only compared keeps the type it was given, and is the same instant, whatever zone the session has", () => {
+  // Its slot is typed in UTC, so where its type is read the printer brings it back: a CAST for a type that names a zone, and
+  // through a number, which has no zone, for one that names none. A comparison takes the slot as it is.
+  const at = "2026-10-05T14:30:00.250Z";
+  const one = trades.filter((r) => r.qty.eq(5));
+  const written = (type: unknown) => /^SELECT (.*) AS `v` FROM/.exec(one.select(() => ({ v: lit("2026-10-05T14:30:00Z" as never, type as never) })).sql().sql)?.[1]?.replace(/_chdf_p\d+/, "p");
+  assert.equal(written(t.DateTime("UTC")), "{p:DateTime('UTC')}");
+  assert.equal(written(t.DateTime("Asia/Tokyo")), "CAST({p:DateTime('UTC')} AS DateTime('Asia/Tokyo'))");
+  assert.equal(written(t.DateTime()), "CAST(toUnixTimestamp({p:DateTime('UTC')}) AS DateTime)");
+  assert.equal(written(t.DateTime64(3)), "CAST(CAST({p:DateTime64(3, 'UTC')} AS Decimal(38, 3)) AS DateTime64(3))");
+  assert.equal(written(t.DateTime64(6, "America/New_York")), "CAST({p:DateTime64(6, 'UTC')} AS DateTime64(6, 'America/New_York'))");
+  for (const [, text, type] of [...ZONED, ["", "DateTime('UTC')", t.DateTime("UTC")], ["", "DateTime64(9)", t.DateTime64(9)], ["", "DateTime64(0)", t.DateTime64(0)], ["", "DateTime64(0, 'Asia/Kolkata')", t.DateTime64(0, "Asia/Kolkata")]] as const) {
+    const precision = text.startsWith("DateTime64") ? Number(text[11]) : 0;
+    const value = precision ? at : at.replace(".250", "");
+    const ticks = String(1791210600n * 10n ** BigInt(precision) + (precision ? 250n * 10n ** BigInt(precision - 3) : 0n));
+    const frames = [one.select(() => ({ v: lit(value as never, type as never) })), one.select(() => ({ v: param("p", type as never) })).bind({ p: value })];
+    for (const frame of frames) {
+      const compiled = frame.sql();
+      for (const zone of ["UTC", "America/New_York", "Asia/Kolkata"]) {
+        for (const keep of both) {
+          const got = db.query(`SELECT toTypeName(v) AS type, toString(${text.startsWith("DateTime64") ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${compiled.sql}) SETTINGS cast_keep_nullable = ${keep}`, wireParams(compiled), { session_timezone: zone });
+          assert.deepEqual(got, [{ type: text, ticks }], `${text}, a session in ${zone}, cast_keep_nullable ${keep}: ${compiled.sql}`);
+        }
+      }
+    }
+  }
+  // The ends of each type come through the conversion too: the first and last second of a DateTime, the years 1 and 9999, and the ends of 64 bits of nanoseconds.
+  for (const [type, value, ticks] of [
+    [t.DateTime(), "1970-01-01T00:00:00Z", "0"], [t.DateTime(), "2106-02-07T06:28:15Z", "4294967295"], [t.DateTime("Asia/Tokyo"), "1970-01-01T00:00:00Z", "0"],
+    [t.DateTime64(3), new Date(-62135596800000), "-62135596800000"], [t.DateTime64(3), "1969-12-31T23:59:59.500Z", "-500"], [t.DateTime64(6, "America/New_York"), "9999-12-31T23:59:59.999999Z", "253402300799999999"],
+    [t.DateTime64(9), "1677-09-21T00:12:43.145224192Z", "-9223372036854775808"], [t.DateTime64(9), "2262-04-11T23:47:16.854775807Z", "9223372036854775807"],
+  ] as const) {
+    const compiled = one.select(() => ({ v: lit(value as never, type as never) })).sql();
+    const got = db.query(`SELECT toTypeName(v) AS type, toString(${type.text.startsWith("DateTime64") ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${compiled.sql})`, wireParams(compiled), { session_timezone: "America/New_York" });
+    assert.deepEqual(got, [{ type: type.text, ticks }], `${inspect(value)} as ${type.text}`);
+  }
+});
+
 test("S25, S26 [fixture]: parameters bind by type, and an omitted one removes its criterion", () => {
   const frame = trades.filter((r) => [r.side.eq(param("side")), r.symbol.isIn(param.optional("symbols")), r.qty.between(param.optional("lo"), param.optional("hi"))]).agg(() => ({ n: count() }));
   const n = (values: Record<string, BindValue>) => db.run(frame.bind(values))[0]?.["n"];
@@ -207,15 +318,18 @@ test("S26 [fixture]: the server folds a presence flag before it reads the key, a
 
 test("S26 [fixture]: an optional parameter left unbound compiles behind its presence flag: sent as omitted or set it gives the rows of the query with the criterion removed or bound, and reads the key as that query does", () => {
   // What `sql()` writes for spec §10's presence flags, on real values.
-  const keyed = flagged();
   const p = (name: string) => param.optional(name);
-  const total = (frame: typeof keyed) => frame.agg((r) => ({ s: r.qty.sum(), n: count() }));
+  const total = (frame: Keyed) => frame.agg((r) => ({ s: r.qty.sum(), n: count() }));
   const row = (s: number, n: number) => [{ s: String(s), n: String(n) }];
   /** A frame, the values that set its parameters, and the pinned answer for each set of them that is sent: "" is none. */
-  const cases: readonly (readonly [what: string, frame: ReturnType<typeof total>, values: Record<string, BindValue>, answers: Record<string, ReturnType<typeof row>>])[] = [
+  type Case = readonly [what: string, frame: ReturnType<typeof total>, values: Record<string, BindValue>, answers: Record<string, ReturnType<typeof row>>];
+  const cases = (keyed: Keyed): readonly Case[] => [
     ["beside an and", total(keyed.filter((r) => r.sym.eq(p("a")))), { a: "K07" }, { "": row(2016, 64), a: row(7, 1) }],
     ["beside an or", total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq("K01")))), { a: "K07" }, { "": row(1, 1), a: row(8, 2) }],
     ["under a not", total(keyed.filter((r) => r.sym.eq(p("a")).not())), { a: "K07" }, { "": row(2016, 64), a: row(2009, 63) }],
+    // A range under a not, where what the key is given shows: the symbols below K10 are ten granules, and a flag under the not would read all 64 (experiment E14).
+    ["a range under a not", total(keyed.filter((r) => r.sym.ge(p("a")).not())), { a: "K10" }, { "": row(2016, 64), a: row(45, 10) }],
+    ["a range under a not, beside an or", total(keyed.filter((r) => r.sym.ge(p("a")).not().or(r.sym.eq("K60")))), { a: "K10" }, { "": row(60, 1), a: row(105, 11) }],
     ["a list", total(keyed.filter((r) => r.sym.isIn(p("a")))), { a: ["K07", "K08"] }, { "": row(2016, 64), a: row(15, 2) }],
     ["a range, each bound on its own", total(keyed.filter((r) => r.sym.between(p("a"), p("b")))), { a: "K10", b: "K12" }, { "": row(2016, 64), a: row(1971, 54), b: row(78, 13), "a,b": row(33, 3) }],
     ["two parameters in one criterion, which goes when either does", total(keyed.filter((r) => r.qty.add(param.optional("a", t.UInt32)).lt(param.optional("b", t.UInt64)))), { a: 5, b: 20 }, { "": row(2016, 64), a: row(2016, 64), b: row(2016, 64), "a,b": row(105, 15) }],
@@ -223,108 +337,131 @@ test("S26 [fixture]: an optional parameter left unbound compiles behind its pres
     ["one parameter in two criteria", total(keyed.filter((r) => [r.sym.ge(p("a")), r.sym.le(p("a")).or(r.qty.gt(60))])), { a: "K30" }, { "": row(186, 3), a: row(216, 4) }],
     ["an and with an operand that stays, beside an or", total(keyed.filter((r) => r.sym.ge(p("a")).and(r.qty.lt(40)).or(r.sym.eq(p("b")).and(r.qty.gt(1))))), { a: "K38", b: "K50" }, { "": row(2016, 64), a: row(2015, 62), b: row(830, 41), "a,b": row(127, 3) }],
     ["a reduction's where", keyed.agg((r) => ({ s: r.qty.sum().where(r.sym.eq(p("a"))), n: count().where(r.sym.eq(p("a")).not()) })), { a: "K07" }, { "": row(2016, 64), a: row(7, 63) }],
+    // What the two forms alone cannot say, and a guard on the flags does (decision 0032), each where it is written for. An or whose
+    // every operand may go is gone once they have, which is true beside an and; the forms alone would make it false.
+    ["an or whose every operand may go, beside an and", total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq(p("b"))))), { a: "K07", b: "K09" }, { "": row(2016, 64), a: row(7, 1), b: row(9, 1), "a,b": row(16, 2) }],
+    ["such an or beside a predicate that stays", total(keyed.filter((r) => [r.sym.eq(p("a")).or(r.sym.eq(p("b"))), r.qty.gt(8)])), { a: "K07", b: "K09" }, { "": row(1980, 55), a: row(0, 0), b: row(9, 1), "a,b": row(9, 1) }],
+    ["such an or under a not", total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq(p("b"))).not())), { a: "K07", b: "K09" }, { "": row(2016, 64), a: row(2009, 63), b: row(2007, 63), "a,b": row(2000, 62) }],
+    // An and whose every operand may go is false beside an or once they have, and the or keeps its other operand; the forms alone would make it true.
+    ["an and whose every operand may go, beside an or with an operand that stays", total(keyed.filter((r) => r.sym.ge(p("a")).and(r.sym.le(p("b"))).or(r.sym.eq("K01")))), { a: "K10", b: "K12" }, { "": row(1, 1), a: row(1972, 55), b: row(78, 13), "a,b": row(34, 4) }],
+    ["such an and under a not", total(keyed.filter((r) => r.sym.ge(p("a")).and(r.sym.le(p("b"))).not())), { a: "K10", b: "K12" }, { "": row(2016, 64), a: row(45, 10), b: row(1938, 51), "a,b": row(1983, 61) }],
+    // The guard over more flags: three operands, a guarded and inside a guarded or, and a criterion behind two flags beside one behind a third.
+    ["three operands behind one guard", total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq(p("b"))).or(r.sym.eq(p("c"))))), { a: "K07", b: "K09", c: "K11" }, { "": row(2016, 64), a: row(7, 1), b: row(9, 1), c: row(11, 1), "a,b": row(16, 2), "a,c": row(18, 2), "b,c": row(20, 2), "a,b,c": row(27, 3) }],
+    ["a guarded and inside a guarded or", total(keyed.filter((r) => r.sym.eq(p("a")).and(r.qty.lt(p("b"))).or(r.sym.eq(p("c"))))), { a: "K07", b: 20, c: "K50" }, { "": row(2016, 64), a: row(7, 1), b: row(190, 20), c: row(50, 1), "a,b": row(7, 1), "a,c": row(57, 2), "b,c": row(240, 21), "a,b,c": row(57, 2) }],
+    ["a criterion behind two flags beside one behind a third", total(keyed.filter((r) => r.qty.add(param.optional("a", t.UInt32)).lt(param.optional("b", t.UInt64)).or(r.sym.eq(p("c"))))), { a: 5, b: 20, c: "K50" }, { "": row(2016, 64), a: row(2016, 64), b: row(2016, 64), c: row(50, 1), "a,b": row(105, 15), "a,c": row(50, 1), "b,c": row(50, 1), "a,b,c": row(155, 16) }],
   ];
-  /** Granules the primary key selects, as EXPLAIN prints them: "selected/all". A plan with no condition on the key prints none, and reads them all. */
-  const granules = (frame: ReturnType<typeof total>, sent: Record<string, unknown>, tail: string) => {
-    const compiled = frame.sql();
-    const plan = db.query(`EXPLAIN indexes = 1 ${compiled.sql} ${tail}`, { ...wireParams(compiled), ...sent }).map((line) => Object.values(line)[0]).join("\n");
-    return /Granules: (\d+\/\d+)/.exec(plan.slice(plan.indexOf("PrimaryKey")))?.[1] ?? "64/64";
-  };
-  for (const analyzer of both) {
-    const tail = `SETTINGS enable_analyzer = ${analyzer}`;
-    for (const [what, frame, values, answers] of cases) {
-      assert.deepEqual(frame.sql().unbound.map((u) => [u.name, u.required]), Object.keys(values).map((name) => [name, false]), what);
-      for (const [names, answer] of Object.entries(answers)) {
-        const which = `${what}, sent: ${names || "none"}, analyzer ${analyzer}`;
-        const set = Object.fromEntries(Object.entries(values).filter(([name]) => names.split(",").includes(name)));
-        const sent = setParams(frame, set);
-        // The same frame with each parameter bound or omitted where it is compiled: the query that S26 removes criteria from.
-        const specialised = frame.bind(Object.fromEntries(Object.keys(values).map((name) => [name, set[name]])));
-        assert.deepEqual(db.run(frame, { enable_analyzer: analyzer }, sent), answer, which);
-        assert.deepEqual(db.run(specialised, { enable_analyzer: analyzer }), answer, which);
-        assert.equal(granules(frame, sent, tail), granules(specialised, {}, tail), which);
+  for (const key of KEYS) {
+    for (const analyzer of both) {
+      const tail = `SETTINGS enable_analyzer = ${analyzer}`;
+      for (const [what, frame, values, answers] of cases(flagged(key))) {
+        assert.deepEqual(frame.sql().unbound.map((u) => [u.name, u.required]), Object.keys(values).map((name) => [name, false]), what);
+        assert.equal(Object.keys(answers).length, 1 << Object.keys(values).length, `${what}: an answer for every set of its parameters`);
+        for (const [names, answer] of Object.entries(answers)) {
+          const which = `${what}, sent: ${names || "none"}, a ${key} key, analyzer ${analyzer}`;
+          const set = Object.fromEntries(Object.entries(values).filter(([name]) => names.split(",").includes(name)));
+          const sent = setParams(frame, set);
+          // The same frame with each parameter bound or omitted where it is compiled: the query that S26 removes criteria from.
+          const specialised = frame.bind(Object.fromEntries(Object.keys(values).map((name) => [name, set[name]])));
+          assert.deepEqual(db.run(frame, { enable_analyzer: analyzer }, sent), answer, which);
+          assert.deepEqual(db.run(specialised, { enable_analyzer: analyzer }), answer, which);
+          assert.equal(granules(frame, sent, tail), granules(specialised, {}, tail), which);
+        }
       }
+      // The key is read: one symbol is one granule or two of the 64, and nothing sent reads them all.
+      const [, one, value] = cases(flagged(key))[0]!;
+      assert.match(granules(one, setParams(one, value), tail), /^[12]\/64$/, `a ${key} key, analyzer ${analyzer}`);
+      assert.equal(granules(one, {}, tail), "64/64", `a ${key} key, analyzer ${analyzer}`);
+      // And behind a guard: two symbols of an or are two granules or up to four, and a range of three behind a guarded and is three or four with its neighbour.
+      const [, either, symbols] = cases(flagged(key)).find(([what]) => what === "an or whose every operand may go, beside an and")!;
+      assert.match(granules(either, setParams(either, symbols), tail), /^[234]\/64$/, `a ${key} key, analyzer ${analyzer}`);
+      assert.equal(granules(either, {}, tail), "64/64", `a ${key} key, analyzer ${analyzer}`);
+      const [, range, bounds] = cases(flagged(key)).find(([what]) => what === "an and whose every operand may go, beside an or with an operand that stays")!;
+      assert.match(granules(range, setParams(range, bounds), tail), /^[4-6]\/64$/, `a ${key} key, analyzer ${analyzer}`);
+      assert.match(granules(range, {}, tail), /^[12]\/64$/, `a ${key} key, analyzer ${analyzer}`);
+      // And under a not: the ten symbols below K10 are ten granules or eleven, where a flag under the not would read them all.
+      const [, below, bound] = cases(flagged(key)).find(([what]) => what === "a range under a not")!;
+      assert.match(granules(below, setParams(below, bound), tail), /^1[01]\/64$/, `a ${key} key, analyzer ${analyzer}`);
     }
-    // The key is read: one symbol is one granule or two of the 64, and nothing sent reads them all.
-    const [, one, value] = cases[0]!;
-    assert.match(granules(one, setParams(one, value), tail), /^[12]\/64$/, `analyzer ${analyzer}`);
-    assert.equal(granules(one, {}, tail), "64/64", `analyzer ${analyzer}`);
   }
-  // The text itself: the two spellings of spec §10, and no other spelling of a flag.
-  const where = (frame: { sql(): { sql: string } }) => / WHERE (.*)$/.exec(frame.sql().sql)?.[1];
-  assert.equal(where(cases[0]![1]), "({_chdf_set_a:UInt8} = 0 OR (_chdf_0.`sym` = {a:String}))");
-  assert.equal(where(cases[1]![1]), "(({_chdf_set_a:UInt8} = 1 AND (_chdf_0.`sym` = {a:String})) OR (_chdf_0.`sym` = {_chdf_p0:String}))");
+  // The text itself: the four spellings of spec §10, and no other spelling of a flag.
+  const keyed = flagged();
+  const where = (what: string) => / WHERE (.*)$/.exec(cases(keyed).find(([name]) => name === what)![1].sql().sql)?.[1];
+  const [fa, fb] = ["{_chdf_set_a:UInt8}", "{_chdf_set_b:UInt8}"];
+  assert.equal(where("beside an and"), `(${fa} = 0 OR (_chdf_0.\`sym\` = {a:String}))`);
+  assert.equal(where("beside an or"), `((${fa} = 1 AND (_chdf_0.\`sym\` = {a:String})) OR (_chdf_0.\`sym\` = {_chdf_p0:String}))`);
+  assert.equal(where("an or whose every operand may go, beside an and"), `((${fa} = 0 AND ${fb} = 0) OR ((${fa} = 1 AND (_chdf_0.\`sym\` = {a:String})) OR (${fb} = 1 AND (_chdf_0.\`sym\` = {b:String}))))`);
+  assert.equal(
+    where("an and whose every operand may go, beside an or with an operand that stays"),
+    `(((${fa} = 1 OR ${fb} = 1) AND ((${fa} = 0 OR (_chdf_0.\`sym\` >= {a:String})) AND (${fb} = 0 OR (_chdf_0.\`sym\` <= {b:String})))) OR (_chdf_0.\`sym\` = {_chdf_p0:String}))`,
+  );
   // Whoever runs it sends every flag, and a value for a parameter that is omitted too: the server reads each substitution.
-  const [, frame] = cases[0]!;
+  const [, frame] = cases(keyed)[0]!;
   assert.deepEqual(wireParams(frame.sql()), { _chdf_set_a: "0", a: "" });
   assert.throws(() => db.query(frame.sql().sql, { _chdf_set_a: "0" }), /Substitution `a` is not set/);
-
-  // What the two forms cannot say is refused by name (decision 0031): an or whose every operand may go, beside an and.
-  // S26 says the or goes with its operands, which is true there; the forms make it false.
+  // A guard asks only the flags that are left. With one of the two bound, or omitted where the plan is compiled, an operand stays or the or is one criterion.
   const either = total(keyed.filter((r) => r.sym.eq(p("a")).or(r.sym.eq(p("b")))));
-  assert.throws(() => either.sql(), /^ChdfError: E-CAPABILITY: sql\(\) with "a", "b" unbound where every operand of an or/);
-  // With one of the two bound, or omitted where the plan is compiled, an operand stays or the or is one criterion: it compiles.
   const half = either.bind({ b: "K09" });
   assert.deepEqual(db.run(half, {}, setParams(half, { a: "K07" })), row(16, 2));
   assert.deepEqual(db.run(half), row(9, 1));
   assert.deepEqual(db.run(either.bind({ b: undefined })), row(2016, 64));
-  // Measured for whoever rules on it, and not written by `sql()`: a condition on the flags alone before the or says when it
-  // has gone. It gives the rows S26 gives and reads the key as the specialised query does, with the analyzer on and off.
-  const [fa, fb] = ["{_chdf_set_a:UInt8}", "{_chdf_set_b:UInt8}"];
-  const guarded = `((${fa} = 0 AND ${fb} = 0) OR ((${fa} = 1 AND sym = {a:String}) OR (${fb} = 1 AND sym = {b:String})))`;
-  const raw = (where: string, params: Record<string, unknown>, tail: string) => {
-    const sum = db.query(`SELECT ifNull(sum(qty), 0) AS s FROM market.flagged WHERE ${where} ${tail}`, params)[0]?.["s"];
-    const plan = db.query(`EXPLAIN indexes = 1 SELECT sum(qty) AS s FROM market.flagged WHERE ${where} ${tail}`, params).map((line) => Object.values(line)[0]).join("\n");
-    return [sum, /Granules: (\d+\/\d+)/.exec(plan.slice(plan.indexOf("PrimaryKey")))?.[1] ?? "64/64"];
-  };
-  for (const analyzer of both) {
-    const tail = `SETTINGS enable_analyzer = ${analyzer}`;
-    const sent = (a: number, b: number) => ({ _chdf_set_a: a, a: a ? "K07" : "", _chdf_set_b: b, b: b ? "K09" : "" });
-    assert.deepEqual(raw(guarded, sent(0, 0), tail), ["2016", "64/64"], `analyzer ${analyzer}`);
-    assert.deepEqual(raw(guarded, sent(1, 0), tail), raw("sym = {a:String}", { a: "K07" }, tail), `analyzer ${analyzer}`);
-    assert.deepEqual(raw(guarded, sent(0, 1), tail), raw("sym = {b:String}", { b: "K09" }, tail), `analyzer ${analyzer}`);
-    assert.deepEqual(raw(guarded, sent(1, 1), tail), raw("(sym = {a:String} OR sym = {b:String})", { a: "K07", b: "K09" }, tail), `analyzer ${analyzer}`);
-    assert.equal(raw(guarded, sent(1, 1), tail)[0], "16");
-  }
 });
 
-test("presence flags: on drawn trees of and, or and not over criteria on optional parameters, what is sent with each set of them is what the query with the other criteria removed gives", () => {
+test("S26 [property]: on drawn trees of and, or and not over criteria on optional parameters, what is sent with each set of them gives the rows of the query with the other criteria removed, and reads the key as that query does", () => {
   // The server is to make the removal S26 makes (spec §10). Every tree a seed draws is run flagged, once for each set of its
-  // parameters, beside the same frame with those bound and the others omitted where it is compiled.
-  const keyed = flagged();
+  // parameters, beside the same frame with those bound and the others omitted where it is compiled. Nothing drawn is refused.
   const values: Record<string, BindValue> = { a: "K07", b: 20, c: "K50" };
-  const next = rng(26);
-  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
-  type R = (typeof keyed)["c"];
-  const criterion = (r: R) => pick([() => r.sym.eq(param.optional("a")), () => r.sym.ge(param.optional("a")), () => r.qty.lt(param.optional("b")), () => r.sym.le(param.optional("c")), () => r.qty.add(param.optional("b", t.UInt32)).gt(70), () => r.sym.eq("K01"), () => r.qty.gt(40)])();
-  const tree = (r: R, depth: number): ReturnType<typeof criterion> => {
-    const roll = next();
-    if (depth === 0 || roll < 0.25) return criterion(r);
-    if (roll < 0.4) return tree(r, depth - 1).not();
-    return roll < 0.7 ? tree(r, depth - 1).and(tree(r, depth - 1)) : tree(r, depth - 1).or(tree(r, depth - 1));
-  };
-  let [refused, compared] = [0, 0];
-  for (let drawn = 0; drawn < 60; drawn++) {
-    const frame = keyed.filter((r) => Array.from({ length: 1 + Math.floor(next() * 2) }, () => tree(r, 3))).agg((r) => ({ s: r.qty.sum(), n: count(), lo: r.sym.min() }));
-    let compiled: ReturnType<typeof frame.sql>;
-    try {
-      compiled = frame.sql();
-    } catch (error) {
-      // A tree the two forms cannot say: refused by name, never written another way.
-      assert.match(String(error), /^ChdfError: E-CAPABILITY: sql\(\) with .* unbound where every operand of an or/, `tree ${drawn}`);
-      refused++;
-      continue;
-    }
-    assert.ok(!/_chdf_set_\w+:UInt8\} = 0 AND |_chdf_set_\w+:UInt8\} = 1 OR /.test(compiled.sql), `tree ${drawn}: a flag in a form that is not one of the two\n${compiled.sql}`);
-    const names = compiled.unbound.map((u) => u.name);
-    for (let set = 0; set < 1 << names.length; set++) {
-      const sent = Object.fromEntries(names.filter((_, i) => set & (1 << i)).map((name) => [name, values[name]!]));
-      const specialised = frame.bind(Object.fromEntries(names.map((name) => [name, sent[name]])));
-      assert.deepEqual(db.run(frame, {}, setParams(frame, sent)), db.run(specialised), `tree ${drawn}, sent: ${Object.keys(sent).join(",") || "none"}\n${compiled.sql}`);
-      compared++;
+  type R = Keyed["c"];
+  let [guarded, negated, compared, keyRead] = [0, 0, 0, 0];
+  const redundant = Object.keys(db.existing({ optimize_redundant_comparisons: 0 })).length ? ", optimize_redundant_comparisons = 0" : "";
+  for (const [nth, key] of KEYS.entries()) {
+    const keyed = flagged(key);
+    // A seed for each key, so that the trees on one are not the trees on the other.
+    const next = rng(26 + nth);
+    const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+    const criterion = (r: R) => pick([() => r.sym.eq(param.optional("a")), () => r.sym.ge(param.optional("a")), () => r.qty.lt(param.optional("b")), () => r.sym.le(param.optional("c")), () => r.qty.add(param.optional("b", t.UInt32)).gt(70), () => r.sym.eq("K01"), () => r.qty.gt(40)])();
+    const tree = (r: R, depth: number): ReturnType<typeof criterion> => {
+      const roll = next();
+      if (depth === 0 || roll < 0.25) return criterion(r);
+      if (roll < 0.4) return tree(r, depth - 1).not();
+      return roll < 0.7 ? tree(r, depth - 1).and(tree(r, depth - 1)) : tree(r, depth - 1).or(tree(r, depth - 1));
+    };
+    for (let drawn = 0; drawn < 30; drawn++) {
+      const frame = keyed.filter((r) => Array.from({ length: 1 + Math.floor(next() * 2) }, () => tree(r, 3))).agg((r) => ({ s: r.qty.sum(), n: count(), lo: r.sym.min() }));
+      const compiled = frame.sql();
+      const which = `tree ${drawn}, a ${key} key`;
+      // A flag is only ever compared with 0 or with 1, and none stands under a not.
+      assert.ok(!compiled.sql.replace(/\{_chdf_set_\w+:UInt8\} = [01]\b/g, "").includes("_chdf_set_"), `${which}: a flag in a spelling that is not one of the four\n${compiled.sql}`);
+      for (let at = compiled.sql.indexOf("(NOT "); at >= 0; at = compiled.sql.indexOf("(NOT ", at + 1)) {
+        let [depth, to] = [0, at];
+        do depth += compiled.sql[to] === "(" ? 1 : compiled.sql[to] === ")" ? -1 : 0; while (depth > 0 && ++to < compiled.sql.length);
+        assert.ok(!compiled.sql.slice(at, to).includes("_chdf_set_"), `${which}: a flag under a not\n${compiled.sql}`);
+      }
+      if (/_chdf_set_\w+:UInt8\} = 0\)? AND |_chdf_set_\w+:UInt8\} = 1\)? OR /.test(compiled.sql)) guarded++;
+      if (compiled.sql.includes("(NOT ")) negated++;
+      const names = compiled.unbound.map((u) => u.name);
+      for (let set = 0; set < 1 << names.length; set++) {
+        const sent = Object.fromEntries(names.filter((_, i) => set & (1 << i)).map((name) => [name, values[name]!]));
+        const specialised = frame.bind(Object.fromEntries(names.map((name) => [name, sent[name]])));
+        const what = `${which}, sent: ${Object.keys(sent).join(",") || "none"}\n${compiled.sql}`;
+        const rows = db.run(specialised);
+        assert.deepEqual(db.run(frame, {}, setParams(frame, sent)), rows, what);
+        // The key, with the analyzer on for one tree and off for the next. The server's own pass on redundant comparisons is off for both queries: it
+        // rewrites the specialised one where two comparisons on a column make one of them redundant, which folds a contradiction
+        // to nothing read and, on a LowCardinality key, hides the key (experiment E14, issue #136), and it does not see through a
+        // flag. With it off, what differs is one case: a predicate on the key that contradicts itself, where the flagged
+        // query selects no granule and the specialised one a single one. Neither has a row, and the flagged one never reads more.
+        const analyzer = both[drawn % 2]!;
+        const tail = `SETTINGS enable_analyzer = ${analyzer}${redundant}`;
+        const [got, want] = [granules(frame, setParams(frame, sent), tail), granules(specialised, {}, tail)];
+        const read = (text: string) => Number(text.split("/")[0]);
+        assert.ok(got === want || (rows[0]?.["n"] === "0" && read(got) <= read(want)), `${what}\nanalyzer ${analyzer}: ${got} granules, and the specialised query reads ${want}`);
+        if (read(want) < 60) keyRead++;
+        compared++;
+      }
     }
   }
-  assert.ok(refused >= 3 && refused <= 30 && compared >= 100, `${refused} trees refused, ${compared} comparisons`);
+  // What the draw is worth: trees that need a guard, trees with a not, and comparisons where the specialised query reads under 60 of the 64 granules.
+  assert.ok(guarded >= 12 && negated >= 20 && compared >= 200 && keyRead >= 100, `${guarded} trees with a guard, ${negated} with a not, ${compared} comparisons, ${keyRead} of them where the key cuts the read`);
 });
 
 test("S26 [fixture]: an omitted parameter removes its criterion from a reduction's where, and a where left with nothing restricts nothing", () => {
@@ -392,6 +529,20 @@ test("§3.1 rule 3, L8: canonical text survives the wire, for every type that ta
     [t.DateTime64(3, "UTC"), "2026-10-05T14:30:00.25Z", "1791210600250", "2026-10-05 14:30:00.250"],
     [t.DateTime64(9, "UTC"), "2026-10-05T14:30:00.123456789Z", "1791210600123456789", "2026-10-05 14:30:00.123456789"],
     [t.DateTime64(3, "UTC"), "1969-12-31T23:59:58.500Z", "-1500", "1969-12-31 23:59:58.500"],
+    // What a number could not carry (decision 0032): the server refused a DateTime sent as a number below 10 000 and a
+    // DateTime64 from 1 000 to 9 999, and read "-0.500" as half a second after the epoch. As text each is itself.
+    [t.DateTime("UTC"), "1970-01-01T00:00:00Z", "0", "1970-01-01 00:00:00"],
+    [t.DateTime("UTC"), "1970-01-01T02:46:39Z", "9999", "1970-01-01 02:46:39"],
+    [t.DateTime64(3, "UTC"), "1970-01-01T00:00:00Z", "0", "1970-01-01 00:00:00.000"],
+    [t.DateTime64(3, "UTC"), "1970-01-01T00:16:40Z", "1000000", "1970-01-01 00:16:40.000"],
+    [t.DateTime64(3, "UTC"), "1970-01-01T02:46:39.999Z", "9999999", "1970-01-01 02:46:39.999"],
+    [t.DateTime64(3, "UTC"), "1969-12-31T23:59:59.500Z", "-500", "1969-12-31 23:59:59.500"],
+    [t.DateTime64(3, "UTC"), "1969-12-31T23:59:59.999Z", "-1", "1969-12-31 23:59:59.999"],
+    // The ends of what the text can say, which src/value.ts holds a literal to: the years 1 and 9999, and for nanoseconds the ends of 64 bits.
+    [t.DateTime64(3, "UTC"), new Date(-62135596800000), "-62135596800000", "0001-01-01 00:00:00.000"],
+    [t.DateTime64(6, "UTC"), "9999-12-31T23:59:59.999999Z", "253402300799999999", "9999-12-31 23:59:59.999999"],
+    [t.DateTime64(9, "UTC"), "1677-09-21T00:12:43.145224192Z", "-9223372036854775808", "1677-09-21 00:12:43.145224192"],
+    [t.DateTime64(9, "UTC"), "2262-04-11T23:47:16.854775807Z", "9223372036854775807", "2262-04-11 23:47:16.854775807"],
     [t.UUID, "61F0C404-5CB3-11E7-907B-A6006AD3DBA0", "61f0c404-5cb3-11e7-907b-a6006ad3dba0", "61f0c404-5cb3-11e7-907b-a6006ad3dba0"],
     [t.IPv4, "192.168.0.1", "192.168.0.1", "192.168.0.1"],
     [t.IPv6, "2001:DB8:0:0:0:0:0:1", "2001:db8::1", "2001:db8::1"],
@@ -404,12 +555,15 @@ test("§3.1 rule 3, L8: canonical text survives the wire, for every type that ta
     const what = `${inspect(value)} as ${(type as { text: string }).text}`;
     assert.equal(frame.sql().params.at(-1)?.value, canon, what);
     assert.deepEqual(db.run(frame), [{ v: server }], what);
+    // An instant is also held to its ticks, as the server stores them: text that came back as it went could have been misread both ways.
+    const instant = /^DateTime(64)?/.exec((type as { text: string }).text);
+    if (instant) assert.deepEqual(db.query(`SELECT toString(${instant[1] ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${frame.sql().sql})`, wireParams(frame.sql())), [{ ticks: canon }], what);
   }
-  // One second has no wire form yet: the server reads "-0.500" as +0.500. It is refused by name, not sent.
-  const lastSecond = trades.select(() => ({ v: lit("1969-12-31T23:59:59.500Z", t.DateTime64(3, "UTC")) })).sql();
-  assert.equal(lastSecond.params[0]?.value, "-500");
-  assert.throws(() => wireParams(lastSecond), /E-CAPABILITY/);
-  assert.deepEqual(db.query("SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS ms", { p: "-0.500" }), [{ ms: "500" }], "if this fails the server has changed, and the refusal can go");
+  // Past either end a literal is refused before it is sent: the server would clamp a text outside a type's range without a word.
+  for (const [type, value] of [[t.DateTime("UTC"), "2106-02-07T06:28:16Z"], [t.DateTime("UTC"), "1969-12-31T23:59:59Z"], [t.DateTime64(3, "UTC"), new Date(-62135596800001)], [t.DateTime64(9, "UTC"), "2262-04-11T23:47:16.854775808Z"]] as const) {
+    assert.throws(() => lit(value as never, type as never), /^ChdfError: E-TYPE: .* is outside the range of DateTime/, `${inspect(value)} as ${type.text}`);
+  }
+  assert.deepEqual(db.query("SELECT toString(toUnixTimestamp({a:DateTime('UTC')})) AS below, toString(toUnixTimestamp({b:DateTime('UTC')})) AS above", { a: "1900-01-01 00:00:00", b: "2300-01-01 00:00:00" }), [{ below: "0", above: "4294967295" }], "if this fails the server no longer clamps, and only this line goes");
 });
 
 test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a list (decisions/0023)", () => {

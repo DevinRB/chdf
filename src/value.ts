@@ -69,8 +69,12 @@ const INSTANT = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{
 /** Ticks since the epoch at the type's precision. A string must carry a zone designator (S15). */
 function instant(value: unknown, rt: RType, what: string): string {
   const ticks = instantTicks(value, rt, what);
-  // `DateTime` is unsigned 32-bit seconds and `DateTime64` signed 64-bit ticks. Past either, the server saturates.
-  const [min, max] = rt.text.startsWith("DateTime64") ? [-(1n << 63n), (1n << 63n) - 1n] : [0n, (1n << 32n) - 1n];
+  // `DateTime` is unsigned 32-bit seconds and `DateTime64` signed 64-bit ticks. Past either the server saturates, and
+  // it clamps a text outside the range without a word, so the refusal is made here. An instant is sent as text with a
+  // four-digit year (src/wire.ts), so a `DateTime64` is also held to the years 1 to 9999.
+  const second = 10n ** BigInt(rt.precision ?? 0);
+  const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
+  const [min, max] = rt.text.startsWith("DateTime64") ? [-least(1n << 63n, 62_135_596_800n * second), least((1n << 63n) - 1n, 253_402_300_800n * second - 1n)] : [0n, (1n << 32n) - 1n];
   if (ticks < min || ticks > max) fail("E-TYPE", `${show(value)} is outside the range of ${rt.text}.`);
   return ticks.toString();
 }

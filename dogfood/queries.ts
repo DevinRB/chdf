@@ -127,6 +127,17 @@ export const questions: readonly Question[] = [
         .sortBy("milestone"),
   },
   {
+    id: "open-either",
+    asks: "How much is open of one kind of work or in one milestone, whichever is named, or in all?",
+    // Either parameter, both or neither: an `or` whose every operand may be omitted, which goes when both are and is then no
+    // restriction. The two forms of a presence flag could not say that, and this refused until decision 0032 gave them a guard
+    // (issue #125). The report omits both.
+    frame: () =>
+      issues
+        .filter((r) => [r.state.is.open, r.kind.eq(param.optional("kind")).or(r.milestone.eq(param.optional("milestone")))])
+        .agg(() => ({ open: count() })),
+  },
+  {
     id: "friction",
     asks: "How much friction has dogfooding found, and how much is fixed?",
     frame: () =>

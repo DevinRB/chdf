@@ -24,6 +24,7 @@ log_comment
 max_execution_time
 max_rows_to_read
 merge_asof
+optimize_redundant_comparisons
 predefined_query_handler
 prefer_column_name_to_alias
 quantileExactInclusive

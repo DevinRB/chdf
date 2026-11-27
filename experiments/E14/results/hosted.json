@@ -1,0 +1,263 @@
+{
+ "ranAt": "2026-11-27T06:56:54Z",
+ "statements": {
+  "play": 11,
+  "cloud": 8
+ },
+ "servers": {
+  "play": [
+   {
+    "section": "not",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "specialised: NOT (key >= a)",
+    "like": null,
+    "params": {
+     "a": "EUR"
+    },
+    "condition": "(base in (-Inf, 'EUR'))",
+    "granules": "230453/1413760"
+   },
+   {
+    "section": "not",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "the flag under the not: NOT (flag = 1 AND key >= a)",
+    "like": "specialised: NOT (key >= a)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR"
+    },
+    "condition": "(base in (-Inf, 'EUR'))",
+    "granules": "1413760/1413760"
+   },
+   {
+    "section": "not",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "the not on the criterion: (flag = 0 OR NOT (key >= a))",
+    "like": "specialised: NOT (key >= a)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR"
+    },
+    "condition": "(base in (-Inf, 'EUR'))",
+    "granules": "230453/1413760"
+   },
+   {
+    "section": "not",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "specialised: NOT (key >= a AND key <= b)",
+    "like": null,
+    "params": {
+     "a": "EUR",
+     "b": "GBP"
+    },
+    "condition": "or((base in ('GBP', +Inf)), (base in (-Inf, 'EUR')))",
+    "granules": "878406/1413760"
+   },
+   {
+    "section": "not",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "the flags under the not: NOT (guarded and)",
+    "like": "specialised: NOT (key >= a AND key <= b)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR",
+     "_chdf_set_b": 1,
+     "b": "GBP"
+    },
+    "condition": "or((base in ('GBP', +Inf)), (base in (-Inf, 'EUR')))",
+    "granules": "1413760/1413760"
+   },
+   {
+    "section": "not",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "the not on the criteria: guarded or of the negated",
+    "like": "specialised: NOT (key >= a AND key <= b)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR",
+     "_chdf_set_b": 1,
+     "b": "GBP"
+    },
+    "condition": "or((base in ('GBP', +Inf)), (base in (-Inf, 'EUR')))",
+    "granules": "878406/1413760"
+   },
+   {
+    "section": "redundant",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "key = a",
+    "like": null,
+    "params": {
+     "a": "EUR"
+    },
+    "condition": "(base in ['EUR', 'EUR'])",
+    "granules": "318013/1413760"
+   },
+   {
+    "section": "redundant",
+    "table": "blogs.forex",
+    "key": "base LowCardinality(String)",
+    "id": "key = a AND key <= b, which the first implies",
+    "like": "key = a",
+    "params": {
+     "a": "EUR",
+     "b": "USD"
+    },
+    "condition": "true",
+    "granules": "1413760/1413760"
+   },
+   {
+    "section": "not",
+    "table": "default.dns",
+    "key": "domain String",
+    "id": "specialised: NOT (key >= a)",
+    "like": null,
+    "params": {
+     "a": "clickhouse.com."
+    },
+    "condition": "(domain in (-Inf, 'clickhouse.com.'))",
+    "granules": "80782/267491"
+   },
+   {
+    "section": "not",
+    "table": "default.dns",
+    "key": "domain String",
+    "id": "the flag under the not: NOT (flag = 1 AND key >= a)",
+    "like": "specialised: NOT (key >= a)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "clickhouse.com."
+    },
+    "condition": "(domain in (-Inf, 'clickhouse.com.'))",
+    "granules": "267491/267491"
+   },
+   {
+    "section": "not",
+    "table": "default.dns",
+    "key": "domain String",
+    "id": "the not on the criterion: (flag = 0 OR NOT (key >= a))",
+    "like": "specialised: NOT (key >= a)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "clickhouse.com."
+    },
+    "condition": "(domain in (-Inf, 'clickhouse.com.'))",
+    "granules": "80782/267491"
+   }
+  ],
+  "cloud": [
+   {
+    "section": "not",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "specialised: NOT (key >= a)",
+    "like": null,
+    "params": {
+     "a": "EUR"
+    },
+    "condition": "(base in (-Inf, 'EUR'))",
+    "granules": "230455/1413761"
+   },
+   {
+    "section": "not",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "the flag under the not: NOT (flag = 1 AND key >= a)",
+    "like": "specialised: NOT (key >= a)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR"
+    },
+    "condition": "(base in (-Inf, 'EUR'))",
+    "granules": "1413761/1413761"
+   },
+   {
+    "section": "not",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "the not on the criterion: (flag = 0 OR NOT (key >= a))",
+    "like": "specialised: NOT (key >= a)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR"
+    },
+    "condition": "(base in (-Inf, 'EUR'))",
+    "granules": "230455/1413761"
+   },
+   {
+    "section": "not",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "specialised: NOT (key >= a AND key <= b)",
+    "like": null,
+    "params": {
+     "a": "EUR",
+     "b": "GBP"
+    },
+    "condition": "or((base in ('GBP', +Inf)), (base in (-Inf, 'EUR')))",
+    "granules": "878408/1413761"
+   },
+   {
+    "section": "not",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "the flags under the not: NOT (guarded and)",
+    "like": "specialised: NOT (key >= a AND key <= b)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR",
+     "_chdf_set_b": 1,
+     "b": "GBP"
+    },
+    "condition": "or((base in ('GBP', +Inf)), (base in (-Inf, 'EUR')))",
+    "granules": "1413761/1413761"
+   },
+   {
+    "section": "not",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "the not on the criteria: guarded or of the negated",
+    "like": "specialised: NOT (key >= a AND key <= b)",
+    "params": {
+     "_chdf_set_a": 1,
+     "a": "EUR",
+     "_chdf_set_b": 1,
+     "b": "GBP"
+    },
+    "condition": "or((base in ('GBP', +Inf)), (base in (-Inf, 'EUR')))",
+    "granules": "878408/1413761"
+   },
+   {
+    "section": "redundant",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "key = a",
+    "like": null,
+    "params": {
+     "a": "EUR"
+    },
+    "condition": "(base in ['EUR', 'EUR'])",
+    "granules": "318014/1413761"
+   },
+   {
+    "section": "redundant",
+    "table": "forex.forex_v2",
+    "key": "base LowCardinality(String)",
+    "id": "key = a AND key <= b, which the first implies",
+    "like": "key = a",
+    "params": {
+     "a": "EUR",
+     "b": "USD"
+    },
+    "condition": "and((base in (-Inf, 'USD']), (base in ['EUR', 'EUR']))",
+    "granules": "318014/1413761"
+   }
+  ]
+ }
+}

@@ -336,7 +336,7 @@ test("S26 [fixture]: a binding the plan does not use is E-PARAM and names the ne
   assert.equal(refusal(() => sided.bind({ sdie: "BUY" }).advise())?.code, "E-PARAM");
 });
 
-test("S26 [fixture]: an optional parameter left unbound compiles with its presence flag: the two forms of spec §10, a flag for each parameter, and what whoever runs it sends", () => {
+test("S26 [fixture]: an optional parameter left unbound compiles with its presence flag: the four spellings of spec §10, a flag for each parameter, and what whoever runs it sends", () => {
   const where = (made: Frame): string => / WHERE (.*)$/.exec(made.sql().sql)?.[1] ?? "(no filter)";
   const o = (name: string): unknown => optional(name);
   const flag = (name: string): string => `{_chdf_set_${name}:UInt8}`;
@@ -347,9 +347,13 @@ test("S26 [fixture]: an optional parameter left unbound compiles with its presen
   assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).and(row.qty.gt(1)))), `((${flag("p")} = 0 OR ${symbol("p")}) AND (_chdf_0.\`qty\` > {_chdf_p0:UInt32}))`);
   // Beside an or: false when omitted.
   assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).or(row.qty.gt(1)))), `((${flag("p")} = 1 AND ${symbol("p")}) OR (_chdf_0.\`qty\` > {_chdf_p0:UInt32}))`);
-  // A not goes with its operand: it holds the form that is false when omitted, and is then true beside the and it stands in.
-  assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).not())), `(NOT (${flag("p")} = 1 AND ${symbol("p")}))`);
-  assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).not().or(row.qty.gt(1)))), `((NOT (${flag("p")} = 0 OR ${symbol("p")})) OR (_chdf_0.\`qty\` > {_chdf_p0:UInt32}))`);
+  // A not goes with its operand, and is written on the criterion, behind the flag: no flag stands under a not, where the server
+  // would not read the key through it (decision 0032).
+  assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).not())), `(${flag("p")} = 0 OR (NOT ${symbol("p")}))`);
+  assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).not().or(row.qty.gt(1)))), `((${flag("p")} = 1 AND (NOT ${symbol("p")})) OR (_chdf_0.\`qty\` > {_chdf_p0:UInt32}))`);
+  assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).not().not())), `(${flag("p")} = 0 OR ${symbol("p")})`);
+  // A not over what no flag is in is written as it was.
+  assert.equal(where(frame.filter((row: Row) => [row.symbol.eq(o("p")), row.qty.gt(1).or(row.fee.isNull()).not()])), `(${flag("p")} = 0 OR ${symbol("p")}) AND (NOT ((_chdf_0.\`qty\` > {_chdf_p0:UInt32}) OR (_chdf_0.\`fee\` IS NULL)))`);
   // A range is two criteria, each behind the flag of its own bound; a list is one.
   assert.equal(where(frame.filter((row: Row) => row.qty.between(o("lo"), o("hi")))), `((${flag("lo")} = 0 OR (_chdf_0.\`qty\` >= {lo:UInt32})) AND (${flag("hi")} = 0 OR (_chdf_0.\`qty\` <= {hi:UInt32})))`);
   assert.equal(where(frame.filter((row: Row) => row.ts.inRange(o("from"), o("to")))), `((${flag("from")} = 0 OR (_chdf_0.\`ts\` >= {from:DateTime64(3, 'UTC')})) AND (${flag("to")} = 0 OR (_chdf_0.\`ts\` < {to:DateTime64(3, 'UTC')})))`);
@@ -366,15 +370,51 @@ test("S26 [fixture]: an optional parameter left unbound compiles with its presen
     where(frame.filter((row: Row) => [row.symbol.ge(o("p")).and(row.symbol.le(o("q"))), row.symbol.eq(o("p")).or(row.symbol.eq(o("q"))).or(row.fee.isNull())])),
     `((${flag("p")} = 0 OR ${symbol("p", ">=")}) AND (${flag("q")} = 0 OR ${symbol("q", "<=")})) AND (((${flag("p")} = 1 AND ${symbol("p")}) OR (${flag("q")} = 1 AND ${symbol("q")})) OR (_chdf_0.\`fee\` IS NULL))`,
   );
-  // What they cannot say refuses by name, where the plan is compiled and before any SQL: an or whose every operand may go, beside an
-  // and (S26: it goes, which is true there; the forms make it false), and such an and beside an or. In a reduction's where as in a filter.
-  const unsaid = /^E-CAPABILITY: sql\(\) with "p", "q" unbound where every operand of an or, or of an and beside an or, may be omitted/;
+  // The two forms alone would make an or false where every operand has gone, and such an and true. A guard on the flags alone says
+  // which it is, where it matters (decision 0032). An or whose every operand may go, beside an and: gone, it is true.
+  const guardedOr = `((${flag("p")} = 0 AND ${flag("q")} = 0) OR ((${flag("p")} = 1 AND ${symbol("p")}) OR (${flag("q")} = 1 AND ${symbol("q")})))`;
   const either = frame.filter((row: Row) => row.symbol.eq(o("p")).or(row.symbol.eq(o("q"))));
-  assert.match(refusal(() => either.sql())!.message, unsaid);
-  assert.match(refusal(() => frame.filter((row: Row) => row.symbol.ge(o("p")).and(row.symbol.le(o("q"))).or(row.fee.isNull())).sql())!.message, unsaid);
-  assert.match(refusal(() => frame.filter((row: Row) => row.symbol.eq(o("p")).or(row.symbol.eq(o("q"))).not().or(row.fee.isNull())).sql())!.message, unsaid);
-  assert.match(refusal(() => frame.agg((row: Row) => ({ n: count().where(row.symbol.eq(o("p")).or(row.symbol.eq(o("q")))) })).sql())!.message, unsaid);
-  // It is the lowering that is missing, not the plan that is wrong: the frame has its advice, and with one parameter bound or omitted it compiles.
+  assert.equal(where(either), guardedOr);
+  // An and whose every operand may go, beside an or: gone, it is false, and the or keeps its other operand.
+  const guardedAnd = `((${flag("p")} = 1 OR ${flag("q")} = 1) AND ((${flag("p")} = 0 OR ${symbol("p", ">=")}) AND (${flag("q")} = 0 OR ${symbol("q", "<=")})))`;
+  assert.equal(where(frame.filter((row: Row) => row.symbol.ge(o("p")).and(row.symbol.le(o("q"))).or(row.fee.isNull()))), `(${guardedAnd} OR (_chdf_0.\`fee\` IS NULL))`);
+  // Under a not an or is the and of its negated operands, and an and the or of them, which says the same of every row. So a
+  // not over an or whose every operand may go is such an and, and takes the and's guard beside an or; and the other way round.
+  const not = (name: string, op = "="): string => `(NOT ${symbol(name, op)})`;
+  assert.equal(
+    where(frame.filter((row: Row) => row.symbol.eq(o("p")).or(row.symbol.eq(o("q"))).not().or(row.fee.isNull()))),
+    `(((${flag("p")} = 1 OR ${flag("q")} = 1) AND ((${flag("p")} = 0 OR ${not("p")}) AND (${flag("q")} = 0 OR ${not("q")}))) OR (_chdf_0.\`fee\` IS NULL))`,
+  );
+  assert.equal(
+    where(frame.filter((row: Row) => row.symbol.ge(o("p")).and(row.symbol.le(o("q"))).not())),
+    `((${flag("p")} = 0 AND ${flag("q")} = 0) OR ((${flag("p")} = 1 AND ${not("p", ">=")}) OR (${flag("q")} = 1 AND ${not("q", "<=")})))`,
+  );
+  // With an operand that stays, the same and no guard: a not over an or is an and, which loses what has gone.
+  assert.equal(where(frame.filter((row: Row) => row.symbol.eq(o("p")).or(row.fee.isNull()).not())), `((${flag("p")} = 0 OR ${not("p")}) AND (NOT (_chdf_0.\`fee\` IS NULL)))`);
+  // In a reduction's where as in a filter.
+  assert.equal(frame.agg((row: Row) => ({ n: count().where(row.symbol.eq(o("p")).or(row.symbol.eq(o("q")))) })).sql().sql, `SELECT countIf(${guardedOr}) AS \`n\` FROM \`market\`.\`trades\` AS _chdf_0`);
+  // Where no guard is written: an or beside an or and an and beside an and already read as they should, and so does an operator
+  // with an operand that cannot go. Three operands are one guard over three flags, and a flag is named once in it.
+  const set = (name: string): string => `(${flag(name)} = 1 AND ${symbol(name)})`;
+  assert.equal(
+    where(frame.filter((row: Row) => row.symbol.eq(o("p")).or(row.symbol.eq(o("q"))).or(row.symbol.eq(o("r"))))),
+    `((${flag("p")} = 0 AND ${flag("q")} = 0 AND ${flag("r")} = 0) OR ((${set("p")} OR ${set("q")}) OR ${set("r")}))`,
+  );
+  assert.equal(
+    where(frame.filter((row: Row) => row.symbol.ge(o("p")).or(row.symbol.le(o("p"))))),
+    `(${flag("p")} = 0 OR ((${flag("p")} = 1 AND ${symbol("p", ">=")}) OR (${flag("p")} = 1 AND ${symbol("p", "<=")})))`,
+  );
+  // A criterion behind two flags has gone when either is 0, and is left when both are 1.
+  const two = `((_chdf_0.\`qty\` + {k:UInt32}) > {m:UInt64})`;
+  assert.equal(
+    where(frame.filter((row: Row) => row.qty.add(optional("k", t.UInt32)).gt(optional("m", t.UInt64)).or(row.symbol.eq(o("p"))))),
+    `(((${flag("k")} = 0 OR ${flag("m")} = 0) AND ${flag("p")} = 0) OR ((${flag("k")} = 1 AND (${flag("m")} = 1 AND ${two})) OR ${set("p")}))`,
+  );
+  assert.equal(
+    where(frame.filter((row: Row) => row.qty.add(optional("k", t.UInt32)).gt(optional("m", t.UInt64)).and(row.symbol.eq(o("p"))).or(row.fee.isNull()))),
+    `((((${flag("k")} = 1 AND ${flag("m")} = 1) OR ${flag("p")} = 1) AND ((${flag("k")} = 0 OR (${flag("m")} = 0 OR ${two})) AND (${flag("p")} = 0 OR ${symbol("p")}))) OR (_chdf_0.\`fee\` IS NULL))`,
+  );
+  // The guard is only ever on the flags that are left: with one parameter bound, or omitted where the plan is compiled, it has one flag fewer or is not written.
   assert.deepEqual(either.advise(), []);
   assert.equal(where(either.bind({ q: "QQQ" })), `((${flag("p")} = 1 AND ${symbol("p")}) OR ${symbol("q")})`);
   assert.equal(where(either.bind({ q: undefined })), `(${flag("p")} = 0 OR ${symbol("p")})`);
@@ -396,12 +436,12 @@ test("S26 [fixture]: an optional parameter left unbound compiles with its presen
   assert.deepEqual(q.params, [{ name: "lo", type: "UInt32", value: "2" }]);
   assert.ok(!q.sql.includes("_chdf_set_lo") && !q.sql.includes("_chdf_set_side"), "a bound parameter and a required one have no flag");
   // What is sent: every flag, and for an omitted parameter a value of its type too, because the server reads each substitution.
-  assert.deepEqual(wireParams(q), { lo: "2", _chdf_set_symbols: "0", symbols: [], _chdf_set_from: "0", from: "100000.000" });
+  assert.deepEqual(wireParams(q), { lo: "2", _chdf_set_symbols: "0", symbols: [], _chdf_set_from: "0", from: "1970-01-01 00:00:00.000" });
   const zeros = tableRef("x", "y", { i: t.Int64, f: t.Float32, d: t.Decimal(9, 2), b: t.Bool, s: t.FixedString(3), e: t.Enum("up", "down"), day: t.Date, at: t.DateTime("UTC"), id: t.UUID, v4: t.IPv4, v6: t.IPv6 }) as unknown as Row;
   const all = zeros.filter((row: Row) => Object.keys(zeros.c).map((name) => row[name].eq(o(name))));
   assert.deepEqual(wireParams(all.sql()), {
     _chdf_set_i: "0", i: "0", _chdf_set_f: "0", f: "0", _chdf_set_d: "0", d: "0", _chdf_set_b: "0", b: "false", _chdf_set_s: "0", s: "", _chdf_set_e: "0", e: "up",
-    _chdf_set_day: "0", day: "1970-01-01", _chdf_set_at: "0", at: "100000", _chdf_set_id: "0", id: "00000000-0000-0000-0000-000000000000", _chdf_set_v4: "0", v4: "0.0.0.0", _chdf_set_v6: "0", v6: "::",
+    _chdf_set_day: "0", day: "1970-01-01", _chdf_set_at: "0", at: "1970-01-01 00:00:00", _chdf_set_id: "0", id: "00000000-0000-0000-0000-000000000000", _chdf_set_v4: "0", v4: "0.0.0.0", _chdf_set_v6: "0", v6: "::",
   });
 
   // Bound to `undefined` it is omitted where the plan is compiled, as before: the criterion is removed, and nothing is left to send.
@@ -461,7 +501,7 @@ test("pass 1 is its own function: it returns the bound plan and writes no SQL, a
   const built = frame.filter((row: Row) => [row.side.eq(p("side")), row.qty.gt(optional("lo")), row.symbol.isIn(optional("symbols"))]).groupBy("symbol").agg((row: Row) => ({ n: count(), mean: row.price.mean() })) as Frame;
   const root = built.toIR().root as never;
   const bound = bind(root, sources, new Map<string, unknown>([["side", "BUY"], ["symbols", undefined]]));
-  assert.deepEqual(Object.keys(bound).sort(), ["cols", "flagged", "omitted", "params", "predicates", "root", "sources", "unbound", "user"]);
+  assert.deepEqual(Object.keys(bound).sort(), ["cols", "flagged", "omitted", "params", "root", "sources", "unbound", "user"]);
   assert.equal(JSON.stringify(bound).includes("SELECT"), false);
   assert.deepEqual(bound.cols.map((c) => [c.name, c.rt.text, c.rt.nullable]), [["symbol", "String", false], ["n", "UInt64", false], ["mean", "Float64", true]]);
   assert.deepEqual([...bound.user].map(([name, u]) => [name, u.type, u.optional]), [["side", SIDE, false], ["lo", "UInt32", true], ["symbols", "Array(String)", true]]);
