@@ -606,6 +606,8 @@ test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, un
   const floats = floatsTable();
   // The control: the server keeps a float key by its bits, so the three values of x are six keys, and of s five.
   assert.deepEqual(db.query("SELECT uniqExact(x) AS x, uniqExact(s) AS s, (SELECT count() FROM (SELECT DISTINCT x FROM market.floats110)) AS d FROM market.floats110"), [{ x: "6", s: "5", d: "6" }]);
+  // Over scalars, distinct and a sort are one stage, each float written as its key (decision 0039).
+  assert.equal(floats.select("x", "s").distinct().sortBy("x").sql().sql.split("SELECT ").length - 1, 1);
   for (const enable_analyzer of both) {
     const settings = { enable_analyzer };
     const groups = (by: "x" | "n" | "s") => db.run(floats.groupBy(by).agg(() => ({ c: count() })).sortBy(by), settings);
@@ -629,6 +631,11 @@ test("S5 [fixture]: a float inside an array or a map that is a key, under distin
     map('v', [nan, reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808), reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1), 0., -0., 1.][number + 1])
     FROM numbers(6)`);
   const inside = tableRef("market", "inside110", { k: t.UInt8, a: t.Array(t.Float64), m: t.Map(t.String, t.Float64) });
+  // A sort joins a DISTINCT stage only when every output is a scalar (decision 0039): beside ORDER BY, 26.8 tells the rows of
+  // DISTINCT apart by comparing them, which makes these six maps three. So distinctValues of the map is two stages, and over scalars one.
+  assert.equal(inside.distinctValues("m").sql().sql.split("SELECT ").length - 1, 2);
+  assert.equal(inside.distinctValues("k").sql().sql.split("SELECT ").length - 1, 1);
+  assert.equal(inside.select("k", "m").sortBy("k").sql().sql.split("SELECT ").length - 1, 1);
   // Six arrays a reader sees as three, [NaN], [0] and [1], and the same as maps: six keys, where a float key is three (decision 0036, provisional).
   for (const enable_analyzer of both) {
     const settings = { enable_analyzer };
@@ -636,6 +643,12 @@ test("S5 [fixture]: a float inside an array or a map that is a key, under distin
     assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })), settings).length, 6);
     assert.equal(db.run(inside.select("a").distinct(), settings).length, 6);
     assert.equal(db.run(inside.distinctValues("m"), settings).length, 6);
+    // Where joining a stage could let the server compare what it would otherwise hash (decision 0039): a grouping with a sort on
+    // its key or on a reduction in its stage, and DISTINCT with LIMIT. Measured here on the embedded engine; the matrix measures 26.8.
+    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })).sortBy("a"), settings).length, 6);
+    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })).sortBy("c"), settings).length, 6);
+    assert.equal(db.run(inside.select("a").distinct().limit(10), settings).length, 6);
+    assert.equal(db.run(inside.select("m").distinct().limit(10), settings).length, 6);
     assert.deepEqual(db.run(inside.agg((r) => ({ a: r.a.nunique(), m: r.m.nunique() })), settings), [{ a: "6", m: "6" }]);
   }
 });

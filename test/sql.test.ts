@@ -336,11 +336,11 @@ const staged = {
   ],
   "a filter after a limit opens a stage": [
     trades.select("qty").sortBy("qty").limit(2).filter((r) => r.qty.gt(1)),
-    "SELECT _chdf_1.`qty` AS `qty` FROM (SELECT _chdf_0.`qty` AS `qty` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` ASC NULLS LAST LIMIT 2) AS _chdf_1 WHERE (_chdf_1.`qty` > {_chdf_p0:UInt32})",
+    "SELECT _chdf_1.`_chdf_a0` AS `qty` FROM (SELECT _chdf_0.`qty` AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` ASC NULLS LAST LIMIT 2) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt32})",
   ],
   "a reduction with a presence flag is read by name from the next stage, never written again: it could stand under a not (§10, pass 3)": [
     trades.agg((r) => ({ n: count().where(r.symbol.eq(param.optional("s"))) })).filter((r) => r.n.gt(1)),
-    "SELECT _chdf_1.`n` AS `n` FROM (SELECT countIf(({_chdf_set_s:UInt8} = 0 OR (_chdf_0.`symbol` = {s:String}))) AS `n` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`n` > {_chdf_p0:UInt64})",
+    "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT countIf(({_chdf_set_s:UInt8} = 0 OR (_chdf_0.`symbol` = {s:String}))) AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
   ],
 } as const;
 
@@ -350,13 +350,13 @@ test("golden: the single-stage verbs share one SELECT wherever SQL's order of ev
   // opens a stage, found by the differential run (decision 0039). With a key, GROUP BY keeps it one, and it joins.
   assert.equal(
     trades.agg(() => ({ n: count() })).assign(() => ({ n: lit(1, t.UInt8) })).sql().sql,
-    "SELECT {_chdf_p0:UInt8} AS `n` FROM (SELECT count() AS `n` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+    "SELECT {_chdf_p0:UInt8} AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
   );
   // Nor is a new expression over the reductions enough: the server may fold it to a constant, as it folds this empty range
   // (`optimize_redundant_comparisons`, decision 0038), and over no rows there would then be no row. A reduction kept as written is.
   assert.equal(
     trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ a: r.s.between(7, 0) })).sql().sql,
-    "SELECT ((_chdf_1.`s` >= {_chdf_p0:UInt64}) AND (_chdf_1.`s` <= {_chdf_p1:UInt64})) AS `a` FROM (SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `s` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+    "SELECT ((_chdf_1.`_chdf_a0` >= {_chdf_p0:UInt64}) AND (_chdf_1.`_chdf_a0` <= {_chdf_p1:UInt64})) AS `a` FROM (SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
   );
   assert.equal(
     trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ a: r.s.between(7, 0) })).sql().sql,
@@ -383,9 +383,9 @@ test("golden: a computed column is written again only while it has at most REWRI
   // 1, 3, 7, 15 nodes are written twice; the column of 31 is read by name from a stage of its own.
   assert.equal(
     doubled(6),
-    "SELECT ((_chdf_1.`qty` + _chdf_1.`qty`) + (_chdf_1.`qty` + _chdf_1.`qty`)) AS `qty` FROM (SELECT " +
+    "SELECT ((_chdf_1.`_chdf_a0` + _chdf_1.`_chdf_a0`) + (_chdf_1.`_chdf_a0` + _chdf_1.`_chdf_a0`)) AS `qty` FROM (SELECT " +
       "((((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`)) + ((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`))) + (((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`)) + ((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`))))" +
-      " AS `qty` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+      " AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
   );
   // Four doublings a stage: 40 doublings are 10 stages, and each stage's text is the same size, not twice the last.
   const [small, large] = [doubled(20), doubled(40)];

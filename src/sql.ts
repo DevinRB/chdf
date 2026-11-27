@@ -266,6 +266,19 @@ interface Stage {
   verbs: number;
 }
 
+/**
+ * The name of a stage's output where another stage reads it: its position, after `a` in one stage and `b` in the next, `_chdf_a1`.
+ * So no output alias of a stage that another reads has the name of a column of its own input, which is a table's column (never
+ * reserved) or the stage below's, named with the other letter (decision 0039, point 2). Alternating, and not numbered by stage,
+ * keeps every name as short at any depth, so the text stays linear in the plan (L13). The old analyzer on 26.8 with `prefer_column_name_to_alias = 1`
+ * moves an outer stage's predicate into the inner SELECT, where an output named after one of that stage's input columns reads as
+ * the input column again: wrong rows, or error 47 (measured by the conformance matrix, run 46043276978).
+ */
+const inner = (stage: Stage, i: number): string => `${RESERVED}${Number(stage.alias.slice(RESERVED.length)) % 2 ? "b" : "a"}${i}`;
+
+/** The kinds of a single value, which a comparison and a hash tell apart alike once a float is its S5 key. */
+const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip)$/;
+
 let everyVerbApart = false;
 /**
  * `run` with every verb in a stage of its own, as the printer staged before decision 0039: what the engine tests compare
@@ -325,8 +338,9 @@ class Printer {
     return this.#print(stage!);
   }
 
-  #open(source: Frag, input: readonly Col[], opener: At): Stage {
-    const cols = input.map((c): Column => ({ name: c.name, rt: c.rt, input: c.name, size: 1, named: opener }));
+  /** A stage over `source`, whose columns are `input`, each read by the name `as` gives it there: its own, for a table. */
+  #open(source: Frag, input: readonly Col[], opener: At, as: (c: Col, i: number) => string = (c) => c.name): Stage {
+    const cols = input.map((c, i): Column => ({ name: c.name, rt: c.rt, input: as(c, i), size: 1, named: opener }));
     return { source, alias: `${RESERVED}${this.#stages++}`, last: opener, cols, where: [], group: null, having: [], distinct: null, order: null, limit: null, verbs: 0 };
   }
 
@@ -346,7 +360,7 @@ class Printer {
       stage.last = at;
       return stage;
     }
-    const next = this.#open(["(", this.#print(stage), ")"], stage.cols, at);
+    const next = this.#open(["(", this.#print(stage, true), ")"], stage.cols, at, (_, i) => inner(stage, i));
     next.verbs = 1;
     return next;
   }
@@ -413,7 +427,11 @@ class Printer {
       }
       case "sort": {
         // A sort after a sort replaces it: the order among ties is arbitrary (S1, S2), so the earlier order cannot show.
-        stage = this.#join(stage, at, !stage.limit, uses(node.keys.map((key) => key.expr), 1), () => true);
+        // It joins a stage that holds DISTINCT only when every output is a scalar. With ORDER BY beside it, 26.8 tells the rows
+        // of DISTINCT apart by comparing them, so an array or a map that holds NaN or both zeros is fewer rows than DISTINCT alone
+        // makes, which tells them apart by their bits (conformance run 46043276978, decision 0039). A scalar float is written
+        // as its S5 key, where the two agree.
+        stage = this.#join(stage, at, !stage.limit && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
         const s = stage;
         stage.order = { at, keys: node.keys.map((key, i) => [notPositional(this.expr(key.expr, below(at, "keys", i, "expr"), s).sql), ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]) };
         return stage;
@@ -495,10 +513,11 @@ class Printer {
     }
   }
 
-  #print(s: Stage): Span {
+  /** A stage's SQL. Inside another stage (`within`) its outputs leave under internal names (`inner`), and only the outermost gives the user's. */
+  #print(s: Stage, within = false): Span {
     const parts: Frag[] = ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
-    s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(c.name))));
+    s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(within ? inner(s, i) : c.name))));
     parts.push(" FROM ", s.source, " AS ", s.alias);
     const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
     if (s.where.length) clause(s.where.at(-1)!.at, "WHERE ", s.where.map((w) => w.sql), " AND ");

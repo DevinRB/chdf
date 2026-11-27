@@ -602,6 +602,11 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
     } catch (error) {
       return `the SQL holds ${String(error)}`;
     }
+    // The quoted names are the user's, which never begin with the reserved prefix, and the names the compiler gives the outputs of
+    // a stage that another reads (decision 0039): `_chdf_a0`, `_chdf_b1`, each one an alias the SQL defines.
+    const names = [...text.matchAll(/`((?:[^`\\]|\\.)*)`/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1"));
+    const ours = names.find((name) => name.startsWith("_chdf_") && !(/^_chdf_[ab]\d+$/.test(name) && text.includes(` AS \`${name}\``)));
+    if (ours !== undefined) return `a quoted name the compiler did not make as an internal alias: ${JSON.stringify(ours)}`;
     const stray = /[^A-Za-z0-9_ .,()=<>!*+\-/]/.exec(left);
     if (stray) return `outside its quoted names and parameter slots the SQL holds ${JSON.stringify(stray[0])}`;
     const verdict = lab.check(c);
