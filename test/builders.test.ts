@@ -284,6 +284,95 @@ test("issue #114: an argument or an option a member does not take is refused, ne
   assert.equal(code(() => r.n.sum().roll({ rows: 2, orderBy: "ts", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
 });
 
+test("L13 [fixture]: a lambda in a deep expression costs no stack: 20 000 deep below it, above it, or inside its function, each closes, and loads back as itself where the limits allow (second review, finding 1)", () => {
+  const r = probe.c;
+  const DEEP = 20_000;
+  const big = { mode: "safe" as const, maxNodes: 1_000_000, maxDepth: 1_000_000 };
+  const loadsAsItself = (frame: AnyFrame, what: string): void => {
+    const plan = frame.toIR();
+    const back = loadPlan(canonicalize(plan), big);
+    assert.equal(canonicalize(back), canonicalize(plan), what);
+    assert.equal(planHash(back), planHash(plan), what);
+  };
+  // The lambda at the bottom of the chain, and the depth above it.
+  let above: typeof r.n = r.a.arr.map((x) => x.add(1)).arr.len().widen() as never;
+  for (let i = 0; i < DEEP; i++) above = above.add(1) as never;
+  loadsAsItself(probe.select(() => ({ v: above })), "a lambda at the bottom of a deep expression");
+  // The depth below it: a deep expression of the element, inside its function.
+  const inside = probe.select((row) => ({
+    v: row.a.arr.map((x) => {
+      let e = x.widen().widen().widen();
+      for (let i = 0; i < DEEP; i++) e = e.add(1) as never;
+      return e;
+    }),
+  }));
+  loadsAsItself(inside, "the depth inside a lambda's function");
+  // A lambda at the top of a deep expression, lifted into another lambda's function.
+  let deepColumn: typeof r.n = r.n.widen() as never;
+  for (let i = 0; i < DEEP; i++) deepColumn = deepColumn.add(1) as never;
+  const lifted = r.a.arr.filter((x) => x.widen().widen().widen().lt(deepColumn as never));
+  loadsAsItself(probe.select((row) => ({ v: row.a.arr.map((y) => lifted.arr.len().add(y.widen().widen().widen() as never)) })), "a deep lambda lifted into another");
+  // Under the loader's own limits such a plan is refused as too big, by name, and nothing throws a RangeError.
+  assert.equal(code(() => loadPlan(canonicalize(probe.select(() => ({ v: above })).toIR()), { mode: "safe" })), "E-IR");
+});
+
+test("issue #114: the function of arr.map or arr.filter returns no reduction, scope or shift, which range over the rows of a frame; and a loaded plan holding one in a lambda is E-IR (second review, finding 2)", () => {
+  const r = probe.c;
+  const refused: Record<string, () => unknown> = {
+    "a scope of the element's reduction": () => r.a.arr.map((x) => x.sum().over() as never),
+    "a scope of the count of rows": () => r.a.arr.map(() => count().over() as never),
+    "a shift of the element": () => r.a.arr.map((x) => x.shift(1)),
+    "a scope partitioned by the element": () => r.a.arr.map((x) => r.n.sum().over({ by: x })),
+    "a cum, built outside and used inside": () => {
+      const running = r.n.sum().cum();
+      return r.a.arr.map((x) => x.widen().widen().add(running as never));
+    },
+    "a difference, which is a shift": () => r.a.arr.filter(() => r.x.diff().gt(0)),
+    "a rolling window": () => r.a.arr.map(() => r.n.sum().roll({ rows: 2 })),
+    "a reduction alone, which a row expression refuses": () => r.a.arr.map((x) => x.sum() as never),
+  };
+  assert.deepEqual(Object.fromEntries(Object.entries(refused).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(refused).map((what) => [what, "E-COMBO"])));
+  // A column of the row used inside the function stays as it is.
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map((x) => x.widen().add(row.n.widen().widen() as never)) }))), "no error");
+  // As data: a lambda's body holding a reduction, a scope or a shift is E-IR in both modes.
+  const plain = JSON.parse(bytes(probe.select((row) => ({ v: row.a.arr.map((x) => x.add(1)) })))) as { root: { exprs: [string, { args: [Json, { body: Json }] }][] } };
+  const sum = { kind: "agg", kernel: "sum", args: [{ kind: "col", name: "n" }], options: {}, where: null, distinct: false };
+  for (const [what, body] of [
+    ["a reduction", sum],
+    ["a scope", { kind: "window", body: sum, scope: { kind: "over", by: [], support: "joint" } }],
+    ["a shift", { kind: "shift", arg: { kind: "var", name: "v0" }, n: 1, by: [], orderBy: [] }],
+    ["a shift deep in the body", { kind: "bin", op: "ADD", lhs: { kind: "var", name: "v0" }, rhs: { kind: "shift", arg: { kind: "col", name: "n" }, n: 1, by: [], orderBy: [] } }],
+  ] as const) {
+    const forged = structuredClone(plain);
+    forged.root.exprs[0]![1].args[1].body = body as never;
+    for (const mode of ["safe", "trusted"] as const) assert.equal(code(() => loadPlan(forged, { mode })), "E-IR", `${what}, ${mode}`);
+  }
+});
+
+test("issue #114: what the second review found: floordiv refuses an argument more, an element of no known type is unknown, and a message says what the receiver takes (findings 4, 5 and 6)", () => {
+  const r = probe.c;
+  assert.equal(code(() => (r.n as unknown as { floordiv(a: number, b: number): unknown }).floordiv(3, 99)), "E-TYPE");
+  // A relative time has no type text, and an array of it is of unknown type: not "Array()".
+  const times = r.a.arr.map(() => ago("1h"));
+  assert.equal(inside(times).rt.text, "");
+  assert.equal(inside(times).rt.kind, "array");
+  // Messages that say what is wrong.
+  const message = (attempt: () => unknown): string => {
+    try {
+      attempt();
+    } catch (error) {
+      if (error instanceof ChdfError) return error.message;
+      throw error;
+    }
+    return "no error";
+  };
+  assert.match(message(() => r.a.arr.contains(r.n as never)), /^E-TYPE: arr\.contains takes a value here, not an expression\./);
+  assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at takes a key, a value, and not an expression\./);
+  assert.match(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /^E-TYPE: dt\.year of a Date takes no option "foo"\./);
+  assert.doesNotMatch(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /it takes tz/);
+  assert.match(message(() => r.ts.dt.year({ foo: 1 } as never)), /^E-TYPE: dt\.year takes no option "foo": it takes tz\./);
+});
+
 test("issue #114: what it ruled refuses by name does, each with its name: last without on, last, resample and dt.floor on a Date, roll over time without on, a sort key's collate", () => {
   const refused = (attempt: () => unknown): string => {
     try {

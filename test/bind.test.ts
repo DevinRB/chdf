@@ -28,7 +28,7 @@ const SIDE = "Enum8('BUY' = 1, 'SELL' = 2)";
 /** Integers that do not mix, a Bool and a Decimal: what the trades do not have. */
 const ints = tableRef("market", "ints", { u: t.UInt64, i: t.Int8, d: t.Decimal(18, 4) });
 /** The receivers of the built-ins and of `mod` (decision 0037). Their plan-compile checks are met through the builders only: `sql()` refuses each node by name before pass 1 reaches it, until it is lowered. */
-const shapes = (tableRef("market", "shapes", { s: t.String, a: t.Array(t.UInt8), d: t.Date, at: t.DateTime(), f: t.Float64 }) as unknown as Frame).c;
+const shapes = (tableRef("market", "shapes", { s: t.String, a: t.Array(t.UInt8), d: t.Date, at: t.DateTime(), f: t.Float64, n: t.UInt32 }) as unknown as Frame).c;
 /** What issue #110 found the builders accepted: a decimal beside a float, a Date beside a DateTime, an order on a UUID and an address. */
 const mixed = tableRef("market", "mixed", { d: t.Decimal(18, 4), f: t.Float64, day: t.Date, at: t.DateTime("UTC"), id: t.UUID, ip: t.IPv4, ad: t.Array(t.Decimal(18, 4)), af: t.Array(t.Float64), aday: t.Array(t.Date), aat: t.Array(t.DateTime("UTC")), ai: t.Array(t.Int32), n: t.Int32 });
 const MIXED: [string, string][] = [["d", "Decimal(18, 4)"], ["f", "Float64"], ["day", "Date"], ["at", "DateTime('UTC')"], ["id", "UUID"], ["ip", "IPv4"], ["ad", "Array(Decimal(18, 4))"], ["af", "Array(Float64)"], ["aday", "Array(Date)"], ["aat", "Array(DateTime('UTC'))"], ["ai", "Array(Int32)"], ["n", "Int32"]];
@@ -152,6 +152,8 @@ const NEGATIVE: readonly Negative[] = [
   { what: "S15: the year of a time with no zone, and none given", code: "E-TYPE", built: () => shapes.at.dt.year() },
   { what: "§5.1: an hour added to a Date", code: "E-TYPE", built: () => shapes.d.plus("1h") },
   { what: "S15: a month added to a time with no zone", code: "E-TYPE", built: () => shapes.at.plus("1mo") },
+  { what: "S17: a window over a column that is not a time", code: "E-TYPE", says: /time column/, built: () => shapes.n.sum().roll({ window: "1h", on: shapes.s }) },
+  { what: "S17: a window over an expression, not a column", code: "E-TYPE", says: /one time column, not an expression/, built: () => shapes.n.sum().roll({ window: "1h", on: shapes.at.plus("1s") }) },
   { what: "S15: an instant with no zone designator", code: "E-TYPE", built: () => r.ts.gt("2026-10-05 14:30:00"), loaded: filter(bin("GT", col("ts"), text("2026-10-05 14:30:00", "DateTime64(3, 'UTC')"))), atLoad: true },
   { what: "S23: a fractional number bound beside an integer column", code: "E-TYPE", built: () => frame.filter((row: Row) => row.qty.gt(p("q"))).bind({ q: 1.5 }), loaded: filter(bin("GT", col("qty"), par("q"))), bindings: { q: 1.5 } },
   { what: "text bound beside an integer column", code: "E-TYPE", built: () => frame.filter((row: Row) => row.qty.gt(p("q"))).bind({ q: "many" }), loaded: filter(bin("GT", col("qty"), par("q"))), bindings: { q: "many" } },
@@ -324,8 +326,8 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
     if (c.built && c.loaded !== undefined) twice++;
   }
   // The table, as it is reported: so a case added or lost shows.
-  assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 74, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 3, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [152, 116, 21]);
+  assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 3, "E-IR": 6 });
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [154, 116, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
