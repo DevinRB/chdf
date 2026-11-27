@@ -3,11 +3,11 @@
   "reviewed": null,
   "codes": {
     "E-NAME": {
-      "when": "Unknown column, or a user-written name with the reserved prefix (§10); duplicate column",
-      "fix": "Use a column the frame has, and leave the _chdf_ prefix to the compiler."
+      "when": "Unknown column, table or database, or a user-written name with the reserved prefix (§10); duplicate column",
+      "fix": "Use a column the frame has or a table the catalog has, and leave the _chdf_ prefix to the compiler."
     },
     "E-DUPCOL": {
-      "when": "Unknown column, or a user-written name with the reserved prefix (§10); duplicate column",
+      "when": "Unknown column, table or database, or a user-written name with the reserved prefix (§10); duplicate column",
       "fix": "Give each output column its own name: rename one, or set the join's suffix."
     },
     "E-TYPE": {
@@ -40,7 +40,7 @@
     },
     "E-UNSUPPORTED-LOCAL": {
       "when": "Server or local engine lacks a feature",
-      "fix": "Run it on the server: local execution covers filter, select, sortBy, head and a simple groupBy().agg() only."
+      "fix": "Run it on the server: local execution covers filter, select, sortBy, head, and groupBy().agg() with count, sum, min, max and mean."
     },
     "E-UNBOUND": {
       "when": "A required parameter with no value at execution; a parameter used inconsistently, an optional parameter where nothing can be omitted, or a binding for a name the plan does not use (S26)",
@@ -64,7 +64,7 @@
     },
     "E-CATALOG-SIZE": {
       "when": "Guard limits",
-      "fix": "Narrow the eager scope to the tables in use, or load a chdf pull snapshot."
+      "fix": "Load less: fewer tables in the eager scope, or fewer databases in the snapshot."
     },
     "E-SERVER": {
       "when": "Server exception, mapped to a plan node",
@@ -83,8 +83,8 @@
       "fix": "Use the buffers that detach() returned, or run the query again."
     },
     "E-IR": {
-      "when": "Invalid, oversized or unsupported plan",
-      "fix": "Load a plan that this version can read: known nodes only, within the size limits."
+      "when": "Invalid, oversized or unsupported plan; a catalog snapshot this version cannot read",
+      "fix": "Load a plan or a catalog snapshot that this version can read: for a plan, known nodes only and within the size limits."
     },
     "E-INTERNAL": {
       "when": "The kernel rejected a pass's output: a compiler defect",

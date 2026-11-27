@@ -30,7 +30,7 @@ test("§14: errors.json is the tables of §13, and a change to either side is a 
   assert.match(errorsProblems(spec, contracts, { codes: { ...errors.codes, "E-MADE-UP": name! } }).join("\n"), /E-MADE-UP is not in the tables of spec §13/);
   // The other direction: the spec moves and the file stays.
   assert.match(errorsProblems(spec.replace("| Guard limits |", "| Limits of the guard |"), contracts, errors).join("\n"), /E-BUDGET is raised when "Guard limits"/);
-  const row = "| `E-IR` | Invalid, oversized or unsupported plan | Load a plan that this version can read: known nodes only, within the size limits. |\n";
+  const row = "| `E-IR` | Invalid, oversized or unsupported plan; a catalog snapshot this version cannot read | Load a plan or a catalog snapshot that this version can read: for a plan, known nodes only and within the size limits. |\n";
   assert.ok(spec.includes(row));
   assert.match(errorsProblems(spec.replace(row, ""), contracts, errors).join("\n"), /no row for E-IR, which the contracts list/);
 });
@@ -45,14 +45,14 @@ test("§14: each code's fix in errors.json is the Fix column of §13, and a chan
   }
 
   // The file moves and the spec stays: a code alone in its row, and one that shares a row.
-  assert.match(problems(spec, withFix("E-IR", "Load another plan.")), /errors\.json: the fix of E-IR is "Load another plan\.", and spec §13 says "Load a plan that this version can read/);
+  assert.match(problems(spec, withFix("E-IR", "Load another plan.")), /errors\.json: the fix of E-IR is "Load another plan\.", and spec §13 says "Load a plan or a catalog snapshot that this version can read/);
   assert.match(problems(spec, withFix("E-DUPCOL", "Rename one.")), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column its own name/);
   // The spec moves and the file stays.
   assert.match(problems(spec.replace("| Use one of the values the column's type lists. |", "| Use a listed value. |")), /errors\.json: the fix of E-VALUE is "Use one of the values the column's type lists\.", and spec §13 says "Use a listed value\."/);
   assert.match(problems(spec.replace("`A-KEY-WRAPPED`: Compare the key column itself", "`A-KEY-WRAPPED`: Compare the column itself")), /the fix of A-KEY-WRAPPED is "Compare the key column itself.*", and spec §13 says "Compare the column itself/);
   // An escape is Markdown's and not the text's: the cell reads as errors.json does.
   assert.ok(spec.includes("leave the \\_chdf\\_ prefix") && errors.codes["E-NAME"]!.fix.includes("leave the _chdf_ prefix"));
-  assert.match(problems(spec.replace("the \\_chdf\\_ prefix", "the \\_chdf prefix")), /the fix of E-NAME is .*, and spec §13 says "Use a column the frame has, and leave the _chdf prefix/);
+  assert.match(problems(spec.replace("the \\_chdf\\_ prefix", "the \\_chdf prefix")), /the fix of E-NAME is .*, and spec §13 says "Use a column the frame has or a table the catalog has, and leave the _chdf prefix/);
 
   // Codes that share a row each have a fix of their own, under their own name.
   assert.match(problems(spec.replace("<br>`E-DUPCOL`: Give each output column its own name: rename one, or set the join's suffix.", "")), /spec §13: no fix for E-DUPCOL/);
@@ -81,7 +81,7 @@ test("§14: fixes.json is each code's fix from errors.json and nothing else, and
   assert.match(fixesProblems(null, generated).join("\n"), /the fix of E-NAME is missing/);
   // The other direction: errors.json moves and the slice stays.
   const edited: ErrorsFile = { codes: { ...errors.codes, "E-NAME": { ...errors.codes["E-NAME"]!, fix: "Use a column the frame has." } } };
-  assert.match(fixesProblems(fixes, fixesTable(edited)).join("\n"), /the fix of E-NAME is "Use a column the frame has, and leave .*", and errors\.json gives "Use a column the frame has\."/);
+  assert.match(fixesProblems(fixes, fixesTable(edited)).join("\n"), /the fix of E-NAME is "Use a column the frame has or a table the catalog has, and leave .*", and errors\.json gives "Use a column the frame has\."/);
 });
 
 test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8.1 (L12), and a change to either side is a disagreement", () => {
