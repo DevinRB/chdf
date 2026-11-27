@@ -255,11 +255,6 @@ function expressions(c: Case): X[] {
 
 const calls = (c: Case, method: string): Extract<X, { x: "call" }>[] => expressions(c).filter((x): x is Extract<X, { x: "call" }> => x.x === "call" && x.method === method);
 
-/** Whether a case sends a DateTime, or a DateTime64 with no fraction, in the first 10 000 seconds of 1970. */
-function earlyInstant(c: Case): boolean {
-  return frameOf(c).bind(sentOf(c)).sql().params.some((p) => /^(Array\()?DateTime(\(|64\(0)/.test(p.type) && [p.value].flat().some((value) => Number(value) >= 0 && Number(value) < 10_000));
-}
-
 const wide = (c: Case): boolean => /Int(128|256)/.test(show([c.columns, c.steps]));
 
 /** Whether a case raises a power so large or so small that it leaves Float64: |y log2 x| past 1000. */
@@ -285,15 +280,6 @@ export const KNOWN: readonly Known[] = [
     avoid: unscalable,
     case: { table: "known_decimal", columns: [["c", "Decimal(9, 2)"], ["n", "Int64"]], rows: [["1.5", 9223372036854775807n]], steps: [{ verb: "selectAs", exprs: [["le", { x: "call", method: "le", on: { x: "col", name: "c" }, args: [{ x: "col", name: "n" }] }]] }] },
     what: /^the server refuses it: .*Code: 407\b.*Can't compare decimal number due to overflow/,
-  },
-  {
-    id: "datetime-first-hours",
-    rule: "L8, S15 (a literal binds as a typed UTC parameter)",
-    title: "a DateTime literal or bound value in the first 10 000 seconds of 1970 is refused by the server",
-    read: "Verified on ClickHouse 26.11.1.1 (embedded): {p:DateTime('UTC')} and {p:DateTime64(0, 'UTC')} refuse the texts 0 to 9999 (error 41, CANNOT_PARSE_DATETIME) and read 10000 and up as epoch seconds. src/wire.ts sends an instant as epoch seconds, so 1970-01-01T00:00:00Z to 02:46:39Z never arrive. The wire form is wrong for those values; a DateTime64 with a fraction is sent as 0.000 and arrives. Inferred: the server takes a short run of digits for a date fragment.",
-    avoid: earlyInstant,
-    case: { table: "known_epoch", columns: [["at", "DateTime('UTC')"]], rows: [], steps: [{ verb: "filter", predicates: [{ x: "call", method: "ge", on: { x: "col", name: "at" }, args: [{ v: "1970-01-01T00:00:00Z" }] }] }] },
-    what: /^the server refuses it: .*Code: 41\b.*Cannot parse DateTime: value 0 cannot be parsed as DateTime\('UTC'\) for query parameter '_chdf_p0'/,
   },
   {
     id: "pow-out-of-range",

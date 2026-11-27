@@ -17,7 +17,7 @@ import { fail, fixFor, nearest, notYet } from "./errors.ts";
 import { Ex, Placeholder, count, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
 import { Fr, listed } from "./frame.ts";
 import type { Named, PlanNode } from "./plan.ts";
-import { keep, mentions, print, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
+import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
 import { ANY, nullable, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 
@@ -72,27 +72,6 @@ type Param = Extract<Node, { kind: "param" }>;
 const untyped = (node: Node): node is Param => node.kind === "param" && node.type === undefined;
 const NONE: ReadonlyMap<string, unknown> = new Map();
 
-/**
- * Whether the two presence-flag forms of spec §10 can say a predicate beside an `and` and beside an `or`, and
- * whether all of it may go. They cannot say an `or` whose every operand may go, beside an `and`: it is false
- * there once the operands have gone, and S26 says it is gone, which is true. Nor such an `and` beside an `or`.
- */
-function flags(node: Node, flagged: ReadonlySet<string>): readonly [and: boolean, or: boolean, goes: boolean] {
-  if (node.kind === "bin" && (node.op === "AND" || node.op === "OR")) {
-    const l = flags(node.lhs, flagged);
-    const r = flags(node.rhs, flagged);
-    const and = node.op === "AND";
-    const said = and ? l[0] && r[0] : l[1] && r[1];
-    const goes = l[2] && r[2];
-    return [said && (and || !goes), said && !(and && goes), goes];
-  }
-  if (node.kind === "unary" && node.op === "NOT") {
-    const [and, or, goes] = flags(node.arg, flagged);
-    return [or, and, goes];
-  }
-  return [true, true, mentions(node, flagged).size > 0];
-}
-
 class Binder {
   readonly user = new Map<string, UserParam>();
   /** Every predicate that restricts: those of the filters, and the `where` of each reduction. */
@@ -132,12 +111,14 @@ class Binder {
     const many = node.many === true;
     if (many !== list) fail("E-PARAM", `${what} is ${many ? "a list, and a list stands alone in isIn" : "one value, and isIn takes a list"} (S26).`);
     const base = nullable(rt, false);
-    const next: UserParam = { type: many ? `Array(${base.text})` : base.text, rt: base, many, optional: node.optional === true };
+    // The type it is sent as: the column's, and for an instant its precision in UTC, whatever zone the column has (S15, S25).
+    const next: UserParam = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
     const seen = this.user.get(node.name);
     if (!seen) this.user.set(node.name, next);
     else if (seen.many !== many) fail("E-PARAM", `${what} is both a value and a list (S26).`);
     else if (seen.optional !== next.optional) fail("E-PARAM", `${what} is both required and optional (S26).`);
-    else if (seen.type !== next.type) fail("E-TYPE", `${what} stands beside both ${seen.type} and ${next.type} (S25).`);
+    // Two instants of one precision are one type to send, whatever zones their columns have: the types named are the columns'.
+    else if (seen.type !== next.type) fail("E-TYPE", `${what} stands beside both ${seen.rt.text} and ${base.text} (S25).`);
     return new Placeholder(node.name, !node.optional);
   }
 
@@ -278,24 +259,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   return { root, sources, cols, user, predicates: binder.predicates, omitted, flagged, params, unbound };
 }
 
-/**
- * The whole compiler: pass 1, then the SQL of what it bound. Between the two, the one thing pass 3 cannot lower
- * in a plan that is bound refuses by name: the two forms of a presence flag are all that is written (decision
- * 0030), and there is a predicate they cannot say. A frame and its advice do not need it said, so `bind` does not ask.
- */
+/** The whole compiler: pass 1, then the SQL of what it bound. Every plan pass 1 binds has a lowering, so nothing refuses between the two. */
 export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>): Compiled {
-  const bound = bind(root, sources, bindings);
-  const { flagged } = bound;
-  if (flagged.size) {
-    for (const predicate of bound.predicates) {
-      const kept = keep(predicate, bound.omitted);
-      if (kept && !flags(kept, flagged)[0]) {
-        notYet(
-          `sql() with ${[...flagged].map((name) => JSON.stringify(name)).join(", ")} unbound where every operand of an or, or of an and beside an or, may be omitted (S26: the two presence-flag forms of spec §10 cannot say that it goes)`,
-          "Until then, bind one of its parameters, or omit them with bind({ name: undefined }).",
-        );
-      }
-    }
-  }
-  return print(bound);
+  return print(bind(root, sources, bindings));
 }

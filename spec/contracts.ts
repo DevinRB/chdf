@@ -253,7 +253,13 @@ export interface ColumnInfo {
   readonly domain: Domain;
 }
 
-/** A column of a result or of a frame's derived schema: a name and a type, nothing else. */
+/**
+ * A column of a result or of a frame's derived schema: a name and a type, nothing else.
+ * In a result, `typeText` is the server's own text. In a schema chdf derives offline it
+ * names the type without `LowCardinality`, and `dtype` has no such wrapper: the server adds
+ * and drops that encoding by itself, so `meta.schemaDrift` compares the two with it taken
+ * out of both (§6.2).
+ */
 export interface ResultColumn {
   readonly name: string;
   readonly typeText: string;
@@ -652,9 +658,13 @@ export type ExprNode =
   /**
    * A placeholder a sealed or shared query leaves for the caller. Without
    * `type` it takes the type of the column it is compared with, resolved in
-   * pass 1 (S25). `many` marks a list, as in `isIn(param(...))`. `optional`
-   * marks a parameter that may be omitted: each criterion that mentions it is
-   * then removed from its `and`, `or` or `not` (S26).
+   * pass 1 (S25). For an instant that is the column's precision in UTC,
+   * `DateTime('UTC')` or `DateTime64(p, 'UTC')`, whatever zone the column
+   * names, or none: an instant is sent as text in UTC (S15), and a `type`
+   * that names another zone is sent the same way. `many` marks a list, as in
+   * `isIn(param(...))`. `optional` marks a parameter that may be omitted:
+   * each criterion that mentions it is then removed from its `and`, `or` or
+   * `not` (S26).
    */
   | {
       readonly kind: "param";

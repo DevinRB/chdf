@@ -147,16 +147,25 @@ test("the generator reaches every built verb, expression, reduction, constructor
   const converted = { "neg of UInt64 or UInt128": /negate\(toInt(128|256)\(/, "a wide integer beside a float": / [-+*] toFloat64\(|\(toFloat64\((?:[^()]|\([^()]*\))*\) [-+*] /, "pow of a wide base": /pow\(toFloat64\(/, "pow under a wide exponent": /pow\(.*, toFloat64\(/ };
   for (const [what, shape] of Object.entries(converted)) assert.ok(sent.some((sql) => shape.test(sql)), `no generated case holds ${what}`);
   // Presence flags (spec §10): plans compiled without an optional parameter, which whoever runs them sets in some and omits in others,
-  // with a flag beside an and, beside an or, under a not and in a reduction's where, and never in another form (decision 0030).
+  // with a flag beside an and, beside an or, on a criterion under a not, in a reduction's where and in each guard, and in no other
+  // spelling (decisions 0030 and 0032): a flag is only ever compared with 0 or with 1, and none stands under a not.
   const late = cases.filter((c) => bindingsOf(c, true).size);
   assert.ok(late.length >= CASES / 25, `${late.length} cases leave a parameter unbound`);
   assert.ok(late.some((c) => Object.keys(sentOf(c)).length) && late.some((c) => Object.keys(sentOf(c)).length < bindingsOf(c, true).size), "a parameter left unbound is set in one case and omitted in another");
   const flag = "\\{_chdf_set_\\w+:UInt8\\}";
   const flagged = {
-    "beside an and": `\\(${flag} = 0 OR `, "beside an or": `\\(${flag} = 1 AND `, "under a not": `\\(NOT \\(${flag}`, "in a reduction's where": `If\\(\\(${flag}|\\(if\\(\\(${flag}`,
+    "beside an and": `\\(${flag} = 0 OR `, "beside an or": `\\(${flag} = 1 AND `, "on a criterion under a not": `\\(${flag} = [01] (?:OR|AND) \\(NOT `, "in a reduction's where": `If\\(\\(${flag}|\\(if\\(\\(${flag}`,
+    "in a guard before an or whose every operand may go": `${flag} = 0\\)? AND `, "in a guard before an and whose every operand may go": `${flag} = 1\\)? OR `,
   };
   for (const [what, shape] of Object.entries(flagged)) assert.ok(sent.some((sql) => new RegExp(shape).test(sql)), `no generated case holds a presence flag ${what}`);
-  for (const sql of sent) assert.ok(!new RegExp(`${flag} = 0 AND |${flag} = 1 OR `).test(sql), `a presence flag in a form that is not one of the two: ${sql}`);
+  for (const sql of sent) {
+    assert.ok(!sql.replace(new RegExp(`${flag} = [01]\\b`, "g"), "").includes("_chdf_set_"), `a presence flag in a spelling that is not one of the four: ${sql}`);
+    for (let at = sql.indexOf("(NOT "); at >= 0; at = sql.indexOf("(NOT ", at + 1)) {
+      let [depth, to] = [0, at];
+      do depth += sql[to] === "(" ? 1 : sql[to] === ")" ? -1 : 0; while (depth > 0 && ++to < sql.length);
+      assert.ok(!sql.slice(at, to).includes("_chdf_set_"), `a presence flag under a not: ${sql}`);
+    }
+  }
   // And the edges are in the data: NULL, NaN, both zeros, the infinities, the ends of the integers, the empty string and the empty table.
   const cells = cases.flatMap((c) => c.rows.flat());
   for (const edge of [null, NaN, -0, Infinity, -Infinity, "", 127n, -128n, 18446744073709551615n, -(2n ** 255n)]) assert.ok(cells.some((cell) => Object.is(cell, edge)), `no cell is ${show(edge)}`);
@@ -416,7 +425,7 @@ const ROWS_AT_MOST = 2;
  * Mutants the search does not find within the per-commit bound, with the case that first shows each. Reported, not
  * removed: a run of that many cases must find it, and a run that finds it sooner fails until this says so.
  */
-const FOUND_LATER: Readonly<Record<string, number>> = { "flag-forms-exchanged": 540 };
+const FOUND_LATER: Readonly<Record<string, number>> = { "flag-forms-exchanged": 289 };
 
 test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
   const found: string[] = [];
@@ -435,8 +444,8 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
       continue;
     }
     // Shrunk while the mutant still shows. What is left must be the bug and not something else: the compiler as it is agrees on it.
-    let least = shrink(hit.c, fails((x) => lab.check(x, mutant.mutate)), 100);
-    if (lab.check(least).kind !== "agree") least = shrink(hit.c, fails((x) => (lab.check(x).kind === "agree" ? lab.check(x, mutant.mutate) : { kind: "agree" })), 100);
+    let least = shrink(hit.c, fails((x) => lab.check(x, mutant.mutate)), 200);
+    if (lab.check(least).kind !== "agree") least = shrink(hit.c, fails((x) => (lab.check(x).kind === "agree" ? lab.check(x, mutant.mutate) : { kind: "agree" })), 200);
     const { verbs, rows } = sizeOf(least);
     found.push(`${mutant.id} (${mutant.rule}): case ${hit.seed}, ${verbs} verbs, ${rows} rows`);
     assert.ok(verbs <= VERBS_AT_MOST && rows <= ROWS_AT_MOST, `${mutant.id} (${mutant.bug}) was found at case ${hit.seed} and shrunk only to ${verbs} verbs over ${rows} rows:\n${show(least)}`);

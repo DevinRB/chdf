@@ -79,6 +79,16 @@ export const sourceKey = (database: string, table: string): string => `${quote(d
 /** Where a bound value goes. Its name and its type are the only text beside it, and both are classified (L8). */
 const slot = (name: string, type: string): string => `{${paramName(name)}:${typeText(type)}}`;
 
+/**
+ * The type of the slot a value of `type` is sent in. An instant has no zone: it is sent as text in UTC, in a slot
+ * typed in UTC at the precision of its type, whatever zone its column has, or none (S15, decision 0032). Text in a
+ * slot of the column's own type would be read in that zone, or in the session's. Every instant in the type is
+ * retyped, inside a list or another composite too; a label in quotes is not looked into. Any other type is its own slot.
+ */
+export const slotType = (type: string): string =>
+  type.replace(/'(?:[^'\\]|\\.)*'|\bDateTime(64)?(?!\w)(?:\((\d)?[^()]*\))?/g, (whole, fine: string | undefined, precision: string | undefined) =>
+    whole.startsWith("'") ? whole : fine ? `DateTime64(${precision}, 'UTC')` : "DateTime('UTC')");
+
 /** A name a user writes: an alias, a renamed column, a key. */
 export function userName(name: unknown, what: string): string {
   if (typeof name !== "string" || name.length === 0) return fail("E-NAME", `${what} needs a name.`);
@@ -258,43 +268,74 @@ class Printer {
 
   /**
    * Presence flags (spec §10, pass 3): the server makes the removal `keep` makes, for the optional parameters
-   * still unbound. A criterion that mentions one is `(flag = 0 OR criterion)` beside an `and`, true when
-   * omitted, and `(flag = 1 AND criterion)` beside an `or`, false when omitted: the two forms measured to fold
-   * before the key is read, and no other is written (decisions 0018 and 0030). One that mentions two is behind
-   * both, the form inside itself. A `not` takes the other form of its operand, so that it goes when its operand
-   * does. Pass 1 has refused the one predicate the two forms cannot say.
+   * still unbound. A predicate stands beside an `and`, where what has gone reads true, or beside an `or`, where
+   * it reads false. Four spellings, and no other is written (decisions 0018, 0030 and 0032), each measured to
+   * fold before the key is read:
+   *   - a criterion is `(flag = 0 OR criterion)` beside an `and` and `(flag = 1 AND criterion)` beside an `or`;
+   *     one that mentions two parameters is behind both, the form inside itself;
+   *   - an `or` whose every operand may go, beside an `and`, is `(<all gone> OR (the or))`;
+   *   - an `and` whose every operand may go, beside an `or`, is `(<some left> AND (the and))`.
+   * The guard is a condition on the flags alone. An `or` beside an `or`, an `and` beside an `and`, and an
+   * operator with an operand that cannot go already read as they should, and take none.
+   *
+   * No flag is written under a `not`: the server does not read the key through `NOT (1 AND criterion)`, which is
+   * what a flag under one folds to (measured, decision 0032). So a `not` over anything that mentions a flagged
+   * parameter is written on the criteria themselves, `negated`: under it an `and` is the `or` of its negated
+   * operands and an `or` the `and` of them, which says the same of every row, NULL included.
    *
    * What comes back is the predicate beside an `and`, and beside an `or`.
    */
-  #flag(node: Node, stage: Stage): readonly [and: string, or: string] {
-    if (node.kind === "bin" && (node.op === "AND" || node.op === "OR")) {
-      const l = this.#flag(node.lhs, stage);
-      const r = this.#flag(node.rhs, stage);
-      const sql = node.op === "AND" ? `(${l[0]} AND ${r[0]})` : `(${l[1]} OR ${r[1]})`;
-      return [sql, sql];
+  #flag(node: Node, stage: Stage, negated = false): readonly [and: string, or: string] {
+    const flags = [...mentions(node, this.bound.flagged)].reverse().map(flagOf);
+    if (flags.length && node.kind === "unary" && node.op === "NOT") return this.#flag(node.arg, stage, !negated);
+    if (flags.length && node.kind === "bin" && (node.op === "AND" || node.op === "OR")) {
+      const l = this.#flag(node.lhs, stage, negated);
+      const r = this.#flag(node.rhs, stage, negated);
+      const goes = this.#goes(node);
+      if ((node.op === "AND") !== negated) {
+        const body = `(${l[0]} AND ${r[0]})`;
+        return [body, goes ? `(${guard(goes, 1, " OR ")} AND ${body})` : body];
+      }
+      const body = `(${l[1]} OR ${r[1]})`;
+      return [goes ? `(${guard(goes, 0, " AND ")} OR ${body})` : body, body];
     }
-    if (node.kind === "unary" && node.op === "NOT") {
-      const arg = this.#flag(node.arg, stage);
-      return [`(NOT ${arg[1]})`, `(NOT ${arg[0]})`];
-    }
+    // A criterion, or a predicate no flag is in: written as it is, behind the flags of the parameters it mentions.
     const { sql } = this.expr(node, stage);
-    const flags = [...mentions(node, this.bound.flagged)].reverse().map((name) => slot(`${RESERVED}set_${name}`, "UInt8"));
-    return [flags.reduce((inner, flag) => `(${flag} = 0 OR ${inner})`, sql), flags.reduce((inner, flag) => `(${flag} = 1 AND ${inner})`, sql)];
+    const criterion = negated ? `(NOT ${sql})` : sql;
+    return [flags.reduce((inner, flag) => `(${flag} = 0 OR ${inner})`, criterion), flags.reduce((inner, flag) => `(${flag} = 1 AND ${inner})`, criterion)];
+  }
+
+  /**
+   * The criteria of a predicate that may all go, each as the flags it is behind, and each set of flags once;
+   * undefined when something in it cannot go. All of it has gone when every criterion has, and a criterion
+   * behind two flags has gone when either is 0.
+   */
+  #goes(node: Node): readonly (readonly string[])[] | undefined {
+    if (node.kind === "unary" && node.op === "NOT") return this.#goes(node.arg);
+    if (node.kind !== "bin" || (node.op !== "AND" && node.op !== "OR")) {
+      const flags = [...mentions(node, this.bound.flagged)].map(flagOf);
+      return flags.length ? [flags] : undefined;
+    }
+    const l = this.#goes(node.lhs);
+    const r = l && this.#goes(node.rhs);
+    return r && [...l, ...r.filter((flags) => !l.some((seen) => seen.join() === flags.join()))];
   }
 
   // ---- expressions -----------------------------------------------------------
-  expr(node: Node, stage: Stage): { sql: string; rt: RType } {
+  /** `compared` is whether the expression is an operand of a comparison, where the zone of an instant's type says nothing. */
+  expr(node: Node, stage: Stage, compared = false): { sql: string; rt: RType } {
     switch (node.kind) {
       case "col":
         return { sql: `${stage.alias}.${quote(node.name)}`, rt: stage.input.find((c) => c.name === node.name)?.rt ?? defect(node.name) };
       case "lit": {
         const name = `${RESERVED}p${this.#literals++}`;
-        this.params.push({ name, type: node.type, value: node.value });
-        return { sql: slot(name, node.type), rt: nodeType.get(node) ?? ANY };
+        const type = slotType(node.type);
+        this.params.push({ name, type, value: node.value });
+        return { sql: stated(slot(name, type), node.type, type, compared), rt: nodeType.get(node) ?? ANY };
       }
       case "param": {
         const { type, rt } = this.bound.user.get(node.name) ?? defect(node.name);
-        return { sql: slot(node.name, type), rt };
+        return { sql: stated(slot(node.name, type), rt.text, type, compared), rt };
       }
       case "unary": {
         const arg = this.expr(node.arg, stage);
@@ -319,11 +360,11 @@ class Printer {
       case "bin":
         return this.#bin(node, stage);
       case "in": {
-        const arg = this.expr(node.arg, stage);
+        const arg = this.expr(node.arg, stage, true);
         const first = node.values[0];
-        if (first?.kind === "param" && first.many) return { sql: `(${arg.sql} IN ${this.expr(first, stage).sql})`, rt: nullable(BOOL, arg.rt.nullable) };
+        if (first?.kind === "param" && first.many) return { sql: `(${arg.sql} IN ${this.expr(first, stage, true).sql})`, rt: nullable(BOOL, arg.rt.nullable) };
         if (node.values.length === 0) return { sql: "false", rt: BOOL };
-        return { sql: `(${arg.sql} IN (${node.values.map((v) => this.expr(v, stage).sql).join(", ")}))`, rt: nullable(BOOL, arg.rt.nullable) };
+        return { sql: `(${arg.sql} IN (${node.values.map((v) => this.expr(v, stage, true).sql).join(", ")}))`, rt: nullable(BOOL, arg.rt.nullable) };
       }
       case "agg":
         return this.#agg(node, stage);
@@ -333,8 +374,9 @@ class Printer {
   }
 
   #bin(node: Extract<Node, { kind: "bin" }>, stage: Stage): { sql: string; rt: RType } {
-    const left = this.expr(node.lhs, stage);
-    const rhs = this.expr(node.rhs, stage);
+    const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
+    const left = this.expr(node.lhs, stage, compared);
+    const rhs = this.expr(node.rhs, stage, compared);
     const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "" } as const;
     if (node.op === "DIV") return { sql: `(toFloat64(${left.sql}) / toFloat64(${rhs.sql}))`, rt: quotientType(left.rt, rhs.rt) };
     if (node.op === "POW") return { sql: `pow(${asFloat(left)}, ${asFloat(rhs)})`, rt: powerType(left.rt, rhs.rt) };
@@ -369,6 +411,39 @@ class Printer {
         return defect(node.kernel);
     }
   }
+}
+
+/**
+ * An instant where its type is read and not only its value: selected, assigned, passed on. Its slot is typed in UTC
+ * (`slotType`), so it is brought back to the type it was given, and no instant moves (pinned in test/engine.test.ts).
+ * The only text written is type text and the names of two functions (L8):
+ *   - a type that names a zone is a `CAST` to that type;
+ *   - a type that names none cannot be cast to from a zoned value, because the server keeps the zone the value has.
+ *     It is reached through a number, which has no zone: epoch seconds for a `DateTime`, and a decimal of seconds at
+ *     the type's precision for a `DateTime64`.
+ * Beside a comparison nothing is converted: the key is compared with the slot itself. A composite that holds
+ * instants is left as it is sent, typed in UTC: nothing reads the zone of an element, and no value of one can be bound.
+ */
+function stated(sql: string, type: string, sent: string, compared: boolean): string {
+  // Only an instant is sent as another type than its own. A list of them stands in `isIn` alone, which compares.
+  if (compared || type === sent || !type.startsWith("DateTime")) return sql;
+  if (type.endsWith("')")) return `CAST(${sql} AS ${typeText(type)})`;
+  const precision = /^DateTime64\((\d)\)$/.exec(type)?.[1];
+  return precision === undefined ? `CAST(toUnixTimestamp(${sql}) AS ${typeText(type)})` : `CAST(CAST(${sql} AS ${typeText(`Decimal(38, ${precision})`)}) AS ${typeText(type)})`;
+}
+
+/** The presence flag of an optional parameter: named by it, a `UInt8` the caller sends as 0 or 1 (spec §10). */
+const flagOf = (name: string): string => slot(`${RESERVED}set_${name}`, "UInt8");
+
+/**
+ * A guard on the flags alone, from the criteria `#goes` lists. "Every one has gone" is `flag = 0` for each,
+ * joined by `AND`; "some one is left" is its negation written out, `flag = 1` for each, joined by `OR`. A
+ * criterion behind two flags has gone when either is 0, and is left when both are 1.
+ */
+function guard(criteria: readonly (readonly string[])[], is: 0 | 1, joined: " AND " | " OR "): string {
+  const within = joined === " AND " ? " OR " : " AND ";
+  const terms = criteria.map((flags) => (flags.length === 1 ? `${flags[0]} = ${is}` : `(${flags.map((flag) => `${flag} = ${is}`).join(within)})`));
+  return terms.length === 1 ? terms[0]! : `(${terms.join(joined)})`;
 }
 
 /** Pass 1 lets nothing through that has no lowering here, so this is a defect of the compiler and never of a plan (spec §10). */

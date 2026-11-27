@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChdfError, count, lit, param, t, tableRef, wireParams } from "../src/index.ts";
+import { slotType } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
 
 const code = (fn: () => unknown): string => {
@@ -109,13 +110,57 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
   assert.deepEqual(wireParams(plain), { ns: "[1,18446744073709551615]", _chdf_p0: "1.5000" });
 });
 
-test("S15 [fixture]: an instant is exact ticks, and travels as epoch seconds", () => {
+test("S15 [fixture]: an instant is exact ticks, and travels as text in UTC, in a slot typed in UTC", () => {
   const q = trades.filter((r) => r.ts.inRange("2026-10-05T14:30:00.250Z", new Date("2026-10-05T16:31:00+02:00"))).sql();
   assert.deepEqual(q.params.map((p) => p.value), ["1791210600250", "1791210660000"]);
-  assert.deepEqual(wireParams(q), { _chdf_p0: "1791210600.250", _chdf_p1: "1791210660.000" });
+  assert.deepEqual(wireParams(q), { _chdf_p0: "2026-10-05 14:30:00.250", _chdf_p1: "2026-10-05 14:31:00.000" });
   assert.equal(code(() => trades.filter((r) => r.ts.gt("2026-10-05 14:30:00"))), "E-TYPE");
   assert.equal(code(() => trades.filter((r) => r.ts.gt("2026-02-30T00:00:00Z"))), "E-TYPE");
   assert.equal(code(() => trades.filter((r) => r.ts.gt("2026-10-05T14:30:00.0001Z"))), "E-TYPE");
+  // The slot is typed in UTC at the column's precision, whatever zone the column names, or none (decision 0032). The plan keeps the
+  // column's own type in its literal, so no plan hash moved; what the compiled query reports is the slot.
+  const zoned = tableRef("x", "z", { plain: t.DateTime(), tokyo: t.DateTime("Asia/Tokyo"), fine: t.DateTime64(3), ny: t.Nullable(t.DateTime64(6, "America/New_York")), day: t.Date });
+  const at = "2026-10-05T14:30:00Z";
+  const beside = zoned.filter((r) => [r.plain.ge(at), r.tokyo.lt(at), r.fine.eq(at), r.ny.isIn([at]), r.day.eq("2026-10-05"), r.tokyo.ge(param("from")), r.fine.isIn(param("these")), r.ny.le(param.optional("to"))]).sql();
+  assert.equal(
+    / WHERE (.*)$/.exec(beside.sql)?.[1],
+    "(_chdf_0.`plain` >= {_chdf_p0:DateTime('UTC')}) AND (_chdf_0.`tokyo` < {_chdf_p1:DateTime('UTC')}) AND (_chdf_0.`fine` = {_chdf_p2:DateTime64(3, 'UTC')}) AND (_chdf_0.`ny` IN ({_chdf_p3:DateTime64(6, 'UTC')})) AND (_chdf_0.`day` = {_chdf_p4:Date})" +
+      " AND (_chdf_0.`tokyo` >= {from:DateTime('UTC')}) AND (_chdf_0.`fine` IN {these:Array(DateTime64(3, 'UTC'))}) AND ({_chdf_set_to:UInt8} = 0 OR (_chdf_0.`ny` <= {to:DateTime64(6, 'UTC')}))",
+  );
+  assert.deepEqual(beside.params.map((p) => p.type), ["DateTime('UTC')", "DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Date"]);
+  assert.deepEqual(beside.unbound.map((p) => [p.name, p.type]), [["from", "DateTime('UTC')"], ["these", "Array(DateTime64(3, 'UTC'))"], ["to", "DateTime64(6, 'UTC')"]]);
+  // Every instant in a type is retyped, at any depth, and nothing else is: a label in quotes is not looked into, and a type that only begins like one is another type.
+  for (const [type, slot] of [
+    ["DateTime", "DateTime('UTC')"], ["DateTime('Asia/Tokyo')", "DateTime('UTC')"], ["DateTime64(0)", "DateTime64(0, 'UTC')"], ["DateTime64(6, 'America/New_York')", "DateTime64(6, 'UTC')"],
+    ["Array(DateTime64(3, 'Asia/Tokyo'))", "Array(DateTime64(3, 'UTC'))"], ["Array(Array(DateTime))", "Array(Array(DateTime('UTC')))"], ["Map(String, DateTime64(3))", "Map(String, DateTime64(3, 'UTC'))"],
+    ["Tuple(a DateTime, b String, c DateTime64(6, 'UTC'))", "Tuple(a DateTime('UTC'), b String, c DateTime64(6, 'UTC'))"],
+  ] as const) assert.equal(slotType(type), slot);
+  for (const same of ["DateTime('UTC')", "DateTime64(9, 'UTC')", "Enum8('DateTime' = 1, 'DateTime64(3)' = 2, 'it\\'s DateTime(\\'x\\')' = 3)", "DateTime32", "Date", "Date32", "Array(Date)", "String", "LowCardinality(String)", "Decimal(18, 4)", "FixedString(8)"]) assert.equal(slotType(same), same);
+  // One parameter may stand beside two time columns that differ in zone alone: it is one instant, sent once. Beside two precisions it is two types.
+  assert.equal(zoned.filter((r) => [r.plain.ge(param("p")), r.tokyo.lt(param("p"))]).sql().unbound[0]?.type, "DateTime('UTC')");
+  assert.throws(() => zoned.filter((r) => [r.plain.ge(param("p")), r.fine.lt(param("p"))]).sql(), /E-TYPE: The parameter "p" stands beside both DateTime and DateTime64\(3\) \(S25\)/);
+
+  // The text is the calendar date and time of the ticks in UTC, at the precision of the type, in whole numbers: before 1970, a leap day, a
+  // century that is no leap year, the years 1 and 9999, and the ends of 64 bits of nanoseconds.
+  const sent = (type: string, value: string | readonly string[]) => wireParams({ params: [{ name: "p", type, value: value as never }] })["p"];
+  assert.equal(sent("DateTime('UTC')", "0"), "1970-01-01 00:00:00");
+  assert.equal(sent("DateTime('UTC')", "4294967295"), "2106-02-07 06:28:15");
+  assert.equal(sent("DateTime64(0, 'UTC')", "1709164800"), "2024-02-29 00:00:00");
+  assert.equal(sent("DateTime64(3, 'UTC')", "-1"), "1969-12-31 23:59:59.999");
+  assert.equal(sent("DateTime64(3, 'UTC')", "951782400000"), "2000-02-29 00:00:00.000");
+  assert.equal(sent("DateTime64(3, 'UTC')", "-2203891200000"), "1900-03-01 00:00:00.000");
+  assert.equal(sent("DateTime64(3, 'UTC')", "-62135596800000"), "0001-01-01 00:00:00.000");
+  assert.equal(sent("DateTime64(6, 'UTC')", "253402300799999999"), "9999-12-31 23:59:59.999999");
+  assert.equal(sent("DateTime64(9, 'UTC')", "-9223372036854775808"), "1677-09-21 00:12:43.145224192");
+  assert.equal(sent("DateTime64(9, 'UTC')", "9223372036854775807"), "2262-04-11 23:47:16.854775807");
+  assert.deepEqual(sent("Array(DateTime('UTC'))", ["0", "86400"]), ["1970-01-01 00:00:00", "1970-01-02 00:00:00"]);
+  // And against the calendar JavaScript has, on 4 000 instants drawn over the years 1 to 9999, to the millisecond.
+  let seed = 15;
+  const next = (): number => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let i = 0; i < 4000; i++) {
+    const ms = Math.floor(-62135596800000 + next() * (253402300799999 + 62135596800000));
+    assert.equal(sent("DateTime64(3, 'UTC')", String(ms)), new Date(ms).toISOString().replace("T", " ").replace("Z", ""), String(ms));
+  }
 });
 
 test("S23, S25 [fixture]: literals are strict and a closed domain is closed", () => {

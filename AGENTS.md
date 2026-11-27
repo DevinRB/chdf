@@ -53,7 +53,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 
 | | |
 | :-- | :-- |
-| `npm run gates` | Every check, about five seconds. Add names to run some: `npm run gates -- tests size` |
+| `npm run gates` | Every check, about a minute. Add names to run some: `npm run gates -- tests size` |
 | `npm test` | The tests alone. `CHDF_REFERENCE_CASES=5000 node --test test/reference.test.ts` is the long differential run |
 | `npm run golden` | Re-pin `dogfood/golden/` and `spec/rejections.txt` after an intended change |
 | `npm run budgets` | Measure every row of `BUDGETS.md`, on both compilers. `-- --pin` writes the measured rows after an intended change |

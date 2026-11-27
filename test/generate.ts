@@ -290,7 +290,9 @@ const family = (rt: RType): string => (numericKind(rt) ? "number" : rt.kind === 
 const call = (method: string, on: X, ...args: Arg[]): X => ({ x: "call", method, on, args });
 
 class Drawing {
-  readonly next: () => number;
+  next: () => number;
+  /** A stream of its own for what was added to the draw later, so that a seed still draws what it drew before. */
+  readonly side: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -299,8 +301,9 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, frame: Fr, options: Options) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options) {
     this.next = next;
+    this.side = side;
     this.frame = frame;
     this.options = options;
   }
@@ -406,6 +409,32 @@ class Drawing {
     return call(op, on, this.operand(rt));
   }
 
+  /**
+   * An `and` or an `or` of two or three comparisons, perhaps under a `not`, where each comparison holds an optional
+   * parameter left to whoever runs the plan. Every operand may then go, which is where a presence flag needs a guard
+   * (decision 0032), and `predicate` draws that too rarely to meet: two parameters, both optional and both left for
+   * later, on both sides of one operator. Drawn from the side stream alone.
+   */
+  everyOperandOptional(): X {
+    const main = this.next;
+    this.next = this.side;
+    try {
+      const criterion = (): X => {
+        const on = this.col();
+        const rt = this.ex(on).rt;
+        const name = `p${this.#params++}`;
+        this.bound[name] = this.chance(0.5) ? undefined : this.value(rt);
+        if (this.options.late !== false) this.late.push(name);
+        return call(this.pick(["eq", "ne", ...(rt.kind !== "bool" && rt.kind !== "enum" ? ["lt", "ge"] : [])]), on, { p: name, optional: true });
+      };
+      let x = call(this.pick(["and", "or"]), criterion(), criterion());
+      if (this.chance(0.4)) x = call(this.pick(["and", "or"]), x, criterion());
+      return this.chance(0.3) ? call("not", x) : x;
+    } finally {
+      this.next = main;
+    }
+  }
+
   /** A reduction: a kernel over a column or a number, perhaps restricted by `where`, perhaps combined with another. */
   measure(depth: number): X {
     let x: X;
@@ -436,7 +465,12 @@ class Drawing {
     this.bound = {};
     this.late = [];
     let steps: Step[];
-    if (roll < 0.2) steps = [{ verb: "filter", predicates: Array.from({ length: this.chance(0.75) ? 1 : 2 }, () => this.predicate(2)) }];
+    if (roll < 0.2) {
+      const predicates = Array.from({ length: this.chance(0.75) ? 1 : 2 }, () => this.predicate(2));
+      // One filter in three has a predicate more, whose every operand may be omitted.
+      if (this.options.params !== false && this.side() < 1 / 3) predicates.push(this.everyOperandOptional());
+      steps = [{ verb: "filter", predicates }];
+    }
     else if (roll < 0.33) steps = [{ verb: "assign", exprs: this.named(() => (this.chance(0.7) ? this.number(2) : this.predicate(1)), true) }];
     else if (roll < 0.4) steps = [{ verb: "selectAs", exprs: this.named(() => (this.chance(0.5) ? this.col() : this.chance(0.7) ? this.number(2) : this.predicate(1)), false) }];
     else if (roll < 0.46) steps = [{ verb: "select", names: [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 3) }, () => this.pick(names)))] }];
@@ -469,7 +503,7 @@ class Drawing {
  * every step is applied through the builders and compiled, and one that is refused is drawn again.
  */
 export function generateSteps(seed: number, start: Fr, length: number, options: Options = {}): Step[] {
-  const drawing = new Drawing(rng(seed), start, options);
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options);
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];
