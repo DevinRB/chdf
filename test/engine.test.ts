@@ -225,6 +225,29 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): distinct then 
   hygienic("sortBy(price).limit(2).select({ qty: price, price: qty })", trades.sortBy("price").limit(2).select((r) => ({ qty: r.price, price: r.qty })), [{ qty: "10", price: "5" }, { qty: "20", price: "1" }]);
 });
 
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): an alias that shadows a column used inside the S5 key of a group key, and inside the key distinct writes", () => {
+  // k is the price, a float key written as its S5 key over the input price, and the reduction beside it is named price.
+  hygienic("a group key's S5 key under a reduction named after its column", trades.select((r) => ({ k: r.price, price: r.qty })).groupBy("k").agg((r) => ({ price: r.price.sum() })).sortBy("k"), [
+    { k: "10", price: "5" }, { k: "20", price: "1" }, { k: "30", price: "2" }, { k: "40", price: "3" },
+  ]);
+  // fee is the price and price the fee, each a float distinct writes as its S5 key over the other's input column.
+  hygienic("distinct's S5 keys over swapped names, then a sort", trades.select((r) => ({ fee: r.price, price: r.fee })).distinct().sortBy("fee"), [
+    { fee: "10", price: null }, { fee: "20", price: "0.5" }, { fee: "30", price: null }, { fee: "40", price: "0.25" },
+  ]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): the WHERE that dropNull adds, a grouping after a shadowing assign, nunique of a shadowed float, and a filter after a shadowing assign", () => {
+  // venue is the fee and fee the venue; dropNull adds WHERE on the input fee, and the reduction is named fee.
+  hygienic("dropNull's WHERE under a reduction named after the key's column", trades.select((r) => ({ venue: r.fee, fee: r.venue })).groupBy("venue", { dropNull: true }).agg((r) => ({ fee: r.fee.count() })).sortBy("venue"), [
+    { venue: "0.25", fee: "0" }, { venue: "0.5", fee: "1" },
+  ]);
+  hygienic("a grouping after assign({ qty: price }), its reduction named qty", trades.assign((r) => ({ qty: r.price })).groupBy("symbol").agg((r) => ({ qty: r.qty.sum(), n: count() })).sortBy("symbol"), [
+    { symbol: "QQQ", qty: "70", n: "2" }, { symbol: "SPY", qty: "30", n: "2" },
+  ]);
+  hygienic("nunique of price after assign({ price: fee }), named price", trades.assign((r) => ({ price: r.fee })).agg((r) => ({ price: r.price.nunique() })), [{ price: "2" }]);
+  hygienic("a filter after assign({ price: price * 2 })", trades.assign((r) => ({ price: r.price.mul(2) })).filter((r) => r.price.gt(50)).select("price").sortBy("price"), [{ price: "60" }, { price: "80" }]);
+});
+
 test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after a grouping whose predicate holds an optional parameter left for later, its flag in HAVING at 0 and at 1", () => {
   const frame = trades.groupBy("symbol").agg((r) => ({ qty: r.qty.sum() })).filter((r) => r.qty.ge(param.optional("least"))).sortBy("symbol");
   assert.match(frame.sql().sql, / HAVING \(\{_chdf_set_least:UInt8\} = 0 OR \(ifNull\(sum\(_chdf_0\.`qty`\), 0\) >= \{least:UInt64\}\)\) ORDER BY /);
@@ -263,6 +286,17 @@ test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a 
       assert.deepEqual(db.run(constant, settings), [{ k: "1", n: "4" }]);
     }
   }
+});
+
+test("§10 staging [fixture]: after a reduction of every row, a column built from a reduction and then moved gives one row, not one for each input row (decision 0039, point 6)", () => {
+  // In one stage with no reduction left as written, the server folds the empty range to false, and the query no longer aggregates (#159).
+  const derived = trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ t: r.s.between(7, 0) }));
+  for (const frame of [derived.select("t"), derived.drop("s"), derived.drop("s").rename({ t: "u" })]) {
+    const [row, ...more] = db.run(frame);
+    assert.equal(more.length, 0, frame.sql().sql);
+    assert.deepEqual(Object.values(row!), ["0"]);
+  }
+  assert.deepEqual(db.run(trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))), [{ t: "0" }]);
 });
 
 test("S2 [fixture]: NULLs sort last in both directions", () => {

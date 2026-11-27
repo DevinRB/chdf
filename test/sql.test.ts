@@ -2,8 +2,9 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, count, lit, param, t, tableRef, wireParams } from "../src/index.ts";
-import { REWRITE_MOST, slotType } from "../src/sql.ts";
+import { ChdfError, count, lit, loadPlan, param, t, tableRef, wireParams } from "../src/index.ts";
+import { compile } from "../src/bind.ts";
+import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
 import { mapFaults } from "./sourcemap.ts";
 
@@ -422,8 +423,11 @@ test("§10 source map [fixture]: the map of a chain, entry by entry, and every p
   const reused = q.map.filter((e) => JSON.stringify(e.path) === JSON.stringify(["root", "source", "measures", 0, 1]))[1]!;
   assert.ok(order.range[0] <= reused.range[0] && reused.range[1] <= order.range[1]);
   assert.deepEqual(mapFaults(q, frame.toIR()), []);
-  // A plan loaded back has the same map: it is a function of the plan.
-  assert.deepEqual(frame.sql().map, q.map);
+  // A plan loaded back from its bytes and compiled again has the same SQL and the same map: the map is a function of the plan.
+  const loaded = loadPlan(JSON.stringify(frame.toIR()), { mode: "safe" });
+  const again = compile(loaded.root as never, new Map([[sourceKey("market", "trades"), (trades as unknown as { cols: readonly Col[] }).cols]]), new Map());
+  assert.equal(again.sql, q.sql);
+  assert.deepEqual(again.map, q.map);
   for (const [what, [chain]] of Object.entries(staged)) assert.deepEqual(mapFaults(chain.sql(), chain.toIR()), [], what);
   for (const chain of [trades, trades.valueCounts("symbol"), trades.distinctValues("venue", { dropNull: true }), trades.groupBy("venue", { dropNull: true }).agg((r) => ({ q: r.qty.quantile(0.9) })).sortBy("venue")]) {
     assert.deepEqual(mapFaults(chain.sql(), chain.toIR()), []);
@@ -443,4 +447,45 @@ test("§10 source map [fixture]: the map of a chain, entry by entry, and every p
       ["predicates.0.rhs.arg", "_chdf_0.`fee`"],
     ],
   );
+});
+
+test("golden: after a grouping with no key a projection joins only while some output is a reduction as a measure wrote it, moved or renamed: a column built from one is not (decision 0039, point 6)", () => {
+  const derived = trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ t: r.s.between(7, 0) }));
+  // The assign keeps s, the measure, so it joins; a verb that leaves only t, which holds the reduction inside a comparison, opens a stage.
+  assert.equal(derived.sql().sql.split("SELECT ").length - 1, 1);
+  for (const frame of [derived.select("t"), derived.drop("s"), derived.drop("s").rename({ t: "u" }), trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))]) {
+    assert.equal(frame.sql().sql.split("SELECT ").length - 1, 2, frame.sql().sql);
+  }
+  // A measure moved and renamed is still the measure.
+  assert.equal(trades.agg((r) => ({ s: r.qty.sum() })).rename({ s: "total" }).select("total").sql().sql.split("SELECT ").length - 1, 1);
+});
+
+test("golden: a column that holds a presence flag is only moved in its stage, and the S5 key wraps no computed float past the bound or with a flag in place (decision 0039, points 3 and 5)", () => {
+  const flagged = trades.groupBy("symbol").agg((r) => ({ m: r.price.mean().where(r.qty.gt(param.optional("a"))) }));
+  const noFlagUnderNot = (sql: string) => {
+    for (let at = sql.indexOf("(NOT "); at >= 0; at = sql.indexOf("(NOT ", at + 1)) {
+      let [depth, to] = [0, at];
+      do depth += sql[to] === "(" ? 1 : sql[to] === ")" ? -1 : 0; while (depth > 0 && ++to < sql.length);
+      assert.ok(!sql.slice(at, to).includes("_chdf_set_"), sql);
+    }
+  };
+  // Used inside a new expression, in a select or an assign: a stage of its own, where the flag stands once, and never under the not.
+  for (const frame of [flagged.select((r) => ({ symbol: r.symbol, c: r.m.le(25).not() })), flagged.assign((r) => ({ c: r.m.le(25).not() }))]) {
+    const { sql } = frame.sql();
+    assert.equal(sql.split("SELECT ").length - 1, 2, sql);
+    assert.equal(sql.split("{_chdf_set_a:UInt8}").length - 1, 1, sql);
+    noFlagUnderNot(sql);
+  }
+  // Moved, it stays.
+  assert.equal(flagged.select("m").sql().sql.split("SELECT ").length - 1, 1);
+  // Under distinct the float reduction would be its S5 key, written three times: a stage of its own, the flag once.
+  const distinct = flagged.distinct().sql().sql;
+  assert.equal(distinct.split("SELECT ").length - 1, 2, distinct);
+  assert.equal(distinct.split("{_chdf_set_a:UInt8}").length - 1, 1, distinct);
+  // And for any computed float past the bound, flagged or not: under distinct and in nunique.
+  let large = trades.select("price") as unknown as { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): typeof large; distinct(): { sql(): { sql: string } }; agg(f: (r: Record<string, { nunique(): unknown }>) => Record<string, unknown>): { sql(): { sql: string } }; sql(): { sql: string } };
+  for (let i = 0; i < 4; i++) large = large.assign((r) => ({ price: r["price"]!.add(r["price"]) }));
+  assert.equal(large.sql().sql.split("SELECT ").length - 1, 1);
+  assert.equal(large.distinct().sql().sql.split("SELECT ").length - 1, 2);
+  assert.equal(large.agg((r) => ({ n: r["price"]!.nunique() })).sql().sql.split("SELECT ").length - 1, 2);
 });

@@ -448,6 +448,28 @@ test("L13 [fixture]: sql() takes time linear in the nodes of a constant-width ch
   linear("sql()", 16, () => small.sql(), () => large.sql());
 });
 
+test("§10 source map [fixture]: reading map takes time linear in the SQL, an entry's path is made when it is read, and what it made travels with the entry", () => {
+  // Every path of a chain together is quadratic in its depth: a path is made only where an entry's path is read (decision 0039).
+  const chain = (n: number): typeof trades => {
+    let frame = trades;
+    for (let i = 0; i < n; i++) frame = frame.sortBy("ts").limit(1000 + i);
+    return frame;
+  };
+  const [small, large] = [chain(250), chain(4000)];
+  linear("reading map", 16, () => small.sql().map, () => large.sql().map);
+  const q = large.sql();
+  // The innermost entry at the end of the SQL is the outermost stage's limit, at the root; the one at the table is the scan, 8 000 deep.
+  const innermost = (offset: number) => q.map.filter((e) => e.range[0] <= offset && offset < e.range[1]).reduce((a, b) => (b.range[0] >= a.range[0] && b.range[1] <= a.range[1] ? b : a));
+  assert.deepEqual(innermost(q.sql.length - 1).path, ["root"]);
+  const table = innermost(q.sql.indexOf("`market`.`trades`"));
+  assert.equal(table.path.length, 8001);
+  assert.equal(table.verb, 0);
+  // An own, enumerable accessor that keeps what it made: the same array each time, and JSON, a spread and structuredClone carry it.
+  assert.equal(table.path, table.path);
+  assert.deepEqual(Object.keys(table), ["path", "verb", "range"]);
+  for (const copy of [JSON.parse(JSON.stringify(table)), { ...table }, structuredClone(table)]) assert.deepEqual(copy.path, table.path);
+});
+
 // ---- L15: one canonical form, one hash ------------------------------------------------
 
 test("L15 [fixture]: canonical keys are in code-unit order, whatever JavaScript would do with a key like 2024", () => {

@@ -193,8 +193,10 @@ function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
 }
 
 /**
- * The source map from the spans. Paths are made here and not while printing: a path is as long as its node is deep, so
- * every path of a chain together is quadratic in its length, and `sql()` stays linear by making them only when asked.
+ * The source map from the spans. An entry's path is made when that entry's `path` is first read, and kept: a path is as long
+ * as its node is deep, so all the paths of a chain together are quadratic in its length, and the usual reader wants one entry,
+ * the innermost at an offset. `path` is an own, enumerable accessor, so `JSON.stringify`, `structuredClone` and a spread
+ * carry it. Reading `map` itself costs time and memory linear in the SQL.
  */
 function sourceMap(spans: readonly Spanned[]): readonly SourceMapEntry[] {
   const paths = new Map<Place, readonly (string | number)[]>();
@@ -213,7 +215,15 @@ function sourceMap(spans: readonly Spanned[]): readonly SourceMapEntry[] {
     paths.set(place, path);
     return path;
   };
-  return Object.freeze(spans.map(({ start, end, at }) => Object.freeze({ path: pathOf(at.place), verb: at.verb, range: Object.freeze([start, end] as const) })));
+  return Object.freeze(
+    spans.map(({ start, end, at }) => {
+      let made: readonly (string | number)[] | undefined;
+      const entry = Object.defineProperty({}, "path", { enumerable: true, get: () => (made ??= pathOf(at.place)) }) as { path: readonly (string | number)[]; verb: number; range: readonly [number, number] };
+      entry.verb = at.verb;
+      entry.range = Object.freeze([start, end] as const);
+      return Object.freeze(entry);
+    }),
+  );
 }
 
 // ---- staging (spec §10, pass 4) -------------------------------------------------
@@ -236,14 +246,16 @@ interface Column {
   readonly ref?: At;
   /** Otherwise its expression over the stage's input, in the span of the node that defined it: written again where it is used. */
   readonly sql?: Frag;
-  /** Expression nodes with everything it uses written out: 1 for an input column, and past any bound if it holds a presence flag. */
+  /** Expression nodes with everything it uses written out: 1 for an input column. */
   readonly size: number;
   /** The plan node whose output it is: what the alias it leaves under maps to. */
   readonly named: At;
   /** Written already as a float key, every NaN one value and -0 the value 0 (S5). */
   readonly keyed?: true;
-  /** It holds a reduction. */
-  readonly reduced?: boolean;
+  /** It is a reduction, the `agg` node a measure wrote, moved or renamed since but not written inside another expression. */
+  readonly measure?: true;
+  /** It mentions an optional parameter still unbound, behind its presence flag: it may only be moved in its stage (decision 0039, point 5). */
+  readonly flagged?: true;
 }
 
 /** A predicate where it restricts, with the plan node it came from. */
@@ -294,7 +306,10 @@ export function apart<T>(run: () => T): T {
   }
 }
 
-/** How many times an expression names each column, `times` over. An `in` beside a float writes its argument once more for each value that is not a literal. */
+/**
+ * How many times an expression names each column, `times` over. An `in` beside a float writes its argument once more for each
+ * value that is not a literal, and `nunique` writes its argument three times, as the S5 key.
+ */
 function uses(nodes: readonly Node[], times: number, into = new Map<string, number>()): Map<string, number> {
   const visit = (node: Node, n: number): void => {
     switch (node.kind) {
@@ -302,7 +317,8 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
       case "unary": case "cast": visit(node.arg, n); break;
       case "bin": visit(node.lhs, n); visit(node.rhs, n); break;
       case "in": visit(node.arg, n * (1 + node.values.filter((v) => v.kind !== "lit").length)); for (const v of node.values) visit(v, n); break;
-      case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) visit(part, n); break;
+      // nunique writes its argument as the S5 key, three times.
+      case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) visit(part, node.kernel === "nunique" && part !== node.where ? n * 3 : n); break;
       default: break;
     }
   };
@@ -350,12 +366,15 @@ class Printer {
    * `used` is how often the verb names each column, and `kept` whether a column is still an output after it, where it
    * is written once more. Written again means more often than the once it is written now, as an output.
    */
-  #join(stage: Stage, at: At, fits: boolean, used?: ReadonlyMap<string, number>, kept?: (c: Column) => boolean): Stage {
+  #join(stage: Stage, at: At, fits: boolean, used?: ReadonlyMap<string, number>, kept?: (c: Column) => boolean, inside: ReadonlyMap<string, number> | undefined = used): Stage {
     const large = used && [...used].some(([name, n]) => {
       const c = this.#col(stage, name);
-      return c.sql !== undefined && c.size > REWRITE_MOST && n + (kept!(c) ? 1 : 0) > 1;
+      return c.sql !== undefined && (c.size > REWRITE_MOST || c.flagged) && n + (kept!(c) ? 1 : 0) > 1;
     });
-    if (fits && !large && !(this.#apart && stage.verbs > 0)) {
+    // A column that holds a presence flag is only ever moved: inside another expression or a clause it could stand under a
+    // `not`, where no flag is written (spec §10, pass 3), so there it is read by name from the next stage.
+    const flagged = inside && [...inside.keys()].some((name) => this.#col(stage, name).flagged);
+    if (fits && !large && !flagged && !(this.#apart && stage.verbs > 0)) {
       stage.verbs++;
       stage.last = at;
       return stage;
@@ -383,8 +402,10 @@ class Printer {
         // A projection changes neither which rows there are nor their order, so it joins after a sort or a limit.
         const replaced = new Set(node.exprs.map(([name]) => name));
         const s0 = stage;
-        const reduced = node.exprs.some(([, expr]) => expr.kind === "col" && this.#col(s0, expr.name).reduced) || (node.mode === "assign" && stage.cols.some((c) => c.reduced && !replaced.has(c.name)));
-        stage = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, reduced), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name));
+        const carried = node.exprs.some(([, expr]) => expr.kind === "col" && this.#col(s0, expr.name).measure) || (node.mode === "assign" && stage.cols.some((c) => c.measure && !replaced.has(c.name)));
+        // Named as it is, a column is moved; inside any other expression it is used.
+        const inside = uses(node.exprs.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1);
+        stage = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
         const s = stage;
         const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
         if (node.mode === "select") stage.cols = made;
@@ -398,19 +419,25 @@ class Printer {
       case "rename": {
         const renamed = new Map(node.kind === "rename" ? node.pairs : []);
         const dropped = new Set(node.kind === "drop" ? node.names : []);
-        stage = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.reduced && !dropped.has(c.name))));
+        stage = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))));
         stage.cols = stage.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
         return stage;
       }
       case "aggregate": {
         // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped.
-        const used = uses(node.keys.map(([, expr]) => expr), node.dropNullKeys ? 3 : 2);
+        // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped and it can be NULL.
+        const s1 = stage;
+        const used = new Map<string, number>();
+        for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
         uses(node.measures.map(([, expr]) => expr), 1, used);
         stage = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
         const s = stage;
         const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
         if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) stage.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
-        const measures = node.measures.map(([name, expr], i) => this.#column(name, expr, below(at, "measures", i, 1), at, s));
+        const measures = node.measures.map(([name, expr], i): Column => {
+          const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
+          return expr.kind === "agg" ? { ...made, measure: true } : made;
+        });
         // A float key is grouped by what it means, not by its bits (S5).
         const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
         stage.group = { at, keys: grouped.map((key) => notPositional(this.#value(key, s))) };
@@ -418,7 +445,9 @@ class Printer {
         return stage;
       }
       case "distinct": {
-        stage = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit);
+        // The S5 key writes a float three times, so a computed float past the bound, or one that holds a presence flag, is not
+        // wrapped in place: the stage closes and the key is over a column read by name.
+        stage = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
         // Rows are one row when their values are one value: every NaN is one, and -0 is 0 (S5).
         const s = stage;
         stage.cols = stage.cols.map((c) => this.#keyed(c, s, at));
@@ -464,47 +493,49 @@ class Printer {
       return c.sql === undefined ? { name, rt: c.rt, input: c.input!, ref: at, size: 1, named } : { ...c, name, named };
     }
     const { sql, rt } = this.expr(expr, at, stage);
-    return { name, rt, sql, size: this.#size(expr, stage), named, reduced: this.#reduces(expr, stage) };
+    return { name, rt, sql, size: this.#size(expr, stage), named, ...(this.#flags(expr, stage) ? { flagged: true as const } : {}) };
   }
 
-  /** Whether an expression holds a reduction, of its own or in a column it uses. */
-  #reduces(node: Node, stage: Stage): boolean {
+  /** Whether an expression mentions an optional parameter still unbound, itself or in a column it uses. */
+  #flags(node: Node, stage: Stage): boolean {
     switch (node.kind) {
-      case "agg": return true;
-      case "col": return this.#col(stage, node.name).reduced === true;
-      case "unary": case "cast": return this.#reduces(node.arg, stage);
-      case "bin": return this.#reduces(node.lhs, stage) || this.#reduces(node.rhs, stage);
-      case "in": return [node.arg, ...node.values].some((part) => this.#reduces(part, stage));
+      case "param": return this.bound.flagged.has(node.name);
+      case "col": return this.#col(stage, node.name).flagged === true;
+      case "unary": case "cast": return this.#flags(node.arg, stage);
+      case "bin": return this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
+      case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
+      case "agg": return (node.where ? [...node.args, node.where] : node.args).some((part) => this.#flags(part, stage));
       default: return false;
     }
   }
 
+  /** Whether the S5 key would wrap a column where it stands: a computed float not yet a key. */
+  #wrapped(c: Column): boolean {
+    return c.rt.kind === "float" && !c.keyed && c.sql !== undefined;
+  }
+
   /**
-   * Whether a stage stays an aggregation after a projection, `reduced` being whether some output still carries a reduction
-   * as an earlier verb wrote it. A grouping with no key is one only while a reduction is written in it: `agg(...).assign({ n: 1 })`
+   * Whether a stage stays an aggregation after a projection, `carried` being whether some output still is a reduction as a
+   * measure wrote it, moved or renamed and not inside another expression (`Column.measure`). A grouping with no key is one only while a reduction is written in it: `agg(...).assign({ n: 1 })`
    * alone would be a row for every input row. A new expression over reductions is not enough, because the server may fold it
    * to a constant: `optimize_redundant_comparisons` folds `sum(x) >= 7 AND sum(x) <= 0` to false, and over no rows the stage
    * then gives no row where it should give one (§17, decision 0038). So a projection that keeps none opens a stage there.
    */
-  #aggregates(stage: Stage, reduced: boolean): boolean {
-    return !stage.group || stage.group.keys.length > 0 || reduced;
+  #aggregates(stage: Stage, carried: boolean): boolean {
+    return !stage.group || stage.group.keys.length > 0 || carried;
   }
 
   /** A float column as a key (S5), once. */
   #keyed(c: Column, stage: Stage, at: At): Column {
     if (c.rt.kind !== "float" || c.keyed) return c;
-    return { name: c.name, rt: c.rt, sql: span(at, identity(this.#value(c, stage), c.rt)), size: c.size, named: c.named, keyed: true, reduced: c.reduced === true };
+    return { name: c.name, rt: c.rt, sql: span(at, identity(this.#value(c, stage), c.rt)), size: c.size, named: c.named, keyed: true, ...(c.flagged ? { flagged: true as const } : {}) };
   }
 
-  /**
-   * Expression nodes with every column written out. One that mentions a parameter behind a presence flag counts as
-   * too large to write again, whatever its size: written inside another predicate it could stand under a `not`, where
-   * no flag is written (spec §10, pass 3), so it is read by name from the next stage instead.
-   */
+  /** Expression nodes with every column written out. */
   #size(node: Node, stage: Stage): number {
     switch (node.kind) {
       case "col": return this.#col(stage, node.name).size;
-      case "param": return this.bound.flagged.has(node.name) ? Infinity : 1;
+      case "param": return 1;
       case "unary": case "cast": return 1 + this.#size(node.arg, stage);
       case "bin": return 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));

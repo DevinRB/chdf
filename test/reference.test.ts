@@ -23,7 +23,7 @@ import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference,
 import { engine, trades, wide } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
-import { mapFaults } from "./sourcemap.ts";
+import { mapFaults, stagesOf, writtenAgain } from "./sourcemap.ts";
 import { REWRITE_MOST } from "../src/sql.ts";
 
 const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
@@ -132,6 +132,8 @@ const NOT_COMPILED: readonly string[] = [
 
 /** Expression nodes of a generated expression. */
 const nodesOf = (x: X): number => (x.x === "call" ? 1 + nodesOf(x.on) + x.args.reduce((n, arg) => n + ("x" in arg ? nodesOf(arg) : 1), 0) : x.x === "is" ? 1 + nodesOf(x.on) : 1);
+/** Every parameter an expression names. */
+const paramsOf = (x: X): string[] => (x.x === "param" ? [x.name] : x.x === "is" ? paramsOf(x.on) : x.x === "call" ? [...paramsOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? paramsOf(arg) : "p" in arg ? [arg.p] : []))] : []);
 /** Every column an expression names. */
 const namesOf = (x: X): string[] => (x.x === "col" ? [x.name] : x.x === "is" ? namesOf(x.on) : x.x === "call" ? [...namesOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? namesOf(arg) : []))] : []);
 /** Whether a case assigns a column larger than the bound on what a stage writes again, and a later verb filters, sorts or groups on it. */
@@ -193,24 +195,41 @@ test("the generator reaches every built verb, expression, reduction, constructor
       assert.ok(!sql.slice(at, to).includes("_chdf_set_"), `a presence flag under a not: ${sql}`);
     }
   }
-  // Staging (decision 0039): the chains that now share a stage are drawn, and so is a column past the bound on what a stage writes again.
-  const verbsOf = (c: Case) => c.steps.filter((step) => step.verb !== "bind").map((step) => step.verb);
-  const pairs = (first: RegExp, then: RegExp) => cases.filter((c) => verbsOf(c).some((verb, i, all) => i > 0 && first.test(all[i - 1]!) && then.test(verb))).length;
-  const projection = /^(assign|select|selectAs|drop|rename)$/;
-  const oneStage = (sql: string, from: string, to: string) => new RegExp(` ${from} (?:(?!\\) AS _chdf_\\d+ ).)* ${to} `, "s").test(sql);
+  // Staging (decision 0039): the chains that now share a stage are drawn, each counted where the source map puts the two verbs in
+  // one SELECT, and so are the shapes staging has a rule for: a column past the bound, a projection after a reduction of every
+  // row (joined and not), a column built from such a reduction that the server could fold, and a reduction behind a presence
+  // flag used inside a new expression or followed by distinct.
+  const staged = cases.map((c) => {
+    const frame = frameOf(c);
+    return stagesOf(frame.sql(), frame.toIR());
+  });
+  const projection = /^(project|drop|rename)$/;
+  /** Cases where a node of kind `first` is followed, at once or `anywhere` later, by one of kind `then`, the two in one stage, or `apart`. */
+  const sharing = (first: RegExp, then: RegExp, anywhere = false, apart = false, keyless = false) =>
+    staged.filter(({ kinds, stage, keyless: none }) => kinds.some((kind, j) => then.test(kind) && kinds.some((before, i) => i < j && (anywhere || i === j - 1) && first.test(before) && (!keyless || none[i]) && (stage[i] === stage[j]) !== apart))).length;
+  const flaggedMeasure = (c: Case, then: (step: Case["steps"][number], measures: Set<string>) => boolean) => {
+    const late = new Set([...bindingsOf(c, true).keys()]);
+    const measures = new Set<string>();
+    for (const step of c.steps) {
+      if (step.verb !== "agg" && measures.size && then(step, measures)) return true;
+      if (step.verb === "agg") for (const [name, x] of step.measures) if (paramsOf(x).some((p) => late.has(p))) measures.add(name);
+    }
+    return false;
+  };
   const drawn = {
-    "a filter after a grouping, in HAVING": sent.filter((sql) => / HAVING /.test(sql)).length,
-    "a sort after a grouping, in its stage": sent.filter((sql) => oneStage(sql, "GROUP BY", "ORDER BY")).length,
-    "a projection after a projection": pairs(projection, /^(assign|selectAs)$/),
-    "an aggregate after a projection": pairs(projection, /^agg$/),
-    "a sort after distinct, in its stage": sent.filter((sql) => oneStage(sql, "FROM", "ORDER BY") && /^SELECT DISTINCT /.test(sql)).length,
-    "a projection after a limit": pairs(/^limit$/, projection),
-    "a computed column written again in a later verb's clause": cases.filter((c) => {
-      const seen = { rewritten: 0 };
-      mapFaults(frameOf(c).sql(), frameOf(c).toIR(), seen);
-      return seen.rewritten > 0;
-    }).length,
+    "a filter after a grouping, in its HAVING": sharing(/^aggregate$/, /^filter$/, true),
+    "a sort after a grouping, in its stage": sharing(/^aggregate$/, /^sort$/, true),
+    "a projection after a projection, in its stage": sharing(projection, projection),
+    "an aggregate after a projection, in its stage": sharing(projection, /^aggregate$/),
+    "a sort after distinct, in its stage": sharing(/^distinct$/, /^sort$/, true),
+    "a projection after a limit, in its stage": sharing(/^limit$/, projection),
+    "a projection after a reduction of every row, in its stage": sharing(/^aggregate$/, projection, true, false, true),
+    "a projection after a reduction of every row, in a stage of its own": sharing(/^aggregate$/, projection, true, true, true),
+    "a computed column written again": cases.filter((c) => writtenAgain(frameOf(c).sql(), frameOf(c).toIR()) > 0).length,
     [`a column of more than ${REWRITE_MOST} expression nodes that a later verb uses`]: cases.filter(usesLarge).length,
+    "a comparison over a reduction of every row, some range empty, moved or kept": cases.filter((c) => c.steps.some((step, i) => step.verb === "agg" && step.keys === null && c.steps.slice(i + 1).some((later) => later.verb === "assign" && later.exprs.some(([, x]) => x.x === "call" && /^(between|and)$/.test(x.method))))).length,
+    "a reduction behind a presence flag, used inside a not": cases.filter((c) => flaggedMeasure(c, (step, measures) => (step.verb === "selectAs" || step.verb === "assign") && step.exprs.some(([, x]) => x.x !== "col" && namesOf(x).some((name) => measures.has(name))))).length,
+    "a reduction behind a presence flag, followed by distinct": cases.filter((c) => flaggedMeasure(c, (step) => step.verb === "distinct")).length,
   };
   for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 50, `${n} generated cases hold ${what}: ${JSON.stringify(drawn)}`);
   if (process.env["CHDF_REFERENCE_REPORT"]) console.log(JSON.stringify(drawn));
@@ -219,6 +238,19 @@ test("the generator reaches every built verb, expression, reduction, constructor
   for (const edge of [null, NaN, -0, Infinity, -Infinity, "", 127n, -128n, 18446744073709551615n, -(2n ** 255n)]) assert.ok(cells.some((cell) => Object.is(cell, edge)), `no cell is ${show(edge)}`);
   assert.ok(cases.some((c) => c.rows.length === 0), "no table is empty");
   assert.ok(cases.some((c) => new Set(c.rows.map((row) => show(row))).size < c.rows.length), "no table repeats a row");
+});
+
+test("the generator's tail moves nothing before it: the chain of a case with its tail taken off is the chain the generator draws with no tail", () => {
+  let tails = 0;
+  for (let seed = 1; seed <= 400; seed++) {
+    for (const options of [{}, { names: hostileNames, strings: hostileValues }]) {
+      const whole = generateCase(seed, options);
+      const base = generateCase(seed, { ...options, tails: false });
+      assert.equal(show({ ...whole, steps: whole.steps.slice(0, base.steps.length) }), show(base), `seed ${seed}`);
+      if (whole.steps.length > base.steps.length) tails++;
+    }
+  }
+  assert.ok(tails > 200, `${tails} of 800 cases have a tail`);
 });
 
 test("the generator is a function of its seed, and what it draws again is named", () => {
@@ -535,7 +567,9 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
   for (const mutant of MUTANTS) {
     let hit: { seed: number; c: Case } | undefined;
     for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
-      const c = sample(seed);
+      // The cases without their tails, which are the cases this search ran over before tails were drawn: a tail exists for staging
+      // (decision 0039), and one that reduces every row can hide what the chain before it shows, which is not what this measures.
+      const c = sample(seed, { tails: false }, "base");
       // A case the mutation does not touch cannot show it, and is not sent.
       if (mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
     }

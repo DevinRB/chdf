@@ -10,7 +10,7 @@
 //     WHERE a filter or an aggregate, DISTINCT its distinct, the words of a stage and the alias of an output a plan node,
 //     and a qualified column a column node or a plan node;
 //   - an expression is only ever inside the text of its own verb or a later one: a verb writes again only what an
-//     earlier verb defined. `seen.rewritten` counts the expressions written again in a later verb's clause.
+//     earlier verb defined. `seen.rewritten` counts the expressions written again: a path at two places or more, one in a later verb's text.
 
 import type { SourceMapEntry } from "../spec/contracts.ts";
 
@@ -88,11 +88,13 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   const bare = innermost.findIndex((entry) => entry === undefined);
   if (bare >= 0 || innermost.length < sql.length) fault(`the character at ${bare} is in no entry: ${JSON.stringify(sql.slice(bare, bare + 30))}`);
 
+  const occurrences = new Map<string, number>();
+  for (const entry of map) occurrences.set(JSON.stringify(entry.path), (occurrences.get(JSON.stringify(entry.path)) ?? 0) + 1);
   // An expression is inside the text of its own verb or a later one. Where it is inside a later one's, it was written again there.
   for (const entry of map) {
     const r = resolved.get(entry);
     const c = clause.get(entry);
-    if (r && !r.isPlan && c && resolved.get(c) && resolved.get(c)!.verb > r.verb && resolved.get(c)!.node["kind"] !== "project" && resolved.get(c)!.node["kind"] !== "rename") seen.rewritten++;
+    if (r && !r.isPlan && c && resolved.get(c) && resolved.get(c)!.verb > r.verb && (occurrences.get(JSON.stringify(entry.path)) ?? 0) > 1) seen.rewritten++;
     if (r && !r.isPlan && c && resolved.get(c) && resolved.get(c)!.verb < r.verb) fault(`an expression of verb ${r.verb} inside the text of verb ${resolved.get(c)!.verb}: ${JSON.stringify(entry.path)}`);
   }
 
@@ -126,4 +128,28 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/ AS `_*`/, (r) => r.isPlan, "an output's alias", 4);
   scan(/_chdf_\d+\.`/, (r) => r.isPlan || r.node["kind"] === "col", "a qualified column");
   return faults;
+}
+
+/**
+ * For each plan node of a chain, from the scan (0) up, its kind and the stage its text is in: the start in `sql` of the
+ * innermost SELECT around its entries, as the map places them. Two verbs share a stage when the numbers are equal.
+ */
+export function stagesOf(compiled: { readonly sql: string; readonly map: readonly SourceMapEntry[] }, plan: { readonly root: unknown }): { kinds: string[]; stage: number[]; keyless: boolean[] } {
+  const chain: Obj[] = [];
+  for (let node = plan.root as Obj | undefined; node; node = node["source"] as Obj | undefined) chain.unshift(node);
+  const selects = compiled.map.filter((e) => compiled.sql.startsWith("SELECT ", e.range[0]) && e.path.every((key, i) => (i === 0 ? key === "root" : key === "source")));
+  const stage = chain.map((_, verb) => {
+    const own = compiled.map.find((e) => e.verb === verb);
+    if (!own) return -1;
+    const around = selects.filter((s) => s.range[0] <= own.range[0] && own.range[1] <= s.range[1]);
+    return around.reduce((a, b) => (b.range[0] >= a.range[0] ? b : a)).range[0];
+  });
+  return { kinds: chain.map((node) => node["kind"] as string), stage, keyless: chain.map((node) => node["kind"] === "aggregate" && (node["keys"] as unknown[]).length === 0) };
+}
+
+/** How many expression entries are written again: the same path at two places or more, one of them in the text of a later verb than its own. */
+export function writtenAgain(compiled: { readonly sql: string; readonly map: readonly SourceMapEntry[] }, plan: { readonly root: unknown }): number {
+  const seen = { rewritten: 0 };
+  mapFaults(compiled, plan, seen);
+  return seen.rewritten;
 }
