@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, t, tableRef, when, type AnyFrame } from "../src/index.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
@@ -542,6 +543,15 @@ test("issue #154: every member that is built refuses one argument more than its 
   assert.equal(code(() => probe.sortBy({ by: "s", dir: undefined, nulls: undefined })), "no error");
   assert.equal(code(() => probe.limit(5, { offset: undefined })), "no error");
   assert.equal(code(() => when([[r.n.gt(1), r.s]])), "no error");
+  // A record is told by the shape of its prototype chain, not by identity with this realm's Object.prototype: one made in
+  // another realm (an iframe, a vm context) or with no prototype is a record, and builds the same plan. A class instance,
+  // an array and a Date are not.
+  const foreign = runInNewContext("({ offset: 2 })") as { offset: number };
+  assert.notEqual(Object.getPrototypeOf(foreign), Object.prototype);
+  const bare = Object.assign(Object.create(null) as { offset: number }, { offset: 2 });
+  for (const options of [foreign, bare]) assert.deepEqual(probe.limit(5, options).toIR(), probe.limit(5, { offset: 2 }).toIR());
+  assert.match(message(() => probe.limit(5, runInNewContext("({ foo: 1 })") as never)), /^E-TYPE: limit takes no option "foo": it takes offset\./);
+  for (const options of [new (class Options { offset = 2; })(), [2], new Date(0)]) assert.equal(code(() => probe.limit(5, options as never)), "E-TYPE");
 });
 
 test("L13 [fixture]: a lambda in a deep expression costs no stack: 20 000 deep below it, above it, or inside its function, each closes, and loads back as itself where the limits allow (second review, finding 1)", () => {

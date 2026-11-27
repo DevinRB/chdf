@@ -19,11 +19,13 @@ export function atMost(what: string, most: number, given: number): void {
 /**
  * The options record a member takes, each key one it knows, or `E-TYPE` naming those it has. Undefined is no options,
  * and so is a record with no keys. A record is a plain object: not an array, an expression, a frame or a placeholder.
+ * Plain is told by the shape of the prototype chain and not by identity with this realm's `Object.prototype`, so a
+ * record made in another realm (an iframe, a `vm` context) is one too.
  */
 export function given(options: unknown, what: string, ...known: readonly string[]): Record<string, unknown> {
   if (options === undefined) return {};
   const proto: unknown = options !== null && typeof options === "object" ? Object.getPrototypeOf(options) : undefined;
-  if (proto !== Object.prototype && proto !== null) return fail("E-TYPE", `${what} takes a record of options.`);
+  if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) return fail("E-TYPE", `${what} takes a record of options.`);
   for (const key of Object.keys(options as object)) {
     if (!known.includes(key)) fail("E-TYPE", `${what} takes no option ${JSON.stringify(key)}${known.length ? `: it takes ${known.join(", ")}` : ""}.`);
   }
