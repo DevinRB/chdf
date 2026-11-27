@@ -1,0 +1,1007 @@
+{
+  "experiment": "E15",
+  "version": "26.11.1.1",
+  "engine": "embedded",
+  "oldAnalyzer": false,
+  "results": [
+    {
+      "group": "hidden",
+      "id": "two reductions that swap names; nothing else reads either column",
+      "sql": "SELECT _chdf_0.`symbol` AS `side`, ifNull(sum(_chdf_0.`qty`), 0) AS `price`, maxOrNull(_chdf_0.`price`) AS `qty` FROM `e15`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` ORDER BY _chdf_0.`symbol` ASC",
+      "expected": [
+        [
+          "QQQ",
+          "5",
+          "40"
+        ],
+        [
+          "SPY",
+          "6",
+          "20"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "the same, and HAVING reads the hidden column",
+      "sql": "SELECT _chdf_0.`symbol` AS `side`, ifNull(sum(_chdf_0.`qty`), 0) AS `price`, maxOrNull(_chdf_0.`price`) AS `qty` FROM `e15`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` HAVING (maxOrNull(_chdf_0.`price`) < 30) ORDER BY _chdf_0.`symbol` ASC",
+      "expected": [
+        [
+          "SPY",
+          "6",
+          "20"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "the two reductions the other way round",
+      "sql": "SELECT _chdf_0.`symbol` AS `side`, maxOrNull(_chdf_0.`price`) AS `qty`, ifNull(sum(_chdf_0.`qty`), 0) AS `price` FROM `e15`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` ORDER BY _chdf_0.`symbol` ASC",
+      "expected": [
+        [
+          "QQQ",
+          "40",
+          "5"
+        ],
+        [
+          "SPY",
+          "20",
+          "6"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "no grouping: the column is read by a computed output after it",
+      "sql": "SELECT (_chdf_0.`qty` * 2) AS `price`, (_chdf_0.`price` + 1) AS `total` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "10",
+          "11"
+        ],
+        [
+          "2",
+          "21"
+        ],
+        [
+          "4",
+          "31"
+        ],
+        [
+          "6",
+          "41"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "no grouping: the column is read by a computed output before it",
+      "sql": "SELECT (_chdf_0.`price` + 1) AS `total`, (_chdf_0.`qty` * 2) AS `price` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "11",
+          "10"
+        ],
+        [
+          "21",
+          "2"
+        ],
+        [
+          "31",
+          "4"
+        ],
+        [
+          "41",
+          "6"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "two computed outputs that swap names",
+      "sql": "SELECT (_chdf_0.`qty` + 0) AS `price`, (_chdf_0.`price` + 0) AS `qty` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "5",
+          "10"
+        ],
+        [
+          "1",
+          "20"
+        ],
+        [
+          "2",
+          "30"
+        ],
+        [
+          "3",
+          "40"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "the column is read in WHERE alone",
+      "sql": "SELECT (_chdf_0.`qty` * 2) AS `price` FROM `e15`.`trades` AS _chdf_0 WHERE (_chdf_0.`price` > 15) ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "2"
+        ],
+        [
+          "4"
+        ],
+        [
+          "6"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "the column is read in ORDER BY alone",
+      "sql": "SELECT (_chdf_0.`qty` * 2) AS `price` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`price` DESC",
+      "expected": [
+        [
+          "6"
+        ],
+        [
+          "4"
+        ],
+        [
+          "2"
+        ],
+        [
+          "10"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "the column is read as an input column under another name, after it",
+      "sql": "SELECT (_chdf_0.`qty` * 2) AS `price`, _chdf_0.`price` AS `was` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "10",
+          "10"
+        ],
+        [
+          "2",
+          "20"
+        ],
+        [
+          "4",
+          "30"
+        ],
+        [
+          "6",
+          "40"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "the column is read as an input column under another name, before it",
+      "sql": "SELECT _chdf_0.`price` AS `was`, (_chdf_0.`qty` * 2) AS `price` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "10",
+          "10"
+        ],
+        [
+          "20",
+          "2"
+        ],
+        [
+          "30",
+          "4"
+        ],
+        [
+          "40",
+          "6"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "a computed group key named after a column a reduction reads",
+      "sql": "SELECT (_chdf_0.`price` > 15) AS `qty`, ifNull(sum(_chdf_0.`qty`), 0) AS `n` FROM `e15`.`trades` AS _chdf_0 GROUP BY (_chdf_0.`price` > 15) ORDER BY (_chdf_0.`price` > 15) ASC",
+      "expected": [
+        [
+          "0",
+          "5"
+        ],
+        [
+          "1",
+          "6"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "a reduction named after the group key's column",
+      "sql": "SELECT _chdf_0.`symbol` AS `s`, ifNull(sum(_chdf_0.`qty`), 0) AS `symbol` FROM `e15`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` ORDER BY _chdf_0.`symbol` ASC",
+      "expected": [
+        [
+          "QQQ",
+          "5"
+        ],
+        [
+          "SPY",
+          "6"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "two float input columns under each other's names, each then written as its S5 key under DISTINCT",
+      "sql": "SELECT DISTINCT if(isNaN(_chdf_0.`price`), nan, _chdf_0.`price` + 0) AS `fee`, if(isNaN(_chdf_0.`fee`), nan, _chdf_0.`fee` + 0) AS `price` FROM `e15`.`trades` AS _chdf_0 ORDER BY if(isNaN(_chdf_0.`price`), nan, _chdf_0.`price` + 0) ASC",
+      "expected": [
+        [
+          "10",
+          "0.5"
+        ],
+        [
+          "20",
+          "0.25"
+        ],
+        [
+          "30",
+          "0.5"
+        ],
+        [
+          "40",
+          "0.5"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "hidden",
+      "id": "nothing reads the column at all",
+      "sql": "SELECT _chdf_0.`symbol` AS `symbol`, (_chdf_0.`qty` * 2) AS `price` FROM `e15`.`trades` AS _chdf_0 WHERE ((_chdf_0.`qty` * 2) > 2) ORDER BY (_chdf_0.`qty` * 2) ASC",
+      "expected": [
+        [
+          "QQQ",
+          "4"
+        ],
+        [
+          "QQQ",
+          "6"
+        ],
+        [
+          "SPY",
+          "10"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "itself",
+      "id": "another output reads the column after it",
+      "sql": "SELECT (_chdf_0.`price` * 2) AS `price`, (_chdf_0.`price` + _chdf_0.`qty`) AS `total` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "20",
+          "15"
+        ],
+        [
+          "40",
+          "21"
+        ],
+        [
+          "60",
+          "32"
+        ],
+        [
+          "80",
+          "43"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "itself",
+      "id": "another output reads the column before it",
+      "sql": "SELECT (_chdf_0.`price` + _chdf_0.`qty`) AS `total`, (_chdf_0.`price` * 2) AS `price` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "15",
+          "20"
+        ],
+        [
+          "21",
+          "40"
+        ],
+        [
+          "32",
+          "60"
+        ],
+        [
+          "43",
+          "80"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "itself",
+      "id": "reductions as people write them, with HAVING and ORDER BY on one",
+      "sql": "SELECT _chdf_0.`symbol` AS `symbol`, maxOrNull(_chdf_0.`price`) AS `price`, ifNull(sum(_chdf_0.`qty`), 0) AS `qty` FROM `e15`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` HAVING (maxOrNull(_chdf_0.`price`) > 15) ORDER BY maxOrNull(_chdf_0.`price`) DESC",
+      "expected": [
+        [
+          "QQQ",
+          "40",
+          "5"
+        ],
+        [
+          "SPY",
+          "20",
+          "6"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "itself",
+      "id": "two reductions, each reading both columns",
+      "sql": "SELECT _chdf_0.`symbol` AS `symbol`, maxOrNull(_chdf_0.`price` * _chdf_0.`qty`) AS `price`, ifNull(sum(_chdf_0.`qty` + _chdf_0.`price`), 0) AS `qty` FROM `e15`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` ORDER BY _chdf_0.`symbol` ASC",
+      "expected": [
+        [
+          "QQQ",
+          "120",
+          "75"
+        ],
+        [
+          "SPY",
+          "50",
+          "36"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "itself",
+      "id": "it reads the column only in the condition of a reduction",
+      "sql": "SELECT _chdf_0.`symbol` AS `symbol`, ifNull(sum(if((_chdf_0.`price` > 15), _chdf_0.`qty`, NULL)), 0) AS `price`, maxOrNull(_chdf_0.`price`) AS `top` FROM `e15`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` ORDER BY _chdf_0.`symbol` ASC",
+      "expected": [
+        [
+          "QQQ",
+          "5",
+          "40"
+        ],
+        [
+          "SPY",
+          "1",
+          "20"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "itself",
+      "id": "a swap in which each output reads both columns",
+      "sql": "SELECT (_chdf_0.`qty` + (_chdf_0.`price` * 0)) AS `price`, (_chdf_0.`price` + (_chdf_0.`qty` * 0)) AS `qty` FROM `e15`.`trades` AS _chdf_0 ORDER BY _chdf_0.`id` ASC",
+      "expected": [
+        [
+          "5",
+          "10"
+        ],
+        [
+          "1",
+          "20"
+        ],
+        [
+          "2",
+          "30"
+        ],
+        [
+          "3",
+          "40"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "two stages",
+      "id": "two reductions that swap names, over internal names",
+      "sql": "SELECT _chdf_1.`_chdf_a0` AS `side`, ifNull(sum(_chdf_1.`_chdf_a1`), 0) AS `price`, maxOrNull(_chdf_1.`_chdf_a2`) AS `qty` FROM (SELECT _chdf_0.`symbol` AS `_chdf_a0`, _chdf_0.`qty` AS `_chdf_a1`, _chdf_0.`price` AS `_chdf_a2` FROM `e15`.`trades` AS _chdf_0) AS _chdf_1 GROUP BY _chdf_1.`_chdf_a0` ORDER BY _chdf_1.`_chdf_a0` ASC",
+      "expected": [
+        [
+          "QQQ",
+          "5",
+          "40"
+        ],
+        [
+          "SPY",
+          "6",
+          "20"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "two stages",
+      "id": "no grouping: a reader after it, over internal names",
+      "sql": "SELECT (_chdf_1.`_chdf_a2` * 2) AS `price`, (_chdf_1.`_chdf_a1` + 1) AS `total` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`price` AS `_chdf_a1`, _chdf_0.`qty` AS `_chdf_a2` FROM `e15`.`trades` AS _chdf_0) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a0` ASC",
+      "expected": [
+        [
+          "10",
+          "11"
+        ],
+        [
+          "2",
+          "21"
+        ],
+        [
+          "4",
+          "31"
+        ],
+        [
+          "6",
+          "41"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "main",
+      "id": "select, groupBy and agg with the swapped reductions, then a filter on the key",
+      "sql": "SELECT _chdf_2.`side` AS `side`, _chdf_2.`price` AS `price`, _chdf_2.`qty` AS `qty` FROM (SELECT _chdf_1.`side` AS `side`, ifNull(sum(_chdf_1.`qty`), 0) AS `price`, maxOrNull(_chdf_1.`price`) AS `qty` FROM (SELECT _chdf_0.`symbol` AS `side`, _chdf_0.`qty` AS `qty`, _chdf_0.`price` AS `price` FROM `e15`.`trades` AS _chdf_0) AS _chdf_1 GROUP BY _chdf_1.`side`) AS _chdf_2 WHERE (_chdf_2.`side` = {_chdf_p0:String})",
+      "expected": [
+        [
+          "QQQ",
+          "5",
+          "40"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "group": "main",
+      "id": "select, then assign({ price: qty * 2, total: price + qty })",
+      "sql": "SELECT _chdf_1.`id` AS `id`, (_chdf_1.`qty` * {_chdf_p0:UInt32}) AS `price`, _chdf_1.`qty` AS `qty`, (_chdf_1.`price` + _chdf_1.`qty`) AS `total` FROM (SELECT _chdf_0.`id` AS `id`, _chdf_0.`price` AS `price`, _chdf_0.`qty` AS `qty` FROM `e15`.`trades` AS _chdf_0) AS _chdf_1",
+      "expected": [
+        [
+          "1",
+          "10",
+          "5",
+          "15"
+        ],
+        [
+          "2",
+          "2",
+          "1",
+          "21"
+        ],
+        [
+          "3",
+          "4",
+          "2",
+          "32"
+        ],
+        [
+          "4",
+          "6",
+          "3",
+          "43"
+        ]
+      ],
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 0,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "prefer_column_name_to_alias": 1,
+          "verdict": "right"
+        }
+      ]
+    }
+  ]
+}

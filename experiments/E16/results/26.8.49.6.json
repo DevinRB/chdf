@@ -1,0 +1,1072 @@
+{
+  "experiment": "E16",
+  "version": "26.8.49.6",
+  "engine": "server",
+  "oldAnalyzer": true,
+  "names": [
+    "0",
+    "1",
+    "false",
+    "true",
+    "NULL",
+    "nan",
+    "''",
+    "_CAST(0, 'UInt8')",
+    "CAST(false, 'Bool')",
+    "equals(1, 2)",
+    "zero"
+  ],
+  "oneStage": [
+    {
+      "enable_analyzer": 0,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 3,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 3,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 3,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "NULL",
+          "rows": {
+            "0": 3,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 3,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        },
+        {
+          "id": "NULL",
+          "rows": {
+            "0": 0,
+            "1": 0,
+            "false": 0,
+            "true": 0,
+            "NULL": 0,
+            "nan": 0,
+            "''": 0,
+            "_CAST(0, 'UInt8')": 0,
+            "CAST(false, 'Bool')": 0,
+            "equals(1, 2)": 0,
+            "zero": 0
+          }
+        }
+      ]
+    }
+  ],
+  "internalNames": [
+    {
+      "column": "UInt8",
+      "enable_analyzer": 0,
+      "prefer_column_name_to_alias": 0,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": 0
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": 0
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": 0
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": 0
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": 0
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": 0
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": 0
+        },
+        {
+          "id": "NULL",
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "column": "UInt8",
+      "enable_analyzer": 0,
+      "prefer_column_name_to_alias": 1,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": 0
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": 0
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": 0
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": 0
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": 0
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": 0
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": 0
+        },
+        {
+          "id": "NULL",
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "column": "UInt8",
+      "enable_analyzer": 1,
+      "prefer_column_name_to_alias": 0,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": 0
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": 0
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": 0
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": 0
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": 0
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": 0
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": 0
+        },
+        {
+          "id": "NULL",
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "column": "UInt8",
+      "enable_analyzer": 1,
+      "prefer_column_name_to_alias": 1,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": 0
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": 0
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": 0
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": 0
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": 0
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": 0
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": 0
+        },
+        {
+          "id": "NULL",
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "column": "String",
+      "enable_analyzer": 0,
+      "prefer_column_name_to_alias": 0,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "NULL",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        }
+      ]
+    },
+    {
+      "column": "String",
+      "enable_analyzer": 0,
+      "prefer_column_name_to_alias": 1,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        },
+        {
+          "id": "NULL",
+          "rows": "Code: 59. DB::Exception: Invalid type for filter in WHERE: String. (ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER)"
+        }
+      ]
+    },
+    {
+      "column": "String",
+      "enable_analyzer": 1,
+      "prefer_column_name_to_alias": 0,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": 0
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": 0
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": 0
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": 0
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": 0
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": 0
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": 0
+        },
+        {
+          "id": "NULL",
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "column": "String",
+      "enable_analyzer": 1,
+      "prefer_column_name_to_alias": 1,
+      "predicates": [
+        {
+          "id": "false",
+          "rows": 0
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "rows": 0
+        },
+        {
+          "id": "a parameter that is false",
+          "rows": 0
+        },
+        {
+          "id": "a comparison of two parameters, 1 = 2",
+          "rows": 0
+        },
+        {
+          "id": "(x > 0) AND false",
+          "rows": 0
+        },
+        {
+          "id": "x IS NULL, of a column that cannot be",
+          "rows": 0
+        },
+        {
+          "id": "the flag form beside an or, ({f} = 1 AND x > 0), the flag at 0",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty beside a nullable: notEmpty(l) AND x IN l",
+          "rows": 0
+        },
+        {
+          "id": "a list bound empty: x IN l",
+          "rows": 0
+        },
+        {
+          "id": "NULL",
+          "rows": 0
+        }
+      ]
+    }
+  ],
+  "having": [
+    {
+      "enable_analyzer": 0,
+      "grouped by the column named 0, one stage": 1,
+      "grouped by it, over internal names": 0,
+      "count() of every row, one stage": 1,
+      "count() of every row, over internal names": 1
+    },
+    {
+      "enable_analyzer": 1,
+      "grouped by the column named 0, one stage": 0,
+      "grouped by it, over internal names": 0,
+      "count() of every row, one stage": 0,
+      "count() of every row, over internal names": 0
+    }
+  ],
+  "noKey": [
+    {
+      "enable_analyzer": 0,
+      "prefer_column_name_to_alias": 0,
+      "statements": [
+        {
+          "id": "one stage: HAVING false",
+          "want": 0,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING (count() IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 0",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 1",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage, a key: GROUP BY a HAVING false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is true",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE (n IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE false, then ORDER BY and LIMIT",
+          "want": 0,
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 0,
+      "prefer_column_name_to_alias": 1,
+      "statements": [
+        {
+          "id": "one stage: HAVING false",
+          "want": 0,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING (count() IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 0",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 1",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage, a key: GROUP BY a HAVING false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is true",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE (n IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE false, then ORDER BY and LIMIT",
+          "want": 0,
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "prefer_column_name_to_alias": 0,
+      "statements": [
+        {
+          "id": "one stage: HAVING false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 0",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 1",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage, a key: GROUP BY a HAVING false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is true",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE (n IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE false, then ORDER BY and LIMIT",
+          "want": 0,
+          "rows": 0
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "prefer_column_name_to_alias": 1,
+      "statements": [
+        {
+          "id": "one stage: HAVING false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage: HAVING (count() > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 0",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "one stage: HAVING ({f} = 0 OR (count() > 5)), the flag at 1",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "one stage, a key: GROUP BY a HAVING false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is false",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE a parameter that is true",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE (n IS NULL)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 5)",
+          "want": 0,
+          "rows": 0
+        },
+        {
+          "id": "a stage of its own: WHERE (n > 2)",
+          "want": 1,
+          "rows": 1
+        },
+        {
+          "id": "a stage of its own: WHERE false, then ORDER BY and LIMIT",
+          "want": 0,
+          "rows": 0
+        }
+      ]
+    }
+  ],
+  "said": {
+    "syntax": [
+      "SELECT `0` AS v\nFROM e16.t0 AS _chdf_0\nWHERE 0\nSETTINGS enable_analyzer = 0"
+    ],
+    "plan": [
+      "Output: 0",
+      "",
+      "Filter (WHERE)",
+      "│  Filter column: 0",
+      "└──ReadFromMergeTree (e16.t0)",
+      "      Read type: Default",
+      "      Parts: 1 | Granules: 1",
+      "      Output: 0"
+    ],
+    "down": [
+      "SELECT _chdf_a1 AS x\nFROM\n(\n    SELECT\n        `0` AS _chdf_a0,\n        x AS _chdf_a1\n    FROM e16.t0 AS _chdf_0\n    WHERE 0\n) AS _chdf_1\nWHERE 0\nSETTINGS enable_analyzer = 0"
+    ],
+    "noKey": [
+      "SELECT count() AS n\nFROM e16.plain AS _chdf_0\nWHERE 0\nSETTINGS enable_analyzer = 0"
+    ]
+  }
+}

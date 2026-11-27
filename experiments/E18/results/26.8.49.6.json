@@ -1,0 +1,2199 @@
+{
+  "experiment": "E18",
+  "version": "26.8.49.6",
+  "engine": "server",
+  "oldAnalyzer": true,
+  "positions": [
+    {
+      "id": "its NOT as a conjunct of WHERE, beside the same text as an output",
+      "spellings": [
+        {
+          "id": "(x IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(0 = 1)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(toNullable(x) IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "false",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(x IN {l:Array(T)}), l empty",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "the whole WHERE beside the same text as an output",
+      "spellings": [
+        {
+          "id": "(x IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(0 = 1)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(toNullable(x) IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "false",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "Code: 47. DB::Exception: Unknown column: false, there are only columns b, 0, 0, false_3. (UNKNOWN_IDENTIFIER) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "Code: 47. DB::Exception: Unknown column: false, there are only columns b, 0, 0, false_3. (UNKNOWN_IDENTIFIER) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "Code: 47. DB::Exception: Unknown column: false, there are only columns b, 0, 0, false_3. (UNKNOWN_IDENTIFIER) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "Code: 47. DB::Exception: Unknown column: false, there are only columns b, 0, 0, false_3. (UNKNOWN_IDENTIFIER) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "Code: 47. DB::Exception: Unknown column: false, there are only columns b, 0, 0, false_3. (UNKNOWN_IDENTIFIER) (version 26.8.49.6 (official build))"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(x IN {l:Array(T)}), l empty",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "an output beside a WHERE that folds to false another way",
+      "spellings": [
+        {
+          "id": "(x IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(0 = 1)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(toNullable(x) IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "false",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(x IN {l:Array(T)}), l empty",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "the measure of a grouping with no key, over a reduction",
+      "spellings": [
+        {
+          "id": "(x IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(0 = 1)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "rows [{\"z\":\"0\"},{\"z\":\"0\"},{\"z\":\"0\"}]"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "rows [{\"z\":\"0\"},{\"z\":\"0\"},{\"z\":\"0\"}]"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "rows [{\"z\":\"0\"},{\"z\":\"0\"},{\"z\":\"0\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "rows [{\"z\":\"0\"},{\"z\":\"0\"},{\"z\":\"0\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "rows [{\"z\":\"0\"},{\"z\":\"0\"},{\"z\":\"0\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "rows [{\"z\":\"0\"},{\"z\":\"0\"},{\"z\":\"0\"}]"
+            }
+          ]
+        },
+        {
+          "id": "(toNullable(x) IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "false",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            }
+          ]
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "rows []"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "rows [{\"z\":\"false\"},{\"z\":\"false\"},{\"z\":\"false\"}]"
+            }
+          ]
+        },
+        {
+          "id": "(x IN {l:Array(T)}), l empty",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "HAVING beside the same text as an output, over a reduction, with a key",
+      "spellings": [
+        {
+          "id": "(x IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(0 = 1)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(toNullable(x) IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "false",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(x IN {l:Array(T)}), l empty",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "a key of GROUP BY and of ORDER BY",
+      "spellings": [
+        {
+          "id": "(x IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(0 = 1)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(toNullable(x) IS NULL)",
+          "of": "isNull()",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "false",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "Code: 36. DB::Exception: Positional argument number 0 is out of bounds. Expected in range [1, 2]. In scope SELECT false AS k, count() AS n FROM e18.mem_rows AS _chdf_0 GROUP BY false ORDER BY fal"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "Code: 36. DB::Exception: Positional argument number 0 is out of bounds. Expected in range [1, 2]. In scope SELECT false AS k, count() AS n FROM e18.mem_empty AS _chdf_0 GROUP BY false ORDER BY fa"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "Code: 36. DB::Exception: Positional argument number 0 is out of bounds. Expected in range [1, 2]. In scope SELECT false AS k, count() AS n FROM e18.mt_rows AS _chdf_0 GROUP BY false ORDER BY fals"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "Code: 36. DB::Exception: Positional argument number 0 is out of bounds. Expected in range [1, 2]. In scope SELECT false AS k, count() AS n FROM e18.mt_empty AS _chdf_0 GROUP BY false ORDER BY fal"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "Code: 36. DB::Exception: Positional argument number 0 is out of bounds. Expected in range [1, 2]. In scope SELECT false AS k, count() AS n FROM e18.mt_rows AS _chdf_0 GROUP BY false ORDER BY fals"
+            }
+          ]
+        },
+        {
+          "id": "CAST(false AS Bool)",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        },
+        {
+          "id": "(x IN {l:Array(T)}), l empty",
+          "of": "isIn([])",
+          "under": [
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 0,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "Memory, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, empty",
+              "verdict": "right"
+            },
+            {
+              "enable_analyzer": 1,
+              "table": "MergeTree, three rows, optimize_move_to_prewhere = 0",
+              "verdict": "right"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "undeclared": [
+    {
+      "id": "count() WHERE (x IS NULL)",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() WHERE (0 = 1)",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "rows [{\"n\":\"2\"}]"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() WHERE (toNullable(x) IS NULL)",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() WHERE false",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "rows [{\"n\":\"2\"}]"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() WHERE CAST(false AS Bool)",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "rows [{\"n\":\"2\"}]"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() WHERE (x IN {l:Array(T)}), l empty",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() WHERE a comparison of two parameters, 1 = 2",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "rows [{\"n\":\"2\"}]"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() WHERE the flag form beside an or, the flag at 0",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "a parameter as the only output, WHERE CAST(false AS Bool)",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "rows [{\"one\":\"1\"},{\"one\":\"1\"}]"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "b as an output, WHERE CAST(false AS Bool)",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    },
+    {
+      "id": "count() and max(b), WHERE CAST(false AS Bool)",
+      "under": [
+        {
+          "enable_analyzer": 0,
+          "verdict": "right"
+        },
+        {
+          "enable_analyzer": 1,
+          "verdict": "right"
+        }
+      ]
+    }
+  ]
+}

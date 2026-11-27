@@ -1,0 +1,2319 @@
+{
+  "experiment": "E18, the guard",
+  "version": "26.11.1.1",
+  "engine": "embedded",
+  "runs": [
+    {
+      "enable_analyzer": 0,
+      "compiled": false,
+      "list": "[]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 0,
+      "compiled": false,
+      "list": "[2]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "compiled": false,
+      "list": "[]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "compiled": false,
+      "list": "[2]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 0,
+      "compiled": true,
+      "list": "[]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 0,
+      "compiled": true,
+      "list": "[2]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "compiled": true,
+      "list": "[]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "compiled": true,
+      "list": "[2]",
+      "positions": [
+        {
+          "id": "an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the whole WHERE, under count()",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a group key beside a measure that reads the argument",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "a sort key",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "its NOT as a conjunct of WHERE, beside itself as an output",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        },
+        {
+          "id": "the measure of a grouping with no key, over a reduction",
+          "spellings": {
+            "(notEmpty(l) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND notEmpty(l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "if(notEmpty(l), (n IN l), 0)": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "((n IN l) AND materialize(notEmpty(l)))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "(materialize(notEmpty(l)) AND (n IN l))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            },
+            "ifNull((n IN l), if(empty(l), 0, NULL))": {
+              "Memory, three rows": "right",
+              "Memory, empty": "right",
+              "MergeTree, three rows": "right",
+              "MergeTree, empty": "right"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,298 @@
+{
+  "experiment": "E18, when error 44 begins",
+  "version": "26.8.49.6",
+  "engine": "server",
+  "settings": [
+    {
+      "name": "compile_expressions",
+      "value": "1",
+      "changed": "0"
+    },
+    {
+      "name": "enable_analyzer",
+      "value": "1",
+      "changed": "0"
+    },
+    {
+      "name": "min_count_to_compile_expression",
+      "value": "3",
+      "changed": "0"
+    }
+  ],
+  "rows": [
+    {
+      "what": "as it stands, the server's defaults, eight times in a row",
+      "type": "Int8",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN"
+      ]
+    },
+    {
+      "what": "the same table again, compile_expressions = 0, three times",
+      "type": "Int8",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0, compile_expressions = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "the same table again, the server's defaults, once",
+      "type": "Int8",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN"
+      ]
+    },
+    {
+      "what": "as it stands, compile_expressions = 0 from the first, eight times",
+      "type": "Int16",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0, compile_expressions = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "as it stands, min_count_to_compile_expression = 0, three times",
+      "type": "UInt16",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN"
+      ]
+    },
+    {
+      "what": "as it stands, the server's defaults, six times",
+      "type": "Float32",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN"
+      ]
+    },
+    {
+      "what": "as it stands, the server's defaults, six times",
+      "type": "DateTime64(3)",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN",
+        "Code: 44. DB::Exception: Cannot convert column `not(isNull(b))` because it is non constant in source stream but must be constant in result. (ILLEGAL_COLUMN"
+      ]
+    },
+    {
+      "what": "as it stands, the analyzer on, min_count_to_compile_expression = 0, six times",
+      "type": "Int32",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 1, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "as it stands, the analyzer on, the server's defaults, six times",
+      "type": "Int64",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 1",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "as it stands, min_count_to_compile_expression = 0, six times",
+      "type": "String",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "as it stands, min_count_to_compile_expression = 0, six times",
+      "type": "Array(Int8)",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "as it stands, min_count_to_compile_expression = 0, six times",
+      "type": "Map(String, Int8)",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "as it stands, min_count_to_compile_expression = 0, six times",
+      "type": "Tuple(Int8, Int8)",
+      "test": "(_chdf_0.`b` IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "over toNullable, which the server refuses for this type, once",
+      "type": "Array(Int8)",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "Code: 43. DB::Exception: Nested type Array(Int8) cannot be inside Nullable type: While processing ((NOT (toNullable(b) IS NULL)) AND (c = _CAST(1, 'Int8'))"
+      ]
+    },
+    {
+      "what": "over toNullable, which the server refuses for this type, once",
+      "type": "Map(String, Int8)",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "Code: 43. DB::Exception: Nested type Map(String, Int8) cannot be inside Nullable type: While processing ((NOT (toNullable(b) IS NULL)) AND (c = _CAST(1, 'I"
+      ]
+    },
+    {
+      "what": "over toNullable, which the server refuses for this type, once",
+      "type": "Tuple(Int8, Int8)",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "right"
+      ]
+    },
+    {
+      "what": "over toNullable, the server's defaults, eight times in a row",
+      "type": "UInt32",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "over toNullable, min_count_to_compile_expression = 0, six times",
+      "type": "UInt64",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "over toNullable, min_count_to_compile_expression = 0, on the table that failed, six times",
+      "type": "Int8",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "over toNullable, min_count_to_compile_expression = 0, six times",
+      "type": "String",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    },
+    {
+      "what": "over toNullable, min_count_to_compile_expression = 0, six times",
+      "type": "DateTime64(3)",
+      "test": "(toNullable(_chdf_0.`b`) IS NULL)",
+      "settings": "enable_analyzer = 0, min_count_to_compile_expression = 0",
+      "verdicts": [
+        "right",
+        "right",
+        "right",
+        "right",
+        "right",
+        "right"
+      ]
+    }
+  ]
+}

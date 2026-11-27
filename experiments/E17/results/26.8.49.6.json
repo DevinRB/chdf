@@ -1,0 +1,322 @@
+{
+  "experiment": "E17",
+  "version": "26.8.49.6",
+  "engine": "server",
+  "oldAnalyzer": true,
+  "runs": [
+    {
+      "enable_analyzer": 0,
+      "optimize_uniq_to_count": 1,
+      "statements": [
+        {
+          "id": "uniqExact(k) over a stage grouped by k",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "the same, the grouped stage sorted",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(k) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(s), a String, over a stage grouped by s",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(k) with a key of its own, over a stage grouped by k",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(k) over a stage grouped by k and s",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) in the stage that reads the table",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "count(k) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(x), which cannot be NULL, over a stage grouped by x",
+          "want": "5",
+          "got": "5"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(toNullable(k)) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact of the S5 key of f, a float, over a stage grouped by that key",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(if(a1 > 0, k, NULL)), a reduction with a where, over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 0,
+      "optimize_uniq_to_count": 0,
+      "statements": [
+        {
+          "id": "uniqExact(k) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "the same, the grouped stage sorted",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(s), a String, over a stage grouped by s",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) with a key of its own, over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) over a stage grouped by k and s",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) in the stage that reads the table",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "count(k) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(x), which cannot be NULL, over a stage grouped by x",
+          "want": "5",
+          "got": "5"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(toNullable(k)) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact of the S5 key of f, a float, over a stage grouped by that key",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(if(a1 > 0, k, NULL)), a reduction with a where, over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "optimize_uniq_to_count": 1,
+      "statements": [
+        {
+          "id": "uniqExact(k) over a stage grouped by k",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "the same, the grouped stage sorted",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(k) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(s), a String, over a stage grouped by s",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(k) with a key of its own, over a stage grouped by k",
+          "want": "2",
+          "got": "3"
+        },
+        {
+          "id": "uniqExact(k) over a stage grouped by k and s",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) in the stage that reads the table",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "count(k) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(x), which cannot be NULL, over a stage grouped by x",
+          "want": "5",
+          "got": "5"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(toNullable(k)) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact of the S5 key of f, a float, over a stage grouped by that key",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(if(a1 > 0, k, NULL)), a reduction with a where, over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        }
+      ]
+    },
+    {
+      "enable_analyzer": 1,
+      "optimize_uniq_to_count": 0,
+      "statements": [
+        {
+          "id": "uniqExact(k) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "the same, the grouped stage sorted",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(s), a String, over a stage grouped by s",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) with a key of its own, over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) over a stage grouped by k and s",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(k) in the stage that reads the table",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "count(k) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(x), which cannot be NULL, over a stage grouped by x",
+          "want": "5",
+          "got": "5"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExactIf(k, k IS NOT NULL) over SELECT DISTINCT k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(toNullable(k)) over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact of the S5 key of f, a float, over a stage grouped by that key",
+          "want": "2",
+          "got": "2"
+        },
+        {
+          "id": "uniqExact(if(a1 > 0, k, NULL)), a reduction with a where, over a stage grouped by k",
+          "want": "2",
+          "got": "2"
+        }
+      ]
+    }
+  ],
+  "empty": [
+    {
+      "aggregate_functions_null_for_empty": 0,
+      "got": "0,0,UInt64"
+    },
+    {
+      "aggregate_functions_null_for_empty": 1,
+      "got": "0,0,UInt64"
+    }
+  ]
+}
