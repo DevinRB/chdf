@@ -956,6 +956,13 @@ trades.c.price.eq(trades.c.fee);
 trades.c.fee.lt(trades.c.price);
 const numbersCompare = [trades.c.qty.ge(trades.c.fee), trades.c.price.le(trades.c.qty), trades.c.fee.eq(trades.c.qty)] as const;
 assert<Equal<typeof numbersCompare, readonly [Expr<TBool, true>, Expr<TBool, false>, Expr<TBool, true>]>>();
+// S2: an Enum has no order to compare by, on either side; it still equals a string by its label (decision 0036).
+// @ts-expect-error a string is not ordered against an Enum
+trades.c.symbol.lt(trades.c.side);
+// @ts-expect-error a string is not ordered against an Enum, at or above
+trades.c.venue.ge(trades.c.side);
+const enumEquals = [trades.c.symbol.eq(trades.c.side), trades.c.side.ne(trades.c.venue), trades.c.symbol.lt(trades.c.venue)] as const;
+assert<Equal<typeof enumEquals, readonly [Expr<TBool, false>, Expr<TBool, false>, Expr<TBool, false>]>>();
 const days = tableRef("market", "days", { day: t.Date, day32: t.Date32, at: t.DateTime("UTC") });
 // @ts-expect-error a Date does not compare with a DateTime
 days.c.day.eq(days.c.at);

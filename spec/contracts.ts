@@ -1101,6 +1101,9 @@ export type Peer<T extends ValidType> =
   T extends TStr | TEnum ? TStr | TEnum | TAny :
   T | TAny;
 
+/** What `lt`, `le`, `gt` and `ge` take beside `T`: its peers, less an Enum, which has no order to compare by (S2). */
+type OrderPeer<T extends ValidType> = T extends TStr ? TStr | TAny : Peer<T>;
+
 // ---- Type descriptors with a run-time form ----------------------------------
 
 export declare const kindTag: unique symbol;
@@ -1292,13 +1295,13 @@ export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean>
 
 export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean> {
   lt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  lt<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  lt<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
   le(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  le<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  le<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
   gt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  gt<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  gt<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
   ge(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  ge<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  ge<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
   /** Closed at both ends. */
   between(low: Lit<T> | Placeholder<string>, high: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
 }

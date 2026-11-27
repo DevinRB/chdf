@@ -375,15 +375,22 @@ class Printer {
           return { sql: arg.rt.nullable ? `(notEmpty(${list}) AND (${arg.sql} IN ${list}))` : `(${arg.sql} IN ${list})`, rt: nullable(BOOL, arg.rt.nullable) };
         }
         if (node.values.length === 0) return { sql: "false", rt: BOOL };
+        const float = arg.rt.kind === "float";
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
         const zeros = new Set(node.values.flatMap((v) => (v.kind === "lit" && /^-?0$/.test(String(v.value)) ? [String(v.value)] : [])));
         const values = node.values.flatMap((v): Node[] => {
-          const twin = arg.rt.kind === "float" && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
+          if (float && v.kind !== "lit") return [];
+          const twin = float && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
           if (!twin || zeros.has(twin)) return [v];
           zeros.add(twin);
           return [v, { kind: "lit", type: arg.rt.text, value: twin }];
         });
-        return { sql: `(${arg.sql} IN (${values.map((v) => this.expr(v, stage, true).sql).join(", ")}))`, rt: nullable(BOOL, arg.rt.nullable) };
+        const terms = values.length ? [`(${arg.sql} IN (${values.map((v) => this.expr(v, stage, true).sql).join(", ")}))`] : [];
+        // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
+        // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
+        // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
+        if (float) for (const v of node.values) if (v.kind !== "lit") terms.push(`(${arg.sql} = ${this.expr(v, stage, true).sql})`);
+        return { sql: terms.reduce((joined, term) => `(${joined} OR ${term})`), rt: nullable(BOOL, arg.rt.nullable) };
       }
       case "agg":
         return this.#agg(node, stage);

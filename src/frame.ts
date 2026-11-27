@@ -20,7 +20,7 @@ import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES,
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
-import { comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
+import { castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { duration, fixedDuration } from "./value.ts";
 
 type Namespace = Readonly<Record<string, Ex>>;
@@ -304,7 +304,11 @@ export class Fr {
     const on = this.#names(options?.on, what, min);
     for (const key of on) {
       const [mine, theirs] = [this.#has(key).rt, right.#has(key).rt];
-      if (!comparable(mine, theirs)) fail("E-TYPE", `The key ${key} is ${mine.text} on the left and ${theirs.text} on the right.`);
+      if (!comparable(mine, theirs)) {
+        // A pair S27 names cites it, with its fix, as a comparison does.
+        const fix = castOneSide(mine, theirs);
+        fail("E-TYPE", `The key ${key} is ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+      }
     }
     const how = choice(options?.how ?? hows[0], "how", ...hows);
     const rightSuffix = options?.suffix ?? "_right";

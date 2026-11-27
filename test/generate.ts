@@ -106,7 +106,7 @@ export function spec(text: string): TypeSpecImpl {
 
 // ---- values -----------------------------------------------------------------------------
 
-const STRINGS = ["", "a", "b", "SPY", "aa", "A", "a ", "été 日本", "x'; DROP TABLE ref.canary; --", "a\0b", "2024", "tab\there", "\\N", "￥", "\u{1f600}"];
+const STRINGS = ["", "a", "b", "SPY", "aa", "A", "a ", "été 日本", "x'; DROP TABLE ref.canary; --", "a\0b", "2024", "tab\there", "\\N", "￥", "\u{1f600}", "NaN"];
 const NAMES = ["a", "b", "c", "d", "n", "total", "2024", "0", "x y", "né", "__proto__", "constructor", "`q`", "then", "it's"];
 
 /** What a column of this type may hold: the everyday values, drawn three times in four, and the edges. */
@@ -183,6 +183,9 @@ function build(x: X, row: Row): any {
     }
   }
 }
+
+/** The type of an expression built on a frame as it stands: what the builders give it. */
+export const typeOf = (x: X, frame: Fr): RType => (build(x, frame.c) as Ex).rt;
 
 const record = (row: Row, exprs: readonly NamedX[]): Row => Object.fromEntries(exprs.map(([name, x]) => [name, build(x, row)]));
 
@@ -335,10 +338,10 @@ class Drawing {
     return name;
   }
 
-  /** What stands beside an expression of type `rt` in a comparison. */
-  operand(rt: RType): Arg {
+  /** What stands beside an expression of type `rt` in a comparison. `ordered`: in `lt` to `ge`, where an Enum has no order (S2). */
+  operand(rt: RType, ordered = false): Arg {
     const roll = this.next();
-    const beside = this.frame.cols.filter((c) => peers(c.rt, rt));
+    const beside = this.frame.cols.filter((c) => peers(c.rt, rt) && !(ordered && c.rt.kind === "enum"));
     if (roll < 0.15 && beside.length) return { x: "col", name: this.pick(beside).name };
     if (roll < 0.3 && this.options.params !== false) {
       const optional = this.chance(0.5);
@@ -409,8 +412,8 @@ class Drawing {
       }
       return call(op, on, { v: list });
     }
-    if (op === "between" || op === "inRange") return call(op, on, this.operand(rt), this.operand(rt));
-    return call(op, on, this.operand(rt));
+    if (op === "between" || op === "inRange") return call(op, on, this.operand(rt, true), this.operand(rt, true));
+    return call(op, on, this.operand(rt, op !== "eq" && op !== "ne"));
   }
 
   /**

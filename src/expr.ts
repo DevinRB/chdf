@@ -5,7 +5,7 @@
 import type { FixedDuration } from "../spec/contracts.ts";
 import { ident, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -469,7 +469,9 @@ export class Ex {
   }
 
   #ordered(op: BinOp, other: unknown): Ex {
-    if (this.rt.kind === "enum") fail("E-TYPE", "An Enum has no order; compare with eq, ne or isIn.");
+    // An Enum has no order to compare by, on either side: beside a string the server would compare text with a column
+    // and the Enum's numbers with a parameter (decision 0036). It still equals a string by its label.
+    if (this.rt.kind === "enum" || (other instanceof Ex && other.rt.kind === "enum" && comparable(this.rt, other.rt))) fail("E-TYPE", "An Enum has no order; compare with eq, ne or isIn.");
     // A UUID and an address sort as the server sorts them (S2), and have no order to compare by (contracts: types.json).
     if (/^(bool|array|map|opaque|uuid|ip)$/.test(this.rt.kind)) fail("E-TYPE", `${this.rt.text} has no order; compare with eq, ne or isIn.`);
     return this.#compare(op, other);
@@ -531,13 +533,6 @@ const compared = (node: Node, rt: RType): Node => {
   return node;
 };
 
-/** The fix for one of the two pairs S27 says do not compare, and nothing for any other pair. */
-const castOneSide = (a: RType, b: RType): string | undefined => {
-  const kinds = `${a.kind} ${b.kind}`;
-  if (/^(date time|time date)$/.test(kinds)) return "Cast one side, in a stated zone.";
-  if (/^(float decimal|decimal float)$/.test(kinds)) return "Cast one side: d.cast(t.Float64), or the float to a decimal.";
-  return undefined;
-};
 
 /** A literal node of type `rt`, validated (S23, S25). */
 export function lit(value: unknown, rt: RType): Node {

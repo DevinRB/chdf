@@ -21,7 +21,7 @@ import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
 import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
 import { engine, trades, wide } from "./fixture.ts";
-import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case } from "./generate.ts";
+import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 
 const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
@@ -206,6 +206,15 @@ test("what is known to disagree still does, exactly as pinned", () => {
     assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If the two now agree, the entry goes, with what the generator avoided for it.`);
   }
   assert.deepEqual(KNOWN.map((known) => known.id), [...new Set(KNOWN.map((known) => known.id))]);
+  // quantile-wide-int avoids what its defect is, a quantile or a median of an integer of 128 bits or more, by the type the
+  // builders give the argument, and nothing else: a UInt64 with a neg beside it, which agrees, is drawn.
+  const wideQuantile = KNOWN.find((known) => known.id === "quantile-wide-int")!;
+  const quantileOf = (on: X, more: Case["steps"][number][] = []): Case => ({ table: "known_quantile_narrow", columns: [["a", "UInt64"], ["b", "Int32"]], rows: [[1n, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["q", { x: "call", method: "quantile", on, args: [{ v: 0.5 }] }], ["n", { x: "call", method: "sum", on: { x: "call", method: "neg", on: { x: "col", name: "b" }, args: [] }, args: [] }]] }, ...more] });
+  const narrow = quantileOf({ x: "col", name: "a" });
+  assert.equal(wideQuantile.avoid(narrow), false);
+  assert.equal(lab.check(narrow).kind, "agree");
+  assert.equal(wideQuantile.avoid(quantileOf({ x: "call", method: "neg", on: { x: "col", name: "a" }, args: [] })), true, "neg of a UInt64 is an Int128");
+  assert.equal(wideQuantile.avoid(quantileOf({ x: "call", method: "widen", on: { x: "col", name: "a" }, args: [] })), true, "a UInt64 widened is a UInt128");
 });
 
 // ---- what the spec leaves open -----------------------------------------------------------------------
@@ -244,7 +253,12 @@ const listed = (column: string, list: readonly number[]): Case["steps"] => [{ ve
  * row was open. Each is decided now: the interpreter gives the pinned rows, the server agrees, and the generator draws it.
  * The rows that are refusals left for the plan-compile negatives of test/bind.test.ts, with their code.
  */
-const RULED: Readonly<Record<string, readonly [rule: string, c: Omit<Case, "table">, rows: readonly Record<string, string | null>[]]>> = {
+/** A decimal of 38 digits at scale 10: its largest value, and the two raw sums either side of what 128 bits hold. */
+const MAX38 = "9999999999999999999999999999.9999999999";
+const decimalSum = (...rows: string[]): Omit<Case, "table"> => ({ columns: [["a", "Decimal(38, 10)"]], rows: rows.map((row) => [row]), steps: measured("sum", "a") });
+
+/** `rows` null: the query fails, with the server's error 407 (S13). */
+const RULED: Readonly<Record<string, readonly [rule: string, c: Omit<Case, "table">, rows: readonly Record<string, string | null>[] | null]>> = {
   "nan-order": ["S2", { columns: [["a", "Float64"]], rows: [[NaN], [1]], steps: [{ verb: "sortBy", keys: [{ by: "a" }] }] }, [{ a: "1" }, { a: "nan" }]],
   "nan-order, nulls first": ["S2", { columns: [["a", "Nullable(Float64)"]], rows: [[1], [null], [NaN]], steps: [{ verb: "sortBy", keys: [{ by: "a", dir: "desc", nulls: "first" }] }] }, [{ a: null }, { a: "nan" }, { a: "1" }]],
   "nan-order, min and max": ["S3", { columns: [["a", "Float64"]], rows: [[NaN], [1], [3]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["lo", one("min", "a")], ["hi", one("max", "a")], ["m", one("median", "a")], ["s", one("sum", "a")]] }] }, [{ lo: "1", hi: "3", m: "2", s: "nan" }]],
@@ -259,7 +273,12 @@ const RULED: Readonly<Record<string, readonly [rule: string, c: Omit<Case, "tabl
   "mean-overflow": ["S14", { columns: [["a", "Int64"]], rows: [[9223372036854775807n], [9223372036854775807n]], steps: measured("mean", "a") }, [{ m: "9223372036854775807" }]],
   "zero-in": ["S27", { columns: [["a", "Float64"]], rows: [[0]], steps: listed("a", [-0]) }, [{ b: "1" }]],
   "zero-in, bound": ["S27", { columns: [["a", "Float64"]], rows: [[-0], [1]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "isIn", on: on("a"), args: [{ p: "l", optional: false }] }] }, { verb: "bind", values: { l: [0] } }] }, [{ a: "-0" }]],
-  "decimal-overflow": ["S13", { columns: [["a", "Decimal(38, 10)"]], rows: [["9999999999999999999999999999.9999999999"], ["9999999999999999999999999999.9999999999"]], steps: measured("sum", "a") }, []],
+  "NaN as text": ["S27", { columns: [["s", "String"]], rows: [["NaN"], ["a"]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "eq", on: on("s"), args: [{ v: "NaN" }] }] }] }, [{ s: "NaN" }]],
+  "decimal-overflow": ["S13", decimalSum(MAX38, MAX38), null],
+  "decimal-overflow, 39 digits within 128 bits": ["S13", decimalSum(MAX38, "1"), [{ m: "10000000000000000000000000000.9999999999" }]],
+  "decimal-overflow, the last raw sum 128 bits hold": ["S13", decimalSum(MAX38, "7014118346046923173168730371.5884105728"), [{ m: "17014118346046923173168730371.5884105727" }]],
+  "decimal-overflow, one raw unit past it": ["S13", decimalSum(MAX38, "7014118346046923173168730371.5884105729"), null],
+  "decimal-overflow, the least raw sum 128 bits hold": ["S13", decimalSum(`-${MAX38}`, "-7014118346046923173168730371.5884105729"), [{ m: "-17014118346046923173168730371.5884105728" }]],
 };
 
 test("the smallest case of each result that issue #110 found open is decided (decision 0036): the interpreter gives its pinned rows, the server agrees, and the generator draws it", () => {
@@ -267,11 +286,14 @@ test("the smallest case of each result that issue #110 found open is decided (de
     const one = { table: `ruled_${Object.keys(RULED).indexOf(id)}`, ...c };
     const answer = reference(one);
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [], id);
-    if (id === "decimal-overflow") assert.deepEqual(answer.failure?.code, 407, `${id} (${rule}): the reference says the query fails`);
+    if (rows === null) assert.deepEqual(answer.failure?.code, 407, `${id} (${rule}): the reference says the query fails`);
     else assert.equal(compare(rows as Record<string, string | null>[], answer), undefined, `${id} (${rule}): the pinned rows`);
     assert.equal(lab.check(one).kind, "agree", `${id} (${rule}): the server`);
     assert.ok(accepts(one), `${id}: the generator would not draw it`);
   }
+  // A plan no builder makes, a string ordered against an Enum, the interpreter refuses as the compiler does (S2).
+  const forged = { irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [["b", { kind: "bin", op: "LT", lhs: { kind: "col", name: "s" }, rhs: { kind: "col", name: "e" } }]], source: { kind: "scan", database: "ref", table: "forged", final: false } } } as unknown as Plan;
+  assert.throws(() => interpret(forged, new Map([["ref.forged", { columns: [{ name: "s", type: "String" }, { name: "e", type: "Enum8('b' = 1, 'a' = 2)" }], rows: [["b", "a"]] }]])), /String ordered against Enum8/);
   // Either zero from a reduction is the same result, and nowhere else: a -0 that is selected is still not 0.
   const reduced = reference({ table: "ruled_zero", columns: [["a", "Float64"]], rows: [[-0], [0]], steps: measured("max", "a") });
   assert.equal(compare([{ m: "0" }], reduced), undefined);

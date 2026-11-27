@@ -60,6 +60,8 @@ TS2322  there is no outer join
 TS2322  a bucket runs over a time column
 TS2769  a decimal does not compare with a float
 TS2769  a float does not compare with a decimal
+TS2769  a string is not ordered against an Enum
+TS2769  a string is not ordered against an Enum, at or above
 TS2769  a Date does not compare with a DateTime
 TS2769  a DateTime does not compare with a Date
 TS2769  a relative time is an instant, and no endpoint of a range over a Date

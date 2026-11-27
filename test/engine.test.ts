@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { count, lit, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { catalog, count, lit, loadPlan, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
 import { corpus } from "./corpus.ts";
 import { setParams } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
 import { rng } from "./generate.ts";
+import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
 const both = [0, 1] as const;
@@ -515,6 +516,24 @@ test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, un
   assert.deepEqual(db.query(`SELECT toTypeName(x) AS x, toTypeName(n) AS n, toTypeName(s) AS s, count() AS rows FROM (${typed.sql().sql})`, wireParams(typed.sql())), [{ x: "Float64", n: "Nullable(Float64)", s: "Float32", rows: "3" }]);
 });
 
+test("S5 [fixture]: a float inside an array or a map that is a key, under distinct or in nunique, is kept by its bits, as it is: S5's rule reaches a float key and not inside one", () => {
+  db.exec("CREATE TABLE market.inside110 (k UInt8, a Array(Float64), m Map(String, Float64)) ENGINE = Memory");
+  db.exec(`INSERT INTO market.inside110 SELECT number + 1,
+    [[nan], [reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808)], [reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1)], [0.], [-0.], [1.]][number + 1],
+    map('v', [nan, reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808), reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1), 0., -0., 1.][number + 1])
+    FROM numbers(6)`);
+  const inside = tableRef("market", "inside110", { k: t.UInt8, a: t.Array(t.Float64), m: t.Map(t.String, t.Float64) });
+  // Six arrays a reader sees as three, [NaN], [0] and [1], and the same as maps: six keys, where a float key is three (decision 0036, provisional).
+  for (const enable_analyzer of both) {
+    const settings = { enable_analyzer };
+    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })), settings).length, 6);
+    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })), settings).length, 6);
+    assert.equal(db.run(inside.select("a").distinct(), settings).length, 6);
+    assert.equal(db.run(inside.distinctValues("m"), settings).length, 6);
+    assert.deepEqual(db.run(inside.agg((r) => ({ a: r.a.nunique(), m: r.m.nunique() })), settings), [{ a: "6", m: "6" }]);
+  }
+});
+
 test("S2, S3 [fixture]: NaN sorts beside NULL, nearer the values, in both directions; min, max and quantile pass over it, sum and mean carry it, and the counts count it", () => {
   const floats = floatsTable();
   // n at rows 1, 3, 4, 6 and 7 is two NaNs of different bits, 0, 1 and NULL.
@@ -557,6 +576,27 @@ test("S27 [fixture]: isIn is the or of eq, so a zero in its list matches both ze
     // Both zeros written already: nothing is added, and the answer is the same.
     assert.deepEqual(ks(floats.filter((r) => r.x.isIn([0, -0])).select("k"), enable_analyzer), ["4", "5"]);
   }
+});
+
+test("S27 [fixture]: a list entry that is not a literal, which a plan that arrived as data holds, matches both zeros beside a float, bound or sent later, whatever the analyzer", () => {
+  floatsTable();
+  const model = catalog(snapshotOf([table("market", "floats110", [["k", "UInt8"], ["x", "Float64"], ["n", "Nullable(Float64)"], ["s", "Float32"]])]));
+  const planOf = (on: string, values: object[]) => loadPlan(JSON.stringify({ irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [["k", { kind: "col", name: "k" }]], source: { kind: "filter", source: { kind: "scan", database: "market", table: "floats110", final: false }, predicates: [{ kind: "in", arg: { kind: "col", name: on }, values }] } } }), { mode: "safe" });
+  const ks = (frame: { sql(): unknown }, enable_analyzer: 0 | 1, sent: Record<string, unknown> = {}) => db.run(frame as never, { enable_analyzer }, sent).map((row) => row["k"]).sort();
+  for (const enable_analyzer of both) {
+    for (const zero of [0, -0]) {
+      for (const on of ["x", "n", "s"]) {
+        assert.deepEqual(ks(model.frame(planOf(on, [{ kind: "param", name: "z" }])).bind({ z: zero }), enable_analyzer), ["4", "5"], `${on}, bound ${Object.is(zero, -0) ? "-0" : "0"}`);
+      }
+      assert.deepEqual(ks(model.frame(planOf("x", [{ kind: "param", name: "z", type: "Float64" }, { kind: "param", name: "y" }])).bind({ z: zero, y: 1 }), enable_analyzer), ["4", "5", "6", "7"]);
+      assert.deepEqual(ks(model.frame(planOf("x", [{ kind: "lit", type: "Float64", value: "2" }, { kind: "param", name: "z" }])).bind({ z: zero }), enable_analyzer), ["4", "5"]);
+      const late = model.frame(planOf("x", [{ kind: "param", name: "z", optional: true }]));
+      assert.deepEqual(ks(late, enable_analyzer, setParams(late, { z: zero })), ["4", "5"], "sent later");
+      assert.deepEqual(ks(late, enable_analyzer), ["1", "2", "3", "4", "5", "6", "7"], "omitted");
+    }
+  }
+  // The control: the server's IN of one parameter keeps only the zero sent.
+  assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x IN ({z:Float64}) ORDER BY k)", { z: "-0" }), [{ ks: "[5]" }]);
 });
 
 test("S27 [fixture]: a chain of equalities as chdf writes it is not rewritten to IN, which would tell -0 from 0 (#130)", () => {
@@ -626,7 +666,12 @@ test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the que
     (1, '9999999999999999999999999999.9999999999', '999999999999999.9999', '99999999999999.9999'),
     (1, '9999999999999999999999999999.9999999999', '999999999999999.9999', '99999999999999.9999'),
     (2, '9999999999999999999999999999.9999999999', '-999999999999999.9999', '0.0001'),
-    (2, '-0.0000000001', '0.0001', '0.0001')`);
+    (2, '-0.0000000001', '0.0001', '0.0001'),
+    (3, '9999999999999999999999999999.9999999999', '0', '0'), (3, '1', '0', '0'),
+    (4, '9999999999999999999999999999.9999999999', '0', '0'), (4, '7014118346046923173168730371.5884105728', '0', '0'),
+    (5, '9999999999999999999999999999.9999999999', '0', '0'), (5, '7014118346046923173168730371.5884105729', '0', '0'),
+    (6, '-9999999999999999999999999999.9999999999', '0', '0'), (6, '-7014118346046923173168730371.5884105729', '0', '0'),
+    (7, '-9999999999999999999999999999.9999999999', '0', '0'), (7, '-7014118346046923173168730371.5884105730', '0', '0')`);
   const decimals = tableRef("market", "decimals110", { g: t.UInt8, d38: t.Decimal(38, 10), d19: t.Decimal(19, 4), d18: t.Decimal(18, 4) });
   // The control: the server's sum of two Decimal(38, 10) maxima wraps, with no error.
   assert.deepEqual(db.query("SELECT toString(sum(d38)) AS s FROM market.decimals110 WHERE g = 1"), [{ s: "-14028236692093846346337460743.1768211458" }]);
@@ -638,6 +683,14 @@ test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the que
     // A 19-digit input that leaves 19 digits still fits in 38; two 38-digit maxima do not, and the query fails (error 407, which chdf reports as E-SERVER).
     assert.deepEqual(db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d19: r.d19.sum(), d18: r.d18.sum() })), settings), [{ d19: "1999999999999999.9998", d18: "199999999999999.9998" }]);
     assert.throws(() => db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d38: r.d38.sum() })), settings), /Code: 407\b/);
+    // What a Decimal(38, 10) holds is its 128 bits, a little past 38 digits: as far as 2^127 - 1 raw units the sum is exact and
+    // can show 39 digits, and one unit past it is error 407. So is the least, -2^127, and one below it.
+    const band = (g: number) => db.run(decimals.filter((r) => r.g.eq(g)).agg((r) => ({ d38: r.d38.sum() })), settings);
+    assert.deepEqual(band(3), [{ d38: "10000000000000000000000000000.9999999999" }]);
+    assert.deepEqual(band(4), [{ d38: "17014118346046923173168730371.5884105727" }]);
+    assert.throws(() => band(5), /Code: 407\b/);
+    assert.deepEqual(band(6), [{ d38: "-17014118346046923173168730371.5884105728" }]);
+    assert.throws(() => band(7), /Code: 407\b/);
     // Over no row it is 0 (S4).
     assert.deepEqual(db.run(decimals.filter((r) => r.g.eq(9)).agg((r) => ({ d38: r.d38.sum() })), settings), [{ d38: "0" }]);
   }

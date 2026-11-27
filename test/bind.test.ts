@@ -28,8 +28,8 @@ const SIDE = "Enum8('BUY' = 1, 'SELL' = 2)";
 /** Integers that do not mix, a Bool and a Decimal: what the trades do not have. */
 const ints = tableRef("market", "ints", { u: t.UInt64, i: t.Int8, d: t.Decimal(18, 4) });
 /** What issue #110 found the builders accepted: a decimal beside a float, a Date beside a DateTime, an order on a UUID and an address. */
-const mixed = tableRef("market", "mixed", { d: t.Decimal(18, 4), f: t.Float64, day: t.Date, at: t.DateTime("UTC"), id: t.UUID, ip: t.IPv4 });
-const MIXED: [string, string][] = [["d", "Decimal(18, 4)"], ["f", "Float64"], ["day", "Date"], ["at", "DateTime('UTC')"], ["id", "UUID"], ["ip", "IPv4"]];
+const mixed = tableRef("market", "mixed", { d: t.Decimal(18, 4), f: t.Float64, day: t.Date, at: t.DateTime("UTC"), id: t.UUID, ip: t.IPv4, ad: t.Array(t.Decimal(18, 4)), af: t.Array(t.Float64), aday: t.Array(t.Date), aat: t.Array(t.DateTime("UTC")), ai: t.Array(t.Int32), n: t.Int32 });
+const MIXED: [string, string][] = [["d", "Decimal(18, 4)"], ["f", "Float64"], ["day", "Date"], ["at", "DateTime('UTC')"], ["id", "UUID"], ["ip", "IPv4"], ["ad", "Array(Decimal(18, 4))"], ["af", "Array(Float64)"], ["aday", "Array(Date)"], ["aat", "Array(DateTime('UTC'))"], ["ai", "Array(Int32)"], ["n", "Int32"]];
 const colsOf = (frame: unknown): readonly Col[] => (frame as Frame).cols;
 const sources = new Map([[sourceKey("market", "trades"), colsOf(trades)], [sourceKey("market", "ints"), colsOf(ints)], [sourceKey("market", "mixed"), colsOf(mixed)]]);
 /** The same two tables as a catalog reads them from a snapshot. */
@@ -175,6 +175,17 @@ const NEGATIVE: readonly Negative[] = [
   { what: "S2: min of an Enum", code: "E-TYPE", built: () => r.side.min(), loaded: aggregate([], [["s", reduce("min", [col("side")])]]) },
   { what: "S2: max of a UUID", code: "E-TYPE", built: () => mixedFrame.agg((row: Row) => ({ s: row.id.max() })), loaded: aggregate([], [["s", reduce("max", [col("id")])]], scan("mixed")) },
   { what: "S2: min of an address", code: "E-TYPE", loaded: aggregate([], [["s", reduce("min", [col("ip")])]], scan("mixed")) },
+  // An Enum has no order to compare by on either side (decision 0036, provisional): beside a string the server compares text with a column and the Enum's numbers with a parameter.
+  { what: "S2: a string ordered against an Enum", code: "E-TYPE", says: /An Enum has no order/, built: () => r.symbol.lt(r.side), loaded: filter(bin("LT", col("symbol"), col("side"))) },
+  { what: "S2: a string literal ordered against an Enum", code: "E-TYPE", built: () => (lit("BUY", t.String) as unknown as Row).ge(r.side), loaded: filter(bin("GTE", text("BUY"), col("side"))) },
+  { what: "S2: a string between two Enum values", code: "E-TYPE", built: () => r.symbol.between(r.side, r.side), loaded: filter(bin("AND", bin("GTE", col("symbol"), col("side")), bin("LTE", col("symbol"), col("side")))) },
+  // Two arrays compare when what they hold compares.
+  { what: "S27: an array of decimals beside an array of floats", code: "E-TYPE", says: /\(S27\).*cast/, built: () => m.ad.eq(m.af), loaded: filter(bin("EQ", col("ad"), col("af")), scan("mixed")) },
+  { what: "S27: an array of dates beside an array of times", code: "E-TYPE", says: /zone/, built: () => m.aday.ne(m.aat), loaded: filter(bin("NEQ", col("aday"), col("aat")), scan("mixed")) },
+  // A join has no lowering yet, so from data these meet E-CAPABILITY first (decision 0032, point 4): they are held through the builders.
+  { what: "S27: a Date beside a DateTime as the time pair of asofJoin", code: "E-TYPE", built: () => mixedFrame.asofJoin(mixed, { time: ["day", "at"], tieBreak: "unique" }) },
+  { what: "S27: join keys of a decimal and a float", code: "E-TYPE", says: /The key d is Decimal\(18, 4\) on the left and Float64 on the right \(S27\)\. Cast one side/, built: () => mixedFrame.join(tableRef("market", "floats", { d: t.Float64 }), { on: "d" }) },
+  { what: "S27: join keys of an array of decimals and an array of floats", code: "E-TYPE", says: /\(S27\)/, built: () => mixedFrame.join(tableRef("market", "floats", { ad: t.Array(t.Float64) }), { on: "ad" }) },
   { what: "a power of text", code: "E-TYPE", built: () => r.symbol.pow(2), loaded: project("assign", [["x", bin("POW", col("symbol"), number(2, "Float64"))]]) },
   { what: "S14: a signed operand beside an unsigned one of 64 bits", code: "E-TYPE", says: /S14/, built: () => n.u.add(n.i), loaded: project("assign", [["x", bin("ADD", col("u"), col("i"))]], scan("ints")) },
   { what: "neg of text", code: "E-TYPE", built: () => r.symbol.neg(), loaded: project("assign", [["x", unary("NEG", col("symbol"))]]) },
@@ -301,8 +312,8 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
     if (c.built && c.loaded !== undefined) twice++;
   }
   // The table, as it is reported: so a case added or lost shows.
-  assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 56, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 3, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [134, 111, 21]);
+  assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 64, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 3, "E-IR": 6 });
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [142, 116, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
@@ -375,6 +386,18 @@ test("S27 [fixture]: isIn is the or of eq over its list: a zero beside a float i
     / WHERE (.*)$/.exec(bound.sql)?.[1],
     "(_chdf_0.`d` IN {ds:Array(Float64)}) AND (notEmpty({ss:Array(Float32)}) AND (_chdf_0.`s` IN {ss:Array(Float32)})) AND (notEmpty({ks:Array(Int32)}) AND (_chdf_0.`k` IN {ks:Array(Int32)}))",
   );
+  // An entry that is not a literal, which only a plan that arrived as data holds, may be either zero: beside a float it is an
+  // equality with the argument, joined to the rest by or, each or of two operands; the literals stay in IN with their other zero.
+  const entries = (values: Json[], bindings: Record<string, unknown>, column = "f"): string =>
+    / WHERE (.*)$/.exec(model.frame(loadPlan(plan(filter(isIn(col(column), ...values), scan("mixed"))), SAFE)).bind(bindings).sql().sql)![1]!;
+  assert.equal(entries([par("z")], { z: 0 }), "(_chdf_0.`f` = {z:Float64})");
+  assert.equal(entries([par("z", { type: "Float64" })], { z: 0 }), "(_chdf_0.`f` = {z:Float64})");
+  assert.equal(entries([number(0, "Float64"), par("z"), par("y")], { z: 0, y: 2 }), "(((_chdf_0.`f` IN ({_chdf_p0:Float64}, {_chdf_p1:Float64})) OR (_chdf_0.`f` = {z:Float64})) OR (_chdf_0.`f` = {y:Float64}))");
+  assert.equal(entries([par("z", { optional: true })], {}), "({_chdf_set_z:UInt8} = 0 OR (_chdf_0.`f` = {z:Float64}))");
+  // Beside any other type nothing changes.
+  assert.equal(entries([number(0, "Int32"), par("z")], { z: 1 }, "n"), "(_chdf_0.`n` IN ({_chdf_p0:Int32}, {z:Int32}))");
+  // Two arrays compare when what they hold compares: integers beside floats do.
+  assert.match(mixed.filter((row) => row.ai.eq(row.af as never)).sql().sql, /`ai` = _chdf_0\.`af`/);
   // An optional list behind its presence flag is the same criterion, behind the flag.
   const late = floats.filter((row) => row.k.isIn(param.optional("ks"))).sql();
   assert.equal(/ WHERE (.*)$/.exec(late.sql)?.[1], "({_chdf_set_ks:UInt8} = 0 OR (notEmpty({ks:Array(Int32)}) AND (_chdf_0.`k` IN {ks:Array(Int32)})))");

@@ -486,8 +486,9 @@ class Machine {
       case "EQ": case "NEQ": case "LT": case "LTE": case "GT": case "GTE": {
         const op = node.op;
         const ordered = op !== "EQ" && op !== "NEQ";
-        if (ordered && /^(enum|uuid|ip|bool)$/.test(lhs.ty.kind)) refuse(`${lhs.ty.text} in an ordered comparison, which does not compile (S2)`);
-        for (const side of [node.lhs, node.rhs]) if (side.kind === "lit" && side.value === "NaN") refuse("NaN written in a comparison, which does not compile (S27)");
+        if (ordered && (/^(enum|uuid|ip|bool)$/.test(lhs.ty.kind) || rhs.ty.kind === "enum")) refuse(`${lhs.ty.text} ordered against ${rhs.ty.text}, which does not compile (S2)`);
+        // Only a float is NaN: the text "NaN" beside a string, or as an Enum's label, is a value like any other.
+        for (const side of [node.lhs, node.rhs]) if (side.kind === "lit" && side.value === "NaN" && parseType(side.type).kind === "float") refuse("NaN written in a comparison, which does not compile (S27)");
         return both(orNull(BOOL, nullable), (a, b) => {
           // IEEE 754: NaN equals nothing, itself included, and is less and greater than nothing (S27).
           if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) return op === "NEQ";
@@ -569,10 +570,10 @@ class Machine {
             at: (_, group) => {
               const total = values(group).reduce<bigint>((sum, v) => sum + (v as bigint), 0n);
               // Exact, or the query fails with the server's overflow error, for up to 38 digits (S13). Past them it can wrap.
-              if (total >= 10n ** BigInt(wide.bits) || total <= -(10n ** BigInt(wide.bits))) {
-                if (wide.bits > 38) return refuse("a sum past 76 digits, which wraps, and the interpreter does not model the wrap");
-                throw new Failure(407, `the sum leaves the 38 digits of ${wide.text} (S13)`);
-              }
+              if (wide.bits > 38) return total >= 10n ** 76n || total <= -(10n ** 76n) ? refuse("a sum past 76 digits, which wraps, and the interpreter does not model the wrap") : total;
+              // What a Decimal(38, S) holds is what its 128 bits hold, a little past 38 digits: the sum is exact as far as that,
+              // so it can show 39 digits, and past it the server's conversion back fails.
+              if (total > 2n ** 127n - 1n || total < -(2n ** 127n)) throw new Failure(407, `the sum leaves the 128 bits of ${wide.text} (S13)`);
               return total;
             },
           };

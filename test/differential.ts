@@ -8,7 +8,7 @@ import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, spec, tableOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, reached, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -267,7 +267,30 @@ function expressions(c: Case): X[] {
 
 const calls = (c: Case, method: string): Extract<X, { x: "call" }>[] => expressions(c).filter((x): x is Extract<X, { x: "call" }> => x.x === "call" && x.method === method);
 
-const wide = (c: Case): boolean => /Int(128|256)/.test(show([c.columns, c.steps]));
+/** Whether a quantile or a median of the case takes an integer of 128 bits or more: each argument typed on the frame its step is built on. */
+function quantileOfWide(c: Case): boolean {
+  if (calls(c, "quantile").length + calls(c, "median").length === 0) return false;
+  let frame = tableOf(c);
+  for (const step of c.steps) {
+    if (step.verb === "agg") {
+      const found: X[] = [];
+      const walk = (x: X): void => {
+        if (x.x === "is") walk(x.on);
+        if (x.x !== "call") return;
+        if (x.method === "quantile" || x.method === "median") found.push(x.on);
+        walk(x.on);
+        for (const arg of x.args) if ("x" in arg) walk(arg);
+      };
+      step.measures.forEach(([, x]) => walk(x));
+      if (found.some((on) => {
+        const rt = typeOf(on, frame);
+        return rt.kind === "int" && (rt.bits ?? 0) >= 128;
+      })) return true;
+    }
+    frame = applyStep(frame, step);
+  }
+  return false;
+}
 
 /** Whether a case raises a power so large or so small that it leaves Float64: |y log2 x| past 1000. */
 function hugePower(c: Case): boolean {
@@ -307,8 +330,8 @@ export const KNOWN: readonly Known[] = [
     rule: "S11",
     title: "quantile and median of an integer of 128 bits or more compile, and the server refuses them",
     read: "Verified: quantileExactInclusive takes no Int128, UInt128, Int256 or UInt256 (error 43) on ClickHouse 26. The builders accept the call, so the compiler is wrong: it should refuse by name or lower through toFloat64, which is what S11's \"returns Float64\" suggests.",
-    // An integer of 128 bits or more: a wide column, a widening, or the negation of a UInt64, which is an Int128 (decisions/0026).
-    avoid: (c) => (wide(c) || calls(c, "widen").length > 0 || (calls(c, "neg").length > 0 && /UInt64/.test(show([c.columns, c.steps])))) && calls(c, "quantile").length + calls(c, "median").length > 0,
+    // A quantile or a median whose argument is an integer of 128 bits or more, by the type the builders give it.
+    avoid: (c) => quantileOfWide(c),
     case: { table: "known_quantile", columns: [["a", "Int128"]], rows: [], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "median", on: { x: "col", name: "a" }, args: [] }]] }] },
     what: /^the server refuses it: .*Code: 43\b.*Illegal type Int128 of argument for aggregate function quantileExactInclusive/,
   },

@@ -150,7 +150,22 @@ export const isNumeric = (rt: RType): boolean => rt.kind === "int" || rt.kind ==
  * float do not compare with each other, and a `Date` does not compare with a `DateTime` (S27): each needs a cast.
  */
 export function comparable(a: RType, b: RType): boolean {
-  if (a.kind === "any" || b.kind === "any" || a.kind === b.kind) return true;
+  if (a.kind === "any" || b.kind === "any") return true;
+  // Two arrays compare when what they hold compares, and two maps when their keys and their values do. A tuple is
+  // opaque here, and records nothing of what it holds.
+  if (a.kind === "array" && b.kind === "array") return !a.item || !b.item || comparable(a.item, b.item);
+  if (a.kind === "map" && b.kind === "map") return !a.key || !b.key || !a.item || !b.item || (comparable(a.key, b.key) && comparable(a.item, b.item));
+  if (a.kind === b.kind) return true;
+  return /^(int (float|decimal)|(float|decimal) int|string enum|enum string)$/.test(`${a.kind} ${b.kind}`);
+}
+
+/** The fix for one of the two pairs S27 says do not compare, inside an array or a map too, and nothing for any other pair. */
+export function castOneSide(a: RType, b: RType): string | undefined {
+  if (a.kind === b.kind && (a.kind === "array" || a.kind === "map")) {
+    return (a.key && b.key && castOneSide(a.key, b.key)) || (a.item && b.item ? castOneSide(a.item, b.item) : undefined);
+  }
   const kinds = `${a.kind} ${b.kind}`;
-  return /^(int (float|decimal)|(float|decimal) int|string enum|enum string)$/.test(kinds);
+  if (/^(date time|time date)$/.test(kinds)) return "Cast one side, in a stated zone.";
+  if (/^(float decimal|decimal float)$/.test(kinds)) return "Cast one side: d.cast(t.Float64), or the float to a decimal.";
+  return undefined;
 }
