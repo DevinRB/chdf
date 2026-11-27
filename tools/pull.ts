@@ -28,10 +28,10 @@ export interface PullOptions {
   readonly stats?: boolean;
 }
 
-/** A snapshot of `databases` on `engine`: three metadata statements, and no row of data read (spec §4.1). */
+/** A snapshot of `databases` on `engine`: two metadata statements, and no row of data read (spec §4.1). */
 export function pull(engine: Queryable, databases: readonly string[], options: PullOptions): CatalogSnapshot {
   const rows = (statement: string): Row[] => engine.query(statement, { databases });
-  return snapshotOf({ serverVersion: engine.version(), tables: rows(STATEMENTS.tables), columns: rows(STATEMENTS.columns), dictionaries: rows(STATEMENTS.dictionaries), ...options });
+  return snapshotOf({ serverVersion: engine.version(), tables: rows(STATEMENTS.tables), columns: rows(STATEMENTS.columns), ...options });
 }
 
 const root = new URL("../", import.meta.url);

@@ -3,9 +3,11 @@
 //   NODE_USE_ENV_PROXY=1 node experiments/E12/chdf.ts [embedded] [catalog] [compatibility]      6 statements to the Cloud service
 //
 //   embedded        the probes of probes.mjs on the embedded engine, the one every commit is tested on
-//   catalog         chdf's pull (the three statements of src/pull.ts) against both hosted catalogs, into
+//   catalog         chdf's pull (the statements of src/pull.ts) against both hosted catalogs, into
 //                   snapshotOf() and catalog(), with a census of what real catalogs hold; and one chain
-//                   built on the Cloud catalog, compiled by chdf and run there
+//                   built on the Cloud catalog, compiled by chdf and run there. The committed results
+//                   were recorded at commit 339aa66, when the pull was three statements; it follows
+//                   STATEMENTS, so run again it sends the two of decision 0033
 //   compatibility   which defaults the hosted Cloud service holds at an older value than the embedded engine
 //
 // The snapshots themselves are not kept: the census is.
@@ -153,7 +155,7 @@ async function pulled(): Promise<void> {
       answers[name] = got.ok ? parseRows(got.text) : [];
       statements[name] = got.ok ? { rows: answers[name]!.length, bytes: got.text.length, ms: got.ms } : { code: got.code, error: first(got.text) };
     }
-    const whole = { serverVersion: version, pulledAt: stamp(), tables: answers["tables"]!, columns: answers["columns"]!, dictionaries: answers["dictionaries"]! };
+    const whole = { serverVersion: version, pulledAt: stamp(), tables: answers["tables"]!, columns: answers["columns"]! };
     let snapshot: CatalogSnapshot;
     let read: string;
     try {
@@ -163,13 +165,13 @@ async function pulled(): Promise<void> {
       read = `refused whole: ${first(error)}`;
       const good = whole.tables.filter((table) => {
         try {
-          snapshotOf({ ...whole, tables: [table], columns: whole.columns.filter((column) => column["database"] === table["database"] && column["table"] === table["name"]), dictionaries: [] });
+          snapshotOf({ ...whole, tables: [table], columns: whole.columns.filter((column) => column["database"] === table["database"] && column["table"] === table["name"]) });
           return true;
         } catch {
           return false;
         }
       });
-      snapshot = snapshotOf({ ...whole, tables: good, columns: whole.columns.filter((column) => good.some((table) => column["database"] === table["database"] && column["table"] === table["name"])), dictionaries: [] });
+      snapshot = snapshotOf({ ...whole, tables: good, columns: whole.columns.filter((column) => good.some((table) => column["database"] === table["database"] && column["table"] === table["name"])) });
     }
     const load = (value: CatalogSnapshot): string => {
       const started = performance.now();

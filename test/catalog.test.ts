@@ -20,7 +20,7 @@ import { Engine } from "../dogfood/engine.ts";
 import { model as probeModel, snapshot as probeSnapshot } from "../dogfood/uses.ts";
 import { discovery, orders, snapshot as discoverySnapshot, spec as discoverySpec, venues } from "../fixtures/discovery.ts";
 import { MAX_ENTRIES, specOf, versionOf } from "../src/catalog.ts";
-import { ChdfError, canonicalize, catalog, loadPlan, param, t, tableRef, type AnyFrame, type CatalogSnapshot, type ChDtype } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, loadPlan, param, planHash, t, tableRef, type AnyFrame, type CatalogSnapshot, type ChDtype } from "../src/index.ts";
 import { MAX_SUGGESTIONS, constraintsOf, dtypeOf, recognise, snapshotOf as pulledSnapshot, typesOf } from "../src/pull.ts";
 import { pull } from "../tools/pull.ts";
 import { DB, MALFORMED, QUIRK, SHAPES, TABLES, TEXT_COMPARISONS, storedName } from "./constraints.ts";
@@ -359,17 +359,22 @@ test("observations in a snapshot are read and kept apart: they close nothing, ad
   assert.equal(load(profiled).catalogVersion, base.catalogVersion);
 });
 
-test("an Enum the server numbers its own way is closed like any other; its literals do not load back yet (decision 0028)", () => {
+test("L11 [fixture]: an Enum the server numbers its own way is closed like any other, and a plan with a literal of it loads back as the same plan (decision 0033)", () => {
   // `t.Enum` numbers its labels from 1. A server's Enum need not be, and a catalog has it as it is.
-  const columns: Columns = [["side", "Enum8('BUY' = -1, 'SELL' = 1)"], ["wide", "Enum16('a' = 1, 'b' = 300)"]];
-  const frame = load(snapshotOf([table("shop", "fills", columns)])).db["shop"]!["fills"]!;
+  const columns: Columns = [
+    ["side", "Enum8('BUY' = -1, 'SELL' = 1)"], ["wide", "Enum16('a' = 1, 'b' = 300)"], ["radio", "Enum8('' = 0, 'CDMA' = 1, 'GSM' = 2, 'LTE' = 3)"], ["pair", "Enum16('x' = 1, 'y' = 2)"],
+  ];
+  const model = load(snapshotOf([table("shop", "fills", columns)]));
+  const frame = model.db["shop"]!["fills"]!;
   assert.deepEqual(frame.cols.map((col) => typeOf(col.rt)), columns.map(([, type]) => type));
-  const asked = frame.filter(frame.c["side"]!.eq("BUY"), frame.c["wide"]!.isIn(["b"]));
-  assert.deepEqual(asked.sql().params.map((p) => [p.type, p.value]), [["Enum8('BUY' = -1, 'SELL' = 1)", "BUY"], ["Enum16('a' = 1, 'b' = 300)", "b"]]);
+  const asked = frame.filter(frame.c["side"]!.eq("BUY"), frame.c["wide"]!.isIn(["b"]), frame.c["radio"]!.ne(""), frame.c["pair"]!.eq("y"));
+  assert.deepEqual(asked.sql().params.map((p) => [p.type, p.value]), [...columns.slice(0, 2).map(([, type], i) => [type, ["BUY", "b"][i]]), [columns[2]![1], ""], [columns[3]![1], "y"]]);
   assert.equal(refusal(() => frame.c["side"]!.eq("HOLD"))?.code, "E-VALUE");
-  // The gap, pinned so that closing it is seen: `loadPlan` reads a type only as `t` spells one (test/permalinks.ts),
-  // so the literal of such an Enum is refused there. A plan with no such literal loads.
-  assert.equal(refusal(() => loadPlan(canonicalize(asked.toIR()), { mode: "safe" }))?.code, "E-IR");
+  // The gap decision 0028 pinned, closed: `loadPlan` reads an Enum as the server writes one, so the plan loads back as itself, with the same hash.
+  const loaded = loadPlan(canonicalize(asked.toIR()), { mode: "safe" });
+  assert.equal(canonicalize(loaded), canonicalize(asked.toIR()));
+  assert.equal(planHash(loaded as never), asked.sql().planHash);
+  assert.deepEqual((model as unknown as { frame(plan: unknown): Built }).frame(loaded).sql(), asked.sql());
   const plain = frame.select("side");
   assert.equal(canonicalize(loadPlan(canonicalize(plain.toIR()), { mode: "safe" })), canonicalize(plain.toIR()));
   // An Enum numbered as `t` numbers it is a permalink, as dogfood/uses.ts holds for the catalog's own use.
@@ -382,7 +387,7 @@ test("an Enum the server numbers its own way is closed like any other; its liter
 
 test("every hostile snapshot is refused whole, by E-IR or E-CATALOG-SIZE: nothing else is thrown, nothing in it runs, nothing hangs", () => {
   const wrong: string[] = [];
-  for (const { what, make, code } of hostile) {
+  for (const { what, make, code, why } of hostile) {
     const started = performance.now();
     let refused: unknown;
     ran.count = 0;
@@ -399,6 +404,7 @@ test("every hostile snapshot is refused whole, by E-IR or E-CATALOG-SIZE: nothin
     else if (refused.code !== code) wrong.push(`${what}: ${refused.message}, where ${code} belongs`);
     else if (!refused.message.startsWith(`${code}: The snapshot was refused: `)) wrong.push(`${what}: ${refused.message}`);
     else if (refused.message.length > 420) wrong.push(`${what}: a message of ${refused.message.length} characters`);
+    else if (why && !why.test(refused.message)) wrong.push(`${what}: ${refused.message}, which does not say ${why}`);
     if (performance.now() - started > 2_000) wrong.push(`${what}: took ${Math.round(performance.now() - started)} ms`);
   }
   assert.deepEqual(wrong, []);
@@ -711,8 +717,71 @@ test("a pull reads metadata only, in the server's own words: keys, comments, eng
   assert.deepEqual(Object.keys(load(none).db), []);
 });
 
+test("what a pull leaves out, on the engine: the storage of a materialized view, the table a refreshable one fills, a view that takes a parameter; and a dictionary is read from its definition", () => {
+  const db = "pull_left_out";
+  for (const statement of [
+    `CREATE DATABASE ${db}`,
+    `CREATE TABLE ${db}.venues (id UInt8, name String) ENGINE = MergeTree ORDER BY id`,
+    `CREATE TABLE ${db}.\`.inner_id.00000000-0000-0000-0000-000000000001\` (id UInt8) ENGINE = MergeTree ORDER BY id`,
+    // The name a refreshable materialized view gives the table it fills while it refreshes (issue #128).
+    `CREATE TABLE ${db}.\`.tmp.inner_id.00000000-0000-0000-0000-000000000002\` (id UInt8) ENGINE = MergeTree ORDER BY id`,
+    `CREATE VIEW ${db}.search AS SELECT id, name FROM ${db}.venues WHERE name = {text:String}`,
+    `CREATE DICTIONARY ${db}.venue_names (id UInt8, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(DATABASE '${db}' TABLE 'venues')) LIFETIME(0) LAYOUT(FLAT()) COMMENT 'Names of venues'`,
+    `CREATE TABLE ${db}.over (id UInt64, name String) ENGINE = Dictionary('${db}.venue_names')`,
+  ]) engine.exec(statement);
+  // The server lists all six; the view has no column there, and the flat dictionary's key is UInt64 there.
+  assert.deepEqual(engine.query(`SELECT name FROM system.tables WHERE database = '${db}' ORDER BY name`).map((row) => row["name"]), [".inner_id.00000000-0000-0000-0000-000000000001", ".tmp.inner_id.00000000-0000-0000-0000-000000000002", "over", "search", "venue_names", "venues"]);
+  assert.deepEqual(engine.query(`SELECT table, name, type FROM system.columns WHERE database = '${db}' AND table IN ('search', 'venue_names') ORDER BY table, position`), [{ table: "venue_names", name: "id", type: "UInt64" }, { table: "venue_names", name: "name", type: "String" }]);
+  const pulled = pull(engine, [db], { pulledAt: "2026-11-27T12:00:00Z", stats: false });
+  assert.deepEqual(pulled.tables.map((one) => one.table), ["venues"]);
+  assert.deepEqual(pulled.dictionaries, [{ database: db, name: "venue_names", keys: [["id", "UInt8"]], attributes: [["name", "String"]], comment: "Names of venues" }]);
+  assert.deepEqual(Object.keys(load(pulled).db[db]!), ["venues"]);
+});
+
+test("a dictionary as the pull reads it from its definition is what system.dictionaries says, key names, attribute names and attribute types, on a spread of dictionaries; and the declared key type is the definition's", () => {
+  const db = "dictionary_spread";
+  const from = `SOURCE(CLICKHOUSE(DATABASE '${db}' TABLE 'src')) LIFETIME(0)`;
+  // Name, the column list and what follows it, and the key types the definition declares where system.dictionaries says another.
+  const spread: readonly (readonly [string, string, Readonly<Record<string, string>>?])[] = [
+    // A key named as a clause is: the server prints it unquoted (issue #135's review).
+    ...["source", "comment", "range", "layout", "lifetime", "settings"].map((key) => [`key_${key}`, `(${key} UInt64, name String) PRIMARY KEY ${key} ${from} LAYOUT(HASHED())`] as const),
+    ["two_ending_in_a_clause_word", `(a String, layout UInt64, name String) PRIMARY KEY a, layout ${from} LAYOUT(COMPLEX_KEY_HASHED())`],
+    ["two_strings", `(base String, quote String, rate Float64) PRIMARY KEY (base, quote) ${from} LAYOUT(COMPLEX_KEY_HASHED())`],
+    // A RANGE dictionary: the two bounds are neither keys nor attributes to the server (decision 0033).
+    ["ranged", `(id UInt64, \`from\` Date, \`to day\` Date, a String) PRIMARY KEY id ${from} LAYOUT(RANGE_HASHED()) RANGE(MIN \`from\` MAX \`to day\`)`],
+    ["odd_names", "(`a key` UInt64, `a.b` String, `c,d` String, `e(f` String, `g\\`h` String, `i'j` String) PRIMARY KEY `a key` " + `${from} LAYOUT(HASHED())`],
+    ["typed", `(id UInt64, d Decimal(18, 4), n Nullable(String), arr Array(String), t DateTime64(3, 'UTC')) PRIMARY KEY id ${from} LAYOUT(HASHED())`],
+    ["options", `(id UInt64, parent UInt64 DEFAULT 0 HIERARCHICAL, label String DEFAULT 'a, (b) INJECTIVE', x String EXPRESSION concat('a', '(', 'b'), inj String DEFAULT 'q' INJECTIVE, obj UInt64 IS_OBJECT_ID) PRIMARY KEY id ${from} LAYOUT(HASHED())`],
+    ["bidirectional", `(id UInt64, parent UInt64 HIERARCHICAL BIDIRECTIONAL) PRIMARY KEY id ${from} LAYOUT(HASHED())`],
+    ["commented", `(id UInt64, v String) PRIMARY KEY id ${from} LAYOUT(FLAT()) SETTINGS(format_csv_allow_single_quotes = 0) COMMENT 'PRIMARY KEY (x) SOURCE('`],
+    // A flat dictionary declared UInt8: system.dictionaries and system.columns say UInt64, which is why the definition is the source.
+    ["flat", `(id UInt8, name String) PRIMARY KEY id ${from} LAYOUT(FLAT())`, { id: "UInt8" }],
+  ];
+  engine.exec(`CREATE DATABASE ${db}`);
+  engine.exec(`CREATE TABLE ${db}.src (id UInt64) ENGINE = Memory`);
+  for (const [name, rest] of spread) engine.exec(`CREATE DICTIONARY ${db}.${name} ${rest}`);
+  const told = new Map(
+    engine
+      .query(`SELECT name, toJSONString(\`key.names\`) AS k, toJSONString(\`key.types\`) AS kt, toJSONString(\`attribute.names\`) AS a, toJSONString(\`attribute.types\`) AS at FROM system.dictionaries WHERE database = '${db}'`)
+      .map((row) => [row["name"]!, { keys: JSON.parse(row["k"]!) as string[], keyTypes: JSON.parse(row["kt"]!) as string[], attributes: JSON.parse(row["a"]!) as string[], attributeTypes: JSON.parse(row["at"]!) as string[] }]),
+  );
+  const pulled = pull(engine, [db], { pulledAt: "2026-11-27T12:00:00Z", stats: false });
+  assert.deepEqual(pulled.tables.map((one) => one.table), ["src"]);
+  assert.deepEqual(pulled.dictionaries.map((one) => one.name), spread.map(([name]) => name).sort());
+  for (const [name, , declared = {}] of spread) {
+    const read = pulled.dictionaries.find((one) => one.name === name)!;
+    const server = told.get(name)!;
+    assert.deepEqual(read.keys.map(([key]) => key), server.keys, name);
+    assert.deepEqual(read.attributes, server.attributes.map((attribute, i) => [attribute, server.attributeTypes[i]]), name);
+    assert.deepEqual(read.keys.map(([key, type]) => [key, type]), server.keys.map((key, i) => [key, declared[key] ?? server.keyTypes[i]]), name);
+  }
+  assert.deepEqual(told.get("flat")!.keyTypes, ["UInt64"]);
+  assert.deepEqual(pulled.dictionaries.find((one) => one.name === "commented")!.comment, "PRIMARY KEY (x) SOURCE(");
+  load(pulled);
+});
+
 test("an annotation is written into the snapshot: a declared list beside what the constraints declare, and never on a type that closes itself", () => {
-  const rows = { serverVersion: "26.8.1.1", pulledAt: "2026-11-26T12:00:00Z", dictionaries: [] } as const;
+  const rows = { serverVersion: "26.8.1.1", pulledAt: "2026-11-26T12:00:00Z" } as const;
   const tables = [{ database: "shop", name: "orders", engine: "Memory", definition: "CREATE TABLE shop.orders (`tier` String, `status` Enum8('new' = 1), `n` UInt8, CONSTRAINT known CHECK tier IN ('gold', 'silver', 'tin')) ENGINE = Memory" }];
   const columns = [["tier", "String"], ["status", "Enum8('new' = 1)"], ["n", "UInt8"]].map(([name, type], i) => ({ database: "shop", table: "orders", name: name!, ordinal: String(i + 1), type: type!, default_kind: "" }));
   const annotated = pulledSnapshot({ ...rows, tables, columns, annotations: [{ database: "shop", table: "orders", roles: { dimensions: [["tier", { values: ["gold", "silver", "lead"] }], ["status", { values: ["new", "old"] }], ["n", { values: ["1"] }]] } }] });

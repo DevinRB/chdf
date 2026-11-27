@@ -15,7 +15,7 @@ import { t as runtimeTypes } from "../src/types.ts";
 import { corpus } from "./corpus.ts";
 import { trades } from "./fixture.ts";
 import { bindingsOf } from "./generate.ts";
-import { chainText, forged, honest, namesText, nestedText, permalinks, places, ran, reads, wideText } from "./permalinks.ts";
+import { chainText, enumReads, forged, honest, namesText, nestedText, permalinks, places, ran, reads, wideText } from "./permalinks.ts";
 import { apply, generate, orders, sources as orderSources, ways, type Step, type Told } from "./ways.ts";
 
 // Some plans here are plain data or come from the implementation's own frames, which the public types do not know.
@@ -161,6 +161,16 @@ test("L11 [fixture]: what left the malicious list because a builder now writes i
     assert.equal(canonicalize(loaded), canonicalize(JSON.parse(plan as string)), what);
     assert.notEqual(canonicalize(loaded), canonicalize(honest), what);
     assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
+  }
+});
+
+test("L11 [fixture]: an Enum as the server writes one, numbered another way than t numbers it, loads as itself: from 0, below 0, at the ends of its width, and an Enum16 of two labels (decision 0033)", () => {
+  assert.equal(enumReads.length, 7);
+  for (const { what, plan } of enumReads) {
+    const loaded = loadPlan(plan, SAFE);
+    assert.equal(canonicalize(loaded), canonicalize(JSON.parse(plan as string)), what);
+    assert.equal(planHash(loaded), planHash(JSON.parse(plan as string)), what);
+    assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: UInt32 is not comparable with Enum/, what);
   }
 });
 

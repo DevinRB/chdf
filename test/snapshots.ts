@@ -49,6 +49,8 @@ export interface Hostile {
   /** The snapshot, made anew each time: some of them count what was run. */
   readonly make: () => unknown;
   readonly code: "E-IR" | "E-CATALOG-SIZE";
+  /** What the refusal must say, where the case is there for one rule and could be refused by another. */
+  readonly why?: RegExp;
 }
 
 /** What ran while a hostile snapshot was read. It must stay at zero. */
@@ -80,6 +82,18 @@ const retyped = (what: string, i: number, typeText: string, dtype: unknown, code
     Object.assign(at(s, col(i)), { typeText, dtype });
     reversioned(s);
   }, code);
+
+/**
+ * The Enum column of the shop spelt `typeText`, with the dtype and the closed list that agree with it, and the version
+ * recomputed: if it is refused, only its spelling can be why (decision 0033).
+ */
+const respelt = (what: string, typeText: string, bits: 8 | 16, members: readonly (readonly [string, number])[], why: RegExp): Hostile => ({
+  ...changed(what, (s) => {
+    Object.assign(at(s, col(1)), { typeText, dtype: { kind: "enum", bits, members }, domain: { list: { standing: "closed", sources: ["type"], values: members.map(([value]) => ({ value })) } } });
+    reversioned(s);
+  }),
+  why,
+});
 
 const nested = (depth: number): unknown => {
   let dtype: unknown = { kind: "string" };
@@ -172,6 +186,10 @@ export const hostile: readonly Hostile[] = [
   retyped("an Enum8 with a value its eight bits cannot hold", 0, "Enum8('a' = 300)", { kind: "enum", bits: 8, members: [["a", 300]] }),
   retyped("an Enum whose value is text", 0, "Enum8('a' = 1)", { kind: "enum", bits: 8, members: [["a", "1"]] }),
   retyped("an Enum whose label is a number", 0, "Enum8('1' = 1)", { kind: "enum", bits: 8, members: [[1, 1]] }),
+  // An Enum is held to the spelling the server writes (decision 0033): labels in the order of their numbers, each number once.
+  respelt("an Enum whose labels are out of the order of their numbers", "Enum8('filled' = 2, 'new' = 1)", 8, [["filled", 2], ["new", 1]], /in the order of their numbers/),
+  respelt("an Enum with a number twice", "Enum8('new' = 1, 'filled' = 1)", 8, [["new", 1], ["filled", 1]], /in the order of their numbers, each number once/),
+  respelt("an Enum16 with a value its sixteen bits cannot hold", "Enum16('new' = -32769, 'filled' = 2)", 16, [["new", -32769], ["filled", 2]], /from -32768 to 32767/),
   retyped("a Nullable of a Nullable", 0, "Nullable(Nullable(String))", { kind: "nullable", inner: { kind: "nullable", inner: { kind: "string" } } }),
   retyped("a Nullable of an Array", 0, "Nullable(Array(String))", { kind: "nullable", inner: { kind: "array", item: { kind: "string" } } }),
   retyped("a type nested deeper than any type is", 0, "String", nested(100_000), "E-CATALOG-SIZE"),

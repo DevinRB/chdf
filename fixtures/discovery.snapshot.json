@@ -1,7 +1,7 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-11-26T11:57:27Z",
+  "pulledAt": "2026-11-27T06:22:36Z",
   "catalogVersion": "4d5502776074ca06756231b57f2aaf5b",
   "tables": [
     {
@@ -103,5 +103,5 @@
       "roles": {"inferred":{},"annotated":{}}
     }
   ],
-  "dictionaries": [{"database":"discovery","name":"venue_names","keys":[["id","UInt64"]],"attributes":[["name","String"]]}]
+  "dictionaries": [{"database":"discovery","name":"venue_names","keys":[["id","UInt8"]],"attributes":[["name","String"]]}]
 }
