@@ -232,7 +232,7 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after
   hygienic("the flag at 1, least 6", frame, [{ symbol: "SPY", qty: "6" }], setParams(frame, { least: 6 }));
 });
 
-test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn is not read as the position of an output, whatever enable_positional_arguments says", () => {
+test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a parameter, is not read as the position of an output, whatever enable_positional_arguments says", () => {
   // The empty list lowers to the literal false, which the server reads as position 0 in a key when positional arguments are on (found by the
   // differential run of decision 0039, where a column written again put it there). In a key it is written as a conversion of itself.
   const marked = trades.select((r) => ({ symbol: r.symbol, qty: r.qty, none: r.qty.isIn([]) }));
@@ -249,6 +249,20 @@ test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn is not
   }
   // What it replaces: the bare literal in a key is a position.
   assert.throws(() => db.query("SELECT symbol, false AS b FROM market.trades ORDER BY false SETTINGS enable_positional_arguments = 1"), /Code: 36\b.*Positional argument/s);
+  // Every other value is a parameter, and a parameter in a key is the constant it holds and never a position: a column that is
+  // a number, written again as a key (decision 0039), is `{_chdf_p0:UInt8}` there. Read as a position, the 2 would sort by the
+  // price and give 40 first, and the 1 would group by the symbol and give two groups.
+  const numbered = trades.select((r) => ({ symbol: r.symbol, price: r.price, k: lit(2, t.UInt8) })).sortBy({ by: "k", dir: "desc" }, "symbol", "price").limit(3);
+  const constant = trades.select((r) => ({ symbol: r.symbol, k: lit(1, t.UInt8) })).groupBy("k").agg(() => ({ n: count() }));
+  assert.match(numbered.sql().sql, / ORDER BY \{_chdf_p0:UInt8\} DESC NULLS LAST, /);
+  assert.match(constant.sql().sql, / GROUP BY \{_chdf_p0:UInt8\}$/);
+  for (const enable_positional_arguments of both) {
+    for (const enable_analyzer of both) {
+      const settings = { enable_positional_arguments, enable_analyzer };
+      assert.deepEqual(db.run(numbered, settings), [{ symbol: "QQQ", price: "30", k: "2" }, { symbol: "QQQ", price: "40", k: "2" }, { symbol: "SPY", price: "10", k: "2" }]);
+      assert.deepEqual(db.run(constant, settings), [{ k: "1", n: "4" }]);
+    }
+  }
 });
 
 test("S2 [fixture]: NULLs sort last in both directions", () => {
