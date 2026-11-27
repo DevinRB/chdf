@@ -31,10 +31,18 @@ test("budgets §3.2: a core that grew past the margin fails, and one inside it p
   const { pinned, margin } = at("core.gzip");
   assert.ok(margin !== "ceiling");
   const grown = Math.ceil(pinned * (1 + margin)) + 1;
-  const worse = verdict(stated, { ...asPinned(), "core.gzip": grown, "core.gzip.max": grown });
+  // The margin alone: against the rows as stated but with the ceiling above the grown core, so that only the margin can fail.
+  // (The pin is within a tenth of the ceiling now, so the stated ceiling would fail too: that is the next case.)
+  const roomy = stated.map((budget) => (budget.id === "core.gzip.max" ? { ...budget, pinned: Math.max(budget.pinned, grown + 1) } : budget));
+  const worse = verdict(roomy, { ...asPinned(), "core.gzip": grown, "core.gzip.max": grown });
   assert.equal(worse.ok, false);
   assert.equal(worse.problems.length, 1);
   assert.match(worse.problems[0]!, /^core\.gzip: .* over the .* pinned in BUDGETS\.md/);
+  // Past both the margin and the stated ceiling, both are reported.
+  const past = Math.max(grown, at("core.gzip.max").pinned + 1);
+  const both = verdict(stated, { ...asPinned(), "core.gzip": past, "core.gzip.max": past });
+  assert.equal(both.ok, false);
+  assert.equal(both.problems.length, 2, both.problems.join("; "));
 
   const inside = Math.floor(pinned * (1 + margin / 2));
   assert.equal(verdict(stated, { ...asPinned(), "core.gzip": inside, "core.gzip.max": inside }).ok, true);

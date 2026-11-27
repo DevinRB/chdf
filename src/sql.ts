@@ -280,6 +280,8 @@ interface Stage {
   last: At;
   /** The names its input columns are read under. */
   readonly inputs: ReadonlySet<string>;
+  /** A table read under a name an expression could have: the stage only moves its columns, and no verb joins it (point 10). */
+  sealed?: true;
   cols: readonly Column[];
   readonly where: Clause[];
   group: { readonly at: At; readonly keys: readonly Frag[] } | null;
@@ -300,6 +302,10 @@ interface Stage {
  * the input column again: wrong rows, or error 47 (measured by the conformance matrix, run 46043276978).
  */
 const inner = (stage: Stage, i: number): string => `${RESERVED}${Number(stage.alias.slice(RESERVED.length)) % 2 ? "b" : "a"}${i}`;
+
+/** A name no expression can have: an identifier that is not a word the server reads as a literal (decision 0039, point 10). */
+const SAFE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const LITERAL = /^(null|true|false|nan|inf)$/i;
 
 /** The kinds of a single value, which a comparison and a hash tell apart alike once a float is its S5 key. */
 const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip)$/;
@@ -387,7 +393,7 @@ class Printer {
     // A column that holds a presence flag is only ever moved: inside another expression or a clause it could stand under a
     // `not`, where no flag is written (spec §10, pass 3), so there it is read by name from the next stage.
     const flagged = inside && [...inside.keys()].some((name) => this.#col(stage, name).flagged);
-    if (fits && !large && !flagged && !(this.#apart && stage.verbs > 0)) {
+    if (fits && !stage.sealed && !large && !flagged && !(this.#apart && stage.verbs > 0)) {
       stage.verbs++;
       stage.last = at;
       return stage;
@@ -458,14 +464,21 @@ class Printer {
   #verb(node: PlanNode, at: At, stage: Stage | undefined): Stage {
     if (node.kind === "scan") {
       const name = sourceKey(node.database, node.table);
-      return this.#open(span(at, name), this.bound.sources.get(name)!, at);
+      const stage = this.#open(span(at, name), this.bound.sources.get(name)!, at);
+      // On 26.8 without the analyzer, a filter that folds to a constant is named by its text (`0`, `false`, `_CAST(0, 'UInt8')`),
+      // and a column of the table with that name is taken for it: wrong rows (experiment E16). A table with a column named as an
+      // expression could be is read in a stage that only moves its columns to internal names (decision 0039, point 10).
+      if (stage.cols.some((c) => !SAFE.test(c.input!) || LITERAL.test(c.input!))) stage.sealed = true;
+      return stage;
     }
     if (!stage) return defect(node.kind);
     switch (node.kind) {
       case "filter": {
         // Before a grouping a predicate is in WHERE, after one in HAVING. A filter after a sort joins: filtered and then ordered is the same rows.
+        // After a grouping with no key it opens a stage: 26.8 without the analyzer moves a HAVING that names no reduction in front of
+        // the aggregation, where the one row of no rows is still made (experiment E16, decision 0039, point 10).
         const kept = node.predicates.map((predicate, i) => this.#kept(predicate, below(at, "predicates", i))).filter((p): p is readonly [Node, At] => p !== null);
-        stage = this.#join(stage, at, !stage.distinct && !stage.limit, uses(kept.map(([predicate]) => predicate), 1), () => true);
+        stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
         for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
         return stage;
       }
@@ -625,6 +638,9 @@ class Printer {
     // Where the outputs leave under the user's names, none hides an input column the stage reads: `#naming` decided that.
     const hiding = within ? undefined : this.#hidden(s);
     if (hiding !== undefined) fail("E-INTERNAL", `The output ${JSON.stringify(hiding)} hides an input column its stage reads (decision 0039, point 9).`);
+    // A table read under unsafe names is only moved; and no HAVING follows a grouping with no key (point 10).
+    if (s.sealed && (s.where.length || s.group || s.having.length || s.distinct || s.order || s.limit || s.cols.some((c) => c.sql !== undefined))) fail("E-INTERNAL", "A stage that reads a table with a column named as an expression could be does more than move its columns (decision 0039, point 10).");
+    if (s.group && s.group.keys.length === 0 && s.having.length) fail("E-INTERNAL", "A HAVING after a grouping with no key (decision 0039, point 10).");
     const parts: Frag[] = ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
     s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(within ? inner(s, i) : c.name))));
@@ -840,7 +856,13 @@ class Printer {
     const arg: Frag = condition ? ["if(", condition, ", ", input.sql, ", NULL)"] : input.sql;
     switch (node.kernel) {
       case "count": return { sql: ["count(", arg, ")"], rt: UINT64 };
-      case "nunique": return { sql: ["uniqExact(", identity(arg, input.rt), ")"], rt: UINT64 };
+      case "nunique": {
+        // An argument that can be NULL, written as an input column of its stage, is counted where it is not NULL: 26.8 rewrites
+        // uniqExact of a subquery's only GROUP BY key or DISTINCT column to a count of its rows (`optimize_uniq_to_count`), which
+        // counts the NULL group (experiment E17, decision 0040). Anything else is already an expression, or cannot be NULL.
+        const bare = !condition && input.rt.nullable && input.rt.kind !== "float" && first.kind === "col" && this.#col(stage, first.name).sql === undefined;
+        return { sql: bare ? ["uniqExactIf(", arg, ", (", arg, " IS NOT NULL))"] : ["uniqExact(", identity(arg, input.rt), ")"], rt: UINT64 };
+      }
       case "sum": return { sql: ["ifNull(", exactSum(arg, input.rt), ", 0)"], rt: sumType(input.rt) };
       case "mean": return { sql: ["avgOrNull(", exactMean(arg, input.rt), ")"], rt: nullable(FLOAT) };
       case "min": return { sql: ["minOrNull(", arg, ")"], rt: nullable(input.rt) };

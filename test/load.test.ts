@@ -291,7 +291,15 @@ test("L11 [fixture]: a name is any text the server can hold, __proto__ and 2024 
     assert.equal(canonicalize(loaded), JSON.stringify(sortedCopy(plan)), name);
     const cols = [name, "b"].map((n) => ({ name: n, rt: runtimeTypes.String.rt }));
     const { sql } = compile(loaded.root as never, new Map([[sourceKey(name, name), cols]]), new Map());
-    assert.equal(sql, `SELECT _chdf_0.${quote(name)} AS ${quote(name)}, _chdf_0.\`b\` AS \`b\` FROM ${quote(name)}.${quote(name)} AS _chdf_0`, name);
+    // A name an expression could not have is read in the one stage; any other in a stage that only moves the columns (decision 0039, point 10).
+    const safe = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+    assert.equal(
+      sql,
+      safe
+        ? `SELECT _chdf_0.${quote(name)} AS ${quote(name)}, _chdf_0.\`b\` AS \`b\` FROM ${quote(name)}.${quote(name)} AS _chdf_0`
+        : `SELECT _chdf_1.\`_chdf_a0\` AS ${quote(name)}, _chdf_1.\`_chdf_a1\` AS \`b\` FROM (SELECT _chdf_0.${quote(name)} AS \`_chdf_a0\`, _chdf_0.\`b\` AS \`_chdf_a1\` FROM ${quote(name)}.${quote(name)} AS _chdf_0) AS _chdf_1`,
+      name,
+    );
   }
   for (const value of ["", "\0", "a\0b", "'", " ", "x".repeat(1_000_000)]) {
     const loaded = loadPlan(JSON.stringify(forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0, "rhs", "value"], value)), SAFE);

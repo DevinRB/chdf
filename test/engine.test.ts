@@ -193,7 +193,8 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): the two fixtur
   // wavg has no lowering yet (issue #26): the weighted mean is written out, sum(price * qty) / sum(qty), which is what it lowers to.
   const reduced = trades.agg((r) => ({ qty: r.qty.sum(), px: r.price.mul(r.qty).sum().div(r.qty.sum()) }));
   hygienic("agg({ qty: qty.sum(), px: wavg(price, qty) })", reduced, [{ qty: "11", px: "22.727272727272727" }]);
-  hygienic("the same, then HAVING and ORDER BY on qty and px", reduced.filter((r) => [r.qty.gt(10), r.px.gt(20)]).sortBy("qty", "px"), [{ qty: "11", px: "22.727272727272727" }]);
+  // A filter after a grouping with no key opens a stage (decision 0039, point 10): the filter and the sort are over internal names.
+  hygienic("the same, then a filter and ORDER BY on qty and px", reduced.filter((r) => [r.qty.gt(10), r.px.gt(20)]).sortBy("qty", "px"), [{ qty: "11", px: "22.727272727272727" }], 2);
 });
 
 test("§10 alias hygiene [fixture]: in one stage (decision 0039): a sort by a column, then an assign that gives another column its name", () => {
@@ -341,6 +342,68 @@ test("§10 staging [fixture]: after a reduction of every row, a column built fro
     assert.deepEqual(Object.values(row!), ["0"]);
   }
   assert.deepEqual(db.run(trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))), [{ t: "0" }]);
+});
+
+/**
+ * Two tables whose columns have names an expression could have: `0`, which is what 26.8 without the analyzer names a filter that
+ * folds to false, and `false`, the literal the empty isIn is written as. Three rows each, b never NULL.
+ */
+const unsafeTables = (() => {
+  let made: { zero: ReturnType<typeof tableRef<{ "0": typeof t.Bool; b: typeof t.Float64; g: typeof t.String }>>; named: ReturnType<typeof tableRef<{ false: typeof t.UInt8; b: typeof t.Float64; g: typeof t.String }>> } | undefined;
+  return () => {
+    if (made) return made;
+    db.exec("CREATE TABLE market.unsafe_zero (`0` Bool, b Float64, g String) ENGINE = Memory");
+    db.exec("INSERT INTO market.unsafe_zero VALUES (true, 1.5, 'x'), (false, 2.5, 'y'), (true, 3.5, 'y')");
+    db.exec("CREATE TABLE market.unsafe_false (`false` UInt8, b Float64, g String) ENGINE = Memory");
+    db.exec("INSERT INTO market.unsafe_false VALUES (1, 1.5, 'x'), (0, 2.5, 'y'), (1, 3.5, 'y')");
+    made = {
+      zero: tableRef("market", "unsafe_zero", { "0": t.Bool, b: t.Float64, g: t.String }),
+      named: tableRef("market", "unsafe_false", { false: t.UInt8, b: t.Float64, g: t.String }),
+    };
+    return made;
+  };
+})();
+
+test("§10 staging [fixture]: a table with a column named as an expression could be is read in a stage that only moves its columns, so a filter that folds to a constant finds no column of that name (decision 0039, point 10)", () => {
+  const { zero, named } = unsafeTables();
+  for (const [what, table] of [["a column named 0", zero], ["a column named false", named]] as const) {
+    const frame = table as unknown as typeof zero;
+    // b is never NULL and the list is empty: no row, though each folds to a constant.
+    hygienic(`${what}: isNull() of a column that cannot be NULL`, frame.filter((r) => r.b.isNull()), [], 2);
+    hygienic(`${what}: the empty list, written`, frame.filter((r) => r.b.isIn([])), [], 2);
+    hygienic(`${what}: a list bound empty`, frame.filter((r) => r.b.isIn(param("l"))).bind({ l: [] }), [], 2);
+    // The optional parameter omitted when it runs: its criterion goes, and what is left, b IS NULL, holds of no row. Set to 2.5, one row.
+    const flagged = frame.filter((r) => r.b.eq(param.optional("p")).or(r.b.isNull())).select("g", "b");
+    hygienic(`${what}: an optional parameter's flag form, at 0`, flagged, [], 2);
+    hygienic(`${what}: the same flag at 1, p 2.5`, flagged, [{ g: "y", b: "2.5" }], 2, setParams(flagged, { p: 2.5 }));
+    // After a grouping, on its key: HAVING that folds. And a count of every row with a filter that folds.
+    hygienic(`${what}: a filter on a group key after a grouping`, frame.groupBy("g").agg(() => ({ n: count() })).filter((r) => r.g.isIn([])), [], 2);
+    hygienic(`${what}: count() of every row, then a filter that folds`, frame.agg(() => ({ n: count() })).filter((r) => r.n.isIn([])), [], 3);
+    // And what does not fold is right too: two rows have b over 2.
+    hygienic(`${what}: a filter that does not fold`, frame.filter((r) => r.b.gt(2)).select("g", "b").sortBy("b"), [{ g: "y", b: "2.5" }, { g: "y", b: "3.5" }], 2);
+  }
+});
+
+test("§10 staging [fixture]: a filter after a grouping with no key opens a stage: the one row of a count over no rows is not made by a HAVING moved in front of it (decision 0039, point 10)", () => {
+  // count() of trades is 4. A filter that folds to false leaves no row; one that holds leaves the row.
+  hygienic("agg({ n: count() }).filter(n in [])", trades.agg(() => ({ n: count() })).filter((r) => r.n.isIn([])), [], 2);
+  hygienic("agg({ n: count() }).filter(n > 2)", trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(2)), [{ n: "4" }], 2);
+  // The same predicate before the grouping is a count over no rows: one row of 0, which is meant.
+  hygienic("filter(qty in []).agg({ n: count() })", trades.filter((r) => r.qty.isIn([])).agg(() => ({ n: count() })), [{ n: "0" }]);
+});
+
+test("S3, S11 [fixture]: nunique of a column that can be NULL counts its values and not its NULL, over a stage grouped by it or made distinct on it, whatever optimize_uniq_to_count says (decision 0040)", () => {
+  // venue is NYSE, ARCA, NULL, NULL: two values.
+  const frames = [
+    ["over a grouping by venue", trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() }))],
+    ["over distinct venues", trades.select("venue").distinct().agg((r) => ({ u: r.venue.nunique() }))],
+    ["over valueCounts of venue", trades.valueCounts("venue").agg((r) => ({ u: r.value.nunique() }))],
+    ["in one stage", trades.agg((r) => ({ u: r.venue.nunique() }))],
+  ] as const;
+  for (const [what, frame] of frames) {
+    assert.match(frame.sql().sql, /uniqExactIf\(/, what);
+    for (const enable_analyzer of both) for (const optimize_uniq_to_count of both) assert.deepEqual(db.run(frame as never, { enable_analyzer, optimize_uniq_to_count }), [{ u: "2" }], `${what}, analyzer ${enable_analyzer}, optimize_uniq_to_count ${optimize_uniq_to_count}`);
+  }
 });
 
 test("S2 [fixture]: NULLs sort last in both directions", () => {

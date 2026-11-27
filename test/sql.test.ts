@@ -307,9 +307,9 @@ const staged = {
     trades.groupBy("symbol").agg((r) => ({ n: count(), qty: r.qty.sum() })).filter((r) => r.qty.gt(5)).sortBy({ by: "n", dir: "desc" }),
     "SELECT _chdf_0.`symbol` AS `symbol`, count() AS `n`, ifNull(sum(_chdf_0.`qty`), 0) AS `qty` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` HAVING (ifNull(sum(_chdf_0.`qty`), 0) > {_chdf_p0:UInt64}) ORDER BY count() DESC NULLS LAST",
   ],
-  "a filter after a reduction of every row is HAVING with no GROUP BY": [
+  "a filter after a reduction of every row opens a stage: no HAVING follows a grouping with no key (point 10)": [
     trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(3)),
-    "SELECT count() AS `n` FROM `market`.`trades` AS _chdf_0 HAVING (count() > {_chdf_p0:UInt64})",
+    "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
   ],
   "a projection after a projection, and a filter on what the second made, are one stage": [
     trades.assign((r) => ({ notional: r.price.mul(r.qty) })).select((r) => ({ symbol: r.symbol, double: r.notional.mul(2) })).filter((r) => r.double.gt(10)),
@@ -509,4 +509,26 @@ test("golden: a computed column named after an input column its stage reads stay
   // A criterion with an omitted parameter is gone, so it reads nothing: price = qty * 2 hides nothing once the filter on price goes.
   assert.equal(trades.filter((r) => r.price.gt(param.optional("p"))).bind({ p: undefined }).assign((r) => ({ price: r.qty.mul(2) })).sql().sql.split("SELECT ").length - 1, 1);
   assert.equal(trades.filter((r) => r.price.gt(param.optional("p"))).bind({ p: 1 }).assign((r) => ({ price: r.qty.mul(2) })).sql().sql.split("SELECT ").length - 1, 2);
+});
+
+test("golden: a table with a column named as an expression could be is read in a stage that only moves its columns, a filter after a grouping with no key opens a stage, and nunique of a column that can be NULL counts where it is not (decisions 0039, point 10, and 0040)", () => {
+  // A column named 0 is what 26.8 without the analyzer names a filter that folds to false: the table is a stage of its own.
+  assert.equal(
+    tableRef("market", "zero", { "0": t.Bool, b: t.Float64 }).filter((r) => r.b.isNull()).sql().sql,
+    "SELECT _chdf_1.`_chdf_a0` AS `0`, _chdf_1.`_chdf_a1` AS `b` FROM (SELECT _chdf_0.`0` AS `_chdf_a0`, _chdf_0.`b` AS `_chdf_a1` FROM `market`.`zero` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a1` IS NULL)",
+  );
+  // The same chain over ordinary names is one stage.
+  assert.equal(tableRef("market", "plain", { a: t.Bool, b: t.Float64 }).filter((r) => r.b.isNull()).sql().sql, "SELECT _chdf_0.`a` AS `a`, _chdf_0.`b` AS `b` FROM `market`.`plain` AS _chdf_0 WHERE (_chdf_0.`b` IS NULL)");
+  // Nothing but the move: the table alone is read and named in one stage.
+  assert.equal(tableRef("market", "zero", { "0": t.Bool }).sql().sql, "SELECT _chdf_0.`0` AS `0` FROM `market`.`zero` AS _chdf_0");
+  for (const name of ["false", "NULL", "Nan", "inf", "x y", "né", "2024"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Float64 }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 2, name);
+  for (const name of ["a", "_x", "nulls", "falsey", "Infinity"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Float64 }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 1, name);
+  assert.equal(
+    trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(2)).sql().sql,
+    "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
+  );
+  assert.equal(
+    trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() })).sql().sql,
+    "SELECT uniqExactIf(_chdf_1.`_chdf_a0`, (_chdf_1.`_chdf_a0` IS NOT NULL)) AS `u` FROM (SELECT _chdf_0.`venue` AS `_chdf_a0`, count() AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`venue`) AS _chdf_1",
+  );
 });

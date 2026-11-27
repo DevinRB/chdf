@@ -40,10 +40,13 @@ export const PROFILES = [
   "prefer_column_name_to_alias=1",
   "sql_compatible_division_for_integers=0",
   "sql_compatible_division_for_integers=1",
+  // The old analyzer, which 26.8 still has: where it differs, the compiled SQL must not (decision 0039, point 10). A server
+  // that accepts the setting and ignores it, as 26.9 and later do, runs this cell as it runs the default one.
+  "enable_analyzer=0",
 ] as const;
 
-/** What a cell runs. */
-export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts"] as const;
+/** What a cell runs: the engine tests, and the differential test of the compiler against the reference interpreter. */
+export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts"] as const;
 
 /** `absent`: the server has no such setting, so the profile does not exist there (§14: "where they exist"). */
 export type Status = "pass" | "fail" | "absent";

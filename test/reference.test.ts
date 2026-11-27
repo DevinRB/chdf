@@ -20,14 +20,17 @@ import { ChdfError, count, lit, loadPlan, param, t, type BindValue } from "../sr
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
 import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
-import { engine, trades, wide } from "./fixture.ts";
+import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 import { mapFaults, stagesOf, writtenAgain } from "./sourcemap.ts";
 import { REWRITE_MOST } from "../src/sql.ts";
 
 const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
-const db = engine();
+/** The engine tests' two tables, in a database of this file's own: a cell of the matrix runs both files at once on one server. */
+const FIXTURE = "market_ref";
+const { trades, wide } = tablesIn(FIXTURE);
+const db = engine(FIXTURE);
 const lab = new Lab(db);
 
 /** Whether a case fails, for the shrinker: a candidate that is no longer a plan does not. */
@@ -157,7 +160,8 @@ function hider(c: Case): "itself" | "not" | undefined {
 }
 /** The same assign with a literal for the column named after an input column, which then reads nothing. */
 const readingNothing = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "lit", value: 1, type: "UInt8" }], ...step.exprs.slice(1)] } : step);
-const withoutReader = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: step.exprs.slice(0, 1) } : step);
+/** The same assign with the column named after an input column reading that column itself. */
+const readingItself = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "call", method: "add", on: { x: "col", name: step.exprs[0]![0] }, args: [{ v: 1 }] }], ...step.exprs.slice(1)] } : step);
 /** Whether the last verb of a case is in the stage that reads the table. */
 function tableStage(c: Case): boolean {
   const frame = frameOf(c);
@@ -249,7 +253,7 @@ test("the generator reaches every built verb, expression, reduction, constructor
     "a reduction behind a presence flag, used inside a not": cases.filter((c) => flaggedMeasure(c, (step, measures) => (step.verb === "selectAs" || step.verb === "assign") && step.exprs.some(([, x]) => x.x !== "col" && namesOf(x).some((name) => measures.has(name))))).length,
     "a reduction behind a presence flag, followed by distinct": cases.filter((c) => flaggedMeasure(c, (step) => step.verb === "distinct")).length,
     "a computed column named after an input column another expression reads, which reads it itself, joined in the stage that reads the table where a literal would not": cases.filter((c) => hider(c) === "itself" && tableStage(c) && !tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingNothing(c.steps.at(-1)!)] })).length,
-    "a computed column named after an input column another expression reads, which does not, in a stage of its own for that alone": cases.filter((c) => hider(c) === "not" && !tableStage(c) && tableStage({ ...c, steps: [...c.steps.slice(0, -1), withoutReader(c.steps.at(-1)!)] })).length,
+    "a computed column named after an input column another expression reads, which does not, in a stage of its own where reading itself would join": cases.filter((c) => hider(c) === "not" && !tableStage(c) && tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingItself(c.steps.at(-1)!)] })).length,
   };
   for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 50, `${n} generated cases hold ${what}: ${JSON.stringify(drawn)}`);
   if (process.env["CHDF_REFERENCE_REPORT"]) console.log(JSON.stringify(drawn));
@@ -547,7 +551,7 @@ const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql():
 ];
 
 test("the interpreter agrees with the server on the engine fixture: the frames of test/engine.test.ts, against the server and against their pinned answers", () => {
-  const tables = new Map([["market.trades", TRADES], ["market.wide", WIDE]]);
+  const tables = new Map([[`${FIXTURE}.trades`, TRADES], [`${FIXTURE}.wide`, WIDE]]);
   for (const [name, frame, pinned, bind] of FRAMES) {
     const run = bind ? (frame as typeof bound).bind(bind) : (frame as typeof bound);
     const plan = JSON.parse(JSON.stringify(run.toIR())) as Plan;
