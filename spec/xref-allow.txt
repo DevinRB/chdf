@@ -37,6 +37,7 @@ toUInt8
 uniqExact
 uniqExactIf
 use_query_cache
+compile_expressions
 use_query_condition_cache
 use_skip_indexes_on_data_read
 validate_enum_literals_in_operators

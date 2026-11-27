@@ -107,6 +107,7 @@ The engine tests, the dogfood tests, the type table and the differential test of
 | `sql_compatible_division_for_integers=0` | not run | no such setting | pass |
 | `sql_compatible_division_for_integers=1` | not run | no such setting | pass |
 | `enable_analyzer=0` | not run | not run | not run |
+| `min_count_to_compile_expression=0` | not run | not run | not run |
 
 - **Embedded (chdb)**: run on every commit, by `npm run gates`.
 - **26.8 LTS (baseline)**: run on 2026-11-26 by hand on a local container, not yet by the nightly workflow.

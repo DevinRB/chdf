@@ -419,14 +419,20 @@ test("S3, S11 [fixture]: nunique of a column that can be NULL counts its values 
 });
 
 test("§10 lowering [fixture]: isNull() and notNull() of a column that cannot be NULL, as a conjunct of WHERE and again inside reductions in the same SELECT, are right under both analyzers (decision 0040)", () => {
-  // A Memory table of the generated shape: b is a DateTime64 that is never NULL, and c is 2 in two rows, x's and z's.
+  // A Memory table of the generated shape: b is a DateTime64 that is never NULL, and c is 2 in two rows, x's and z's. A server compiles
+  // an expression once it has met it three times (compile_expressions), and error 44 is what the compiled, folded `(b IS NULL)` does
+  // under the old analyzer (experiment E18, compiled.ts): so each is asked as the server stands and compiled at first sight.
   db.exec("CREATE TABLE market.lowering_null (s String, b DateTime64(3), c Int8) ENGINE = Memory");
   db.exec("INSERT INTO market.lowering_null VALUES ('x', '2026-01-01 00:00:00', 2), ('y', '2026-01-01 00:00:01', 3), ('z', '2026-01-01 00:00:02', 2)");
   const table = tableRef("market", "lowering_null", { s: t.String, b: t.DateTime64(3), c: t.Int8 });
   const frame = table.filter((r) => [r.b.notNull(), r.c.eq(param("p"))]).bind({ p: 2 }).agg((r) => ({ k: r.s.nunique().where(r.b.notNull()), z: count().where(r.b.isNull()) }));
   // Tested over toNullable, so the server tests each row and nothing is a constant in one place and a column in another (decision 0040).
   assert.match(frame.sql().sql, /\(toNullable\(_chdf_0\.`b`\) IS NULL\)/);
-  for (const enable_analyzer of both) assert.deepEqual(db.run(frame, { enable_analyzer }), [{ k: "2", z: "0" }], `analyzer ${enable_analyzer}`);
+  for (const enable_analyzer of both) {
+    for (const compiled of [{}, { min_count_to_compile_expression: 0 }] as Record<string, number>[]) {
+      assert.deepEqual(db.run(frame, { enable_analyzer, ...compiled }), [{ k: "2", z: "0" }], `analyzer ${enable_analyzer} ${JSON.stringify(compiled)}`);
+    }
+  }
 });
 
 test("S27 [fixture]: the empty isIn as an output beside a WHERE that folds, and beside one that keeps rows, under both analyzers (decision 0040)", () => {
@@ -465,7 +471,7 @@ test("S27 [fixture]: a group key that is isIn of a list beside a value that can 
     const written = table.assign((r) => ({ b: r.n.isIn([]) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
     const bound = table.assign((r) => ({ b: r.n.isIn(param("l")) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
     // The guard as the printer writes it: no operand that decides it alone, so nothing folds (decision 0040).
-    assert.match(written.sql().sql, /GROUP BY \(\(_chdf_0\.`n` IN \{_chdf_p0:Array\(Int8\)\}\) AND \(\(_chdf_0\.`n` IS NOT NULL\) OR notEmpty\(\{_chdf_p0:Array\(Int8\)\}\)\)\)$/);
+    assert.match(written.sql().sql, /GROUP BY \(\(_chdf_0\.`n` IN \{_chdf_p0:Array\(Int8\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Int8\)\}\)\)\)$/);
     for (const enable_analyzer of both) {
       // transform_null_in would make NULL IN [2] false, where S27 says NULL (#145): held at the server's default here, by name.
       const settings = { enable_analyzer, transform_null_in: 0 };
@@ -487,6 +493,13 @@ test("§10 lowering [fixture]: a filter that tests what cannot be NULL, or an em
     assert.deepEqual(db.run(table.filter((r) => r.b.isNull()).agg(() => ({ n: count() })), { enable_analyzer }), [{ n: "0" }], `isNull, analyzer ${enable_analyzer}`);
     assert.deepEqual(db.run(table.filter((r) => r.b.isIn([])).agg(() => ({ n: count() })), { enable_analyzer }), [{ n: "0" }], `an empty isIn, analyzer ${enable_analyzer}`);
   }
+  // What a lowering cannot help (spec §17, #162): where the only criterion that names b is removed because its parameter was omitted
+  // (S26), what is left is the user's comparison of two literals, the statement names no column, and the old analyzer counts the rows
+  // whose 0 is not zero. 0 is due; 26.8 with the analyzer off counts 2 (measured on port 28125). If this fails there, the server no
+  // longer does it, and only that half goes.
+  const oldAnalyzerHere = db.query("SELECT is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0]?.["is_obsolete"] === "0";
+  const removed = table.filter((r) => r.b.eq(param.optional("p", t.UInt8)).or(lit(1, t.UInt8).eq(lit(2, t.UInt8)))).agg(() => ({ n: count() })).bind({ p: undefined });
+  for (const enable_analyzer of both) assert.deepEqual(db.run(removed, { enable_analyzer }), [{ n: oldAnalyzerHere && enable_analyzer === 0 ? "2" : "0" }], `the criterion removed, analyzer ${enable_analyzer}`);
 });
 
 test("S2 [fixture]: NULLs sort last in both directions", () => {
@@ -979,6 +992,15 @@ test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written
     // Left for whoever runs it, the list is the same criterion behind its flag.
     const late = nulls.filter((r) => r.v.isIn(param.optional("l")).not()).select("k");
     assert.deepEqual(db.run(late, { enable_analyzer }, setParams(late, { l: [] })).map((row) => row["k"]).sort(), ["1", "2", "3"]);
+    // S26 around the guard, on a value that can be NULL: omitted, the criterion is gone and every row stays, beside an and and under a
+    // not alike; given, it is the guarded list. v is NULL, 1, 2 for k 1, 2, 3.
+    const flagged = nulls.filter((r) => r.v.isIn(param.optional("l"))).select("k");
+    const rows = (frame: typeof late, values: Record<string, unknown>) => db.run(frame, { enable_analyzer }, setParams(frame, values)).map((row) => row["k"]).sort();
+    assert.deepEqual(rows(flagged, {}), ["1", "2", "3"]);
+    assert.deepEqual(rows(flagged, { l: [] }), []);
+    assert.deepEqual(rows(flagged, { l: [1] }), ["2"]);
+    assert.deepEqual(rows(late, {}), ["1", "2", "3"]);
+    assert.deepEqual(rows(late, { l: [1] }), ["3"]);
   }
 });
 

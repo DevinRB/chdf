@@ -303,14 +303,16 @@ const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip)$/;
 
 /**
  * `x IN l` of a bound list, or of the empty list, which is sent as one (S27). Beside an argument that can be NULL the server's `IN`
- * of an empty list is NULL for a NULL argument, where the empty list holds nothing: there it is
- * `((x IN l) AND ((x IS NOT NULL) OR notEmpty(l)))`, false for every row when the list is empty and `x IN l` otherwise. No operand
- * decides it alone, so the server folds none of it; `(notEmpty(l) AND (x IN l))`, which it folds when the list is empty, is
- * refused as a key of GROUP BY by 26.8 with the analyzer off (error 215, seed 3550, experiment E18, decision 0040).
+ * is NULL for a NULL argument whatever the list, where the empty list holds nothing: there it is
+ * `((x IN l) AND materialize(notEmpty(l)))`. `materialize` makes the emptiness of the list a column of every row, so nothing folds:
+ * for a NULL argument it is `NULL AND 0`, which is 0, or `NULL AND 1`, which is NULL; for any other, `(x IN l) AND true`. The
+ * argument is written once, so a list test nested in a list test grows the text by a constant (L13). `(notEmpty(l) AND (x IN l))`
+ * folds when the list is empty and is refused as a key of GROUP BY by 26.8 with the analyzer off (error 215, seed 3550), and
+ * `((x IN l) AND ((x IS NOT NULL) OR notEmpty(l)))` writes the argument twice (experiment E18, decision 0040).
  */
 function guarded(arg: { readonly sql: Frag; readonly rt: RType }, list: Frag): Frag {
   const test: Frag = ["(", arg.sql, " IN ", list, ")"];
-  return arg.rt.nullable ? ["(", test, " AND ((", arg.sql, " IS NOT NULL) OR notEmpty(", list, ")))"] : test;
+  return arg.rt.nullable ? ["(", test, " AND materialize(notEmpty(", list, ")))"] : test;
 }
 
 let everyVerbApart = false;
@@ -330,11 +332,10 @@ export function apart<T>(run: () => T): T {
 
 /**
  * How many times an expression names each column, `times` over. An `in` beside a float writes its argument once more for each
- * value that is not a literal, an `in` of a bound or empty list beside an argument that can be NULL writes it twice (the guard
- * of S27), and `nunique` writes its argument three times, as the S5 key. `nullable` says whether an argument can be NULL: of an
- * expression it may say yes where the answer is no, which counts one write too many and never one too few.
+ * value that is not a literal, an `in` of a bound or empty list writes it once (its guard, `guarded`, does not write it again),
+ * and `nunique` writes its argument three times, as the S5 key.
  */
-function uses(nodes: readonly Node[], times: number, nullable: (node: Node) => boolean, into = new Map<string, number>()): Map<string, number> {
+function uses(nodes: readonly Node[], times: number, into = new Map<string, number>()): Map<string, number> {
   const visit = (node: Node, n: number): void => {
     switch (node.kind) {
       case "col": into.set(node.name, (into.get(node.name) ?? 0) + n); break;
@@ -342,7 +343,7 @@ function uses(nodes: readonly Node[], times: number, nullable: (node: Node) => b
       case "bin": visit(node.lhs, n); visit(node.rhs, n); break;
       case "in": {
         const listed = node.values.length === 0 || (node.values[0]!.kind === "param" && node.values[0]!.many === true);
-        visit(node.arg, listed ? (nullable(node.arg) ? 2 * n : n) : n * (1 + node.values.filter((v) => v.kind !== "lit").length));
+        visit(node.arg, listed ? n : n * (1 + node.values.filter((v) => v.kind !== "lit").length));
         for (const v of node.values) visit(v, n);
         break;
       }
@@ -488,7 +489,7 @@ class Printer {
         // After a grouping with no key it opens a stage: 26.8 without the analyzer moves a HAVING that names no reduction in front of
         // the aggregation, where the one row of no rows is still made (experiment E16, decision 0039, point 10).
         const kept = node.predicates.map((predicate, i) => this.#kept(predicate, below(at, "predicates", i))).filter((p): p is readonly [Node, At] => p !== null);
-        stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1, this.#nullable(stage)), () => true);
+        stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
         for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
         return stage;
       }
@@ -498,9 +499,9 @@ class Printer {
         const s0 = stage;
         const carried = node.exprs.some(([, expr]) => expr.kind === "col" && this.#col(s0, expr.name).measure) || (node.mode === "assign" && stage.cols.some((c) => c.measure && !replaced.has(c.name)));
         // Named as it is, a column is moved; inside any other expression it is used.
-        const inside = uses(node.exprs.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1, this.#nullable(stage));
+        const inside = uses(node.exprs.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1);
         const mark = { verbs: stage.verbs, last: stage.last };
-        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1, this.#nullable(stage)), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
+        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
         return this.#naming(joined, s0, mark, at, (s) => {
           const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
           if (node.mode === "select") s.cols = made;
@@ -524,8 +525,8 @@ class Printer {
         // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped and it can be NULL.
         const s1 = stage;
         const used = new Map<string, number>();
-        for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && this.#nullable(s1)(expr) ? 3 : 2, this.#nullable(s1), used);
-        uses(node.measures.map(([, expr]) => expr), 1, this.#nullable(s1), used);
+        for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
+        uses(node.measures.map(([, expr]) => expr), 1, used);
         const mark = { verbs: stage.verbs, last: stage.last };
         const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
         return this.#naming(joined, s1, mark, at, (s) => {
@@ -559,7 +560,7 @@ class Printer {
         // of DISTINCT apart by comparing them, so an array or a map that holds NaN or both zeros is fewer rows than DISTINCT alone
         // makes, which tells them apart by their bits (conformance run 46043276978, decision 0039). A scalar float is written
         // as its S5 key, where the two agree.
-        stage = this.#join(stage, at, !stage.limit && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1, this.#nullable(stage)), () => true);
+        stage = this.#join(stage, at, !stage.limit && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
         const s = stage;
         stage.order = { at, keys: node.keys.map((key, i) => [this.expr(key.expr, below(at, "keys", i, "expr"), s).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]) };
         return stage;
@@ -572,11 +573,6 @@ class Printer {
       default:
         return defect(node.kind);
     }
-  }
-
-  /** Whether an expression over the stage's columns can be NULL, for `uses`: of a column, its type says; of anything else, yes. */
-  #nullable(stage: Stage): (node: Node) => boolean {
-    return (node) => node.kind !== "col" || this.#col(stage, node.name).rt.nullable;
   }
 
   #col(stage: Stage, name: string): Column {

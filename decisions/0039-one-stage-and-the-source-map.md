@@ -102,7 +102,7 @@
 
 **What is not decided.**
 
-- *chdf's SQL inside another query, with the analyzer off.* What this record measures is chdf's SQL as it is sent. A caller that puts it inside a query of their own, on 26.8 with the analyzer off, meets the old analyzer's way of pruning a subquery, which no rule here covers. Two statements, measured on port 28125:
+- *chdf's SQL inside another query, with the analyzer off (issue #163).* What this record measures is chdf's SQL as it is sent. A caller that puts it inside a query of their own, on 26.8 with the analyzer off, meets the old analyzer's way of pruning a subquery, which no rule here covers. Two statements, measured on port 28125:
   - `SELECT x.total FROM (SELECT t.qty * 2 AS price, t.price + t.qty AS total FROM t) AS x`, the outputs of a row-level stage read in part: error 47, "Unknown identifier: price". Measured again for this record, the inner `SELECT` alone is error 47 too: it is point 9's shape, which chdf now writes in two stages, and I did not find a row-level statement chdf writes today that is right alone and wrong inside such a query.
   - `SELECT toTypeName(x) AS x, toTypeName(n) AS n, toTypeName(s) AS s, count() AS rows FROM (…)` around chdf's SQL for `groupBy(["x", "n", "s"], { dropNull: true }).agg({ c: count() })` over floats, a grouping by the S5 keys of float columns under their own names: error 215, "Column `x` is not under aggregate function and not in GROUP BY". Alone, that SQL gives the pinned rows. It is one stage on `main` as well. The engine tests no longer wrap chdf's SQL to read its types: they read them from the answer (`Engine.typed`, `FORMAT TabSeparatedWithNamesAndTypes`).
 

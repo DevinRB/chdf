@@ -68,9 +68,9 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
       [
         ...(["d", "s", "d", "d", "d", "d", "s"] as const).map((column, n) => `(_chdf_0.\`${column}\` = {_chdf_p${n}:Float${column === "d" ? 64 : 32}})`),
         // d can be NULL, and the empty list holds nothing, NULL included (S27).
-        "((_chdf_0.`d` IN {ds:Array(Float64)}) AND ((_chdf_0.`d` IS NOT NULL) OR notEmpty({ds:Array(Float64)})))",
+        "((_chdf_0.`d` IN {ds:Array(Float64)}) AND materialize(notEmpty({ds:Array(Float64)})))",
         "(_chdf_0.`s` IN {ss:Array(Float32)})",
-        "((_chdf_0.`d` IN {none:Array(Float64)}) AND ((_chdf_0.`d` IS NOT NULL) OR notEmpty({none:Array(Float64)})))",
+        "((_chdf_0.`d` IN {none:Array(Float64)}) AND materialize(notEmpty({none:Array(Float64)})))",
       ].join(" AND "),
   );
   assert.ok(!/reinterpret|unhex/.test(q.sql), "no float goes as bytes: the baseline reads float text exactly (decisions/0023)");
@@ -490,7 +490,7 @@ test("golden: a column that holds a presence flag is only moved in its stage, an
   assert.equal(large.agg((r) => ({ n: r["price"]!.nunique() })).sql().sql.split("SELECT ").length - 1, 2);
 });
 
-test("golden: a list bound or empty beside a value that can be NULL writes the value twice, and a column past the bound is read by name there; beside one that cannot, once (S27, decision 0039 point 3, decision 0040)", () => {
+test("golden: a list bound or empty beside a value that can be NULL writes the value once, as beside one that cannot, so a column past the bound is written in place under it as under any other test (S27, decision 0039 point 3, decision 0040)", () => {
   type Large = { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): Large; select(f: (r: Record<string, { isIn(x: unknown): unknown }>) => Record<string, unknown>): { sql(): { sql: string } } };
   const grow = (start: Large, name: string): Large => {
     let large = start;
@@ -501,12 +501,12 @@ test("golden: a list bound or empty beside a value that can be NULL writes the v
   const qty = grow(trades.select("qty") as unknown as Large, "qty");
   const stages = (frame: { sql(): { sql: string } }) => frame.sql().sql.split("SELECT ").length - 1;
   for (const list of [param("l"), []]) {
-    // ((x IN l) AND ((x IS NOT NULL) OR notEmpty(l))): fee twice, past the bound, so the test reads it from the stage before.
-    assert.equal(stages(fee.select((r) => ({ b: r["fee"]!.isIn(list) }))), 2);
-    // (x IN l): qty once, written again in place.
+    // ((x IN l) AND materialize(notEmpty(l))): fee once, written in place.
+    assert.equal(stages(fee.select((r) => ({ b: r["fee"]!.isIn(list) }))), 1);
+    // (x IN l): qty once, written in place.
     assert.equal(stages(qty.select((r) => ({ b: r["qty"]!.isIn(list) }))), 1);
   }
-  assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT \(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND \(\(_chdf_0\.`fee` IS NOT NULL\) OR notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\) AS `b` /);
+  assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT \(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\) AS `b` /);
 });
 
 test("golden: a computed column named after an input column its stage reads stays in the stage only if it reads that column itself; otherwise the verb opens a stage (decision 0039, point 9)", () => {
@@ -561,7 +561,7 @@ test("golden: a null test of what cannot be NULL is over toNullable, of what can
   assert.equal(nullable.select((r) => ({ x: r.arr.isNull() })).sql().sql, "SELECT (_chdf_0.`arr` IS NULL) AS `x` FROM `market`.`n` AS _chdf_0");
   // The empty list: a parameter typed as a bound list beside the argument, sent as the empty list; where the argument can be NULL, also asked whether it is NULL or the list is not empty (S27).
   const empty = nullable.select((r) => ({ v: r.a.isIn([]), w: r.b.isIn([]) })).sql();
-  assert.equal(empty.sql, "SELECT (_chdf_0.`a` IN {_chdf_p0:Array(Int8)}) AS `v`, ((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) AND ((_chdf_0.`b` IS NOT NULL) OR notEmpty({_chdf_p1:Array(Int8)}))) AS `w` FROM `market`.`n` AS _chdf_0");
+  assert.equal(empty.sql, "SELECT (_chdf_0.`a` IN {_chdf_p0:Array(Int8)}) AS `v`, ((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) AND materialize(notEmpty({_chdf_p1:Array(Int8)}))) AS `w` FROM `market`.`n` AS _chdf_0");
   assert.deepEqual(empty.params, [{ name: "_chdf_p0", type: "Array(Int8)", value: [] }, { name: "_chdf_p1", type: "Array(Int8)", value: [] }]);
   assert.deepEqual(wireParams(empty), { _chdf_p0: "[]", _chdf_p1: "[]" });
   // Written or bound, one shape.

@@ -398,7 +398,7 @@ test("S27 [fixture]: isIn is the or of eq over its list: a zero beside a float i
   assert.deepEqual(wireParams(bound as never), { ds: "[0,-0,1,0]", ss: "[-0,0,3]", ks: "[0]" });
   assert.equal(
     / WHERE (.*)$/.exec(bound.sql)?.[1],
-    "(_chdf_0.`d` IN {ds:Array(Float64)}) AND ((_chdf_0.`s` IN {ss:Array(Float32)}) AND ((_chdf_0.`s` IS NOT NULL) OR notEmpty({ss:Array(Float32)}))) AND ((_chdf_0.`k` IN {ks:Array(Int32)}) AND ((_chdf_0.`k` IS NOT NULL) OR notEmpty({ks:Array(Int32)})))",
+    "(_chdf_0.`d` IN {ds:Array(Float64)}) AND ((_chdf_0.`s` IN {ss:Array(Float32)}) AND materialize(notEmpty({ss:Array(Float32)}))) AND ((_chdf_0.`k` IN {ks:Array(Int32)}) AND materialize(notEmpty({ks:Array(Int32)})))",
   );
   // An entry that is not a literal, which only a plan that arrived as data holds, may be either zero: beside a float it is an
   // equality with the argument, joined to the rest by or, each or of two operands; the literals stay in IN with their other zero.
@@ -414,7 +414,7 @@ test("S27 [fixture]: isIn is the or of eq over its list: a zero beside a float i
   assert.match(mixed.filter((row) => row.ai.eq(row.af as never)).sql().sql, /`ai` = _chdf_0\.`af`/);
   // An optional list behind its presence flag is the same criterion, behind the flag.
   const late = floats.filter((row) => row.k.isIn(param.optional("ks"))).sql();
-  assert.equal(/ WHERE (.*)$/.exec(late.sql)?.[1], "({_chdf_set_ks:UInt8} = 0 OR ((_chdf_0.`k` IN {ks:Array(Int32)}) AND ((_chdf_0.`k` IS NOT NULL) OR notEmpty({ks:Array(Int32)}))))");
+  assert.equal(/ WHERE (.*)$/.exec(late.sql)?.[1], "({_chdf_set_ks:UInt8} = 0 OR ((_chdf_0.`k` IN {ks:Array(Int32)}) AND materialize(notEmpty({ks:Array(Int32)}))))");
 });
 
 test("the builders and pass 1 agree: a case both can say gives one code, and one message where pass 1 is what refuses the chain", () => {

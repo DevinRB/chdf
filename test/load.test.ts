@@ -456,6 +456,108 @@ test("L13 [fixture]: sql() takes time linear in the nodes of a constant-width ch
   linear("sql()", 16, () => small.sql(), () => large.sql());
 });
 
+/**
+ * Every operator the guide lists on a row expression (spec/data/types.json), and how it is nested inside itself, or alternated
+ * with another operator so that its result comes back to a type it takes. A lowering that writes an operand twice doubles the
+ * text at every level of such nesting, which no bound on a computed column sees: it counts columns, not the depth of one
+ * expression. A recipe that is refused today (E-CAPABILITY) is measured by itself the day it compiles.
+ */
+type Nest = { readonly from: string; readonly nest: (e: any, r: any, level: number) => any };
+const NESTED: Readonly<Record<string, readonly Nest[]>> = {
+  abs: [{ from: "f", nest: (e) => e.abs() }],
+  neg: [{ from: "f", nest: (e) => e.neg() }],
+  add: [{ from: "f", nest: (e, r) => e.add(r.f) }, { from: "d", nest: (e, r) => e.add(r.d) }],
+  sub: [{ from: "f", nest: (e, r) => e.sub(r.f) }, { from: "d", nest: (e, r) => e.sub(r.d) }],
+  mul: [{ from: "f", nest: (e, r) => e.mul(r.f) }, { from: "d", nest: (e, r) => e.mul(r.d) }],
+  div: [{ from: "f", nest: (e, r) => e.div(r.f) }, { from: "d", nest: (e, r) => e.div(r.d) }],
+  mod: [{ from: "f", nest: (e, r) => e.mod(r.f) }, { from: "n", nest: (e, r) => e.mod(r.i) }],
+  floordiv: [{ from: "f", nest: (e, r) => e.floordiv(r.f) }, { from: "n", nest: (e, r) => e.floordiv(r.i) }],
+  pow: [{ from: "f", nest: (e, r) => e.pow(r.f) }],
+  // A type has a widest size: each widen is cast back, so the depth is not bounded by the sizes.
+  widen: [{ from: "i", nest: (e) => e.widen().cast(t.Int32) }],
+  cast: [{ from: "i", nest: (e) => e.cast(t.Int64).cast(t.Int32) }],
+  as: [{ from: "f", nest: (e) => e.as(t.Float64) }],
+  and: [{ from: "nb", nest: (e, r) => e.and(r.b) }],
+  or: [{ from: "nb", nest: (e, r) => e.or(r.b) }],
+  not: [{ from: "nb", nest: (e) => e.not() }],
+  eq: [{ from: "nb", nest: (e, r) => e.eq(r.b) }],
+  ne: [{ from: "nb", nest: (e, r) => e.ne(r.b) }],
+  isIn: [
+    { from: "nb", nest: (e) => e.isIn([]) },
+    { from: "nb", nest: (e, _, level) => e.isIn(param(`l${level}`)) },
+    { from: "nb", nest: (e) => e.isIn([true]) },
+    { from: "b", nest: (e) => e.isIn([]) },
+  ],
+  isNull: [{ from: "nb", nest: (e) => e.isNull() }, { from: "nb", nest: (e) => e.isNull().isIn([]) }],
+  notNull: [{ from: "nb", nest: (e) => e.notNull() }],
+  fillNull: [{ from: "nf", nest: (e, r) => e.fillNull(r.nf) }, { from: "nf", nest: (e) => e.fillNull(0).nanToNull() }],
+  nanToNull: [{ from: "nf", nest: (e) => e.nanToNull().fillNull(0) }],
+  // A test of a number is a Bool, which a cast brings back to a number.
+  isNaN: [{ from: "f", nest: (e) => e.isNaN().cast(t.Float64) }],
+  ge: [{ from: "f", nest: (e, r) => e.ge(r.f).cast(t.Float64) }],
+  gt: [{ from: "f", nest: (e, r) => e.gt(r.f).cast(t.Float64) }],
+  le: [{ from: "f", nest: (e, r) => e.le(r.f).cast(t.Float64) }],
+  lt: [{ from: "f", nest: (e, r) => e.lt(r.f).cast(t.Float64) }],
+  between: [{ from: "f", nest: (e) => e.between(0, 1).cast(t.Float64) }],
+  plus: [{ from: "day", nest: (e) => e.plus("1d") }, { from: "at", nest: (e) => e.plus("1h") }],
+  minus: [{ from: "day", nest: (e) => e.minus("1d") }, { from: "at", nest: (e) => e.minus("1h") }],
+  dt: [{ from: "at", nest: (e) => e.dt.floor("1h") }],
+  str: [{ from: "s", nest: (e) => e.str.lower() }, { from: "s", nest: (e) => e.str.slice(1, 3) }],
+  bytes: [{ from: "s", nest: (e) => e.bytes.slice(1, 3) }],
+  arr: [{ from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) }, { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) }],
+  // Windows over windows.
+  shift: [{ from: "f", nest: (e) => e.shift(1) }],
+  diff: [{ from: "f", nest: (e) => e.diff(1) }],
+  pctChange: [{ from: "f", nest: (e) => e.pctChange(1) }],
+};
+/** Operators that cannot take their own result, or reach it through another operator that compiles or is specified, and why. */
+const NOT_NESTED: Readonly<Record<string, string>> = {
+  inRange: "a Bool, which no operator turns back into a date or a time",
+  is: "a Bool, which no operator turns back into an Enum",
+  values: "the labels of an Enum, constants that take no argument",
+  at: "a map's value, and a value of a map is no map: `map.at(k).at(k)` needs a map of maps, which no operator builds",
+  keys: "an array of a map's keys, and an array has no keys",
+  ...Object.fromEntries(["corr", "count", "cov", "ewm", "first", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
+};
+
+test("L13 [fixture]: an operator nested inside itself grows the SQL linearly in the depth, for every operator the guide lists on a row expression", async () => {
+  const listed = new Set(Object.values((await import("../spec/data/types.json", { with: { type: "json" } })).default.operators.row).flat() as string[]);
+  // Complete against the guide, and nothing here the guide no longer lists.
+  for (const name of listed) assert.ok(name in NESTED || name in NOT_NESTED, `the guide lists ${name}() on a row expression: say how to nest it (NESTED) or why it cannot be (NOT_NESTED)`);
+  for (const name of [...Object.keys(NESTED), ...Object.keys(NOT_NESTED)]) assert.ok(listed.has(name), `${name} is not an operator the guide lists`);
+  const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) });
+  const DEPTHS = [4, 8, 16] as const;
+  const grown: string[] = [];
+  const refused: string[] = [];
+  const faster: string[] = [];
+  for (const [name, recipes] of Object.entries(NESTED)) {
+    recipes.forEach((recipe, which) => {
+      const what = `${name}() #${which + 1}`;
+      let length: number[];
+      try {
+        length = DEPTHS.map((depth) => table.select((r: any) => {
+          let e = r[recipe.from];
+          for (let level = 0; level < depth; level++) e = recipe.nest(e, r, level);
+          return { z: e };
+        }).sql().sql.length);
+      } catch (error) {
+        assert.ok(error instanceof ChdfError && error.code === "E-CAPABILITY", `${what}: ${String(error)}`);
+        refused.push(what);
+        return;
+      }
+      // Linear: levels 8 to 16 add per level what levels 4 to 8 did. The bound allows half as much again and 4 characters, for a
+      // parameter's name that grows a digit; a text that writes its argument twice adds per level all it has, which at those
+      // depths is a hundred times as much and more.
+      const [early, late] = [(length[1]! - length[0]!) / 4, (length[2]! - length[1]!) / 8];
+      grown.push(`${what} ${late.toFixed(0)}/level`);
+      if (late > 1.5 * early + 4) faster.push(`${what} grows ${early.toFixed(0)} characters per level from depth 4 to 8 and ${late.toFixed(0)} from 8 to 16: lengths ${length.join(", ")}`);
+    });
+  }
+  assert.deepEqual(faster, [], "every nested operator grows the SQL linearly");
+  // Not vacuous: the list tests behind the guard of S27, which once doubled (decision 0040), are measured.
+  assert.ok(grown.some((g) => g.startsWith("isIn() #1 ")) && grown.some((g) => g.startsWith("isIn() #2 ")), `nested: ${grown.join("; ")}; refused today: ${refused.join(", ")}`);
+});
+
 test("§10 source map [fixture]: reading map takes time linear in the SQL, an entry's path is made when it is read, and what it made travels with the entry", () => {
   // Every path of a chain together is quadratic in its depth: a path is made only where an entry's path is read (decision 0039).
   const chain = (n: number): typeof trades => {

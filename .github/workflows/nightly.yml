@@ -46,6 +46,7 @@ jobs:
           - sql_compatible_division_for_integers=0
           - sql_compatible_division_for_integers=1
           - enable_analyzer=0
+          - min_count_to_compile_expression=0
     services:
       clickhouse:
         image: ${{ matrix.server.image }}
