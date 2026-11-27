@@ -452,6 +452,32 @@ test("S4 [fixture]: a reduction of every row whose only measure is a null test o
   }
 });
 
+test("S27 [fixture]: a group key that is isIn of a list beside a value that can be NULL, bound empty, written empty or holding a value, beside a measure that reads the value, is right whatever the analyzer (seed 3550, decision 0040)", () => {
+  // Rows (NULL, 1), (2, 2), (3, 3) of (n, c), and an empty twin. No value is in the empty list, NULL included: one group, 0, whose
+  // sum of n is 2 + 3. In [2]: NULL is NULL's own group (the sum of no value is 0), 2 is in it, 3 is not.
+  db.exec("CREATE TABLE market.guarded (n Nullable(Int8), c Int8) ENGINE = Memory");
+  db.exec("INSERT INTO market.guarded VALUES (NULL, 1), (2, 2), (3, 3)");
+  db.exec("CREATE TABLE market.guarded_none AS market.guarded");
+  const of = (name: string) => tableRef("market", name, { n: t.Nullable(t.Int8), c: t.Int8 });
+  const byKey = (rows: readonly Record<string, unknown>[]) => [...rows].sort((a, b) => String(a["b"]).localeCompare(String(b["b"])));
+  for (const [name, due] of [["guarded", true], ["guarded_none", false]] as const) {
+    const table = of(name);
+    const written = table.assign((r) => ({ b: r.n.isIn([]) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
+    const bound = table.assign((r) => ({ b: r.n.isIn(param("l")) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
+    // The guard as the printer writes it: no operand that decides it alone, so nothing folds (decision 0040).
+    assert.match(written.sql().sql, /GROUP BY \(\(_chdf_0\.`n` IN \{_chdf_p0:Array\(Int8\)\}\) AND \(\(_chdf_0\.`n` IS NOT NULL\) OR notEmpty\(\{_chdf_p0:Array\(Int8\)\}\)\)\)$/);
+    for (const enable_analyzer of both) {
+      // transform_null_in would make NULL IN [2] false, where S27 says NULL (#145): held at the server's default here, by name.
+      const settings = { enable_analyzer, transform_null_in: 0 };
+      const empty = due ? [{ b: "0", s: "5", k: "3" }] : [];
+      assert.deepEqual(db.run(written, settings), empty, `${name}: the written empty list, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(bound.bind({ l: [] }), settings), empty, `${name}: a list bound empty, analyzer ${enable_analyzer}`);
+      const holding = due ? [{ b: "0", s: "3", k: "1" }, { b: "1", s: "2", k: "1" }, { b: null, s: "0", k: "1" }] : [];
+      assert.deepEqual(byKey(db.run(bound.bind({ l: [2] }), settings)), byKey(holding), `${name}: a list bound to [2], analyzer ${enable_analyzer}`);
+    }
+  }
+});
+
 test("§10 lowering [fixture]: a filter that tests what cannot be NULL, or an empty list, still names the column it tests: on a table with a column named 0 that the frame does not declare, a count under it is 0, whatever the analyzer (decision 0040)", () => {
   // Rows (1, 1, x), (2, 2, y), (0, 3, z) of (`0`, b, s): b is never NULL and no b is in the empty list, so no row passes either filter.
   db.exec("CREATE TABLE market.undeclared_zero (`0` UInt8, b UInt8, s String) ENGINE = Memory");
@@ -945,7 +971,7 @@ test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written
   };
   const kept = (list: number[], enable_analyzer: 0 | 1) => db.run(nulls.filter((r) => r.v.isIn(param("l")).not()).bind({ l: list }).select("k"), { enable_analyzer }).map((row) => row["k"]).sort();
   for (const enable_analyzer of both) {
-    // Empty, written or bound, the list is a parameter sent empty, behind notEmpty beside a value that can be NULL: 0, never NULL (decision 0040).
+    // Empty, written or bound, the list is a parameter sent empty, guarded beside a value that can be NULL: 0, never NULL (decision 0040).
     assert.deepEqual(shown([], enable_analyzer), ["0 0", "0 0", "0 0"]);
     assert.deepEqual(shown([1], enable_analyzer), ["NULL NULL", "1 1", "0 0"]);
     assert.deepEqual(kept([], enable_analyzer), ["1", "2", "3"]);
