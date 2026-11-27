@@ -1,0 +1,368 @@
+{
+ "asked": "2026-11-27T06:53:32Z",
+ "statementsToEachService": 3,
+ "play": {
+  "version": "26.12.1.396",
+  "databases": 4,
+  "statements": {
+   "databases": {
+    "rows": 4,
+    "ms": 305
+   },
+   "tables": {
+    "rows": 84,
+    "bytes": 63898,
+    "ms": 55
+   },
+   "columns": {
+    "rows": 1458,
+    "bytes": 94538,
+    "ms": 46
+   }
+  },
+  "snapshotOf": "every table and every dictionary",
+  "tables": 84,
+  "columns": 1458,
+  "dictionariesInSnapshot": 0,
+  "tablesLeftOutForHavingNoColumn": [],
+  "jsonBytes": 353734,
+  "catalog": "loaded whole in 23 ms",
+  "dictionariesListed": 0,
+  "dictionariesByOutcome": {},
+  "dictionariesByLayout": {},
+  "dictionaries": []
+ },
+ "cloud": {
+  "version": "26.11.1.1102",
+  "databases": 42,
+  "statements": {
+   "databases": {
+    "rows": 42,
+    "ms": 360
+   },
+   "tables": {
+    "rows": 343,
+    "bytes": 254265,
+    "ms": 89
+   },
+   "columns": {
+    "rows": 4151,
+    "bytes": 289001,
+    "ms": 65
+   }
+  },
+  "snapshotOf": "every table and every dictionary",
+  "tables": 323,
+  "columns": 4093,
+  "dictionariesInSnapshot": 19,
+  "tablesLeftOutForHavingNoColumn": [
+   "stackoverflow.search_stackoverflow (View)"
+  ],
+  "jsonBytes": 1063835,
+  "catalog": "loaded whole in 37 ms",
+  "dictionariesListed": 19,
+  "dictionariesByOutcome": {
+   "read": 19
+  },
+  "dictionariesByLayout": {
+   "COMPLEX_KEY_HASHED": 10,
+   "COMPLEX_KEY_HASHED_ARRAY": 3,
+   "FLAT": 1,
+   "HASHED": 1,
+   "POLYGON": 1,
+   "REGEXP_TREE": 3
+  },
+  "dictionaries": [
+   {
+    "name": "bluesky.displayName_per_user_dict",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "did String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "bluesky.handle_per_user_dict",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "did String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "country.country_iso_codes",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "code String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "country.country_polygons",
+    "layout": "POLYGON",
+    "outcome": "read",
+    "keys": [
+     "coordinates MultiPolygon"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "github.repo_name_to_id_dict",
+    "layout": "HASHED",
+    "outcome": "read",
+    "keys": [
+     "repo_name UInt64"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "UInt32": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "logs.regexp_browser_dict",
+    "layout": "REGEXP_TREE",
+    "outcome": "read",
+    "keys": [
+     "regexp String"
+    ],
+    "attributes": 3,
+    "attributeTypes": {
+     "String": 3
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "logs.regexp_device_dict",
+    "layout": "REGEXP_TREE",
+    "outcome": "read",
+    "keys": [
+     "regexp String"
+    ],
+    "attributes": 3,
+    "attributeTypes": {
+     "String": 3
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "logs.regexp_os_dict",
+    "layout": "REGEXP_TREE",
+    "outcome": "read",
+    "keys": [
+     "regexp String"
+    ],
+    "attributes": 5,
+    "attributeTypes": {
+     "String": 5
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "mta.station_names",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "ca String",
+     "unit String",
+     "scp String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "noaa.resorts_dict",
+    "layout": "COMPLEX_KEY_HASHED_ARRAY",
+    "outcome": "read",
+    "keys": [
+     "resort_name String"
+    ],
+    "attributes": 3,
+    "attributeTypes": {
+     "Nullable(Float64)": 2,
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "noaa.states",
+    "layout": "COMPLEX_KEY_HASHED_ARRAY",
+    "outcome": "read",
+    "keys": [
+     "name String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "noaa.stations_dict",
+    "layout": "COMPLEX_KEY_HASHED_ARRAY",
+    "outcome": "read",
+    "keys": [
+     "station_id String"
+    ],
+    "attributes": 6,
+    "attributeTypes": {
+     "Float32": 1,
+     "Float64": 2,
+     "String": 3
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "pypi.countries_code_dict",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "name String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "pypi.countries_dict",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "code String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "pypi.last_updated_dict",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "name String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "DateTime64(3)": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "pypi.project_to_repo_name_dict",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "project String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "rubygems.gem_to_repo_name_dict",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "gem String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "rubygems.id_to_name",
+    "layout": "FLAT",
+    "outcome": "read",
+    "keys": [
+     "id UInt64"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "String": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   },
+   {
+    "name": "rubygems.name_to_id",
+    "layout": "COMPLEX_KEY_HASHED",
+    "outcome": "read",
+    "keys": [
+     "name String"
+    ],
+    "attributes": 1,
+    "attributeTypes": {
+     "UInt64": 1
+    },
+    "columnsOfSystemColumnsTheReadingLacks": [],
+    "columnsOfTheReadingSystemColumnsLacks": [],
+    "typesThatDiffer": []
+   }
+  ]
+ }
+}
