@@ -3,13 +3,14 @@
 // The guide (spec §3.2, §14): the whole DSL in one reading, for a person or a
 // model. Every line below a heading is rendered from a file under spec/data/,
 // so the guide cannot say what the data does not: verbs.json, types.json,
-// rules.json and errors.json. Nothing about the DSL is written here.
+// functions.json, rules.json and errors.json. Nothing about the DSL is written here.
 //
 // The data travels with this entry point and not with `chdf`: nothing the core
 // entry point imports may import this file, and this file imports no code.
 
 import type * as C from "../spec/contracts.ts";
 import errors from "../spec/data/errors.json" with { type: "json" };
+import functions from "../spec/data/functions.json" with { type: "json" };
 import rules from "../spec/data/rules.json" with { type: "json" };
 import types from "../spec/data/types.json" with { type: "json" };
 import verbs from "../spec/data/verbs.json" with { type: "json" };
@@ -31,6 +32,19 @@ function operators(table: Readonly<Record<string, readonly string[]>>): string[]
 
 const sentence = (text: string): string => (/[.?!]$/.test(text) ? text : `${text}.`);
 
+type Param = { readonly name: string; readonly type: string; readonly optional?: boolean };
+const param = (p: Param): string => `${p.name}${p.optional ? "?" : ""}: ${p.type}`;
+
+/** One line a built-in, as it is called: a length is passed by itself, and the other options in a record. */
+const builtins = (): string[] =>
+  Object.entries(functions.functions).map(([name, row]) => {
+    const options = row.options as readonly Param[];
+    const record = options.filter((p) => !p.type.endsWith("DurationInput")).map(param);
+    const given = [...(row.args as readonly Param[]), ...options.filter((p) => p.type.endsWith("DurationInput"))].map(param);
+    if (record.length) given.push(`{ ${record.join(", ")} }`);
+    return `${name}(${given.join(", ")}) on ${row.receivers.join(" ")}: ${row.result}${row.nullable === "always" ? ", or NULL" : ""}`;
+  });
+
 function render(): string {
   const codes = Object.entries(errors.codes);
   return [
@@ -51,6 +65,10 @@ function render(): string {
     ...operators(types.operators.row),
     "On a reduction:",
     ...operators(types.operators.agg),
+    "",
+    "## Built-ins",
+    "name(arguments) on receivers: result. A plan names each by this name, in a builtin node (§5.1).",
+    ...builtins(),
     "",
     "## Laws",
     ...rules.laws.map((law) => `${law.id}. For all ${law.forAll}: ${sentence(law.holds)}`),

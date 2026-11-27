@@ -2,11 +2,11 @@
 // lives at ("row" or "agg") and what is known of its type. Its public type is
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
-import type { FixedDuration } from "../spec/contracts.ts";
+import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { ident, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
-import { canonical, fixedDuration, type Canonical } from "./value.ts";
+import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
+import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
 
@@ -18,12 +18,29 @@ export type Grain = "row" | "agg";
 // directions for the node kinds as well.
 
 export const UNARY = ["NOT", "IS_NULL", "NEG", "ABS", "IS_NAN", "NAN_TO_NULL"] as const;
-export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "POW", "EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
+export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "MOD_OR_NULL", "POW", "EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
 /** Each kernel: how many arguments it takes, then the options it may carry. `!` marks an option it always carries. */
 export const KERNELS = {
   count: "1", sum: "1 minCount", mean: "1", min: "1", max: "1", nunique: "1 approx", quantile: "1 p! approx",
   std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", ewm: "1 halflife! orderBy",
 } as const;
+
+/**
+ * Each built-in (contracts: `Builtin`, spec §5.1): how many entries of `args` it holds, the receiver first, as
+ * `n` or `least-most`; then the options it may carry, `!` marking one it always carries. `arr.map` and
+ * `arr.filter` hold a lambda of one variable as their second, and no other built-in holds a lambda.
+ */
+export const BUILTINS = {
+  "str.len": "1", "str.lower": "1", "str.upper": "1", "str.slice": "2-3", "str.contains": "2", "str.startsWith": "2", "str.endsWith": "2", "str.like": "2",
+  "bytes.len": "1", "bytes.slice": "2-3",
+  "dt.floor": "1 every! tz", "dt.year": "1 tz", "dt.month": "1 tz", "dt.day": "1 tz", "dt.hour": "1 tz", "dt.minute": "1", "dt.second": "1",
+  "arr.len": "1", "arr.at": "2", "arr.contains": "2", "arr.map": "2", "arr.filter": "2",
+  keys: "1", plus: "1 length!", minus: "1 length!",
+} as const;
+/** The built-ins that take a function of the element. */
+export const LAMBDAS: readonly string[] = ["arr.map", "arr.filter"];
+/** The name of the variable a lambda binds at `level`: how many lambda variables are already in scope there (spec §3.1 rule 5). */
+export const variable = (level: number): string => `v${level}`;
 
 // The closed sets of words a plan may hold. A builder chooses from one, and `loadPlan` reads against the same one.
 export const DIRS = ["asc", "desc"] as const;
@@ -42,6 +59,7 @@ export const FLAGS = [true, false] as const;
 export type UnaryOp = (typeof UNARY)[number];
 export type BinOp = (typeof BINARY)[number];
 export type Kernel = keyof typeof KERNELS;
+export type Builtin = keyof typeof BUILTINS;
 export type Support = "joint" | "perLeaf";
 
 export interface SortKey {
@@ -49,6 +67,12 @@ export interface SortKey {
   readonly dir: "asc" | "desc";
   /** Always explicit (S2). */
   readonly nulls: "first" | "last";
+}
+
+export interface BuiltinOptions {
+  readonly every?: Duration;
+  readonly tz?: string;
+  readonly length?: Duration;
 }
 
 export interface Options {
@@ -60,8 +84,17 @@ export interface Options {
   readonly orderBy?: readonly SortKey[];
 }
 
-/** `cum` and `over`. `roll` is specified and not built: see `LATER` below. */
+/** `roll`, `cum` and `over`. */
 export type Scope =
+  | {
+      readonly kind: "roll";
+      readonly by: readonly Node[];
+      readonly frame:
+        | { readonly kind: "time"; readonly on: Node; readonly length: FixedDuration; readonly closed: "right" | "both" }
+        | { readonly kind: "rows"; readonly orderBy: readonly SortKey[]; readonly n: number };
+      readonly minPeriods: number;
+      readonly support: Support;
+    }
   | { readonly kind: "cum"; readonly by: readonly Node[]; readonly orderBy: readonly SortKey[]; readonly support: Support }
   | { readonly kind: "over"; readonly by: readonly Node[]; readonly support: Support };
 
@@ -78,6 +111,9 @@ export type Node =
   | { readonly kind: "case"; readonly branches: readonly (readonly [when: Node, then: Node])[]; readonly otherwise: Node | null }
   | { readonly kind: "in"; readonly arg: Node; readonly values: readonly Node[] }
   | { readonly kind: "at"; readonly base: Node; readonly key: Node }
+  | { readonly kind: "builtin"; readonly name: Builtin; readonly args: readonly Node[]; readonly options: BuiltinOptions }
+  | { readonly kind: "lambda"; readonly params: readonly string[]; readonly body: Node }
+  | { readonly kind: "var"; readonly name: string }
   | { readonly kind: "agg"; readonly kernel: Kernel; readonly args: readonly Node[]; readonly options: Options; readonly where: Node | null; readonly distinct: boolean }
   | { readonly kind: "window"; readonly body: Node; readonly scope: Scope }
   | { readonly kind: "shift"; readonly arg: Node; readonly n: number; readonly by: readonly Node[]; readonly orderBy: readonly SortKey[] };
@@ -222,6 +258,63 @@ export function sumType(a: RType): RType {
   return a.kind === "decimal" ? t.Decimal((a.bits ?? 38) > 38 ? 76 : 38, a.scale ?? 0).rt : FLOAT;
 }
 
+/** A step of this length or more is a calendar step, and needs a time zone (S15). */
+const DAY = 86_400_000_000_000n;
+
+/** The zone a time type names, or undefined. */
+export const zoneOf = (rt: RType): string | undefined => /'([^']*)'\)$/.exec(rt.text)?.[1];
+
+/** An array of `item`: `Array(T)`, or `Array(Nullable(T))`. Of unknown type when its item is. */
+const arrayOf = (item: RType): RType =>
+  freeze({ kind: "array", nullable: false, text: item.kind === "any" ? "" : `Array(${item.nullable ? `Nullable(${item.text})` : item.text})`, item });
+
+/** The start and the length of a slice: positions count from 1, and a length is 0 or more (spec §5.1). Each is an `Int64` literal. */
+function slice(start: unknown, length: unknown): Node[] {
+  const at = lit(start, t.Int64.rt);
+  if (BigInt(canonicalOf(at)) < 1n) fail("E-TYPE", `A slice starts at 1 or later: positions count from 1, as arr.at does, not ${String(start)}.`);
+  if (length === undefined) return [at];
+  const n = lit(length, t.Int64.rt);
+  if (BigInt(canonicalOf(n)) < 0n) fail("E-TYPE", `A slice is 0 or more long, not ${String(length)}.`);
+  return [at, n];
+}
+const canonicalOf = (node: Node): string => (node as { value: string }).value;
+
+/** The variable of each lambda being built, by level. Pushed and popped within one call of `arr.map` or `arr.filter`. */
+const ACTIVE: Node[] = [];
+
+/**
+ * Where a lambda or a variable stands where it cannot, in `root`, with `level` lambda variables in scope: undefined when
+ * nowhere. A lambda stands only as the function of `arr.map` or `arr.filter`, binds the variables named by its level
+ * (spec §3.1 rule 5), and a variable is one in scope. `bound` is asked of each variable bound outside `root`. A loop
+ * over an explicit stack, so a deep plan costs no stack. `loadPlan` asks it of a whole plan.
+ */
+export function misplaced(root: unknown, level = 0, bound?: (node: Node, index: number) => boolean): string | undefined {
+  const todo: unknown[] = [root, level, false];
+  while (todo.length) {
+    const fn = todo.pop() as boolean;
+    const at = todo.pop() as number;
+    const value = todo.pop() as Record<string, unknown> | null;
+    if (value === null || typeof value !== "object") continue;
+    if (value["kind"] === "lambda") {
+      const params = value["params"] as readonly string[];
+      if (!fn) return "a lambda outside arr.map and arr.filter";
+      if (params.some((param, i) => param !== variable(at + i))) return `a lambda whose variables are not named by their level, from ${variable(at)}`;
+      todo.push(value["body"], at + params.length, false);
+      continue;
+    }
+    if (value["kind"] === "var") {
+      const index = /^v(0|[1-9]\d{0,8})$/.exec(value["name"] as string)?.[1];
+      if (index === undefined || Number(index) >= at || (bound && Number(index) < level && !bound(value as Node, Number(index)))) return "a variable outside the lambda that binds it";
+      continue;
+    }
+    // The function of `arr.map` and `arr.filter` is the second of its `args`, and the one place a lambda stands.
+    const takes = value["kind"] === "builtin" && LAMBDAS.includes(value["name"] as string);
+    const entries = takes ? (value["args"] as unknown[]) : Array.isArray(value) ? value : Object.values(value);
+    for (let i = entries.length; i-- > 0; ) todo.push(entries[i], at, takes && i === 1);
+  }
+  return undefined;
+}
+
 export class Ex {
   readonly node: Node;
   readonly grain: Grain;
@@ -327,11 +420,13 @@ export class Ex {
     const rhs = typeof exponent === "number" ? new Ex(lit(exponent, FLOAT), this.grain, FLOAT, false) : this.#operand(exponent);
     return this.#derive(freeze({ kind: "bin", op: "POW", lhs: this.node, rhs: rhs.node }), powerType(this.rt, rhs.rt));
   }
-  /** NULL on a zero divisor (S14). The dividend's type, as the contracts say (`FloorQuotient`). */
-  floordiv(other: unknown): Ex {
-    const rhs = this.#operand(other);
-    return this.#derive(freeze({ kind: "bin", op: "INT_DIV_OR_NULL", lhs: this.node, rhs: rhs.node }), numbers("floordiv", this.rt, rhs.rt) ? nullable(this.rt) : ANY);
-  }
+  /**
+   * The largest whole number not above the quotient. NULL on a zero divisor, and where the quotient leaves the type
+   * (S14). The dividend's type, and an integer takes a divisor of its own type (decisions/0037).
+   */
+  floordiv(other: unknown): Ex { return this.#division("INT_DIV_OR_NULL", "floordiv", other); }
+  /** What `floordiv` leaves: `a − b · floordiv(a, b)`, with the sign of the divisor. The dividend's type (S14). */
+  mod(other: unknown): Ex { return this.#division("MOD_OR_NULL", "mod", other); }
   neg(): Ex { return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt)); }
   abs(): Ex { return this.#derive(freeze({ kind: "unary", op: "ABS", arg: this.node }), absoluteType(this.rt)); }
   /** The next wider type, for arithmetic that could wrap (S14). A conversion, so it needs to know the type (§6.2). */
@@ -351,6 +446,94 @@ export class Ex {
     if (!keyType || !item) return fail("E-TYPE", `at needs a Map, not ${name(this.rt)}.`);
     return this.#derive(freeze({ kind: "at", base: this.node, key: lit(key, keyType) }), nullable(item));
   }
+
+  // ---- built-ins: one node each, named by chdf's name (spec §5.1) --------------
+  /** UTF-8 aware (S19): by character. */
+  get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
+    const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, lit(value, t.String.rt));
+    return freeze({
+      len: () => of("str.len", UINT64),
+      lower: () => of("str.lower", t.String.rt),
+      upper: () => of("str.upper", t.String.rt),
+      slice: (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice(start, length)),
+      contains: (needle: unknown) => text("str.contains", needle),
+      startsWith: (prefix: unknown) => text("str.startsWith", prefix),
+      endsWith: (suffix: unknown) => text("str.endsWith", suffix),
+      like: (pattern: unknown) => text("str.like", pattern),
+    });
+  }
+
+  /** Byte-wise. A slice can cut a character. */
+  get bytes(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    return freeze({
+      len: () => this.#builtin("bytes.len", "string", "a string", UINT64),
+      slice: (start: unknown, length?: unknown) => this.#builtin("bytes.slice", "string", "a string", t.String.rt, slice(start, length)),
+    });
+  }
+
+  /**
+   * The parts of a time, read in a zone, and the start of its bucket (S15). On a `Date`, `year`, `month` and `day`
+   * read the calendar date and take no zone; a date has no time of day; and `floor` waits for the instant a date
+   * begins at, as `resample` on a `Date` does.
+   */
+  get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    const part = (name: Builtin, rt: RType, zoned: boolean) => (options?: { tz?: unknown }): Ex => {
+      const tz = options?.tz;
+      if (this.rt.kind === "date") {
+        if (!zoned || name === "dt.hour") fail("E-TYPE", `${name} of a Date: a date has no time of day.`);
+        if (tz !== undefined) fail("E-TYPE", `${name} of a Date reads the calendar date, and takes no time zone.`);
+      } else if (zoned && tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
+        fail("E-TYPE", `${name} needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+      }
+      return this.#builtin(name, "time", "a date or a time", rt, [], zoned && tz !== undefined ? { tz: tzName(tz) } : {});
+    };
+    return freeze({
+      floor: (every: unknown, options?: { tz?: unknown }): Ex => {
+        if (this.rt.kind === "date") notYet("dt.floor() on a Date");
+        const step = duration(every);
+        const tz = options?.tz;
+        if (tz === undefined && this.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && zoneOf(this.rt) === undefined) {
+          fail("E-TYPE", `A step of a day or more needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+        }
+        return this.#builtin("dt.floor", "time", "a time", nullable(this.rt, this.rt.nullable), [], { every: step, ...(tz === undefined ? {} : { tz: tzName(tz) }) });
+      },
+      year: part("dt.year", t.UInt16.rt, true),
+      month: part("dt.month", t.UInt8.rt, true),
+      day: part("dt.day", t.UInt8.rt, true),
+      hour: part("dt.hour", t.UInt8.rt, true),
+      minute: part("dt.minute", t.UInt8.rt, false),
+      second: part("dt.second", t.UInt8.rt, false),
+    });
+  }
+
+  /** The array functions. A position counts from 1, and from the end below 0. */
+  get arr(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    const item = this.rt.item ?? ANY;
+    return freeze({
+      len: () => this.#builtin("arr.len", "array", "an array", UINT64),
+      at: (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [lit(index, t.Int64.rt)]),
+      contains: (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [lit(value, item)]),
+      map: (fn: unknown) => {
+        const { lambda, body } = this.#lambda("arr.map", fn);
+        return this.#builtin("arr.map", "array", "an array", arrayOf(body.rt), [lambda]);
+      },
+      filter: (fn: unknown) => {
+        const { lambda, body } = this.#lambda("arr.filter", fn);
+        if (!isBool(body.rt)) fail("E-TYPE", `arr.filter takes a function that returns a boolean, not ${name(body.rt)}.`);
+        return this.#builtin("arr.filter", "array", "an array", this.rt, [lambda]);
+      },
+    });
+  }
+
+  /** The keys of a map, in its order. */
+  keys(): Ex {
+    return this.#builtin("keys", "map", "a Map", arrayOf(nullable(this.rt.key ?? ANY, false)));
+  }
+
+  /** A time moved by a length: a fixed length, or a calendar length counted in the column's zone (S15). */
+  plus(length: unknown): Ex { return this.#moved("plus", length); }
+  minus(length: unknown): Ex { return this.#moved("minus", length); }
 
   // ---- reductions: offered on row expressions --------------------------------
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
@@ -375,6 +558,17 @@ export class Ex {
   }
   /** This row less the one `n` rows earlier. */
   diff(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex { return this.sub(this.shift(n, options)); }
+  /**
+   * `(x − prev) / prev`, where `prev` is the value `n` rows earlier, as a `Float64`. The difference is exact where
+   * `x − prev` is, so the quotient rounds once. A decimal quotient would be a decimal (S13), so for a decimal each
+   * side of the division is a `Float64` first.
+   */
+  pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
+    if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange needs a number, not ${name(this.rt)}.`);
+    const prev = this.shift(n, options);
+    const change = this.sub(prev);
+    return this.rt.kind === "decimal" ? change.cast(t.Float64).div(prev.cast(t.Float64)) : change.div(prev);
+  }
   /** NULL for no rows (S4). */
   mean(): Ex {
     if (this.rt.kind === "decimal") notYet("mean of a Decimal (S13)");
@@ -421,6 +615,21 @@ export class Ex {
   }
 
   // ---- scopes: a reduction, or a composite of them, becomes a row expression (S21) ----
+  /**
+   * A sliding window, over elapsed time on one column or over a count of rows. `minPeriods` is 0 unless given, and
+   * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
+   */
+  roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }): Ex {
+    const timed = options?.window !== undefined;
+    if (timed === (options?.rows !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
+    // A time window's default column is the event-time role, which only roles can give (spec §8.4).
+    if (timed && options.on === undefined) notYet("roll() over time without on");
+    const frame = timed
+      ? freeze({ kind: "time" as const, on: ref(options.on), length: fixedDuration(options.window), closed: choice<"right" | "both">(options.closed ?? "right", "closed", "right", "both") })
+      : freeze({ kind: "rows" as const, orderBy: order(options.orderBy), n: natural(options.rows, "A window of rows", 1) });
+    const scope = { kind: "roll" as const, by: keys(options.by), frame, minPeriods: natural(options.minPeriods ?? 0, "minPeriods"), support: support(options) };
+    return this.#scope(scope, nullable(this.rt));
+  }
   cum(options?: { by?: unknown; orderBy?: unknown; support?: unknown }): Ex {
     return this.#scope({ kind: "cum", by: keys(options?.by), orderBy: order(options?.orderBy), support: support(options) });
   }
@@ -496,9 +705,61 @@ export class Ex {
     return freeze({ kind: "unary", op, arg: this.node });
   }
 
-  #scope(scope: Scope): Ex {
+  #scope(scope: Scope, rt: RType = this.rt): Ex {
     if (this.grain !== "agg") fail("E-COMBO", `${scope.kind} applies to a reduction: there is nothing here to give a scope.`);
-    return this.#derive(freeze({ kind: "window", body: this.node, scope: freeze(scope) }), this.rt, "row");
+    return this.#derive(freeze({ kind: "window", body: this.node, scope: freeze(scope) }), rt, "row");
+  }
+
+  /** `floordiv` and `mod`. Beside an integer dividend the divisor is a literal of its type or an expression of that type (S14, S23). */
+  #division(op: "INT_DIV_OR_NULL" | "MOD_OR_NULL", what: string, other: unknown): Ex {
+    const rhs = this.#operand(other);
+    const known = numbers(what, this.rt, rhs.rt);
+    if (known && this.rt.kind === "int" && rhs.rt.text !== this.rt.text) {
+      fail("E-TYPE", `${what} of ${name(this.rt)} takes a divisor of that type, not ${name(rhs.rt)} (S14).`, { suggestion: "Convert one side with cast() or widen() first." });
+    }
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), known ? nullable(this.rt) : ANY);
+  }
+
+  /** A built-in on this expression: the receiver first in `args`, then what was given (spec §5.1). */
+  #builtin(name: Builtin, kind: "string" | "time" | "array" | "map", what: string, rt: RType, args: readonly Node[] = [], options: BuiltinOptions = {}): Ex {
+    if (this.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
+    if (this.rt.kind !== kind && this.rt.kind !== "any" && !(kind === "time" && this.rt.kind === "date")) fail("E-TYPE", `${name} needs ${what}, not ${this.rt.text || this.rt.kind}.`);
+    return this.#derive(freeze({ kind: "builtin", name, args: freeze([this.node, ...args]), options: freeze(options) }), nullable(rt, rt.nullable || this.rt.nullable));
+  }
+
+  /**
+   * The function a user handed `arr.map` or `arr.filter`, called once on a variable that stands for the element. The
+   * variable is named by its level (spec §3.1 rule 5), and every variable in what it returns is one in scope here.
+   */
+  #lambda(what: string, fn: unknown): { lambda: Node; body: Ex } {
+    if (typeof fn !== "function") fail("E-TYPE", `${what} takes a function of the element.`);
+    if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `${what} needs an array, not ${this.rt.text || this.rt.kind}.`);
+    const level = ACTIVE.length;
+    const v: Node = freeze({ kind: "var", name: variable(level) });
+    ACTIVE.push(v);
+    try {
+      const body = row((fn as (item: Ex) => unknown)(new Ex(v, "row", this.rt.item ?? ANY)), `What the function of ${what} returns`);
+      const wrong = misplaced(body.node, level + 1, (node, index) => ACTIVE[index] === node);
+      if (wrong) fail("E-TYPE", `The function of ${what} returns ${wrong}.`);
+      return { lambda: freeze({ kind: "lambda", params: freeze([v.name]), body: body.node }), body };
+    } finally {
+      ACTIVE.pop();
+    }
+  }
+
+  /** `plus` and `minus`. On a time, in a type fine enough to hold the length; on a `Date`, by whole days or calendar months. */
+  #moved(name: "plus" | "minus", length: unknown): Ex {
+    const by = duration(length);
+    let rt = this.rt;
+    if (rt.kind === "date") {
+      if (by.kind === "fixed" && BigInt(by.ns) % DAY !== 0n) fail("E-TYPE", `${name} of a Date takes whole days or a calendar length, not ${by.ns} ns.`, { suggestion: "Convert the date to a time first." });
+    } else if (rt.kind === "time") {
+      const zone = zoneOf(rt);
+      if (by.kind === "calendar" && zone === undefined) fail("E-TYPE", `A calendar length is counted in a time zone, and ${rt.text} has none (S15).`);
+      const digits = by.kind === "fixed" ? 9 - /0*$/.exec(by.ns.slice(-9).padStart(9, "0"))![0].length : 0;
+      if (digits > (rt.precision ?? 0)) rt = nullable(t.DateTime64(digits, zone).rt, rt.nullable);
+    }
+    return this.#builtin(name, "time", "a date or a time", rt, [], { length: by });
   }
 }
 
@@ -526,6 +787,9 @@ const INSTANT: RType = freeze({ kind: "time", nullable: false, text: "" });
 export function ago(back: unknown): Ex {
   return new Ex(freeze({ kind: "relativeTime", back: fixedDuration(back) }), "row", INSTANT, false);
 }
+
+/** Now: a relative time of no length, the upper bound `last` writes (decisions/0037). `ago()` refuses a length of zero, as every length a user writes. */
+export const NOW = new Ex(freeze({ kind: "relativeTime", back: freeze({ kind: "fixed", ns: "0" }) }), "row", INSTANT, false);
 
 /** `if / else if / else` over row expressions of one type. With no `otherwise`, NULL where no branch holds. */
 export function when(branches: unknown, otherwise?: unknown): Ex {
@@ -584,15 +848,4 @@ function makeParam(required: boolean) {
 /** A placeholder bound later with `frame.bind` (S25, S26). */
 export const param = Object.assign(makeParam(true), { optional: makeParam(false) });
 
-// What the contracts specify and this build does not have yet. Each says so by name.
-// Each waits for something the builder cannot settle: `mod` for its result type (O-17), `pctChange` for its
-// formula, `roll` for the default of `minPeriods`, and `plus`, `minus`, `keys` and the accessors below for
-// how a built-in function is written in a plan.
-const LATER = ["mod", "pctChange", "roll", "plus", "minus", "keys"];
-for (const name of LATER) {
-  Object.defineProperty(Ex.prototype, name, { value: () => notYet(`${name}()`), writable: false });
-}
-for (const name of ["str", "bytes", "dt", "arr"]) {
-  Object.defineProperty(Ex.prototype, name, { get: () => notYet(`The .${name} accessor`) });
-}
 Object.freeze(Ex.prototype);

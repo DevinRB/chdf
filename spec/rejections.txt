@@ -1,4 +1,9 @@
 TS2345  unknown column
+TS2345  an integer's mod takes a divisor of its own type, not another width
+TS2345  an integer's floordiv takes a divisor of its own type, not another sign
+TS2345  an integer's mod takes no float divisor
+TS2345  an integer's floordiv takes no decimal divisor
+TS2322  a Date moved by a length is a Date, not a time
 TS2339  invalid value has no operators
 TS2322  verbs reject invalid values
 TS2339  nanToNull is float-only

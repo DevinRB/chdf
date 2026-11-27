@@ -68,6 +68,8 @@ export type PlanNode =
 export interface Plan {
   readonly irVersion: string;
   readonly root: PlanNode;
+  /** The grid a relative time snaps to: written where a cached frame's plan is finished (spec §11.3). */
+  readonly quantize?: FixedDuration;
 }
 
 export const IR_VERSION = "0.5.0";

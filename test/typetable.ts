@@ -132,6 +132,11 @@ const SYMBOL: Record<string, string> = { add: "+", sub: "-", mul: "*" };
 const REDUCTIONS = new Set(["sum", "mean"]);
 /** Listed under `unary` because the contracts key them by the first operand alone. They take a second. */
 const SECOND = new Set(["floordiv", "mod", "pow"]);
+/**
+ * Of these, an integer dividend takes a divisor of its own type and no other (contracts: `Divisor`, decisions/0037):
+ * another type there does not type-check, and is not a cell of this table. test/types.test.ts holds it to `E-TYPE`.
+ */
+const SAME_DIVISOR = new Set(["floordiv", "mod"]);
 
 export interface Instance {
   /** `add int8 uint16`, `neg uint64`. */
@@ -165,7 +170,7 @@ export function instances(): Instance[] {
       for (const a of of(ka)) {
         if (!SECOND.has(op)) out.push({ cell, op, a, contracts });
         else {
-          for (const b of OPERANDS) out.push({ cell, op, a, b, contracts });
+          for (const b of OPERANDS) if (!SAME_DIVISOR.has(op) || !/^u?int/.test(ka) || b.key === ka) out.push({ cell, op, a, b, contracts });
           out.push({ cell, op, a, literal: true, contracts });
         }
       }

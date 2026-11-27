@@ -31,7 +31,7 @@
     {"id": "S11", "rule": "Distinct counts and quantiles are exact unless `approx` is set. An approximate result marks its column."},
     {"id": "S12", "rule": "Variance, standard deviation and covariance are sample statistics by default. Fewer than two values give NULL."},
     {"id": "S13", "rule": "Decimal sums, differences and products are exact. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL."},
-    {"id": "S14", "rule": "`/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`."},
+    {"id": "S14", "rule": "`/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor, and where the quotient leaves the type. `mean` of integers does not wrap. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`."},
     {"id": "S15", "rule": "A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used."},
     {"id": "S16", "rule": "Buckets are left-closed, right-open and left-labelled at every grain."},
     {"id": "S17", "rule": "A time window covers (t − w, t] and includes every row that shares the order value. Below `minPeriods` the result is NULL."},

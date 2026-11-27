@@ -1,0 +1,2 @@
+-- ci-hours: At which hour of the day, in UTC, do CI runs start, and how many of them fail?
+-- rung 1, written. Waits for: Compiling dt.hour()

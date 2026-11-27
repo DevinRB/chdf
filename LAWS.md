@@ -72,7 +72,7 @@ Each has fixtures, run across the settings matrix (L9): the Evidence column says
 | S11 | Distinct counts and quantiles are exact unless `approx` is set. An approximate result marks its column. | fixture | `semantics/S11` | M1A |
 | S12 | Variance, standard deviation and covariance are sample statistics by default. Fewer than two values give NULL. | fixture | `semantics/S12` | M1A |
 | S13 | Decimal sums, differences and products are exact. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL. | fixture | `semantics/S13` | M1A |
-| S14 | `/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`. | fixture | `semantics/S14` | M1A |
+| S14 | `/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor, and where the quotient leaves the type. `mean` of integers does not wrap. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`. | fixture | `semantics/S14` | M1A |
 | S15 | A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used. | fixture | `semantics/S15` | M1A for ranges |
 | S15/buckets | A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used. | fixture | `semantics/S15/buckets` | M2 for buckets |
 | S16 | Buckets are left-closed, right-open and left-labelled at every grain. | fixture | `semantics/S16` | M2 |

@@ -12,11 +12,11 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory } from "../spec/contracts.ts";
+import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, choice, count, list, natural, row, sortKey, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, count, list, natural, row, sortKey, type Node } from "./expr.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
@@ -84,6 +84,34 @@ function unique(names: readonly string[], what: string): void {
 
 /** A step of this length or more is a calendar step, and needs a time zone (S15). */
 const DAY = 86_400_000_000_000n;
+
+/**
+ * What `cached` set, beside the plan (spec §3.1, §11.3): the TTL, and the grid if one was given. A frame made from a
+ * plan that carries a grid has that grid and no TTL.
+ */
+export interface Cache {
+  readonly ttl?: FixedDuration;
+  readonly quantize?: FixedDuration;
+}
+
+/**
+ * The grid a finished plan carries (spec §11.3, decisions/0037): the `quantize` that was given, or else the smaller of
+ * the TTL and the fixed step of the outermost `resample`, or else the TTL. The outermost is the one nearest the root,
+ * and of two at one depth the first in the order the plan holds its inputs.
+ */
+function grid(root: PlanNode, cache: Cache | undefined): FixedDuration | undefined {
+  if (!cache?.ttl || cache.quantize) return cache?.quantize;
+  let level: PlanNode[] = [root];
+  while (level.length) {
+    const resampled = level.find((node) => node.kind === "aggregate" && node.bucket);
+    if (resampled) {
+      const step = (resampled as Extract<PlanNode, { kind: "aggregate" }>).bucket!.every;
+      return step.kind === "fixed" && BigInt(step.ns) < BigInt(cache.ttl.ns) ? step : cache.ttl;
+    }
+    level = level.flatMap((node) => ("source" in node ? [node.source] : "left" in node ? [node.left, node.right] : "inputs" in node ? node.inputs : []));
+  }
+  return cache.ttl;
+}
 const STATUS = t.Enum("valid", "invalid", "unmatched").rt;
 
 export class Fr {
@@ -92,13 +120,15 @@ export class Fr {
   readonly c: Namespace;
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #bindings: ReadonlyMap<string, unknown>;
+  readonly #cache: Cache | undefined;
 
-  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace) {
+  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache) {
     this.node = node;
     this.cols = cols;
     this.c = c ?? namespace(cols);
     this.#sources = sources;
     this.#bindings = bindings;
+    this.#cache = cache;
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
   }
@@ -111,7 +141,10 @@ export class Fr {
   #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = []): Fr {
     let sources = this.#sources;
     let bindings = this.#bindings;
+    // The cache travels as bindings do. Of two frames that meet, this one's, and else the first of the others that has one.
+    let cache = this.#cache;
     for (const other of others) {
+      cache ??= other.#cache;
       for (const [name, value] of other.#bindings) {
         if (bindings.has(name) && !Object.is(bindings.get(name), value)) fail("E-PARAM", `The parameter ${JSON.stringify(name)} is bound to one value on each side.`);
       }
@@ -120,7 +153,7 @@ export class Fr {
     }
     const same = cols === this.cols;
     if (!cols.length) fail("E-TYPE", "A frame needs at least one column.");
-    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c));
+    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache);
   }
 
   #has(name: unknown): Col {
@@ -207,6 +240,20 @@ export class Fr {
   nanToNull(): Fr {
     if (this.cols.some((col) => col.rt.kind === "any")) fail("E-TYPE", "nanToNull needs to know which columns are floats, and this frame has a column of no known type.");
     return this.#assign(this.cols.filter((col) => col.rt.kind === "float").map((col) => [col.name, this.c[col.name]!.nanToNull()]));
+  }
+
+  /**
+   * Rows of the last `back` of time on the column `on`: the filter `now − back ≤ t < now`, which is `inRange` with a
+   * relative time at each end (S15, S26). Sugar: it expands here, and a plan holds no node of its own for it (spec §3.1
+   * rule 7). Without `on` it needs the event-time role; on a `Date`, the instant a date begins at.
+   */
+  last(back: unknown, options?: { on?: unknown }): Fr {
+    const from = ago(back);
+    if (options?.on === undefined) return notYet("last() without on");
+    const on = this.#has(options.on);
+    if (on.rt.kind === "date") notYet("last() on a Date column");
+    if (on.rt.kind !== "time") fail("E-TYPE", `last needs a time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
+    return this.filter(this.c[on.name]!.inRange(from, NOW));
   }
 
   sortBy(...keys: unknown[]): Fr {
@@ -438,17 +485,27 @@ export class Fr {
   bind(values: Record<string, unknown>): Fr {
     const next = new Map(this.#bindings);
     for (const [name, value] of entries(values, "bind")) next.set(name, value);
-    return new Fr(this.node, this.cols, this.#sources, next, this.c);
+    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache);
+  }
+
+  /**
+   * The server's query cache for `ttl` (spec §11.2). Beside the plan, as bindings are; the grid it implies is written
+   * into the plan where the plan is finished (spec §11.3, decisions/0037). A later call replaces an earlier one.
+   */
+  cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
+    const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(options?.quantize === undefined ? {} : { quantize: fixedDuration(options.quantize) }) });
+    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache);
   }
 
   // ---- inspection, no network ------------------------------------------------
   /** Pure: the same plan, schema and bindings always give the same bytes (L10, L15). */
   sql(): Compiled {
-    return compile(this.node, this.#sources, this.#bindings);
+    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache));
   }
 
   toIR(): Plan {
-    return known(Object.freeze({ irVersion: IR_VERSION, root: this.node }));
+    const quantize = grid(this.node, this.#cache);
+    return known(Object.freeze(quantize ? { irVersion: IR_VERSION, root: this.node, quantize } : { irVersion: IR_VERSION, root: this.node }));
   }
 
   /**
@@ -508,9 +565,8 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
     },
   });
 }
-// What the contracts specify and this build does not have yet. `last` waits for what its filter is, to the
-// operator; `cached` for the cache its grid belongs to (spec §11.3); the rest for roles and the ledger (§8).
-for (const name of ["last", "cached", "checkCausal", "roles", "ledger", "info"]) {
+// What the contracts specify and this build does not have yet: roles and the ledger (§8).
+for (const name of ["checkCausal", "roles", "ledger", "info"]) {
   Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
 }
 Object.freeze(Fr.prototype);

@@ -60,7 +60,7 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - trades and quotes / decimal quotients: `Decimal division (S13)` refuses when called, so the chain builds no plan
 - trades and quotes / whole division by zero: `mod()` refuses when called, so the chain builds no plan
 - trades and quotes / one-second buckets: the chain builds a plan; compiling `resample()` is not built
-- trades and quotes / a rolling quantity: `roll()` refuses when called, so the chain builds no plan
+- trades and quotes / a rolling quantity: the chain builds a plan; compiling `roll()` is not built
 - discovery / values(): a complete list: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): a list cut by its limit: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): no counts: `values()` refuses when called, so the chain builds no plan
@@ -737,7 +737,7 @@ trades
 trades.select((r) => ({ name: r.name, rolled: r.qty.sum().roll({ window: "1500ms", on: "ts", by: "symbol" }) })).sortBy("name")
 ```
 
-**Stated by the spec, not computed by any source.** Waits: `roll()` refuses when called, so the chain builds no plan.
+**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `roll()` is not built.
 
 | name | rolled |
 | :-- | :-- |

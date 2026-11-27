@@ -593,7 +593,7 @@ export const market: DatabaseFixture = {
         rules: ["S17"],
         asks: "For each trade, the total quantity of its symbol over the 1.5 s that end with it.",
         build: () => trades.select((r) => ({ name: r.name, rolled: r.qty.sum().roll({ window: "1500ms", on: "ts", by: "symbol" }) })).sortBy("name"),
-        waits: { member: "roll()" },
+        waits: { lowering: "roll()" },
         why: "The window is (t - 1.5 s, t] (S17). `exact` and `peer` share a time and each counts the other: 8 + 3 + 5 = 16. `null_venue` is at +2.0 s and `exact_first` at +0.5 s, exactly 1.5 s earlier, is outside: 7 + 6 = 13. `sub_ms_before` and `sub_ms_after` differ by `sub_ms_after`'s own -8. `near_tolerance` stands alone, and `stale` adds it: 4 + 2 = 6.",
       },
       expected: rows(["name", "rolled"], [
