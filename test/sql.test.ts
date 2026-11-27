@@ -533,14 +533,28 @@ test("golden: a table with a column named as an expression could be is read in a
   );
 });
 
-test("golden: isNull() and notNull() of a column that cannot be NULL are constants of their type, of one that can they stay, and the empty isIn is a conversion of false wherever it stands (decision 0040)", () => {
-  const nullable = tableRef("market", "n", { a: t.Int8, b: t.Nullable(t.Int8) });
-  assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT (0 = 1) AS `x`, (0 = 0) AS `y` FROM `market`.`n` AS _chdf_0");
+test("golden: a null test of what cannot be NULL is over toNullable, of what can it stays, and an empty list is a parameter sent empty, written as a bound one is: no lowering drops its argument (decision 0040)", () => {
+  const nullable = tableRef("market", "n", { a: t.Int8, b: t.Nullable(t.Int8), arr: t.Array(t.Int8) });
+  assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT (toNullable(_chdf_0.`a`) IS NULL) AS `x`, (NOT (toNullable(_chdf_0.`a`) IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
   assert.equal(nullable.select((r) => ({ x: r.b.isNull(), y: r.b.notNull() })).sql().sql, "SELECT (_chdf_0.`b` IS NULL) AS `x`, (NOT (_chdf_0.`b` IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
-  // Of any argument whose type the printer knows cannot be NULL, a column or not; the parameter the folded text held is taken back.
-  const folded = nullable.select((r) => ({ x: r.a.add(1).isNull(), y: r.b.add(2).notNull() })).sql();
-  assert.equal(folded.sql, "SELECT (0 = 1) AS `x`, (NOT ((_chdf_0.`b` + {_chdf_p0:Int8}) IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
-  assert.deepEqual(folded.params.map((p) => [p.name, p.value]), [["_chdf_p0", "2"]]);
-  assert.equal(nullable.select((r) => ({ v: r.a.isIn([]) })).sql().sql, "SELECT CAST(false AS Bool) AS `v` FROM `market`.`n` AS _chdf_0");
-  assert.equal(nullable.filter((r) => [r.a.gt(0), r.a.isIn([])]).sql().sql, "SELECT _chdf_0.`a` AS `a`, _chdf_0.`b` AS `b` FROM `market`.`n` AS _chdf_0 WHERE (_chdf_0.`a` > {_chdf_p0:Int8}) AND CAST(false AS Bool)");
+  // An expression whose type cannot be NULL is tested over toNullable too; a composite, which cannot be made Nullable, stays as it is.
+  assert.equal(nullable.select((r) => ({ x: r.a.add(1).isNull() })).sql().sql, "SELECT (toNullable((_chdf_0.`a` + {_chdf_p0:Int8})) IS NULL) AS `x` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.arr.isNull() })).sql().sql, "SELECT (_chdf_0.`arr` IS NULL) AS `x` FROM `market`.`n` AS _chdf_0");
+  // The empty list: a parameter typed as a bound list beside the argument, sent as the empty list; behind notEmpty where the argument can be NULL.
+  const empty = nullable.select((r) => ({ v: r.a.isIn([]), w: r.b.isIn([]) })).sql();
+  assert.equal(empty.sql, "SELECT (_chdf_0.`a` IN {_chdf_p0:Array(Int8)}) AS `v`, (notEmpty({_chdf_p1:Array(Int8)}) AND (_chdf_0.`b` IN {_chdf_p1:Array(Int8)})) AS `w` FROM `market`.`n` AS _chdf_0");
+  assert.deepEqual(empty.params, [{ name: "_chdf_p0", type: "Array(Int8)", value: [] }, { name: "_chdf_p1", type: "Array(Int8)", value: [] }]);
+  assert.deepEqual(wireParams(empty), { _chdf_p0: "[]", _chdf_p1: "[]" });
+  // Written or bound, one shape.
+  const bound = nullable.select((r) => ({ v: r.a.isIn(param("l")) })).bind({ l: [] }).sql();
+  assert.equal(bound.sql.replace("{l:", "{_chdf_p0:"), nullable.select((r) => ({ v: r.a.isIn([]) })).sql().sql);
+  assert.doesNotMatch([empty.sql, nullable.filter((r) => [r.a.gt(0), r.a.isIn([])]).sql().sql].join(), /false|\(0 = [01]\)/);
 });
+
+test("golden: a keyless reduction whose only measure is a null test or an empty isIn of a reduction is still one row, over rows and over none (decision 0040)", () => {
+  // A constant there would leave no reduction in the stage, and no aggregation: a row for every input row.
+  for (const frame of [trades.agg((r) => ({ z: r.qty.sum().isNull() })), trades.agg((r) => ({ z: r.qty.sum().isIn([]) })), trades.agg((r) => ({ z: r.fee.mean().isIn([]) }))]) {
+    assert.match(frame.sql().sql, /(ifNull\(sum|avgOrNull)\(/, frame.sql().sql);
+  }
+});
+

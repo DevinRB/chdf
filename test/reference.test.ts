@@ -250,6 +250,7 @@ test("the generator reaches every built verb, expression, reduction, constructor
     "a computed column written again": cases.filter((c) => writtenAgain(frameOf(c).sql(), frameOf(c).toIR()) > 0).length,
     [`a column of more than ${REWRITE_MOST} expression nodes that a later verb uses`]: cases.filter(usesLarge).length,
     "a comparison over a reduction of every row, some range empty, moved or kept": cases.filter((c) => c.steps.some((step, i) => step.verb === "agg" && step.keys === null && c.steps.slice(i + 1).some((later) => later.verb === "assign" && later.exprs.some(([, x]) => x.x === "call" && /^(between|and)$/.test(x.method))))).length,
+    "a reduction of every row whose only measure is a null test or an empty list of a reduction": cases.filter((c) => c.steps.some((step) => step.verb === "agg" && step.keys === null && step.measures.length === 1 && step.measures[0]![1].x === "call" && /^(isNull|notNull|isIn)$/.test((step.measures[0]![1] as { method: string }).method))).length,
     "a reduction behind a presence flag, used inside a not": cases.filter((c) => flaggedMeasure(c, (step, measures) => (step.verb === "selectAs" || step.verb === "assign") && step.exprs.some(([, x]) => x.x !== "col" && namesOf(x).some((name) => measures.has(name))))).length,
     "a reduction behind a presence flag, followed by distinct": cases.filter((c) => flaggedMeasure(c, (step) => step.verb === "distinct")).length,
     "a computed column named after an input column another expression reads, which reads it itself, joined in the stage that reads the table where a literal would not": cases.filter((c) => hider(c) === "itself" && tableStage(c) && !tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingNothing(c.steps.at(-1)!)] })).length,
@@ -322,6 +323,19 @@ test("a known limit of the server is let through exactly where it applies, and i
   }
 });
 
+test("a known limit lets through its own signature and nothing wider: an error 59 that names another column's type, or a statement that is also wrong with the analyzer on, is a disagreement", () => {
+  // A table with a column named 0 (String) and a time d. Each mutant stands for a compiler bug, written into the SQL.
+  const c: Case = { table: "limit_narrow", columns: [["0", "String"], ["n", "Float32"], ["d", "DateTime('UTC')"]], rows: [["a", 1.5, "2026-01-01T00:00:00Z"]], steps: [] };
+  const stage = (where: string) => (sql: string) => `SELECT _chdf_1.\`_chdf_a0\` AS \`0\`, _chdf_1.\`_chdf_a1\` AS \`n\`, _chdf_1.\`_chdf_a2\` AS \`d\` FROM (${sql.replace(/AS `0`, (.*) AS `n`, (.*) AS `d` FROM/, "AS `_chdf_a0`, $1 AS `_chdf_a1`, $2 AS `_chdf_a2` FROM")}) AS _chdf_1 WHERE ${where}`;
+  const before = lab.limited.get("#162") ?? 0;
+  // A filter on the time: with the analyzer off, error 59 names DateTime, not the String of column 0.
+  assert.equal(lab.check(c, stage("_chdf_1.`_chdf_a2`")).kind, "disagree", "an error 59 for another column's type");
+  // A bug that drops every row with a constant filter: with the analyzer off error 59 names String, column 0's type, and with it on the
+  // statement gives no row where the reference has one.
+  assert.equal(lab.check(c, stage("(1 = 0)")).kind, "disagree", "a statement that is also wrong with the analyzer on");
+  assert.equal(lab.limited.get("#162") ?? 0, before, "neither is let through");
+});
+
 test("S13 [property]: a decimal sum past its type is exact or the query fails with the server's overflow error, and the comparison holds a server that answers to the exact answer", () => {
   // Hostile seed 2908: the sum leaves 128 bits, and the comparison over it is a range no number is in, so the server answers false
   // without computing the sum. That is the exact answer, which S13 allows as it allows the error.
@@ -334,6 +348,12 @@ test("S13 [property]: a decimal sum past its type is exact or the query fails wi
   assert.equal(lab.check(selected).kind, "agree", "it fails with 407");
   const answered = lab.check(selected, () => "SELECT toDecimal128(1, 10) AS m");
   assert.equal(answered.kind, "disagree");
+  // The exact answer can reach what the failing run never reached: two groups that both overflow, then a limit with no sort, whose row is
+  // arbitrary. The failing run is decided, the exact one open, so the generator draws such a case again rather than compare it.
+  const reaching: Case = { table: "s13_open", columns: [["k", "Int8"], ["x", "Decimal(38, 10)"]], rows: [[1, MAX38], [1, MAX38], [2, MAX38], [2, MAX38]], steps: [{ verb: "agg", keys: ["k"], dropNull: false, measures: [["s", { x: "call", method: "sum", on: { x: "col", name: "x" }, args: [] }]] }, { verb: "limit", n: 1, offset: 0 }] };
+  assert.deepEqual([reference(reaching).failure?.code, reference(reaching).unspecified, reference(reaching).indeterminate], [407, [], []]);
+  assert.deepEqual(reference(reaching, undefined, true).indeterminate, ["limit-arbitrary"]);
+  assert.equal(accepts(reaching), false);
 });
 
 test("what is known to disagree still does, exactly as pinned", () => {
@@ -621,7 +641,12 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
   const missed: string[] = [];
   const sent = new Map<Case, string>();
   const sqlOf = (c: Case): string => sent.get(c) ?? (sent.set(c, frameOf(c).sql().sql), sent.get(c)!);
+  // Whether the run holds every setting a mutant names as harmless, read from the server through the run's profile.
+  const holds = (settings: Readonly<Record<string, string>>): boolean =>
+    Object.entries(settings).every(([name, value]) => lab.engine.query("SELECT value FROM system.settings WHERE name = {name:String}", { name })[0]?.["value"] === value);
+  const harmless: string[] = [];
   for (const mutant of MUTANTS) {
+    const silent = mutant.harmlessUnder !== undefined && holds(mutant.harmlessUnder);
     let hit: { seed: number; c: Case } | undefined;
     for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
       // The cases without their tails, which are the cases this search ran over before tails were drawn: a tail exists for staging
@@ -629,6 +654,12 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
       const c = sample(seed, { tails: false }, "base");
       // A case the mutation does not touch cannot show it, and is not sent.
       if (mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
+    }
+    if (silent) {
+      // Under these settings the mutated SQL means what the compiler's does: a disagreement found is not the bug.
+      assert.equal(hit, undefined, `${mutant.id} is harmless under ${JSON.stringify(mutant.harmlessUnder)}, and the search found it at case ${hit?.seed}`);
+      harmless.push(mutant.id);
+      continue;
     }
     if (!hit) {
       missed.push(mutant.id);
@@ -644,9 +675,9 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
     assert.equal(lab.check(least).kind, "agree", mutant.id);
   }
   assert.deepEqual(missed, Object.keys(FOUND_LATER).filter((id) => FOUND_LATER[id]! > FOUND_WITHIN), `found: ${found.join("; ")}`);
-  assert.ok(MUTANTS.length - missed.length >= 5, "at least five distinct mutants are found");
+  assert.ok(MUTANTS.length - missed.length - harmless.length >= 5, "at least five distinct mutants are found");
   assert.ok(new Set(MUTANTS.map((mutant) => mutant.id)).size === MUTANTS.length && Object.keys(FOUND_LATER).every((id) => MUTANTS.some((mutant) => mutant.id === id)));
-  if (process.env["CHDF_REFERENCE_REPORT"]) console.log(found.join("\n"));
+  if (process.env["CHDF_REFERENCE_REPORT"]) console.log([...found, ...harmless.map((id) => `${id}: harmless under this run, not found as it must not be`)].join("\n"));
 });
 
 // ---- laws ------------------------------------------------------------------------------------------------

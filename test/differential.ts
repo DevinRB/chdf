@@ -171,6 +171,19 @@ export class Lab {
    * Whether the server has the old analyzer and this run turns it off: `enable_analyzer` is not obsolete there, as it is from
    * 26.9 and on the embedded engine, and the run's own value of it is 0. Asked of the server once, through the run's profile.
    */
+  /** Whether `sql`, sent again under `settings`, gives what the reference gives. */
+  #agreesUnder(settings: Readonly<Record<string, string>>, sql: string, params: Record<string, unknown>, c: Case, answer: Answer): boolean {
+    const tail = Object.entries(settings).map(([name, value]) => `${name} = ${value}`).join(", ");
+    let rows: Row[];
+    try {
+      rows = this.engine.query(`${sql} SETTINGS ${tail}`, params);
+    } catch {
+      return false;
+    }
+    const exact = answer.failure ? reference(c, undefined, true) : answer;
+    return compare(rows, exact.failure ? answer : exact) === undefined;
+  }
+
   get oldAnalyzerOff(): boolean {
     if (this.#oldAnalyzerOff === undefined) {
       const row = this.engine.query("SELECT value, is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0];
@@ -221,8 +234,10 @@ export class Lab {
       // Where the spec says the query fails, the server is held to failing with the error it names (S13).
       const said = String(error).split("\n")[0]!;
       if (answer.failure && new RegExp(`Code: ${answer.failure.code}\\b`).test(said)) return { kind: "agree" };
+      // A known limit lets the case through only where its own signature matches and the same statement, sent again with the
+      // settings that do not show it, agrees: a defect of the compiler that is also wrong there still shows.
       const limit = LIMITS.find((known) => known.applies(this, c, said));
-      if (limit) {
+      if (limit && this.#agreesUnder(limit.otherwise, sql, { ...wireParams(compiled), ...setParams(frame, sentOf(c)) }, c, answer)) {
         this.limited.set(limit.issue, (this.limited.get(limit.issue) ?? 0) + 1);
         return { kind: "agree" };
       }
@@ -246,8 +261,10 @@ export class Lab {
 export interface Limit {
   readonly issue: string;
   readonly title: string;
-  /** Whether a refusal the server gave for a case is this limit. */
+  /** Whether a refusal the server gave for a case is this limit: its own signature, all of it. */
   readonly applies: (lab: Lab, c: Case, said: string) => boolean;
+  /** Settings under which the server does not show the limit: the same statement sent with them must agree with the reference. */
+  readonly otherwise: Readonly<Record<string, string>>;
   readonly case: Case;
 }
 
@@ -255,8 +272,14 @@ export const LIMITS: readonly Limit[] = [
   {
     issue: "#162",
     title: "on a server with the old analyzer, run with it off, a filter that folds to false is carried into the stage that only moves a table's columns, where a column named 0 is taken for it: error 59 where that column's type cannot be a filter",
-    applies: (lab, c, said) => lab.oldAnalyzerOff && c.columns.some(([name]) => name === "0") && /\bCode: 59\b/.test(said),
-    case: { table: "limit_162", columns: [["0", "String"], ["n", "Float32"]], rows: [["a", 1.5]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "isNull", on: { x: "col", name: "n" }, args: [] }] }] },
+    // The server names the type of the column it took for the filter: that case's column 0, and no other.
+    applies: (lab, c, said) => {
+      const zero = c.columns.find(([name]) => name === "0");
+      return lab.oldAnalyzerOff && zero !== undefined && /\bCode: 59\b/.test(said) && said.includes(`Invalid type for filter in WHERE: ${zero[1]}.`);
+    },
+    otherwise: { enable_analyzer: "1" },
+    // A comparison of two values, which the server folds to false. (A null test no longer folds: it is over toNullable, decision 0040.)
+    case: { table: "limit_162", columns: [["0", "String"], ["n", "Float32"]], rows: [["a", 1.5]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "eq", on: { x: "lit", value: 1, type: "UInt8" }, args: [{ x: "lit", value: 2, type: "UInt8" }] }] }] },
   },
 ];
 
@@ -265,7 +288,7 @@ export const LIMITS: readonly Limit[] = [
 // One more stands beside this list, because it touches too many plans to be avoided: `bool-as-uint8`,
 // held by `allowances` above and by its own test. A comparison, a NULL test, isIn, and, or and not are
 // typed Bool by the contracts and by the library, and the server gives UInt8: 1 and 0 where a Bool
-// column gives true and false. A literal empty isIn, which lowers to `false`, is the one that arrives Bool.
+// column gives true and false. An empty isIn, written or bound, arrives UInt8 too: it is a parameter sent empty (decision 0040).
 //
 // One more is the server's and not here, because no plan shows it: #130. The server rewrites a chain of three or more
 // equalities on one column into `IN`, which tells 0 from -0, so `a = -0. OR a = 1 OR a = 2` is 0 for a 0 (decision 0036).
@@ -388,8 +411,12 @@ export const KNOWN: readonly Known[] = [
 export function accepts(c: Case): boolean {
   if (KNOWN.some((known) => known.avoid(c))) return false;
   const answer = reference(c);
-  for (const why of [...answer.unspecified, ...answer.indeterminate]) refusals.set(why, (refusals.get(why) ?? 0) + 1);
-  return answer.unspecified.length === 0 && answer.indeterminate.length === 0;
+  // Where the reference fails, a server may still answer, and is held to the exact answer (S13), which can reach what the failing
+  // run never reached: so that is asked too, and a case open there is drawn again like any other.
+  const open = (a: Answer): string[] => [...a.unspecified, ...a.indeterminate];
+  const why = [...open(answer), ...(answer.failure ? open(reference(c, undefined, true)) : [])];
+  for (const reason of new Set(why)) refusals.set(reason, (refusals.get(reason) ?? 0) + 1);
+  return why.length === 0;
 }
 /** How often `accepts` drew again, by reason. */
 export const refusals = new Map<string, number>();
@@ -451,6 +478,11 @@ export interface Mutant {
   readonly rule: string;
   readonly bug: string;
   readonly mutate: (sql: string) => string;
+  /**
+   * Settings under which the bug changes no answer, as the server reads them: there the mutant is the compiler, and a search that
+   * found it would be finding something that is not there. Under them the search is held to not finding it; elsewhere, to finding it.
+   */
+  readonly harmlessUnder?: Readonly<Record<string, string>>;
 }
 
 export const MUTANTS: readonly Mutant[] = [
@@ -458,7 +490,7 @@ export const MUTANTS: readonly Mutant[] = [
   { id: "flag-unread", rule: "S26, §10", bug: "a presence flag beside an and that is not read: an omitted parameter restricts, by the value sent in its place", mutate: (sql) => sql.replace(/\{_chdf_set_\w+:UInt8\} = 0 OR /g, "1 = 0 OR ") },
   { id: "flag-forms-exchanged", rule: "S26, §10", bug: "beside an or, the form that belongs beside an and: an omitted parameter lets every row through", mutate: (sql) => sql.replace(/\{(_chdf_set_\w+):UInt8\} = 1 AND /g, "{$1:UInt8} = 0 OR ") },
   { id: "sum-null-guard", rule: "S4", bug: "sum without its NULL guard: NULL, not 0, over no values", mutate: (sql) => rewriteCalls(sql, "ifNull", (args) => (args.startsWith("sum(") && args.endsWith(", 0") ? args.slice(0, -3) : undefined)) },
-  { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg(") },
+  { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg("), harmlessUnder: { aggregate_functions_null_for_empty: "1" } },
   { id: "floor-division", rule: "S14", bug: "/ lowered as integer division", mutate: (sql) => rewriteCalls(sql, "", (args) => (/^toFloat64\(.*\) \/ toFloat64\(.*\)$/s.test(args) ? `floor(${args})` : undefined)) },
   { id: "nulls-first", rule: "S2", bug: "NULLS LAST and NULLS FIRST exchanged", mutate: (sql) => sql.replace(/ NULLS (LAST|FIRST)/g, (_, where: string) => ` NULLS ${where === "LAST" ? "FIRST" : "LAST"}`) },
   { id: "limit-plus-one", rule: "§5.2 limit", bug: "LIMIT n + 1", mutate: (sql) => sql.replace(/ LIMIT (\d+)/g, (_, n: string) => ` LIMIT ${Number(n) + 1}`) },

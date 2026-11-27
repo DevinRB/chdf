@@ -766,20 +766,15 @@ class Printer {
         return { sql: stated(slot(node.name, type), rt.text, type, compared), rt };
       }
       case "unary": {
-        // isNull() and notNull() of an argument whose type cannot hold NULL are what pass 1 already knows, as a constant of the type
-        // `x IS NULL` has: on 26.8 without the analyzer the server folds the text, and where it stands twice in one SELECT the query
-        // fails (error 44). The argument is printed once, to know its type: where it folds, its text and its parameters are taken
-        // back, and where it does not, that text is the one written. Where the type is not known (`any`), the text stays (decision 0040).
+        // isNull() and notNull() of an argument whose type is known, cannot hold NULL and can be made Nullable (a scalar) test it
+        // over `toNullable`: the server then tests each row instead of folding the test to a constant by the type, and the text still
+        // names what it tests. A constant would drop the argument: a reduction under it would leave no aggregation, and a filter
+        // that names no column lets 26.8 without the analyzer read one of its own choosing (experiment E18, decision 0040).
         if (node.op === "IS_NULL" || (node.op === "NOT" && node.arg.kind === "unary" && node.arg.op === "IS_NULL")) {
           const test = node.op === "IS_NULL" ? { node, at } : { node: node.arg as Extract<Node, { kind: "unary" }>, at: this.#child(node, at, "arg") };
-          const [params, literals] = [this.params.length, this.#literals];
           const tested = this.expr(test.node.arg, this.#child(test.node, test.at, "arg"), stage);
-          if (!tested.rt.nullable && tested.rt.kind !== "any") {
-            this.params.length = params;
-            this.#literals = literals;
-            return { sql: node.op === "IS_NULL" ? "(0 = 1)" : "(0 = 0)", rt: BOOL };
-          }
-          const isNull: Frag = ["(", tested.sql, " IS NULL)"];
+          const lifted = !tested.rt.nullable && SCALAR.test(tested.rt.kind);
+          const isNull: Frag = ["(", lifted ? ["toNullable(", tested.sql, ")"] : tested.sql, " IS NULL)"];
           return node.op === "IS_NULL" ? { sql: isNull, rt: BOOL } : { sql: ["(NOT ", span(test.at, isNull), ")"], rt: BOOL };
         }
         const arg = this.expr(node.arg, this.#child(node, at, "arg"), stage);
@@ -811,10 +806,17 @@ class Printer {
           const list = this.expr(first, below(at, "values", 0), stage, true).sql;
           return { sql: arg.rt.nullable ? ["(notEmpty(", list, ") AND (", arg.sql, " IN ", list, "))"] : ["(", arg.sql, " IN ", list, ")"], rt: nullable(BOOL, arg.rt.nullable) };
         }
-        // The empty list holds nothing: a conversion of false, never the bare literal. A bare false is a position as a key of GROUP BY
-        // or ORDER BY (`enable_positional_arguments`), and on 26.8 without the analyzer it is a column the server cannot find in a
-        // select list beside a WHERE that folds (error 47). The conversion is neither, and keeps the type (decision 0040).
-        if (node.values.length === 0) return { sql: "CAST(false AS Bool)", rt: BOOL };
+        // The empty written list is written as a bound one is: a parameter of the printer's own, typed as a bound list beside this
+        // argument would be, sent empty. So the text names the argument, as every isIn does, and is no constant: a constant would drop
+        // the argument (a reduction under it, a column a filter reads) and is a position as a key (experiment E18, decision 0040).
+        if (node.values.length === 0) {
+          if (arg.rt.kind === "any" || arg.rt.text === "") return defect("an empty list beside an argument of no known type");
+          const name = `${RESERVED}p${this.#literals++}`;
+          const type = slotType(`Array(${nullable(arg.rt, false).text})`);
+          this.params.push({ name, type, value: [] as unknown as Canonical });
+          const list = slot(name, type);
+          return { sql: arg.rt.nullable ? ["(notEmpty(", list, ") AND (", arg.sql, " IN ", list, "))"] : ["(", arg.sql, " IN ", list, ")"], rt: nullable(BOOL, arg.rt.nullable) };
+        }
         const float = arg.rt.kind === "float";
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
         const zeros = new Set(node.values.flatMap((v) => (v.kind === "lit" && /^-?0$/.test(String(v.value)) ? [String(v.value)] : [])));

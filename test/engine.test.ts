@@ -15,6 +15,15 @@ import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
 const both = [0, 1] as const;
+/** Whether the run is on the old analyzer: a server that still has it, run with `enable_analyzer` 0. A control pins what the server does, and it does another thing there. */
+let oldAnalyzer: boolean | undefined;
+const onOldAnalyzer = (): boolean => {
+  if (oldAnalyzer === undefined) {
+    const row = db.query("SELECT value, is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0];
+    oldAnalyzer = row?.["is_obsolete"] === "0" && row["value"] === "0";
+  }
+  return oldAnalyzer;
+};
 
 /**
  * 64 symbols K00 to K63 in a table sorted by them, one granule each, with qty the number: what a presence flag is read on (S26).
@@ -78,7 +87,7 @@ test("S14 [fixture]: / is true division, whatever the session says about integer
   const truly = [{ per_row: "2.75" }];
   // On every server, under the session as it is: the baseline has no setting that could change `/`, and is held to the same answer.
   assert.deepEqual(db.run(frame), truly);
-  assert.deepEqual(db.query(`SELECT toTypeName(per_row) AS type FROM (${frame.sql().sql})`, wireParams(frame.sql())), [{ type: "Float64" }]);
+  assert.deepEqual(db.typed(frame.sql().sql, wireParams(frame.sql())).types, { per_row: "Float64" });
   // And under each value of the setting, on every server that has it (§14: `run` pins a setting where it exists).
   const pinned = Object.keys(db.existing({ sql_compatible_division_for_integers: 1 })).length;
   assert.equal(pinned, Number(db.query("SELECT count() AS n FROM system.settings WHERE name = 'sql_compatible_division_for_integers'")[0]?.["n"]), "the pin is dropped only where the server has no such setting");
@@ -266,6 +275,10 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039, point 9): a com
   hygienic("select({ total: price + qty, price: price * 2 })", trades.select((r) => ({ total: r.price.add(r.qty), price: r.price.mul(2) })).filter((r) => r.total.gt(20)).sortBy({ by: "price", dir: "desc" }), [
     { total: "43", price: "80" }, { total: "32", price: "60" }, { total: "21", price: "40" },
   ]);
+  // The empty isIn reads its argument as every isIn does (decision 0040), so price reads price and stays in one stage; total is 11, 21, 31, 41.
+  hygienic("the empty list reads its argument: assign({ price: price.isIn([]), total: price + 1 })", trades.assign((r) => ({ price: r.price.isIn([]), total: r.price.add(1) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("total"), [
+    { price: "0", total: "21" }, { price: "0", total: "31" }, { price: "0", total: "41" },
+  ]);
   // Nothing else reads price: qty is 5, 1, 2, 3 and price 10, 2, 4, 6.
   hygienic("assign({ price: qty * 2 }) where nothing else reads price", trades.select("symbol", "qty").assign((r) => ({ price: r.qty.mul(2) })).filter((r) => r.price.gt(4)).sortBy("price"), [
     { symbol: "QQQ", qty: "3", price: "6" }, { symbol: "SPY", qty: "5", price: "10" },
@@ -287,10 +300,6 @@ test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a co
   hygienic("the rename path: filter(price > 15).assign({ p2: qty * 2 }).drop(price).rename({ p2: price })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ p2: r.qty.mul(2) })).drop("price").rename({ p2: "price" }).select("symbol", "price").sortBy("price"), [
     { symbol: "SPY", price: "2" }, { symbol: "QQQ", price: "4" }, { symbol: "QQQ", price: "6" },
   ], 2);
-  // The empty isIn is the literal false, which reads nothing: price does not read price, and total does (11, 21, 31, 41).
-  hygienic("the folded reader: assign({ price: price.isIn([]), total: price + 1 })", trades.assign((r) => ({ price: r.price.isIn([]), total: r.price.add(1) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("total"), [
-    { price: "false", total: "21" }, { price: "false", total: "31" }, { price: "false", total: "41" },
-  ], 2);
 });
 
 test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after a grouping whose predicate holds an optional parameter left for later, its flag in HAVING at 0 and at 1", () => {
@@ -301,22 +310,25 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after
 });
 
 test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a parameter, is not read as the position of an output, whatever enable_positional_arguments says", () => {
-  // The empty list lowers to the literal false, which the server reads as position 0 in a key when positional arguments are on (found by the
-  // differential run of decision 0039, where a column written again put it there). In a key it is written as a conversion of itself.
+  // The empty list is a parameter of the printer's own, sent empty (decision 0040): in a key it is no literal, so no position. A bare false
+  // was (found by the differential run of decision 0039, where a column written again put it in a key).
   const marked = trades.select((r) => ({ symbol: r.symbol, qty: r.qty, none: r.qty.isIn([]) }));
   const sorted = marked.sortBy("none", "qty").select("symbol", "none");
   const grouped = marked.groupBy("none").agg(() => ({ n: count() }));
-  assert.match(sorted.sql().sql, / ORDER BY CAST\(false AS Bool\) ASC NULLS LAST, /);
-  assert.match(grouped.sql().sql, / GROUP BY CAST\(false AS Bool\)$/);
+  assert.match(sorted.sql().sql, / ORDER BY \(_chdf_0\.`qty` IN \{_chdf_p0:Array\(UInt32\)\}\) ASC NULLS LAST, /);
+  assert.match(grouped.sql().sql, / GROUP BY \(_chdf_0\.`qty` IN \{_chdf_p0:Array\(UInt32\)\}\)$/);
   for (const enable_positional_arguments of both) {
     for (const enable_analyzer of both) {
       const settings = { enable_positional_arguments, enable_analyzer };
-      assert.deepEqual(db.run(sorted, settings), [{ symbol: "SPY", none: "false" }, { symbol: "QQQ", none: "false" }, { symbol: "QQQ", none: "false" }, { symbol: "SPY", none: "false" }]);
-      assert.deepEqual(db.run(grouped, settings), [{ none: "false", n: "4" }]);
+      assert.deepEqual(db.run(sorted, settings), [{ symbol: "SPY", none: "0" }, { symbol: "QQQ", none: "0" }, { symbol: "QQQ", none: "0" }, { symbol: "SPY", none: "0" }]);
+      assert.deepEqual(db.run(grouped, settings), [{ none: "0", n: "4" }]);
     }
   }
-  // What it replaces: the bare literal in a key is a position.
-  assert.throws(() => db.query("SELECT symbol, false AS b FROM market.trades ORDER BY false SETTINGS enable_positional_arguments = 1"), /Code: 36\b.*Positional argument/s);
+  // What it replaces: the bare literal in a key is a position, error 36, under the analyzer. The old analyzer, run with it off, reads
+  // no literal as a position and sorts by the constant (measured on port 28125, 26.8): the hazard is the analyzer's, and held there.
+  const bare = "SELECT symbol, false AS b FROM market.trades ORDER BY false SETTINGS enable_positional_arguments = 1";
+  if (onOldAnalyzer()) assert.deepEqual(db.query(bare).map((row) => row["b"]), ["false", "false", "false", "false"]);
+  else assert.throws(() => db.query(bare), /Code: 36\b.*Positional argument/s);
   // Every other value is a parameter, and a parameter in a key is the constant it holds and never a position: a column that is
   // a number, written again as a key (decision 0039), is `{_chdf_p0:UInt8}` there. Read as a position, the 2 would sort by the
   // price and give 40 first, and the 1 would group by the symbol and give two groups.
@@ -412,16 +424,42 @@ test("§10 lowering [fixture]: isNull() and notNull() of a column that cannot be
   db.exec("INSERT INTO market.lowering_null VALUES ('x', '2026-01-01 00:00:00', 2), ('y', '2026-01-01 00:00:01', 3), ('z', '2026-01-01 00:00:02', 2)");
   const table = tableRef("market", "lowering_null", { s: t.String, b: t.DateTime64(3), c: t.Int8 });
   const frame = table.filter((r) => [r.b.notNull(), r.c.eq(param("p"))]).bind({ p: 2 }).agg((r) => ({ k: r.s.nunique().where(r.b.notNull()), z: count().where(r.b.isNull()) }));
-  assert.doesNotMatch(frame.sql().sql, /IS NULL/);
+  // Tested over toNullable, so the server tests each row and nothing is a constant in one place and a column in another (decision 0040).
+  assert.match(frame.sql().sql, /\(toNullable\(_chdf_0\.`b`\) IS NULL\)/);
   for (const enable_analyzer of both) assert.deepEqual(db.run(frame, { enable_analyzer }), [{ k: "2", z: "0" }], `analyzer ${enable_analyzer}`);
 });
 
 test("S27 [fixture]: the empty isIn as an output beside a WHERE that folds, and beside one that keeps rows, under both analyzers (decision 0040)", () => {
-  // No row: the list is empty. qty over 2 keeps 5 and 3, and v is false in each.
+  // No row: the list is empty. qty over 2 keeps 5 and 3, and v is 0 in each, as every isIn arrives (UInt8).
   const marked = trades.assign((r) => ({ v: r.qty.isIn([]) }));
   for (const enable_analyzer of both) {
     assert.deepEqual(db.run(marked.filter((r) => [r.qty.gt(0), r.qty.isIn([])]).select("qty", "v"), { enable_analyzer }), [], `analyzer ${enable_analyzer}`);
-    assert.deepEqual(db.run(marked.filter((r) => r.qty.gt(2)).select("qty", "v").sortBy("qty"), { enable_analyzer }), [{ qty: "3", v: "false" }, { qty: "5", v: "false" }], `analyzer ${enable_analyzer}`);
+    assert.deepEqual(db.run(marked.filter((r) => r.qty.gt(2)).select("qty", "v").sortBy("qty"), { enable_analyzer }), [{ qty: "3", v: "0" }, { qty: "5", v: "0" }], `analyzer ${enable_analyzer}`);
+  }
+});
+
+test("S4 [fixture]: a reduction of every row whose only measure is a null test or an empty isIn of a reduction is one row, over rows and over none, whatever the analyzer (decision 0040)", () => {
+  // trades has four rows; its empty twin none. qty's sum is never NULL and no number is in the empty list: 0 in the one row.
+  db.exec("CREATE TABLE market.trades_none AS market.trades");
+  const none = tableRef("market", "trades_none", { qty: t.UInt32, fee: t.Nullable(t.Float64) });
+  for (const [what, table] of [["over rows", trades], ["over none", none]] as const) {
+    const frame = table as unknown as typeof none;
+    for (const enable_analyzer of both) {
+      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isNull() })), { enable_analyzer }), [{ z: "0" }], `${what}: isNull of a sum, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isIn([]) })), { enable_analyzer }), [{ z: "0" }], `${what}: an empty isIn of a sum, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(frame.agg(() => ({ z: count().isIn([]) })), { enable_analyzer }), [{ z: "0" }], `${what}: an empty isIn of count(), analyzer ${enable_analyzer}`);
+    }
+  }
+});
+
+test("§10 lowering [fixture]: a filter that tests what cannot be NULL, or an empty list, still names the column it tests: on a table with a column named 0 that the frame does not declare, a count under it is 0, whatever the analyzer (decision 0040)", () => {
+  // Rows (1, 1, x), (2, 2, y), (0, 3, z) of (`0`, b, s): b is never NULL and no b is in the empty list, so no row passes either filter.
+  db.exec("CREATE TABLE market.undeclared_zero (`0` UInt8, b UInt8, s String) ENGINE = Memory");
+  db.exec("INSERT INTO market.undeclared_zero VALUES (1, 1, 'x'), (2, 2, 'y'), (0, 3, 'z')");
+  const table = tableRef("market", "undeclared_zero", { b: t.UInt8, s: t.String });
+  for (const enable_analyzer of both) {
+    assert.deepEqual(db.run(table.filter((r) => r.b.isNull()).agg(() => ({ n: count() })), { enable_analyzer }), [{ n: "0" }], `isNull, analyzer ${enable_analyzer}`);
+    assert.deepEqual(db.run(table.filter((r) => r.b.isIn([])).agg(() => ({ n: count() })), { enable_analyzer }), [{ n: "0" }], `an empty isIn, analyzer ${enable_analyzer}`);
   }
 });
 
@@ -781,7 +819,9 @@ test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, un
   }
   // The key keeps its type and its nullability, and a dropped NULL key is still dropped.
   const typed = floats.groupBy(["x", "n", "s"], { dropNull: true }).agg(() => ({ c: count() }));
-  assert.deepEqual(db.query(`SELECT toTypeName(x) AS x, toTypeName(n) AS n, toTypeName(s) AS s, count() AS rows FROM (${typed.sql().sql})`, wireParams(typed.sql())), [{ x: "Float64", n: "Nullable(Float64)", s: "Float32", rows: "3" }]);
+  // Read from the answer itself, not by wrapping chdf's SQL in a query of the test's own (decision 0039, what is not decided).
+  const described = db.typed(typed.sql().sql, wireParams(typed.sql()));
+  assert.deepEqual([described.types, described.rows.length], [{ x: "Float64", n: "Nullable(Float64)", s: "Float32", c: "UInt64" }, 3]);
 });
 
 test("S5 [fixture]: a float inside an array or a map that is a key, under distinct or in nunique, is kept by its bits, as it is: S5's rule reaches a float key and not inside one", () => {
@@ -886,9 +926,11 @@ test("S27 [fixture]: a chain of equalities as chdf writes it is not rewritten to
     assert.match(chain.sql().sql, /\(\(\(_chdf_0\.`x` = \{_chdf_p0:Float64\}\) OR \(_chdf_0\.`x` = \{_chdf_p1:Float64\}\)\) OR \(_chdf_0\.`x` = \{_chdf_p2:Float64\}\)\)/);
     assert.deepEqual(db.run(chain, { enable_analyzer }).map((row) => row["k"]).sort(), ["4", "5", "6", "7"]);
   }
-  // The server's defect, as it is: the same three equalities written flat are rewritten, and lose the 0. If this fails the server
-  // no longer rewrites them so, and only this line goes.
-  assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x = -0. OR x = 1 OR x = 2 ORDER BY k)"), [{ ks: "[5,6,7]" }]);
+  // The server's defect, as it is: the same three equalities written flat are rewritten by the analyzer, and lose the 0. The old
+  // analyzer, run with it off, does not rewrite them so, and keeps it (measured on port 28125, 26.8). If this fails the server no
+  // longer does what it did, and only this line goes.
+  const flat = db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x = -0. OR x = 1 OR x = 2 ORDER BY k)");
+  assert.deepEqual(flat, [{ ks: onOldAnalyzer() ? "[4,5,6,7]" : "[5,6,7]" }]);
 });
 
 test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written or bound, so its not keeps every row; a list that is not empty gives NULL for NULL, whatever the analyzer", () => {
@@ -903,8 +945,8 @@ test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written
   };
   const kept = (list: number[], enable_analyzer: 0 | 1) => db.run(nulls.filter((r) => r.v.isIn(param("l")).not()).bind({ l: list }).select("k"), { enable_analyzer }).map((row) => row["k"]).sort();
   for (const enable_analyzer of both) {
-    // Written empty, the list is the constant false; bound, it is 0 behind notEmpty. Neither is NULL.
-    assert.deepEqual(shown([], enable_analyzer), ["false 0", "false 0", "false 0"]);
+    // Empty, written or bound, the list is a parameter sent empty, behind notEmpty beside a value that can be NULL: 0, never NULL (decision 0040).
+    assert.deepEqual(shown([], enable_analyzer), ["0 0", "0 0", "0 0"]);
     assert.deepEqual(shown([1], enable_analyzer), ["NULL NULL", "1 1", "0 0"]);
     assert.deepEqual(kept([], enable_analyzer), ["1", "2", "3"]);
     assert.deepEqual(kept([1], enable_analyzer), ["3"]);
@@ -936,7 +978,7 @@ test("S14 [fixture]: the mean of integers is the exact sum over the count and do
     // Over no row it is NULL (S4).
     assert.deepEqual(db.run(means.filter((r) => r.g.eq(9)).agg((r) => ({ m: r.i64.mean(), w: r.i64.mean().where(r.g.eq(1)) })), settings), [{ m: null, w: null }]);
   }
-  assert.deepEqual(db.query(`SELECT toTypeName(i64) AS t FROM (${frame.sql().sql})`, wireParams(frame.sql()))[0], { t: "Nullable(Float64)" });
+  assert.equal(db.typed(frame.sql().sql, wireParams(frame.sql())).types["i64"], "Nullable(Float64)");
 });
 
 test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the query fails with the server's overflow error, whatever the session says", () => {
@@ -958,7 +1000,8 @@ test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the que
     // What fits is exact, at the type the contracts give: 38 digits at the input's scale.
     const fits = decimals.filter((r) => r.g.eq(2)).agg((r) => ({ d38: r.d38.sum(), d19: r.d19.sum(), d18: r.d18.sum(), where: r.d38.sum().where(r.d38.lt("0")) }));
     assert.deepEqual(db.run(fits, settings), [{ d38: "9999999999999999999999999999.9999999998", d19: "-999999999999999.9998", d18: "0.0002", where: "-0.0000000001" }]);
-    assert.deepEqual(db.query(`SELECT toTypeName(d38) AS d38, toTypeName(d19) AS d19, toTypeName(d18) AS d18 FROM (${fits.sql().sql})`, wireParams(fits.sql())), [{ d38: "Decimal(38, 10)", d19: "Decimal(38, 4)", d18: "Decimal(38, 4)" }]);
+    const { d38, d19, d18 } = db.typed(fits.sql().sql, wireParams(fits.sql())).types;
+    assert.deepEqual({ d38, d19, d18 }, { d38: "Decimal(38, 10)", d19: "Decimal(38, 4)", d18: "Decimal(38, 4)" });
     // A 19-digit input that leaves 19 digits still fits in 38; two 38-digit maxima do not, and the query fails (error 407, which chdf reports as E-SERVER).
     assert.deepEqual(db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d19: r.d19.sum(), d18: r.d18.sum() })), settings), [{ d19: "1999999999999999.9998", d18: "199999999999999.9998" }]);
     assert.throws(() => db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d38: r.d38.sum() })), settings), /Code: 407\b/);

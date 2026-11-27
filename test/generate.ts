@@ -604,6 +604,9 @@ export function tailSteps(seed: number, frame: Fr, options: Omit<Options, "accep
     return [{ verb: "assign", exprs: [[a, large]] }, use];
   }
   if (roll < 0.75) {
+    // A reduction of every row whose only measure is a null test or an empty list of a reduction: what a lowering to a constant
+    // would leave with no reduction in its stage (decision 0040).
+    if (next() < 0.3) return [{ verb: "agg", keys: null, dropNull: false, measures: [[a, next() < 0.5 ? call(next() < 0.5 ? "isNull" : "notNull", call("sum", x)) : call("isIn", call("sum", x), { v: [] })]] }];
     const [lo, hi] = next() < 0.5 ? [7, 0] : [0, 7];
     const test = next() < 0.7 ? call("between", { x: "col", name: a }, { v: lo }, { v: hi }) : call("and", call("gt", { x: "col", name: a }, { v: 100 }), call("lt", { x: "col", name: a }, { v: 5 }));
     const then = pick<Step[]>([[{ verb: "select", names: [b] }], [{ verb: "drop", names: [a] }], [{ verb: "drop", names: [a] }, { verb: "rename", pairs: [[b, c]] }], []]);
