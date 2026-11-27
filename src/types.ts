@@ -145,9 +145,27 @@ export const UINT64: RType = t.UInt64.rt;
 export const nullable = (rt: RType, on = true): RType => (rt.nullable === on ? rt : Object.freeze({ ...rt, nullable: on }));
 export const isNumeric = (rt: RType): boolean => rt.kind === "int" || rt.kind === "float" || rt.kind === "decimal" || rt.kind === "any";
 
-/** Whether two types may be compared (contracts: `Peer`). */
+/**
+ * Whether two types may be compared (contracts: `Peer`). An integer compares with every number, but a decimal and a
+ * float do not compare with each other, and a `Date` does not compare with a `DateTime` (S27): each needs a cast.
+ */
 export function comparable(a: RType, b: RType): boolean {
   if (a.kind === "any" || b.kind === "any") return true;
-  const family = (k: Kind) => (k === "int" || k === "float" || k === "decimal" ? "number" : k === "enum" ? "string" : k === "date" ? "time" : k);
-  return family(a.kind) === family(b.kind);
+  // Two arrays compare when what they hold compares, and two maps when their keys and their values do. A tuple is
+  // opaque here, and records nothing of what it holds.
+  if (a.kind === "array" && b.kind === "array") return !a.item || !b.item || comparable(a.item, b.item);
+  if (a.kind === "map" && b.kind === "map") return !a.key || !b.key || !a.item || !b.item || (comparable(a.key, b.key) && comparable(a.item, b.item));
+  if (a.kind === b.kind) return true;
+  return /^(int (float|decimal)|(float|decimal) int|string enum|enum string)$/.test(`${a.kind} ${b.kind}`);
+}
+
+/** The fix for one of the two pairs S27 says do not compare, inside an array or a map too, and nothing for any other pair. */
+export function castOneSide(a: RType, b: RType): string | undefined {
+  if (a.kind === b.kind && (a.kind === "array" || a.kind === "map")) {
+    return (a.key && b.key && castOneSide(a.key, b.key)) || (a.item && b.item ? castOneSide(a.item, b.item) : undefined);
+  }
+  const kinds = `${a.kind} ${b.kind}`;
+  if (/^(date time|time date)$/.test(kinds)) return "Cast one side, in a stated zone.";
+  if (/^(float decimal|decimal float)$/.test(kinds)) return "Cast one side: d.cast(t.Float64), or the float to a decimal.";
+  return undefined;
 }

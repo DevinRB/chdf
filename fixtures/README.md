@@ -46,7 +46,7 @@ assert.equal(report(source, verdict), "");
 
 The interpreter is the second caller of `check`. It is given `inputs.tables` (column types and rows, as canonical text) and the plan parsed from its canonical bytes, and nothing of the compiler.
 
-**A source that declines has not agreed.** A source answers `{ declined: "why" }` when it cannot or will not answer, and `check` reports it apart from agreement. The interpreter declines a case in which it meets something it holds the spec not to decide (`UNSPECIFIED` and `INDETERMINATE` in `test/reference.ts`, issue #110), and names it: today `enum-order`, sorting by an Enum, in two cases. It and the embedded engine decline the one case asked as another identity. `sources.json` records each decline with its reason, `REVIEW.md` lists them under "Where the sources stand", and the test names them one by one, so a new decline fails it.
+**A source that declines has not agreed.** A source answers `{ declined: "why" }` when it cannot or will not answer, and `check` reports it apart from agreement. The interpreter declines a case in which it meets something it holds the spec not to decide (`UNSPECIFIED` and `INDETERMINATE` in `test/reference.ts`), and names it: none today, since the two cases it declined as `enum-order`, sorting by an Enum, are decided (issue #110, decision 0036). It and the embedded engine decline the one case asked as another identity. `sources.json` records each decline with its reason, `REVIEW.md` lists them under "Where the sources stand", and the test names them one by one, so a new decline fails it.
 
 ## Changing a fixture
 

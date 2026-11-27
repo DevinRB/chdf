@@ -41,6 +41,17 @@ use_skip_indexes_on_data_read
 validate_enum_literals_in_operators
 value_counts
 wait_end_of_query
+avgOrNull
+notEmpty
+toDecimal128
+toDecimal256
+toDateTime
+toFloat32
+toFloat64
+toInt128
+toInt256
+toUInt128
+toUInt256
 # Examples and history
 bsPrice
 hydrateEnums

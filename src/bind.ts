@@ -14,7 +14,7 @@
 
 import type { Advisory } from "../spec/contracts.ts";
 import { fail, fixFor, nearest, notYet } from "./errors.ts";
-import { Ex, Placeholder, count, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, Placeholder, count, noNaN, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
 import { Fr, listed } from "./frame.ts";
 import type { Named, PlanNode } from "./plan.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
@@ -74,6 +74,8 @@ const NONE: ReadonlyMap<string, unknown> = new Map();
 
 class Binder {
   readonly user = new Map<string, UserParam>();
+  /** The parameters that stand as an operand of a comparison or in a list, where a NaN is refused (S27). */
+  readonly compared = new Set<string>();
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
 
@@ -152,6 +154,7 @@ class Binder {
       case "bin": {
         // An untyped parameter takes the type of what it is compared with (S25). Only a plan that arrived as data has one on the left.
         const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
+        if (compared) for (const side of [node.lhs, node.rhs]) if (side.kind === "param") this.compared.add(side.name);
         if (compared && untyped(node.lhs)) {
           const rhs = ex(node.rhs);
           return (rhs as unknown as Call)[METHOD[TURNED[node.op] ?? node.op]!]!(this.#use(node.lhs, rhs.rt, criterion));
@@ -160,6 +163,7 @@ class Binder {
         return (lhs as unknown as Call)[METHOD[node.op]!]!(compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion) : ex(node.rhs, lhs));
       }
       case "in": {
+        for (const value of node.values) if (value.kind === "param") this.compared.add(value.name);
         const arg = ex(node.arg);
         const [first] = node.values;
         if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#use(first, arg.rt, criterion, true));
@@ -248,11 +252,30 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
       }
     } else if (info.many) {
       if (!Array.isArray(value)) fail("E-TYPE", `${what} is a list.`);
-      params.push({ name, type: info.type, value: (value as unknown[]).map((item) => canonical(item, info.rt, what)) });
-    } else params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
+      const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
+      for (const item of items) noNaN(item, info.rt, `An entry of the parameter ${JSON.stringify(name)}`);
+      params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items) : items });
+    } else {
+      params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
+      if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);
+    }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
   return { root, sources, cols, user, omitted, flagged, params, unbound };
+}
+
+/**
+ * A list of floats as it is sent: `isIn` is the `or` of `eq`, and 0 equals -0, where the server's `IN` tells them
+ * apart. So a zero in the list is sent as both zeros, the other just after it, and `params` shows the list as sent (S27).
+ */
+export function bothZeros(items: readonly string[]): readonly string[] {
+  const out: string[] = [];
+  for (const item of items) {
+    out.push(item);
+    const twin = item === "0" ? "-0" : item === "-0" ? "0" : undefined;
+    if (twin && !items.includes(twin) && !out.includes(twin)) out.push(twin);
+  }
+  return out;
 }
 
 /** The whole compiler: pass 1, then the SQL of what it bound. Every plan pass 1 binds has a lowering, so nothing refuses between the two. */

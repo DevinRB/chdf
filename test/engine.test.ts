@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { count, lit, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { catalog, count, lit, loadPlan, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
 import { corpus } from "./corpus.ts";
 import { setParams } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
 import { rng } from "./generate.ts";
+import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
 const both = [0, 1] as const;
@@ -472,6 +473,229 @@ test("S26 [fixture]: an omitted parameter removes its criterion from a reduction
   assert.deepEqual(db.run(frame.bind({ lo: undefined, hi: 2 })), [{ all: "4", buys: "2", either: "1" }]);
 });
 
+// ---- issue #110: results the spec left open, as decision 0036 rules them ------------------------------------------------
+
+/**
+ * Six floats a reader sees as three values (NaN, 0, 1), with the bits the server keeps them by: NaN as written, NaN with
+ * its sign bit set (what 0/0 is on some machines), NaN with another payload, 0, -0 and 1. Beside them a NULL, and the
+ * same as a Float32. What a float key, distinct and nunique are checked on (S5), and what NaN sorts and reduces on (S2, S3).
+ */
+const floatsTable = (() => {
+  let made = false;
+  return () => {
+    if (!made) {
+      db.exec("CREATE TABLE market.floats110 (k UInt8, x Float64, n Nullable(Float64), s Float32) ENGINE = Memory");
+      db.exec(`INSERT INTO market.floats110 SELECT number + 1,
+        [nan, reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808), reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1), 0., -0., 1., 1.][number + 1],
+        [nan, NULL, reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1), 0., -0., 1., NULL][number + 1],
+        [toFloat32(nan), reinterpretAsFloat32(reinterpretAsUInt32(toFloat32(nan)) + 2147483648), toFloat32(nan), toFloat32(0), toFloat32(-0.), toFloat32(1), toFloat32(1)][number + 1]
+        FROM numbers(7)`);
+      made = true;
+    }
+    return tableRef("market", "floats110", { k: t.UInt8, x: t.Float64, n: t.Nullable(t.Float64), s: t.Float32 });
+  };
+})();
+
+test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, under distinct, in nunique, and so in valueCounts and distinctValues, whatever the analyzer", () => {
+  const floats = floatsTable();
+  // The control: the server keeps a float key by its bits, so the three values of x are six keys, and of s five.
+  assert.deepEqual(db.query("SELECT uniqExact(x) AS x, uniqExact(s) AS s, (SELECT count() FROM (SELECT DISTINCT x FROM market.floats110)) AS d FROM market.floats110"), [{ x: "6", s: "5", d: "6" }]);
+  for (const enable_analyzer of both) {
+    const settings = { enable_analyzer };
+    const groups = (by: "x" | "n" | "s") => db.run(floats.groupBy(by).agg(() => ({ c: count() })).sortBy(by), settings);
+    assert.deepEqual(groups("x"), [{ x: "0", c: "2" }, { x: "1", c: "2" }, { x: "nan", c: "3" }]);
+    assert.deepEqual(groups("n"), [{ n: "0", c: "2" }, { n: "1", c: "1" }, { n: "nan", c: "2" }, { n: null, c: "2" }]);
+    assert.deepEqual(groups("s"), [{ s: "0", c: "2" }, { s: "1", c: "2" }, { s: "nan", c: "3" }]);
+    assert.deepEqual(db.run(floats.select("x", "s").distinct().sortBy("x"), settings), [{ x: "0", s: "0" }, { x: "1", s: "1" }, { x: "nan", s: "nan" }]);
+    assert.deepEqual(db.run(floats.agg((r) => ({ x: r.x.nunique(), n: r.n.nunique(), s: r.s.nunique(), w: r.x.nunique().where(r.k.le(5)) })), settings), [{ x: "3", n: "3", s: "3", w: "2" }]);
+    assert.deepEqual(db.run(floats.valueCounts("x", { order: "value" }), settings), [{ value: "0", count: "2" }, { value: "1", count: "2" }, { value: "nan", count: "3" }]);
+    assert.deepEqual(db.run(floats.distinctValues("n"), settings), [{ value: "0" }, { value: "1" }, { value: "nan" }, { value: null }]);
+  }
+  // The key keeps its type and its nullability, and a dropped NULL key is still dropped.
+  const typed = floats.groupBy(["x", "n", "s"], { dropNull: true }).agg(() => ({ c: count() }));
+  assert.deepEqual(db.query(`SELECT toTypeName(x) AS x, toTypeName(n) AS n, toTypeName(s) AS s, count() AS rows FROM (${typed.sql().sql})`, wireParams(typed.sql())), [{ x: "Float64", n: "Nullable(Float64)", s: "Float32", rows: "3" }]);
+});
+
+test("S5 [fixture]: a float inside an array or a map that is a key, under distinct or in nunique, is kept by its bits, as it is: S5's rule reaches a float key and not inside one", () => {
+  db.exec("CREATE TABLE market.inside110 (k UInt8, a Array(Float64), m Map(String, Float64)) ENGINE = Memory");
+  db.exec(`INSERT INTO market.inside110 SELECT number + 1,
+    [[nan], [reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808)], [reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1)], [0.], [-0.], [1.]][number + 1],
+    map('v', [nan, reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808), reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1), 0., -0., 1.][number + 1])
+    FROM numbers(6)`);
+  const inside = tableRef("market", "inside110", { k: t.UInt8, a: t.Array(t.Float64), m: t.Map(t.String, t.Float64) });
+  // Six arrays a reader sees as three, [NaN], [0] and [1], and the same as maps: six keys, where a float key is three (decision 0036, provisional).
+  for (const enable_analyzer of both) {
+    const settings = { enable_analyzer };
+    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })), settings).length, 6);
+    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })), settings).length, 6);
+    assert.equal(db.run(inside.select("a").distinct(), settings).length, 6);
+    assert.equal(db.run(inside.distinctValues("m"), settings).length, 6);
+    assert.deepEqual(db.run(inside.agg((r) => ({ a: r.a.nunique(), m: r.m.nunique() })), settings), [{ a: "6", m: "6" }]);
+  }
+});
+
+test("S2, S3 [fixture]: NaN sorts beside NULL, nearer the values, in both directions; min, max and quantile pass over it, sum and mean carry it, and the counts count it", () => {
+  const floats = floatsTable();
+  // n at rows 1, 3, 4, 6 and 7 is two NaNs of different bits, 0, 1 and NULL.
+  const sorted = (dir: "asc" | "desc", nulls: "first" | "last", enable_analyzer: 0 | 1) =>
+    db.run(floats.filter((r) => r.k.isIn([1, 3, 4, 6, 7])).select("n").sortBy({ by: "n", dir, nulls }), { enable_analyzer }).map((row) => row["n"]);
+  for (const enable_analyzer of both) {
+    assert.deepEqual(sorted("asc", "last", enable_analyzer), ["0", "1", "nan", "nan", null]);
+    assert.deepEqual(sorted("desc", "last", enable_analyzer), ["1", "0", "nan", "nan", null]);
+    assert.deepEqual(sorted("asc", "first", enable_analyzer), [null, "nan", "nan", "0", "1"]);
+    assert.deepEqual(sorted("desc", "first", enable_analyzer), [null, "nan", "nan", "1", "0"]);
+  }
+  // Over NaN, 1, 3 with the NaN in each position, and over NaN alone.
+  db.exec("CREATE TABLE market.nan3 (g UInt8, a Float64) ENGINE = Memory");
+  db.exec("INSERT INTO market.nan3 VALUES (1, nan), (1, 1), (1, 3), (2, 1), (2, nan), (2, 3), (3, 1), (3, 3), (3, nan), (4, nan), (4, nan)");
+  const nan3 = tableRef("market", "nan3", { g: t.UInt8, a: t.Float64 });
+  for (const settings of [{}, { aggregate_functions_null_for_empty: 1 }, { enable_analyzer: 0 }] as Record<string, number>[]) {
+    assert.deepEqual(db.run(nan3.groupBy("g").agg((r) => ({ lo: r.a.min(), hi: r.a.max(), med: r.a.median(), q: r.a.quantile(0.25), s: r.a.sum(), m: r.a.mean(), c: r.a.count(), u: r.a.nunique() })).sortBy("g"), settings), [
+      { g: "1", lo: "1", hi: "3", med: "2", q: "1.5", s: "nan", m: "nan", c: "3", u: "3" },
+      { g: "2", lo: "1", hi: "3", med: "2", q: "1.5", s: "nan", m: "nan", c: "3", u: "3" },
+      { g: "3", lo: "1", hi: "3", med: "2", q: "1.5", s: "nan", m: "nan", c: "3", u: "3" },
+      { g: "4", lo: "nan", hi: "nan", med: "nan", q: "nan", s: "nan", m: "nan", c: "2", u: "1" },
+    ]);
+  }
+});
+
+test("S27 [fixture]: isIn is the or of eq, so a zero in its list matches both zeros, written and bound, and NaN is in no list, whatever the analyzer", () => {
+  const floats = floatsTable();
+  const ks = (frame: { sql(): unknown }, enable_analyzer: 0 | 1) => db.run(frame as never, { enable_analyzer }).map((row) => row["k"]).sort();
+  // The control: the server's IN tells -0 from 0 where = does not.
+  assert.deepEqual(db.query("SELECT groupArray(k) AS eq, (SELECT groupArray(k) FROM (SELECT k FROM market.floats110 WHERE x IN (-0.) ORDER BY k)) AS listed FROM (SELECT k FROM market.floats110 WHERE x = -0. ORDER BY k)"), [{ eq: "[4,5]", listed: "[5]" }]);
+  for (const enable_analyzer of both) {
+    for (const zero of [0, -0]) {
+      assert.deepEqual(ks(floats.filter((r) => r.x.eq(zero)).select("k"), enable_analyzer), ["4", "5"], `eq(${Object.is(zero, -0) ? "-0" : "0"})`);
+      assert.deepEqual(ks(floats.filter((r) => r.x.isIn([zero, 1])).select("k"), enable_analyzer), ["4", "5", "6", "7"]);
+      assert.deepEqual(ks(floats.filter((r) => r.x.isIn(param("l"))).bind({ l: [zero] }).select("k"), enable_analyzer), ["4", "5"]);
+      assert.deepEqual(ks(floats.filter((r) => r.s.isIn([zero])).select("k"), enable_analyzer), ["4", "5"]);
+      assert.deepEqual(ks(floats.filter((r) => r.n.isIn(param("l"))).bind({ l: [zero] }).select("k"), enable_analyzer), ["4", "5"]);
+      assert.deepEqual(ks(floats.filter((r) => r.x.isIn([zero]).not()).select("k"), enable_analyzer), ["1", "2", "3", "6", "7"]);
+    }
+    // Both zeros written already: nothing is added, and the answer is the same.
+    assert.deepEqual(ks(floats.filter((r) => r.x.isIn([0, -0])).select("k"), enable_analyzer), ["4", "5"]);
+  }
+});
+
+test("S27 [fixture]: a list entry that is not a literal, which a plan that arrived as data holds, matches both zeros beside a float, bound or sent later, whatever the analyzer", () => {
+  floatsTable();
+  const model = catalog(snapshotOf([table("market", "floats110", [["k", "UInt8"], ["x", "Float64"], ["n", "Nullable(Float64)"], ["s", "Float32"]])]));
+  const planOf = (on: string, values: object[]) => loadPlan(JSON.stringify({ irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [["k", { kind: "col", name: "k" }]], source: { kind: "filter", source: { kind: "scan", database: "market", table: "floats110", final: false }, predicates: [{ kind: "in", arg: { kind: "col", name: on }, values }] } } }), { mode: "safe" });
+  const ks = (frame: { sql(): unknown }, enable_analyzer: 0 | 1, sent: Record<string, unknown> = {}) => db.run(frame as never, { enable_analyzer }, sent).map((row) => row["k"]).sort();
+  for (const enable_analyzer of both) {
+    for (const zero of [0, -0]) {
+      for (const on of ["x", "n", "s"]) {
+        assert.deepEqual(ks(model.frame(planOf(on, [{ kind: "param", name: "z" }])).bind({ z: zero }), enable_analyzer), ["4", "5"], `${on}, bound ${Object.is(zero, -0) ? "-0" : "0"}`);
+      }
+      assert.deepEqual(ks(model.frame(planOf("x", [{ kind: "param", name: "z", type: "Float64" }, { kind: "param", name: "y" }])).bind({ z: zero, y: 1 }), enable_analyzer), ["4", "5", "6", "7"]);
+      assert.deepEqual(ks(model.frame(planOf("x", [{ kind: "lit", type: "Float64", value: "2" }, { kind: "param", name: "z" }])).bind({ z: zero }), enable_analyzer), ["4", "5"]);
+      const late = model.frame(planOf("x", [{ kind: "param", name: "z", optional: true }]));
+      assert.deepEqual(ks(late, enable_analyzer, setParams(late, { z: zero })), ["4", "5"], "sent later");
+      assert.deepEqual(ks(late, enable_analyzer), ["1", "2", "3", "4", "5", "6", "7"], "omitted");
+    }
+  }
+  // The control: the server's IN of one parameter keeps only the zero sent.
+  assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x IN ({z:Float64}) ORDER BY k)", { z: "-0" }), [{ ks: "[5]" }]);
+});
+
+test("S27 [fixture]: a chain of equalities as chdf writes it is not rewritten to IN, which would tell -0 from 0 (#130)", () => {
+  const floats = floatsTable();
+  for (const enable_analyzer of both) {
+    // Every or is two operands in parentheses, which the server does not read as one chain.
+    const chain = floats.filter((r) => r.x.eq(-0).or(r.x.eq(1)).or(r.x.eq(2))).select("k");
+    assert.match(chain.sql().sql, /\(\(\(_chdf_0\.`x` = \{_chdf_p0:Float64\}\) OR \(_chdf_0\.`x` = \{_chdf_p1:Float64\}\)\) OR \(_chdf_0\.`x` = \{_chdf_p2:Float64\}\)\)/);
+    assert.deepEqual(db.run(chain, { enable_analyzer }).map((row) => row["k"]).sort(), ["4", "5", "6", "7"]);
+  }
+  // The server's defect, as it is: the same three equalities written flat are rewritten, and lose the 0. If this fails the server
+  // no longer rewrites them so, and only this line goes.
+  assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x = -0. OR x = 1 OR x = 2 ORDER BY k)"), [{ ks: "[5,6,7]" }]);
+});
+
+test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written or bound, so its not keeps every row; a list that is not empty gives NULL for NULL, whatever the analyzer", () => {
+  db.exec("CREATE TABLE market.nulls110 (k UInt8, v Nullable(Int32)) ENGINE = Memory");
+  db.exec("INSERT INTO market.nulls110 VALUES (1, NULL), (2, 1), (3, 2)");
+  const nulls = tableRef("market", "nulls110", { k: t.UInt8, v: t.Nullable(t.Int32) });
+  // The control: the server's IN of an empty bound list is NULL for NULL, so NOT of it drops the row.
+  assert.deepEqual(db.query("SELECT groupArray(ifNull(toString(v IN {l:Array(Int32)}), 'NULL')) AS is_in FROM (SELECT v FROM market.nulls110 ORDER BY k)", { l: "[]" }), [{ is_in: "['NULL','0','0']" }]);
+  const shown = (list: number[], enable_analyzer: 0 | 1) => {
+    const frame = nulls.select((r) => ({ k: r.k, written: r.v.isIn(list), bound: r.v.isIn(param("l")) })).bind({ l: list }).sortBy("k");
+    return db.run(frame, { enable_analyzer }).map((row) => `${row["written"] ?? "NULL"} ${row["bound"] ?? "NULL"}`);
+  };
+  const kept = (list: number[], enable_analyzer: 0 | 1) => db.run(nulls.filter((r) => r.v.isIn(param("l")).not()).bind({ l: list }).select("k"), { enable_analyzer }).map((row) => row["k"]).sort();
+  for (const enable_analyzer of both) {
+    // Written empty, the list is the constant false; bound, it is 0 behind notEmpty. Neither is NULL.
+    assert.deepEqual(shown([], enable_analyzer), ["false 0", "false 0", "false 0"]);
+    assert.deepEqual(shown([1], enable_analyzer), ["NULL NULL", "1 1", "0 0"]);
+    assert.deepEqual(kept([], enable_analyzer), ["1", "2", "3"]);
+    assert.deepEqual(kept([1], enable_analyzer), ["3"]);
+    // Left for whoever runs it, the list is the same criterion behind its flag.
+    const late = nulls.filter((r) => r.v.isIn(param.optional("l")).not()).select("k");
+    assert.deepEqual(db.run(late, { enable_analyzer }, setParams(late, { l: [] })).map((row) => row["k"]).sort(), ["1", "2", "3"]);
+  }
+});
+
+test("S14 [fixture]: the mean of integers is the exact sum over the count and does not wrap, at every width, whatever the session says", () => {
+  db.exec("CREATE TABLE market.means110 (g UInt8, i8 Int8, u16 UInt16, i32 Int32, u32 UInt32, i64 Int64, u64 UInt64, i128 Int128, u128 UInt128, i256 Int256, u256 UInt256, n Nullable(Int64)) ENGINE = Memory");
+  // Group 1: each type's largest value, twice. Group 2: three times 2^53 + 1 and 1, whose mean is exactly 6755399441055745.
+  db.exec(`INSERT INTO market.means110 SELECT 1, 127, 65535, 2147483647, 4294967295, 9223372036854775807, 18446744073709551615,
+    toInt128('170141183460469231731687303715884105727'), toUInt128('340282366920938463463374607431768211455'),
+    toInt256('57896044618658097711785492504343953926634992332820282019728792003956564819967'),
+    toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935'), NULL FROM numbers(2)`);
+  db.exec("INSERT INTO market.means110 SELECT 2, 1, 1, 1, 1, [9007199254740993, 9007199254740993, 9007199254740993, 1][number + 1], 1, 1, 1, 1, 1, NULL FROM numbers(4)");
+  const means = tableRef("market", "means110", { g: t.UInt8, i8: t.Int8, u16: t.UInt16, i32: t.Int32, u32: t.UInt32, i64: t.Int64, u64: t.UInt64, i128: t.Int128, u128: t.UInt128, i256: t.Int256, u256: t.UInt256, n: t.Nullable(t.Int64) });
+  const cols = ["i8", "u16", "i32", "u32", "i64", "u64", "i128", "u128", "i256", "u256", "n"] as const;
+  const frame = means.groupBy("g").agg((r) => Object.fromEntries(cols.map((c) => [c, r[c].mean()])) as Record<(typeof cols)[number], ReturnType<typeof r.i8.mean>>).sortBy("g");
+  // The control: the server's own mean wraps from 64 bits up. The mean of two Int64 maxima is -1.
+  assert.deepEqual(db.query("SELECT avgOrNull(i64) AS i64, avgOrNull(i128) AS i128, avgOrNull(u256) AS u256 FROM market.means110 WHERE g = 1"), [{ i64: "-1", i128: "-1", u256: "5.78960446186581e76" }]);
+  for (const settings of [{}, { aggregate_functions_null_for_empty: 1 }, { enable_analyzer: 0 }] as Record<string, number>[]) {
+    assert.deepEqual(db.run(frame, settings), [
+      // Of 256 bits there is nothing wider: the mean is over the values as Float64, which here is exact to the last place shown (§17).
+      { g: "1", i8: "127", u16: "65535", i32: "2147483647", u32: "4294967295", i64: "9223372036854776000", u64: "18446744073709552000", i128: "1.7014118346046923e38", u128: "3.402823669209385e38", i256: "5.78960446186581e76", u256: "1.157920892373162e77", n: null },
+      { g: "2", i8: "1", u16: "1", i32: "1", u32: "1", i64: "6755399441055745", u64: "1", i128: "1", u128: "1", i256: "1", u256: "1", n: null },
+    ]);
+    // Over no row it is NULL (S4).
+    assert.deepEqual(db.run(means.filter((r) => r.g.eq(9)).agg((r) => ({ m: r.i64.mean(), w: r.i64.mean().where(r.g.eq(1)) })), settings), [{ m: null, w: null }]);
+  }
+  assert.deepEqual(db.query(`SELECT toTypeName(i64) AS t FROM (${frame.sql().sql})`, wireParams(frame.sql()))[0], { t: "Nullable(Float64)" });
+});
+
+test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the query fails with the server's overflow error, whatever the session says", () => {
+  db.exec("CREATE TABLE market.decimals110 (g UInt8, d38 Decimal(38, 10), d19 Decimal(19, 4), d18 Decimal(18, 4)) ENGINE = Memory");
+  db.exec(`INSERT INTO market.decimals110 VALUES
+    (1, '9999999999999999999999999999.9999999999', '999999999999999.9999', '99999999999999.9999'),
+    (1, '9999999999999999999999999999.9999999999', '999999999999999.9999', '99999999999999.9999'),
+    (2, '9999999999999999999999999999.9999999999', '-999999999999999.9999', '0.0001'),
+    (2, '-0.0000000001', '0.0001', '0.0001'),
+    (3, '9999999999999999999999999999.9999999999', '0', '0'), (3, '1', '0', '0'),
+    (4, '9999999999999999999999999999.9999999999', '0', '0'), (4, '7014118346046923173168730371.5884105728', '0', '0'),
+    (5, '9999999999999999999999999999.9999999999', '0', '0'), (5, '7014118346046923173168730371.5884105729', '0', '0'),
+    (6, '-9999999999999999999999999999.9999999999', '0', '0'), (6, '-7014118346046923173168730371.5884105729', '0', '0'),
+    (7, '-9999999999999999999999999999.9999999999', '0', '0'), (7, '-7014118346046923173168730371.5884105730', '0', '0')`);
+  const decimals = tableRef("market", "decimals110", { g: t.UInt8, d38: t.Decimal(38, 10), d19: t.Decimal(19, 4), d18: t.Decimal(18, 4) });
+  // The control: the server's sum of two Decimal(38, 10) maxima wraps, with no error.
+  assert.deepEqual(db.query("SELECT toString(sum(d38)) AS s FROM market.decimals110 WHERE g = 1"), [{ s: "-14028236692093846346337460743.1768211458" }]);
+  for (const settings of [{}, { aggregate_functions_null_for_empty: 1 }, { enable_analyzer: 0 }] as Record<string, number>[]) {
+    // What fits is exact, at the type the contracts give: 38 digits at the input's scale.
+    const fits = decimals.filter((r) => r.g.eq(2)).agg((r) => ({ d38: r.d38.sum(), d19: r.d19.sum(), d18: r.d18.sum(), where: r.d38.sum().where(r.d38.lt("0")) }));
+    assert.deepEqual(db.run(fits, settings), [{ d38: "9999999999999999999999999999.9999999998", d19: "-999999999999999.9998", d18: "0.0002", where: "-0.0000000001" }]);
+    assert.deepEqual(db.query(`SELECT toTypeName(d38) AS d38, toTypeName(d19) AS d19, toTypeName(d18) AS d18 FROM (${fits.sql().sql})`, wireParams(fits.sql())), [{ d38: "Decimal(38, 10)", d19: "Decimal(38, 4)", d18: "Decimal(38, 4)" }]);
+    // A 19-digit input that leaves 19 digits still fits in 38; two 38-digit maxima do not, and the query fails (error 407, which chdf reports as E-SERVER).
+    assert.deepEqual(db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d19: r.d19.sum(), d18: r.d18.sum() })), settings), [{ d19: "1999999999999999.9998", d18: "199999999999999.9998" }]);
+    assert.throws(() => db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d38: r.d38.sum() })), settings), /Code: 407\b/);
+    // What a Decimal(38, 10) holds is its 128 bits, a little past 38 digits: as far as 2^127 - 1 raw units the sum is exact and
+    // can show 39 digits, and one unit past it is error 407. So is the least, -2^127, and one below it.
+    const band = (g: number) => db.run(decimals.filter((r) => r.g.eq(g)).agg((r) => ({ d38: r.d38.sum() })), settings);
+    assert.deepEqual(band(3), [{ d38: "10000000000000000000000000000.9999999999" }]);
+    assert.deepEqual(band(4), [{ d38: "17014118346046923173168730371.5884105727" }]);
+    assert.throws(() => band(5), /Code: 407\b/);
+    assert.deepEqual(band(6), [{ d38: "-17014118346046923173168730371.5884105728" }]);
+    assert.throws(() => band(7), /Code: 407\b/);
+    // Over no row it is 0 (S4).
+    assert.deepEqual(db.run(decimals.filter((r) => r.g.eq(9)).agg((r) => ({ d38: r.d38.sum() })), settings), [{ d38: "0" }]);
+  }
+});
+
 test("§4.4: value lists are ordinary plans", () => {
   assert.deepEqual(db.run(trades.valueCounts("symbol")), [{ value: "QQQ", count: "2" }, { value: "SPY", count: "2" }]);
   assert.deepEqual(db.run(trades.valueCounts("side")), [{ value: "BUY", count: "3" }, { value: "SELL", count: "1" }]);
@@ -650,7 +874,12 @@ test("L8, S25 [fixture]: a bound list reaches the server as a list of its type, 
   const qty = (list: BindValue, on: "qty" | "price" | "symbol" | "ts") =>
     db.run(trades.filter((r) => (r[on] as typeof r.qty).isIn(param("list"))).bind({ list }).select("qty").sortBy("qty")).map((row) => row["qty"]);
   assert.deepEqual(qty([1, 5, 4_000_000_000], "qty"), ["1", "5"]);
-  assert.deepEqual(qty([10, 40, NaN, -Infinity, 1e21, -0], "price"), ["3", "5"]);
+  // A NaN in the list is refused (S27): the server's IN finds a NaN by its bits where = finds none. A NaN that is bound where
+  // nothing compares it still reaches the server as itself.
+  assert.deepEqual(qty([10, 40, -Infinity, 1e21, -0], "price"), ["3", "5"]);
+  assert.throws(() => qty([10, NaN], "price"), /^ChdfError: E-TYPE: An entry of the parameter "list" is NaN/);
+  const nan = trades.filter((r) => r.qty.eq(5)).select(() => ({ v: param("v", t.Float64) })).bind({ v: NaN });
+  assert.deepEqual(db.query(`SELECT isNaN(v) AS nan, hex(reinterpretAsUInt64(v)) AS bits FROM (${nan.sql().sql})`, wireParams(nan.sql())), [{ nan: "1", bits: "7FF8000000000000" }]);
   assert.deepEqual(qty(["QQQ", "it's", "a,b", "[", "\\"], "symbol"), ["2", "3"]);
   assert.deepEqual(qty(["2026-10-05T14:33:00.500Z", new Date("2026-10-05T14:30:00Z")], "ts"), ["3", "5"]);
   assert.deepEqual(qty([], "qty"), []);

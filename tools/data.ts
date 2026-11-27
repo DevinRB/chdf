@@ -6,7 +6,7 @@
 //   reductions.json  the cells of spec §5.3, generated from the contracts; none established yet
 //   types.json       the operator and promotion table of spec §6.1, generated from the contracts,
 //                    and the run on a server that held the library to it, cell by cell
-//   rules.json       the statements of L1–L15 and S1–S26, generated from LAWS.md, for the guide (§3.2)
+//   rules.json       the statements of L1–L15 and S1–S27, generated from LAWS.md, for the guide (§3.2)
 //   fixes.json       each code's fix and nothing else, generated from errors.json: the slice the core
 //                    entry point imports, so that it does not carry what only the guide renders (decision 0022)
 //
@@ -402,7 +402,7 @@ export interface RulesFile {
   readonly source: string;
   /** L1–L15: "for all `forAll`, it holds that `holds`". */
   readonly laws: readonly { readonly id: string; readonly forAll: string; readonly holds: string }[];
-  /** S1–S26, as LAWS.md states them. */
+  /** S1–S27, as LAWS.md states them. */
   readonly rules: readonly { readonly id: string; readonly rule: string }[];
 }
 

@@ -72,14 +72,12 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
   const verdict = check(referenceSource, fixtures);
   assert.equal(report(referenceSource, verdict), "");
   // What it declines is listed here, so that a decline is seen and never mistaken for agreement. Each is recorded
-  // in fixtures/sources.json and shown in REVIEW.md: the two cases it holds the spec not to decide, because they
-  // sort by an Enum (`UNSPECIFIED["enum-order"]` in test/reference.ts, issue #110), and the one asked as another identity.
+  // in fixtures/sources.json and shown in REVIEW.md: the one asked as another identity. The two cases that sort by an
+  // Enum, which it declined while issue #110 held that order open, it answers now (decision 0036).
   assert.deepEqual(verdict.declined, [
-    { what: "trades and quotes / exact statistics", why: "enum-order" },
-    { what: "discovery / status, listed", why: "enum-order" },
     { what: "discovery / region, counted by the restricted identity", why: "no identities" },
   ]);
-  assert.equal(verdict.agreed.length, 27);
+  assert.equal(verdict.agreed.length, 29);
   // What is recorded of it is what it does now.
   const sources = readSources();
   for (const fixture of fixtures) {

@@ -268,7 +268,8 @@
       ]
     },
     "interpreter": {
-      "declined": "enum-order"
+      "version": "test/reference.ts",
+      "profiles": []
     }
   },
   "trades and quotes / a half-open range, to the nanosecond": {
@@ -657,7 +658,8 @@
       ]
     },
     "interpreter": {
-      "declined": "enum-order"
+      "version": "test/reference.ts",
+      "profiles": []
     }
   },
   "discovery / tier, listed": {

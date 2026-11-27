@@ -949,6 +949,32 @@ trades.join(quotes, { on: "symbol", how: "outer" });
 // @ts-expect-error a bucket runs over a time column
 trades.resample("5m", { on: "symbol" });
 
+// S27: a decimal and a float do not compare, nor a Date and a DateTime: one side is cast. An integer compares with either number.
+// @ts-expect-error a decimal does not compare with a float
+trades.c.price.eq(trades.c.fee);
+// @ts-expect-error a float does not compare with a decimal
+trades.c.fee.lt(trades.c.price);
+const numbersCompare = [trades.c.qty.ge(trades.c.fee), trades.c.price.le(trades.c.qty), trades.c.fee.eq(trades.c.qty)] as const;
+assert<Equal<typeof numbersCompare, readonly [Expr<TBool, true>, Expr<TBool, false>, Expr<TBool, true>]>>();
+// S2: an Enum has no order to compare by, on either side; it still equals a string by its label (decision 0036).
+// @ts-expect-error a string is not ordered against an Enum
+trades.c.symbol.lt(trades.c.side);
+// @ts-expect-error a string is not ordered against an Enum, at or above
+trades.c.venue.ge(trades.c.side);
+const enumEquals = [trades.c.symbol.eq(trades.c.side), trades.c.side.ne(trades.c.venue), trades.c.symbol.lt(trades.c.venue)] as const;
+assert<Equal<typeof enumEquals, readonly [Expr<TBool, false>, Expr<TBool, false>, Expr<TBool, false>]>>();
+const days = tableRef("market", "days", { day: t.Date, day32: t.Date32, at: t.DateTime("UTC") });
+// @ts-expect-error a Date does not compare with a DateTime
+days.c.day.eq(days.c.at);
+// @ts-expect-error a DateTime does not compare with a Date
+days.c.at.ge(days.c.day32);
+// @ts-expect-error a relative time is an instant, and no endpoint of a range over a Date
+days.c.day.inRange(ago("7d"), "2026-10-05");
+// @ts-expect-error a Date is no endpoint of a range over a DateTime
+days.c.at.inRange(days.c.day, ago("1h"));
+const sameKind = [days.c.day.eq(days.c.day32), days.c.day.inRange(days.c.day32, "2026-10-05"), days.c.at.inRange(ago("7d"), days.c.at)] as const;
+assert<Equal<typeof sameKind, readonly [Expr<TBool, false>, Expr<TBool, false>, Expr<TBool, false>]>>();
+
 // ---------------------------------------------------------------------------
 // v0.5: what a plan holds (§3.1), and the codes that changed (§13)
 // ---------------------------------------------------------------------------
