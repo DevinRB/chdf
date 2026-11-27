@@ -59,7 +59,8 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   OrderOps: { grain: "row", kinds: /./ },
   NumericOps: { grain: "row", kinds: /^(int|float|decimal)$/ },
   BoolOps: { grain: "row", kinds: /^bool$/ },
-  TimeAccessors: { grain: "row", kinds: /^(time|date)$/ },
+  TimeAccessors: { grain: "row", kinds: /^time$/ },
+  DateAccessors: { grain: "row", kinds: /^date$/ },
   CommonKernels: { grain: "row", kinds: /./ },
   OrderKernels: { grain: "row", kinds: /./ },
   NumericKernels: { grain: "row", kinds: /^(int|float|decimal)$/ },
@@ -122,7 +123,7 @@ const NOT_COMPILED: readonly string[] = [
   "StringAccessors.str.len", "StringAccessors.str.lower", "StringAccessors.str.upper", "StringAccessors.str.slice",
   "StringAccessors.str.contains", "StringAccessors.str.startsWith", "StringAccessors.str.endsWith", "StringAccessors.str.like",
   "StringAccessors.bytes.len", "StringAccessors.bytes.slice",
-  "TimeAccessors.plus", "TimeAccessors.minus",
+  "TimeAccessors.plus", "TimeAccessors.minus", "DateAccessors.plus", "DateAccessors.minus", "DateAccessors.dt.year", "DateAccessors.dt.month", "DateAccessors.dt.day",
   "TimeAccessors.dt.floor", "TimeAccessors.dt.year", "TimeAccessors.dt.month", "TimeAccessors.dt.day", "TimeAccessors.dt.hour", "TimeAccessors.dt.minute", "TimeAccessors.dt.second",
   "MapAccessors.keys", "ArrayAccessors.arr.len", "ArrayAccessors.arr.at", "ArrayAccessors.arr.contains", "ArrayAccessors.arr.map", "ArrayAccessors.arr.filter",
 ];

@@ -54,6 +54,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   BoolOps: ["Expressions", () => probe.c.b],
   StringAccessors: ["Expressions", () => probe.c.s],
   TimeAccessors: ["Expressions", () => probe.c.ts],
+  DateAccessors: ["Expressions", () => probe.c.d],
   MapAccessors: ["Expressions", () => probe.c.m],
   ArrayAccessors: ["Expressions", () => probe.c.a],
   DynamicAccessors: ["Expressions", () => tableRef("probe", "dynamic").col("x")],

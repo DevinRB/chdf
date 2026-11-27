@@ -134,6 +134,12 @@ built     TimeAccessors.dt.day
 built     TimeAccessors.dt.hour
 built     TimeAccessors.dt.minute
 built     TimeAccessors.dt.second
+built     DateAccessors.plus
+built     DateAccessors.minus
+specified DateAccessors.dt.floor
+built     DateAccessors.dt.year
+built     DateAccessors.dt.month
+built     DateAccessors.dt.day
 built     MapAccessors.at
 built     MapAccessors.keys
 built     ArrayAccessors.arr.len

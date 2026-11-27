@@ -56,17 +56,26 @@ test("§3.2: guide() names every verb of verbs.json, with its schema, order and 
   }
 });
 
-test("§3.2: guide() names every built-in of functions.json, with what it takes, on what, and what it gives (decisions/0037)", () => {
+test("§3.2: guide() names every built-in of functions.json, once for each receiver's signature, with what it takes and what it gives (decisions/0037)", () => {
   const { functions } = file<FunctionsFile>("functions.json");
   assert.equal(Object.keys(functions).length, 25);
   const section = under("Built-ins");
-  assert.equal(section.filter((line) => line && !line.startsWith("name(")).length, 25);
-  for (const [name, row] of Object.entries(functions)) {
-    const line = section.find((l) => l.startsWith(`${name}(`));
-    assert.ok(line, `no line for the built-in ${name}`);
-    assert.ok(line.includes(` on ${row.receivers.join(" ")}: ${row.result}`), line);
-    for (const param of [...row.args, ...row.options]) assert.ok(line.includes(`${param.name}${param.optional ? "?" : ""}: ${param.type}`), `${name}: ${param.name} is not on its line`);
+  const signatures = Object.values(functions).flat();
+  assert.equal(section.filter((line) => line && !line.startsWith("name(")).length, signatures.length);
+  for (const [name, rows] of Object.entries(functions)) {
+    for (const row of rows) {
+      const line = section.find((l) => l.startsWith(`${name}(`) && l.includes(` on ${row.receivers.join(" ")}: ${row.result}`));
+      assert.ok(line, `no line for the built-in ${name} on ${row.receivers.join(" ")}`);
+      for (const p of [...row.args, ...row.options]) assert.ok(line.includes(`${p.name}${p.optional ? "?" : ""}: ${p.type}`), `${name}: ${p.name} is not on its line`);
+    }
   }
+  // Each line says one receiver's truth: a Date has no time of day and no zone (6c), and is moved to a Date (6d).
+  assert.ok(section.includes("dt.year() on date: TInt<16, false>"));
+  assert.ok(section.includes("dt.year({ tz?: string }) on time: TInt<16, false>"));
+  assert.ok(section.includes("dt.hour({ tz?: string }) on time: TInt<8, false>"));
+  assert.ok(!section.some((line) => /^dt\.(hour|minute|second)\(.* on .*date/.test(line)));
+  assert.ok(section.includes("plus(length: DurationInput) on date: TDate"));
+  assert.ok(section.includes("plus(length: DurationInput) on time: TTime"));
 });
 
 test("§3.2: guide() names every law and rule of LAWS.md, as LAWS.md states it", () => {

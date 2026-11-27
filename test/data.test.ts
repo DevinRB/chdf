@@ -172,22 +172,30 @@ test("§5.1: functions.json is what the contracts generate, each built-in once, 
   const functions = file<FunctionsFile>("functions.json");
   assert.deepEqual(functionsProblems(functions, generated), []);
   assert.deepEqual(Object.keys(functions.functions), Object.keys(BUILTINS), "the names of Builtin, in its order, are the library's");
-  // What a plan holds in `args` after the receiver, and in `options`, is what the builder's table says of each.
-  for (const [name, row] of Object.entries(functions.functions)) {
+  // What a plan holds in `args` after the receiver, and in `options`, is what the builder's table says of each: the
+  // arguments in every signature, and the options of all of them together (a Date's parts take none of a time's zone).
+  for (const [name, rows] of Object.entries(functions.functions)) {
     const { args, options } = BUILTINS[name as keyof typeof BUILTINS] as { args: readonly string[]; options: readonly string[] };
-    assert.deepEqual(args.map((token) => token.endsWith("?")), row.args.map((p) => p.optional === true), `${name}: its arguments`);
-    assert.deepEqual(options.map((o) => o.replace("!", "")).sort(), row.options.map((p) => p.name).sort(), `${name}: its options`);
-    assert.deepEqual(options.filter((o) => o.endsWith("!")).map((o) => o.slice(0, -1)), row.options.filter((p) => !p.optional).map((p) => p.name), `${name}: the options it always carries`);
+    for (const row of rows) {
+      assert.deepEqual(args.map((token) => token.endsWith("?")), row.args.map((p) => p.optional === true), `${name} on ${row.receivers}: its arguments`);
+      for (const p of row.options) assert.ok(options.some((o) => o.replace("!", "") === p.name), `${name} on ${row.receivers}: the option ${p.name}`);
+      assert.deepEqual(options.filter((o) => o.endsWith("!")).map((o) => o.slice(0, -1)), row.options.filter((p) => !p.optional).map((p) => p.name), `${name} on ${row.receivers}: the options it always carries`);
+    }
+    assert.deepEqual(options.map((o) => o.replace("!", "")).sort(), [...new Set(rows.flatMap((row) => row.options.map((p) => p.name)))].sort(), `${name}: its options`);
   }
-  // Spot checks against the rulings.
-  assert.deepEqual(functions.functions["plus"]!.receivers, ["date", "time"]);
-  assert.equal(functions.functions["plus"]!.result, "T extends TDate ? TDate : TTime", "on a Date, a Date (row 6d)");
-  assert.equal(functions.functions["arr.at"]!.nullable, "always");
+  // Spot checks against the rulings: one row per receiver where a Date and a time differ (6c, 6d).
+  const on = (name: string, receiver: string) => functions.functions[name]!.find((row) => row.receivers.includes(receiver));
+  assert.equal(on("plus", "date")!.result, "TDate", "a Date moved is a Date (row 6d)");
+  assert.equal(on("plus", "time")!.result, "TTime");
+  assert.deepEqual(on("dt.year", "date")!.options, [], "a Date's parts take no zone (row 6c)");
+  assert.deepEqual(on("dt.year", "time")!.options.map((p) => p.name), ["tz"]);
+  for (const part of ["dt.hour", "dt.minute", "dt.second"]) assert.deepEqual(functions.functions[part]!.map((row) => row.receivers), [["time"]], `${part}: a Date has no time of day`);
+  assert.equal(functions.functions["arr.at"]![0]!.nullable, "always");
   // An edit either way is a disagreement, and a built-in the contracts do not declare among the accessors cannot be generated.
-  const edited = structuredClone(functions) as { functions: Record<string, { result: string }> };
-  edited.functions["str.len"]!.result = "TInt<32, false>";
+  const edited = structuredClone(functions) as unknown as { functions: Record<string, { result: string }[]> };
+  edited.functions["str.len"]![0]!.result = "TInt<32, false>";
   assert.match(functionsProblems(edited, generated).join("\n"), /functions\.json: str\.len is .*"TInt<32, false>".*, and the contracts give .*"TInt<64, false>"/);
-  assert.throws(() => functionsTable(contracts.replace('| "keys"', '| "keys"\n  | "str.reverse"'), typesTable()), /the built-in str\.reverse is declared 0 times/);
+  assert.throws(() => functionsTable(contracts.replace('| "keys"', '| "keys"\n  | "str.reverse"'), typesTable()), /the built-in str\.reverse is offered by no type of the lattice/);
   assert.throws(() => functionsTable(contracts.replace('  | "str.like"\n', ""), typesTable()), /str\.like is offered and is not in Builtin/);
 });
 

@@ -408,7 +408,7 @@ export interface FunctionParam {
 }
 
 export interface FunctionRow {
-  /** The types whose expressions offer it (types.json, `operators.row`). A dynamic expression offers it too, and is checked at plan compile. */
+  /** The types whose expressions offer it with this signature (types.json, `operators.row`). A dynamic expression offers it too, and is checked at plan compile. */
   readonly receivers: readonly string[];
   /** What a plan holds in `args` after the receiver: values and expressions, in the order written. */
   readonly args: readonly FunctionParam[];
@@ -422,53 +422,76 @@ export interface FunctionRow {
 
 export interface FunctionsFile {
   readonly source: string;
-  readonly functions: Readonly<Record<string, FunctionRow>>;
+  /** Each built-in, with one row per signature: a `Date` and a time offer `dt.year` with different options. */
+  readonly functions: Readonly<Record<string, readonly FunctionRow[]>>;
 }
 
 /**
- * Each built-in of the contracts' `Builtin`, from its declaration among the accessors: `str.slice` is the method
- * `slice` of the property `str` of an accessor interface, and `keys` a method of one. A parameter typed as a length
- * of time is an option, and so is each field of a parameter that is an options record; any other is an argument.
+ * Each built-in of the contracts' `Builtin`, as the expression of each type offers it: the compiler is asked which
+ * declaration `Expr<T>` reaches for `str.slice` (the method `slice` of the property `str`) or `keys`, for every type of
+ * the lattice, and the receivers that reach one declaration share a row. A parameter typed as a length of time is an
+ * option, and so is each field of a parameter that is an options record; any other is an argument.
  */
 export function functionsTable(contracts: string, types: TypesFile): FunctionsFile {
-  const file = ts.createSourceFile("contracts.ts", contracts, ts.ScriptTarget.ES2022, true);
-  const accessors = file.statements.filter((s): s is ts.InterfaceDeclaration => ts.isInterfaceDeclaration(s) && /Accessors$/.test(s.name.text) && !/^(Dynamic|Enum)/.test(s.name.text));
-  const methods = (members: ts.NodeArray<ts.TypeElement>, name: string): ts.MethodSignature[] => members.filter((m): m is ts.MethodSignature => ts.isMethodSignature(m) && m.name.getText() === name);
   const names = all(union(contracts, "Builtin"), /"([\w.]+)"/g);
   if (!names.length) throw new Error("The contracts no longer declare Builtin in the form tools/data.ts reads.");
-  const functions: Record<string, FunctionRow> = {};
+  const path = new URL("spec/contracts.ts", root).pathname;
+  const probe = new URL("spec/functions-probe.ts", root).pathname;
+  // The types of the lattice in the order types.json lists their tags, which is the order of `ValidType`.
+  const names_ = all(union(contracts, "ValidType"), /\b(T[A-Z]\w*)/g);
+  const tags = types.types.filter((tag) => tag !== "any");
+  const sample = (tag: string): string => (SAMPLE[tag] ?? names_[types.types.indexOf(tag)]!).replace(/\bT(?=[A-Z])/g, "C.T");
+  const source = [`import type * as C from "./contracts.ts";`, ...tags.map((tag) => `type row_${tag} = C.Expr<${sample(tag)}, false>;`)].join("\n");
+  const options: ts.CompilerOptions = { noEmit: true, strict: true, target: ts.ScriptTarget.ES2022, lib: ["lib.es2022.d.ts"], types: [], allowImportingTsExtensions: true, skipLibCheck: true };
+  const host = ts.createCompilerHost(options);
+  const fromDisk = host.getSourceFile.bind(host);
+  host.getSourceFile = (name, version, ...rest) => (name === probe ? ts.createSourceFile(name, source, version, true) : name === path ? ts.createSourceFile(name, contracts, version, true) : fromDisk(name, version, ...rest));
+  const onDisk = host.fileExists.bind(host);
+  host.fileExists = (name) => name === probe || onDisk(name);
+  const program = ts.createProgram([probe], options, host);
+  const checker = program.getTypeChecker();
+  const rows = new Map<string, ts.Type>();
+  for (const statement of program.getSourceFile(probe)!.statements) if (ts.isTypeAliasDeclaration(statement)) rows.set(statement.name.text.slice(4), checker.getTypeFromTypeNode(statement.type));
+
+  const one = (named: string, type: string, optional: boolean): FunctionParam => ({ name: named, type, ...(optional ? { optional: true as const } : {}) });
+  const functions: Record<string, FunctionRow[]> = {};
   for (const name of names) {
-    const [space, member] = name.includes(".") ? name.split(".") as [string, string] : [undefined, name];
-    const found = accessors.flatMap((face) => {
-      if (space === undefined) return methods(face.members, member);
-      const holder = face.members.find((m): m is ts.PropertySignature => ts.isPropertySignature(m) && m.name.getText() === space);
-      return holder?.type && ts.isTypeLiteralNode(holder.type) ? methods(holder.type.members, member) : [];
-    });
-    if (found.length !== 1) throw new Error(`functions: the built-in ${name} is declared ${found.length} times among the accessors, not once.`);
-    const signature = found[0]!;
-    const args: FunctionParam[] = [];
-    const options: FunctionParam[] = [];
-    for (const param of signature.parameters) {
-      const typeNode = param.type!;
-      const one = (named: string, type: string, optional: boolean): FunctionParam => ({ name: named, type, ...(optional ? { optional: true as const } : {}) });
-      if (ts.isTypeLiteralNode(typeNode)) for (const field of typeNode.members) options.push(one(field.name!.getText(), (field as ts.PropertySignature).type!.getText(), true));
-      else (/DurationInput$/.test(typeNode.getText()) ? options : args).push(one(param.name.getText(), typeNode.getText(), param.questionToken !== undefined));
+    const [space, member] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];
+    const found = new Map<ts.Node, string[]>();
+    for (const tag of tags) {
+      const type = rows.get(tag)!;
+      const holder = checker.getPropertyOfType(type, space ?? member);
+      const symbol = holder && space !== undefined ? checker.getPropertyOfType(checker.getTypeOfSymbol(holder), member) : holder;
+      const declaration = symbol?.declarations?.[0];
+      if (declaration && ts.isMethodSignature(declaration)) found.set(declaration, [...(found.get(declaration) ?? []), tag]);
     }
-    const out = signature.type;
-    if (!out || !ts.isTypeReferenceNode(out) || out.typeName.getText() !== "Expr" || out.typeArguments?.length !== 2) throw new Error(`functions: ${name} does not return Expr<T, N>.`);
-    const [result, isNull] = out.typeArguments.map((arg) => arg.getText()) as [string, string];
-    const receivers = Object.entries(types.operators.row).filter(([tag, offered]) => tag !== "any" && offered.includes(space ?? member)).map(([tag]) => tag);
-    functions[name] = { receivers, args, options, result, nullable: isNull === "true" ? "always" : "receiver" };
+    if (!found.size) throw new Error(`functions: the built-in ${name} is offered by no type of the lattice.`);
+    functions[name] = [...found].map(([declaration, receivers]) => {
+      const signature = declaration as ts.MethodSignature;
+      const args: FunctionParam[] = [];
+      const opts: FunctionParam[] = [];
+      for (const param of signature.parameters) {
+        const typeNode = param.type!;
+        if (ts.isTypeLiteralNode(typeNode)) for (const field of typeNode.members) opts.push(one(field.name!.getText(), (field as ts.PropertySignature).type!.getText(), true));
+        else (/DurationInput$/.test(typeNode.getText()) ? opts : args).push(one(param.name.getText(), typeNode.getText(), param.questionToken !== undefined));
+      }
+      const out = signature.type;
+      if (!out || !ts.isTypeReferenceNode(out) || out.typeName.getText() !== "Expr" || out.typeArguments?.length !== 2) throw new Error(`functions: ${name} does not return Expr<T, N>.`);
+      const [result, isNull] = out.typeArguments.map((arg) => arg.getText()) as [string, string];
+      return { receivers, args, options: opts, result, nullable: isNull === "true" ? "always" : "receiver" };
+    });
   }
   // Every member of an accessor's namespace is a built-in: nothing is offered that a plan cannot name.
-  for (const face of accessors) {
+  const file = program.getSourceFile(path)!;
+  for (const face of file.statements) {
+    if (!ts.isInterfaceDeclaration(face) || !/Accessors$/.test(face.name.text) || /^(Dynamic|Enum)/.test(face.name.text)) continue;
     for (const holder of face.members) {
       if (ts.isPropertySignature(holder) && holder.type && ts.isTypeLiteralNode(holder.type)) {
         for (const m of holder.type.members) if (!names.includes(`${holder.name.getText()}.${m.name!.getText()}`)) throw new Error(`functions: ${holder.name.getText()}.${m.name!.getText()} is offered and is not in Builtin.`);
       }
     }
   }
-  return { source: "spec/contracts.ts (Builtin, the accessors), by tools/data.ts", functions };
+  return { source: "spec/contracts.ts (Builtin, and what Expr<T> offers of it for each type), by tools/data.ts", functions };
 }
 
 /** The file is what the contracts generate. */

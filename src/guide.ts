@@ -35,15 +35,17 @@ const sentence = (text: string): string => (/[.?!]$/.test(text) ? text : `${text
 type Param = { readonly name: string; readonly type: string; readonly optional?: boolean };
 const param = (p: Param): string => `${p.name}${p.optional ? "?" : ""}: ${p.type}`;
 
-/** One line a built-in, as it is called: a length is passed by itself, and the other options in a record. */
+/** One line a signature of a built-in, as it is called, on the receivers that offer it so: a length is passed by itself, and the other options in a record. */
 const builtins = (): string[] =>
-  Object.entries(functions.functions).map(([name, row]) => {
-    const options = row.options as readonly Param[];
-    const record = options.filter((p) => !p.type.endsWith("DurationInput")).map(param);
-    const given = [...(row.args as readonly Param[]), ...options.filter((p) => p.type.endsWith("DurationInput"))].map(param);
-    if (record.length) given.push(`{ ${record.join(", ")} }`);
-    return `${name}(${given.join(", ")}) on ${row.receivers.join(" ")}: ${row.result}${row.nullable === "always" ? ", or NULL" : ""}`;
-  });
+  Object.entries(functions.functions).flatMap(([name, rows]) =>
+    rows.map((row) => {
+      const options = row.options as readonly Param[];
+      const record = options.filter((p) => !p.type.endsWith("DurationInput")).map(param);
+      const given = [...(row.args as readonly Param[]), ...options.filter((p) => p.type.endsWith("DurationInput"))].map(param);
+      if (record.length) given.push(`{ ${record.join(", ")} }`);
+      return `${name}(${given.join(", ")}) on ${row.receivers.join(" ")}: ${row.result}${row.nullable === "always" ? ", or NULL" : ""}`;
+    }),
+  );
 
 function render(): string {
   const codes = Object.entries(errors.codes);

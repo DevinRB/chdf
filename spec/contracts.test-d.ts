@@ -234,6 +234,17 @@ assert<Equal<typeof moved2, Expr<TDate, false>>>();
 assert<Equal<typeof moved3, Expr<TTime, false>>>();
 // @ts-expect-error a Date moved by a length is a Date, not a time
 const moved4: Expr<TTime, false> = calendar.c.d.plus("1d");
+// A Date's parts read the calendar date: no zone and no time of day (decisions/0037, row 6c). A time's take a zone.
+const part1 = calendar.c.d.dt.year();
+const part2 = calendar.c.at.dt.hour({ tz: "Asia/Kolkata" });
+assert<Equal<typeof part1, Expr<TInt<16, false>, false>>>();
+assert<Equal<typeof part2, Expr<TInt<8, false>, false>>>();
+// @ts-expect-error a Date has no time of day
+calendar.c.d.dt.hour();
+// @ts-expect-error a Date's year takes no time zone
+calendar.c.d.dt.year({ tz: "UTC" });
+// @ts-expect-error a Date has no minute
+calendar.c.d.dt.minute();
 
 // A statically invalid value has no operators, and no verb accepts it.
 // @ts-expect-error invalid value has no operators

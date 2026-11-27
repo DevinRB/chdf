@@ -1505,17 +1505,16 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
     from: Lit<T> | Placeholder<string> | TimeBoundExpr<N1>,
     to: Lit<T> | Placeholder<string> | TimeBoundExpr<N2>,
   ): Expr<TBool, Or<N, Or<N1, N2>>>;
-  /** On a `Date`, a whole number of days or a calendar length, and the result is a `Date` (decisions/0037). */
-  plus(length: DurationInput): Expr<T extends TDate ? TDate : TTime, N>;
-  minus(length: DurationInput): Expr<T extends TDate ? TDate : TTime, N>;
+  /** A fixed length, in a type fine enough to hold it, or a calendar length counted in the column's zone (decisions/0037). */
+  plus(length: DurationInput): Expr<TTime, N>;
+  minus(length: DurationInput): Expr<TTime, N>;
   readonly dt: {
     /** Day-or-coarser steps need `tz` unless the column has a zone (S15). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
     /**
      * `year` to `hour` are read in `tz`, else in the column's zone; a time with
-     * neither is `E-TYPE`. On a `Date`, `year`, `month` and `day` read the
-     * calendar date and take no `tz`, and `hour`, `minute` and `second` are
-     * `E-TYPE`. `minute` and `second` are read in the column's zone, else UTC.
+     * neither is `E-TYPE`. `minute` and `second` are read in the column's zone,
+     * else UTC.
      */
     year(options?: { readonly tz?: string }): Expr<TInt<16, false>, N>;
     month(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
@@ -1523,6 +1522,24 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
     hour(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
     minute(): Expr<TInt<8, false>, N>;
     second(): Expr<TInt<8, false>, N>;
+  };
+}
+
+/**
+ * What a `Date` offers (decisions/0037): a date has no time of day and no zone.
+ * Its parts read the calendar date, and moving it by whole days or a calendar
+ * length gives a `Date`.
+ */
+export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDate, N>, "inRange"> {
+  /** A whole number of days or a calendar length; any other length is `E-TYPE`. */
+  plus(length: DurationInput): Expr<TDate, N>;
+  minus(length: DurationInput): Expr<TDate, N>;
+  readonly dt: {
+    /** Refuses by name for now: it needs the instant a date begins at, as `resample` on a `Date` does. */
+    floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
+    year(): Expr<TInt<16, false>, N>;
+    month(): Expr<TInt<8, false>, N>;
+    day(): Expr<TInt<8, false>, N>;
   };
 }
 
@@ -1573,7 +1590,9 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
     ? OrderOps<K, TStr<H>, N> & IfRow<K, OrderKernels<TStr<H>> & StringAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
   : T extends TEnum<infer L>
     ? IfRow<K, EnumAccessors<L, N>>
-  : T extends TDate | TTime
+  : T extends TDate
+    ? OrderOps<K, T, N> & IfRow<K, OrderKernels<T> & DateAccessors<N>>
+  : T extends TTime
     ? OrderOps<K, T, N> & IfRow<K, OrderKernels<T> & TimeAccessors<T, N>>
   : T extends TMap<infer MK, infer MV>
     ? IfRow<K, MapAccessors<MK, MV, N>>
