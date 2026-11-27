@@ -163,6 +163,19 @@ test("S15 [fixture]: an instant is exact ticks, and travels as text in UTC, in a
     const ms = Math.floor(-62135596800000 + next() * (253402300799999 + 62135596800000));
     assert.equal(sent("DateTime64(3, 'UTC')", String(ms)), new Date(ms).toISOString().replace("T", " ").replace("Z", ""), String(ms));
   }
+  // A timestamp string is read with its year in full. `Date.UTC` takes a year from 0 to 99 as 1900 to 1999, which refused the years 1 to 99
+  // as "not a calendar date" (issue #140). So the first instant the type holds can be written, and is the instant a Date of it is.
+  const early = (value: string | Date) => zoned.filter((r) => r.fine.ge(value)).sql();
+  assert.equal(early("0001-01-01T00:00:00Z").params[0]?.value, "-62135596800000");
+  assert.deepEqual(wireParams(early("0001-01-01T00:00:00Z")), { _chdf_p0: "0001-01-01 00:00:00.000" });
+  assert.equal(early("0050-01-01T00:00:00Z").params[0]?.value, early(new Date(-60589296000000)).params[0]?.value);
+  assert.equal(early("0099-12-31T23:59:59.999Z").params[0]?.value, "-59011459200001");
+  assert.equal(early("0004-02-29T12:00:00+01:00").params[0]?.value, "-62035851600000");
+  // A year the type cannot hold is refused for its range, as a Date of it is, and a day the calendar lacks for that: the year 100 has no leap day.
+  assert.throws(() => early("0000-12-31T23:59:59Z"), /E-TYPE: "0000-12-31T23:59:59Z" is outside the range of DateTime64\(3\)\./);
+  assert.throws(() => early("0001-01-01T00:00:00+01:00"), /is outside the range of DateTime64\(3\)\./);
+  assert.throws(() => zoned.filter((r) => r.plain.ge("0050-01-01T00:00:00Z")), /E-TYPE: "0050-01-01T00:00:00Z" is outside the range of DateTime\./);
+  assert.throws(() => early("0100-02-29T00:00:00Z"), /E-TYPE: "0100-02-29T00:00:00Z" is not a calendar date and time\./);
 });
 
 test("S23, S25 [fixture]: literals are strict and a closed domain is closed", () => {

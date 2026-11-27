@@ -540,6 +540,9 @@ test("§3.1 rule 3, L8: canonical text survives the wire, for every type that ta
     [t.DateTime64(3, "UTC"), "1969-12-31T23:59:59.999Z", "-1", "1969-12-31 23:59:59.999"],
     // The ends of what the text can say, which src/value.ts holds a literal to: the years 1 and 9999, and for nanoseconds the ends of 64 bits.
     [t.DateTime64(3, "UTC"), new Date(-62135596800000), "-62135596800000", "0001-01-01 00:00:00.000"],
+    // The same first instant from a string, and a year below 100, which `Date.UTC` reads as 19xx (issue #140).
+    [t.DateTime64(3, "UTC"), "0001-01-01T00:00:00Z", "-62135596800000", "0001-01-01 00:00:00.000"],
+    [t.DateTime64(3, "UTC"), "0050-06-15T12:00:00.5+01:00", "-60575000399500", "0050-06-15 11:00:00.500"],
     [t.DateTime64(6, "UTC"), "9999-12-31T23:59:59.999999Z", "253402300799999999", "9999-12-31 23:59:59.999999"],
     [t.DateTime64(9, "UTC"), "1677-09-21T00:12:43.145224192Z", "-9223372036854775808", "1677-09-21 00:12:43.145224192"],
     [t.DateTime64(9, "UTC"), "2262-04-11T23:47:16.854775807Z", "9223372036854775807", "2262-04-11 23:47:16.854775807"],
@@ -560,7 +563,8 @@ test("§3.1 rule 3, L8: canonical text survives the wire, for every type that ta
     if (instant) assert.deepEqual(db.query(`SELECT toString(${instant[1] ? "reinterpretAsInt64(v)" : "toUnixTimestamp(v)"}) AS ticks FROM (${frame.sql().sql})`, wireParams(frame.sql())), [{ ticks: canon }], what);
   }
   // Past either end a literal is refused before it is sent: the server would clamp a text outside a type's range without a word.
-  for (const [type, value] of [[t.DateTime("UTC"), "2106-02-07T06:28:16Z"], [t.DateTime("UTC"), "1969-12-31T23:59:59Z"], [t.DateTime64(3, "UTC"), new Date(-62135596800001)], [t.DateTime64(9, "UTC"), "2262-04-11T23:47:16.854775808Z"]] as const) {
+  for (const [type, value] of [[t.DateTime("UTC"), "2106-02-07T06:28:16Z"], [t.DateTime("UTC"), "1969-12-31T23:59:59Z"], [t.DateTime64(3, "UTC"), new Date(-62135596800001)], [t.DateTime64(9, "UTC"), "2262-04-11T23:47:16.854775808Z"],
+    [t.DateTime64(3, "UTC"), "0000-12-31T23:59:59.999Z"], [t.DateTime("UTC"), "0050-01-01T00:00:00Z"]] as const) {
     assert.throws(() => lit(value as never, type as never), /^ChdfError: E-TYPE: .* is outside the range of DateTime/, `${inspect(value)} as ${type.text}`);
   }
   assert.deepEqual(db.query("SELECT toString(toUnixTimestamp({a:DateTime('UTC')})) AS below, toString(toUnixTimestamp({b:DateTime('UTC')})) AS above", { a: "1900-01-01 00:00:00", b: "2300-01-01 00:00:00" }), [{ below: "0", above: "4294967295" }], "if this fails the server no longer clamps, and only this line goes");
