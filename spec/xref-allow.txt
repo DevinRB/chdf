@@ -53,6 +53,8 @@ toInt128
 toInt256
 toUInt128
 toUInt256
+toNullable
+_CAST
 # Examples and history
 bsPrice
 hydrateEnums
@@ -68,5 +70,6 @@ _chdf_seen
 _chdf_set_p
 _chdf_a0
 _chdf_b0
+_chdf_pN
 # Normative data files and repository files
 create_table_query
