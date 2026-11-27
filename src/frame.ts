@@ -16,7 +16,7 @@ import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, count, list, natural, row, sortKey, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, closed, count, list, natural, row, sortKey, type Node } from "./expr.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
@@ -68,7 +68,7 @@ function criteria(made: unknown, into: Node[]): void {
   for (const one of Array.isArray(made) ? made : [made]) {
     const ex = row(one, "A predicate");
     if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
-    into.push(ex.node);
+    into.push(closed(ex.node, "A predicate"));
   }
 }
 
@@ -179,7 +179,7 @@ export class Fr {
 
   /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
   #order(keys: readonly unknown[]): readonly SortKey[] {
-    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.c[this.#has(by).name]! : row(by, "A sort key")).node)));
+    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.c[this.#has(by).name]!.node : closed(row(by, "A sort key").node, "A sort key")))));
   }
 
   /** For names that are not identifiers. */
@@ -197,7 +197,7 @@ export class Fr {
   select(...args: unknown[]): Fr {
     if (typeof args[0] === "function") {
       const made = this.#record(args[0], "select");
-      const exprs: Named[] = made.map(([name, ex]) => [name, row(ex, `The column ${name}`).node]);
+      const exprs: Named[] = made.map(([name, ex]) => [name, closed(row(ex, `The column ${name}`).node, `The column ${name}`)]);
       return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
     }
     if (args.length === 0) fail("E-TYPE", "select needs at least one name.");
@@ -227,7 +227,7 @@ export class Fr {
   #assign(made: readonly (readonly [string, Ex])[]): Fr {
     if (made.length === 0) return this;
     unique(made.map(([name]) => name), "assign");
-    const exprs: Named[] = made.map(([name, ex]) => [name, row(ex, `The column ${name}`).node]);
+    const exprs: Named[] = made.map(([name, ex]) => [name, closed(row(ex, `The column ${name}`).node, `The column ${name}`)]);
     const replaced = new Map(made.map(([name, ex]) => [name, ex.rt]));
     const cols = [
       ...this.cols.map((c) => (replaced.has(c.name) ? { name: c.name, rt: replaced.get(c.name)! } : c)),
@@ -316,7 +316,7 @@ export class Fr {
       source: this.node,
       keys: Object.freeze(keys.map((name): Named => [name, this.c[name]!.node])),
       bucket,
-      measures: Object.freeze(made.map(([name, ex]): Named => [name, ex.node])),
+      measures: Object.freeze(made.map(([name, ex]): Named => [name, closed(ex.node, `The measure ${name}`)])),
       dropNullKeys,
     };
     return this.#make(node, [...(on ? [on] : []), ...keys.map((name) => this.#has(name)), ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);

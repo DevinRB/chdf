@@ -893,6 +893,45 @@ test("L11 [fixture]: a lambda's variables are named by their level, the same cha
   r.a.arr.map((x) => ((leaked = x), x));
   assert.equal(code(() => r.a.arr.map(() => leaked as never)), "E-TYPE");
   assert.equal(code(() => r.a.arr.map((x) => r.a.arr.map(() => leaked as never).arr.len().add(x.widen()))), "E-TYPE");
+  // The names follow where a lambda stands in the plan, not when it was built: a lambda built outside a function and used
+  // inside one, and one built inside a function and used outside every one, each load as themselves (decision 0025).
+  const loads = (frame: AnyFrame): string[] => {
+    const plan = frame.toIR();
+    const back = loadPlan(canonicalize(plan), { mode: "safe" });
+    assert.equal(canonicalize(back), canonicalize(plan));
+    assert.equal(planHash(back), planHash(plan));
+    return visit(frame);
+  };
+  const lifted = probe.select((row) => {
+    const doubled = row.a.arr.map((y) => y.mul(2));
+    return { v: row.a.arr.map((x) => x.add(doubled.arr.len())), w: doubled };
+  });
+  assert.deepEqual(loads(lifted), ["v0", "v1", "v0"], "the lifted lambda is v1 inside the other, and v0 alone");
+  let inside: unknown;
+  r.a.arr.map((x) => ((inside = r.a.arr.map((y) => y.add(1))), x));
+  assert.deepEqual(loads(probe.select(() => ({ w: inside as typeof r.a }))), ["v0"]);
+  // Three deep, with the innermost lifted out of the two around it, and the same chain built twice.
+  const deep = () =>
+    probe.select((row) => {
+      const inner = row.a.arr.filter((z) => z.gt(1));
+      return { v: row.a.arr.map((x) => row.a.arr.map((y) => inner.arr.map((z) => z.add(x).add(y)).arr.len()).arr.len()) };
+    });
+  // The filter lifted out stands inside the two maps, so it binds v2; the map over it stands beside it, not inside it, and binds v2 too.
+  assert.deepEqual(loads(deep()).sort(), ["v0", "v1", "v2", "v2"]);
+  // Lifted out of three: a map built alone, then used in the function of a map inside the function of another.
+  const third = probe.c.a.arr.map((z) => z.mul(3));
+  assert.deepEqual(loads(probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => third.arr.len().add(x).add(y)).arr.len()) }))).sort(), ["v0", "v1", "v2"]);
+  assert.equal(bytes(deep()), bytes(deep()), "the same chain gives the same plan (rule 5)");
+  // A variable used outside the function that binds it is E-TYPE where the expression is handed to a verb or to another
+  // lambda's function, and is never a plan that fails to load nor a capture by a variable of the same name.
+  let escaped: unknown;
+  r.a.arr.map((x) => ((escaped = x), x));
+  assert.equal(code(() => probe.select(() => ({ w: escaped as typeof r.n }))), "E-TYPE", "into a verb");
+  assert.equal(code(() => probe.filter(() => (escaped as typeof r.n).gt(1))), "E-TYPE", "into a filter");
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map(() => escaped as typeof r.n) }))), "E-TYPE", "into a sibling lambda at the same level, whose own variable has its name");
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map((x) => (other.filter((o) => o.n.gt(x.widen().widen())), x)) }))), "E-TYPE", "into an unrelated frame's verb called from inside the function");
+  assert.equal(code(() => probe.sortBy(escaped as typeof r.n)), "E-TYPE", "into a sort key");
+  assert.equal(code(() => probe.agg(() => ({ m: (escaped as typeof r.n).max() }))), "E-TYPE", "into a measure");
   // The loader holds a lambda to exactly those names, and a variable to one in scope (L11).
   const text = bytes(nested);
   assert.equal(outcome(JSON.parse(text)), "no error");

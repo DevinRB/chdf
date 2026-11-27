@@ -279,16 +279,88 @@ function slice(start: unknown, length: unknown): Node[] {
 }
 const canonicalOf = (node: Node): string => (node as { value: string }).value;
 
-/** The variable of each lambda being built, by level. Pushed and popped within one call of `arr.map` or `arr.filter`. */
+/** The variable of each lambda being built, innermost last. Pushed and popped within one call of `arr.map` or `arr.filter`. */
 const ACTIVE: Node[] = [];
+/** The variables each lambda the builder made binds, by identity. Its names are given where it stands in a plan. */
+const BINDS = new WeakMap<object, readonly Node[]>();
+/** The nodes the builder made that hold a lambda or a variable somewhere inside them, and those that hold none. */
+const SCOPED = new WeakSet<object>();
+const CLOSED = new WeakSet<object>();
+
+/** Whether a value holds a lambda or a variable. A node the builder made is known; anything else is looked into. */
+function holds(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || CLOSED.has(value)) return false;
+  if (SCOPED.has(value)) return true;
+  const kind = (value as { kind?: unknown }).kind;
+  if (kind === "var" || kind === "lambda") return true;
+  for (const part of Array.isArray(value) ? value : Object.values(value)) if (holds(part)) return true;
+  return false;
+}
+
+/** The variables in `value` that no lambda inside it binds, by identity. */
+function unbound(value: unknown, bound: Set<object> = new Set(), found: Set<Node> = new Set()): Set<Node> {
+  if (value === null || typeof value !== "object" || CLOSED.has(value)) return found;
+  const node = value as { kind?: unknown; body?: unknown };
+  if (node.kind === "var") {
+    if (!bound.has(value)) found.add(value as Node);
+  } else if (node.kind === "lambda") {
+    const vars = (BINDS.get(value) ?? []).filter((v) => !bound.has(v));
+    for (const v of vars) bound.add(v);
+    unbound(node.body, bound, found);
+    for (const v of vars) bound.delete(v);
+  } else for (const part of Array.isArray(value) ? value : Object.values(value)) unbound(part, bound, found);
+  return found;
+}
+
+const outside = "a variable of a function handed to arr.map or arr.filter, outside that function";
+
+/**
+ * An expression as a verb puts it into a plan: each lambda's variables named by where the lambda stands, `v` and the
+ * number of lambda variables already in scope there (spec §3.1 rule 5), whenever and wherever it was built. A variable no
+ * lambda in it binds is `E-TYPE`: a plan never holds one, and never binds it to another lambda's variable of the same name.
+ */
+export function closed(node: Node, what: string): Node {
+  return SCOPED.has(node) ? (rename(node, 0, new Map(), what) as Node) : node;
+}
+
+function rename(value: unknown, level: number, names: ReadonlyMap<object, string>, what: string): unknown {
+  if (value === null || typeof value !== "object" || CLOSED.has(value)) return value;
+  const node = value as Record<string, unknown>;
+  if (node["kind"] === "var") {
+    const name = names.get(value) ?? fail("E-TYPE", `${what} holds ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." });
+    return name === node["name"] ? value : freeze({ kind: "var", name });
+  }
+  if (node["kind"] === "lambda") {
+    const vars = BINDS.get(value) ?? [];
+    const inner = new Map(names);
+    vars.forEach((v, i) => inner.set(v, variable(level + i)));
+    const body = rename(node["body"], level + vars.length, inner, what);
+    const params = vars.map((v) => inner.get(v)!);
+    if (body === node["body"] && params.every((param, i) => param === (node["params"] as string[])[i])) return value;
+    const made = freeze({ kind: "lambda", params: freeze(params), body });
+    BINDS.set(made, vars);
+    return made;
+  }
+  let changed = false;
+  const parts = (Array.isArray(value) ? value : Object.values(value)).map((part) => {
+    const after = rename(part, level, names, what);
+    changed ||= after !== part;
+    return after;
+  });
+  if (!changed) return value;
+  if (Array.isArray(value)) return freeze(parts);
+  const copy: Record<string, unknown> = {};
+  Object.keys(value).forEach((key, i) => (copy[key] = parts[i]));
+  return freeze(copy);
+}
 
 /**
  * Where a lambda or a variable stands where it cannot, in `root`, with `level` lambda variables in scope: undefined when
- * nowhere. A lambda stands only as the function of `arr.map` or `arr.filter`, binds the variables named by its level
- * (spec §3.1 rule 5), and a variable is one in scope. `bound` is asked of each variable bound outside `root`. A loop
- * over an explicit stack, so a deep plan costs no stack. `loadPlan` asks it of a whole plan.
+ * nowhere. A lambda stands only as the function of `arr.map` or `arr.filter` and binds the variables named by its level
+ * (spec §3.1 rule 5), and a variable is one in scope. A loop over an explicit stack, so a deep plan costs no stack.
+ * `loadPlan` asks it of a whole plan that holds a lambda or a variable.
  */
-export function misplaced(root: unknown, level = 0, bound?: (node: Node, index: number) => boolean): string | undefined {
+export function misplaced(root: unknown, level = 0): string | undefined {
   const todo: unknown[] = [root, level, false];
   while (todo.length) {
     const fn = todo.pop() as boolean;
@@ -304,7 +376,7 @@ export function misplaced(root: unknown, level = 0, bound?: (node: Node, index: 
     }
     if (value["kind"] === "var") {
       const index = /^v(0|[1-9]\d{0,8})$/.exec(value["name"] as string)?.[1];
-      if (index === undefined || Number(index) >= at || (bound && Number(index) < level && !bound(value as Node, Number(index)))) return "a variable outside the lambda that binds it";
+      if (index === undefined || Number(index) >= at) return "a variable outside the lambda that binds it";
       continue;
     }
     // The function of `arr.map` and `arr.filter` is the second of its `args`, and the one place a lambda stands.
@@ -339,6 +411,7 @@ export class Ex {
       Object.defineProperty(this, "is", { value: freeze(is), enumerable: true });
       Object.defineProperty(this, "values", { value: freeze(values), enumerable: true });
     }
+    (holds(node) ? SCOPED : CLOSED).add(node);
     Object.freeze(this);
   }
 
@@ -729,19 +802,21 @@ export class Ex {
 
   /**
    * The function a user handed `arr.map` or `arr.filter`, called once on a variable that stands for the element. The
-   * variable is named by its level (spec §3.1 rule 5), and every variable in what it returns is one in scope here.
+   * variable is held by identity, and named where the lambda stands once a verb puts it into a plan (`closed`). What
+   * the function returns may hold its own variable, those of the functions it is called inside, and what lambdas
+   * inside it bind; any other is a variable used outside the function that binds it, `E-TYPE`.
    */
   #lambda(what: string, fn: unknown): { lambda: Node; body: Ex } {
     if (typeof fn !== "function") fail("E-TYPE", `${what} takes a function of the element.`);
     if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `${what} needs an array, not ${this.rt.text || this.rt.kind}.`);
-    const level = ACTIVE.length;
-    const v: Node = freeze({ kind: "var", name: variable(level) });
+    const v: Node = freeze({ kind: "var", name: variable(ACTIVE.length) });
     ACTIVE.push(v);
     try {
       const body = row((fn as (item: Ex) => unknown)(new Ex(v, "row", this.rt.item ?? ANY)), `What the function of ${what} returns`);
-      const wrong = misplaced(body.node, level + 1, (node, index) => ACTIVE[index] === node);
-      if (wrong) fail("E-TYPE", `The function of ${what} returns ${wrong}.`);
-      return { lambda: freeze({ kind: "lambda", params: freeze([v.name]), body: body.node }), body };
+      for (const free of unbound(body.node)) if (!ACTIVE.includes(free)) fail("E-TYPE", `The function of ${what} returns ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." });
+      const lambda: Node = freeze({ kind: "lambda", params: freeze([v.name]), body: body.node });
+      BINDS.set(lambda, [v]);
+      return { lambda, body };
     } finally {
       ACTIVE.pop();
     }
