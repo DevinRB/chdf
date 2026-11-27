@@ -13,6 +13,8 @@
 // answers as `READINGS` says, or it answers and names the case in `Answer.unspecified`; a case
 // whose answer the spec leaves open to more than one result is named in `Answer.indeterminate`.
 // The generator draws again when either list is not empty, and the lists are reported, not hidden.
+// Where the spec says a query fails, the answer is that failure (`Answer.failure`), and the server
+// is held to failing in the same way.
 
 import table from "../spec/data/types.json" with { type: "json" };
 import type { Node } from "../src/expr.ts";
@@ -20,21 +22,17 @@ import type { Plan, PlanNode, SortKey } from "../src/plan.ts";
 
 // ---- what the spec leaves open ------------------------------------------------------
 
-/** Cases the spec does not decide. The interpreter names each one it meets, and the generator excludes them. */
-export const UNSPECIFIED = {
-  "nan-compare": "A comparison (eq, ne, lt, le, gt, ge, between, isIn) with NaN on either side. S3 says NaN is a value; nothing says whether it equals itself or where it stands. The server: NaN = NaN is false, and NaN IN (NaN) is true.",
-  "nan-order": "NaN under sortBy, min, max or quantile. S2 places NULL and is silent on NaN. The server sorts NaN beside NULL, and min and max skip it.",
-  "float-identity": "NaN or -0 as a group key, under distinct, or counted by nunique. Nothing says whether NaN is one value, or whether -0 and 0 are one. The server: NaN is one value, and -0 and 0 are two.",
-  "signed-zero": "min or max over both -0 and 0, which compare equal, and a sum or mean of zeros with a -0 among them: nothing says which zero is returned. The server's sum of one -0 is -0, where 0 + -0 is 0.",
-  "enum-order": "sortBy, min or max on an Enum. The builders refuse lt on one (\"an Enum has no order\") and accept these. distinctValues and valueCounts sort by the value, so both reach it. The interpreter answers in declaration order, as the server does.",
-  "opaque-order": "lt, le, gt, ge, sortBy, min or max on a UUID or an IP address. The builders accept them and nothing gives the order. The server orders a UUID by its second half first.",
-  "decimal-vs-float": "A Decimal column compared with a Float column. S13 covers decimal arithmetic and says nothing of this comparison. Exactly, Decimal 0.1 is not Float64 0.1; the server says it is.",
-  "date-vs-time": "A Date compared with a DateTime. The builders accept it, and nothing says in which zone the date begins.",
-  "in-null-empty": "isIn of an empty list when the value is NULL. A literal empty list lowers to false and a bound one to IN, which is NULL on the server.",
-  "mean-overflow": "mean over integers whose exact sum does not fit the type their sum has (64 bits, or the input's 128 or 256). S14 says sum can wrap and is silent on mean. The server's mean wraps: the mean of two Int64 maxima is -1, and of UInt128's maximum and 1 it is 0.",
-  "zero-in": "isIn where the value and an entry of the list are 0 and -0. They are equal under eq; the server's IN tells them apart.",
-  "decimal-overflow": "A decimal sum that leaves its precision.",
-} as const;
+/**
+ * Cases the spec does not decide. The interpreter names each one it meets, and the generator excludes them. None
+ * stands: the twelve that writing the interpreter found (issue #110) were ruled by the owner (decision 0036). Each
+ * left in one of two ways. A result the spec now gives, the interpreter answers and the generator draws: NaN beside
+ * NULL in a sort, and passed over by min, max and quantile (S2, S3); every NaN one key and -0 the key 0 (S5); either
+ * zero from a reduction (S3); isIn as the or of eq (S27); an Enum, a UUID and an address in the server's order (S2);
+ * an exact mean of integers (S14); an exact decimal sum or a failed query (S13). A refusal, no plan holds, so the
+ * generator cannot draw it and the interpreter refuses it: NaN written or bound in a comparison, a decimal beside a
+ * float, a Date beside a DateTime, and the comparisons, min and max of an Enum, a UUID or an address (S27, S2).
+ */
+export const UNSPECIFIED: Readonly<Record<never, string>> = {};
 export type Unspecified = keyof typeof UNSPECIFIED;
 
 /** Results the spec allows to differ between two correct runs. */
@@ -55,7 +53,7 @@ export const READINGS: readonly string[] = [
   "An integer becomes a float by rounding to nearest, ties to even. Integers compare with floats exactly, as numbers.",
   "An Enum compares with a String as its label.",
   "Strings compare, sort, and are reduced by min and max, by their UTF-8 bytes (S19); an Enum equals by label.",
-  "quantile(p) is R-7 over the non-NULL values as Float64: with h = (n - 1) p, v[floor h] + (h - floor h)(v[floor h + 1] - v[floor h]).",
+  "quantile(p) is R-7 over the values that are neither NULL nor NaN, as Float64: with h = (n - 1) p, v[floor h] + (h - floor h)(v[floor h + 1] - v[floor h]).",
   "A reduction's where applies before NULLs are skipped: count().where(p) counts the rows where p is true.",
   "dropNull on groupBy drops a row when any key is NULL.",
 ];
@@ -222,9 +220,10 @@ function resultType(key: string | undefined, what: string, like?: Ty): Ty {
 // ---- expressions -----------------------------------------------------------------------
 
 type Row = readonly Value[];
-interface Col { readonly name: string; readonly ty: Ty }
+/** `reduced`: what a reduction produced, or what is made of it, where either zero may stand (S3). */
+interface Col { readonly name: string; readonly ty: Ty; readonly reduced?: boolean }
 /** An expression, ready to run: on one row, or, when it holds a reduction, on the rows of one group. */
-interface Prepared { readonly ty: Ty; at(row: Row | null, group: readonly Row[] | null): Value }
+interface Prepared { readonly ty: Ty; readonly reduced?: boolean; at(row: Row | null, group: readonly Row[] | null): Value }
 
 /** A relation between verbs. `ranks` is the order: rows with the same rank tie, and null is no order at all. */
 interface Rel { readonly cols: readonly Col[]; readonly rows: Row[]; readonly ranks: number[] | null }
@@ -236,12 +235,24 @@ export interface Table {
 }
 
 export interface Answer {
-  readonly columns: readonly { readonly name: string; readonly type: Ty }[];
+  /** `reduced`: a reduction produced the column, so which zero it holds is not specified (S3). */
+  readonly columns: readonly { readonly name: string; readonly type: Ty; readonly reduced: boolean }[];
   readonly rows: readonly Row[];
   /** Null when the result has no order. Otherwise one number per row: equal numbers are rows the order does not separate. */
   readonly ranks: readonly number[] | null;
   readonly unspecified: readonly Unspecified[];
   readonly indeterminate: readonly Indeterminate[];
+  /** Where the spec says the query fails: the server's error code, and why. No rows then. */
+  readonly failure?: { readonly code: number; readonly why: string };
+}
+
+/** The query fails, as the spec says it does: the server raises `code`. */
+export class Failure extends Error {
+  readonly code: number;
+  constructor(code: number, why: string) {
+    super(why);
+    this.code = code;
+  }
 }
 
 /**
@@ -303,10 +314,13 @@ class Machine {
     return node.many ? (value as unknown[]).map((item) => fromBound(item, ty)) : fromBound(value, ty);
   }
 
-  /** -1, 0 or 1 for two values that are not NULL, across the types that may stand beside each other. */
+  /**
+   * -1, 0 or 1 for two values that are not NULL and not NaN, across the types that may stand beside each other.
+   * `ordered` is a sort, a min or a max, where an Enum, a UUID and an address have the server's order (S2).
+   */
   #compare(a: Exclude<Value, null>, ta: Ty, b: Exclude<Value, null>, tb: Ty, ordered: boolean): number {
     if (numeric(ta) && numeric(tb)) {
-      if ((ta.kind === "decimal") !== (tb.kind === "decimal") && (ta.kind === "float" || tb.kind === "float")) this.unspecified.add("decimal-vs-float");
+      if ((ta.kind === "decimal") !== (tb.kind === "decimal") && (ta.kind === "float" || tb.kind === "float")) refuse("a decimal compared with a float, which does not compile (S27)");
       if (ta.kind === "decimal" && tb.kind === "int") this.#watch?.("decimal-int", Number(b), ta.scale);
       if (tb.kind === "decimal" && ta.kind === "int") this.#watch?.("decimal-int", Number(a), tb.scale);
       if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
@@ -317,33 +331,31 @@ class Machine {
       return sign(n1 * d2 - n2 * d1);
     }
     if (ta.kind === "date" || ta.kind === "time") {
-      if (ta.kind !== tb.kind) this.unspecified.add("date-vs-time");
+      if (ta.kind !== tb.kind) refuse("a Date compared with a DateTime, which does not compile (S27)");
       // Two instants, each in ticks of its own precision.
       const digits = BigInt(Math.max(ta.scale, tb.scale));
       return sign((a as bigint) * 10n ** (digits - BigInt(ta.scale)) - (b as bigint) * 10n ** (digits - BigInt(tb.scale)));
     }
     if (ta.kind === "bool") return Number(a) - Number(b);
-    if ((ta.kind === "uuid" || ta.kind === "ip") && ordered && a !== b) this.unspecified.add("opaque-order");
-    if (ta.kind === "enum" && tb.kind === "enum" && ordered) {
-      if (a !== b) this.unspecified.add("enum-order");
-      return Math.sign(ta.labels.indexOf(a as string) - tb.labels.indexOf(b as string));
+    if (ta.kind === "uuid" || ta.kind === "ip") {
+      if (!ordered) return a === b ? 0 : 1;
+      // A UUID by its second eight bytes, then its first eight; an address by its number (S2).
+      return ta.kind === "uuid" ? Math.sign(bytewise(uuidKey(a as string), uuidKey(b as string))) : sign(ipNumber(a as string) - ipNumber(b as string));
     }
+    // An Enum by the numbers of its labels, which `parseType` lists in that order (S2); it equals by label.
+    if (ta.kind === "enum" && tb.kind === "enum") return a === b ? 0 : ordered ? Math.sign(ta.labels.indexOf(a as string) - tb.labels.indexOf(b as string)) : 1;
     return bytewise(a as string, b as string);
   }
 
-  /** The order sortBy, min, max and quantile use, for two values of one type that are not NULL. NaN stands last here, and is named. */
+  /** The order sortBy, min, max and quantile use, for two values of one type that are neither NULL nor NaN. */
   #order(a: Exclude<Value, null>, b: Exclude<Value, null>, ty: Ty): number {
-    if (typeof a === "number" && typeof b === "number" && (Number.isNaN(a) || Number.isNaN(b))) {
-      this.unspecified.add("nan-order");
-      return Number(Number.isNaN(a)) - Number(Number.isNaN(b));
-    }
     return this.#compare(a, ty, b, ty, true);
   }
 
-  /** What makes two values one value: for a group key, distinct and nunique. */
+  /** What makes two values one value: for a group key, distinct and nunique. Every NaN is one, and -0 is 0 (S5). */
   #identity(v: Value): string {
-    if (typeof v === "number" && (Number.isNaN(v) || Object.is(v, -0))) this.unspecified.add("float-identity");
-    return v === null ? "null" : `${typeof v} ${Object.is(v, -0) ? "-0" : String(v)}`;
+    const one = canonicalKey(v);
+    return one === null ? "null" : `${typeof one} ${String(one)}`;
   }
 
   // ---- expressions -----------------------------------------------------------------
@@ -354,7 +366,7 @@ class Machine {
       case "col": {
         const at = cols.findIndex((col) => col.name === node.name);
         if (at < 0) return refuse(`there is no column ${JSON.stringify(node.name)}`);
-        return { ty: cols[at]!.ty, at: (row) => (row ? row[at]! : refuse(`the column ${JSON.stringify(node.name)} stands outside a reduction`)) };
+        return { ty: cols[at]!.ty, reduced: cols[at]!.reduced === true, at: (row) => (row ? row[at]! : refuse(`the column ${JSON.stringify(node.name)} stands outside a reduction`)) };
       }
       case "lit": {
         const ty = parseType(node.type);
@@ -377,7 +389,7 @@ class Machine {
           if (ty.kind === "int" && typeof v === "bigint" && arg.ty.kind === "int") return wrap(v, ty);
           return refuse(`a cast of ${arg.ty.text} to ${node.to}`);
         };
-        return { ty, at: (row, group) => convert(arg.at(row, group)) };
+        return { ty, reduced: arg.reduced === true, at: (row, group) => convert(arg.at(row, group)) };
       }
       case "in": return this.#in(node, cols);
       case "agg": return this.#reduction(node, cols);
@@ -387,6 +399,10 @@ class Machine {
 
   #unary(node: Extract<Node, { kind: "unary" }>, cols: readonly Col[]): Prepared {
     const arg = this.prepare(node.arg, cols);
+    return { ...this.#unaryOf(node, arg), reduced: arg.reduced === true };
+  }
+
+  #unaryOf(node: Extract<Node, { kind: "unary" }>, arg: Prepared): Prepared {
     switch (node.op) {
       case "NOT": return { ty: arg.ty, at: (row, group) => ((v) => (v === null ? null : !v))(arg.at(row, group)) };
       case "IS_NULL": return { ty: BOOL, at: (row, group) => arg.at(row, group) === null };
@@ -413,6 +429,10 @@ class Machine {
     const first = untyped(node.lhs) ? null : this.prepare(node.lhs, cols);
     const rhs = this.prepare(node.rhs, cols, first?.ty);
     const lhs = first ?? this.prepare(node.lhs, cols, rhs.ty);
+    return { ...this.#binaryOf(node, lhs, rhs), reduced: lhs.reduced === true || rhs.reduced === true };
+  }
+
+  #binaryOf(node: Extract<Node, { kind: "bin" }>, lhs: Prepared, rhs: Prepared): Prepared {
     const nullable = lhs.ty.nullable || rhs.ty.nullable;
     const both = (ty: Ty, f: (a: Exclude<Value, null>, b: Exclude<Value, null>) => Value): Prepared => ({
       ty,
@@ -465,12 +485,13 @@ class Machine {
       }
       case "EQ": case "NEQ": case "LT": case "LTE": case "GT": case "GTE": {
         const op = node.op;
+        const ordered = op !== "EQ" && op !== "NEQ";
+        if (ordered && /^(enum|uuid|ip|bool)$/.test(lhs.ty.kind)) refuse(`${lhs.ty.text} in an ordered comparison, which does not compile (S2)`);
+        for (const side of [node.lhs, node.rhs]) if (side.kind === "lit" && side.value === "NaN") refuse("NaN written in a comparison, which does not compile (S27)");
         return both(orNull(BOOL, nullable), (a, b) => {
-          if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) {
-            this.unspecified.add("nan-compare");
-            return op === "NEQ";
-          }
-          const c = this.#compare(a, lhs.ty, b, rhs.ty, op !== "EQ" && op !== "NEQ");
+          // IEEE 754: NaN equals nothing, itself included, and is less and greater than nothing (S27).
+          if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) return op === "NEQ";
+          const c = this.#compare(a, lhs.ty, b, rhs.ty, ordered);
           return op === "EQ" ? c === 0 : op === "NEQ" ? c !== 0 : op === "LT" ? c < 0 : op === "LTE" ? c <= 0 : op === "GT" ? c > 0 : c >= 0;
         });
       }
@@ -483,18 +504,16 @@ class Machine {
     const first = node.values[0];
     const item = orNull(arg.ty, false);
     const list: Value[] = first?.kind === "param" && first.many ? (this.#bound(first, item) as Value[]) : node.values.map((value) => this.prepare(value, cols, item).at(null, null));
-    const literal = !(first?.kind === "param" && first.many);
+    if (list.some((x) => typeof x === "number" && Number.isNaN(x))) refuse("NaN in a list, which does not compile (S27)");
     return {
       ty: orNull(BOOL, arg.ty.nullable),
+      reduced: arg.reduced === true,
+      // The or of eq over the list (S27): the empty list holds nothing, NULL included; 0 equals -0, and NaN equals nothing.
       at: (row, group) => {
         const v = arg.at(row, group);
-        if (list.length === 0) {
-          if (v === null) this.unspecified.add("in-null-empty");
-          return literal || v !== null ? false : null;
-        }
+        if (list.length === 0) return false;
         if (v === null) return null;
-        if ([v, ...list].some((x) => typeof x === "number" && Number.isNaN(x))) this.unspecified.add("nan-compare");
-        if (v === 0 && list.some((x) => x === 0 && !Object.is(x, v))) this.unspecified.add("zero-in");
+        if (typeof v === "number" && Number.isNaN(v)) return false;
         return list.some((x) => x !== null && this.#compare(v, arg.ty, x, item, false) === 0);
       },
     };
@@ -510,6 +529,11 @@ class Machine {
       if (!group) return refuse("a reduction stands outside an aggregation");
       return where ? group.filter((row) => where.at(row, null) === true) : group;
     };
+    const made = this.#reductionOf(node, cols, matching);
+    return { ...made, reduced: true };
+  }
+
+  #reductionOf(node: Extract<Node, { kind: "agg" }>, cols: readonly Col[], matching: (group: readonly Row[] | null) => readonly Row[]): Prepared {
     const first = node.args[0];
     if (!first) {
       if (node.kernel !== "count") return refuse(`${node.kernel} without an argument`);
@@ -519,18 +543,21 @@ class Machine {
     const ty = arg.ty;
     /** The values the reduction sees: NULL is skipped, and NaN is not (S3). */
     const values = (group: readonly Row[] | null): Exclude<Value, null>[] => matching(group).map((row) => arg.at(row, null)).filter((v) => v !== null);
+    /** What min, max and quantile see: the values that are not NaN, or NaN alone when there is nothing else (S3). */
+    const ranked = (group: readonly Row[] | null): Exclude<Value, null>[] => {
+      const seen = values(group);
+      const numbers = seen.filter((v) => !(typeof v === "number" && Number.isNaN(v)));
+      return numbers.length || !seen.length ? numbers : [NaN];
+    };
     switch (node.kernel) {
       case "count": return { ty: UINT64, at: (_, group) => BigInt(values(group).length) };
       case "nunique": return { ty: UINT64, at: (_, group) => BigInt(new Set(values(group).map((v) => this.#identity(v))).size) };
       case "min": case "max": {
+        if (!/^(int|float|decimal|string|date|time)$/.test(ty.kind)) return refuse(`${node.kernel} of ${ty.text}, which does not compile (S2)`);
         const most = node.kernel === "max" ? 1 : -1;
         return {
           ty: orNull(ty),
-          at: (_, group) => {
-            const seen = values(group);
-            if (seen.some((v) => Object.is(v, -0)) && seen.some((v) => Object.is(v, 0))) this.unspecified.add("signed-zero");
-            return seen.reduce<Value>((best, v) => (best === null || this.#order(v, best, ty) * most > 0 ? v : best), null);
-          },
+          at: (_, group) => ranked(group).reduce<Value>((best, v) => (best === null || (typeof v === "number" && Number.isNaN(v)) || this.#order(v, best, ty) * most > 0 ? v : best), null),
         };
       }
       case "sum": {
@@ -541,7 +568,11 @@ class Machine {
             ty: wide,
             at: (_, group) => {
               const total = values(group).reduce<bigint>((sum, v) => sum + (v as bigint), 0n);
-              if (total >= 10n ** BigInt(wide.bits) || total <= -(10n ** BigInt(wide.bits))) this.unspecified.add("decimal-overflow");
+              // Exact, or the query fails with the server's overflow error, for up to 38 digits (S13). Past them it can wrap.
+              if (total >= 10n ** BigInt(wide.bits) || total <= -(10n ** BigInt(wide.bits))) {
+                if (wide.bits > 38) return refuse("a sum past 76 digits, which wraps, and the interpreter does not model the wrap");
+                throw new Failure(407, `the sum leaves the 38 digits of ${wide.text} (S13)`);
+              }
               return total;
             },
           };
@@ -558,8 +589,10 @@ class Machine {
             const seen = values(group);
             if (seen.length === 0) return null;
             if (ty.kind === "float") return this.#floatSum(seen as number[]) / seen.length;
+            // Of 256 bits there is nothing wider: the mean is taken over the values as Float64, which is not exact (S14, §17).
+            if (ty.kind === "int" && ty.bits === 256) return this.#floatSum(seen.map((v) => Number(v))) / seen.length;
+            // Otherwise the exact sum over the count, as Float64: it does not wrap (S14).
             const total = seen.reduce<bigint>((sum, v) => sum + (typeof v === "boolean" ? BigInt(v) : (v as bigint)), 0n);
-            if (ty.kind === "int" && wrap(total, INT(Math.max(ty.bits, 64), ty.signed)) !== total) this.unspecified.add("mean-overflow");
             return Number(total) / seen.length;
           },
         };
@@ -570,8 +603,9 @@ class Machine {
         return {
           ty: orNull(FLOAT64),
           at: (_, group) => {
-            const seen = values(group).map((v) => toFloat(v, ty)!).sort((a, b) => this.#order(a, b, FLOAT64));
+            const seen = ranked(group).map((v) => toFloat(v, ty)!).sort((a, b) => this.#order(a, b, FLOAT64));
             if (seen.length === 0) return null;
+            if (Number.isNaN(seen[0]!)) return NaN;
             const h = (seen.length - 1) * p;
             const low = Math.floor(h);
             return low + 1 >= seen.length ? seen[seen.length - 1]! : seen[low]! + (h - low) * (seen[low + 1]! - seen[low]!);
@@ -600,9 +634,7 @@ class Machine {
       const magnitude = finite.reduce((sum, [m, e]) => sum + ((m < 0n ? -m : m) << BigInt(e - least)), 0n);
       if (magnitude >= 1n << 53n) this.indeterminate.add("float-sum-order");
     }
-    const total = seen.reduce((sum, v) => sum + v, 0);
-    if (total === 0 && seen.some((v) => Object.is(v, -0))) this.unspecified.add("signed-zero");
-    return total;
+    return seen.reduce((sum, v) => sum + v, 0);
   }
 
   // ---- verbs (spec §5.2) -----------------------------------------------------------
@@ -626,20 +658,20 @@ class Machine {
         const source = this.run(node.source);
         // Every expression reads the input: one assign cannot see what it is itself assigning.
         const made = node.exprs.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols) }));
-        const out: { name: string; ty: Ty; at: Prepared["at"] }[] = [];
+        const out: { name: string; ty: Ty; reduced?: boolean; at: Prepared["at"] }[] = [];
         if (node.mode === "select") out.push(...made);
         else {
-          source.cols.forEach((col, i) => out.push(made.find((m) => m.name === col.name) ?? { name: col.name, ty: col.ty, at: (row) => row![i]! }));
+          source.cols.forEach((col, i) => out.push(made.find((m) => m.name === col.name) ?? { name: col.name, ty: col.ty, reduced: col.reduced === true, at: (row) => row![i]! }));
           out.push(...made.filter((m) => !source.cols.some((col) => col.name === m.name)));
         }
-        return { cols: out.map(({ name, ty }) => ({ name, ty })), rows: source.rows.map((row) => out.map((col) => col.at(row, null))), ranks: source.ranks };
+        return { cols: out.map(({ name, ty, reduced }) => ({ name, ty, reduced: reduced === true })), rows: source.rows.map((row) => out.map((col) => col.at(row, null))), ranks: source.ranks };
       }
       case "drop": case "rename": {
         const source = this.run(node.source);
         const names = new Map(node.kind === "rename" ? node.pairs : []);
         const gone = new Set(node.kind === "drop" ? node.names : []);
         const kept = source.cols.map((col, i) => ({ col, i })).filter(({ col }) => !gone.has(col.name));
-        return { cols: kept.map(({ col }) => ({ name: names.get(col.name) ?? col.name, ty: col.ty })), rows: source.rows.map((row) => kept.map(({ i }) => row[i]!)), ranks: source.ranks };
+        return { cols: kept.map(({ col }) => ({ ...col, name: names.get(col.name) ?? col.name })), rows: source.rows.map((row) => kept.map(({ i }) => row[i]!)), ranks: source.ranks };
       }
       case "aggregate": {
         const source = this.run(node.source);
@@ -653,12 +685,13 @@ class Machine {
           const key = keys.map((k) => k.at(row, null));
           if (node.dropNullKeys && key.some((v) => v === null)) continue;
           const id = key.map((v) => this.#identity(v)).join("\u0000");
-          const group = groups.get(id) ?? { key, rows: [] };
+          // A float key is the value it means: every NaN one, and -0 the value 0 (S5).
+          const group = groups.get(id) ?? { key: key.map(canonicalKey), rows: [] };
           group.rows.push(row);
           groups.set(id, group);
         }
         return {
-          cols: [...keys, ...measures].map(({ name, ty }) => ({ name, ty })),
+          cols: [...keys.map(({ name, ty }) => ({ name, ty })), ...measures.map(({ name, ty, reduced }) => ({ name, ty, reduced: reduced === true }))],
           rows: [...groups.values()].map((group) => [...group.key, ...measures.map((m) => m.at(null, group.rows))]),
           ranks: null,
         };
@@ -668,7 +701,7 @@ class Machine {
         const seen = new Map<string, Row>();
         for (const row of source.rows) {
           const id = row.map((v) => this.#identity(v)).join("\u0000");
-          if (!seen.has(id)) seen.set(id, row);
+          if (!seen.has(id)) seen.set(id, row.map(canonicalKey));
         }
         return { cols: source.cols, rows: [...seen.values()], ranks: null };
       }
@@ -705,22 +738,55 @@ class Machine {
     }
   }
 
-  /** NULL placement is explicit, and does not turn with the direction (S2). */
+  /**
+   * NULL placement is explicit, and does not turn with the direction (S2). NaN stands beside NULL, nearer the values:
+   * after every other value with nulls last, and before every other value with nulls first, in both directions.
+   */
   #sortKey(a: Value, b: Value, key: SortKey, ty: Ty): number {
-    if (a === null || b === null) return a === b ? 0 : (a === null) === (key.nulls === "first") ? -1 : 1;
-    return this.#order(a, b, ty) * (key.dir === "desc" ? -1 : 1);
+    const place = (v: Value): number => {
+      const at = v === null ? 2 : typeof v === "number" && Number.isNaN(v) ? 1 : 0;
+      return key.nulls === "first" ? 2 - at : at;
+    };
+    if (place(a) !== place(b)) return place(a) - place(b);
+    if (a === null || b === null || (typeof a === "number" && Number.isNaN(a))) return 0;
+    return this.#order(a, b!, ty) * (key.dir === "desc" ? -1 : 1);
   }
 }
 
 /** The rows a plan means, over these tables and these bound values. */
 export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown> = new Map(), watch?: Watch): Answer {
   const machine = new Machine(tables, bindings, watch);
-  const out = machine.run(plan.root);
+  let out: Rel;
+  try {
+    out = machine.run(plan.root);
+  } catch (error) {
+    if (!(error instanceof Failure)) throw error;
+    return { columns: [], rows: [], ranks: null, unspecified: [...machine.unspecified].sort(), indeterminate: [...machine.indeterminate].sort(), failure: { code: error.code, why: error.message } };
+  }
   return {
-    columns: out.cols.map(({ name, ty }) => ({ name, type: ty })),
+    columns: out.cols.map(({ name, ty, reduced }) => ({ name, type: ty, reduced: reduced === true })),
     rows: out.rows,
     ranks: out.ranks,
     unspecified: [...machine.unspecified].sort(),
     indeterminate: [...machine.indeterminate].sort(),
   };
+}
+
+/** A float as a key: every NaN one value, and -0 the value 0 (S5). Any other value as it is. */
+function canonicalKey(v: Value): Value {
+  return typeof v === "number" && !Number.isNaN(v) ? v + 0 : v;
+}
+
+/** A UUID as the server orders it: its second eight bytes, then its first eight (S2). */
+const uuidKey = (text: string): string => (text.slice(19) + text.slice(0, 18)).replaceAll("-", "");
+
+/** An address as the number it is: IPv4 in 32 bits, IPv6 in 128 (S2). */
+function ipNumber(text: string): bigint {
+  if (!text.includes(":")) return text.split(".").reduce((n, octet) => (n << 8n) | BigInt(octet), 0n);
+  const dotted = /^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  const source = dotted ? `${dotted[1]}${((+dotted[2]! << 8) | +dotted[3]!).toString(16)}:${((+dotted[4]! << 8) | +dotted[5]!).toString(16)}` : text;
+  const [head = "", tail] = source.split("::");
+  const part = (half: string): string[] => (half ? half.split(":") : []);
+  const groups = tail === undefined ? part(head) : [...part(head), ...new Array<string>(8 - part(head).length - part(tail).length).fill("0"), ...part(tail)];
+  return groups.reduce((n, group) => (n << 16n) | BigInt(parseInt(group, 16)), 0n);
 }

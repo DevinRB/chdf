@@ -155,7 +155,7 @@ function summary(sources: Sources): string[] {
     "",
     ...stated.map(([fixture, one]) => `- ${keyOf(fixture, one)}: ${waitsFor(one.params.waits!)}`),
     "",
-    "What a declined reason means: `enum-order` is the interpreter's name for sorting by an Enum, which it holds the spec not to decide (`UNSPECIFIED` in `test/reference.ts`, issue #110); `no identities` is a source that cannot ask as another identity, which is the embedded engine and the interpreter.",
+    "What a declined reason means: `no identities` is a source that cannot ask as another identity, which is the embedded engine and the interpreter. The interpreter also declines a case in which it meets something it holds the spec not to decide (`UNSPECIFIED` and `INDETERMINATE` in `test/reference.ts`), and names it; none does today.",
     "",
   ];
 }

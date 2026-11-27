@@ -58,4 +58,10 @@ TS2345  a placeholder is not a predicate
 TS2769  fillNull takes a value, not an untyped placeholder
 TS2322  there is no outer join
 TS2322  a bucket runs over a time column
+TS2769  a decimal does not compare with a float
+TS2769  a float does not compare with a decimal
+TS2769  a Date does not compare with a DateTime
+TS2769  a DateTime does not compare with a Date
+TS2769  a relative time is an instant, and no endpoint of a range over a Date
+TS2769  a Date is no endpoint of a range over a DateTime
 TS2339  unknown table

@@ -51,7 +51,7 @@
       "name": "sortBy",
       "schema": "same",
       "order": "total if keys are unique",
-      "notes": "S2",
+      "notes": "S2. A UUID sorts by its second half first, so one that begins with its time does not sort by time.",
       "clocks": "Kept for columns that remain.",
       "measures": "Kept.",
       "staging": null

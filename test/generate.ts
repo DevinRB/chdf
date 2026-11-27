@@ -286,7 +286,10 @@ export function generateData(seed: number, table: string, options: Options = {})
 }
 
 const numericKind = (rt: RType): boolean => rt.kind === "int" || rt.kind === "float" || rt.kind === "decimal";
-const family = (rt: RType): string => (numericKind(rt) ? "number" : rt.kind === "enum" ? "string" : rt.kind === "date" ? "time" : rt.kind);
+/** Whether two types compare (contracts: `Peer`): an integer with every number, but a decimal not with a float, nor a date with a time (S27). */
+const peers = (a: RType, b: RType): boolean => a.kind === b.kind || /^(int (float|decimal)|(float|decimal) int|string enum|enum string)$/.test(`${a.kind} ${b.kind}`);
+/** The kinds a sort, a min and a max order, and the comparisons lt to ge: an Enum, a UUID and an address have none of these but the sort (S2). */
+const ranked = (rt: RType): boolean => /^(int|float|decimal|string|date|time)$/.test(rt.kind);
 const call = (method: string, on: X, ...args: Arg[]): X => ({ x: "call", method, on, args });
 
 class Drawing {
@@ -313,9 +316,11 @@ class Drawing {
     return from[Math.floor(this.next() * from.length)]!;
   }
   chance(p: number): boolean { return this.next() < p; }
-  value(rt: RType): V {
+  /** A value for a column of type `rt`. `compared`: one a comparison or a list holds, which is never NaN (S27). */
+  value(rt: RType, compared = false): V {
     const { common, edge } = pool(rt, this.options.strings);
-    return edge.length && this.chance(0.25) ? this.pick(edge) : this.pick(common);
+    const edges = compared ? edge.filter((v) => !Number.isNaN(v)) : edge;
+    return edges.length && this.chance(0.25) ? this.pick(edges) : this.pick(common);
   }
   name(): string { return this.pick(this.options.names ?? NAMES); }
   /** The expression, built on the frame as it stands. Throws where it does not type-check. */
@@ -333,14 +338,14 @@ class Drawing {
   /** What stands beside an expression of type `rt` in a comparison. */
   operand(rt: RType): Arg {
     const roll = this.next();
-    const peers = this.frame.cols.filter((c) => family(c.rt) === family(rt));
-    if (roll < 0.15 && peers.length) return { x: "col", name: this.pick(peers).name };
+    const beside = this.frame.cols.filter((c) => peers(c.rt, rt));
+    if (roll < 0.15 && beside.length) return { x: "col", name: this.pick(beside).name };
     if (roll < 0.3 && this.options.params !== false) {
       const optional = this.chance(0.5);
-      return { p: this.#param(this.value(rt), optional), optional };
+      return { p: this.#param(this.value(rt, true), optional), optional };
     }
-    if (roll < 0.4 && REGISTRY.has(rt.text)) return { x: "lit", value: this.value(rt), type: rt.text };
-    return { v: this.value(rt) };
+    if (roll < 0.4 && REGISTRY.has(rt.text)) return { x: "lit", value: this.value(rt, true), type: rt.text };
+    return { v: this.value(rt, true) };
   }
 
   /** A number: a column, a typed literal, or arithmetic over them. */
@@ -393,12 +398,11 @@ class Drawing {
     if (roll < 0.12) return call(this.pick(["isNull", "notNull"]), on);
     if (rt.kind === "bool" && roll < 0.5) return this.chance(0.5) ? on : call("not", on);
     if (rt.kind === "enum" && roll < 0.4) return { x: "is", on, label: this.pick(rt.labels ?? []) };
-    const ordered = rt.kind !== "bool" && rt.kind !== "enum";
-    const ops = ["eq", "ne", "isIn", ...(ordered ? ["lt", "le", "gt", "ge", "between"] : []), ...(rt.kind === "date" || rt.kind === "time" ? ["inRange"] : [])];
+    const ops = ["eq", "ne", "isIn", ...(ranked(rt) ? ["lt", "le", "gt", "ge", "between"] : []), ...(rt.kind === "date" || rt.kind === "time" ? ["inRange"] : [])];
     // A range over time is half the reason a date is there (S15).
     const op = (rt.kind === "date" || rt.kind === "time") && this.chance(0.3) ? "inRange" : this.pick(ops);
     if (op === "isIn") {
-      const list = Array.from({ length: Math.floor(this.next() * 4) }, () => this.value(rt));
+      const list = Array.from({ length: Math.floor(this.next() * 4) }, () => this.value(rt, true));
       if (this.options.params !== false && this.chance(0.3)) {
         const optional = this.chance(0.5);
         return call(op, on, { p: this.#param(list, optional), optional });
@@ -423,9 +427,9 @@ class Drawing {
         const on = this.col();
         const rt = this.ex(on).rt;
         const name = `p${this.#params++}`;
-        this.bound[name] = this.chance(0.5) ? undefined : this.value(rt);
+        this.bound[name] = this.chance(0.5) ? undefined : this.value(rt, true);
         if (this.options.late !== false) this.late.push(name);
-        return call(this.pick(["eq", "ne", ...(rt.kind !== "bool" && rt.kind !== "enum" ? ["lt", "ge"] : [])]), on, { p: name, optional: true });
+        return call(this.pick(["eq", "ne", ...(ranked(rt) ? ["lt", "ge"] : [])]), on, { p: name, optional: true });
       };
       let x = call(this.pick(["and", "or"]), criterion(), criterion());
       if (this.chance(0.4)) x = call(this.pick(["and", "or"]), x, criterion());
@@ -442,7 +446,7 @@ class Drawing {
     else {
       const kernel = this.pick(["count", "nunique", "sum", "sum", "mean", "mean", "min", "max", "quantile", "median"]);
       const numbers = this.frame.cols.some((c) => numericKind(c.rt));
-      const on = numbers && this.chance(0.25) ? this.number(1) : kernel === "count" || kernel === "nunique" || kernel === "min" || kernel === "max" ? this.col() : this.col((rt) => numericKind(rt) || rt.kind === "bool");
+      const on = numbers && this.chance(0.25) ? this.number(1) : kernel === "count" || kernel === "nunique" ? this.col() : kernel === "min" || kernel === "max" ? this.col(ranked) : this.col((rt) => numericKind(rt) || rt.kind === "bool");
       x = kernel === "quantile" ? call(kernel, on, { v: this.pick([0, 0.25, 0.5, 0.95, 1]) }) : call(kernel, on);
     }
     if (this.chance(0.3)) x = call("where", x, this.predicate(1));

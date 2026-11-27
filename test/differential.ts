@@ -66,12 +66,15 @@ function cellSql(text: string | null, ty: Ty): string {
 
 // ---- comparing ----------------------------------------------------------------------------------
 
-/** Floats are compared with a stated tolerance (spec §14): twelve digits. NaN is NaN, and -0 is not 0. */
+/**
+ * Floats are compared with a stated tolerance (spec §14): twelve digits. NaN is NaN, and -0 is not 0, except in a
+ * column a reduction produced, where which zero comes back is not specified (S3, decision 0036).
+ */
 const TOLERANCE = 1e-12;
 
-function sameFloat(a: number, b: number): boolean {
+function sameFloat(a: number, b: number, eitherZero = false): boolean {
   if (Number.isNaN(a) || Number.isNaN(b)) return Number.isNaN(a) && Number.isNaN(b);
-  if (a === b) return Object.is(a, b);
+  if (a === b) return eitherZero || Object.is(a, b);
   return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= TOLERANCE * Math.max(Math.abs(a), Math.abs(b));
 }
 
@@ -96,18 +99,19 @@ export function serverText(v: Exclude<Value, null>, ty: Ty): string {
  */
 export const allowances = { boolAsUInt8: true };
 
-function sameCell(text: string | null, v: Value, ty: Ty): boolean {
+function sameCell(text: string | null, v: Value, ty: Ty, reduced = false): boolean {
   if (text === null || v === null) return text === null && v === null;
   if (ty.kind === "bool" && allowances.boolAsUInt8 && (text === "1" || text === "0")) return (text === "1") === v;
   if (ty.kind !== "float") return text === serverText(v, ty);
   const parsed = text === "nan" ? NaN : text === "inf" ? Infinity : text === "-inf" ? -Infinity : Number(text);
-  return sameFloat(ty.bits === 32 ? Math.fround(parsed) : parsed, v as number);
+  return sameFloat(ty.bits === 32 ? Math.fround(parsed) : parsed, v as number, reduced);
 }
 
 const printed = (row: readonly Value[], answer: Answer): string => answer.columns.map(({ type }, i) => (row[i] === null ? "NULL" : type.kind === "float" ? show(row[i]) : JSON.stringify(serverText(row[i]!, type)))).join(", ");
 
 /** What differs between the server's rows and the interpreter's, or nothing. */
 export function compare(server: readonly Row[], answer: Answer): string | undefined {
+  if (answer.failure) return `the reference says the query fails with error ${answer.failure.code} (${answer.failure.why}), and the server answers ${server.length} rows`;
   const names = answer.columns.map((col) => col.name);
   const both = (): string => `\n  server:    ${server.map((row) => `(${names.map((name) => (row[name] === null ? "NULL" : JSON.stringify(row[name]))).join(", ")})`).join(" ")}\n  reference: ${answer.rows.map((row) => `(${printed(row, answer)})`).join(" ")}`;
   if (server.length !== answer.rows.length) return `the server gives ${server.length} rows and the reference ${answer.rows.length}${both()}`;
@@ -122,7 +126,7 @@ export function compare(server: readonly Row[], answer: Answer): string | undefi
     while (to < server.length && (answer.ranks === null || answer.ranks[to] === answer.ranks[from])) to++;
     const left = server.slice(from, to);
     for (const row of answer.rows.slice(from, to)) {
-      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type)));
+      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced)));
       if (at < 0) return `the reference has the row (${printed(row, answer)})${answer.ranks ? ` at ${from === to - 1 ? `position ${from}` : `positions ${from} to ${to - 1}`}` : ""}, and the server does not${both()}`;
       left.splice(at, 1);
     }
@@ -199,7 +203,10 @@ export class Lab {
       // An optional parameter the plan was compiled without is sent as omitted, unless the case sets it: its flag, and its value.
       rows = this.engine.query(sql, { ...wireParams(compiled), ...setParams(frame, sentOf(c)) });
     } catch (error) {
-      return { kind: "disagree", what: `the server refuses it: ${String(error).split("\n")[0]!.slice(0, 300)}`, sql };
+      // Where the spec says the query fails, the server is held to failing with the error it names (S13).
+      const said = String(error).split("\n")[0]!;
+      if (answer.failure && new RegExp(`Code: ${answer.failure.code}\\b`).test(said)) return { kind: "agree" };
+      return { kind: "disagree", what: `the server refuses it: ${said.slice(0, 300)}`, sql };
     }
     const what = compare(rows, answer);
     return what ? { kind: "disagree", what, sql } : { kind: "agree" };
@@ -212,6 +219,11 @@ export class Lab {
 // held by `allowances` above and by its own test. A comparison, a NULL test, isIn, and, or and not are
 // typed Bool by the contracts and by the library, and the server gives UInt8: 1 and 0 where a Bool
 // column gives true and false. A literal empty isIn, which lowers to `false`, is the one that arrives Bool.
+//
+// One more is the server's and not here, because no plan shows it: #130. The server rewrites a chain of three or more
+// equalities on one column into `IN`, which tells 0 from -0, so `a = -0. OR a = 1 OR a = 2` is 0 for a 0 (decision 0036).
+// It rewrites the chain only as the server reads it flat, and the compiler writes every `or` as two operands in
+// parentheses, which it does not rewrite: test/engine.test.ts pins both, so a server that starts to flatten shows there.
 //
 // Where the compiler's SQL on the server and the reference interpreter give different answers, and
 // the fix is not small and obvious. Each entry is a finding for the owner to file, shrunk to its
@@ -295,7 +307,8 @@ export const KNOWN: readonly Known[] = [
     rule: "S11",
     title: "quantile and median of an integer of 128 bits or more compile, and the server refuses them",
     read: "Verified: quantileExactInclusive takes no Int128, UInt128, Int256 or UInt256 (error 43) on ClickHouse 26. The builders accept the call, so the compiler is wrong: it should refuse by name or lower through toFloat64, which is what S11's \"returns Float64\" suggests.",
-    avoid: (c) => (wide(c) || calls(c, "widen").length > 0) && calls(c, "quantile").length + calls(c, "median").length > 0,
+    // An integer of 128 bits or more: a wide column, a widening, or the negation of a UInt64, which is an Int128 (decisions/0026).
+    avoid: (c) => (wide(c) || calls(c, "widen").length > 0 || (calls(c, "neg").length > 0 && /UInt64/.test(show([c.columns, c.steps])))) && calls(c, "quantile").length + calls(c, "median").length > 0,
     case: { table: "known_quantile", columns: [["a", "Int128"]], rows: [], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "median", on: { x: "col", name: "a" }, args: [] }]] }] },
     what: /^the server refuses it: .*Code: 43\b.*Illegal type Int128 of argument for aggregate function quantileExactInclusive/,
   },

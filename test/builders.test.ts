@@ -336,9 +336,10 @@ test("join and asofJoin: keys merge, a right name the left has takes the suffix,
   // A reference taken from a side carries it (spec §5.1), and the tie-break and the validation are of the right side.
   const node = (probe.join(other, { on: "n", where: (l, r) => l.x.lt(r.x) }).toIR().root as unknown as { where: { lhs: object; rhs: object }[] }).where[0]!;
   assert.deepEqual([node.lhs, node.rhs], [{ kind: "col", name: "x", side: "left" }, { kind: "col", name: "x", side: "right" }]);
-  const asof = probe.asofJoin(other, { time: ["d", "ts"], tieBreak: ["seq"] }).toIR().root as unknown as { tieBreak: object[]; time: string[]; on: string[] };
+  // A Date beside a DateTime is no time pair (S27): which instant the date begins at needs a zone. It is in the refusals below.
+  const asof = probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: ["seq"] }).toIR().root as unknown as { tieBreak: object[]; time: string[]; on: string[] };
   assert.deepEqual(asof.tieBreak, [{ expr: { kind: "col", name: "seq", side: "right" }, dir: "asc", nulls: "last" }]);
-  assert.deepEqual([asof.time, asof.on], [["d", "ts"], []]);
+  assert.deepEqual([asof.time, asof.on], [["ts", "ts"], []]);
 });
 
 test("resample: the bucket keeps the name of `on`, is never NULL and comes first, then the keys, then the reductions (spec §5.2, S16)", () => {
@@ -537,6 +538,7 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "asofJoin: no time": ["E-TYPE", () => probe.asofJoin(other, { tieBreak: "unique" } as never)],
     "asofJoin: a time that is no time": ["E-TYPE", () => probe.asofJoin(other, { time: ["s" as never, "ts"], tieBreak: "unique" })],
     "asofJoin: a time the right lacks": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "d" as never], tieBreak: "unique" })],
+    "asofJoin: a Date beside a DateTime (S27)": ["E-TYPE", () => probe.asofJoin(other, { time: ["d", "ts"], tieBreak: ["seq"] })],
     "asofJoin: a tolerance in months": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", tolerance: "1mo" as never })],
     "asofJoin: a semi join": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", how: "semi" as never })],
     "asofJoin: a status with a reserved name": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x.gt(0), as: "_chdf_seen" } })],
@@ -622,6 +624,20 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "ago: a month": ["E-TYPE", () => ago("1mo" as never)],
     "ago: nothing": ["E-TYPE", () => (ago as unknown as () => unknown)()],
     "ago: beside a literal, which it cannot type": ["E-TYPE", () => ago("1h").lt("2026-01-01T00:00:00Z" as never)],
+    "ago: beside a Date, which is not an instant (S27)": ["E-TYPE", () => r.d.inRange(ago("7d") as never, "2026-10-05")],
+    "a Date beside a DateTime (S27)": ["E-TYPE", () => r.d.le(r.ts as never)],
+    "NaN in a comparison (S27)": ["E-TYPE", () => r.x.eq(NaN)],
+    "NaN as a bound of between (S27)": ["E-TYPE", () => r.q.between(0, NaN)],
+    "NaN in a list (S27)": ["E-TYPE", () => r.x.isIn([1, NaN])],
+    "NaN written on the left of a comparison (S27)": ["E-TYPE", () => lit(NaN, t.Float64).ne(r.x)],
+    "NaN bound in a comparison (S27)": ["E-TYPE", () => probe.filter((row) => row.x.lt(param("p"))).bind({ p: NaN }).sql()],
+    "NaN bound in a list (S27)": ["E-TYPE", () => probe.filter((row) => row.x.isIn(param("p"))).bind({ p: [NaN] }).sql()],
+    "lt on an Enum": ["E-TYPE", () => (r.e as unknown as { lt(other: unknown): unknown }).lt("up")],
+    "min of an Enum (S2)": ["E-TYPE", () => (r.e as unknown as { min(): unknown }).min()],
+    "max of a Bool": ["E-TYPE", () => (r.b as unknown as { max(): unknown }).max()],
+    "lt on a UUID (S2)": ["E-TYPE", () => (tableRef("x", "ids", { u: t.UUID }).c.u as unknown as { lt(other: unknown): unknown }).lt("61f0c404-5cb3-11e7-907b-a6006ad3dba0")],
+    "max of an address (S2)": ["E-TYPE", () => (tableRef("x", "ips", { ip: t.IPv6 }).c.ip as unknown as { max(): unknown }).max()],
+    "a decimal beside a float (S27)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), f: t.Float64 }).c.p.eq(probe.c.x as never)],
   };
   assert.deepEqual(Object.fromEntries(Object.entries(refusals).map(([what, [, attempt]]) => [what, code(attempt)])), Object.fromEntries(Object.entries(refusals).map(([what, [wanted]]) => [what, wanted])));
 });

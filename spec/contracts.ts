@@ -1088,12 +1088,17 @@ export type Lit<T extends ValidType> =
   T extends TDate | TTime ? string | Date :
   T extends TUuid | TIp ? string : never;
 
-/** Types that may be compared with `T`. */
+/**
+ * Types that may be compared with `T`. An integer compares with every number; a decimal compares with integers and
+ * decimals, and a float with integers and floats: a decimal and a float do not compare, and one side is cast (S27).
+ * A `Date` and a `DateTime` do not compare either: which instant a date begins at needs a zone (S27).
+ */
 export type Peer<T extends ValidType> =
   [T] extends [TAny] ? ValidType :
-  T extends NumT ? NumLike :
+  T extends TInt ? NumLike :
+  T extends TFloat ? TInt | TFloat | TAny :
+  T extends TDecimal ? TInt | TDecimal | TAny :
   T extends TStr | TEnum ? TStr | TEnum | TAny :
-  T extends TDate | TTime ? TDate | TTime | TAny :
   T | TAny;
 
 // ---- Type descriptors with a run-time form ----------------------------------
@@ -1423,8 +1428,12 @@ export interface EnumAccessors<L extends string, N extends boolean> {
   readonly values: { readonly [Label in L]: Label };
 }
 
-/** A temporal expression accepted as an `inRange` endpoint, such as `ago("1h")` or another temporal column. */
-export type TimeBoundExpr<NBound extends boolean = boolean> = Typed<"row", TDate | TTime | TAny, NBound>;
+/**
+ * A temporal expression accepted as an `inRange` endpoint, such as `ago("1h")` or another temporal column. It has the
+ * kind of its receiver: a date beside a `Date`, an instant beside a `DateTime`. `ago()` is an instant, so it is no
+ * endpoint beside a `Date` (S27).
+ */
+export type TimeBoundExpr<NBound extends boolean = boolean, T extends TDate | TTime = TDate | TTime> = Typed<"row", T | TAny, NBound>;
 
 export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
   /**
@@ -1434,8 +1443,8 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
    */
   inRange(from: Lit<T> | Placeholder<string>, to: Lit<T> | Placeholder<string>): Expr<TBool, N>;
   inRange<N1 extends boolean = false, N2 extends boolean = false>(
-    from: Lit<T> | Placeholder<string> | TimeBoundExpr<N1>,
-    to: Lit<T> | Placeholder<string> | TimeBoundExpr<N2>,
+    from: Lit<T> | Placeholder<string> | TimeBoundExpr<N1, T>,
+    to: Lit<T> | Placeholder<string> | TimeBoundExpr<N2, T>,
   ): Expr<TBool, Or<N, Or<N1, N2>>>;
   plus(length: DurationInput): Expr<TTime, N>;
   minus(length: DurationInput): Expr<TTime, N>;
