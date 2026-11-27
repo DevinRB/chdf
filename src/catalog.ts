@@ -24,6 +24,7 @@ import { Fr, Table } from "./frame.ts";
 import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, reason, shape, text, walk, type Type } from "./load.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { sourceKey, type Col } from "./sql.ts";
+import { takes } from "./takes.ts";
 import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
 
 /**
@@ -198,18 +199,18 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
   return Object.freeze({
     db: Object.freeze(db),
     catalogVersion,
-    table(database: unknown, table: unknown): Table {
+    table: takes("table", 2, (database: unknown, table: unknown): Table => {
       const tables = typeof database === "string" && database in db ? db[database]! : undefined;
       if (tables && typeof table === "string" && table in tables) return tables[table]!;
       const near = typeof (tables ? table : database) === "string" ? nearest((tables ? table : database) as string, Object.keys(tables ?? db)) : undefined;
       return fail("E-NAME", `The catalog has no ${tables ? `table ${shown(table)} in ${shown(database)}` : `database ${shown(database)}`}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : { suggestion: "Use a table the snapshot describes, or pull again." });
-    },
+    }),
     /** A frame over a plan: pass 1 binds every table it names to this catalog, and types it (spec §10, §12.3). Nothing runs (L11). */
-    frame(plan: Plan): Fr {
+    frame: takes("frame", 1, (plan: Plan): Fr => {
       const { root, quantize } = known(plan, true);
       // A plan's grid is part of the plan, and stays with the frame made of it (spec §11.3).
       return new Fr(root, bind(root, sources, new Map()).cols, sources, new Map(), undefined, quantize ? { quantize } : undefined);
-    },
+    }),
     annotate: later("annotate"),
     info: later("info"),
     guide: later("guide", "Import guide from chdf/guide (decision 0022)."),

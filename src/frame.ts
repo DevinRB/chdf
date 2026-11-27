@@ -16,10 +16,11 @@ import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, closed, count, given, list, natural, row, sortKey, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, closed, count, list, natural, row, sortKey, type Node } from "./expr.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
+import { atMost, given, strict, takes } from "./takes.ts";
 import { castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { duration, fixedDuration } from "./value.ts";
 
@@ -196,6 +197,8 @@ export class Fr {
 
   select(...args: unknown[]): Fr {
     if (typeof args[0] === "function") {
+      // The form with a function takes it alone (contracts: `select(build)`); the form with names takes many.
+      atMost("select with a function", 1, args.length);
       const made = this.#record(args[0], "select");
       const exprs: Named[] = made.map(([name, ex]) => [name, closed(row(ex, `The column ${name}`).node, `The column ${name}`)]);
       return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
@@ -247,10 +250,9 @@ export class Fr {
    * relative time at each end (S15, S26). Sugar: it expands here, and a plan holds no node of its own for it (spec §3.1
    * rule 7). Without `on` it needs the event-time role; on a `Date`, the instant a date begins at.
    */
-  last(back: unknown, options?: { on?: unknown }, ...more: unknown[]): Fr {
-    if (more.length) fail("E-TYPE", `last takes at most 2 arguments, and was given ${2 + more.length}.`);
+  last(back: unknown, options?: { on?: unknown }): Fr {
     const from = ago(back);
-    const { on: name } = given(options, "last", "on");
+    const name = options?.on;
     if (name === undefined) return notYet("last() without on");
     const on = this.#has(name);
     if (on.rt.kind === "date") notYet("last() on a Date column");
@@ -272,7 +274,7 @@ export class Fr {
 
   groupBy(keys: unknown, options: { dropNull?: boolean } = {}): { agg(build: unknown): Fr } {
     const names = this.#names(keys, "groupBy", 0);
-    return Object.freeze({ agg: (build: unknown) => this.#aggregate(names, build, options.dropNull === true) });
+    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(names, build, options.dropNull === true)) });
   }
 
   /** The whole frame as one group (S4). */
@@ -293,8 +295,8 @@ export class Fr {
     if (options.tz === undefined && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && !on.rt.text.includes("'")) {
       fail("E-TYPE", `A step of a day or more needs a time zone, and ${on.name} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
     }
-    const given = options.fill ?? "none";
-    const { policy, stalenessCap } = given !== null && typeof given === "object" ? (given as { policy?: unknown; stalenessCap?: unknown }) : { policy: given };
+    const fill = options.fill ?? "none";
+    const { policy, stalenessCap } = fill !== null && typeof fill === "object" ? given(fill, "fill", "policy", "stalenessCap") : { policy: fill };
     if (policy === "none" && stalenessCap !== undefined) fail("E-TYPE", "A staleness cap needs something to fill with.");
     const bucket: Bucket = Object.freeze({
       on: this.c[on.name]!.node,
@@ -304,7 +306,7 @@ export class Fr {
       fill: Object.freeze({ policy: choice(policy, "fill", ...FILLS), ...(stalenessCap === undefined ? {} : { stalenessCap: fixedDuration(stalenessCap) }) }),
     });
     const names = this.#names(options.by, "resample", 0);
-    return Object.freeze({ agg: (build: unknown) => this.#aggregate(names, build, false, bucket, { name: on.name, rt: nullable(on.rt, false) }) });
+    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(names, build, false, bucket, { name: on.name, rt: nullable(on.rt, false) })) });
   }
 
   #aggregate(keys: readonly string[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {
@@ -398,6 +400,7 @@ export class Fr {
     const status: Col[] = [];
     let validate: { valid: Node; statusAs: string } | null = null;
     if (options.validateMatch !== undefined) {
+      given(options.validateMatch, "validateMatch", "valid", "as");
       const valid: Node[] = [];
       criteria(call(options.validateMatch?.valid, "valid", sided), valid);
       if (valid.length !== 1) fail("E-TYPE", "valid returns one predicate.");
@@ -498,9 +501,8 @@ export class Fr {
    * The server's query cache for `ttl` (spec §11.2). Beside the plan, as bindings are; the grid it implies is written
    * into the plan where the plan is finished (spec §11.3, decisions/0037). A later call replaces an earlier one.
    */
-  cached(ttl: unknown, options?: { quantize?: unknown }, ...more: unknown[]): Fr {
-    if (more.length) fail("E-TYPE", `cached takes at most 2 arguments, and was given ${2 + more.length}.`);
-    const { quantize } = given(options, "cached", "quantize");
+  cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
+    const quantize = options?.quantize;
     const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(quantize === undefined ? {} : { quantize: fixedDuration(quantize) }) });
     return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache);
   }
@@ -577,5 +579,15 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
 for (const name of ["checkCausal", "roles", "ledger", "info"]) {
   Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
 }
+// What each verb takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`, `sortBy`
+// and `union` take many: their contracts have a rest parameter.
+strict(Fr.prototype, {
+  col: 1, rename: 1, assign: 1, limit: "2 offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
+  valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on", groupBy: "2 dropNull", agg: 1,
+  resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate",
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0,
+});
+strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);
 Object.freeze(Table.prototype);

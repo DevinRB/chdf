@@ -4,6 +4,7 @@
 
 import { typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
+import { strict } from "./takes.ts";
 
 export type Kind =
   | "bool" | "int" | "float" | "decimal" | "string" | "enum" | "date" | "time"
@@ -81,7 +82,7 @@ export function enumOf(members: readonly (readonly [label: string, value: number
   return spec(text, { kind: "enum", labels: Object.freeze(labels) });
 }
 
-export const t = Object.freeze({
+const specs = {
   Bool: spec("Bool", { kind: "bool", labels: ["true", "false"] }),
   Int8: int(8, true), Int16: int(16, true), Int32: int(32, true), Int64: int(64, true), Int128: int(128, true), Int256: int(256, true),
   UInt8: int(8, false), UInt16: int(16, false), UInt32: int(32, false), UInt64: int(64, false), UInt128: int(128, false), UInt256: int(256, false),
@@ -135,7 +136,10 @@ export const t = Object.freeze({
   opaque(text: string): TypeSpecImpl {
     return spec(typeText(text), { kind: "opaque" });
   },
-});
+};
+// What each constructor takes, as the contracts give it. `Enum` and `Hint` take many.
+strict(specs, { Decimal: 2, FixedString: 1, DateTime: 1, DateTime64: 2, Nullable: 1, LowCardinality: 1, Array: 1, Map: 2, opaque: 1 });
+export const t = Object.freeze(specs);
 
 export const ANY: RType = Object.freeze({ kind: "any", nullable: true, text: "" });
 export const BOOL: RType = t.Bool.rt;
