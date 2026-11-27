@@ -2,6 +2,7 @@
 //
 //   NODE_USE_ENV_PROXY=1 node experiments/E12/run.mjs      servers, semantics, settings, data, floats
 //   NODE_USE_ENV_PROXY=1 node experiments/E12/run.mjs flags                               in another hour
+//   NODE_USE_ENV_PROXY=1 node experiments/E12/run.mjs named                               one statement to each service
 //
 // The Cloud service allows 60 statements an hour from one address, and the two commands above together send it
 // more than that. Each section prints what it sent. Each writes results/<section>.json, and report.mjs makes
@@ -312,9 +313,41 @@ async function floats() {
   save(out("floats"), { ranAt: stamp(), servers: found });
 }
 
-const SECTIONS = { servers, semantics, settings, data, floats, flags };
+// ---- named: what the first write-up said and no kept result carried --------------------------------------------
+// An audit of the kept results found a setting, some names and a definition that the README and the issue
+// comments spoke of from memory of exploratory statements. One statement to each service asks for them by name.
+
+async function named() {
+  const found = {};
+  for (const server of HOSTED) {
+    found[server.id] = await one(
+      server,
+      `SELECT
+         (SELECT count() FROM system.settings WHERE name = 'to_start_of_interval_preserves_argument_type') AS month_bucket_setting_is_listed,
+         (SELECT any(value) FROM system.settings WHERE name = 'to_start_of_interval_preserves_argument_type') AS month_bucket_setting,
+         (SELECT any(toString(changed)) FROM system.settings WHERE name = 'to_start_of_interval_preserves_argument_type') AS month_bucket_setting_changed,
+         toTypeName(toStartOfInterval(toDateTime('2026-03-04 05:06:07', 'UTC'), INTERVAL 1 MONTH, 'UTC')) AS month_bucket_type,
+         (SELECT countIf(position(name, '.') > 0) FROM system.tables WHERE ${NOT_SYSTEM}) AS tables_with_a_dot_in_the_name,
+         (SELECT uniqExactIf(database, position(database, '.') > 0) FROM system.tables WHERE ${NOT_SYSTEM}) AS databases_with_a_dot_in_the_name,
+         (SELECT arrayStringConcat(arraySort(groupArray(5)(concat(engine, ': ', replaceRegexpAll(name, '[0-9a-f]{8}-[0-9a-f-]{27}', '<uuid>')))), ' | ') FROM system.tables WHERE ${NOT_SYSTEM} AND position(name, '.') > 0) AS those_tables,
+         (SELECT count() FROM system.columns WHERE ${NOT_SYSTEM} AND position(name, '.') > 0) AS columns_with_a_dot_in_the_name,
+         (SELECT countIf(type LIKE 'Array(%') FROM system.columns WHERE ${NOT_SYSTEM} AND position(name, '.') > 0) AS of_those_arrays,
+         (SELECT uniqExact(database, table, substring(name, 1, position(name, '.') - 1)) FROM system.columns WHERE ${NOT_SYSTEM} AND position(name, '.') > 0) AS prefixes_they_share,
+         (SELECT arrayStringConcat(arraySort(groupUniqArray(8)(replaceRegexpAll(type, '\\(.*', ''))), ' | ') FROM system.columns WHERE ${NOT_SYSTEM} AND position(name, '.') > 0 AND type NOT LIKE 'Array(%') AS types_of_the_rest,
+         (SELECT any(sorting_key) FROM system.tables WHERE database = 'stockhouse' AND name = 'trades') AS sorting_key_of_stockhouse_trades,
+         (SELECT any(engine) FROM system.tables WHERE database = 'stackoverflow' AND name = 'search_stackoverflow') AS engine_of_the_table_with_no_column,
+         (SELECT any(toString(position(create_table_query, '{text:String}') > 0)) FROM system.tables WHERE database = 'stackoverflow' AND name = 'search_stackoverflow') AS its_definition_takes_a_parameter,
+         (SELECT count() FROM system.columns WHERE database = 'stackoverflow' AND table = 'search_stackoverflow') AS columns_listed_for_it,
+         (SELECT arrayStringConcat(arraySort(groupArray(concat(database, '.', table, '.', name, ' ', type))), ', ') FROM system.columns
+            WHERE (database, table, name) IN (('blogs', 'forex', 'base'), ('blogs', 'forex', 'quote'), ('forex', 'forex_v2', 'base'), ('forex', 'forex_v2', 'quote'), ('default', 'dns', 'domain'))) AS key_columns_of_the_flag_tables`,
+    );
+  }
+  save(out("named"), { ranAt: stamp(), servers: found });
+}
+
+const SECTIONS = { servers, semantics, settings, data, floats, flags, named };
 const asked = process.argv.slice(2);
-for (const name of asked.length ? asked : Object.keys(SECTIONS).filter((section) => section !== "flags")) {
+for (const name of asked.length ? asked : Object.keys(SECTIONS).filter((section) => section !== "flags" && section !== "named")) {
   if (!SECTIONS[name]) throw new Error(`no section ${name}: ${Object.keys(SECTIONS).join(", ")}`);
   const before = { ...sent };
   await SECTIONS[name]();

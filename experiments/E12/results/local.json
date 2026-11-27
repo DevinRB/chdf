@@ -1,0 +1,944 @@
+{
+ "ranAt": "2026-11-27T06:06:09Z",
+ "version": "26.11.1.1",
+ "engine": "embedded",
+ "instants": {
+  "number form, DateTime64(3, 'UTC')": {
+   "tried": 20022,
+   "whole seconds refused": "1000 to 9999, every one",
+   "read as another instant": "none"
+  },
+  "number form, DateTime('UTC')": {
+   "tried": 10011,
+   "whole seconds refused": "0 to 9999, every one",
+   "read as another instant": "none"
+  },
+  "number form before the epoch, DateTime64(3, 'UTC')": {
+   "-0.001": "1",
+   "-0.500": "500",
+   "-0.999": "999",
+   "-1.000": "-1000",
+   "-1.500": "-1500",
+   "-999.000": "-999000",
+   "-1000.000": "-1000000",
+   "-9999.000": "-9999000",
+   "-10000.000": "-10000000",
+   "-86400.000": "-86400000"
+  },
+  "at the edges": [
+   {
+    "instant": "0001-01-01T00:00:00.000Z",
+    "ms": "-62135596800000",
+    "text, DateTime64(3)": "-62135596800000",
+    "number, DateTime64(3)": "-62135596800000",
+    "text, DateTime": "0",
+    "seconds": "-62135596800"
+   },
+   {
+    "instant": "1000-01-01T00:00:00.000Z",
+    "ms": "-30610224000000",
+    "text, DateTime64(3)": "-30610224000000",
+    "number, DateTime64(3)": "-30610224000000",
+    "text, DateTime": "0",
+    "seconds": "-30610224000"
+   },
+   {
+    "instant": "1677-09-21T00:12:43.145Z",
+    "ms": "-9223372036855",
+    "text, DateTime64(3)": "-9223372036855",
+    "number, DateTime64(3)": "-9223372036855",
+    "text, DateTime": null,
+    "seconds": "-9223372037"
+   },
+   {
+    "instant": "1899-12-31T23:59:59.999Z",
+    "ms": "-2208988800001",
+    "text, DateTime64(3)": "-2208988800001",
+    "number, DateTime64(3)": "-2208988800001",
+    "text, DateTime": null,
+    "seconds": "-2208988801"
+   },
+   {
+    "instant": "1900-01-01T00:00:00.000Z",
+    "ms": "-2208988800000",
+    "text, DateTime64(3)": "-2208988800000",
+    "number, DateTime64(3)": "-2208988800000",
+    "text, DateTime": "0",
+    "seconds": "-2208988800"
+   },
+   {
+    "instant": "1969-12-31T23:59:59.999Z",
+    "ms": "-1",
+    "text, DateTime64(3)": "-1",
+    "number, DateTime64(3)": "1",
+    "text, DateTime": null,
+    "seconds": "-1"
+   },
+   {
+    "instant": "1970-01-01T00:00:00.000Z",
+    "ms": "0",
+    "text, DateTime64(3)": "0",
+    "number, DateTime64(3)": "0",
+    "text, DateTime": "0",
+    "seconds": "0"
+   },
+   {
+    "instant": "1970-01-01T00:16:40.000Z",
+    "ms": "1000000",
+    "text, DateTime64(3)": "1000000",
+    "number, DateTime64(3)": "error 41",
+    "text, DateTime": "1000",
+    "seconds": "1000"
+   },
+   {
+    "instant": "1970-01-01T02:46:39.999Z",
+    "ms": "9999999",
+    "text, DateTime64(3)": "9999999",
+    "number, DateTime64(3)": "error 41",
+    "text, DateTime": null,
+    "seconds": "9999"
+   },
+   {
+    "instant": "2038-01-19T03:14:08.000Z",
+    "ms": "2147483648000",
+    "text, DateTime64(3)": "2147483648000",
+    "number, DateTime64(3)": "2147483648000",
+    "text, DateTime": "2147483648",
+    "seconds": "2147483648"
+   },
+   {
+    "instant": "2106-02-07T06:28:15.000Z",
+    "ms": "4294967295000",
+    "text, DateTime64(3)": "4294967295000",
+    "number, DateTime64(3)": "4294967295000",
+    "text, DateTime": "4294967295",
+    "seconds": "4294967295"
+   },
+   {
+    "instant": "2262-04-11T23:47:16.854Z",
+    "ms": "9223372036854",
+    "text, DateTime64(3)": "9223372036854",
+    "number, DateTime64(3)": "9223372036854",
+    "text, DateTime": null,
+    "seconds": "9223372036"
+   },
+   {
+    "instant": "2299-12-31T23:59:59.999Z",
+    "ms": "10413791999999",
+    "text, DateTime64(3)": "10413791999999",
+    "number, DateTime64(3)": "10413791999999",
+    "text, DateTime": null,
+    "seconds": "10413791999"
+   },
+   {
+    "instant": "2300-01-01T00:00:00.000Z",
+    "ms": "10413792000000",
+    "text, DateTime64(3)": "10413792000000",
+    "number, DateTime64(3)": "10413792000000",
+    "text, DateTime": "4294967295",
+    "seconds": "10413792000"
+   },
+   {
+    "instant": "3000-01-01T00:00:00.000Z",
+    "ms": "32503680000000",
+    "text, DateTime64(3)": "32503680000000",
+    "number, DateTime64(3)": "32503680000000",
+    "text, DateTime": "4294967295",
+    "seconds": "32503680000"
+   },
+   {
+    "instant": "9999-12-31T23:59:59.999Z",
+    "ms": "253402300799999",
+    "text, DateTime64(3)": "253402300799999",
+    "number, DateTime64(3)": "253402300799999",
+    "text, DateTime": null,
+    "seconds": "253402300799"
+   }
+  ],
+  "text form, drawn": {
+   "tried": 7000,
+   "drawn": "5 000 between 1900-01-01 and 2299-12-31, with seed 12, and 2 000 inside the first 10 000 seconds",
+   "misread": "none",
+   "misreadCount": 0
+  },
+  "text form under session settings": {
+   "cells": 120,
+   "zones": [
+    "UTC",
+    "Asia/Tokyo",
+    "America/New_York",
+    "Asia/Kolkata"
+   ],
+   "formats": [
+    "basic",
+    "best_effort",
+    "best_effort_us"
+   ],
+   "moved": "none"
+  },
+  "the same text in a slot with no zone, by session zone": {
+   "UTC": "1772600767",
+   "Asia/Tokyo": "1772568367",
+   "America/New_York": "1772618767",
+   "Asia/Kolkata": "1772580967"
+  }
+ },
+ "slots": {
+  "rows": 6400,
+  "granules of each table": 100,
+  "the instant": "2026-01-03 05:20:00.000 UTC, the 3 201st of 6 400 rows",
+  "session": "America/New_York",
+  "plain": {
+   "type": "DateTime",
+   "rows from the instant on, by arithmetic": "3200",
+   "text in a slot typed in UTC: rows": "3200",
+   "text in a slot typed in UTC: granules": "51/100",
+   "a number in a slot of the column's own type, as today: rows": "3200",
+   "a number in a slot of the column's own type, as today: granules": "51/100",
+   "text in a slot of the column's own type: rows": "2900"
+  },
+  "tokyo": {
+   "type": "DateTime('Asia/Tokyo')",
+   "rows from the instant on, by arithmetic": "3200",
+   "text in a slot typed in UTC: rows": "3200",
+   "text in a slot typed in UTC: granules": "51/100",
+   "a number in a slot of the column's own type, as today: rows": "3200",
+   "a number in a slot of the column's own type, as today: granules": "51/100",
+   "text in a slot of the column's own type: rows": "3740"
+  },
+  "fine": {
+   "type": "DateTime64(3)",
+   "rows from the instant on, by arithmetic": "3200",
+   "text in a slot typed in UTC: rows": "3200",
+   "text in a slot typed in UTC: granules": "51/100",
+   "a number in a slot of the column's own type, as today: rows": "3200",
+   "a number in a slot of the column's own type, as today: granules": "51/100",
+   "text in a slot of the column's own type: rows": "2900"
+  },
+  "finer": {
+   "type": "DateTime64(6, 'America/New_York')",
+   "rows from the instant on, by arithmetic": "3200",
+   "text in a slot typed in UTC: rows": "3200",
+   "text in a slot typed in UTC: granules": "51/100",
+   "a number in a slot of the column's own type, as today: rows": "3200",
+   "a number in a slot of the column's own type, as today: granules": "51/100",
+   "text in a slot of the column's own type: rows": "2900"
+  }
+ },
+ "division": {
+  "Int8, every pair": {
+   "form": {
+    "mod": "toInt8(if(((moduloOrNull(a, b) != 0) AND ((moduloOrNull(a, b) < 0) != (b < 0))), moduloOrNull(a, b) + b, moduloOrNull(a, b)))",
+    "floordiv": "toInt8(intDivOrNull(a, b) - ((moduloOrNull(a, b) != 0) AND ((moduloOrNull(a, b) < 0) != (b < 0))))"
+   },
+   "types": {
+    "mod": "Nullable(Int8)",
+    "floordiv": "Nullable(Int8)",
+    "the server's moduloOrNull": "Nullable(Int16)",
+    "the server's intDivOrNull": "Nullable(Int8)"
+   },
+   "pairs": 65536,
+   "with a zero divisor, NULL expected": 256,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "none",
+   "the form first proposed, wrong, count": 0,
+   "notes": [
+    "floordiv(-128, -1) is 128, which the type does not hold: NULL is expected of both"
+   ]
+  },
+  "UInt8, every pair": {
+   "form": {
+    "mod": "moduloOrNull(a, b)",
+    "floordiv": "intDivOrNull(a, b)"
+   },
+   "types": {
+    "mod": "Nullable(UInt8)",
+    "floordiv": "Nullable(UInt8)",
+    "the server's moduloOrNull": "Nullable(UInt8)",
+    "the server's intDivOrNull": "Nullable(UInt8)"
+   },
+   "pairs": 65536,
+   "with a zero divisor, NULL expected": 256,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "not run",
+   "the form first proposed, wrong, count": 0,
+   "notes": []
+  },
+  "Int8, at its ends": {
+   "values": 13,
+   "types": {
+    "mod": "Nullable(Int8)",
+    "floordiv": "Nullable(Int8)"
+   },
+   "pairs": 169,
+   "with a zero divisor, NULL expected": 13,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "none",
+   "the form first proposed, wrong, count": 0,
+   "notes": [
+    "floordiv(-128, -1) is 128, which the type does not hold: NULL is expected of both"
+   ]
+  },
+  "UInt8, at its ends": {
+   "values": 9,
+   "types": {
+    "mod": "Nullable(UInt8)",
+    "floordiv": "Nullable(UInt8)"
+   },
+   "pairs": 81,
+   "with a zero divisor, NULL expected": 9,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "not run",
+   "the form first proposed, wrong, count": 0,
+   "notes": []
+  },
+  "Int16, at its ends": {
+   "values": 13,
+   "types": {
+    "mod": "Nullable(Int16)",
+    "floordiv": "Nullable(Int16)"
+   },
+   "pairs": 169,
+   "with a zero divisor, NULL expected": 13,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "none",
+   "the form first proposed, wrong, count": 0,
+   "notes": [
+    "floordiv(-32768, -1) is 32768, which the type does not hold: NULL is expected of both"
+   ]
+  },
+  "UInt16, at its ends": {
+   "values": 9,
+   "types": {
+    "mod": "Nullable(UInt16)",
+    "floordiv": "Nullable(UInt16)"
+   },
+   "pairs": 81,
+   "with a zero divisor, NULL expected": 9,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "not run",
+   "the form first proposed, wrong, count": 0,
+   "notes": []
+  },
+  "Int32, at its ends": {
+   "values": 13,
+   "types": {
+    "mod": "Nullable(Int32)",
+    "floordiv": "Nullable(Int32)"
+   },
+   "pairs": 169,
+   "with a zero divisor, NULL expected": 13,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "none",
+   "the form first proposed, wrong, count": 0,
+   "notes": [
+    "floordiv(-2147483648, -1) is 2147483648, which the type does not hold: NULL is expected of both"
+   ]
+  },
+  "UInt32, at its ends": {
+   "values": 9,
+   "types": {
+    "mod": "Nullable(UInt32)",
+    "floordiv": "Nullable(UInt32)"
+   },
+   "pairs": 81,
+   "with a zero divisor, NULL expected": 9,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "not run",
+   "the form first proposed, wrong, count": 0,
+   "notes": []
+  },
+  "Int64, at its ends": {
+   "values": 13,
+   "types": {
+    "mod": "Nullable(Int64)",
+    "floordiv": "Nullable(Int64)"
+   },
+   "pairs": 169,
+   "with a zero divisor, NULL expected": 13,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": [
+    "-9223372036854775807, -9223372036854775808: 1, not -9223372036854775807",
+    "-4611686018427387905, -9223372036854775808: 4611686018427387903, not -4611686018427387905",
+    "-4611686018427387905, -9223372036854775807: 4611686018427387904, not -4611686018427387905",
+    "-4611686018427387904, -9223372036854775808: 4611686018427387904, not -4611686018427387904",
+    "-4611686018427387904, -9223372036854775807: 4611686018427387905, not -4611686018427387904",
+    "-4611686018427387904, -4611686018427387905: 4611686018427387902, not -4611686018427387904"
+   ],
+   "the form first proposed, wrong, count": 18,
+   "notes": [
+    "floordiv(-9223372036854775808, -1) is 9223372036854775808, which the type does not hold: NULL is expected of both"
+   ]
+  },
+  "UInt64, at its ends": {
+   "values": 9,
+   "types": {
+    "mod": "Nullable(UInt64)",
+    "floordiv": "Nullable(UInt64)"
+   },
+   "pairs": 81,
+   "with a zero divisor, NULL expected": 9,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "not run",
+   "the form first proposed, wrong, count": 0,
+   "notes": []
+  },
+  "Int128, at its ends": {
+   "values": 13,
+   "types": {
+    "mod": "Nullable(Int128)",
+    "floordiv": "Nullable(Int128)"
+   },
+   "pairs": 169,
+   "with a zero divisor, NULL expected": 13,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": [
+    "-170141183460469231731687303715884105727, -170141183460469231731687303715884105728: 1, not -170141183460469231731687303715884105727",
+    "-85070591730234615865843651857942052865, -170141183460469231731687303715884105728: 85070591730234615865843651857942052863, not -85070591730234615865843651857942052865",
+    "-85070591730234615865843651857942052865, -170141183460469231731687303715884105727: 85070591730234615865843651857942052864, not -85070591730234615865843651857942052865",
+    "-85070591730234615865843651857942052864, -170141183460469231731687303715884105728: 85070591730234615865843651857942052864, not -85070591730234615865843651857942052864",
+    "-85070591730234615865843651857942052864, -170141183460469231731687303715884105727: 85070591730234615865843651857942052865, not -85070591730234615865843651857942052864",
+    "-85070591730234615865843651857942052864, -85070591730234615865843651857942052865: 85070591730234615865843651857942052862, not -85070591730234615865843651857942052864"
+   ],
+   "the form first proposed, wrong, count": 18,
+   "notes": [
+    "floordiv(-170141183460469231731687303715884105728, -1) is 170141183460469231731687303715884105728, which the type does not hold: NULL is expected of both"
+   ]
+  },
+  "UInt128, at its ends": {
+   "values": 9,
+   "types": {
+    "mod": "Nullable(UInt128)",
+    "floordiv": "Nullable(UInt128)"
+   },
+   "pairs": 81,
+   "with a zero divisor, NULL expected": 9,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "not run",
+   "the form first proposed, wrong, count": 0,
+   "notes": []
+  },
+  "Int256, at its ends": {
+   "values": 13,
+   "types": {
+    "mod": "Nullable(Int256)",
+    "floordiv": "Nullable(Int256)"
+   },
+   "pairs": 169,
+   "with a zero divisor, NULL expected": 13,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": [
+    "-57896044618658097711785492504343953926634992332820282019728792003956564819967, -57896044618658097711785492504343953926634992332820282019728792003956564819968: 1, not -57896044618658097711785492504343953926634992332820282019728792003956564819967",
+    "-28948022309329048855892746252171976963317496166410141009864396001978282409985, -57896044618658097711785492504343953926634992332820282019728792003956564819968: 28948022309329048855892746252171976963317496166410141009864396001978282409983, not -28948022309329048855892746252171976963317496166410141009864396001978282409985",
+    "-28948022309329048855892746252171976963317496166410141009864396001978282409985, -57896044618658097711785492504343953926634992332820282019728792003956564819967: 28948022309329048855892746252171976963317496166410141009864396001978282409984, not -28948022309329048855892746252171976963317496166410141009864396001978282409985",
+    "-28948022309329048855892746252171976963317496166410141009864396001978282409984, -57896044618658097711785492504343953926634992332820282019728792003956564819968: 28948022309329048855892746252171976963317496166410141009864396001978282409984, not -28948022309329048855892746252171976963317496166410141009864396001978282409984",
+    "-28948022309329048855892746252171976963317496166410141009864396001978282409984, -57896044618658097711785492504343953926634992332820282019728792003956564819967: 28948022309329048855892746252171976963317496166410141009864396001978282409985, not -28948022309329048855892746252171976963317496166410141009864396001978282409984",
+    "-28948022309329048855892746252171976963317496166410141009864396001978282409984, -28948022309329048855892746252171976963317496166410141009864396001978282409985: 28948022309329048855892746252171976963317496166410141009864396001978282409982, not -28948022309329048855892746252171976963317496166410141009864396001978282409984"
+   ],
+   "the form first proposed, wrong, count": 18,
+   "notes": [
+    "floordiv(-57896044618658097711785492504343953926634992332820282019728792003956564819968, -1) is 57896044618658097711785492504343953926634992332820282019728792003956564819968, which the type does not hold: NULL is expected of both"
+   ]
+  },
+  "UInt256, at its ends": {
+   "values": 9,
+   "types": {
+    "mod": "Nullable(UInt256)",
+    "floordiv": "Nullable(UInt256)"
+   },
+   "pairs": 81,
+   "with a zero divisor, NULL expected": 9,
+   "mod wrong": "none",
+   "mod wrong, count": 0,
+   "floordiv wrong": "none",
+   "floordiv wrong, count": 0,
+   "the form first proposed, wrong": "not run",
+   "the form first proposed, wrong, count": 0,
+   "notes": []
+  },
+  "a float, -7.5 by 2": {
+   "rows": [
+    {
+     "server_intDivOrNull": "-3",
+     "its_type": "Nullable(Int64)",
+     "server_remainder": "-1.5",
+     "floor_of_the_quotient": "-4",
+     "floor_type": "Float64",
+     "what_the_floor_leaves": "0.5"
+    }
+   ]
+  },
+  "a decimal, -7.50 by 2.00": {
+   "code": 43,
+   "error": "Illegal types Decimal(18, 2) and Decimal(18, 2) of arguments of function intDivOrNull: In scope SELECT toString(intDivOrNull(a, b)) AS server_intDivOrNull, toString(a % b) AS server_remainder FROM (SE"
+  },
+  "the server, where the quotient leaves the type": {
+   "intDivOrNull(toInt8(-128), toInt8(-1))": null,
+   "moduloOrNull(toInt8(-128), toInt8(-1))": null,
+   "intDivOrNull(toInt64('-9223372036854775808'), toInt64(-1))": null,
+   "moduloOrNull(toInt64('-9223372036854775808'), toInt64(-1))": null
+  }
+ },
+ "guard": {
+  "table": "8 192 rows, 64 symbols of one granule each, ordered by (sym, venue)",
+  "cases": [
+   {
+    "shape": "an or of two optional criteria, beside an and",
+    "flags": "(1, 1)",
+    "must equal": "(sym = 'S07') OR (sym = 'S40')",
+    "specialised": {
+     "answer": "256 rows, sum 786304",
+     "granules": "4/64"
+    },
+    "direct query": {
+     "answer": "256 rows, sum 786304",
+     "granules": "4/64"
+    },
+    "parameterized view": {
+     "answer": "256 rows, sum 786304",
+     "granules": "4/64"
+    }
+   },
+   {
+    "shape": "an and of two optional criteria, beside an or",
+    "flags": "(1, 1)",
+    "must equal": "(sym = 'S60') OR ((sym = 'S07') AND (venue = 'V2'))",
+    "specialised": {
+     "answer": "160 rows, sum 1022384",
+     "granules": "4/64"
+    },
+    "direct query": {
+     "answer": "160 rows, sum 1022384",
+     "granules": "4/64"
+    },
+    "parameterized view": {
+     "answer": "160 rows, sum 1022384",
+     "granules": "4/64"
+    }
+   },
+   {
+    "shape": "an or of two optional criteria, beside an and",
+    "flags": "(1, 0)",
+    "must equal": "(sym = 'S07')",
+    "specialised": {
+     "answer": "128 rows, sum 122816",
+     "granules": "2/64"
+    },
+    "direct query": {
+     "answer": "128 rows, sum 122816",
+     "granules": "2/64"
+    },
+    "parameterized view": {
+     "answer": "128 rows, sum 122816",
+     "granules": "2/64"
+    }
+   },
+   {
+    "shape": "an and of two optional criteria, beside an or",
+    "flags": "(1, 0)",
+    "must equal": "(sym = 'S60') OR (sym = 'S07')",
+    "specialised": {
+     "answer": "256 rows, sum 1113984",
+     "granules": "4/64"
+    },
+    "direct query": {
+     "answer": "256 rows, sum 1113984",
+     "granules": "4/64"
+    },
+    "parameterized view": {
+     "answer": "256 rows, sum 1113984",
+     "granules": "4/64"
+    }
+   },
+   {
+    "shape": "an or of two optional criteria, beside an and",
+    "flags": "(0, 1)",
+    "must equal": "(sym = 'S40')",
+    "specialised": {
+     "answer": "128 rows, sum 663488",
+     "granules": "2/64"
+    },
+    "direct query": {
+     "answer": "128 rows, sum 663488",
+     "granules": "2/64"
+    },
+    "parameterized view": {
+     "answer": "128 rows, sum 663488",
+     "granules": "2/64"
+    }
+   },
+   {
+    "shape": "an and of two optional criteria, beside an or",
+    "flags": "(0, 1)",
+    "must equal": "(sym = 'S60') OR (venue = 'V2')",
+    "specialised": {
+     "answer": "2144 rows, sum 9163216",
+     "granules": "64/64"
+    },
+    "direct query": {
+     "answer": "2144 rows, sum 9163216",
+     "granules": "64/64"
+    },
+    "parameterized view": {
+     "answer": "2144 rows, sum 9163216",
+     "granules": "64/64"
+    }
+   },
+   {
+    "shape": "an or of two optional criteria, beside an and",
+    "flags": "(0, 0)",
+    "must equal": "no criterion",
+    "specialised": {
+     "answer": "8192 rows, sum 33550336",
+     "granules": "64/64"
+    },
+    "direct query": {
+     "answer": "8192 rows, sum 33550336",
+     "granules": "64/64"
+    },
+    "parameterized view": {
+     "answer": "8192 rows, sum 33550336",
+     "granules": "64/64"
+    }
+   },
+   {
+    "shape": "an and of two optional criteria, beside an or",
+    "flags": "(0, 0)",
+    "must equal": "(sym = 'S60')",
+    "specialised": {
+     "answer": "128 rows, sum 991168",
+     "granules": "2/64"
+    },
+    "direct query": {
+     "answer": "128 rows, sum 991168",
+     "granules": "2/64"
+    },
+    "parameterized view": {
+     "answer": "128 rows, sum 991168",
+     "granules": "2/64"
+    }
+   }
+  ],
+  "the rule on trees": [
+   {
+    "tree": "or(a, b)",
+    "written": "(((a = 0) AND (b = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b}))))",
+    "sets of parameters": 4,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "and(a, c)",
+    "written": "((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))",
+    "sets of parameters": 4,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "not(or(a, b))",
+    "written": "(NOT ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b}))))",
+    "sets of parameters": 4,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "not(and(a, c))",
+    "written": "(NOT (((a = 1) OR (c = 1)) AND ((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))))",
+    "sets of parameters": 4,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "or(or(a, b), d)",
+    "written": "((((a = 0) AND (b = 0)) AND (d = 0)) OR (((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b}))) OR (d = 1 AND (sym = {d}))))",
+    "sets of parameters": 8,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "or(a, b, d)",
+    "written": "(((a = 0) AND (b = 0) AND (d = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b})) OR (d = 1 AND (sym = {d}))))",
+    "sets of parameters": 8,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "or(fixed, and(a, c))",
+    "written": "((sym = 'S60') OR (((a = 1) OR (c = 1)) AND ((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))))",
+    "sets of parameters": 4,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "or(a, fixed)",
+    "written": "((a = 1 AND (sym = {a})) OR (sym = 'S60'))",
+    "sets of parameters": 2,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "or(one criterion of f and g, d)",
+    "written": "(((f = 0 OR g = 0) AND (d = 0)) OR ((f = 1 AND (g = 1 AND (sym = concat({f}, {g})))) OR (d = 1 AND (sym = {d}))))",
+    "sets of parameters": 8,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "or(and(a, c), d)",
+    "written": "((((a = 0) AND (c = 0)) AND (d = 0)) OR ((((a = 1) OR (c = 1)) AND ((a = 0 OR (sym = {a})) AND (c = 0 OR (venue = {c})))) OR (d = 1 AND (sym = {d}))))",
+    "sets of parameters": 8,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   },
+   {
+    "tree": "and(or(a, b), or(d, e))",
+    "written": "((((a = 0) AND (b = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b})))) AND (((d = 0) AND (e = 0)) OR ((d = 1 AND (sym = {d})) OR (e = 1 AND (venue = {e})))))",
+    "sets of parameters": 16,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 2
+   },
+   {
+    "tree": "and(or(a, b), not(or(d, e)))",
+    "written": "((((a = 0) AND (b = 0)) OR ((a = 1 AND (sym = {a})) OR (b = 1 AND (sym = {b})))) AND (NOT ((d = 1 AND (sym = {d})) OR (e = 1 AND (venue = {e})))))",
+    "sets of parameters": 16,
+    "rows that differ": "none",
+    "granules that differ": "none",
+    "through a view, rows that differ": "none",
+    "through a view, granules that differ": "none",
+    "sets where nothing is read, and the specialised query has no index step to say so": 0
+   }
+  ]
+ },
+ "beside": {
+  "a decimal beside a float, 0.1 and 0.7 at each scale of a Decimal(38, S)": [
+   {
+    "scale": 1,
+    "server_eq": "1",
+    "server_lt": "0",
+    "server_gt": "0",
+    "converted_eq": "1",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   },
+   {
+    "scale": 2,
+    "server_eq": "1",
+    "server_lt": "0",
+    "server_gt": "0",
+    "converted_eq": "1",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   },
+   {
+    "scale": 9,
+    "server_eq": "1",
+    "server_lt": "0",
+    "server_gt": "0",
+    "converted_eq": "1",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   },
+   {
+    "scale": 10,
+    "server_eq": "1",
+    "server_lt": "0",
+    "server_gt": "0",
+    "converted_eq": "1",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   },
+   {
+    "scale": 18,
+    "server_eq": "1",
+    "server_lt": "0",
+    "server_gt": "0",
+    "converted_eq": "1",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   },
+   {
+    "scale": 19,
+    "server_eq": "1",
+    "server_lt": "0",
+    "server_gt": "0",
+    "converted_eq": "1",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   },
+   {
+    "scale": 30,
+    "server_eq": "0",
+    "server_lt": "1",
+    "server_gt": "0",
+    "converted_eq": "0",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   },
+   {
+    "scale": 37,
+    "server_eq": "1",
+    "server_lt": "0",
+    "server_gt": "0",
+    "converted_eq": "1",
+    "converted_eq_0_7": "1",
+    "server_eq_0_7": "1"
+   }
+  ],
+  "a NaN among the values of the other reductions": {
+   "var": "nan",
+   "std": "nan",
+   "cov": "nan",
+   "corr": "nan",
+   "wavg": "nan",
+   "first_by_k": "nan",
+   "last_by_k": "3",
+   "count": "3",
+   "nunique": "3",
+   "median": "2",
+   "min": "1",
+   "max": "3"
+  },
+  "a lambda of two variables around one of one, named by level": {
+   "a": "[[111,112],[221,222]]"
+  },
+  "a length added to a date": {
+   "plus_3_days": "2026-02-03",
+   "its_type": "Date",
+   "plus_1_month": "2026-02-28",
+   "month_type": "Date",
+   "leap_day_plus_1_year": "2029-02-28",
+   "minus_1_month": "2026-02-28",
+   "plus_1_hour_type": "DateTime",
+   "date32_type": "Date32"
+  },
+  "dictionaries, as system.tables shows them": [
+   {
+    "name": "rates",
+    "engine": "Dictionary",
+    "comment": "",
+    "definition": "CREATE DICTIONARY e12d.rates (`base` String, `quote` String, `rate` Float64) PRIMARY KEY base, quote SOURCE(CLICKHOUSE(DATABASE 'e12d' TABLE 'pairs')) LIFETIME(MIN 0 MAX 0) LAYOUT(COMPLEX_KEY_HASHED())"
+   },
+   {
+    "name": "venue_names",
+    "engine": "Dictionary",
+    "comment": "Names of venues",
+    "definition": "CREATE DICTIONARY e12d.venue_names (`id` UInt8, `name` String) PRIMARY KEY id SOURCE(CLICKHOUSE(DATABASE 'e12d' TABLE 'venues')) LIFETIME(MIN 0 MAX 0) LAYOUT(FLAT()) COMMENT 'Names of venues'"
+   }
+  ],
+  "their columns, as system.columns shows them": [
+   {
+    "table": "rates",
+    "name": "base",
+    "type": "String"
+   },
+   {
+    "table": "rates",
+    "name": "quote",
+    "type": "String"
+   },
+   {
+    "table": "rates",
+    "name": "rate",
+    "type": "Float64"
+   },
+   {
+    "table": "venue_names",
+    "name": "id",
+    "type": "UInt64"
+   },
+   {
+    "table": "venue_names",
+    "name": "name",
+    "type": "String"
+   }
+  ],
+  "the same, as system.dictionaries shows them": [
+   {
+    "name": "rates",
+    "key_names": "['base','quote']",
+    "key_types": "['String','String']",
+    "attribute_names": "['rate']",
+    "attribute_types": "['Float64']"
+   },
+   {
+    "name": "venue_names",
+    "key_names": "['id']",
+    "key_types": "['UInt64']",
+    "attribute_names": "['name']",
+    "attribute_types": "['String']"
+   }
+  ]
+ }
+}
