@@ -314,6 +314,10 @@ test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE 
     ["a bound value", () => frame.filter((row: Row) => row.price.le(p("x"))).bind({ x: NaN }).sql()],
     ["a bound list", () => frame.filter((row: Row) => row.price.isIn(p("xs"))).bind({ xs: [NaN] }).sql()],
     ["a value sent for an optional parameter", () => frame.filter((row: Row) => row.price.eq(optional("x"))).bind({ x: NaN }).sql()],
+    ["on the left", () => frame.filter((row: Row) => (lit(NaN, t.Float64) as unknown as Row)["eq"](row.price)).sql()],
+    ["the lower bound of between", () => frame.filter((row: Row) => row.price.between(NaN, 1)).sql()],
+    ["the upper bound of between", () => frame.filter((row: Row) => row.price.between(1, NaN)).sql()],
+    ["a Float32", () => frame.filter((row: Row) => row.price.gt(lit(NaN, t.Float32))).sql()],
   ] as const) {
     const error = refusal(attempt);
     assert.equal(error?.code, "E-TYPE", what);
@@ -324,6 +328,32 @@ test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE 
   const kept = frame.filter((row: Row) => row.qty.eq(5)).select(() => ({ v: lit(NaN, t.Float64), w: param("w", t.Float64) })).bind({ w: NaN }).sql();
   assert.deepEqual((kept.params as { type: string; value: unknown }[]).map((one) => [one.type, one.value]), [["UInt32", "5"], ["Float64", "NaN"], ["Float64", "NaN"]]);
   assert.deepEqual(wireParams(kept as never), { _chdf_p0: "5", _chdf_p1: "NaN", w: "NaN" });
+  // Only a float can be NaN. The text "NaN" beside a string, as the label of an Enum or in a FixedString is a value like any other:
+  // written or bound, alone or in a list, it compiles and travels as that text.
+  const text = frame.filter((row: Row) => [row.symbol.eq("NaN"), row.symbol.isIn(["NaN", "A"]), row.venue.ne(p("v")), row.symbol.isIn(p("these"))]).bind({ v: "NaN", these: ["NaN"] }).sql();
+  assert.deepEqual((text.params as { type: string; value: unknown }[]).map((one) => [one.type, one.value]), [["String", "NaN"], ["String", "NaN"], ["String", "A"], ["String", "NaN"], ["Array(String)", ["NaN"]]]);
+  const labelled = tableRef("x", "labelled", { e: t.Enum("NaN", "x"), f: t.FixedString(3) }) as unknown as Row;
+  const labels = labelled.filter((row: Row) => [row.e.eq("NaN"), row.e.isIn(["NaN"]), row.f.eq("NaN")]).sql();
+  assert.deepEqual((labels.params as { type: string; value: unknown }[]).map((one) => [one.type, one.value]), [["Enum8('NaN' = 1, 'x' = 2)", "NaN"], ["Enum8('NaN' = 1, 'x' = 2)", "NaN"], ["FixedString(3)", "NaN"]]);
+});
+
+test("S27 [fixture]: a decimal beside a float and a Date beside a DateTime are E-TYPE with the side to cast, and any other pair that does not compare cites no rule of its own", () => {
+  const pairs = tableRef("x", "pairs", { d: t.Decimal(18, 4), f: t.Float64, day: t.Date32, at: t.DateTime("UTC"), s: t.String, n: t.Int64 }) as unknown as Row;
+  for (const [what, attempt, message, fix] of [
+    ["a decimal beside a float", (r: Row) => r.d.eq(r.f), "E-TYPE: Decimal(18, 4) is not comparable with Float64 (S27).", "Cast one side: d.cast(t.Float64), or the float to a decimal."],
+    ["a float beside a decimal", (r: Row) => r.f.lt(r.d), "E-TYPE: Float64 is not comparable with Decimal(18, 4) (S27).", "Cast one side: d.cast(t.Float64), or the float to a decimal."],
+    ["a Date beside a DateTime", (r: Row) => r.day.ge(r.at), "E-TYPE: Date32 is not comparable with DateTime('UTC') (S27).", "Cast one side, in a stated zone."],
+    ["a DateTime beside a Date", (r: Row) => r.at.ne(r.day), "E-TYPE: DateTime('UTC') is not comparable with Date32 (S27).", "Cast one side, in a stated zone."],
+    // A string beside a number was refused before S27 and is not one of its pairs: the message names no rule, and the fix is the code's own.
+    ["a string beside an integer", (r: Row) => r.s.eq(r.n), "E-TYPE: String is not comparable with Int64.", "Pass a value the type can hold exactly, or cast one side so that the types agree."],
+  ] as const) {
+    const error = refusal(() => pairs.filter(attempt).sql());
+    assert.equal(error?.code, "E-TYPE", what);
+    assert.equal(error!.message.startsWith(`${message} `), true, `${what}: ${error!.message}`);
+    assert.equal(error!.suggestion, fix, what);
+  }
+  // Each still compares with what S27 leaves it: a decimal and a float with an integer, a date with a date, a time with a time.
+  assert.doesNotThrow(() => pairs.filter((r: Row) => [r.d.gt(r.n), r.f.le(r.n), r.day.eq(r.day), r.at.lt(r.at)]).sql());
 });
 
 test("S27 [fixture]: isIn is the or of eq over its list: a zero beside a float is sent as both zeros, written or bound, and a bound list beside a value that can be NULL is asked first whether it is empty", () => {

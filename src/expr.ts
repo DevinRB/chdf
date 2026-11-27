@@ -4,7 +4,7 @@
 
 import type { FixedDuration } from "../spec/contracts.ts";
 import { ident, paramName } from "./classify.ts";
-import { fail, fixFor, notYet } from "./errors.ts";
+import { fail, notYet } from "./errors.ts";
 import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, fixedDuration, type Canonical } from "./value.ts";
 
@@ -275,7 +275,7 @@ export class Ex {
       return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze([node]) }), nullable(BOOL, this.rt.nullable));
     }
     if (!Array.isArray(values)) fail("E-TYPE", "isIn takes a list of values or a placeholder.");
-    const list = (values as unknown[]).map((value) => compared(lit(value, this.rt)));
+    const list = (values as unknown[]).map((value) => compared(lit(value, this.rt), this.rt));
     return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable));
   }
 
@@ -456,9 +456,13 @@ export class Ex {
       return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: node }), nullable(BOOL, this.rt.nullable));
     }
     const rhs = this.#operand(other);
-    if (!comparable(this.rt, rhs.rt)) fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(rhs.rt)} (S27).`, { suggestion: castOneSide(this.rt, rhs.rt) });
-    compared(this.node);
-    compared(rhs.node);
+    if (!comparable(this.rt, rhs.rt)) {
+      // S27 names two pairs, and each has a fix of its own. Any other pair is the contracts' `Peer`, as it was.
+      const fix = castOneSide(this.rt, rhs.rt);
+      fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(rhs.rt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+    }
+    compared(this.node, this.rt);
+    compared(rhs.node, rhs.rt);
     // A literal of another type beside a closed domain is still a value the domain must hold (S25).
     for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.type !== closed.rt.text) canonical(node.value, closed.rt);
     return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable));
@@ -513,20 +517,27 @@ function rankedType(rt: RType, what: string): RType {
   return nullable(rt);
 }
 
-/** A NaN that is an operand of a comparison or an entry of a list: false for every row, or true under `ne` (S27). */
-export function noNaN(value: unknown, what: string): void {
-  if (value === "NaN") fail("E-TYPE", `${what} is NaN, and a comparison with NaN is false for every row, or true for every row under ne (S27).`, { suggestion: "Test NaN with isNaN()." });
+/**
+ * A NaN that is an operand of a comparison or an entry of a list: false for every row, or true under `ne` (S27).
+ * Only a float can be one: the text "NaN" beside a string or as an Enum's label is a value like any other.
+ */
+export function noNaN(value: unknown, rt: RType, what: string): void {
+  if (rt.kind === "float" && value === "NaN") fail("E-TYPE", `${what} is NaN, and a comparison with NaN is false for every row, or true for every row under ne (S27).`, { suggestion: "Test NaN with isNaN()." });
 }
 
-/** A literal that a comparison or a list holds. */
-const compared = (node: Node): Node => {
-  if (node.kind === "lit") noNaN(node.value, "A literal compared");
+/** A literal of type `rt` that a comparison or a list holds. */
+const compared = (node: Node, rt: RType): Node => {
+  if (node.kind === "lit") noNaN(node.value, rt, "A literal compared");
   return node;
 };
 
-/** The fix for two types that do not compare (S27). */
-const castOneSide = (a: RType, b: RType): string =>
-  /date/.test(a.kind + b.kind) && /time/.test(a.kind + b.kind) ? "Cast one side, in a stated zone." : /float/.test(a.kind + b.kind) && /decimal/.test(a.kind + b.kind) ? "Cast one side: d.cast(t.Float64), or the float to a decimal." : fixFor("E-TYPE");
+/** The fix for one of the two pairs S27 says do not compare, and nothing for any other pair. */
+const castOneSide = (a: RType, b: RType): string | undefined => {
+  const kinds = `${a.kind} ${b.kind}`;
+  if (/^(date time|time date)$/.test(kinds)) return "Cast one side, in a stated zone.";
+  if (/^(float decimal|decimal float)$/.test(kinds)) return "Cast one side: d.cast(t.Float64), or the float to a decimal.";
+  return undefined;
+};
 
 /** A literal node of type `rt`, validated (S23, S25). */
 export function lit(value: unknown, rt: RType): Node {

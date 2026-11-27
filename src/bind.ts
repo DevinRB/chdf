@@ -253,11 +253,11 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     } else if (info.many) {
       if (!Array.isArray(value)) fail("E-TYPE", `${what} is a list.`);
       const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
-      for (const item of items) noNaN(item, `An entry of the parameter ${JSON.stringify(name)}`);
+      for (const item of items) noNaN(item, info.rt, `An entry of the parameter ${JSON.stringify(name)}`);
       params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items) : items });
     } else {
       params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
-      if (binder.compared.has(name)) noNaN(params.at(-1)!.value, what);
+      if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
