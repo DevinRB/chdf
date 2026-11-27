@@ -413,9 +413,10 @@ test("S26 [property]: on drawn trees of and, or and not over criteria on optiona
   type R = Keyed["c"];
   let [guarded, negated, compared, keyRead] = [0, 0, 0, 0];
   const redundant = Object.keys(db.existing({ optimize_redundant_comparisons: 0 })).length ? ", optimize_redundant_comparisons = 0" : "";
-  for (const key of KEYS) {
+  for (const [nth, key] of KEYS.entries()) {
     const keyed = flagged(key);
-    const next = rng(26);
+    // A seed for each key, so that the trees on one are not the trees on the other.
+    const next = rng(26 + nth);
     const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
     const criterion = (r: R) => pick([() => r.sym.eq(param.optional("a")), () => r.sym.ge(param.optional("a")), () => r.qty.lt(param.optional("b")), () => r.sym.le(param.optional("c")), () => r.qty.add(param.optional("b", t.UInt32)).gt(70), () => r.sym.eq("K01"), () => r.qty.gt(40)])();
     const tree = (r: R, depth: number): ReturnType<typeof criterion> => {

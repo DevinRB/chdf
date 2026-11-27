@@ -129,13 +129,15 @@ test("S15 [fixture]: an instant is exact ticks, and travels as text in UTC, in a
   );
   assert.deepEqual(beside.params.map((p) => p.type), ["DateTime('UTC')", "DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Date"]);
   assert.deepEqual(beside.unbound.map((p) => [p.name, p.type]), [["from", "DateTime('UTC')"], ["these", "Array(DateTime64(3, 'UTC'))"], ["to", "DateTime64(6, 'UTC')"]]);
-  // Every instant in a type is retyped, at any depth, and nothing else is: a label in quotes is not looked into, and a type that only begins like one is another type.
+  // Every instant in a type is retyped, at any depth, and nothing else is: a label in quotes is not looked into, the name of a tuple's field is not a type,
+  // a type that only begins like one is another type, and a spelling the server does not write is left as it stands.
   for (const [type, slot] of [
     ["DateTime", "DateTime('UTC')"], ["DateTime('Asia/Tokyo')", "DateTime('UTC')"], ["DateTime64(0)", "DateTime64(0, 'UTC')"], ["DateTime64(6, 'America/New_York')", "DateTime64(6, 'UTC')"],
     ["Array(DateTime64(3, 'Asia/Tokyo'))", "Array(DateTime64(3, 'UTC'))"], ["Array(Array(DateTime))", "Array(Array(DateTime('UTC')))"], ["Map(String, DateTime64(3))", "Map(String, DateTime64(3, 'UTC'))"],
     ["Tuple(a DateTime, b String, c DateTime64(6, 'UTC'))", "Tuple(a DateTime('UTC'), b String, c DateTime64(6, 'UTC'))"],
+    ["Tuple(DateTime DateTime, DateTime64 DateTime64(3))", "Tuple(DateTime DateTime('UTC'), DateTime64 DateTime64(3, 'UTC'))"], ["Nullable(DateTime)", "Nullable(DateTime('UTC'))"],
   ] as const) assert.equal(slotType(type), slot);
-  for (const same of ["DateTime('UTC')", "DateTime64(9, 'UTC')", "Enum8('DateTime' = 1, 'DateTime64(3)' = 2, 'it\\'s DateTime(\\'x\\')' = 3)", "DateTime32", "Date", "Date32", "Array(Date)", "String", "LowCardinality(String)", "Decimal(18, 4)", "FixedString(8)"]) assert.equal(slotType(same), same);
+  for (const same of ["DateTime('UTC')", "DateTime64(9, 'UTC')", "Enum8('DateTime' = 1, 'DateTime64(3)' = 2, 'it\\'s DateTime(\\'x\\')' = 3)", "DateTime32", "Date", "Date32", "Array(Date)", "String", "LowCardinality(String)", "Decimal(18, 4)", "FixedString(8)", "DateTime64( 3)", "DateTime64(3,'UTC')", "DateTime()", "DateTime(3)", "DateTime64"]) assert.equal(slotType(same), same);
   // One parameter may stand beside two time columns that differ in zone alone: it is one instant, sent once. Beside two precisions it is two types.
   assert.equal(zoned.filter((r) => [r.plain.ge(param("p")), r.tokyo.lt(param("p"))]).sql().unbound[0]?.type, "DateTime('UTC')");
   assert.throws(() => zoned.filter((r) => [r.plain.ge(param("p")), r.fine.lt(param("p"))]).sql(), /E-TYPE: The parameter "p" stands beside both DateTime and DateTime64\(3\) \(S25\)/);

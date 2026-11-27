@@ -74,8 +74,6 @@ const NONE: ReadonlyMap<string, unknown> = new Map();
 
 class Binder {
   readonly user = new Map<string, UserParam>();
-  /** Every predicate that restricts: those of the filters, and the `where` of each reduction. */
-  readonly predicates: Node[] = [];
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
 
@@ -172,7 +170,6 @@ class Binder {
       case "agg": {
         // The condition first: it is written first.
         const where = node.where && this.ex(node.where, c, true);
-        if (node.where) this.predicates.push(node.where);
         const [arg] = node.args.map((part) => ex(part));
         const made = !arg ? count() : node.kernel === "quantile" ? arg.quantile(Number(node.options.p)) : (arg as unknown as Call)[node.kernel]!();
         return where ? made.where(where) : made;
@@ -200,7 +197,6 @@ class Binder {
     const record = (named: readonly Named[]) => () => listed(named.map(([name, part]) => [name, ex(part)]));
     switch (node.kind) {
       case "filter":
-        for (const predicate of node.predicates) this.predicates.push(predicate);
         return frame.filter(...node.predicates.map((predicate) => ex(predicate, true)));
       case "project": return node.mode === "select" ? frame.select(record(node.exprs)) : frame.assign(record(node.exprs));
       case "drop": return frame.drop(...node.names);
@@ -256,7 +252,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     } else params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
-  return { root, sources, cols, user, predicates: binder.predicates, omitted, flagged, params, unbound };
+  return { root, sources, cols, user, omitted, flagged, params, unbound };
 }
 
 /** The whole compiler: pass 1, then the SQL of what it bound. Every plan pass 1 binds has a lowering, so nothing refuses between the two. */

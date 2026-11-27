@@ -37,8 +37,6 @@ export interface Bound {
   /** The schema of the result. */
   readonly cols: readonly Col[];
   readonly user: ReadonlyMap<string, UserParam>;
-  /** Every predicate that restricts: those of the filters, and the `where` of each reduction. */
-  readonly predicates: readonly Node[];
   /** Optional parameters bound to `undefined`: every criterion that mentions one is removed (S26). */
   readonly omitted: ReadonlySet<string>;
   /** Optional parameters still unbound: every criterion that mentions one goes behind its presence flag (S26). */
@@ -83,10 +81,11 @@ const slot = (name: string, type: string): string => `{${paramName(name)}:${type
  * The type of the slot a value of `type` is sent in. An instant has no zone: it is sent as text in UTC, in a slot
  * typed in UTC at the precision of its type, whatever zone its column has, or none (S15, decision 0032). Text in a
  * slot of the column's own type would be read in that zone, or in the session's. Every instant in the type is
- * retyped, inside a list or another composite too; a label in quotes is not looked into. Any other type is its own slot.
+ * retyped, inside a list or another composite too. A label in quotes is not looked into, the name of a tuple's
+ * field is not a type, and a spelling this does not read to the end is left as it stands. Any other type is its own slot.
  */
 export const slotType = (type: string): string =>
-  type.replace(/'(?:[^'\\]|\\.)*'|\bDateTime(64)?(?!\w)(?:\((\d)?[^()]*\))?/g, (whole, fine: string | undefined, precision: string | undefined) =>
+  type.replace(/'(?:[^'\\]|\\.)*'|\bDateTime(?:(64)\((\d)(?:, '[^']*')?\)|\('[^']*'\))?(?![\w(])(?! \w)/g, (whole, fine: string | undefined, precision: string | undefined) =>
     whole.startsWith("'") ? whole : fine ? `DateTime64(${precision}, 'UTC')` : "DateTime('UTC')");
 
 /** A name a user writes: an alias, a renamed column, a key. */
