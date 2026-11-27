@@ -149,7 +149,16 @@ const below = (parent: At, ...keys: readonly (string | number)[]): At => ({ plac
  * as it is written, so the source map is read off the text and nothing is searched for afterwards. A fragment may stand
  * in two places, which is how a column is written again where it is used.
  */
-type Frag = string | Span | readonly Frag[];
+type Frag = string | Ref | Span | readonly Frag[];
+/** An input column of a stage, qualified by the stage's alias: a leaf that knows the name it reads, so what a fragment reads is read off it. */
+class Ref {
+  readonly text: string;
+  readonly input: string;
+  constructor(alias: string, input: string) {
+    this.text = `${alias}.${quote(input)}`;
+    this.input = input;
+  }
+}
 class Span {
   readonly at: At;
   readonly body: Frag;
@@ -159,6 +168,7 @@ class Span {
   }
 }
 const span = (at: At, ...body: Frag[]): Span => new Span(at, body);
+const EMPTY: ReadonlySet<string> = new Set();
 const joined = (items: readonly Frag[], between: string): Frag[] => items.flatMap((item, i) => (i ? [between, item] : [item]));
 
 /**
@@ -182,9 +192,10 @@ function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
   while (todo.length) {
     const next = todo.pop()!;
     if (typeof next === "number") spans[next]!.end = length;
-    else if (typeof next === "string") {
-      out.push(next);
-      length += next.length;
+    else if (typeof next === "string" || next instanceof Ref) {
+      const text = typeof next === "string" ? next : next.text;
+      out.push(text);
+      length += text.length;
     } else if (next instanceof Span) {
       todo.push(spans.push({ start: length, end: length, at: next.at }) - 1, next.body);
     } else for (let i = next.length; i-- > 0; ) todo.push(next[i]!);
@@ -267,6 +278,8 @@ interface Stage {
   readonly alias: string;
   /** The last verb that joined it: what its words map to. Everything in its text is of that verb or an earlier one. */
   last: At;
+  /** The names its input columns are read under. */
+  readonly inputs: ReadonlySet<string>;
   cols: readonly Column[];
   readonly where: Clause[];
   group: { readonly at: At; readonly keys: readonly Frag[] } | null;
@@ -357,7 +370,7 @@ class Printer {
   /** A stage over `source`, whose columns are `input`, each read by the name `as` gives it there: its own, for a table. */
   #open(source: Frag, input: readonly Col[], opener: At, as: (c: Col, i: number) => string = (c) => c.name): Stage {
     const cols = input.map((c, i): Column => ({ name: c.name, rt: c.rt, input: as(c, i), size: 1, named: opener }));
-    return { source, alias: `${RESERVED}${this.#stages++}`, last: opener, cols, where: [], group: null, having: [], distinct: null, order: null, limit: null, verbs: 0 };
+    return { source, alias: `${RESERVED}${this.#stages++}`, last: opener, inputs: new Set(cols.map((c) => c.input!)), cols, where: [], group: null, having: [], distinct: null, order: null, limit: null, verbs: 0 };
   }
 
   /**
@@ -379,9 +392,67 @@ class Printer {
       stage.last = at;
       return stage;
     }
+    return this.#close(stage, at);
+  }
+
+  /** A new stage, opened by the verb at `at`, that reads `stage` under internal names. */
+  #close(stage: Stage, at: At): Stage {
     const next = this.#open(["(", this.#print(stage, true), ")"], stage.cols, at, (_, i) => inner(stage, i));
     next.verbs = 1;
     return next;
+  }
+
+  /**
+   * A verb that gives names (a projection, `rename`, an aggregation) or makes a moved column a computed one (`distinct`), `apply`, on the stage `#join` gave it. Where it joined
+   * and then a computed column has the name of an input column that the rest of the stage reads and it does not
+   * (`#hidden`), the verb is taken back, parameters and all, and applied again in a stage of its own (decision 0039, point 9).
+   */
+  #naming(stage: Stage, before: Stage, mark: { readonly verbs: number; readonly last: At }, at: At, apply: (s: Stage) => void): Stage {
+    if (stage !== before) {
+      apply(stage);
+      return stage;
+    }
+    const saved = { cols: stage.cols, where: stage.where.length, group: stage.group, distinct: stage.distinct, params: this.params.length, literals: this.#literals };
+    apply(stage);
+    if (this.#hidden(stage) === undefined) return stage;
+    Object.assign(stage, { cols: saved.cols, group: saved.group, distinct: saved.distinct, verbs: mark.verbs, last: mark.last });
+    stage.where.length = saved.where;
+    this.params.length = saved.params;
+    this.#literals = saved.literals;
+    const next = this.#close(stage, at);
+    apply(next);
+    return next;
+  }
+
+  /**
+   * The name of a computed output that hides an input column of its stage: it has the name the stage reads that column under,
+   * its own text does not read it, and the rest of the stage's text (WHERE, GROUP BY, HAVING, ORDER BY, every other output)
+   * does. Under the old analyzer such an alias can hide the column from the table, and what reads it after finds nothing
+   * (26.8, error 47; decision 0039, point 9). What is read is read off the SQL itself, so what the printer dropped or folded reads nothing.
+   */
+  #hidden(s: Stage): string | undefined {
+    const hiding = s.cols.filter((c) => c.sql !== undefined && s.inputs.has(c.name) && !this.#reads(c.sql).has(c.name));
+    if (!hiding.length) return undefined;
+    const rest: Frag[] = [...s.where.map((w) => w.sql), ...(s.group?.keys ?? []), ...s.having.map((h) => h.sql), ...(s.order?.keys ?? [])];
+    return hiding.find((c) => [...rest, ...s.cols.filter((other) => other !== c).map((other) => this.#value(other, s))].some((part) => this.#reads(part).has(c.name)))?.name;
+  }
+
+  readonly #read = new WeakMap<object, ReadonlySet<string>>();
+  /** The input columns a fragment reads, by the names its stage reads them under. Kept for each fragment, which may stand in many places. */
+  #reads(frag: Frag): ReadonlySet<string> {
+    if (typeof frag === "string") return EMPTY;
+    const known = this.#read.get(frag);
+    if (known) return known;
+    let found: ReadonlySet<string>;
+    if (frag instanceof Ref) found = new Set([frag.input]);
+    else {
+      const parts = frag instanceof Span ? [frag.body] : (frag as readonly Frag[]);
+      const union = new Set<string>();
+      for (const part of parts) for (const name of this.#reads(part)) union.add(name);
+      found = union;
+    }
+    this.#read.set(frag, found);
+    return found;
   }
 
   #verb(node: PlanNode, at: At, stage: Stage | undefined): Stage {
@@ -405,54 +476,59 @@ class Printer {
         const carried = node.exprs.some(([, expr]) => expr.kind === "col" && this.#col(s0, expr.name).measure) || (node.mode === "assign" && stage.cols.some((c) => c.measure && !replaced.has(c.name)));
         // Named as it is, a column is moved; inside any other expression it is used.
         const inside = uses(node.exprs.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1);
-        stage = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
-        const s = stage;
-        const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
-        if (node.mode === "select") stage.cols = made;
-        else {
-          const byName = new Map(made.map((c) => [c.name, c]));
-          stage.cols = [...stage.cols.map((c) => byName.get(c.name) ?? c), ...made.filter((c) => !s.cols.some((old) => old.name === c.name))];
-        }
-        return stage;
+        const mark = { verbs: stage.verbs, last: stage.last };
+        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
+        return this.#naming(joined, s0, mark, at, (s) => {
+          const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
+          if (node.mode === "select") s.cols = made;
+          else {
+            const byName = new Map(made.map((c) => [c.name, c]));
+            s.cols = [...s.cols.map((c) => byName.get(c.name) ?? c), ...made.filter((c) => !s.cols.some((old) => old.name === c.name))];
+          }
+        });
       }
       case "drop":
       case "rename": {
         const renamed = new Map(node.kind === "rename" ? node.pairs : []);
         const dropped = new Set(node.kind === "drop" ? node.names : []);
-        stage = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))));
-        stage.cols = stage.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
-        return stage;
+        const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
+        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))));
+        return this.#naming(joined, before, mark, at, (s) => {
+          s.cols = s.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
+        });
       }
       case "aggregate": {
-        // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped.
         // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped and it can be NULL.
         const s1 = stage;
         const used = new Map<string, number>();
         for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
         uses(node.measures.map(([, expr]) => expr), 1, used);
-        stage = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
-        const s = stage;
-        const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
-        if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) stage.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
-        const measures = node.measures.map(([name, expr], i): Column => {
-          const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
-          return expr.kind === "agg" ? { ...made, measure: true } : made;
+        const mark = { verbs: stage.verbs, last: stage.last };
+        const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
+        return this.#naming(joined, s1, mark, at, (s) => {
+          const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
+          if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
+          const measures = node.measures.map(([name, expr], i): Column => {
+            const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
+            return expr.kind === "agg" ? { ...made, measure: true } : made;
+          });
+          // A float key is grouped by what it means, not by its bits (S5).
+          const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
+          s.group = { at, keys: grouped.map((key) => notPositional(this.#value(key, s))) };
+          s.cols = [...grouped, ...measures];
         });
-        // A float key is grouped by what it means, not by its bits (S5).
-        const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
-        stage.group = { at, keys: grouped.map((key) => notPositional(this.#value(key, s))) };
-        stage.cols = [...grouped, ...measures];
-        return stage;
       }
       case "distinct": {
         // The S5 key writes a float three times, so a computed float past the bound, or one that holds a presence flag, is not
         // wrapped in place: the stage closes and the key is over a column read by name.
-        stage = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
-        // Rows are one row when their values are one value: every NaN is one, and -0 is 0 (S5).
-        const s = stage;
-        stage.cols = stage.cols.map((c) => this.#keyed(c, s, at));
-        stage.distinct = at;
-        return stage;
+        const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
+        const joined = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
+        // Rows are one row when their values are one value: every NaN is one, and -0 is 0 (S5). The key makes a moved float column
+        // a computed one, which can hide an input column as a projection can, so distinct is held to the same rule (point 9).
+        return this.#naming(joined, before, mark, at, (s) => {
+          s.cols = s.cols.map((c) => this.#keyed(c, s, at));
+          s.distinct = at;
+        });
       }
       case "sort": {
         // A sort after a sort replaces it: the order among ties is arbitrary (S1, S2), so the earlier order cannot show.
@@ -482,7 +558,7 @@ class Printer {
   /** A column as its text where it is written: an input column by the stage's alias, and a computed one as its expression. */
   #value(c: Column, stage: Stage): Frag {
     if (c.sql !== undefined) return c.sql;
-    const text = `${stage.alias}.${quote(c.input!)}`;
+    const text = new Ref(stage.alias, c.input!);
     return c.ref ? span(c.ref, text) : text;
   }
 
@@ -546,6 +622,9 @@ class Printer {
 
   /** A stage's SQL. Inside another stage (`within`) its outputs leave under internal names (`inner`), and only the outermost gives the user's. */
   #print(s: Stage, within = false): Span {
+    // Where the outputs leave under the user's names, none hides an input column the stage reads: `#naming` decided that.
+    const hiding = within ? undefined : this.#hidden(s);
+    if (hiding !== undefined) fail("E-INTERNAL", `The output ${JSON.stringify(hiding)} hides an input column its stage reads (decision 0039, point 9).`);
     const parts: Frag[] = ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
     s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(within ? inner(s, i) : c.name))));
@@ -661,7 +740,7 @@ class Printer {
   expr(node: Node, at: At, stage: Stage, compared = false): { sql: Frag; rt: RType } {
     if (node.kind === "col") {
       const c = this.#col(stage, node.name);
-      return { sql: c.sql ?? span(at, `${stage.alias}.${quote(c.input!)}`), rt: c.rt };
+      return { sql: c.sql ?? span(at, new Ref(stage.alias, c.input!)), rt: c.rt };
     }
     const { sql, rt } = this.#node(node, at, stage, compared);
     return { sql: span(at, sql), rt };

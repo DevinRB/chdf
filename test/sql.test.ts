@@ -489,3 +489,24 @@ test("golden: a column that holds a presence flag is only moved in its stage, an
   assert.equal(large.distinct().sql().sql.split("SELECT ").length - 1, 2);
   assert.equal(large.agg((r) => ({ n: r["price"]!.nunique() })).sql().sql.split("SELECT ").length - 1, 2);
 });
+
+test("golden: a computed column named after an input column its stage reads stays in the stage only if it reads that column itself; otherwise the verb opens a stage (decision 0039, point 9)", () => {
+  // price reads price: one stage.
+  assert.equal(
+    trades.select("price", "qty").assign((r) => ({ price: r.price.mul(2), total: r.price.add(r.qty) })).sql().sql,
+    "SELECT (_chdf_0.`price` * {_chdf_p0:Float64}) AS `price`, _chdf_0.`qty` AS `qty`, (_chdf_0.`price` + _chdf_0.`qty`) AS `total` FROM `market`.`trades` AS _chdf_0",
+  );
+  // price does not read price and total does: the assign opens a stage over internal names, and its parameter is numbered as if it had joined.
+  assert.equal(
+    trades.select("price", "qty").assign((r) => ({ price: r.qty.mul(2), total: r.price.add(r.qty) })).sql().sql,
+    "SELECT (_chdf_1.`_chdf_a1` * {_chdf_p0:UInt32}) AS `price`, _chdf_1.`_chdf_a1` AS `qty`, (_chdf_1.`_chdf_a0` + _chdf_1.`_chdf_a1`) AS `total` FROM (SELECT _chdf_0.`price` AS `_chdf_a0`, _chdf_0.`qty` AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+  );
+  // distinct makes two moved floats computed, each named after the other's column: it opens a stage too.
+  assert.equal(
+    trades.select((r) => ({ fee: r.price, price: r.fee })).distinct().sql().sql,
+    "SELECT DISTINCT if(isNaN(_chdf_1.`_chdf_a0`), nan, _chdf_1.`_chdf_a0` + 0) AS `fee`, if(isNaN(_chdf_1.`_chdf_a1`), nan, _chdf_1.`_chdf_a1` + 0) AS `price` FROM (SELECT _chdf_0.`price` AS `_chdf_a0`, _chdf_0.`fee` AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+  );
+  // A criterion with an omitted parameter is gone, so it reads nothing: price = qty * 2 hides nothing once the filter on price goes.
+  assert.equal(trades.filter((r) => r.price.gt(param.optional("p"))).bind({ p: undefined }).assign((r) => ({ price: r.qty.mul(2) })).sql().sql.split("SELECT ").length - 1, 1);
+  assert.equal(trades.filter((r) => r.price.gt(param.optional("p"))).bind({ p: 1 }).assign((r) => ({ price: r.qty.mul(2) })).sql().sql.split("SELECT ").length - 1, 2);
+});

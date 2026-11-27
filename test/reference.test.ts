@@ -147,6 +147,24 @@ function usesLarge(c: Case): boolean {
   return false;
 }
 
+/** The tail of decision 0039's point 9, as its last step: a column named after an input column, and another expression that reads that column. */
+function hider(c: Case): "itself" | "not" | undefined {
+  const last = c.steps.at(-1);
+  if (last?.verb !== "assign" || last.exprs.length !== 2 || last.exprs[1]![0] !== "zz0") return undefined;
+  const [[name, x]] = last.exprs as [readonly [string, X]];
+  if (x.x === "lit") return "not";
+  return x.x === "call" && x.method === "add" && x.on.x === "col" && x.on.name === name ? "itself" : undefined;
+}
+/** The same assign with a literal for the column named after an input column, which then reads nothing. */
+const readingNothing = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "lit", value: 1, type: "UInt8" }], ...step.exprs.slice(1)] } : step);
+const withoutReader = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: step.exprs.slice(0, 1) } : step);
+/** Whether the last verb of a case is in the stage that reads the table. */
+function tableStage(c: Case): boolean {
+  const frame = frameOf(c);
+  const { stage } = stagesOf(frame.sql(), frame.toIR());
+  return stage.at(-1) === stage[0];
+}
+
 test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
   const types = new Set(cases.flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
   const called = [...reached].map((entry) => entry.split(":"));
@@ -230,6 +248,8 @@ test("the generator reaches every built verb, expression, reduction, constructor
     "a comparison over a reduction of every row, some range empty, moved or kept": cases.filter((c) => c.steps.some((step, i) => step.verb === "agg" && step.keys === null && c.steps.slice(i + 1).some((later) => later.verb === "assign" && later.exprs.some(([, x]) => x.x === "call" && /^(between|and)$/.test(x.method))))).length,
     "a reduction behind a presence flag, used inside a not": cases.filter((c) => flaggedMeasure(c, (step, measures) => (step.verb === "selectAs" || step.verb === "assign") && step.exprs.some(([, x]) => x.x !== "col" && namesOf(x).some((name) => measures.has(name))))).length,
     "a reduction behind a presence flag, followed by distinct": cases.filter((c) => flaggedMeasure(c, (step) => step.verb === "distinct")).length,
+    "a computed column named after an input column another expression reads, which reads it itself, joined in the stage that reads the table where a literal would not": cases.filter((c) => hider(c) === "itself" && tableStage(c) && !tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingNothing(c.steps.at(-1)!)] })).length,
+    "a computed column named after an input column another expression reads, which does not, in a stage of its own for that alone": cases.filter((c) => hider(c) === "not" && !tableStage(c) && tableStage({ ...c, steps: [...c.steps.slice(0, -1), withoutReader(c.steps.at(-1)!)] })).length,
   };
   for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 50, `${n} generated cases hold ${what}: ${JSON.stringify(drawn)}`);
   if (process.env["CHDF_REFERENCE_REPORT"]) console.log(JSON.stringify(drawn));

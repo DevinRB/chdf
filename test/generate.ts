@@ -10,6 +10,7 @@ import { ChdfError } from "../src/errors.ts";
 import { Ex, count, literal, param } from "../src/expr.ts";
 import { tableRef, type Fr } from "../src/frame.ts";
 import { t, type RType, type TypeSpecImpl } from "../src/types.ts";
+import { stagesOf } from "./sourcemap.ts";
 
 /** mulberry32: a small generator with a fixed sequence for each seed. */
 export function rng(seed: number): () => number {
@@ -556,6 +557,12 @@ export function generateCase(seed: number, options: Omit<Options, "accept"> = {}
   return !accept || accept(whole) ? whole : { ...data, steps };
 }
 
+/** Whether the last verb of a frame is in the stage that reads its table, as the source map places it. */
+function lastInTableStage(frame: Fr): boolean {
+  const { stage } = stagesOf(frame.sql(), frame.toIR());
+  return stage.at(-1) === stage[0];
+}
+
 /** Names a tail gives the columns it makes: fixed, and none a generated table has, so that nothing drawn is replaced. */
 const FRESH = ["zz0", "zz1", "zz2"] as const;
 
@@ -565,24 +572,34 @@ const FRESH = ["zz0", "zz1", "zz2"] as const;
  * a shape staging has a rule for that the main draw meets too rarely (decision 0039):
  *   - a column past the bound on what a stage writes again (REWRITE_MOST), which a verb then uses;
  *   - a column built from a reduction of every row, a comparison, some of them a range no value is in, moved or kept;
- *   - a reduction behind a presence flag, used inside a not in a projection, or followed by distinct.
+ *   - a reduction behind a presence flag, used inside a not in a projection, or followed by distinct;
+ *   - a computed column named after an input column that another expression reads, reading it itself or not.
  */
 export function tailSteps(seed: number, frame: Fr, options: Omit<Options, "accept"> = {}): Step[] {
   const next = rng(seed ^ 0x7f4a7c15);
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const roll = next();
-  if (roll < 0.5) return [];
+  if (roll < 0.35) return [];
   const numbers = frame.cols.filter((c) => numericKind(c.rt));
   if (!numbers.length || frame.cols.some((c) => (FRESH as readonly string[]).includes(c.name))) return [];
-  const x: X = { x: "col", name: pick(numbers).name };
+  const x = { x: "col", name: pick(numbers).name } as const;
   const [a, b, c] = FRESH;
-  if (roll < 0.65) {
+  // Where the chain's last verb is still in the stage that reads the table, a column named after one of the table's columns:
+  // it reads the column itself and joins, or it does not and another expression does, and it opens a stage (decision 0039, point 9).
+  const tick = (name: string): string => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+  const bare = roll < 0.95 && lastInTableStage(frame) ? numbers.filter((col) => frame.sql().sql.includes(`_chdf_0.${tick(col.name)} AS ${tick(col.name)}`)) : [];
+  if (bare.length) {
+    const x = { x: "col", name: pick(bare).name } as const;
+    if (next() < 0.5) return [{ verb: "assign", exprs: [[x.name, call("add", x, { v: 1 })], [a, call("add", x, { v: 2 })]] }];
+    return [{ verb: "assign", exprs: [[x.name, { x: "lit", value: 1, type: "UInt8" }], [a, call("add", x, { v: 2 })]] }];
+  }
+  if (roll < 0.5) {
     let large: X = x;
     for (let i = 0; i < 4; i++) large = call("add", large, large);
     const use: Step = next() < 0.5 ? { verb: "sortBy", keys: [{ by: a }, ...frame.cols.map((col) => ({ by: col.name }))] } : { verb: "filter", predicates: [call("ne", { x: "col", name: a }, { v: 0 })] };
     return [{ verb: "assign", exprs: [[a, large]] }, use];
   }
-  if (roll < 0.82) {
+  if (roll < 0.75) {
     const [lo, hi] = next() < 0.5 ? [7, 0] : [0, 7];
     const test = next() < 0.7 ? call("between", { x: "col", name: a }, { v: lo }, { v: hi }) : call("and", call("gt", { x: "col", name: a }, { v: 100 }), call("lt", { x: "col", name: a }, { v: 5 }));
     const then = pick<Step[]>([[{ verb: "select", names: [b] }], [{ verb: "drop", names: [a] }], [{ verb: "drop", names: [a] }, { verb: "rename", pairs: [[b, c]] }], []]);

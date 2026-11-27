@@ -168,12 +168,16 @@ test("§10 alias hygiene: an output name never captures an input column (O-3)", 
  * where nothing is referred to but by a qualified name), to the rows worked out by hand, under both values of
  * `prefer_column_name_to_alias` and, where the server has both, both analyzers. The conformance matrix runs them on 26.8.
  */
-function hygienic(what: string, frame: { sql(): { sql: string; params: readonly unknown[]; unbound: readonly { name: string; required: boolean }[] }; toIR(): { root: unknown } }, rows: Record<string, string | null>[], sent: Record<string, unknown> = {}): void {
+function hygienic(what: string, frame: { sql(): { sql: string; params: readonly unknown[]; unbound: readonly { name: string; required: boolean }[] }; toIR(): { root: unknown } }, rows: Record<string, string | null>[], stages = 1, sent: Record<string, unknown> = {}): void {
   const staged = frame.sql().sql;
   const old = { sql: () => apart(() => frame.sql()) };
-  assert.equal(staged.split("SELECT ").length - 1, 1, `${what}: one stage\n${staged}`);
-  // A plan of one verb is one stage either way.
-  if ((frame.toIR().root as { source: { kind: string } }).source.kind !== "scan") assert.ok(old.sql().sql.split("SELECT ").length - 1 > 1, `${what}: the old staging has more`);
+  assert.equal(staged.split("SELECT ").length - 1, stages, `${what}: ${stages} stage(s)\n${staged}`);
+  // Every verb in a stage of its own is more stages, unless the plan has no more verbs than that: a plan of one verb is one
+  // stage either way, or two where point 9 of decision 0039 splits it.
+  let verbs = 0;
+  for (let node = frame.toIR().root as { source?: unknown } | undefined; node?.source; node = node.source as { source?: unknown }) verbs++;
+  if (verbs > stages) assert.ok(old.sql().sql.split("SELECT ").length - 1 > stages, `${what}: the old staging has more`);
+  else assert.ok(old.sql().sql.split("SELECT ").length - 1 >= stages, `${what}: the old staging has as many`);
   for (const prefer of both) {
     for (const analyzer of both) {
       const settings = { prefer_column_name_to_alias: prefer, enable_analyzer: analyzer };
@@ -199,15 +203,15 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): a sort by a co
   ]);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): a group key and reductions named after input columns, then HAVING and ORDER BY on each", () => {
+test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a group key and reductions named after input columns that each reads the other's, then HAVING and ORDER BY on each, where 26.8 without the analyzer lost the column in one stage (error 47)", () => {
   // The key `side` is the symbol, `price` the sum of qty and `qty` the largest price: SPY 6 and 20, QQQ 5 and 40.
   const grouped = trades.select((r) => ({ side: r.symbol, qty: r.qty, price: r.price })).groupBy("side").agg((r) => ({ price: r.qty.sum(), qty: r.price.max() }));
   const kept = grouped.filter((r) => [r.side.ne("XXX"), r.price.ge(5), r.qty.gt(15)]);
-  hygienic("sorted by the reduction named price", kept.sortBy({ by: "price", dir: "desc" }), [{ side: "SPY", price: "6", qty: "20" }, { side: "QQQ", price: "5", qty: "40" }]);
-  hygienic("sorted by the reduction named qty", kept.sortBy({ by: "qty", dir: "desc" }), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }]);
-  hygienic("sorted by the key named side", kept.sortBy("side"), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }]);
-  hygienic("HAVING on the reduction named qty alone", grouped.filter((r) => r.qty.lt(30)), [{ side: "SPY", price: "6", qty: "20" }]);
-  hygienic("HAVING on the key named side alone", grouped.filter((r) => r.side.eq("QQQ")), [{ side: "QQQ", price: "5", qty: "40" }]);
+  hygienic("sorted by the reduction named price", kept.sortBy({ by: "price", dir: "desc" }), [{ side: "SPY", price: "6", qty: "20" }, { side: "QQQ", price: "5", qty: "40" }], 2);
+  hygienic("sorted by the reduction named qty", kept.sortBy({ by: "qty", dir: "desc" }), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }], 2);
+  hygienic("sorted by the key named side", kept.sortBy("side"), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }], 2);
+  hygienic("HAVING on the reduction named qty alone", grouped.filter((r) => r.qty.lt(30)), [{ side: "SPY", price: "6", qty: "20" }], 2);
+  hygienic("HAVING on the key named side alone", grouped.filter((r) => r.side.eq("QQQ")), [{ side: "QQQ", price: "5", qty: "40" }], 2);
 });
 
 test("§10 alias hygiene [fixture]: in one stage (decision 0039): an assign that swaps two names, then a filter and a sort on both", () => {
@@ -225,22 +229,22 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): distinct then 
   hygienic("sortBy(price).limit(2).select({ qty: price, price: qty })", trades.sortBy("price").limit(2).select((r) => ({ qty: r.price, price: r.qty })), [{ qty: "10", price: "5" }, { qty: "20", price: "1" }]);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): an alias that shadows a column used inside the S5 key of a group key, and inside the key distinct writes", () => {
+test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): an alias that shadows a column used inside the S5 key of a group key, and inside the keys distinct writes, each a computed output named after a column the stage reads that does not read it", () => {
   // k is the price, a float key written as its S5 key over the input price, and the reduction beside it is named price.
   hygienic("a group key's S5 key under a reduction named after its column", trades.select((r) => ({ k: r.price, price: r.qty })).groupBy("k").agg((r) => ({ price: r.price.sum() })).sortBy("k"), [
     { k: "10", price: "5" }, { k: "20", price: "1" }, { k: "30", price: "2" }, { k: "40", price: "3" },
-  ]);
+  ], 2);
   // fee is the price and price the fee, each a float distinct writes as its S5 key over the other's input column.
   hygienic("distinct's S5 keys over swapped names, then a sort", trades.select((r) => ({ fee: r.price, price: r.fee })).distinct().sortBy("fee"), [
     { fee: "10", price: null }, { fee: "20", price: "0.5" }, { fee: "30", price: null }, { fee: "40", price: "0.25" },
-  ]);
+  ], 2);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): the WHERE that dropNull adds, a grouping after a shadowing assign, nunique of a shadowed float, and a filter after a shadowing assign", () => {
+test("§10 alias hygiene [fixture]: in one stage, and in two where point 9 splits it (decision 0039): the WHERE that dropNull adds, a grouping after a shadowing assign, nunique of a shadowed float, and a filter after a shadowing assign", () => {
   // venue is the fee and fee the venue; dropNull adds WHERE on the input fee, and the reduction is named fee.
   hygienic("dropNull's WHERE under a reduction named after the key's column", trades.select((r) => ({ venue: r.fee, fee: r.venue })).groupBy("venue", { dropNull: true }).agg((r) => ({ fee: r.fee.count() })).sortBy("venue"), [
     { venue: "0.25", fee: "0" }, { venue: "0.5", fee: "1" },
-  ]);
+  ], 2);
   hygienic("a grouping after assign({ qty: price }), its reduction named qty", trades.assign((r) => ({ qty: r.price })).groupBy("symbol").agg((r) => ({ qty: r.qty.sum(), n: count() })).sortBy("symbol"), [
     { symbol: "QQQ", qty: "70", n: "2" }, { symbol: "SPY", qty: "30", n: "2" },
   ]);
@@ -248,11 +252,51 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): the WHERE that
   hygienic("a filter after assign({ price: price * 2 })", trades.assign((r) => ({ price: r.price.mul(2) })).filter((r) => r.price.gt(50)).select("price").sortBy("price"), [{ price: "60" }, { price: "80" }]);
 });
 
+test("§10 alias hygiene [fixture]: in one stage (decision 0039, point 9): a computed column named after an input column the stage reads stays when its own expression reads that column", () => {
+  // As people write a grouping: price is the largest price and qty the sum of qty, each reading its own column. QQQ 40 and 5, SPY 20 and 6.
+  const grouped = trades.groupBy("symbol").agg((r) => ({ price: r.price.max(), qty: r.qty.sum() })).filter((r) => [r.price.gt(15), r.qty.ge(5)]);
+  hygienic("price = max(price), qty = sum(qty), sorted by price", grouped.sortBy({ by: "price", dir: "desc" }), [{ symbol: "QQQ", price: "40", qty: "5" }, { symbol: "SPY", price: "20", qty: "6" }]);
+  hygienic("price = max(price), qty = sum(qty), sorted by qty", grouped.sortBy({ by: "qty", dir: "desc" }), [{ symbol: "SPY", price: "20", qty: "6" }, { symbol: "QQQ", price: "40", qty: "5" }]);
+  // A reader after the column that reads itself: price is 20, 40, 60, 80 and total 15, 21, 32, 43.
+  hygienic("assign({ price: price * 2, total: price + qty })", trades.assign((r) => ({ price: r.price.mul(2), total: r.price.add(r.qty) })).select("price", "total").filter((r) => r.price.gt(30)).sortBy("total"), [
+    { price: "40", total: "21" }, { price: "60", total: "32" }, { price: "80", total: "43" },
+  ]);
+  // A reader before it.
+  hygienic("select({ total: price + qty, price: price * 2 })", trades.select((r) => ({ total: r.price.add(r.qty), price: r.price.mul(2) })).filter((r) => r.total.gt(20)).sortBy({ by: "price", dir: "desc" }), [
+    { total: "43", price: "80" }, { total: "32", price: "60" }, { total: "21", price: "40" },
+  ]);
+  // Nothing else reads price: qty is 5, 1, 2, 3 and price 10, 2, 4, 6.
+  hygienic("assign({ price: qty * 2 }) where nothing else reads price", trades.select("symbol", "qty").assign((r) => ({ price: r.qty.mul(2) })).filter((r) => r.price.gt(4)).sortBy("price"), [
+    { symbol: "QQQ", qty: "3", price: "6" }, { symbol: "SPY", qty: "5", price: "10" },
+  ]);
+});
+
+test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a computed column named after an input column that the rest of its stage reads and it does not opens a stage, where every input has an internal name", () => {
+  // price is qty * 2 (10, 2, 4, 6) and total reads the input price (15, 21, 32, 43).
+  hygienic("assign({ price: qty * 2, total: price + qty })", trades.assign((r) => ({ price: r.qty.mul(2), total: r.price.add(r.qty) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("price"), [
+    { price: "2", total: "21" }, { price: "4", total: "32" }, { price: "6", total: "43" },
+  ], 2);
+  hygienic("a filter on price, then assign({ price: qty * 2 })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ price: r.qty.mul(2) })).select("symbol", "price").filter((r) => r.price.gt(2)).sortBy("price"), [
+    { symbol: "QQQ", price: "4" }, { symbol: "QQQ", price: "6" },
+  ], 2);
+  // Sorted by the input price (10, 20, 30, 40), then price is qty * 2: the order is the input's.
+  hygienic("a sort by price, then assign({ price: qty * 2 })", trades.sortBy("price").assign((r) => ({ price: r.qty.mul(2) })).select("symbol", "price"), [
+    { symbol: "SPY", price: "10" }, { symbol: "SPY", price: "2" }, { symbol: "QQQ", price: "4" }, { symbol: "QQQ", price: "6" },
+  ], 2);
+  hygienic("the rename path: filter(price > 15).assign({ p2: qty * 2 }).drop(price).rename({ p2: price })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ p2: r.qty.mul(2) })).drop("price").rename({ p2: "price" }).select("symbol", "price").sortBy("price"), [
+    { symbol: "SPY", price: "2" }, { symbol: "QQQ", price: "4" }, { symbol: "QQQ", price: "6" },
+  ], 2);
+  // The empty isIn is the literal false, which reads nothing: price does not read price, and total does (11, 21, 31, 41).
+  hygienic("the folded reader: assign({ price: price.isIn([]), total: price + 1 })", trades.assign((r) => ({ price: r.price.isIn([]), total: r.price.add(1) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("total"), [
+    { price: "false", total: "21" }, { price: "false", total: "31" }, { price: "false", total: "41" },
+  ], 2);
+});
+
 test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after a grouping whose predicate holds an optional parameter left for later, its flag in HAVING at 0 and at 1", () => {
   const frame = trades.groupBy("symbol").agg((r) => ({ qty: r.qty.sum() })).filter((r) => r.qty.ge(param.optional("least"))).sortBy("symbol");
   assert.match(frame.sql().sql, / HAVING \(\{_chdf_set_least:UInt8\} = 0 OR \(ifNull\(sum\(_chdf_0\.`qty`\), 0\) >= \{least:UInt64\}\)\) ORDER BY /);
   hygienic("the flag at 0", frame, [{ symbol: "QQQ", qty: "5" }, { symbol: "SPY", qty: "6" }]);
-  hygienic("the flag at 1, least 6", frame, [{ symbol: "SPY", qty: "6" }], setParams(frame, { least: 6 }));
+  hygienic("the flag at 1, least 6", frame, [{ symbol: "SPY", qty: "6" }], 1, setParams(frame, { least: 6 }));
 });
 
 test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a parameter, is not read as the position of an output, whatever enable_positional_arguments says", () => {
