@@ -19,7 +19,7 @@ import { ChdfError, fail } from "./errors.ts";
 import { BINARY, KERNELS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, nodeType } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
-import { nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
+import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
 
 /**
@@ -41,22 +41,32 @@ const wrong = (value: unknown, wanted: string): never => refuse(`${show(value)} 
 
 // ---- types and values ----------------------------------------------------------
 
-const ARGUMENT = /(?:'((?:[^'\\]|\\[^])*)'(?: = \d+)?|(\d+))(?:, |$)/y;
+const ARGUMENT = /(?:'((?:[^'\\]|\\[^])*)'|(\d+))(?:, |$)/y;
+const MEMBER = /'((?:[^'\\]|\\[^])*)' = (-?\d+)(?:, |$)/y;
 
 /**
- * The run-time type that type text names: the one `t` builds with exactly this text.
- * Text that passes the type grammar and that `t` spells otherwise, or does not model,
- * is an opaque type, which takes no literal.
+ * The run-time type that type text names: the one `t` builds with exactly this text, or
+ * an Enum as the server writes one (`enumOf`, decision 0033). Text that passes the type
+ * grammar and is spelt otherwise, or is not modelled, is an opaque type, which takes no literal.
  */
 export function typeOf(text: unknown): RType {
   const m = typeof text === "string" && !illFormed(text) ? /^(\w+)(?:\((.+)\))?$/s.exec(text) : refuse("a type with no UTF-8 encoding");
   let made: unknown;
   if (m) {
-    const name = m[1]!.replace(/^Enum(8|16)$/, "Enum");
+    const name = m[1]!;
     const make = Object.hasOwn(t, name) ? (t as unknown as Record<string, unknown>)[name] : undefined;
     const inside = m[2];
     if (inside === undefined) made = name === "DateTime" ? t.DateTime() : make;
-    else if (/^(Decimal|FixedString|DateTime(64)?|Enum)$/.test(name)) {
+    else if (/^Enum(8|16)$/.test(name)) {
+      const members: [string, number][] = [];
+      MEMBER.lastIndex = 0;
+      for (let a; MEMBER.lastIndex < inside.length && (a = MEMBER.exec(inside)); ) members.push([a[1]!.replace(/\\([^])/g, "$1"), Number(a[2])]);
+      try {
+        if (MEMBER.lastIndex === inside.length) made = enumOf(members, name === "Enum8" ? 8 : 16);
+      } catch {
+        // A label or a number twice, numbers out of order or past the width: no Enum the server writes.
+      }
+    } else if (/^(Decimal|FixedString|DateTime(64)?)$/.test(name)) {
       const args: unknown[] = [];
       ARGUMENT.lastIndex = 0;
       for (let a; ARGUMENT.lastIndex < inside.length && (a = ARGUMENT.exec(inside)); ) args.push(a[2] ? Number(a[2]) : a[1]!.replace(/\\([^])/g, "$1"));

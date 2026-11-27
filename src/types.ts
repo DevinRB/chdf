@@ -67,13 +67,18 @@ export function quoteLabel(label: string): string {
   return `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
 
-/** An Enum with the value of each label, as the server writes the type. */
+/**
+ * An Enum with the value of each label, as the server writes the type: labels distinct, and in the order of
+ * their numbers, which are distinct and within the width (decision 0033). That is the one spelling of each Enum.
+ */
 export function enumOf(members: readonly (readonly [label: string, value: number])[], bits = members.length <= 127 ? 8 : 16): TypeSpecImpl {
   const labels = members.map(([label]) => label);
   if (labels.length === 0) fail("E-TYPE", "An Enum needs at least one label.");
   if (new Set(labels).size !== labels.length) fail("E-TYPE", "Enum labels must be distinct.");
   const most = bits === 8 ? 127 : 32767;
-  return spec(`Enum${bits}(${members.map(([label, value]) => `${quoteLabel(label)} = ${count(value, "An Enum value", -most - 1, most)}`).join(", ")})`, { kind: "enum", labels: Object.freeze(labels) });
+  const text = `Enum${bits}(${members.map(([label, value]) => `${quoteLabel(label)} = ${count(value, "An Enum value", -most - 1, most)}`).join(", ")})`;
+  if (members.some(([, value], i) => i > 0 && value <= members[i - 1]![1])) fail("E-TYPE", "An Enum's labels must be in the order of their numbers, each number once.");
+  return spec(text, { kind: "enum", labels: Object.freeze(labels) });
 }
 
 export const t = Object.freeze({

@@ -4,13 +4,14 @@
 // This is not part of the core entry point, and nothing in `index.ts` imports
 // it: a page that loads a snapshot does not carry what wrote it. It is the body
 // of the `chdf` command, which is not built; until it is, `tools/pull.ts` is
-// what runs it. Nothing here performs I/O (L10): the caller sends the three
+// what runs it. Nothing here performs I/O (L10): the caller sends the two
 // statements below and hands over the rows, the server's version and the time.
 //
 // Constraints are read out of the table definition (`create_table_query`), on
 // every server and for every identity: the system table of constraints is
 // behind a grant of its own and is not used (spec §4.1, decision 0030, which
-// closed O-21). `recognise` takes a constraint's expression as the server
+// closed O-21). A dictionary is read the same way, out of its own definition in
+// `system.tables`, and for the same reason (decision 0033). `recognise` takes a constraint's expression as the server
 // stores it and compares shapes, never expression text (spec §4.2). A
 // constraint that names a column the pulling identity cannot read is dropped,
 // and so is the domain it would declare: `shownConstraints`.
@@ -29,15 +30,13 @@ import { canonical } from "./value.ts";
 export const STATEMENTS = {
   tables:
     "SELECT database, name, engine, comment, sorting_key, primary_key, partition_key, sampling_key, toString(total_rows) AS rows, toString(total_bytes) AS bytes, create_table_query AS definition " +
-    // A dictionary is listed by the third statement, and the storage a materialized view makes for itself is not a table anyone named.
-    "FROM system.tables WHERE database IN {databases:Array(String)} AND engine != 'Dictionary' AND NOT is_temporary AND NOT startsWith(name, '.inner') ORDER BY database, name",
+    // A dictionary is a row here, engine `Dictionary`, and is read from its definition. The storage a materialized view makes
+    // for itself, and the table a refreshable one fills while it refreshes, are not tables anyone named.
+    "FROM system.tables WHERE database IN {databases:Array(String)} AND NOT is_temporary AND NOT startsWith(name, '.inner') AND NOT startsWith(name, '.tmp.inner') ORDER BY database, name",
   columns:
     "SELECT database, table, name, toString(position) AS ordinal, type, comment, default_kind, toString(is_in_sorting_key) AS sorting, toString(is_in_primary_key) AS `primary`, " +
     "toString(is_in_partition_key) AS `partition`, toString(is_in_sampling_key) AS sampling, toString(data_compressed_bytes) AS compressed " +
     "FROM system.columns WHERE database IN {databases:Array(String)} ORDER BY database, table, position",
-  dictionaries:
-    "SELECT database, name, toJSONString(`key.names`) AS key_names, toJSONString(`key.types`) AS key_types, toJSONString(`attribute.names`) AS attribute_names, " +
-    "toJSONString(`attribute.types`) AS attribute_types, toString(element_count) AS elements, comment FROM system.dictionaries WHERE database IN {databases:Array(String)} ORDER BY database, name",
 } as const;
 
 export type Row = Readonly<Record<string, string | null>>;
@@ -49,13 +48,12 @@ export interface Pulled {
   /** The rows of each of `STATEMENTS`. */
   readonly tables: readonly Row[];
   readonly columns: readonly Row[];
-  readonly dictionaries: readonly Row[];
   /**
    * What a person declares that no schema says (spec §4.3). They are written into the snapshot as
    * `roles.annotated`, and the declared values of a dimension become that column's declared list.
    */
   readonly annotations?: readonly RoleOverlay[];
-  /** False leaves out what changes as data arrives: row and byte totals, compressed sizes, element counts. */
+  /** False leaves out what changes as data arrives: row and byte totals, compressed sizes. */
   readonly stats?: boolean;
 }
 
@@ -160,6 +158,9 @@ function closing(list: readonly Token[], at: number): number {
   }
   throw new Error(`unclosed ${list[at]!.text} at ${list[at]!.from}`);
 }
+
+/** The index after the token at `at`, or after the bracket it opens. */
+const after = (list: readonly Token[], at: number): number => (list[at]!.kind === "punct" && OPEN[list[at]!.text] ? closing(list, at) + 1 : at + 1);
 
 /** The parts of a list between its commas, each as the tokens it holds: brackets are not looked into. */
 function parts(list: readonly Token[], from = 0, to = list.length): Token[][] {
@@ -282,6 +283,59 @@ export function shownConstraints(definition: string | null | undefined, readable
     return false;
   };
   return constraints.filter((constraint) => !namesHidden(constraint.tokens)).map(plain);
+}
+
+// ---- a dictionary out of its definition ----------------------------------------------
+
+/** What may follow a column's type in the column list of a `CREATE DICTIONARY` statement. */
+const ATTRIBUTE_WORDS = new Set(["DEFAULT", "EXPRESSION", "HIERARCHICAL", "BIDIRECTIONAL", "INJECTIVE", "IS_OBJECT_ID"]);
+/** What may follow the `PRIMARY KEY` clause. */
+const CLAUSE_WORDS = new Set(["SOURCE", "LAYOUT", "LIFETIME", "RANGE", "SETTINGS", "COMMENT"]);
+
+/**
+ * The keys and attributes of a dictionary, from its definition as `system.tables.create_table_query` prints it
+ * (decision 0033): the column list gives every name its declared type, `PRIMARY KEY` names the keys, in its order,
+ * and the rest are attributes, in theirs. `system.columns` and `system.dictionaries` give the key of a flat
+ * dictionary as `UInt64` whatever was declared, and only the definition says what was (experiment E12).
+ *
+ * Null for a definition that is not a `CREATE DICTIONARY` statement: a table whose engine is `Dictionary` reads
+ * from one and is neither a dictionary nor, here, a table. Anything it cannot read to the end throws, as a table
+ * definition does: it never guesses.
+ */
+export function dictionaryOf(definition: string): { keys: [string, string][]; attributes: [string, string][] } | null {
+  const list = tokens(definition);
+  if (!(isWord(list[0], "CREATE") || isWord(list[0], "ATTACH"))) throw new Error("not a CREATE statement");
+  for (let i = 0; i < list.length; i++) if (list[i]!.kind === "punct" && OPEN[list[i]!.text]) i = closing(list, i);
+  if (!isWord(list[1], "DICTIONARY")) return null;
+  const open = list.findIndex((token) => isPunct(token, "("));
+  if (open < 0) throw new Error("a dictionary with no column list");
+  const close = closing(list, open);
+  const declared = new Map<string, string>();
+  for (const element of parts(list, open + 1, close)) {
+    const [name] = element;
+    if (!name || (name.kind !== "word" && name.kind !== "quoted")) throw new Error(`a dictionary column with no name at ${element[0]?.from ?? open}`);
+    let end = 1;
+    while (end < element.length && !(element[end]!.kind === "word" && ATTRIBUTE_WORDS.has(element[end]!.text.toUpperCase()))) end = after(element, end);
+    if (end === 1) throw new Error(`the dictionary column ${name.text} has no type`);
+    if (declared.has(name.value)) throw new Error(`the dictionary column ${name.text} twice`);
+    declared.set(name.value, definition.slice(element[1]!.from, element[end - 1]!.to));
+  }
+  let at = close + 1;
+  while (at < list.length && !(isWord(list[at], "PRIMARY") && isWord(list[at + 1], "KEY"))) at = after(list, at);
+  if (at >= list.length) throw new Error("a dictionary with no PRIMARY KEY");
+  let from = at + 2;
+  let to = from;
+  while (to < list.length && !(list[to]!.kind === "word" && CLAUSE_WORDS.has(list[to]!.text.toUpperCase()))) to = after(list, to);
+  // `PRIMARY KEY a, b`, as the server prints it, or `PRIMARY KEY (a, b)`.
+  if (isPunct(list[from], "(") && closing(list, from) === to - 1) [from, to] = [from + 1, to - 1];
+  const keys = parts(list, from, to).map((part): [string, string] => {
+    const [name] = part;
+    if (part.length !== 1 || (name!.kind !== "word" && name!.kind !== "quoted") || !declared.has(name!.value)) throw new Error(`a dictionary key that is not one of its columns at ${part[0]?.from ?? list[at]!.from}`);
+    return [name!.value, declared.get(name!.value)!];
+  });
+  const named = new Set(keys.map(([name]) => name));
+  if (named.size !== keys.length) throw new Error("a dictionary key named twice");
+  return { keys, attributes: [...declared].filter(([name]) => !named.has(name)) };
 }
 
 // ---- the four shapes of spec §4.2 -------------------------------------------------
@@ -634,29 +688,37 @@ export function domainOf(name: string, dtype: ChDtype, shapes: readonly Shape[] 
 // ---- the snapshot ---------------------------------------------------------------------------
 
 const need = (row: Row, column: string): string => row[column] ?? "";
-const pairs = (names: string, types: string): [string, string][] => {
-  const [a, b] = [JSON.parse(names) as string[], JSON.parse(types) as string[]];
-  return a.map((name, i) => [name, b[i] ?? ""]);
-};
 
 /**
  * A `CatalogSnapshot` from the rows of `STATEMENTS`. Tables are in the order of (database, name) and
- * columns in their own, which is the order `catalogVersion` hashes. Throws when a table definition
- * cannot be read to the end: a snapshot that silently lacked a constraint would be a wrong model.
+ * columns in their own, which is the order `catalogVersion` hashes. Throws when a definition cannot be
+ * read to the end: a snapshot that silently lacked a constraint or a key would be a wrong model.
  * A table whose definition the server withholds (an empty text) has no constraints, and a constraint
  * that names a column of the table absent from `columns` is left out (`shownConstraints`).
+ *
+ * A row whose engine is `Dictionary` is a dictionary, read from its definition (`dictionaryOf`), and
+ * is left out when the server withholds that definition. A table for which `columns` has no row, such
+ * as a view whose definition takes a parameter, is left out: a frame could select nothing from it
+ * (decision 0033).
  */
 export function snapshotOf(pulled: Pulled): CatalogSnapshot {
   const stats = pulled.stats !== false;
   const optional = (name: string, value: string | null | undefined): Record<string, string> => (value ? { [name]: value } : {});
   const annotations = new Map((pulled.annotations ?? []).map((overlay) => [`${JSON.stringify(overlay.database)}.${JSON.stringify(overlay.table)}`, readRoles(overlay.roles)]));
   const used = new Set<string>();
-  const tables = pulled.tables.map((row): TableInfo => {
+  const dictionaries: DictionaryInfo[] = [];
+  const tables = pulled.tables.flatMap((row): TableInfo[] => {
     const [database, table] = [need(row, "database"), need(row, "name")];
+    if (row["engine"] === "Dictionary") {
+      const read = row["definition"] ? dictionaryOf(row["definition"]) : null;
+      if (read) dictionaries.push({ database, name: table, ...read, ...optional("comment", row["comment"]) });
+      return [];
+    }
+    const own = pulled.columns.filter((column) => column["database"] === database && column["table"] === table);
+    if (!own.length) return [];
     const key = `${JSON.stringify(database)}.${JSON.stringify(table)}`;
     const annotated: Roles = annotations.get(key) ?? {};
     used.add(key);
-    const own = pulled.columns.filter((column) => column["database"] === database && column["table"] === table);
     const names = new Set(own.map((column) => need(column, "name")));
     const hints = new Map((annotated.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
     for (const column of hints.keys()) if (!names.has(column)) throw new Error(`${key}: the annotation names a column ${JSON.stringify(column)} the table does not have`);
@@ -685,7 +747,7 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     });
     // A dimension by its type: an Enum, a Bool or a LowCardinality column (spec §4.3, §8.5). The other rules of §8.5 are not built.
     const dimensions = columns.filter((column) => column.dtype.kind === "lowCardinality" || /^(enum|bool)$/.test(bare(column.dtype).kind)).map((column) => [column.name, {}] as const);
-    return {
+    return [{
       database,
       table,
       engine: need(row, "engine"),
@@ -698,19 +760,9 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       columns,
       constraints,
       roles: { inferred: dimensions.length ? { dimensions } : {}, annotated },
-    };
+    }];
   });
-  for (const key of annotations.keys()) if (!used.has(key)) throw new Error(`the annotation of ${key} is of a table the server did not list`);
-  const dictionaries = pulled.dictionaries.map(
-    (row): DictionaryInfo => ({
-      database: need(row, "database"),
-      name: need(row, "name"),
-      keys: pairs(need(row, "key_names"), need(row, "key_types")),
-      attributes: pairs(need(row, "attribute_names"), need(row, "attribute_types")),
-      ...(stats ? optional("elements", row["elements"]) : {}),
-      ...optional("comment", row["comment"]),
-    }),
-  );
+  for (const key of annotations.keys()) if (!used.has(key)) throw new Error(`the annotation of ${key} is of a table the server did not list with a column`);
   return { snapshotVersion: "0.5", serverVersion: pulled.serverVersion, pulledAt: pulled.pulledAt, catalogVersion: versionOf(tables), tables, dictionaries };
 }
 

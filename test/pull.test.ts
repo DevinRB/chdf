@@ -14,7 +14,10 @@
 //     CONSTRAINT region_len ASSUME length(region) <= 4, CONSTRAINT id_positive CHECK id > 0) ENGINE = MergeTree ORDER BY (region, id)
 //   CREATE USER r8_cols IDENTIFIED WITH no_password
 //   GRANT SELECT(id, region, tier) ON r8.accounts TO r8_cols
-//   GRANT SELECT ON system.dictionaries TO r8_cols
+//
+// The pull of that day also sent a third statement, to `system.dictionaries`,
+// and needed a grant on it. A pull reads a dictionary from its definition now
+// (decision 0033), so that grant is no longer part of it.
 //
 // That a pull which reads every column drops nothing is held on the engine by
 // test/catalog.test.ts (the constraints of E6's corpus are the rows of the
@@ -23,7 +26,8 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { STATEMENTS, constraintsOf, shownConstraints, snapshotOf, type Pulled, type Row } from "../src/pull.ts";
+import { catalog } from "../src/index.ts";
+import { STATEMENTS, constraintsOf, dictionaryOf, shownConstraints, snapshotOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -42,7 +46,7 @@ const ALL = [...GRANTED, column("balance", 4, "Decimal(18, 2)", false), column("
 const tableRow = (keys: string, definition: string): Row => ({
   database: "r8", name: "accounts", engine: "MergeTree", comment: "", sorting_key: keys, primary_key: keys, partition_key: "", sampling_key: "", rows: "0", bytes: "0", definition,
 });
-const pulled = (serverVersion: string, table: Row, columns: readonly Row[]): Pulled => ({ serverVersion, pulledAt: "2026-11-26T12:00:00Z", tables: [table], columns, dictionaries: [], stats: false });
+const pulled = (serverVersion: string, table: Row, columns: readonly Row[]): Pulled => ({ serverVersion, pulledAt: "2026-11-26T12:00:00Z", tables: [table], columns, stats: false });
 
 /** 26.8.47.5 to a column-grant identity: the whole definition and the keys, and only the granted columns. */
 const ON_26_8 = pulled("26.8.47.5", tableRow("region, id", DEFINITION), GRANTED);
@@ -143,4 +147,96 @@ test("constraints are read from the table definition and from nowhere else: no s
     const code = readFileSync(new URL(file, import.meta.url), "utf8").split("\n").filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line)).join("\n");
     assert.equal(/system\.constraints/i.test(code), false, file);
   }
+});
+
+// ---- dictionaries, and tables with no column (decision 0033) ---------------------------------------
+
+/** A row of the first statement, as the embedded engine gives one for a dictionary. */
+const dictionaryRow = (name: string, definition: string, comment = ""): Row => ({
+  database: "d", name, engine: "Dictionary", comment, sorting_key: "", primary_key: "", partition_key: "", sampling_key: "", rows: null, bytes: null, definition,
+});
+/**
+ * What `create_table_query` holds on 26.11 (the embedded engine) for the two dictionaries of experiment E12, and what
+ * `system.columns` lists for them: the flat one's key is `UInt64` there, and `UInt8` in its definition.
+ */
+const FLAT = "CREATE DICTIONARY d.venue_names (`id` UInt8, `name` String) PRIMARY KEY id SOURCE(CLICKHOUSE(DATABASE 'd' TABLE 'venues')) LIFETIME(MIN 0 MAX 0) LAYOUT(FLAT()) COMMENT 'Names of venues'";
+const COMPLEX = "CREATE DICTIONARY d.rates (`base` String, `quote` String, `rate` Float64) PRIMARY KEY base, quote SOURCE(CLICKHOUSE(DATABASE 'd' TABLE 'pairs')) LIFETIME(MIN 0 MAX 0) LAYOUT(COMPLEX_KEY_HASHED())";
+const listed = (table: string, list: readonly (readonly [string, string])[]): Row[] =>
+  list.map(([name, type], i) => ({ database: "d", table, name, ordinal: String(i + 1), type, comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" }));
+const VENUES = { database: "d", name: "venues", engine: "MergeTree", comment: "", sorting_key: "id", primary_key: "id", partition_key: "", sampling_key: "", rows: "0", bytes: "0", definition: "CREATE TABLE d.venues (`id` UInt8, `name` String) ENGINE = MergeTree ORDER BY id" };
+
+test("a dictionary is read from its definition: the column list gives each name its declared type, PRIMARY KEY names the keys, and the comment is the row's", () => {
+  const snapshot = snapshotOf({
+    serverVersion: "26.11.1.1",
+    pulledAt: "2026-11-27T12:00:00Z",
+    tables: [dictionaryRow("rates", COMPLEX), VENUES, dictionaryRow("venue_names", FLAT, "Names of venues")],
+    columns: [...listed("rates", [["base", "String"], ["quote", "String"], ["rate", "Float64"]]), ...listed("venue_names", [["id", "UInt64"], ["name", "String"]]), ...listed("venues", [["id", "UInt8"], ["name", "String"]])],
+  });
+  // A dictionary is not a table, although the server lists it as one and gives it columns.
+  assert.deepEqual(snapshot.tables.map((table) => table.table), ["venues"]);
+  assert.deepEqual(snapshot.dictionaries, [
+    { database: "d", name: "rates", keys: [["base", "String"], ["quote", "String"]], attributes: [["rate", "Float64"]] },
+    // UInt8, as declared, where system.columns and system.dictionaries say UInt64. No element count: it is a statistic, and not read.
+    { database: "d", name: "venue_names", keys: [["id", "UInt8"]], attributes: [["name", "String"]], comment: "Names of venues" },
+  ]);
+  catalog(snapshot);
+});
+
+test("what a dictionary's definition may hold besides names and types: attributes with a default or a flag, types with brackets and quotes, a bracketed key, quoted names", () => {
+  assert.deepEqual(
+    dictionaryOf(
+      "CREATE DICTIONARY `my db`.`odd, name` (`id` UInt64, `parent` UInt64 DEFAULT 0 HIERARCHICAL, `when` DateTime64(3, 'UTC') EXPRESSION now64(3), `price` Decimal(18, 2) DEFAULT 1.5, `odd name` Nullable(String) INJECTIVE) " +
+        "PRIMARY KEY (`id`) SOURCE(CLICKHOUSE(QUERY 'SELECT 1 PRIMARY KEY')) LIFETIME(MIN 0 MAX 0) LAYOUT(HASHED()) SETTINGS(format_csv_allow_single_quotes = 0) COMMENT 'it''s (here)'",
+    ),
+    { keys: [["id", "UInt64"]], attributes: [["parent", "UInt64"], ["when", "DateTime64(3, 'UTC')"], ["price", "Decimal(18, 2)"], ["odd name", "Nullable(String)"]] },
+  );
+  // The keys in the order PRIMARY KEY gives them, wherever they stand in the column list.
+  assert.deepEqual(dictionaryOf("CREATE DICTIONARY d.r (`v` Float64, `b` String, `a` String) PRIMARY KEY a, b SOURCE(NULL()) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"), {
+    keys: [["a", "String"], ["b", "String"]],
+    attributes: [["v", "Float64"]],
+  });
+});
+
+test("a dictionary whose definition the identity is not shown is left out, a table over a dictionary is neither, and a definition that cannot be read to the end fails the pull", () => {
+  const rows = (definition: string, engine = "Dictionary"): Pulled => ({ serverVersion: "26.11.1.1", pulledAt: "2026-11-27T12:00:00Z", tables: [{ ...dictionaryRow("x", definition), engine }], columns: listed("x", [["id", "UInt64"], ["name", "String"]]) });
+  // An empty definition (decision 0030: 26.11 gives one to an identity with a grant on some columns) says nothing.
+  assert.deepEqual([snapshotOf(rows("")).tables, snapshotOf(rows("")).dictionaries], [[], []]);
+  // `ENGINE = Dictionary(...)` is a table that reads a dictionary. It was left out with the dictionaries before, and still is.
+  const over = snapshotOf(rows("CREATE TABLE d.x (`id` UInt64, `name` String) ENGINE = Dictionary('d.venue_names')"));
+  assert.deepEqual([over.tables, over.dictionaries], [[], []]);
+  for (const broken of [
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) PRIMARY KEY id SOURCE(NULL()",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) PRIMARY KEY other SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name`) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `id` String) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x PRIMARY KEY id SOURCE(NULL())",
+    "SELECT 1",
+  ]) {
+    assert.throws(() => snapshotOf(rows(broken)), Error, broken);
+  }
+});
+
+test("dictionaries are read from their definitions and from nowhere else: no statement of the pull, and no code in src/ or in tools/pull.ts, names the system table of dictionaries", () => {
+  assert.deepEqual(Object.keys(STATEMENTS), ["tables", "columns"]);
+  for (const statement of Object.values(STATEMENTS)) assert.equal(/system\.dictionaries/i.test(statement), false);
+  // The first statement no longer leaves dictionaries out.
+  assert.doesNotMatch(STATEMENTS.tables, /Dictionary/);
+  const src = readdirSync(new URL("../src/", import.meta.url)).filter((name) => name.endsWith(".ts")).map((name) => `../src/${name}`);
+  for (const file of [...src, "../tools/pull.ts"]) {
+    const code = readFileSync(new URL(file, import.meta.url), "utf8").split("\n").filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line)).join("\n");
+    assert.equal(/system\.dictionaries/i.test(code), false, file);
+  }
+});
+
+test("a table for which the server lists no column is left out of the snapshot, which then loads; catalog() still refuses such a table in a snapshot it is handed", () => {
+  // The Cloud catalog of experiment E12: `stackoverflow.search_stackoverflow`, a view whose definition takes a parameter,
+  // listed by system.tables and given no row by system.columns (results/named.json). It stopped 324 tables from loading.
+  const view = { ...VENUES, name: "search", engine: "View", sorting_key: "", primary_key: "", rows: null, bytes: null, definition: "CREATE VIEW d.search AS SELECT id, name FROM d.venues WHERE name = {text:String}" };
+  const snapshot = snapshotOf({ serverVersion: "26.11.1.1102", pulledAt: "2026-11-27T12:00:00Z", tables: [view, VENUES], columns: listed("venues", [["id", "UInt8"], ["name", "String"]]) });
+  assert.deepEqual(snapshot.tables.map((table) => table.table), ["venues"]);
+  assert.equal(snapshot.catalogVersion, snapshotOf({ serverVersion: "", pulledAt: "2026-11-27T12:00:00Z", tables: [VENUES], columns: listed("venues", [["id", "UInt8"], ["name", "String"]]) }).catalogVersion);
+  catalog(snapshot);
+  const handed = { ...snapshot, tables: [...snapshot.tables, { ...snapshot.tables[0]!, table: "search", engine: "View", columns: [] }] };
+  assert.throws(() => catalog(handed), /E-IR: The snapshot was refused: the table "search" with no column/);
 });

@@ -271,8 +271,8 @@ export interface ResultColumn {
 /**
  * A table constraint. `check` is verified on insert, and not against rows
  * stored before it was added. `assume` is never enforced: shown, not relied
- * on. `recognised` is true when the expression has one of the four shapes
- * that become a declared domain (§4.2).
+ * on. `recognised` is true for a `check` whose expression has one of the four
+ * shapes that become a declared domain (§4.2), and never for an `assume`.
  */
 export interface ConstraintInfo {
   readonly name: string;

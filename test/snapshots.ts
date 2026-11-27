@@ -172,6 +172,10 @@ export const hostile: readonly Hostile[] = [
   retyped("an Enum8 with a value its eight bits cannot hold", 0, "Enum8('a' = 300)", { kind: "enum", bits: 8, members: [["a", 300]] }),
   retyped("an Enum whose value is text", 0, "Enum8('a' = 1)", { kind: "enum", bits: 8, members: [["a", "1"]] }),
   retyped("an Enum whose label is a number", 0, "Enum8('1' = 1)", { kind: "enum", bits: 8, members: [[1, 1]] }),
+  // An Enum is held to the spelling the server writes (decision 0033): labels in the order of their numbers, each number once.
+  retyped("an Enum whose labels are out of the order of their numbers", 0, "Enum8('b' = 2, 'a' = 1)", { kind: "enum", bits: 8, members: [["b", 2], ["a", 1]] }),
+  retyped("an Enum with a number twice", 0, "Enum8('a' = 1, 'b' = 1)", { kind: "enum", bits: 8, members: [["a", 1], ["b", 1]] }),
+  retyped("an Enum16 with a value its sixteen bits cannot hold", 0, "Enum16('a' = -32769)", { kind: "enum", bits: 16, members: [["a", -32769]] }),
   retyped("a Nullable of a Nullable", 0, "Nullable(Nullable(String))", { kind: "nullable", inner: { kind: "nullable", inner: { kind: "string" } } }),
   retyped("a Nullable of an Array", 0, "Nullable(Array(String))", { kind: "nullable", inner: { kind: "array", item: { kind: "string" } } }),
   retyped("a type nested deeper than any type is", 0, "String", nested(100_000), "E-CATALOG-SIZE"),

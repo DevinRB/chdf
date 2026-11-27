@@ -15,7 +15,9 @@
 // so it has become a plan. Then it moves to `reads` at the foot of this file,
 // where the test holds it to the opposite: it loads, as itself. Issue #26 moved
 // four (a bucket, a distinct reduction, INT_DIV_OR_NULL and IS_NAN), and the
-// kinds it made readable are still here in every malformed shape.
+// kinds it made readable are still here in every malformed shape. Decision 0033
+// moved two Enum types numbered another way than `t` numbers them to
+// `enumReads`, because a catalog writes them from a server's.
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Path = readonly (string | number)[];
@@ -221,10 +223,22 @@ const spellings: Permalink[] = (
     ["Nullable(UInt32)", ["1"]],
     ["LowCardinality(String)", ["SPY"]],
     ["Array(String)", ["SPY"]],
-    ["Enum8('BUY' = 1, 'SELL' = 3)", ["BUY"]],
-    ["Enum16('BUY' = 1, 'SELL' = 2)", ["BUY"]],
+    // An Enum is read as the server writes one (decision 0033), and these are not: the alias, a label twice, a number
+    // twice, labels out of the order of their numbers, a number past the width, a number spelt otherwise.
     ["Enum('BUY' = 1, 'SELL' = 2)", ["BUY"]],
     ["Enum8('BUY' = 1, 'BUY' = 2)", ["BUY"]],
+    ["Enum8('BUY' = 1, 'SELL' = 1)", ["BUY"]],
+    ["Enum8('SELL' = 2, 'BUY' = 1)", ["BUY"]],
+    ["Enum8('BUY' = 1, 'SELL' = 128)", ["BUY"]],
+    ["Enum8('BUY' = -129, 'SELL' = 1)", ["BUY"]],
+    ["Enum16('BUY' = 1, 'SELL' = 32768)", ["BUY"]],
+    ["Enum8('BUY' = 01, 'SELL' = 2)", ["BUY"]],
+    ["Enum8('BUY' = -0, 'SELL' = 2)", ["BUY"]],
+    ["Enum8('BUY' = +1, 'SELL' = 2)", ["BUY"]],
+    ["Enum8('BUY'=1, 'SELL'=2)", ["BUY"]],
+    ["Enum8(\"BUY\" = 1, 'SELL' = 2)", ["BUY"]],
+    ["Enum8('BUY')", ["BUY"]],
+    ["Enum32('BUY' = 1)", ["BUY"]],
     ["Enum8('\ud800' = 1)", ["\ud800"]],
     ["DateTime64(3, 'UTC'); DROP TABLE market.canary", ["1"]],
     ["DateTime64(12, 'UTC')", ["1"]],
@@ -601,3 +615,21 @@ export const reads: readonly Permalink[] = [
   text("the binary operator INT_DIV_OR_NULL", forged([...PREDICATES, 0, "op"], "INT_DIV_OR_NULL")),
   text("the unary operator IS_NAN", forged([...PREDICATES, 3, "op"], "IS_NAN")),
 ];
+
+/**
+ * What was in the list above until `loadPlan` read an Enum as the server writes one (decision 0033): `Enum8` or
+ * `Enum16`, labels in the order of their numbers, numbers distinct and within the width. A catalog makes such a
+ * type from a server's, so a literal of it is a plan. Each must load, as itself. The trade table has no column of
+ * these types, so compiling one against it is a type error.
+ */
+export const enumReads: readonly Permalink[] = (
+  [
+    ["Enum8('BUY' = 1, 'SELL' = 3)", "BUY"],
+    ["Enum16('BUY' = 1, 'SELL' = 2)", "BUY"],
+    ["Enum8('' = 0, 'CDMA' = 1, 'GSM' = 2)", "GSM"],
+    ["Enum8('BUY' = -1, 'SELL' = 1)", "SELL"],
+    ["Enum8('low' = -128, 'high' = 127)", "low"],
+    ["Enum16('low' = -32768, 'high' = 32767)", "high"],
+    ["Enum8('it\\'s' = 5)", "it's"],
+  ] as const
+).map(([type, value]) => text(`the ${type} literal ${JSON.stringify(value)}`, forged([...PREDICATES, 5, "rhs"], lit(type, value))));
