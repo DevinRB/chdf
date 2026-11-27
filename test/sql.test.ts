@@ -514,15 +514,15 @@ test("golden: a computed column named after an input column its stage reads stay
 test("golden: a table with a column named as an expression could be is read in a stage that only moves its columns, a filter after a grouping with no key opens a stage, and nunique of a column that can be NULL counts where it is not (decisions 0039, point 10, and 0040)", () => {
   // A column named 0 is what 26.8 without the analyzer names a filter that folds to false: the table is a stage of its own.
   assert.equal(
-    tableRef("market", "zero", { "0": t.Bool, b: t.Float64 }).filter((r) => r.b.isNull()).sql().sql,
+    tableRef("market", "zero", { "0": t.Bool, b: t.Nullable(t.Float64) }).filter((r) => r.b.isNull()).sql().sql,
     "SELECT _chdf_1.`_chdf_a0` AS `0`, _chdf_1.`_chdf_a1` AS `b` FROM (SELECT _chdf_0.`0` AS `_chdf_a0`, _chdf_0.`b` AS `_chdf_a1` FROM `market`.`zero` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a1` IS NULL)",
   );
   // The same chain over ordinary names is one stage.
-  assert.equal(tableRef("market", "plain", { a: t.Bool, b: t.Float64 }).filter((r) => r.b.isNull()).sql().sql, "SELECT _chdf_0.`a` AS `a`, _chdf_0.`b` AS `b` FROM `market`.`plain` AS _chdf_0 WHERE (_chdf_0.`b` IS NULL)");
+  assert.equal(tableRef("market", "plain", { a: t.Bool, b: t.Nullable(t.Float64) }).filter((r) => r.b.isNull()).sql().sql, "SELECT _chdf_0.`a` AS `a`, _chdf_0.`b` AS `b` FROM `market`.`plain` AS _chdf_0 WHERE (_chdf_0.`b` IS NULL)");
   // Nothing but the move: the table alone is read and named in one stage.
   assert.equal(tableRef("market", "zero", { "0": t.Bool }).sql().sql, "SELECT _chdf_0.`0` AS `0` FROM `market`.`zero` AS _chdf_0");
-  for (const name of ["false", "NULL", "Nan", "inf", "x y", "né", "2024"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Float64 }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 2, name);
-  for (const name of ["a", "_x", "nulls", "falsey", "Infinity"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Float64 }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 1, name);
+  for (const name of ["false", "NULL", "Nan", "inf", "x y", "né", "2024"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Nullable(t.Float64) }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 2, name);
+  for (const name of ["a", "_x", "nulls", "falsey", "Infinity"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Nullable(t.Float64) }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 1, name);
   assert.equal(
     trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(2)).sql().sql,
     "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
@@ -531,4 +531,12 @@ test("golden: a table with a column named as an expression could be is read in a
     trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() })).sql().sql,
     "SELECT uniqExactIf(_chdf_1.`_chdf_a0`, (_chdf_1.`_chdf_a0` IS NOT NULL)) AS `u` FROM (SELECT _chdf_0.`venue` AS `_chdf_a0`, count() AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`venue`) AS _chdf_1",
   );
+});
+
+test("golden: isNull() and notNull() of a column that cannot be NULL are constants of their type, of one that can they stay, and the empty isIn is a conversion of false wherever it stands (decision 0040)", () => {
+  const nullable = tableRef("market", "n", { a: t.Int8, b: t.Nullable(t.Int8) });
+  assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT (0 = 1) AS `x`, (0 = 0) AS `y` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.b.isNull(), y: r.b.notNull() })).sql().sql, "SELECT (_chdf_0.`b` IS NULL) AS `x`, (NOT (_chdf_0.`b` IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ v: r.a.isIn([]) })).sql().sql, "SELECT CAST(false AS Bool) AS `v` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.filter((r) => [r.a.gt(0), r.a.isIn([])]).sql().sql, "SELECT _chdf_0.`a` AS `a`, _chdf_0.`b` AS `b` FROM `market`.`n` AS _chdf_0 WHERE (_chdf_0.`a` > {_chdf_p0:Int8}) AND CAST(false AS Bool)");
 });

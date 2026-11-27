@@ -171,15 +171,6 @@ const span = (at: At, ...body: Frag[]): Span => new Span(at, body);
 const EMPTY: ReadonlySet<string> = new Set();
 const joined = (items: readonly Frag[], between: string): Frag[] => items.flatMap((item, i) => (i ? [between, item] : [item]));
 
-/**
- * A key of GROUP BY or ORDER BY, which the server reads as the position of an output when it is a bare literal
- * (`enable_positional_arguments`, on by default): `false`, the empty `isIn` (S27), is the one literal the printer writes,
- * and in a key it is written as a conversion of itself, which is not a literal and has its type. Measured in test/engine.test.ts.
- */
-function notPositional(key: Frag): Frag {
-  return key instanceof Span && Array.isArray(key.body) && key.body.length === 1 && key.body[0] === "false" ? ["CAST(", key, " AS Bool)"] : key;
-}
-
 interface Spanned { readonly start: number; end: number; readonly at: At }
 
 /** The text of a fragment, and the range of every span in it, outer ones first. A loop over an explicit stack, so depth costs no stack. */
@@ -527,7 +518,7 @@ class Printer {
           });
           // A float key is grouped by what it means, not by its bits (S5).
           const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
-          s.group = { at, keys: grouped.map((key) => notPositional(this.#value(key, s))) };
+          s.group = { at, keys: grouped.map((key) => this.#value(key, s)) };
           s.cols = [...grouped, ...measures];
         });
       }
@@ -551,7 +542,7 @@ class Printer {
         // as its S5 key, where the two agree.
         stage = this.#join(stage, at, !stage.limit && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
         const s = stage;
-        stage.order = { at, keys: node.keys.map((key, i) => [notPositional(this.expr(key.expr, below(at, "keys", i, "expr"), s).sql), ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]) };
+        stage.order = { at, keys: node.keys.map((key, i) => [this.expr(key.expr, below(at, "keys", i, "expr"), s).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]) };
         return stage;
       }
       case "limit": {
@@ -775,6 +766,11 @@ class Printer {
         return { sql: stated(slot(node.name, type), rt.text, type, compared), rt };
       }
       case "unary": {
+        // isNull() and notNull() of a column whose type cannot hold NULL are what pass 1 already knows, as a constant of the type
+        // `x IS NULL` has: on 26.8 without the analyzer the server folds the text that names the column, and where it stands twice in
+        // one SELECT the query fails (error 44). A column's type is known here; of anything else the text stays (decision 0040).
+        const tested = node.op === "IS_NULL" ? node.arg : node.op === "NOT" && node.arg.kind === "unary" && node.arg.op === "IS_NULL" ? node.arg.arg : undefined;
+        if (tested?.kind === "col" && !this.#col(stage, tested.name).rt.nullable && this.#col(stage, tested.name).rt.kind !== "any") return { sql: node.op === "IS_NULL" ? "(0 = 1)" : "(0 = 0)", rt: BOOL };
         const arg = this.expr(node.arg, this.#child(node, at, "arg"), stage);
         switch (node.op) {
           case "NOT": return { sql: ["(NOT ", arg.sql, ")"], rt: arg.rt };
@@ -805,7 +801,10 @@ class Printer {
           const list = this.expr(first, below(at, "values", 0), stage, true).sql;
           return { sql: arg.rt.nullable ? ["(notEmpty(", list, ") AND (", arg.sql, " IN ", list, "))"] : ["(", arg.sql, " IN ", list, ")"], rt: nullable(BOOL, arg.rt.nullable) };
         }
-        if (node.values.length === 0) return { sql: "false", rt: BOOL };
+        // The empty list holds nothing: a conversion of false, never the bare literal. A bare false is a position as a key of GROUP BY
+        // or ORDER BY (`enable_positional_arguments`), and on 26.8 without the analyzer it is a column the server cannot find in a
+        // select list beside a WHERE that folds (error 47). The conversion is neither, and keeps the type (decision 0040).
+        if (node.values.length === 0) return { sql: "CAST(false AS Bool)", rt: BOOL };
         const float = arg.rt.kind === "float";
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
         const zeros = new Set(node.values.flatMap((v) => (v.kind === "lit" && /^-?0$/.test(String(v.value)) ? [String(v.value)] : [])));

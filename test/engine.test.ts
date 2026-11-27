@@ -406,6 +406,25 @@ test("S3, S11 [fixture]: nunique of a column that can be NULL counts its values 
   }
 });
 
+test("§10 lowering [fixture]: isNull() and notNull() of a column that cannot be NULL, as a conjunct of WHERE and again inside reductions in the same SELECT, are right under both analyzers (decision 0040)", () => {
+  // A Memory table of the generated shape: b is a DateTime64 that is never NULL, and c is 2 in two rows, x's and z's.
+  db.exec("CREATE TABLE market.lowering_null (s String, b DateTime64(3), c Int8) ENGINE = Memory");
+  db.exec("INSERT INTO market.lowering_null VALUES ('x', '2026-01-01 00:00:00', 2), ('y', '2026-01-01 00:00:01', 3), ('z', '2026-01-01 00:00:02', 2)");
+  const table = tableRef("market", "lowering_null", { s: t.String, b: t.DateTime64(3), c: t.Int8 });
+  const frame = table.filter((r) => [r.b.notNull(), r.c.eq(param("p"))]).bind({ p: 2 }).agg((r) => ({ k: r.s.nunique().where(r.b.notNull()), z: count().where(r.b.isNull()) }));
+  assert.doesNotMatch(frame.sql().sql, /IS NULL/);
+  for (const enable_analyzer of both) assert.deepEqual(db.run(frame, { enable_analyzer }), [{ k: "2", z: "0" }], `analyzer ${enable_analyzer}`);
+});
+
+test("S27 [fixture]: the empty isIn as an output beside a WHERE that folds, and beside one that keeps rows, under both analyzers (decision 0040)", () => {
+  // No row: the list is empty. qty over 2 keeps 5 and 3, and v is false in each.
+  const marked = trades.assign((r) => ({ v: r.qty.isIn([]) }));
+  for (const enable_analyzer of both) {
+    assert.deepEqual(db.run(marked.filter((r) => [r.qty.gt(0), r.qty.isIn([])]).select("qty", "v"), { enable_analyzer }), [], `analyzer ${enable_analyzer}`);
+    assert.deepEqual(db.run(marked.filter((r) => r.qty.gt(2)).select("qty", "v").sortBy("qty"), { enable_analyzer }), [{ qty: "3", v: "false" }, { qty: "5", v: "false" }], `analyzer ${enable_analyzer}`);
+  }
+});
+
 test("S2 [fixture]: NULLs sort last in both directions", () => {
   const venues = (dir: "asc" | "desc") => db.run(trades.select("venue").sortBy({ by: "venue", dir })).map((row) => row["venue"]);
   assert.deepEqual(venues("asc"), ["ARCA", "NYSE", null, null]);

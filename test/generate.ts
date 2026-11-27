@@ -580,20 +580,22 @@ export function tailSteps(seed: number, frame: Fr, options: Omit<Options, "accep
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const roll = next();
   const numbers = frame.cols.filter((c) => numericKind(c.rt));
-  if (!numbers.length || frame.cols.some((c) => (FRESH as readonly string[]).includes(c.name))) return [];
+  if (frame.cols.some((c) => (FRESH as readonly string[]).includes(c.name))) return [];
   const [a, b, c] = FRESH;
   // Where the chain's last verb is still in the stage that reads the table, a column named after one of the table's columns:
   // it reads the column itself and joins, or it does not and another expression does, and it opens a stage (decision 0039, point 9).
   const tick = (name: string): string => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
   // Few chains still have the table's stage open at their end (a table with a column named as an expression could be never
   // does, decision 0039, point 10), so where it is open this is the tail nine times in ten.
-  const bare = roll < 0.9 && lastInTableStage(frame) ? numbers.filter((col) => frame.sql().sql.includes(`_chdf_0.${tick(col.name)} AS ${tick(col.name)}`)) : [];
+  const bare = roll < 0.9 && lastInTableStage(frame) ? frame.cols.filter((col) => frame.sql().sql.includes(`_chdf_0.${tick(col.name)} AS ${tick(col.name)}`)) : [];
   if (bare.length) {
+    // Both read the column by comparing it with itself, which every scalar type has: the column named after it reads it, and joins,
+    // or is a literal, which reads nothing, and opens a stage.
     const x = { x: "col", name: pick(bare).name } as const;
-    if (next() < 0.5) return [{ verb: "assign", exprs: [[x.name, call("add", x, { v: 1 })], [a, call("add", x, { v: 2 })]] }];
-    return [{ verb: "assign", exprs: [[x.name, { x: "lit", value: 1, type: "UInt8" }], [a, call("add", x, { v: 2 })]] }];
+    const reads = call("eq", x, x);
+    return [{ verb: "assign", exprs: [[x.name, next() < 0.5 ? reads : { x: "lit", value: 1, type: "UInt8" }], [a, reads]] }];
   }
-  if (roll < 0.35) return [];
+  if (roll < 0.35 || !numbers.length) return [];
   const x = { x: "col", name: pick(numbers).name } as const;
   if (roll < 0.5) {
     let large: X = x;

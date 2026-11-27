@@ -156,12 +156,12 @@ function hider(c: Case): "itself" | "not" | undefined {
   if (last?.verb !== "assign" || last.exprs.length !== 2 || last.exprs[1]![0] !== "zz0") return undefined;
   const [[name, x]] = last.exprs as [readonly [string, X]];
   if (x.x === "lit") return "not";
-  return x.x === "call" && x.method === "add" && x.on.x === "col" && x.on.name === name ? "itself" : undefined;
+  return x.x === "call" && x.method === "eq" && x.on.x === "col" && x.on.name === name ? "itself" : undefined;
 }
 /** The same assign with a literal for the column named after an input column, which then reads nothing. */
 const readingNothing = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "lit", value: 1, type: "UInt8" }], ...step.exprs.slice(1)] } : step);
 /** The same assign with the column named after an input column reading that column itself. */
-const readingItself = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "call", method: "add", on: { x: "col", name: step.exprs[0]![0] }, args: [{ v: 1 }] }], ...step.exprs.slice(1)] } : step);
+const readingItself = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "call", method: "eq", on: { x: "col", name: step.exprs[0]![0] }, args: [{ x: "col", name: step.exprs[0]![0] }] }], ...step.exprs.slice(1)] } : step);
 /** Whether the last verb of a case is in the stage that reads the table. */
 function tableStage(c: Case): boolean {
   const frame = frameOf(c);
