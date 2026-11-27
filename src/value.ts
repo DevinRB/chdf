@@ -97,7 +97,8 @@ function instantTicks(value: unknown, rt: RType, what: string): bigint {
       suggestion: `Write ${JSON.stringify(`${value}Z`)} if it is UTC.`,
     });
   }
-  const utc = Date.UTC(+y!, +mo! - 1, +d!, +h!, +mi!, +s);
+  // `Date.UTC` reads a year from 0 to 99 as 1900 to 1999, so the date is set with the year in full (issue #140).
+  const utc = new Date(Date.UTC(2000, 0, 1, +h!, +mi!, +s)).setUTCFullYear(+y!, +mo! - 1, +d!);
   if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 19) !== `${y}-${mo}-${d}T${h}:${mi}:${s}`) {
     fail("E-TYPE", `${show(value)} is not a calendar date and time.`);
   }
