@@ -1160,6 +1160,8 @@ A flat list, to read before trusting a result.
 - The sum of a decimal wider than 38 digits can leave 76 digits and wrap, with no error (S13).
 - A float inside an array, a map or a tuple that is a key, under `distinct` or in `nunique`, is kept by its bits: two NaNs of other bits are two values there, and −0 is not 0. S5's rule reaches a float key and not inside one.
 - A caller that sends a list to the server itself, with no chdf in the path, gets the server's `IN`, which finds a NaN by its bits and tells 0 from −0 (S27).
+- The server rewrites a flat chain of three or more equalities on one column into `IN`, which tells 0 from −0, so `a = -0. OR a = 1 OR a = 2` misses a 0. chdf writes every `or` as two operands in parentheses, which the server does not rewrite, so a compiled query is not affected; SQL written by hand is (S27).
+- The server's pass on redundant comparisons (`optimize_redundant_comparisons`, on by default from 26.11) can lose the primary key of a `LowCardinality` column when one comparison on it implies another (`key = a AND key <= b`), and then reads every granule. It also does not see a comparison behind a presence flag, so a query that carries flags can read more than the same query written without them, and still be right (§10).
 - `checkCausal` and every law on a frame are relative to declarations. A wrong role gives a wrong certificate.
 - An opaque node switches off pruning, role propagation and causal checking for whatever flows through it.
 - A dynamic frame is checked at plan compile, not by TypeScript.
