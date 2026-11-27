@@ -5,6 +5,7 @@
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { ident, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
+import { given, strict, takes } from "./takes.ts";
 import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
@@ -165,24 +166,6 @@ export function natural(value: unknown, what: string, min = 0): number {
   return Number.isSafeInteger(value) && (value as number) >= min ? (value as number) : fail("E-TYPE", `${what} is a whole number of at least ${min}, not ${String(value)}.`);
 }
 
-/**
- * A member that takes at most `most` arguments: one more is refused, never dropped, as an option a member does not
- * know is (`given`). What `collate` was, before it refused by name, is what this keeps from happening again.
- */
-export function takes<A extends unknown[], R>(what: string, most: number, fn: (...args: A) => R): (...args: A) => R {
-  return (...args: A): R => (args.length > most ? fail("E-TYPE", `${what} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}, and was given ${args.length}.`) : fn(...args));
-}
-
-/** The options record a member takes, each key one it knows, or `E-TYPE`. Undefined is no options. */
-export function given(options: unknown, what: string, ...known: readonly string[]): Record<string, unknown> {
-  if (options === undefined) return {};
-  if (options === null || typeof options !== "object" || Array.isArray(options) || options instanceof Ex) return fail("E-TYPE", `${what} takes a record of options.`);
-  for (const key of Object.keys(options)) {
-    if (!known.includes(key)) fail("E-TYPE", `${what} takes no option ${JSON.stringify(key)}${known.length ? `: it takes ${known.join(", ")}` : ""}.`);
-  }
-  return options as Record<string, unknown>;
-}
-
 /** One thing, or a list of them. */
 export const list = (value: unknown): readonly unknown[] => (value === undefined ? [] : Array.isArray(value) ? value : [value]);
 
@@ -220,7 +203,7 @@ const ref = (by: unknown): Node => (typeof by === "string" ? freeze({ kind: "col
  * `collate` is specified and its names have no grammar yet (L8), so it refuses by name.
  */
 export function sortKey(key: unknown, resolve: (by: unknown) => Node = ref): SortKey {
-  const spec = key !== null && typeof key === "object" && !(key instanceof Ex) ? (key as { by?: unknown; dir?: unknown; nulls?: unknown; collate?: unknown }) : { by: key };
+  const spec: { by?: unknown; dir?: unknown; nulls?: unknown; collate?: unknown } = key !== null && typeof key === "object" && !(key instanceof Ex) ? given(key, "A sort key", "by", "dir", "nulls", "collate") : { by: key };
   if (spec.collate !== undefined) notYet("A sort key with collate");
   return freeze({ expr: resolve(spec.by), dir: choice(spec.dir ?? "asc", "A sort direction", ...DIRS), nulls: choice(spec.nulls ?? "last", "NULL placement", ...NULLS) });
 }
@@ -638,13 +621,11 @@ export class Ex {
    * The largest whole number not above the quotient. NULL on a zero divisor, and where the quotient leaves the type
    * (S14). The dividend's type, and an integer takes a divisor of its own type (decisions/0037).
    */
-  floordiv(other: unknown, ...more: unknown[]): Ex {
-    if (more.length) fail("E-TYPE", `floordiv takes one divisor, and was given ${1 + more.length} arguments.`);
+  floordiv(other: unknown): Ex {
     return this.#division("INT_DIV_OR_NULL", "floordiv", other);
   }
   /** What `floordiv` leaves: `a − b · floordiv(a, b)`, with the sign of the divisor. The dividend's type (S14). */
-  mod(other: unknown, ...more: unknown[]): Ex {
-    if (more.length) fail("E-TYPE", `mod takes one divisor, and was given ${1 + more.length} arguments.`);
+  mod(other: unknown): Ex {
     return this.#division("MOD_OR_NULL", "mod", other);
   }
   neg(): Ex { return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt)); }
@@ -752,14 +733,13 @@ export class Ex {
   }
 
   /** The keys of a map, in its order. */
-  keys(...more: unknown[]): Ex {
-    if (more.length) fail("E-TYPE", `keys takes no argument, and was given ${more.length}.`);
+  keys(): Ex {
     return this.#builtin("keys", "map", "a Map", arrayOf(nullable(this.rt.key ?? ANY, false)));
   }
 
   /** A time moved by a length: a fixed length, or a calendar length counted in the column's zone (S15). */
-  plus(length: unknown, ...more: unknown[]): Ex { return this.#moved("plus", length, more); }
-  minus(length: unknown, ...more: unknown[]): Ex { return this.#moved("minus", length, more); }
+  plus(length: unknown): Ex { return this.#moved("plus", length); }
+  minus(length: unknown): Ex { return this.#moved("minus", length); }
 
   // ---- reductions: offered on row expressions --------------------------------
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
@@ -789,10 +769,9 @@ export class Ex {
    * `x − prev` is, so the quotient rounds once. A decimal quotient would be a decimal (S13), so for a decimal each
    * side of the division is a `Float64` first.
    */
-  pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }, ...more: unknown[]): Ex {
-    if (more.length) fail("E-TYPE", `pctChange takes at most 2 arguments, and was given ${2 + more.length}.`);
+  pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
     if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange needs a number, not ${name(this.rt)}.`);
-    const prev = this.shift(n, given(options, "pctChange", "by", "orderBy"));
+    const prev = this.shift(n, options);
     const change = this.sub(prev);
     return this.rt.kind === "decimal" ? change.cast(t.Float64).div(prev.cast(t.Float64)) : change.div(prev);
   }
@@ -824,7 +803,7 @@ export class Ex {
   }
   ewm(options: { halflife?: unknown; orderBy?: unknown }): Ex {
     const half = options?.halflife as { rows?: unknown } | undefined;
-    const halflife = half !== null && typeof half === "object" && !Array.isArray(half) ? freeze({ rows: natural(half.rows, "A halflife in rows", 1) }) : fixedDuration(half);
+    const halflife = half !== null && typeof half === "object" && !Array.isArray(half) ? freeze({ rows: natural(given(half, "A halflife in rows", "rows")["rows"], "A halflife in rows", 1) }) : fixedDuration(half);
     return this.#stat("ewm", { halflife, ...ordered(options) });
   }
 
@@ -847,8 +826,7 @@ export class Ex {
    * A sliding window, over elapsed time on one column or over a count of rows. `minPeriods` is 0 unless given, and
    * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
    */
-  roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }, ...more: unknown[]): Ex {
-    if (more.length) fail("E-TYPE", `roll takes one record of options, and was given ${1 + more.length} arguments.`);
+  roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }): Ex {
     const all = given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
     const timed = all["window"] !== undefined;
     if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
@@ -992,8 +970,7 @@ export class Ex {
   }
 
   /** `plus` and `minus`. On a time, in a type fine enough to hold the length; on a `Date`, by whole days or calendar months. */
-  #moved(name: "plus" | "minus", length: unknown, more: readonly unknown[]): Ex {
-    if (more.length) fail("E-TYPE", `${name} takes one length, and was given ${1 + more.length} arguments.`);
+  #moved(name: "plus" | "minus", length: unknown): Ex {
     const by = duration(length);
     let rt = this.rt;
     if (rt.kind === "date") {
@@ -1068,6 +1045,8 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
     return value;
   };
   const made = list(Array.isArray(branches) ? branches : null).map((pair) => {
+    // A pair, and not a longer list whose rest would be dropped.
+    if (Array.isArray(pair) && pair.length > 2) fail("E-TYPE", `A branch of when is a [condition, value] pair, and was given ${pair.length} entries.`);
     const [condition, value] = list(pair);
     const test = row(condition, "A condition of when");
     if (!isBool(test.rt)) fail("E-TYPE", `A condition of when is a boolean, not ${name(test.rt)}.`);
@@ -1086,7 +1065,7 @@ export const law = freeze({
   unique: named("unique", "keys"),
   notNull: named("notNull", "columns"),
   /** At the granularity of time unless `"sequence"` is asked for, which is the stricter of the two (spec §8.2). */
-  causal: (options?: { granularity?: unknown }) => freeze({ law: freeze({ kind: "causal", granularity: choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES) }) }),
+  causal: takes("law.causal", "1 granularity", (options?: { granularity?: unknown }) => freeze({ law: freeze({ kind: "causal", granularity: choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES) }) })),
 });
 
 /** The number of rows, as a reduction (S3). */
@@ -1112,6 +1091,18 @@ function makeParam(required: boolean) {
 }
 
 /** A placeholder bound later with `frame.bind` (S25, S26). */
-export const param = Object.assign(makeParam(true), { optional: makeParam(false) });
+export const param = Object.assign(takes("param", 2, makeParam(true)), { optional: takes("param.optional", 2, makeParam(false)) });
 
+// What each method takes, as the contracts give it (`Shape`): `1` is one argument, `"2 by orderBy"` two, the last a
+// record of options with those keys. A member whose contract has a rest parameter is not here. The built-ins take
+// theirs where they are made (`str`, `bytes`, `dt`, `arr`).
+strict(Ex.prototype, {
+  eq: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, between: 2, inRange: 2, isIn: 1, isNull: 0, notNull: 0, fillNull: 1, cast: 1, as: 1,
+  and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, isNaN: 0, nanToNull: 0,
+  at: 1, keys: 0, plus: 1, minus: 1,
+  count: 0, nunique: "1 approx", sum: "1 minCount", sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
+  pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
+  wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,
+  roll: "1 window on closed rows orderBy by minPeriods support", cum: "1 by orderBy support", over: "1 by support",
+});
 Object.freeze(Ex.prototype);

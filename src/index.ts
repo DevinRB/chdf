@@ -2,7 +2,8 @@
 // `chdf/guide` (src/guide.ts, decision 0022), with the data it renders.
 //
 // The public types are the contracts (spec/contracts.ts), not whatever the
-// implementation happens to infer: every export here is typed by them. What the
+// implementation happens to infer: every export here is typed by them, and
+// held at run time to the arguments and options they give it (takes.ts). What the
 // contracts describe and this build lacks fails at run time with E-CAPABILITY
 // and says so by name.
 
@@ -14,21 +15,22 @@ import { ago as agoImpl, count as countImpl, law as lawImpl, literal, param as p
 import { tableRef as tableRefImpl } from "./frame.ts";
 import { loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
+import { takes } from "./takes.ts";
 import { t as tImpl } from "./types.ts";
 import { wireParams } from "./wire.ts";
 
 export const t = tImpl as unknown as C.TypeSpecs;
-export const tableRef = tableRefImpl as unknown as typeof C.tableRef;
-export const count = countImpl as unknown as typeof C.count;
+export const tableRef = takes("tableRef", 3, tableRefImpl) as unknown as typeof C.tableRef;
+export const count = takes("count", 0, countImpl) as unknown as typeof C.count;
 export const param = paramImpl as unknown as C.ParamBuilder;
-export const canonicalize = canonicalizeImpl as unknown as typeof C.canonicalize;
-export const planHash = planHashImpl as unknown as typeof C.planHash;
-export const loadPlan = loadPlanImpl as unknown as typeof C.loadPlan;
-export const catalog = catalogImpl as unknown as typeof C.catalog;
+export const canonicalize = takes("canonicalize", 1, canonicalizeImpl) as unknown as typeof C.canonicalize;
+export const planHash = takes("planHash", 1, planHashImpl) as unknown as typeof C.planHash;
+export const loadPlan = takes("loadPlan", "2 mode allowFunctions maxNodes maxDepth", loadPlanImpl) as unknown as typeof C.loadPlan;
+export const catalog = takes("catalog", "2 roles", catalogImpl) as unknown as typeof C.catalog;
 
-export const lit = literal as unknown as typeof C.lit;
-export const ago = agoImpl as unknown as typeof C.ago;
-export const when = whenImpl as unknown as typeof C.when;
+export const lit = takes("lit", 2, literal) as unknown as typeof C.lit;
+export const ago = takes("ago", 1, agoImpl) as unknown as typeof C.ago;
+export const when = takes("when", 2, whenImpl) as unknown as typeof C.when;
 export const law = lawImpl as unknown as typeof C.law;
 
 // Specified, not built yet. Each exists so that what type-checks also loads,
@@ -57,8 +59,8 @@ export const build: C.Builders = Object.freeze({
   frame: later<C.Builders["frame"]>("build.frame"),
   row: later<C.Builders["row"]>("build.row"),
   agg: later<C.Builders["agg"]>("build.agg"),
-  ident,
-  fnName,
+  ident: takes("build.ident", 1, ident),
+  fnName: takes("build.fnName", 1, fnName),
 });
 
 export { ChdfError, wireParams };
