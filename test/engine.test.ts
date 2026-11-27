@@ -10,6 +10,7 @@ import { corpus } from "./corpus.ts";
 import { setParams } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
 import { rng } from "./generate.ts";
+import { apart } from "../src/sql.ts";
 import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
@@ -157,6 +158,97 @@ test("§10 alias hygiene: an output name never captures an input column (O-3)", 
       assert.deepEqual(db.run(reduced, settings), [{ qty: "11", px: "22.727272727272727" }]);
     }
   }
+});
+
+/**
+ * Decision 0039: a verb joins the stage it follows, and inside a stage nothing is referred to by an output alias. Every input
+ * column is qualified by the stage's alias and a computed column is written again as its expression. That rests on one claim:
+ * a qualified column is never captured by an output alias of the same name, in any clause. Each fixture holds a plan whose
+ * outputs are named after input columns, compiled as it is (one stage) and with every verb in a stage of its own (`apart`,
+ * where nothing is referred to but by a qualified name), to the rows worked out by hand, under both values of
+ * `prefer_column_name_to_alias` and, where the server has both, both analyzers. The conformance matrix runs them on 26.8.
+ */
+function hygienic(what: string, frame: { sql(): { sql: string; params: readonly unknown[]; unbound: readonly { name: string; required: boolean }[] }; toIR(): { root: unknown } }, rows: Record<string, string | null>[], sent: Record<string, unknown> = {}): void {
+  const staged = frame.sql().sql;
+  const old = { sql: () => apart(() => frame.sql()) };
+  assert.equal(staged.split("SELECT ").length - 1, 1, `${what}: one stage\n${staged}`);
+  // A plan of one verb is one stage either way.
+  if ((frame.toIR().root as { source: { kind: string } }).source.kind !== "scan") assert.ok(old.sql().sql.split("SELECT ").length - 1 > 1, `${what}: the old staging has more`);
+  for (const prefer of both) {
+    for (const analyzer of both) {
+      const settings = { prefer_column_name_to_alias: prefer, enable_analyzer: analyzer };
+      const how = `${what}, prefer_column_name_to_alias ${prefer}, analyzer ${analyzer}`;
+      assert.deepEqual(db.run(frame, settings, sent), rows, `${how}\n${staged}`);
+      assert.deepEqual(db.run(old, settings, sent), rows, `${how}, staged apart`);
+    }
+  }
+}
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): the two fixtures of the spec, each followed by a filter and a sort on the names that shadow an input column", () => {
+  hygienic("filter(price > 15).assign({ price: price * 2 })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ price: r.price.mul(2) })).select("price").sortBy("price"), [{ price: "40" }, { price: "60" }, { price: "80" }]);
+  // wavg has no lowering yet (issue #26): the weighted mean is written out, sum(price * qty) / sum(qty), which is what it lowers to.
+  const reduced = trades.agg((r) => ({ qty: r.qty.sum(), px: r.price.mul(r.qty).sum().div(r.qty.sum()) }));
+  hygienic("agg({ qty: qty.sum(), px: wavg(price, qty) })", reduced, [{ qty: "11", px: "22.727272727272727" }]);
+  hygienic("the same, then HAVING and ORDER BY on qty and px", reduced.filter((r) => [r.qty.gt(10), r.px.gt(20)]).sortBy("qty", "px"), [{ qty: "11", px: "22.727272727272727" }]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): a sort by a column, then an assign that gives another column its name", () => {
+  // Sorted by qty (5, 1, 2, 3), then qty is the price: the order is still the input qty's.
+  hygienic("sortBy(qty).assign({ qty: price })", trades.select("symbol", "price", "qty").sortBy("qty").assign((r) => ({ qty: r.price })).select("symbol", "qty"), [
+    { symbol: "SPY", qty: "20" }, { symbol: "QQQ", qty: "30" }, { symbol: "QQQ", qty: "40" }, { symbol: "SPY", qty: "10" },
+  ]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): a group key and reductions named after input columns, then HAVING and ORDER BY on each", () => {
+  // The key `side` is the symbol, `price` the sum of qty and `qty` the largest price: SPY 6 and 20, QQQ 5 and 40.
+  const grouped = trades.select((r) => ({ side: r.symbol, qty: r.qty, price: r.price })).groupBy("side").agg((r) => ({ price: r.qty.sum(), qty: r.price.max() }));
+  const kept = grouped.filter((r) => [r.side.ne("XXX"), r.price.ge(5), r.qty.gt(15)]);
+  hygienic("sorted by the reduction named price", kept.sortBy({ by: "price", dir: "desc" }), [{ side: "SPY", price: "6", qty: "20" }, { side: "QQQ", price: "5", qty: "40" }]);
+  hygienic("sorted by the reduction named qty", kept.sortBy({ by: "qty", dir: "desc" }), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }]);
+  hygienic("sorted by the key named side", kept.sortBy("side"), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }]);
+  hygienic("HAVING on the reduction named qty alone", grouped.filter((r) => r.qty.lt(30)), [{ side: "SPY", price: "6", qty: "20" }]);
+  hygienic("HAVING on the key named side alone", grouped.filter((r) => r.side.eq("QQQ")), [{ side: "QQQ", price: "5", qty: "40" }]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): an assign that swaps two names, then a filter and a sort on both", () => {
+  // price is the input qty and qty the input price: (5, 10), (1, 20), (2, 30), (3, 40); price > 1 and qty < 40 keep two.
+  const swapped = trades.select("symbol", "price", "qty").assign((r) => ({ price: r.qty, qty: r.price })).filter((r) => [r.price.gt(1), r.qty.lt(40)]);
+  hygienic("sorted by price", swapped.sortBy("price"), [{ symbol: "QQQ", price: "2", qty: "30" }, { symbol: "SPY", price: "5", qty: "10" }]);
+  hygienic("sorted by qty, descending", swapped.sortBy({ by: "qty", dir: "desc" }), [{ symbol: "QQQ", price: "2", qty: "30" }, { symbol: "SPY", price: "5", qty: "10" }]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): distinct then a sort, and a sort, a limit and a projection that gives the sort key's column another column's name", () => {
+  hygienic("distinct().sortBy(side, symbol), side being the symbol and symbol the side", trades.select((r) => ({ side: r.symbol, symbol: r.side })).distinct().sortBy("side", "symbol"), [
+    { side: "QQQ", symbol: "BUY" }, { side: "SPY", symbol: "BUY" }, { side: "SPY", symbol: "SELL" },
+  ]);
+  // The two cheapest by price, 10 and 20, then qty is the price and price the qty.
+  hygienic("sortBy(price).limit(2).select({ qty: price, price: qty })", trades.sortBy("price").limit(2).select((r) => ({ qty: r.price, price: r.qty })), [{ qty: "10", price: "5" }, { qty: "20", price: "1" }]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after a grouping whose predicate holds an optional parameter left for later, its flag in HAVING at 0 and at 1", () => {
+  const frame = trades.groupBy("symbol").agg((r) => ({ qty: r.qty.sum() })).filter((r) => r.qty.ge(param.optional("least"))).sortBy("symbol");
+  assert.match(frame.sql().sql, / HAVING \(\{_chdf_set_least:UInt8\} = 0 OR \(ifNull\(sum\(_chdf_0\.`qty`\), 0\) >= \{least:UInt64\}\)\) ORDER BY /);
+  hygienic("the flag at 0", frame, [{ symbol: "QQQ", qty: "5" }, { symbol: "SPY", qty: "6" }]);
+  hygienic("the flag at 1, least 6", frame, [{ symbol: "SPY", qty: "6" }], setParams(frame, { least: 6 }));
+});
+
+test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn is not read as the position of an output, whatever enable_positional_arguments says", () => {
+  // The empty list lowers to the literal false, which the server reads as position 0 in a key when positional arguments are on (found by the
+  // differential run of decision 0039, where a column written again put it there). In a key it is written as a conversion of itself.
+  const marked = trades.select((r) => ({ symbol: r.symbol, qty: r.qty, none: r.qty.isIn([]) }));
+  const sorted = marked.sortBy("none", "qty").select("symbol", "none");
+  const grouped = marked.groupBy("none").agg(() => ({ n: count() }));
+  assert.match(sorted.sql().sql, / ORDER BY CAST\(false AS Bool\) ASC NULLS LAST, /);
+  assert.match(grouped.sql().sql, / GROUP BY CAST\(false AS Bool\)$/);
+  for (const enable_positional_arguments of both) {
+    for (const enable_analyzer of both) {
+      const settings = { enable_positional_arguments, enable_analyzer };
+      assert.deepEqual(db.run(sorted, settings), [{ symbol: "SPY", none: "false" }, { symbol: "QQQ", none: "false" }, { symbol: "QQQ", none: "false" }, { symbol: "SPY", none: "false" }]);
+      assert.deepEqual(db.run(grouped, settings), [{ none: "false", n: "4" }]);
+    }
+  }
+  // What it replaces: the bare literal in a key is a position.
+  assert.throws(() => db.query("SELECT symbol, false AS b FROM market.trades ORDER BY false SETTINGS enable_positional_arguments = 1"), /Code: 36\b.*Positional argument/s);
 });
 
 test("S2 [fixture]: NULLs sort last in both directions", () => {

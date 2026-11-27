@@ -23,6 +23,8 @@ import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference,
 import { engine, trades, wide } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
+import { mapFaults } from "./sourcemap.ts";
+import { REWRITE_MOST } from "../src/sql.ts";
 
 const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
 const db = engine();
@@ -128,6 +130,21 @@ const NOT_COMPILED: readonly string[] = [
   "MapAccessors.keys", "ArrayAccessors.arr.len", "ArrayAccessors.arr.at", "ArrayAccessors.arr.contains", "ArrayAccessors.arr.map", "ArrayAccessors.arr.filter",
 ];
 
+/** Expression nodes of a generated expression. */
+const nodesOf = (x: X): number => (x.x === "call" ? 1 + nodesOf(x.on) + x.args.reduce((n, arg) => n + ("x" in arg ? nodesOf(arg) : 1), 0) : x.x === "is" ? 1 + nodesOf(x.on) : 1);
+/** Every column an expression names. */
+const namesOf = (x: X): string[] => (x.x === "col" ? [x.name] : x.x === "is" ? namesOf(x.on) : x.x === "call" ? [...namesOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? namesOf(arg) : []))] : []);
+/** Whether a case assigns a column larger than the bound on what a stage writes again, and a later verb filters, sorts or groups on it. */
+function usesLarge(c: Case): boolean {
+  const large = new Set<string>();
+  for (const step of c.steps) {
+    const used = step.verb === "filter" ? step.predicates.flatMap(namesOf) : step.verb === "sortBy" ? step.keys.flatMap((key) => (typeof key.by === "string" ? [key.by] : namesOf(key.by))) : step.verb === "agg" ? [...(step.keys ?? []), ...step.measures.flatMap(([, x]) => namesOf(x))] : [];
+    if (used.some((name) => large.has(name))) return true;
+    if (step.verb === "assign" || step.verb === "selectAs") for (const [name, x] of step.exprs) if (nodesOf(x) > REWRITE_MOST) large.add(name);
+  }
+  return false;
+}
+
 test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
   const types = new Set(cases.flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
   const called = [...reached].map((entry) => entry.split(":"));
@@ -176,6 +193,27 @@ test("the generator reaches every built verb, expression, reduction, constructor
       assert.ok(!sql.slice(at, to).includes("_chdf_set_"), `a presence flag under a not: ${sql}`);
     }
   }
+  // Staging (decision 0039): the chains that now share a stage are drawn, and so is a column past the bound on what a stage writes again.
+  const verbsOf = (c: Case) => c.steps.filter((step) => step.verb !== "bind").map((step) => step.verb);
+  const pairs = (first: RegExp, then: RegExp) => cases.filter((c) => verbsOf(c).some((verb, i, all) => i > 0 && first.test(all[i - 1]!) && then.test(verb))).length;
+  const projection = /^(assign|select|selectAs|drop|rename)$/;
+  const oneStage = (sql: string, from: string, to: string) => new RegExp(` ${from} (?:(?!\\) AS _chdf_\\d+ ).)* ${to} `, "s").test(sql);
+  const drawn = {
+    "a filter after a grouping, in HAVING": sent.filter((sql) => / HAVING /.test(sql)).length,
+    "a sort after a grouping, in its stage": sent.filter((sql) => oneStage(sql, "GROUP BY", "ORDER BY")).length,
+    "a projection after a projection": pairs(projection, /^(assign|selectAs)$/),
+    "an aggregate after a projection": pairs(projection, /^agg$/),
+    "a sort after distinct, in its stage": sent.filter((sql) => oneStage(sql, "FROM", "ORDER BY") && /^SELECT DISTINCT /.test(sql)).length,
+    "a projection after a limit": pairs(/^limit$/, projection),
+    "a computed column written again in a later verb's clause": cases.filter((c) => {
+      const seen = { rewritten: 0 };
+      mapFaults(frameOf(c).sql(), frameOf(c).toIR(), seen);
+      return seen.rewritten > 0;
+    }).length,
+    [`a column of more than ${REWRITE_MOST} expression nodes that a later verb uses`]: cases.filter(usesLarge).length,
+  };
+  for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 50, `${n} generated cases hold ${what}: ${JSON.stringify(drawn)}`);
+  if (process.env["CHDF_REFERENCE_REPORT"]) console.log(JSON.stringify(drawn));
   // And the edges are in the data: NULL, NaN, both zeros, the infinities, the ends of the integers, the empty string and the empty table.
   const cells = cases.flatMap((c) => c.rows.flat());
   for (const edge of [null, NaN, -0, Infinity, -Infinity, "", 127n, -128n, 18446744073709551615n, -(2n ** 255n)]) assert.ok(cells.some((cell) => Object.is(cell, edge)), `no cell is ${show(edge)}`);
@@ -589,6 +627,22 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
   assert.equal(skeleton("(_chdf_0.`a` IN reinterpret(unhex({p:String}), 'Array(Float32)'))"), "(_chdf_0.N IN reinterpret(unhex(P), T))");
   assert.match(skeleton("SELECT _chdf_0.`a``b` FROM `d`.`t` AS _chdf_0 WHERE _chdf_0.x = 1; DROP TABLE t"), /;/);
   assert.equal(skeleton("SELECT _chdf_0.`x\\`; DROP` AS `{p:String}` FROM `d`.`t` AS _chdf_0 WHERE (_chdf_0.`a` = {p:Enum8('a}' = 1)}) AND reinterpret(unhex({q:String}), 'Float64')"), "SELECT _chdf_0.N AS N FROM N.N AS _chdf_0 WHERE (_chdf_0.N = P) AND reinterpret(unhex(P), T)");
+});
+
+test("§10 source map [property]: on generated plans, ordinary and over hostile names and values, every character of the SQL is in an entry, entries nest, every path resolves to the node that asked for its text, and verb is that node's position on the chain", () => {
+  let entries = 0;
+  let plans = 0;
+  const hostile = Array.from({ length: Math.max(60, Math.floor(CASES / 4)) }, (_, i) => sample(i + 1, { names: hostileNames, strings: hostileValues }, "hostile"));
+  for (const [i, c] of [...cases, ...hostile].entries()) {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    const faults = mapFaults(compiled, frame.toIR());
+    if (faults.length) assert.fail(`case ${i + 1}: ${faults.join("\n")}\n${compiled.sql}\n${show(c)}`);
+    entries += compiled.map.length;
+    plans++;
+  }
+  assert.equal(plans, CASES + hostile.length);
+  assert.ok(entries > plans * 10, `${entries} entries over ${plans} plans`);
 });
 
 /**

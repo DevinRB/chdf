@@ -442,6 +442,21 @@ class Drawing {
     }
   }
 
+  /** A numeric column added to itself four times over: 31 expression nodes, or undefined where the builders refuse it. Drawn from the side stream alone. */
+  large(): X | undefined {
+    const numbers = this.frame.cols.filter((c) => numericKind(c.rt));
+    if (!numbers.length) return undefined;
+    let x: X = { x: "col", name: numbers[Math.floor(this.side() * numbers.length)]!.name };
+    for (let i = 0; i < 4; i++) x = call("add", x, x);
+    try {
+      this.ex(x);
+      return x;
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      return undefined;
+    }
+  }
+
   /** A reduction: a kernel over a column or a number, perhaps restricted by `where`, perhaps combined with another. */
   measure(depth: number): X {
     let x: X;
@@ -478,7 +493,16 @@ class Drawing {
       if (this.options.params !== false && this.side() < 1 / 3) predicates.push(this.everyOperandOptional());
       steps = [{ verb: "filter", predicates }];
     }
-    else if (roll < 0.33) steps = [{ verb: "assign", exprs: this.named(() => (this.chance(0.7) ? this.number(2) : this.predicate(1)), true) }];
+    else if (roll < 0.33) {
+      const exprs = this.named(() => (this.chance(0.7) ? this.number(2) : this.predicate(1)), true);
+      // One assign in two also makes a column past the bound on what a stage writes again (src/sql.ts, REWRITE_MOST), so
+      // that a verb which uses it opens a stage. Drawn from the side stream alone.
+      if (this.side() < 1 / 2) {
+        const large = this.large();
+        if (large) exprs.push([this.name(), large]);
+      }
+      steps = [{ verb: "assign", exprs: [...new Map(exprs)] }];
+    }
     else if (roll < 0.4) steps = [{ verb: "selectAs", exprs: this.named(() => (this.chance(0.5) ? this.col() : this.chance(0.7) ? this.number(2) : this.predicate(1)), false) }];
     else if (roll < 0.46) steps = [{ verb: "select", names: [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 3) }, () => this.pick(names)))] }];
     else if (roll < 0.5 && cols.length > 1) steps = [{ verb: "drop", names: [this.pick(names)] }];
