@@ -45,6 +45,7 @@ avgOrNull
 notEmpty
 toDecimal128
 toDecimal256
+toDateTime
 toFloat32
 toFloat64
 toInt128
