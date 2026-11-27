@@ -36,7 +36,7 @@ const under = (heading: string): string[] => {
  * Issue #114 added functions.json and the section that renders it, and
  * re-measured (decisions/0037).
  */
-const MEASURED = { chars: 19_186, gzip: 7_250, entry: 9_490, besideCore: 9_151 };
+const MEASURED = { chars: 19_342, gzip: 7_269, entry: 9_541, besideCore: 9_194 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() names every verb of verbs.json, with its schema, order and role effect", () => {
