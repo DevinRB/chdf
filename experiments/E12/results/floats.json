@@ -1,0 +1,17 @@
+{
+ "ranAt": "2026-11-27T02:00:43Z",
+ "servers": {
+  "play": {
+   "precise_float_parsing": "true",
+   "sent": 600,
+   "arrivedAsAnotherValue": 0,
+   "examples": []
+  },
+  "cloud": {
+   "precise_float_parsing": "false",
+   "sent": 600,
+   "arrivedAsAnotherValue": 0,
+   "examples": []
+  }
+ }
+}

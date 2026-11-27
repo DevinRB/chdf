@@ -1,0 +1,2596 @@
+{
+ "ranAt": "2026-11-27T02:00:36Z",
+ "probes": [
+  {
+   "id": "nan-compare",
+   "issue": 110,
+   "row": "nan-compare",
+   "title": "NaN under every comparison, a literal list, a bound list and a bound value",
+   "sql": "SELECT a = a AS eq, a != a AS ne, a < a AS lt, a <= a AS le, a > a AS gt, a >= a AS ge, a < 1 AS lt_one, a > 1 AS gt_one, (a IN (nan)) AS in_literal, (a IN {l:Array(Float64)}) AS in_bound, (a NOT IN (nan)) AS not_in, (a BETWEEN 0 AND 1) AS between, a = {v:Float64} AS eq_bound, has([nan], a) AS has FROM values('a Float64', (nan))",
+   "params": {
+    "l": "[nan]",
+    "v": "nan"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "eq": "0",
+       "ne": "1",
+       "lt": "0",
+       "le": "0",
+       "gt": "0",
+       "ge": "0",
+       "lt_one": "0",
+       "gt_one": "0",
+       "in_literal": "1",
+       "in_bound": "1",
+       "not_in": "0",
+       "between": "0",
+       "eq_bound": "0",
+       "has": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "eq": "0",
+       "ne": "1",
+       "lt": "0",
+       "le": "0",
+       "gt": "0",
+       "ge": "0",
+       "lt_one": "0",
+       "gt_one": "0",
+       "in_literal": "1",
+       "in_bound": "1",
+       "not_in": "0",
+       "between": "0",
+       "eq_bound": "0",
+       "has": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-order-asc-last",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "ORDER BY a ASC NULLS LAST over 1, NaN, NULL, -inf, inf, 0",
+   "sql": "SELECT arrayStringConcat(groupArray(ifNull(toString(a), 'NULL')), ' ') AS sorted FROM (SELECT a FROM values('a Nullable(Float64)', (1), (nan), (NULL), (-inf), (inf), (0)) ORDER BY a ASC NULLS LAST)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "sorted": "-inf 0 1 inf nan NULL"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "sorted": "-inf 0 1 inf nan NULL"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-order-desc-last",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "ORDER BY a DESC NULLS LAST over 1, NaN, NULL, -inf, inf, 0",
+   "sql": "SELECT arrayStringConcat(groupArray(ifNull(toString(a), 'NULL')), ' ') AS sorted FROM (SELECT a FROM values('a Nullable(Float64)', (1), (nan), (NULL), (-inf), (inf), (0)) ORDER BY a DESC NULLS LAST)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "sorted": "inf 1 0 -inf nan NULL"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "sorted": "inf 1 0 -inf nan NULL"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-order-asc-first",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "ORDER BY a ASC NULLS FIRST over 1, NaN, NULL, -inf, inf, 0",
+   "sql": "SELECT arrayStringConcat(groupArray(ifNull(toString(a), 'NULL')), ' ') AS sorted FROM (SELECT a FROM values('a Nullable(Float64)', (1), (nan), (NULL), (-inf), (inf), (0)) ORDER BY a ASC NULLS FIRST)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "sorted": "NULL nan -inf 0 1 inf"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "sorted": "NULL nan -inf 0 1 inf"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-order-desc-first",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "ORDER BY a DESC NULLS FIRST over 1, NaN, NULL, -inf, inf, 0",
+   "sql": "SELECT arrayStringConcat(groupArray(ifNull(toString(a), 'NULL')), ' ') AS sorted FROM (SELECT a FROM values('a Nullable(Float64)', (1), (nan), (NULL), (-inf), (inf), (0)) ORDER BY a DESC NULLS FIRST)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "sorted": "NULL nan inf 1 0 -inf"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "sorted": "NULL nan inf 1 0 -inf"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-reduce-first",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "The reductions over (nan), (1), (3)",
+   "sql": "SELECT toString(minOrNull(a)) AS min, toString(maxOrNull(a)) AS max, toString(quantileExactInclusiveOrNull(0.5)(a)) AS median, toString(avgOrNull(a)) AS mean, toString(ifNull(sum(a), 0)) AS sum, count(a) AS count, uniqExact(a) AS nunique FROM values('a Float64', (nan), (1), (3))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "min": "1",
+       "max": "3",
+       "median": "2",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "3",
+       "nunique": "3"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "min": "1",
+       "max": "3",
+       "median": "2",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "3",
+       "nunique": "3"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-reduce-middle",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "The reductions over (1), (nan), (3)",
+   "sql": "SELECT toString(minOrNull(a)) AS min, toString(maxOrNull(a)) AS max, toString(quantileExactInclusiveOrNull(0.5)(a)) AS median, toString(avgOrNull(a)) AS mean, toString(ifNull(sum(a), 0)) AS sum, count(a) AS count, uniqExact(a) AS nunique FROM values('a Float64', (1), (nan), (3))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "min": "1",
+       "max": "3",
+       "median": "2",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "3",
+       "nunique": "3"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "min": "1",
+       "max": "3",
+       "median": "2",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "3",
+       "nunique": "3"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-reduce-last",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "The reductions over (1), (3), (nan)",
+   "sql": "SELECT toString(minOrNull(a)) AS min, toString(maxOrNull(a)) AS max, toString(quantileExactInclusiveOrNull(0.5)(a)) AS median, toString(avgOrNull(a)) AS mean, toString(ifNull(sum(a), 0)) AS sum, count(a) AS count, uniqExact(a) AS nunique FROM values('a Float64', (1), (3), (nan))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "min": "1",
+       "max": "3",
+       "median": "2",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "3",
+       "nunique": "3"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "min": "1",
+       "max": "3",
+       "median": "2",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "3",
+       "nunique": "3"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "nan-reduce-only",
+   "issue": 110,
+   "row": "nan-order",
+   "title": "The reductions over (nan), (nan)",
+   "sql": "SELECT toString(minOrNull(a)) AS min, toString(maxOrNull(a)) AS max, toString(quantileExactInclusiveOrNull(0.5)(a)) AS median, toString(avgOrNull(a)) AS mean, toString(ifNull(sum(a), 0)) AS sum, count(a) AS count, uniqExact(a) AS nunique FROM values('a Float64', (nan), (nan))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "min": "nan",
+       "max": "nan",
+       "median": "nan",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "2",
+       "nunique": "1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "min": "nan",
+       "max": "nan",
+       "median": "nan",
+       "mean": "nan",
+       "sum": "nan",
+       "count": "2",
+       "nunique": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "zero-in",
+   "issue": 110,
+   "row": "zero-in",
+   "title": "0 against -0: eq, a literal list, a bound list, has, and a list that holds both zeros",
+   "sql": "SELECT a = -0. AS eq, (a IN (-0.)) AS in_literal, (a IN {l:Array(Float64)}) AS in_bound, has([-0.], a) AS has, (a IN (0, -0.)) AS in_both_zeros FROM values('a Float64', (0))",
+   "params": {
+    "l": "[-0]"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "eq": "1",
+       "in_literal": "0",
+       "in_bound": "0",
+       "has": "1",
+       "in_both_zeros": "1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "eq": "1",
+       "in_literal": "0",
+       "in_bound": "0",
+       "has": "1",
+       "in_both_zeros": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "zero-or-chain",
+   "issue": 110,
+   "row": "zero-in",
+   "title": "The same equality alone, in a chain of two, and in a chain of three (which the server rewrites to IN)",
+   "sql": "SELECT a = -0. AS alone, (a = -0. OR a = 1) AS chain_of_two, (a = -0. OR a = 1 OR a = 2) AS chain_of_three FROM values('a Float64', (0))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "alone": "1",
+       "chain_of_two": "1",
+       "chain_of_three": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "alone": "1",
+       "chain_of_two": "1",
+       "chain_of_three": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "zero-or-chain-no-rewrite",
+   "issue": 110,
+   "row": "zero-in",
+   "title": "The chain of three with the rewrite turned off",
+   "sql": "SELECT (a = -0. OR a = 1 OR a = 2) AS chain_of_three FROM values('a Float64', (0)) SETTINGS optimize_min_equality_disjunction_chain_length = 100",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "cloud": {
+     "rows": [
+      {
+       "chain_of_three": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "zero-in-list-closed",
+   "issue": 110,
+   "row": "zero-in",
+   "title": "A list written with both zeros and no NaN, against 0, -0, NaN and 5",
+   "sql": "SELECT arrayStringConcat(groupArray(concat(toString(a), '=', toString(a IN (0, -0., 5)))), ' ') AS member FROM values('a Float64', (0), (-0.), (nan), (5))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "member": "0=1 -0=1 nan=0 5=1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "member": "0=1 -0=1 nan=0 5=1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "float-identity-bits",
+   "issue": 110,
+   "row": "float-identity",
+   "title": "The bits of NaN as written, as 0/0, as inf - inf and as log(-1)",
+   "sql": "SELECT hex(reinterpretAsUInt64(nan)) AS written, hex(reinterpretAsUInt64(materialize(0.) / materialize(0.))) AS zero_over_zero, hex(reinterpretAsUInt64(materialize(inf) - materialize(inf))) AS inf_minus_inf, hex(reinterpretAsUInt64(log(materialize(-1.)))) AS log_minus_one",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "written": "7FF8000000000000",
+       "zero_over_zero": "7FF8000000000000",
+       "inf_minus_inf": "7FF8000000000000",
+       "log_minus_one": "FFF8000000000000"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "written": "7FF8000000000000",
+       "zero_over_zero": "FFF8000000000000",
+       "inf_minus_inf": "FFF8000000000000",
+       "log_minus_one": "FFF8000000000000"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "float-identity-group",
+   "issue": 110,
+   "row": "float-identity",
+   "title": "GROUP BY over NaN as written, NaN as log(-1), 0, -0 and 1",
+   "sql": "SELECT arrayStringConcat(arraySort(groupArray(concat(toString(a), ':', toString(n)))), ' ') AS groups FROM (SELECT a, count() AS n FROM (SELECT arrayJoin([nan, log(x), 0., -0., 1.]) AS a FROM (SELECT materialize(-1.) AS x)) GROUP BY a)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "groups": "-0:1 0:1 1:1 nan:1 nan:1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "groups": "-0:1 0:1 1:1 nan:1 nan:1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "float-identity-distinct",
+   "issue": 110,
+   "row": "float-identity",
+   "title": "uniqExact and DISTINCT over the same five values",
+   "sql": "SELECT uniqExact(a) AS nunique, (SELECT count() FROM (SELECT DISTINCT a FROM (SELECT arrayJoin([nan, log(x), 0., -0., 1.]) AS a FROM (SELECT materialize(-1.) AS x)))) AS distinct_rows FROM (SELECT arrayJoin([nan, log(x), 0., -0., 1.]) AS a FROM (SELECT materialize(-1.) AS x))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "nunique": "5",
+       "distinct_rows": "5"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "nunique": "5",
+       "distinct_rows": "5"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "float-identity-payload",
+   "issue": 110,
+   "row": "float-identity",
+   "title": "Three NaNs that differ in one bit, as group keys",
+   "sql": "SELECT count() AS groups FROM (SELECT a FROM (SELECT reinterpretAsFloat64(reinterpretAsUInt64(nan) + number) AS a FROM numbers(3)) GROUP BY a)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "groups": "3"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "groups": "3"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "float-key-canonical",
+   "issue": 110,
+   "row": "float-identity",
+   "title": "The same five values under a canonical key: if(isNaN(a), nan, a + 0)",
+   "sql": "SELECT arrayStringConcat(arraySort(groupArray(concat(toString(k), ':', toString(n)))), ' ') AS groups, any(toTypeName(k)) AS type, (SELECT uniqExact(if(isNaN(a), nan, a + 0)) FROM (SELECT arrayJoin([nan, log(x), 0., -0., 1.]) AS a FROM (SELECT materialize(-1.) AS x))) AS nunique FROM (SELECT if(isNaN(a), nan, a + 0) AS k, count() AS n FROM (SELECT arrayJoin([nan, log(x), 0., -0., 1.]) AS a FROM (SELECT materialize(-1.) AS x)) GROUP BY k)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "groups": "0:2 1:1 nan:2",
+       "type": "Float64",
+       "nunique": "3"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "groups": "0:2 1:1 nan:2",
+       "type": "Float64",
+       "nunique": "3"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "float-key-canonical-nullable",
+   "issue": 110,
+   "row": "float-identity",
+   "title": "The canonical key on a Nullable(Float64) and on a Float32",
+   "sql": "SELECT (SELECT arrayStringConcat(arraySort(groupArray(concat(ifNull(toString(k), 'NULL'), ':', toString(n)))), ' ') FROM (SELECT if(isNaN(a), nan, a + 0) AS k, count() AS n FROM values('a Nullable(Float64)', (nan), (NULL), (0), (-0.), (NULL)) GROUP BY k)) AS nullable_groups, (SELECT arrayStringConcat(arraySort(groupArray(concat(toString(k), ':', toString(n)))), ' ') FROM (SELECT if(isNaN(a), toFloat32(nan), toFloat32(a + 0)) AS k, count() AS n FROM values('a Float32', (nan), (0), (-0.), (1.5)) GROUP BY k)) AS float32_groups, toTypeName(if(isNaN(toFloat32(1)), toFloat32(nan), toFloat32(toFloat32(1) + 0))) AS float32_type",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "nullable_groups": "0:2 NULL:2 nan:1",
+       "float32_groups": "0:2 1.5:1 nan:1",
+       "float32_type": "Float32"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "nullable_groups": "0:2 NULL:2 nan:1",
+       "float32_groups": "0:2 1.5:1 nan:1",
+       "float32_type": "Float32"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "signed-zero-minus-first",
+   "issue": 110,
+   "row": "signed-zero",
+   "title": "The reductions over (-0.), (0)",
+   "sql": "SELECT toString(minOrNull(a)) AS min, toString(maxOrNull(a)) AS max, toString(ifNull(sum(a), 0)) AS sum, toString(avgOrNull(a)) AS mean, toString(quantileExactInclusiveOrNull(0.5)(a)) AS median FROM values('a Float64', (-0.), (0))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "min": "-0",
+       "max": "-0",
+       "sum": "0",
+       "mean": "0",
+       "median": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "min": "-0",
+       "max": "-0",
+       "sum": "0",
+       "mean": "0",
+       "median": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "signed-zero-plus-first",
+   "issue": 110,
+   "row": "signed-zero",
+   "title": "The reductions over (0), (-0.)",
+   "sql": "SELECT toString(minOrNull(a)) AS min, toString(maxOrNull(a)) AS max, toString(ifNull(sum(a), 0)) AS sum, toString(avgOrNull(a)) AS mean, toString(quantileExactInclusiveOrNull(0.5)(a)) AS median FROM values('a Float64', (0), (-0.))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "min": "0",
+       "max": "0",
+       "sum": "0",
+       "mean": "0",
+       "median": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "min": "0",
+       "max": "0",
+       "sum": "0",
+       "mean": "0",
+       "median": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "signed-zero-minus-only",
+   "issue": 110,
+   "row": "signed-zero",
+   "title": "The reductions over (-0.)",
+   "sql": "SELECT toString(minOrNull(a)) AS min, toString(maxOrNull(a)) AS max, toString(ifNull(sum(a), 0)) AS sum, toString(avgOrNull(a)) AS mean, toString(quantileExactInclusiveOrNull(0.5)(a)) AS median FROM values('a Float64', (-0.))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "min": "-0",
+       "max": "-0",
+       "sum": "0",
+       "mean": "0",
+       "median": "-0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "min": "-0",
+       "max": "-0",
+       "sum": "0",
+       "mean": "0",
+       "median": "-0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "signed-zero-sources",
+   "issue": 110,
+   "row": "signed-zero",
+   "title": "Where a -0 comes from: rounding, ceiling, a product, a negation",
+   "sql": "SELECT toString(round(materialize(-0.4))) AS round, toString(ceil(materialize(-0.4))) AS ceil, toString(materialize(-1.) * 0) AS product, toString(negate(materialize(0.))) AS negation",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "round": "-0",
+       "ceil": "-0",
+       "product": "-0",
+       "negation": "-0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "round": "-0",
+       "ceil": "-0",
+       "product": "-0",
+       "negation": "-0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "enum-order",
+   "issue": 110,
+   "row": "enum-order",
+   "title": "An Enum declared 'b' = 1, 'a' = 2, 'c' = -1: sorted, min, max, and the type as the server writes it",
+   "sql": "SELECT arrayStringConcat(groupArray(toString(a)), ' ') AS sorted, toString(min(a)) AS min, toString(max(a)) AS max, toTypeName(min(a)) AS type FROM (SELECT a FROM values('a Enum8(\\'b\\' = 1, \\'a\\' = 2, \\'c\\' = -1)', ('a'), ('b'), ('c')) ORDER BY a ASC NULLS LAST)",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "sorted": "c b a",
+       "min": "c",
+       "max": "a",
+       "type": "Enum8('c' = -1, 'b' = 1, 'a' = 2)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "sorted": "c b a",
+       "min": "c",
+       "max": "a",
+       "type": "Enum8('c' = -1, 'b' = 1, 'a' = 2)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "enum-compare",
+   "issue": 110,
+   "row": "enum-order",
+   "title": "The same Enum compared with another Enum and with a label",
+   "sql": "SELECT a < b AS a_lt_b, a = 'a' AS eq_label, a < 'b' AS lt_label FROM values('a Enum8(\\'b\\' = 1, \\'a\\' = 2, \\'c\\' = -1), b Enum8(\\'b\\' = 1, \\'a\\' = 2, \\'c\\' = -1)', ('a', 'b'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "a_lt_b": "0",
+       "eq_label": "1",
+       "lt_label": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "a_lt_b": "0",
+       "eq_label": "1",
+       "lt_label": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "uuid-order",
+   "issue": 110,
+   "row": "opaque-order",
+   "title": "Six UUIDs sorted; whether one with the larger first half is less; min and max",
+   "sql": "SELECT (SELECT arrayStringConcat(groupArray(toString(a)), ' ') FROM (SELECT a FROM values('a UUID', ('00000000-0000-0002-0000-000000000001'), ('00000000-0000-0001-0000-000000000002'), ('00000002-0000-0000-0000-000000000000'), ('00000001-0000-0000-0001-000000000000'), ('00000000-0000-0000-0000-000000000000'), ('61f0c404-5cb3-11e7-907b-a6006ad3dba0')) ORDER BY a ASC NULLS LAST)) AS sorted, toUUID('00000000-0000-0002-0000-000000000001') < toUUID('00000000-0000-0001-0000-000000000002') AS larger_first_half_is_less",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "sorted": "00000000-0000-0000-0000-000000000000 00000002-0000-0000-0000-000000000000 00000000-0000-0002-0000-000000000001 00000000-0000-0001-0000-000000000002 00000001-0000-0000-0001-000000000000 61f0c404-5cb3-11e7-907b-a6006ad3dba0",
+       "larger_first_half_is_less": "1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "sorted": "00000000-0000-0000-0000-000000000000 00000002-0000-0000-0000-000000000000 00000000-0000-0002-0000-000000000001 00000000-0000-0001-0000-000000000002 00000001-0000-0000-0001-000000000000 61f0c404-5cb3-11e7-907b-a6006ad3dba0",
+       "larger_first_half_is_less": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "ip-order",
+   "issue": 110,
+   "row": "opaque-order",
+   "title": "IPv4 and IPv6 addresses sorted",
+   "sql": "SELECT (SELECT arrayStringConcat(groupArray(toString(a)), ' ') FROM (SELECT a FROM values('a IPv4', ('10.0.0.2'), ('9.255.255.255'), ('192.168.0.1'), ('2.0.0.10')) ORDER BY a ASC NULLS LAST)) AS ipv4, (SELECT arrayStringConcat(groupArray(toString(a)), ' ') FROM (SELECT a FROM values('a IPv6', ('::2'), ('1::'), ('::ffff:10.0.0.1'), ('2001:db8::1'), ('::1:0:0:0:1')) ORDER BY a ASC NULLS LAST)) AS ipv6",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "ipv4": "2.0.0.10 9.255.255.255 10.0.0.2 192.168.0.1",
+       "ipv6": "::2 ::ffff:10.0.0.1 ::1:0:0:0:1 1:: 2001:db8::1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "ipv4": "2.0.0.10 9.255.255.255 10.0.0.2 192.168.0.1",
+       "ipv6": "::2 ::ffff:10.0.0.1 ::1:0:0:0:1 1:: 2001:db8::1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "decimal-vs-float",
+   "issue": 110,
+   "row": "decimal-vs-float",
+   "title": "Decimal(9, 2) against Float64: 0.10 and 0.1, 1.50 and 1.5, 0.30 and 0.1 + 0.2",
+   "sql": "SELECT arrayStringConcat(groupArray(concat(toString(a), if(a = b, ' = ', if(a < b, ' < ', ' > ')), toString(b))), '; ') AS compared FROM values('a Decimal(9, 2), b Float64', ('0.10', 0.1), ('1.50', 1.5), ('0.30', 0.30000000000000004))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "compared": "0.1 = 0.1; 1.5 = 1.5; 0.3 < 0.30000000000000004"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "compared": "0.1 = 0.1; 1.5 = 1.5; 0.3 < 0.30000000000000004"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "decimal-vs-float-scale",
+   "issue": 110,
+   "row": "decimal-vs-float",
+   "title": "The same number 0.1 at scale 30 against the float 0.1, and its neighbours",
+   "sql": "SELECT arrayStringConcat(groupArray(concat(toString(a), if(a = b, ' =', if(a < b, ' <', ' >')))), '; ') AS against_float_one_tenth FROM values('a Decimal(38, 30), b Float64', ('0.100000000000000000000000000000', 0.1), ('0.100000000000000005551115123125', 0.1), ('0.100000000000000010000000000000', 0.1), ('0.100000000000000020000000000000', 0.1))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "against_float_one_tenth": "0.1 <; 0.100000000000000005551115123125 =; 0.10000000000000001 =; 0.10000000000000002 >"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "against_float_one_tenth": "0.1 <; 0.100000000000000005551115123125 =; 0.10000000000000001 =; 0.10000000000000002 >"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "decimal-vs-float-wide",
+   "issue": 110,
+   "row": "decimal-vs-float",
+   "title": "2^53 + 1 as a Decimal and as an Int64, against the float 2^53",
+   "sql": "SELECT d = f AS decimal_equals_float, i = f AS integer_equals_float, i > f AS integer_greater, toFloat64(d) = f AS decimal_as_float_equals FROM values('d Decimal(38, 0), i Int64, f Float64', ('9007199254740993', 9007199254740993, 9007199254740992))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "decimal_equals_float": "1",
+       "integer_equals_float": "0",
+       "integer_greater": "1",
+       "decimal_as_float_equals": "1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "decimal_equals_float": "1",
+       "integer_equals_float": "0",
+       "integer_greater": "1",
+       "decimal_as_float_equals": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "date-vs-time",
+   "issue": 110,
+   "row": "date-vs-time",
+   "title": "The date 2026-01-01 against midnight of that day in three zones (three different instants)",
+   "sql": "SELECT a = utc AS equals_utc_midnight, a = ny AS equals_new_york_midnight, a = tokyo AS equals_tokyo_midnight, toUnixTimestamp(utc) AS utc_instant, toUnixTimestamp(ny) AS new_york_instant, toUnixTimestamp(tokyo) AS tokyo_instant FROM values('a Date, utc DateTime(\\'UTC\\'), ny DateTime(\\'America/New_York\\'), tokyo DateTime(\\'Asia/Tokyo\\')', ('2026-01-01', '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "equals_utc_midnight": "1",
+       "equals_new_york_midnight": "1",
+       "equals_tokyo_midnight": "1",
+       "utc_instant": "1767225600",
+       "new_york_instant": "1767243600",
+       "tokyo_instant": "1767193200"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "equals_utc_midnight": "1",
+       "equals_new_york_midnight": "1",
+       "equals_tokyo_midnight": "1",
+       "utc_instant": "1767225600",
+       "new_york_instant": "1767243600",
+       "tokyo_instant": "1767193200"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "date-vs-time-order",
+   "issue": 110,
+   "row": "date-vs-time",
+   "title": "The same date against noon and against the evening before, both in New York",
+   "sql": "SELECT a < noon AS before_noon, a > evening_before AS after_the_evening_before FROM values('a Date, noon DateTime(\\'America/New_York\\'), evening_before DateTime(\\'America/New_York\\')', ('2026-01-01', '2026-01-01 12:00:00', '2025-12-31 20:00:00'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "before_noon": "1",
+       "after_the_evening_before": "1"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "before_noon": "1",
+       "after_the_evening_before": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "date-vs-time-session",
+   "issue": 110,
+   "row": "date-vs-time",
+   "title": "A DateTime with no zone, under a session zone of Tokyo",
+   "sql": "SELECT a = plain AS equals_plain, toUnixTimestamp(plain) AS plain_instant, toDateTime(a, 'UTC') = ny AS stated_utc_equals_new_york, toDateTime(a, 'America/New_York') = ny AS stated_new_york_equals_new_york FROM values('a Date, plain DateTime, ny DateTime(\\'America/New_York\\')', ('2026-01-01', '2026-01-01 00:00:00', '2026-01-01 00:00:00')) SETTINGS session_timezone = 'Asia/Tokyo'",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "cloud": {
+     "rows": [
+      {
+       "equals_plain": "1",
+       "plain_instant": "1767193200",
+       "stated_utc_equals_new_york": "0",
+       "stated_new_york_equals_new_york": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "in-empty-bound",
+   "issue": 110,
+   "row": "in-null-empty",
+   "title": "x IN an empty bound list, for NULL and for 1; and under NOT",
+   "sql": "SELECT arrayStringConcat(groupArray(ifNull(toString(a IN {l:Array(Int32)}), 'NULL')), ' ') AS is_in, arrayStringConcat(groupArray(ifNull(toString(NOT (a IN {l:Array(Int32)})), 'NULL')), ' ') AS not_in, any(toTypeName(a IN {l:Array(Int32)})) AS type FROM values('a Nullable(Int32)', (NULL), (1))",
+   "params": {
+    "l": "[]"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "is_in": "NULL 0",
+       "not_in": "NULL 1",
+       "type": "Nullable(UInt8)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "is_in": "NULL 0",
+       "not_in": "NULL 1",
+       "type": "Nullable(UInt8)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "in-empty-guarded",
+   "issue": 110,
+   "row": "in-null-empty",
+   "title": "The same behind notEmpty(list) AND, with the list empty",
+   "sql": "SELECT arrayStringConcat(groupArray(ifNull(toString(notEmpty({l:Array(Int32)}) AND (a IN {l:Array(Int32)})), 'NULL')), ' ') AS is_in FROM values('a Nullable(Int32)', (NULL), (1), (2))",
+   "params": {
+    "l": "[]"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "is_in": "0 0 0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "is_in": "0 0 0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "in-one-guarded",
+   "issue": 110,
+   "row": "in-null-empty",
+   "title": "The guarded form and the plain form with the list [1]",
+   "sql": "SELECT arrayStringConcat(groupArray(ifNull(toString(notEmpty({l:Array(Int32)}) AND (a IN {l:Array(Int32)})), 'NULL')), ' ') AS guarded, arrayStringConcat(groupArray(ifNull(toString(a IN {l:Array(Int32)}), 'NULL')), ' ') AS plain FROM values('a Nullable(Int32)', (NULL), (1), (2))",
+   "params": {
+    "l": "[1]"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "guarded": "NULL 1 0",
+       "plain": "NULL 1 0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "guarded": "NULL 1 0",
+       "plain": "NULL 1 0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mean-overflow",
+   "issue": 110,
+   "row": "mean-overflow",
+   "title": "The mean of two Int64 maxima: as lowered today, through Float64, and over a 128-bit sum",
+   "sql": "SELECT toString(avgOrNull(a)) AS as_lowered, toString(avgOrNull(toFloat64(a))) AS through_float, toString(avgOrNull(toInt128(a))) AS over_wide_sum, toTypeName(avgOrNull(toInt128(a))) AS type FROM values('a Int64', (9223372036854775807), (9223372036854775807))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "as_lowered": "-1",
+       "through_float": "9223372036854776000",
+       "over_wide_sum": "9223372036854776000",
+       "type": "Nullable(Float64)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "as_lowered": "-1",
+       "through_float": "9223372036854776000",
+       "over_wide_sum": "9223372036854776000",
+       "type": "Nullable(Float64)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mean-exact",
+   "issue": 110,
+   "row": "mean-overflow",
+   "title": "Three times 2^53 + 1, and 1: the exact mean is 6755399441055745",
+   "sql": "SELECT toString(avgOrNull(a)) AS as_lowered, toString(avgOrNull(toFloat64(a))) AS through_float, toString(avgOrNull(toInt128(a))) AS over_wide_sum FROM values('a Int64', (9007199254740993), (9007199254740993), (9007199254740993), (1))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "as_lowered": "6755399441055745",
+       "through_float": "6755399441055744",
+       "over_wide_sum": "6755399441055745"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "as_lowered": "6755399441055745",
+       "through_float": "6755399441055744",
+       "over_wide_sum": "6755399441055745"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mean-wider",
+   "issue": 110,
+   "row": "mean-overflow",
+   "title": "Two Int128 maxima over a 256-bit sum; two UInt256 maxima, which have nothing wider",
+   "sql": "SELECT (SELECT toString(avgOrNull(a)) FROM (SELECT toInt128('170141183460469231731687303715884105727') AS a FROM numbers(2))) AS int128_as_lowered, (SELECT toString(avgOrNull(toInt256(a))) FROM (SELECT toInt128('170141183460469231731687303715884105727') AS a FROM numbers(2))) AS int128_over_wide_sum, (SELECT toString(avgOrNull(a)) FROM (SELECT toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935') AS a FROM numbers(2))) AS uint256_as_lowered, (SELECT toString(avgOrNull(toFloat64(a))) FROM (SELECT toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935') AS a FROM numbers(2))) AS uint256_through_float",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "int128_as_lowered": "-1",
+       "int128_over_wide_sum": "1.7014118346046923e38",
+       "uint256_as_lowered": "5.78960446186581e76",
+       "uint256_through_float": "1.157920892373162e77"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "int128_as_lowered": "-1",
+       "int128_over_wide_sum": "1.7014118346046923e38",
+       "uint256_as_lowered": "5.78960446186581e76",
+       "uint256_through_float": "1.157920892373162e77"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mean-empty",
+   "issue": 110,
+   "row": "mean-overflow",
+   "title": "The wide form over no value (S4: NULL)",
+   "sql": "SELECT ifNull(toString(avgOrNull(toInt128(a))), 'NULL') AS over_wide_sum FROM values('a Nullable(Int64)', (NULL))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "over_wide_sum": "NULL"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "over_wide_sum": "NULL"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "decimal-sum-overflow",
+   "issue": 110,
+   "row": "decimal-overflow",
+   "title": "The sum of two Decimal(38, 10) maxima: as lowered today, and over a 76-digit sum",
+   "sql": "SELECT toString(ifNull(sum(a), 0)) AS as_lowered, toTypeName(sum(a)) AS type, toString(ifNull(sum(toDecimal256(a, 10)), 0)) AS over_wide_sum, toTypeName(sum(toDecimal256(a, 10))) AS wide_type FROM values('a Decimal(38, 10)', ('9999999999999999999999999999.9999999999'), ('9999999999999999999999999999.9999999999'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "as_lowered": "-14028236692093846346337460743.1768211458",
+       "type": "Decimal(38, 10)",
+       "over_wide_sum": "19999999999999999999999999999.9999999998",
+       "wide_type": "Decimal(76, 10)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "as_lowered": "-14028236692093846346337460743.1768211458",
+       "type": "Decimal(38, 10)",
+       "over_wide_sum": "19999999999999999999999999999.9999999998",
+       "wide_type": "Decimal(76, 10)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "decimal-sum-types",
+   "issue": 110,
+   "row": "decimal-overflow",
+   "title": "The type a decimal sum has, by the precision of its input",
+   "sql": "SELECT toTypeName(sum(a)) AS of_9, toTypeName(sum(b)) AS of_18, toTypeName(sum(c)) AS of_19, toTypeName(sum(d)) AS of_38, toTypeName(sum(e)) AS of_76 FROM values('a Decimal(9, 2), b Decimal(18, 4), c Decimal(19, 4), d Decimal(38, 10), e Decimal(76, 0)', ('1', '1', '1', '1', '1'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "of_9": "Decimal(38, 2)",
+       "of_18": "Decimal(38, 4)",
+       "of_19": "Decimal(38, 4)",
+       "of_38": "Decimal(38, 10)",
+       "of_76": "Decimal(76, 0)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "of_9": "Decimal(38, 2)",
+       "of_18": "Decimal(38, 4)",
+       "of_19": "Decimal(38, 4)",
+       "of_38": "Decimal(38, 10)",
+       "of_76": "Decimal(76, 0)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "decimal-add-overflow",
+   "issue": 110,
+   "row": "decimal-overflow",
+   "title": "The same two maxima added with +",
+   "sql": "SELECT toString(a + a) AS added FROM values('a Decimal(38, 10)', ('9999999999999999999999999999.9999999999'))",
+   "params": {},
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 407,
+     "error": "Decimal math overflow: while executing 'FUNCTION plus(__table1.a : 1, __table1.a :: 1) -> plus(__table1.a, __table1.a) Decimal(38, 10) : 0'. (DECIMAL_OVERFLOW) (version 26.12.1.396 (official build))"
+    },
+    "cloud": {
+     "code": 407,
+     "error": "Decimal math overflow: while executing 'FUNCTION plus(__table1.a : 1, __table1.a :: 1) -> plus(__table1.a, __table1.a) Decimal(38, 10) : 0'. (DECIMAL_OVERFLOW) (version 26.11.1.1102 (official build))"
+    }
+   }
+  },
+  {
+   "id": "decimal-narrow-back",
+   "issue": 110,
+   "row": "decimal-overflow",
+   "title": "A 76-digit sum brought back to 38 digits: one that fits, and one that does not",
+   "sql": "SELECT toString(toDecimal128(sum(toDecimal256(a, 10)), 10)) AS back FROM values('a Decimal(38, 10)', ('1.5'), ('2.5'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "back": "4"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "back": "4"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "decimal-narrow-back-overflow",
+   "issue": 110,
+   "row": "decimal-overflow",
+   "title": "The same with the two maxima",
+   "sql": "SELECT toString(toDecimal128(sum(toDecimal256(a, 10)), 10)) AS back FROM values('a Decimal(38, 10)', ('9999999999999999999999999999.9999999999'), ('9999999999999999999999999999.9999999999'))",
+   "params": {},
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 407,
+     "error": "Decimal convert overflow: 199999999999999999999999999999999999998 is not in range (-170141183460469231731687303715884105728, 170141183460469231731687303715884105727): while executing 'FUNCTION toDecimal128(sum(toDecimal256(__table1.a, 10_UInt8)) :: 0, 10_UInt8 :: 1) -> toDecimal128(sum(toDecimal256(__table1.a, 10_UInt8)), 10_UInt8) Decimal(38, 10) : 2'. (DECIMAL_OVERFLOW) (version 26.12.1.396 (off"
+    },
+    "cloud": {
+     "code": 407,
+     "error": "Decimal convert overflow: 199999999999999999999999999999999999998 is not in range (-170141183460469231731687303715884105728, 170141183460469231731687303715884105727): while executing 'FUNCTION toDecimal128(sum(toDecimal256(__table1.a, 10_UInt8)) :: 0, 10_UInt8 :: 1) -> toDecimal128(sum(toDecimal256(__table1.a, 10_UInt8)), 10_UInt8) Decimal(38, 10) : 2'. (DECIMAL_OVERFLOW) (version 26.11.1.1102 (of"
+    }
+   }
+  },
+  {
+   "id": "datetime-param-0",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime('UTC')} given the epoch as a number: \"0\"",
+   "sql": "SELECT toUnixTimestamp({p:DateTime('UTC')}) AS seconds",
+   "params": {
+    "p": "0"
+   },
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 41,
+     "error": "Cannot parse DateTime: value 0 cannot be parsed as DateTime('UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.12.1.396 (official build))"
+    },
+    "cloud": {
+     "code": 41,
+     "error": "Cannot parse DateTime: value 0 cannot be parsed as DateTime('UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.11.1.1102 (official build))"
+    }
+   }
+  },
+  {
+   "id": "datetime-param-1",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime('UTC')} given 9999 s as a number: \"9999\"",
+   "sql": "SELECT toUnixTimestamp({p:DateTime('UTC')}) AS seconds",
+   "params": {
+    "p": "9999"
+   },
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 41,
+     "error": "Cannot parse DateTime: value 9999 cannot be parsed as DateTime('UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.12.1.396 (official build))"
+    },
+    "cloud": {
+     "code": 41,
+     "error": "Cannot parse DateTime: value 9999 cannot be parsed as DateTime('UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.11.1.1102 (official build))"
+    }
+   }
+  },
+  {
+   "id": "datetime-param-2",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime('UTC')} given 10000 s as a number: \"10000\"",
+   "sql": "SELECT toUnixTimestamp({p:DateTime('UTC')}) AS seconds",
+   "params": {
+    "p": "10000"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "seconds": "10000"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "seconds": "10000"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime-param-3",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime('UTC')} given the epoch as text: \"1970-01-01 00:00:00\"",
+   "sql": "SELECT toUnixTimestamp({p:DateTime('UTC')}) AS seconds",
+   "params": {
+    "p": "1970-01-01 00:00:00"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "seconds": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "seconds": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime-param-4",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime('UTC')} given 9999 s as text: \"1970-01-01 02:46:39\"",
+   "sql": "SELECT toUnixTimestamp({p:DateTime('UTC')}) AS seconds",
+   "params": {
+    "p": "1970-01-01 02:46:39"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "seconds": "9999"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "seconds": "9999"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime-param-5",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime('UTC')} given the epoch as ISO text with Z: \"1970-01-01T00:00:00Z\"",
+   "sql": "SELECT toUnixTimestamp({p:DateTime('UTC')}) AS seconds",
+   "params": {
+    "p": "1970-01-01T00:00:00Z"
+   },
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 457,
+     "error": "Value 1970-01-01T00:00:00Z cannot be parsed as DateTime('UTC') for query parameter 'p' because it isn't parsed completely: only 19 of 20 bytes was parsed: 1970-01-01T00:00:00. (BAD_QUERY_PARAMETER) (version 26.12.1.396 (official build))"
+    },
+    "cloud": {
+     "code": 457,
+     "error": "Value 1970-01-01T00:00:00Z cannot be parsed as DateTime('UTC') for query parameter 'p' because it isn't parsed completely: only 19 of 20 bytes was parsed: 1970-01-01T00:00:00. (BAD_QUERY_PARAMETER) (version 26.11.1.1102 (official build))"
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-0",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given the epoch as a number: \"0.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "0.000"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-1",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given 999 s as a number: \"999.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "999.000"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "999000"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "999000"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-2",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given 1000 s as a number: \"1000.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "1000.000"
+   },
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 41,
+     "error": "Cannot parse DateTime 1000.000: value 1000.000 cannot be parsed as DateTime64(3, 'UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.12.1.396 (official build))"
+    },
+    "cloud": {
+     "code": 41,
+     "error": "Cannot parse DateTime 1000.000: value 1000.000 cannot be parsed as DateTime64(3, 'UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.11.1.1102 (official build))"
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-3",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given 9999 s as a number: \"9999.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "9999.000"
+   },
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 41,
+     "error": "Cannot parse DateTime 9999.000: value 9999.000 cannot be parsed as DateTime64(3, 'UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.12.1.396 (official build))"
+    },
+    "cloud": {
+     "code": 41,
+     "error": "Cannot parse DateTime 9999.000: value 9999.000 cannot be parsed as DateTime64(3, 'UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME) (version 26.11.1.1102 (official build))"
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-4",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given 10000 s as a number: \"10000.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "10000.000"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "10000000"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "10000000"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-5",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given half a second before the epoch, as a number: \"-0.500\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "-0.500"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "500"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "500"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-6",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given the epoch as text: \"1970-01-01 00:00:00.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "1970-01-01 00:00:00.000"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-7",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given 1000 s as text: \"1970-01-01 00:16:40.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "1970-01-01 00:16:40.000"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "1000000"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "1000000"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-8",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given half a second before the epoch, as text: \"1969-12-31 23:59:59.500\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "1969-12-31 23:59:59.500"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "-500"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "-500"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime64-param-9",
+   "issue": 125,
+   "row": "3",
+   "title": "{p:DateTime64(3, 'UTC')} given 1900 as text: \"1900-01-01 00:00:00.000\"",
+   "sql": "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'UTC')}) AS milliseconds",
+   "params": {
+    "p": "1900-01-01 00:00:00.000"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "milliseconds": "-2208988800000"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "milliseconds": "-2208988800000"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime-param-session",
+   "issue": 125,
+   "row": "3",
+   "title": "The text form under a session zone of Tokyo and US date order",
+   "sql": "SELECT toUnixTimestamp({p:DateTime('UTC')}) AS epoch_seconds, toUnixTimestamp64Milli({q:DateTime64(3, 'UTC')}) AS before_epoch_ms, toUnixTimestamp({r:DateTime('UTC')}) AS march_fourth SETTINGS session_timezone = 'Asia/Tokyo', date_time_input_format = 'best_effort_us'",
+   "params": {
+    "p": "1970-01-01 00:00:00",
+    "q": "1969-12-31 23:59:59.500",
+    "r": "2026-03-04 05:06:07"
+   },
+   "raises": false,
+   "answers": {
+    "cloud": {
+     "rows": [
+      {
+       "epoch_seconds": "0",
+       "before_epoch_ms": "-500",
+       "march_fourth": "1772600767"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "datetime-param-ends",
+   "issue": 125,
+   "row": "3",
+   "title": "The text form at nanosecond precision and at the ends of both ranges",
+   "sql": "SELECT toUnixTimestamp64Nano({n:DateTime64(9, 'UTC')}) AS one_nanosecond, toUnixTimestamp({p:DateTime('UTC')}) AS datetime_last, toUnixTimestamp64Milli({q:DateTime64(3, 'UTC')}) AS datetime64_last",
+   "params": {
+    "n": "1970-01-01 00:00:00.000000001",
+    "p": "2106-02-07 06:28:15",
+    "q": "2299-12-31 23:59:59.999"
+   },
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "one_nanosecond": "1",
+       "datetime_last": "4294967295",
+       "datetime64_last": "10413791999999"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "one_nanosecond": "1",
+       "datetime_last": "4294967295",
+       "datetime64_last": "10413791999999"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "result-types",
+   "issue": 125,
+   "row": "5",
+   "title": "The type the server gives a comparison, a membership and a LowCardinality column",
+   "sql": "SELECT toTypeName(l = 'a') AS comparison, toTypeName(n IN (1)) AS membership_nullable, toTypeName(l) AS low_cardinality, toTypeName(lowerUTF8(l)) AS function_of_low_cardinality, toTypeName(l = 'a' AND n = 1) AS conjunction FROM values('l LowCardinality(String), n Nullable(Int32)', ('a', 1))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "comparison": "LowCardinality(UInt8)",
+       "membership_nullable": "Nullable(UInt8)",
+       "low_cardinality": "LowCardinality(String)",
+       "function_of_low_cardinality": "LowCardinality(String)",
+       "conjunction": "Nullable(UInt8)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "comparison": "LowCardinality(UInt8)",
+       "membership_nullable": "Nullable(UInt8)",
+       "low_cardinality": "LowCardinality(String)",
+       "function_of_low_cardinality": "LowCardinality(String)",
+       "conjunction": "Nullable(UInt8)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mod-types",
+   "issue": 114,
+   "row": "mod",
+   "title": "The type of a % b for every pair of integer types (144 cells)",
+   "sql": "SELECT toTypeName(toInt8(7) % toInt8(3)) AS `Int8 % Int8`, toTypeName(toInt8(7) % toInt16(3)) AS `Int8 % Int16`, toTypeName(toInt8(7) % toInt32(3)) AS `Int8 % Int32`, toTypeName(toInt8(7) % toInt64(3)) AS `Int8 % Int64`, toTypeName(toInt8(7) % toInt128(3)) AS `Int8 % Int128`, toTypeName(toInt8(7) % toInt256(3)) AS `Int8 % Int256`, toTypeName(toInt8(7) % toUInt8(3)) AS `Int8 % UInt8`, toTypeName(toInt8(7) % toUInt16(3)) AS `Int8 % UInt16`, toTypeName(toInt8(7) % toUInt32(3)) AS `Int8 % UInt32`, toTypeName(toInt8(7) % toUInt64(3)) AS `Int8 % UInt64`, toTypeName(toInt8(7) % toUInt128(3)) AS `Int8 % UInt128`, toTypeName(toInt8(7) % toUInt256(3)) AS `Int8 % UInt256`, toTypeName(toInt16(7) % toInt8(3)) AS `Int16 % Int8`, toTypeName(toInt16(7) % toInt16(3)) AS `Int16 % Int16`, toTypeName(toInt16(7) % toInt32(3)) AS `Int16 % Int32`, toTypeName(toInt16(7) % toInt64(3)) AS `Int16 % Int64`, toTypeName(toInt16(7) % toInt128(3)) AS `Int16 % Int128`, toTypeName(toInt16(7) % toInt256(3)) AS `Int16 % Int256`, toTypeName(toInt16(7) % toUInt8(3)) AS `Int16 % UInt8`, toTypeName(toInt16(7) % toUInt16(3)) AS `Int16 % UInt16`, toTypeName(toInt16(7) % toUInt32(3)) AS `Int16 % UInt32`, toTypeName(toInt16(7) % toUInt64(3)) AS `Int16 % UInt64`, toTypeName(toInt16(7) % toUInt128(3)) AS `Int16 % UInt128`, toTypeName(toInt16(7) % toUInt256(3)) AS `Int16 % UInt256`, toTypeName(toInt32(7) % toInt8(3)) AS `Int32 % Int8`, toTypeName(toInt32(7) % toInt16(3)) AS `Int32 % Int16`, toTypeName(toInt32(7) % toInt32(3)) AS `Int32 % Int32`, toTypeName(toInt32(7) % toInt64(3)) AS `Int32 % Int64`, toTypeName(toInt32(7) % toInt128(3)) AS `Int32 % Int128`, toTypeName(toInt32(7) % toInt256(3)) AS `Int32 % Int256`, toTypeName(toInt32(7) % toUInt8(3)) AS `Int32 % UInt8`, toTypeName(toInt32(7) % toUInt16(3)) AS `Int32 % UInt16`, toTypeName(toInt32(7) % toUInt32(3)) AS `Int32 % UInt32`, toTypeName(toInt32(7) % toUInt64(3)) AS `Int32 % UInt64`, toTypeName(toInt32(7) % toUInt128(3)) AS `Int32 % UInt128`, toTypeName(toInt32(7) % toUInt256(3)) AS `Int32 % UInt256`, toTypeName(toInt64(7) % toInt8(3)) AS `Int64 % Int8`, toTypeName(toInt64(7) % toInt16(3)) AS `Int64 % Int16`, toTypeName(toInt64(7) % toInt32(3)) AS `Int64 % Int32`, toTypeName(toInt64(7) % toInt64(3)) AS `Int64 % Int64`, toTypeName(toInt64(7) % toInt128(3)) AS `Int64 % Int128`, toTypeName(toInt64(7) % toInt256(3)) AS `Int64 % Int256`, toTypeName(toInt64(7) % toUInt8(3)) AS `Int64 % UInt8`, toTypeName(toInt64(7) % toUInt16(3)) AS `Int64 % UInt16`, toTypeName(toInt64(7) % toUInt32(3)) AS `Int64 % UInt32`, toTypeName(toInt64(7) % toUInt64(3)) AS `Int64 % UInt64`, toTypeName(toInt64(7) % toUInt128(3)) AS `Int64 % UInt128`, toTypeName(toInt64(7) % toUInt256(3)) AS `Int64 % UInt256`, toTypeName(toInt128(7) % toInt8(3)) AS `Int128 % Int8`, toTypeName(toInt128(7) % toInt16(3)) AS `Int128 % Int16`, toTypeName(toInt128(7) % toInt32(3)) AS `Int128 % Int32`, toTypeName(toInt128(7) % toInt64(3)) AS `Int128 % Int64`, toTypeName(toInt128(7) % toInt128(3)) AS `Int128 % Int128`, toTypeName(toInt128(7) % toInt256(3)) AS `Int128 % Int256`, toTypeName(toInt128(7) % toUInt8(3)) AS `Int128 % UInt8`, toTypeName(toInt128(7) % toUInt16(3)) AS `Int128 % UInt16`, toTypeName(toInt128(7) % toUInt32(3)) AS `Int128 % UInt32`, toTypeName(toInt128(7) % toUInt64(3)) AS `Int128 % UInt64`, toTypeName(toInt128(7) % toUInt128(3)) AS `Int128 % UInt128`, toTypeName(toInt128(7) % toUInt256(3)) AS `Int128 % UInt256`, toTypeName(toInt256(7) % toInt8(3)) AS `Int256 % Int8`, toTypeName(toInt256(7) % toInt16(3)) AS `Int256 % Int16`, toTypeName(toInt256(7) % toInt32(3)) AS `Int256 % Int32`, toTypeName(toInt256(7) % toInt64(3)) AS `Int256 % Int64`, toTypeName(toInt256(7) % toInt128(3)) AS `Int256 % Int128`, toTypeName(toInt256(7) % toInt256(3)) AS `Int256 % Int256`, toTypeName(toInt256(7) % toUInt8(3)) AS `Int256 % UInt8`, toTypeName(toInt256(7) % toUInt16(3)) AS `Int256 % UInt16`, toTypeName(toInt256(7) % toUInt32(3)) AS `Int256 % UInt32`, toTypeName(toInt256(7) % toUInt64(3)) AS `Int256 % UInt64`, toTypeName(toInt256(7) % toUInt128(3)) AS `Int256 % UInt128`, toTypeName(toInt256(7) % toUInt256(3)) AS `Int256 % UInt256`, toTypeName(toUInt8(7) % toInt8(3)) AS `UInt8 % Int8`, toTypeName(toUInt8(7) % toInt16(3)) AS `UInt8 % Int16`, toTypeName(toUInt8(7) % toInt32(3)) AS `UInt8 % Int32`, toTypeName(toUInt8(7) % toInt64(3)) AS `UInt8 % Int64`, toTypeName(toUInt8(7) % toInt128(3)) AS `UInt8 % Int128`, toTypeName(toUInt8(7) % toInt256(3)) AS `UInt8 % Int256`, toTypeName(toUInt8(7) % toUInt8(3)) AS `UInt8 % UInt8`, toTypeName(toUInt8(7) % toUInt16(3)) AS `UInt8 % UInt16`, toTypeName(toUInt8(7) % toUInt32(3)) AS `UInt8 % UInt32`, toTypeName(toUInt8(7) % toUInt64(3)) AS `UInt8 % UInt64`, toTypeName(toUInt8(7) % toUInt128(3)) AS `UInt8 % UInt128`, toTypeName(toUInt8(7) % toUInt256(3)) AS `UInt8 % UInt256`, toTypeName(toUInt16(7) % toInt8(3)) AS `UInt16 % Int8`, toTypeName(toUInt16(7) % toInt16(3)) AS `UInt16 % Int16`, toTypeName(toUInt16(7) % toInt32(3)) AS `UInt16 % Int32`, toTypeName(toUInt16(7) % toInt64(3)) AS `UInt16 % Int64`, toTypeName(toUInt16(7) % toInt128(3)) AS `UInt16 % Int128`, toTypeName(toUInt16(7) % toInt256(3)) AS `UInt16 % Int256`, toTypeName(toUInt16(7) % toUInt8(3)) AS `UInt16 % UInt8`, toTypeName(toUInt16(7) % toUInt16(3)) AS `UInt16 % UInt16`, toTypeName(toUInt16(7) % toUInt32(3)) AS `UInt16 % UInt32`, toTypeName(toUInt16(7) % toUInt64(3)) AS `UInt16 % UInt64`, toTypeName(toUInt16(7) % toUInt128(3)) AS `UInt16 % UInt128`, toTypeName(toUInt16(7) % toUInt256(3)) AS `UInt16 % UInt256`, toTypeName(toUInt32(7) % toInt8(3)) AS `UInt32 % Int8`, toTypeName(toUInt32(7) % toInt16(3)) AS `UInt32 % Int16`, toTypeName(toUInt32(7) % toInt32(3)) AS `UInt32 % Int32`, toTypeName(toUInt32(7) % toInt64(3)) AS `UInt32 % Int64`, toTypeName(toUInt32(7) % toInt128(3)) AS `UInt32 % Int128`, toTypeName(toUInt32(7) % toInt256(3)) AS `UInt32 % Int256`, toTypeName(toUInt32(7) % toUInt8(3)) AS `UInt32 % UInt8`, toTypeName(toUInt32(7) % toUInt16(3)) AS `UInt32 % UInt16`, toTypeName(toUInt32(7) % toUInt32(3)) AS `UInt32 % UInt32`, toTypeName(toUInt32(7) % toUInt64(3)) AS `UInt32 % UInt64`, toTypeName(toUInt32(7) % toUInt128(3)) AS `UInt32 % UInt128`, toTypeName(toUInt32(7) % toUInt256(3)) AS `UInt32 % UInt256`, toTypeName(toUInt64(7) % toInt8(3)) AS `UInt64 % Int8`, toTypeName(toUInt64(7) % toInt16(3)) AS `UInt64 % Int16`, toTypeName(toUInt64(7) % toInt32(3)) AS `UInt64 % Int32`, toTypeName(toUInt64(7) % toInt64(3)) AS `UInt64 % Int64`, toTypeName(toUInt64(7) % toInt128(3)) AS `UInt64 % Int128`, toTypeName(toUInt64(7) % toInt256(3)) AS `UInt64 % Int256`, toTypeName(toUInt64(7) % toUInt8(3)) AS `UInt64 % UInt8`, toTypeName(toUInt64(7) % toUInt16(3)) AS `UInt64 % UInt16`, toTypeName(toUInt64(7) % toUInt32(3)) AS `UInt64 % UInt32`, toTypeName(toUInt64(7) % toUInt64(3)) AS `UInt64 % UInt64`, toTypeName(toUInt64(7) % toUInt128(3)) AS `UInt64 % UInt128`, toTypeName(toUInt64(7) % toUInt256(3)) AS `UInt64 % UInt256`, toTypeName(toUInt128(7) % toInt8(3)) AS `UInt128 % Int8`, toTypeName(toUInt128(7) % toInt16(3)) AS `UInt128 % Int16`, toTypeName(toUInt128(7) % toInt32(3)) AS `UInt128 % Int32`, toTypeName(toUInt128(7) % toInt64(3)) AS `UInt128 % Int64`, toTypeName(toUInt128(7) % toInt128(3)) AS `UInt128 % Int128`, toTypeName(toUInt128(7) % toInt256(3)) AS `UInt128 % Int256`, toTypeName(toUInt128(7) % toUInt8(3)) AS `UInt128 % UInt8`, toTypeName(toUInt128(7) % toUInt16(3)) AS `UInt128 % UInt16`, toTypeName(toUInt128(7) % toUInt32(3)) AS `UInt128 % UInt32`, toTypeName(toUInt128(7) % toUInt64(3)) AS `UInt128 % UInt64`, toTypeName(toUInt128(7) % toUInt128(3)) AS `UInt128 % UInt128`, toTypeName(toUInt128(7) % toUInt256(3)) AS `UInt128 % UInt256`, toTypeName(toUInt256(7) % toInt8(3)) AS `UInt256 % Int8`, toTypeName(toUInt256(7) % toInt16(3)) AS `UInt256 % Int16`, toTypeName(toUInt256(7) % toInt32(3)) AS `UInt256 % Int32`, toTypeName(toUInt256(7) % toInt64(3)) AS `UInt256 % Int64`, toTypeName(toUInt256(7) % toInt128(3)) AS `UInt256 % Int128`, toTypeName(toUInt256(7) % toInt256(3)) AS `UInt256 % Int256`, toTypeName(toUInt256(7) % toUInt8(3)) AS `UInt256 % UInt8`, toTypeName(toUInt256(7) % toUInt16(3)) AS `UInt256 % UInt16`, toTypeName(toUInt256(7) % toUInt32(3)) AS `UInt256 % UInt32`, toTypeName(toUInt256(7) % toUInt64(3)) AS `UInt256 % UInt64`, toTypeName(toUInt256(7) % toUInt128(3)) AS `UInt256 % UInt128`, toTypeName(toUInt256(7) % toUInt256(3)) AS `UInt256 % UInt256`",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "Int8 % Int8": "Int16",
+       "Int8 % Int16": "Int32",
+       "Int8 % Int32": "Int64",
+       "Int8 % Int64": "Int64",
+       "Int8 % Int128": "Int128",
+       "Int8 % Int256": "Int256",
+       "Int8 % UInt8": "Int16",
+       "Int8 % UInt16": "Int32",
+       "Int8 % UInt32": "Int64",
+       "Int8 % UInt64": "Int64",
+       "Int8 % UInt128": "Int128",
+       "Int8 % UInt256": "Int256",
+       "Int16 % Int8": "Int16",
+       "Int16 % Int16": "Int32",
+       "Int16 % Int32": "Int64",
+       "Int16 % Int64": "Int64",
+       "Int16 % Int128": "Int128",
+       "Int16 % Int256": "Int256",
+       "Int16 % UInt8": "Int16",
+       "Int16 % UInt16": "Int32",
+       "Int16 % UInt32": "Int64",
+       "Int16 % UInt64": "Int64",
+       "Int16 % UInt128": "Int128",
+       "Int16 % UInt256": "Int256",
+       "Int32 % Int8": "Int16",
+       "Int32 % Int16": "Int32",
+       "Int32 % Int32": "Int64",
+       "Int32 % Int64": "Int64",
+       "Int32 % Int128": "Int128",
+       "Int32 % Int256": "Int256",
+       "Int32 % UInt8": "Int16",
+       "Int32 % UInt16": "Int32",
+       "Int32 % UInt32": "Int64",
+       "Int32 % UInt64": "Int64",
+       "Int32 % UInt128": "Int128",
+       "Int32 % UInt256": "Int256",
+       "Int64 % Int8": "Int16",
+       "Int64 % Int16": "Int32",
+       "Int64 % Int32": "Int64",
+       "Int64 % Int64": "Int64",
+       "Int64 % Int128": "Int128",
+       "Int64 % Int256": "Int256",
+       "Int64 % UInt8": "Int16",
+       "Int64 % UInt16": "Int32",
+       "Int64 % UInt32": "Int64",
+       "Int64 % UInt64": "Int64",
+       "Int64 % UInt128": "Int128",
+       "Int64 % UInt256": "Int256",
+       "Int128 % Int8": "Int16",
+       "Int128 % Int16": "Int32",
+       "Int128 % Int32": "Int64",
+       "Int128 % Int64": "Int64",
+       "Int128 % Int128": "Int128",
+       "Int128 % Int256": "Int256",
+       "Int128 % UInt8": "Int16",
+       "Int128 % UInt16": "Int32",
+       "Int128 % UInt32": "Int64",
+       "Int128 % UInt64": "Int64",
+       "Int128 % UInt128": "Int128",
+       "Int128 % UInt256": "Int256",
+       "Int256 % Int8": "Int16",
+       "Int256 % Int16": "Int32",
+       "Int256 % Int32": "Int64",
+       "Int256 % Int64": "Int64",
+       "Int256 % Int128": "Int128",
+       "Int256 % Int256": "Int256",
+       "Int256 % UInt8": "Int16",
+       "Int256 % UInt16": "Int32",
+       "Int256 % UInt32": "Int64",
+       "Int256 % UInt64": "Int64",
+       "Int256 % UInt128": "Int128",
+       "Int256 % UInt256": "Int256",
+       "UInt8 % Int8": "UInt8",
+       "UInt8 % Int16": "UInt16",
+       "UInt8 % Int32": "UInt32",
+       "UInt8 % Int64": "UInt64",
+       "UInt8 % Int128": "UInt128",
+       "UInt8 % Int256": "UInt256",
+       "UInt8 % UInt8": "UInt8",
+       "UInt8 % UInt16": "UInt16",
+       "UInt8 % UInt32": "UInt32",
+       "UInt8 % UInt64": "UInt64",
+       "UInt8 % UInt128": "UInt128",
+       "UInt8 % UInt256": "UInt256",
+       "UInt16 % Int8": "UInt8",
+       "UInt16 % Int16": "UInt16",
+       "UInt16 % Int32": "UInt32",
+       "UInt16 % Int64": "UInt64",
+       "UInt16 % Int128": "UInt128",
+       "UInt16 % Int256": "UInt256",
+       "UInt16 % UInt8": "UInt8",
+       "UInt16 % UInt16": "UInt16",
+       "UInt16 % UInt32": "UInt32",
+       "UInt16 % UInt64": "UInt64",
+       "UInt16 % UInt128": "UInt128",
+       "UInt16 % UInt256": "UInt256",
+       "UInt32 % Int8": "UInt8",
+       "UInt32 % Int16": "UInt16",
+       "UInt32 % Int32": "UInt32",
+       "UInt32 % Int64": "UInt64",
+       "UInt32 % Int128": "UInt128",
+       "UInt32 % Int256": "UInt256",
+       "UInt32 % UInt8": "UInt8",
+       "UInt32 % UInt16": "UInt16",
+       "UInt32 % UInt32": "UInt32",
+       "UInt32 % UInt64": "UInt64",
+       "UInt32 % UInt128": "UInt128",
+       "UInt32 % UInt256": "UInt256",
+       "UInt64 % Int8": "UInt8",
+       "UInt64 % Int16": "UInt16",
+       "UInt64 % Int32": "UInt32",
+       "UInt64 % Int64": "UInt64",
+       "UInt64 % Int128": "UInt128",
+       "UInt64 % Int256": "UInt256",
+       "UInt64 % UInt8": "UInt8",
+       "UInt64 % UInt16": "UInt16",
+       "UInt64 % UInt32": "UInt32",
+       "UInt64 % UInt64": "UInt64",
+       "UInt64 % UInt128": "UInt128",
+       "UInt64 % UInt256": "UInt256",
+       "UInt128 % Int8": "UInt8",
+       "UInt128 % Int16": "UInt16",
+       "UInt128 % Int32": "UInt32",
+       "UInt128 % Int64": "UInt64",
+       "UInt128 % Int128": "UInt128",
+       "UInt128 % Int256": "UInt256",
+       "UInt128 % UInt8": "UInt8",
+       "UInt128 % UInt16": "UInt16",
+       "UInt128 % UInt32": "UInt32",
+       "UInt128 % UInt64": "UInt64",
+       "UInt128 % UInt128": "UInt128",
+       "UInt128 % UInt256": "UInt256",
+       "UInt256 % Int8": "UInt8",
+       "UInt256 % Int16": "UInt16",
+       "UInt256 % Int32": "UInt32",
+       "UInt256 % Int64": "UInt64",
+       "UInt256 % Int128": "UInt128",
+       "UInt256 % Int256": "UInt256",
+       "UInt256 % UInt8": "UInt8",
+       "UInt256 % UInt16": "UInt16",
+       "UInt256 % UInt32": "UInt32",
+       "UInt256 % UInt64": "UInt64",
+       "UInt256 % UInt128": "UInt128",
+       "UInt256 % UInt256": "UInt256"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "Int8 % Int8": "Int16",
+       "Int8 % Int16": "Int32",
+       "Int8 % Int32": "Int64",
+       "Int8 % Int64": "Int64",
+       "Int8 % Int128": "Int128",
+       "Int8 % Int256": "Int256",
+       "Int8 % UInt8": "Int16",
+       "Int8 % UInt16": "Int32",
+       "Int8 % UInt32": "Int64",
+       "Int8 % UInt64": "Int64",
+       "Int8 % UInt128": "Int128",
+       "Int8 % UInt256": "Int256",
+       "Int16 % Int8": "Int16",
+       "Int16 % Int16": "Int32",
+       "Int16 % Int32": "Int64",
+       "Int16 % Int64": "Int64",
+       "Int16 % Int128": "Int128",
+       "Int16 % Int256": "Int256",
+       "Int16 % UInt8": "Int16",
+       "Int16 % UInt16": "Int32",
+       "Int16 % UInt32": "Int64",
+       "Int16 % UInt64": "Int64",
+       "Int16 % UInt128": "Int128",
+       "Int16 % UInt256": "Int256",
+       "Int32 % Int8": "Int16",
+       "Int32 % Int16": "Int32",
+       "Int32 % Int32": "Int64",
+       "Int32 % Int64": "Int64",
+       "Int32 % Int128": "Int128",
+       "Int32 % Int256": "Int256",
+       "Int32 % UInt8": "Int16",
+       "Int32 % UInt16": "Int32",
+       "Int32 % UInt32": "Int64",
+       "Int32 % UInt64": "Int64",
+       "Int32 % UInt128": "Int128",
+       "Int32 % UInt256": "Int256",
+       "Int64 % Int8": "Int16",
+       "Int64 % Int16": "Int32",
+       "Int64 % Int32": "Int64",
+       "Int64 % Int64": "Int64",
+       "Int64 % Int128": "Int128",
+       "Int64 % Int256": "Int256",
+       "Int64 % UInt8": "Int16",
+       "Int64 % UInt16": "Int32",
+       "Int64 % UInt32": "Int64",
+       "Int64 % UInt64": "Int64",
+       "Int64 % UInt128": "Int128",
+       "Int64 % UInt256": "Int256",
+       "Int128 % Int8": "Int16",
+       "Int128 % Int16": "Int32",
+       "Int128 % Int32": "Int64",
+       "Int128 % Int64": "Int64",
+       "Int128 % Int128": "Int128",
+       "Int128 % Int256": "Int256",
+       "Int128 % UInt8": "Int16",
+       "Int128 % UInt16": "Int32",
+       "Int128 % UInt32": "Int64",
+       "Int128 % UInt64": "Int64",
+       "Int128 % UInt128": "Int128",
+       "Int128 % UInt256": "Int256",
+       "Int256 % Int8": "Int16",
+       "Int256 % Int16": "Int32",
+       "Int256 % Int32": "Int64",
+       "Int256 % Int64": "Int64",
+       "Int256 % Int128": "Int128",
+       "Int256 % Int256": "Int256",
+       "Int256 % UInt8": "Int16",
+       "Int256 % UInt16": "Int32",
+       "Int256 % UInt32": "Int64",
+       "Int256 % UInt64": "Int64",
+       "Int256 % UInt128": "Int128",
+       "Int256 % UInt256": "Int256",
+       "UInt8 % Int8": "UInt8",
+       "UInt8 % Int16": "UInt16",
+       "UInt8 % Int32": "UInt32",
+       "UInt8 % Int64": "UInt64",
+       "UInt8 % Int128": "UInt128",
+       "UInt8 % Int256": "UInt256",
+       "UInt8 % UInt8": "UInt8",
+       "UInt8 % UInt16": "UInt16",
+       "UInt8 % UInt32": "UInt32",
+       "UInt8 % UInt64": "UInt64",
+       "UInt8 % UInt128": "UInt128",
+       "UInt8 % UInt256": "UInt256",
+       "UInt16 % Int8": "UInt8",
+       "UInt16 % Int16": "UInt16",
+       "UInt16 % Int32": "UInt32",
+       "UInt16 % Int64": "UInt64",
+       "UInt16 % Int128": "UInt128",
+       "UInt16 % Int256": "UInt256",
+       "UInt16 % UInt8": "UInt8",
+       "UInt16 % UInt16": "UInt16",
+       "UInt16 % UInt32": "UInt32",
+       "UInt16 % UInt64": "UInt64",
+       "UInt16 % UInt128": "UInt128",
+       "UInt16 % UInt256": "UInt256",
+       "UInt32 % Int8": "UInt8",
+       "UInt32 % Int16": "UInt16",
+       "UInt32 % Int32": "UInt32",
+       "UInt32 % Int64": "UInt64",
+       "UInt32 % Int128": "UInt128",
+       "UInt32 % Int256": "UInt256",
+       "UInt32 % UInt8": "UInt8",
+       "UInt32 % UInt16": "UInt16",
+       "UInt32 % UInt32": "UInt32",
+       "UInt32 % UInt64": "UInt64",
+       "UInt32 % UInt128": "UInt128",
+       "UInt32 % UInt256": "UInt256",
+       "UInt64 % Int8": "UInt8",
+       "UInt64 % Int16": "UInt16",
+       "UInt64 % Int32": "UInt32",
+       "UInt64 % Int64": "UInt64",
+       "UInt64 % Int128": "UInt128",
+       "UInt64 % Int256": "UInt256",
+       "UInt64 % UInt8": "UInt8",
+       "UInt64 % UInt16": "UInt16",
+       "UInt64 % UInt32": "UInt32",
+       "UInt64 % UInt64": "UInt64",
+       "UInt64 % UInt128": "UInt128",
+       "UInt64 % UInt256": "UInt256",
+       "UInt128 % Int8": "UInt8",
+       "UInt128 % Int16": "UInt16",
+       "UInt128 % Int32": "UInt32",
+       "UInt128 % Int64": "UInt64",
+       "UInt128 % Int128": "UInt128",
+       "UInt128 % Int256": "UInt256",
+       "UInt128 % UInt8": "UInt8",
+       "UInt128 % UInt16": "UInt16",
+       "UInt128 % UInt32": "UInt32",
+       "UInt128 % UInt64": "UInt64",
+       "UInt128 % UInt128": "UInt128",
+       "UInt128 % UInt256": "UInt256",
+       "UInt256 % Int8": "UInt8",
+       "UInt256 % Int16": "UInt16",
+       "UInt256 % Int32": "UInt32",
+       "UInt256 % Int64": "UInt64",
+       "UInt256 % Int128": "UInt128",
+       "UInt256 % Int256": "UInt256",
+       "UInt256 % UInt8": "UInt8",
+       "UInt256 % UInt16": "UInt16",
+       "UInt256 % UInt32": "UInt32",
+       "UInt256 % UInt64": "UInt64",
+       "UInt256 % UInt128": "UInt128",
+       "UInt256 % UInt256": "UInt256"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mod-signs",
+   "issue": 114,
+   "row": "mod",
+   "title": "7 and -7 by 3 and -3: the server's remainder and quotient, positiveModulo, and the floored pair",
+   "sql": "SELECT arrayStringConcat(groupArray(concat(toString(a), ',', toString(b), ': % ', toString(a % b), ' intDiv ', toString(intDiv(a, b)), ' positiveModulo ', toString(positiveModulo(a, b)), ' floored mod ', toString(moduloOrNull(moduloOrNull(a, b) + b, b)), ' floored div ', toString(intDivOrNull(a - moduloOrNull(moduloOrNull(a, b) + b, b), b)))), '; ') AS pairs FROM values('a Int32, b Int32', (7, 3), (-7, 3), (7, -3), (-7, -3), (-6, 3))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "pairs": "7,3: % 1 intDiv 2 positiveModulo 1 floored mod 1 floored div 2; -7,3: % -1 intDiv -2 positiveModulo 2 floored mod 2 floored div -3; 7,-3: % 1 intDiv -2 positiveModulo 1 floored mod -2 floored div -3; -7,-3: % -1 intDiv 2 positiveModulo 2 floored mod -1 floored div 2; -6,3: % 0 intDiv -2 positiveModulo 0 floored mod 0 floored div -2"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "pairs": "7,3: % 1 intDiv 2 positiveModulo 1 floored mod 1 floored div 2; -7,3: % -1 intDiv -2 positiveModulo 2 floored mod 2 floored div -3; 7,-3: % 1 intDiv -2 positiveModulo 1 floored mod -2 floored div -3; -7,-3: % -1 intDiv 2 positiveModulo 2 floored mod -1 floored div 2; -6,3: % 0 intDiv -2 positiveModulo 0 floored mod 0 floored div -2"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mod-zero",
+   "issue": 114,
+   "row": "mod",
+   "title": "A zero divisor, and the smallest Int64 by -1, through the OrNull functions",
+   "sql": "SELECT ifNull(toString(moduloOrNull(a, b)), 'NULL') AS mod_by_zero, ifNull(toString(intDivOrNull(a, b)), 'NULL') AS div_by_zero, toTypeName(moduloOrNull(a, b)) AS mod_type, ifNull(toString(intDivOrNull(toInt64(-9223372036854775808), toInt64(-1))), 'NULL') AS smallest_by_minus_one FROM values('a Int32, b Int32', (7, 0))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "mod_by_zero": "NULL",
+       "div_by_zero": "NULL",
+       "mod_type": "Nullable(Int64)",
+       "smallest_by_minus_one": "NULL"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "mod_by_zero": "NULL",
+       "div_by_zero": "NULL",
+       "mod_type": "Nullable(Int64)",
+       "smallest_by_minus_one": "NULL"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "mod-float",
+   "issue": 114,
+   "row": "mod",
+   "title": "The remainder of floats and of decimals, and a float by zero",
+   "sql": "SELECT toString(materialize(-7.5) % 2) AS float_remainder, toTypeName(materialize(-7.5) % 2) AS float_type, toString(materialize(7.5) % 0.) AS float_by_zero, ifNull(toString(moduloOrNull(materialize(7.5), 0.)), 'NULL') AS float_by_zero_or_null, toString(toDecimal32('-7.50', 2) % toDecimal32('2.00', 2)) AS decimal_remainder, toTypeName(toDecimal32('-7.50', 2) % toDecimal32('2.00', 2)) AS decimal_type",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "float_remainder": "-1.5",
+       "float_type": "Float64",
+       "float_by_zero": "nan",
+       "float_by_zero_or_null": "NULL",
+       "decimal_remainder": "-1.5",
+       "decimal_type": "Decimal(9, 2)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "float_remainder": "-1.5",
+       "float_type": "Float64",
+       "float_by_zero": "nan",
+       "float_by_zero_or_null": "NULL",
+       "decimal_remainder": "-1.5",
+       "decimal_type": "Decimal(9, 2)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "functions",
+   "issue": 114,
+   "row": "built-ins",
+   "title": "Which of the candidate server functions exist",
+   "sql": "SELECT arrayStringConcat(arraySort(groupArray(name)), ' ') AS present FROM system.functions WHERE name IN ('lengthUTF8', 'length', 'lowerUTF8', 'upperUTF8', 'substringUTF8', 'substring', 'position', 'startsWith', 'endsWith', 'like', 'toStartOfInterval', 'toYear', 'toMonth', 'toDayOfMonth', 'toHour', 'toMinute', 'toSecond', 'arrayElementOrNull', 'has', 'arrayMap', 'arrayFilter', 'mapKeys', 'mapContains', 'moduloOrNull', 'intDivOrNull', 'positiveModulo', 'lagInFrame', 'isNaN')",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "present": "arrayElementOrNull arrayFilter arrayMap endsWith has intDivOrNull isNaN lagInFrame length lengthUTF8 like lowerUTF8 mapContains mapKeys moduloOrNull position positiveModulo startsWith substring substringUTF8 toDayOfMonth toHour toMinute toMonth toSecond toStartOfInterval toYear upperUTF8"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "present": "arrayElementOrNull arrayFilter arrayMap endsWith has intDivOrNull isNaN lagInFrame length lengthUTF8 like lowerUTF8 mapContains mapKeys moduloOrNull position positiveModulo startsWith substring substringUTF8 toDayOfMonth toHour toMinute toMonth toSecond toStartOfInterval toYear upperUTF8"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "str",
+   "issue": 114,
+   "row": "built-ins",
+   "title": ".str on 'Zés ÑO' (6 characters, 8 bytes): S19",
+   "sql": "SELECT lengthUTF8(s) AS str_len, length(s) AS bytes_len, lowerUTF8(s) AS str_lower, upperUTF8(s) AS str_upper, lower(s) AS lower_by_bytes, substringUTF8(s, 2, 3) AS str_slice, hex(substring(s, 2, 3)) AS bytes_slice, position(s, 'é') > 0 AS contains, startsWith(s, 'Zé') AS starts_with, endsWith(s, 'ÑO') AS ends_with, s LIKE 'Z_s%' AS like_one_character, s LIKE 'Z__s%' AS like_two_bytes FROM values('s String', ('Zés ÑO'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "str_len": "6",
+       "bytes_len": "8",
+       "str_lower": "zés ño",
+       "str_upper": "ZÉS ÑO",
+       "lower_by_bytes": "zés Ño",
+       "str_slice": "és ",
+       "bytes_slice": "C3A973",
+       "contains": "1",
+       "starts_with": "1",
+       "ends_with": "1",
+       "like_one_character": "1",
+       "like_two_bytes": "0"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "str_len": "6",
+       "bytes_len": "8",
+       "str_lower": "zés ño",
+       "str_upper": "ZÉS ÑO",
+       "lower_by_bytes": "zés Ño",
+       "str_slice": "és ",
+       "bytes_slice": "C3A973",
+       "contains": "1",
+       "starts_with": "1",
+       "ends_with": "1",
+       "like_one_character": "1",
+       "like_two_bytes": "0"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "str-types",
+   "issue": 114,
+   "row": "built-ins",
+   "title": ".str on NULL and on LowCardinality: the types that come back",
+   "sql": "SELECT ifNull(toString(lengthUTF8(s)), 'NULL') AS len_of_null, toTypeName(lengthUTF8(s)) AS len_type, toTypeName(lowerUTF8(l)) AS lower_of_low_cardinality, toTypeName(lengthUTF8(l)) AS len_of_low_cardinality FROM values('s Nullable(String), l LowCardinality(String)', (NULL, 'a'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "len_of_null": "NULL",
+       "len_type": "Nullable(UInt64)",
+       "lower_of_low_cardinality": "LowCardinality(String)",
+       "len_of_low_cardinality": "LowCardinality(UInt64)"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "len_of_null": "NULL",
+       "len_type": "Nullable(UInt64)",
+       "lower_of_low_cardinality": "LowCardinality(String)",
+       "len_of_low_cardinality": "LowCardinality(UInt64)"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "str-slice-zero",
+   "issue": 114,
+   "row": "built-ins",
+   "title": "A slice that starts at index 0",
+   "sql": "SELECT substringUTF8(s, 0, 2) AS slice FROM values('s String', ('héllo'))",
+   "params": {},
+   "raises": true,
+   "answers": {
+    "play": {
+     "code": 135,
+     "error": "Indices in strings are 1-based: while executing function substringUTF8 on arguments __table1.s String String(size = 0), 0_UInt8 UInt8 Const(size = 0, UInt8(size = 1)), 2_UInt8 UInt8 Const(size = 0, UInt8(size = 1)). (ZERO_ARRAY_OR_TUPLE_INDEX) (version 26.12.1.396 (official build))"
+    },
+    "cloud": {
+     "code": 135,
+     "error": "Indices in strings are 1-based: while executing function substringUTF8 on arguments __table1.s String String(size = 0), 0_UInt8 UInt8 Const(size = 0, UInt8(size = 1)), 2_UInt8 UInt8 Const(size = 0, UInt8(size = 1)). (ZERO_ARRAY_OR_TUPLE_INDEX) (version 26.11.1.1102 (official build))"
+    }
+   }
+  },
+  {
+   "id": "dt-parts",
+   "issue": 114,
+   "row": "built-ins",
+   "title": ".dt parts of 2026-12-31 20:10:05 UTC, in Kolkata, in UTC, and with no zone stated",
+   "sql": "SELECT toYear(t, 'Asia/Kolkata') AS year, toMonth(t, 'Asia/Kolkata') AS month, toDayOfMonth(t, 'Asia/Kolkata') AS day, toHour(t, 'Asia/Kolkata') AS hour, toMinute(t, 'Asia/Kolkata') AS minute_kolkata, toMinute(t, 'UTC') AS minute_utc, toMinute(t) AS minute_unstated, toSecond(t) AS second, toTypeName(toYear(t)) AS year_type, toTypeName(toMinute(t)) AS minute_type FROM values('t DateTime(\\'UTC\\')', ('2026-12-31 20:10:05'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "year": "2027",
+       "month": "1",
+       "day": "1",
+       "hour": "1",
+       "minute_kolkata": "40",
+       "minute_utc": "10",
+       "minute_unstated": "10",
+       "second": "5",
+       "year_type": "UInt16",
+       "minute_type": "UInt8"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "year": "2027",
+       "month": "1",
+       "day": "1",
+       "hour": "1",
+       "minute_kolkata": "40",
+       "minute_utc": "10",
+       "minute_unstated": "10",
+       "second": "5",
+       "year_type": "UInt16",
+       "minute_type": "UInt8"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "dt-floor",
+   "issue": 114,
+   "row": "built-ins",
+   "title": ".dt.floor: the type of a bucket of 15 minutes, a day in New York, a month, and 250 ms",
+   "sql": "SELECT toTypeName(toStartOfInterval(t, INTERVAL 15 MINUTE)) AS minutes, toTypeName(toStartOfInterval(t, INTERVAL 1 DAY, 'America/New_York')) AS day, toTypeName(toStartOfInterval(t, INTERVAL 1 MONTH, 'UTC')) AS month, toTypeName(toStartOfInterval(t64, INTERVAL 250 MILLISECOND)) AS milliseconds, toString(toStartOfInterval(t, INTERVAL 1 MONTH, 'UTC')) AS month_value FROM values('t DateTime(\\'UTC\\'), t64 DateTime64(3, \\'UTC\\')', ('2026-12-31 20:10:05', '2026-12-31 20:10:05.123'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "minutes": "DateTime('UTC')",
+       "day": "DateTime('America/New_York')",
+       "month": "DateTime('UTC')",
+       "milliseconds": "DateTime64(3, 'UTC')",
+       "month_value": "2026-12-01 00:00:00"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "minutes": "DateTime('UTC')",
+       "day": "DateTime('America/New_York')",
+       "month": "Date",
+       "milliseconds": "DateTime64(3, 'UTC')",
+       "month_value": "2026-12-01"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "plus-types",
+   "issue": 114,
+   "row": "plus, minus",
+   "title": "The type of a time or a date plus a length",
+   "sql": "SELECT toTypeName(t + INTERVAL 300 SECOND) AS datetime_plus_seconds, toTypeName(t + INTERVAL 5 MILLISECOND) AS datetime_plus_ms, toTypeName(t64 + INTERVAL 1 NANOSECOND) AS datetime64_3_plus_ns, toTypeName(d + INTERVAL 1 DAY) AS date_plus_day, toTypeName(d + INTERVAL 1 HOUR) AS date_plus_hour, toString(d + INTERVAL 1 HOUR) AS date_plus_hour_value FROM values('t DateTime(\\'UTC\\'), t64 DateTime64(3, \\'UTC\\'), d Date', ('2026-12-31 20:10:05', '2026-12-31 20:10:05.123', '2026-12-31'))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "datetime_plus_seconds": "DateTime('UTC')",
+       "datetime_plus_ms": "DateTime64(3, 'UTC')",
+       "datetime64_3_plus_ns": "DateTime64(9, 'UTC')",
+       "date_plus_day": "Date",
+       "date_plus_hour": "DateTime",
+       "date_plus_hour_value": "2026-12-31 01:00:00"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "datetime_plus_seconds": "DateTime('UTC')",
+       "datetime_plus_ms": "DateTime64(3, 'UTC')",
+       "datetime64_3_plus_ns": "DateTime64(9, 'UTC')",
+       "date_plus_day": "Date",
+       "date_plus_hour": "DateTime",
+       "date_plus_hour_value": "2026-12-31 01:00:00"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "arr",
+   "issue": 114,
+   "row": "built-ins",
+   "title": ".arr on [10, 20, 30]: at 1, 9, 0 and -1; contains; map; filter",
+   "sql": "SELECT length(a) AS len, ifNull(toString(arrayElementOrNull(a, 1)), 'NULL') AS at_1, ifNull(toString(arrayElementOrNull(a, 9)), 'NULL') AS at_9, ifNull(toString(arrayElementOrNull(a, 0)), 'NULL') AS at_0, ifNull(toString(arrayElementOrNull(a, -1)), 'NULL') AS at_minus_1, has(a, 20) AS contains, toString(arrayMap(v -> v + 1, a)) AS mapped, toString(arrayFilter(v -> v > 10, a)) AS filtered FROM values('a Array(UInt8)', ([10, 20, 30]))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "len": "3",
+       "at_1": "10",
+       "at_9": "NULL",
+       "at_0": "NULL",
+       "at_minus_1": "30",
+       "contains": "1",
+       "mapped": "[11,21,31]",
+       "filtered": "[20,30]"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "len": "3",
+       "at_1": "10",
+       "at_9": "NULL",
+       "at_0": "NULL",
+       "at_minus_1": "30",
+       "contains": "1",
+       "mapped": "[11,21,31]",
+       "filtered": "[20,30]"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "arr-lambda",
+   "issue": 114,
+   "row": "built-ins",
+   "title": "A lambda inside a lambda: the inner one shadowing the name, and each numbered by its depth",
+   "sql": "SELECT toString(arrayMap(v -> arrayMap(v -> v * 2, [v, v + 1]), a)) AS shadowed, toString(arrayMap(_chdf_v0 -> arrayMap(_chdf_v1 -> _chdf_v0 + _chdf_v1, [1, 2]), a)) AS numbered FROM values('a Array(UInt8)', ([10, 20]))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "shadowed": "[[20,22],[40,42]]",
+       "numbered": "[[11,12],[21,22]]"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "shadowed": "[[20,22],[40,42]]",
+       "numbered": "[[11,12],[21,22]]"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "collations",
+   "issue": 114,
+   "row": "collate",
+   "title": "The collation names the server lists, and how many are a plain word",
+   "sql": "SELECT count() AS collations, countIf(match(name, '^[A-Za-z][A-Za-z0-9_]*$')) AS plain_words, max(length(name)) AS longest FROM system.collations",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "collations": "145",
+       "plain_words": "145",
+       "longest": "11"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "collations": "145",
+       "plain_words": "145",
+       "longest": "11"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "collate",
+   "issue": 114,
+   "row": "collate",
+   "title": "b, B, é, z, a, Z sorted by bytes and under COLLATE 'en'",
+   "sql": "SELECT (SELECT arrayStringConcat(groupArray(s), ' ') FROM (SELECT s FROM values('s String', ('b'), ('B'), ('é'), ('z'), ('a'), ('Z')) ORDER BY s ASC NULLS LAST)) AS by_bytes, (SELECT arrayStringConcat(groupArray(s), ' ') FROM (SELECT s FROM values('s String', ('b'), ('B'), ('é'), ('z'), ('a'), ('Z')) ORDER BY s ASC NULLS LAST COLLATE 'en')) AS collated",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "by_bytes": "B Z a b z é",
+       "collated": "a b B é z Z"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "by_bytes": "B Z a b z é",
+       "collated": "a b B é z Z"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "map",
+   "issue": 114,
+   "row": "built-ins",
+   "title": "A map with the key 'a': its keys, and the value at an absent key",
+   "sql": "SELECT toString(mapKeys(m)) AS keys, toString(m['b']) AS at_absent, ifNull(toString(if(mapContains(m, 'b'), m['b'], NULL)), 'NULL') AS at_absent_guarded FROM values('m Map(String, UInt8)', (map('a', 1)))",
+   "params": {},
+   "raises": false,
+   "answers": {
+    "play": {
+     "rows": [
+      {
+       "keys": "['a']",
+       "at_absent": "0",
+       "at_absent_guarded": "NULL"
+      }
+     ]
+    },
+    "cloud": {
+     "rows": [
+      {
+       "keys": "['a']",
+       "at_absent": "0",
+       "at_absent_guarded": "NULL"
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

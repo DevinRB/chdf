@@ -1,0 +1,1089 @@
+{
+ "ranAt": "2026-11-27T02:00:52Z",
+ "version": "26.11.1.1",
+ "probes": [
+  {
+   "id": "nan-compare",
+   "answer": {
+    "rows": [
+     {
+      "eq": "0",
+      "ne": "1",
+      "lt": "0",
+      "le": "0",
+      "gt": "0",
+      "ge": "0",
+      "lt_one": "0",
+      "gt_one": "0",
+      "in_literal": "1",
+      "in_bound": "1",
+      "not_in": "0",
+      "between": "0",
+      "eq_bound": "0",
+      "has": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-order-asc-last",
+   "answer": {
+    "rows": [
+     {
+      "sorted": "-inf 0 1 inf nan NULL"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-order-desc-last",
+   "answer": {
+    "rows": [
+     {
+      "sorted": "inf 1 0 -inf nan NULL"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-order-asc-first",
+   "answer": {
+    "rows": [
+     {
+      "sorted": "NULL nan -inf 0 1 inf"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-order-desc-first",
+   "answer": {
+    "rows": [
+     {
+      "sorted": "NULL nan inf 1 0 -inf"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-reduce-first",
+   "answer": {
+    "rows": [
+     {
+      "min": "1",
+      "max": "3",
+      "median": "2",
+      "mean": "nan",
+      "sum": "nan",
+      "count": "3",
+      "nunique": "3"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-reduce-middle",
+   "answer": {
+    "rows": [
+     {
+      "min": "1",
+      "max": "3",
+      "median": "2",
+      "mean": "nan",
+      "sum": "nan",
+      "count": "3",
+      "nunique": "3"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-reduce-last",
+   "answer": {
+    "rows": [
+     {
+      "min": "1",
+      "max": "3",
+      "median": "2",
+      "mean": "nan",
+      "sum": "nan",
+      "count": "3",
+      "nunique": "3"
+     }
+    ]
+   }
+  },
+  {
+   "id": "nan-reduce-only",
+   "answer": {
+    "rows": [
+     {
+      "min": "nan",
+      "max": "nan",
+      "median": "nan",
+      "mean": "nan",
+      "sum": "nan",
+      "count": "2",
+      "nunique": "1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "zero-in",
+   "answer": {
+    "rows": [
+     {
+      "eq": "1",
+      "in_literal": "0",
+      "in_bound": "0",
+      "has": "1",
+      "in_both_zeros": "1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "zero-or-chain",
+   "answer": {
+    "rows": [
+     {
+      "alone": "1",
+      "chain_of_two": "1",
+      "chain_of_three": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "zero-or-chain-no-rewrite",
+   "answer": {
+    "rows": [
+     {
+      "chain_of_three": "1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "zero-in-list-closed",
+   "answer": {
+    "rows": [
+     {
+      "member": "0=1 -0=1 nan=0 5=1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "float-identity-bits",
+   "answer": {
+    "rows": [
+     {
+      "written": "7FF8000000000000",
+      "zero_over_zero": "FFF8000000000000",
+      "inf_minus_inf": "FFF8000000000000",
+      "log_minus_one": "7FF8000000000000"
+     }
+    ]
+   }
+  },
+  {
+   "id": "float-identity-group",
+   "answer": {
+    "rows": [
+     {
+      "groups": "-0:1 0:1 1:1 nan:2"
+     }
+    ]
+   }
+  },
+  {
+   "id": "float-identity-distinct",
+   "answer": {
+    "rows": [
+     {
+      "nunique": "4",
+      "distinct_rows": "4"
+     }
+    ]
+   }
+  },
+  {
+   "id": "float-identity-payload",
+   "answer": {
+    "rows": [
+     {
+      "groups": "3"
+     }
+    ]
+   }
+  },
+  {
+   "id": "float-key-canonical",
+   "answer": {
+    "rows": [
+     {
+      "groups": "0:2 1:1 nan:2",
+      "type": "Float64",
+      "nunique": "3"
+     }
+    ]
+   }
+  },
+  {
+   "id": "float-key-canonical-nullable",
+   "answer": {
+    "rows": [
+     {
+      "nullable_groups": "0:2 NULL:2 nan:1",
+      "float32_groups": "0:2 1.5:1 nan:1",
+      "float32_type": "Float32"
+     }
+    ]
+   }
+  },
+  {
+   "id": "signed-zero-minus-first",
+   "answer": {
+    "rows": [
+     {
+      "min": "-0",
+      "max": "-0",
+      "sum": "0",
+      "mean": "0",
+      "median": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "signed-zero-plus-first",
+   "answer": {
+    "rows": [
+     {
+      "min": "0",
+      "max": "0",
+      "sum": "0",
+      "mean": "0",
+      "median": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "signed-zero-minus-only",
+   "answer": {
+    "rows": [
+     {
+      "min": "-0",
+      "max": "-0",
+      "sum": "0",
+      "mean": "0",
+      "median": "-0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "signed-zero-sources",
+   "answer": {
+    "rows": [
+     {
+      "round": "-0",
+      "ceil": "-0",
+      "product": "-0",
+      "negation": "-0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "enum-order",
+   "answer": {
+    "rows": [
+     {
+      "sorted": "c b a",
+      "min": "c",
+      "max": "a",
+      "type": "Enum8('c' = -1, 'b' = 1, 'a' = 2)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "enum-compare",
+   "answer": {
+    "rows": [
+     {
+      "a_lt_b": "0",
+      "eq_label": "1",
+      "lt_label": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "uuid-order",
+   "answer": {
+    "rows": [
+     {
+      "sorted": "00000000-0000-0000-0000-000000000000 00000002-0000-0000-0000-000000000000 00000000-0000-0002-0000-000000000001 00000000-0000-0001-0000-000000000002 00000001-0000-0000-0001-000000000000 61f0c404-5cb3-11e7-907b-a6006ad3dba0",
+      "larger_first_half_is_less": "1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "ip-order",
+   "answer": {
+    "rows": [
+     {
+      "ipv4": "2.0.0.10 9.255.255.255 10.0.0.2 192.168.0.1",
+      "ipv6": "::2 ::ffff:10.0.0.1 ::1:0:0:0:1 1:: 2001:db8::1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decimal-vs-float",
+   "answer": {
+    "rows": [
+     {
+      "compared": "0.1 = 0.1; 1.5 = 1.5; 0.3 < 0.30000000000000004"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decimal-vs-float-scale",
+   "answer": {
+    "rows": [
+     {
+      "against_float_one_tenth": "0.1 <; 0.100000000000000005551115123125 =; 0.10000000000000001 =; 0.10000000000000002 >"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decimal-vs-float-wide",
+   "answer": {
+    "rows": [
+     {
+      "decimal_equals_float": "1",
+      "integer_equals_float": "0",
+      "integer_greater": "1",
+      "decimal_as_float_equals": "1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "date-vs-time",
+   "answer": {
+    "rows": [
+     {
+      "equals_utc_midnight": "1",
+      "equals_new_york_midnight": "1",
+      "equals_tokyo_midnight": "1",
+      "utc_instant": "1767225600",
+      "new_york_instant": "1767243600",
+      "tokyo_instant": "1767193200"
+     }
+    ]
+   }
+  },
+  {
+   "id": "date-vs-time-order",
+   "answer": {
+    "rows": [
+     {
+      "before_noon": "1",
+      "after_the_evening_before": "1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "date-vs-time-session",
+   "answer": {
+    "rows": [
+     {
+      "equals_plain": "1",
+      "plain_instant": "1767193200",
+      "stated_utc_equals_new_york": "0",
+      "stated_new_york_equals_new_york": "1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "in-empty-bound",
+   "answer": {
+    "rows": [
+     {
+      "is_in": "NULL 0",
+      "not_in": "NULL 1",
+      "type": "Nullable(UInt8)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "in-empty-guarded",
+   "answer": {
+    "rows": [
+     {
+      "is_in": "0 0 0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "in-one-guarded",
+   "answer": {
+    "rows": [
+     {
+      "guarded": "NULL 1 0",
+      "plain": "NULL 1 0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mean-overflow",
+   "answer": {
+    "rows": [
+     {
+      "as_lowered": "-1",
+      "through_float": "9223372036854776000",
+      "over_wide_sum": "9223372036854776000",
+      "type": "Nullable(Float64)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mean-exact",
+   "answer": {
+    "rows": [
+     {
+      "as_lowered": "6755399441055745",
+      "through_float": "6755399441055744",
+      "over_wide_sum": "6755399441055745"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mean-wider",
+   "answer": {
+    "rows": [
+     {
+      "int128_as_lowered": "-1",
+      "int128_over_wide_sum": "1.7014118346046923e38",
+      "uint256_as_lowered": "5.78960446186581e76",
+      "uint256_through_float": "1.157920892373162e77"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mean-empty",
+   "answer": {
+    "rows": [
+     {
+      "over_wide_sum": "NULL"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decimal-sum-overflow",
+   "answer": {
+    "rows": [
+     {
+      "as_lowered": "-14028236692093846346337460743.1768211458",
+      "type": "Decimal(38, 10)",
+      "over_wide_sum": "19999999999999999999999999999.9999999998",
+      "wide_type": "Decimal(76, 10)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decimal-sum-types",
+   "answer": {
+    "rows": [
+     {
+      "of_9": "Decimal(38, 2)",
+      "of_18": "Decimal(38, 4)",
+      "of_19": "Decimal(38, 4)",
+      "of_38": "Decimal(38, 10)",
+      "of_76": "Decimal(76, 0)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decimal-add-overflow",
+   "answer": {
+    "code": 407,
+    "error": "Decimal math overflow: while executing 'FUNCTION plus(__table1.a : 1, __table1.a :: 1) -> plus(__table1.a, __table1.a) Decimal(38, 10) : 0'. (DECIMAL_OVERFLOW)"
+   }
+  },
+  {
+   "id": "decimal-narrow-back",
+   "answer": {
+    "rows": [
+     {
+      "back": "4"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decimal-narrow-back-overflow",
+   "answer": {
+    "code": 407,
+    "error": "Decimal convert overflow: 199999999999999999999999999999999999998 is not in range (-170141183460469231731687303715884105728, 170141183460469231731687303715884105727): while executing 'FUNCTION toDecimal128(sum(toDecimal256(__table1.a, 10_UInt8)) :: 0, 10_UInt8 :: 1) -> toDe"
+   }
+  },
+  {
+   "id": "datetime-param-0",
+   "answer": {
+    "code": 41,
+    "error": "Cannot parse DateTime: value 0 cannot be parsed as DateTime('UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME)"
+   }
+  },
+  {
+   "id": "datetime-param-1",
+   "answer": {
+    "code": 41,
+    "error": "Cannot parse DateTime: value 9999 cannot be parsed as DateTime('UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME)"
+   }
+  },
+  {
+   "id": "datetime-param-2",
+   "answer": {
+    "rows": [
+     {
+      "seconds": "10000"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime-param-3",
+   "answer": {
+    "rows": [
+     {
+      "seconds": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime-param-4",
+   "answer": {
+    "rows": [
+     {
+      "seconds": "9999"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime-param-5",
+   "answer": {
+    "code": 457,
+    "error": "Value 1970-01-01T00:00:00Z cannot be parsed as DateTime('UTC') for query parameter 'p' because it isn't parsed completely: only 19 of 20 bytes was parsed: 1970-01-01T00:00:00. (BAD_QUERY_PARAMETER)"
+   }
+  },
+  {
+   "id": "datetime64-param-0",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime64-param-1",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "999000"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime64-param-2",
+   "answer": {
+    "code": 41,
+    "error": "Cannot parse DateTime 1000.000: value 1000.000 cannot be parsed as DateTime64(3, 'UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME)"
+   }
+  },
+  {
+   "id": "datetime64-param-3",
+   "answer": {
+    "code": 41,
+    "error": "Cannot parse DateTime 9999.000: value 9999.000 cannot be parsed as DateTime64(3, 'UTC') for query parameter 'p'. (CANNOT_PARSE_DATETIME)"
+   }
+  },
+  {
+   "id": "datetime64-param-4",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "10000000"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime64-param-5",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "500"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime64-param-6",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime64-param-7",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "1000000"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime64-param-8",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "-500"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime64-param-9",
+   "answer": {
+    "rows": [
+     {
+      "milliseconds": "-2208988800000"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime-param-session",
+   "answer": {
+    "rows": [
+     {
+      "epoch_seconds": "0",
+      "before_epoch_ms": "-500",
+      "march_fourth": "1772600767"
+     }
+    ]
+   }
+  },
+  {
+   "id": "datetime-param-ends",
+   "answer": {
+    "rows": [
+     {
+      "one_nanosecond": "1",
+      "datetime_last": "4294967295",
+      "datetime64_last": "10413791999999"
+     }
+    ]
+   }
+  },
+  {
+   "id": "result-types",
+   "answer": {
+    "rows": [
+     {
+      "comparison": "LowCardinality(UInt8)",
+      "membership_nullable": "Nullable(UInt8)",
+      "low_cardinality": "LowCardinality(String)",
+      "function_of_low_cardinality": "LowCardinality(String)",
+      "conjunction": "Nullable(UInt8)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mod-types",
+   "answer": {
+    "rows": [
+     {
+      "Int8 % Int8": "Int16",
+      "Int8 % Int16": "Int32",
+      "Int8 % Int32": "Int64",
+      "Int8 % Int64": "Int64",
+      "Int8 % Int128": "Int128",
+      "Int8 % Int256": "Int256",
+      "Int8 % UInt8": "Int16",
+      "Int8 % UInt16": "Int32",
+      "Int8 % UInt32": "Int64",
+      "Int8 % UInt64": "Int64",
+      "Int8 % UInt128": "Int128",
+      "Int8 % UInt256": "Int256",
+      "Int16 % Int8": "Int16",
+      "Int16 % Int16": "Int32",
+      "Int16 % Int32": "Int64",
+      "Int16 % Int64": "Int64",
+      "Int16 % Int128": "Int128",
+      "Int16 % Int256": "Int256",
+      "Int16 % UInt8": "Int16",
+      "Int16 % UInt16": "Int32",
+      "Int16 % UInt32": "Int64",
+      "Int16 % UInt64": "Int64",
+      "Int16 % UInt128": "Int128",
+      "Int16 % UInt256": "Int256",
+      "Int32 % Int8": "Int16",
+      "Int32 % Int16": "Int32",
+      "Int32 % Int32": "Int64",
+      "Int32 % Int64": "Int64",
+      "Int32 % Int128": "Int128",
+      "Int32 % Int256": "Int256",
+      "Int32 % UInt8": "Int16",
+      "Int32 % UInt16": "Int32",
+      "Int32 % UInt32": "Int64",
+      "Int32 % UInt64": "Int64",
+      "Int32 % UInt128": "Int128",
+      "Int32 % UInt256": "Int256",
+      "Int64 % Int8": "Int16",
+      "Int64 % Int16": "Int32",
+      "Int64 % Int32": "Int64",
+      "Int64 % Int64": "Int64",
+      "Int64 % Int128": "Int128",
+      "Int64 % Int256": "Int256",
+      "Int64 % UInt8": "Int16",
+      "Int64 % UInt16": "Int32",
+      "Int64 % UInt32": "Int64",
+      "Int64 % UInt64": "Int64",
+      "Int64 % UInt128": "Int128",
+      "Int64 % UInt256": "Int256",
+      "Int128 % Int8": "Int16",
+      "Int128 % Int16": "Int32",
+      "Int128 % Int32": "Int64",
+      "Int128 % Int64": "Int64",
+      "Int128 % Int128": "Int128",
+      "Int128 % Int256": "Int256",
+      "Int128 % UInt8": "Int16",
+      "Int128 % UInt16": "Int32",
+      "Int128 % UInt32": "Int64",
+      "Int128 % UInt64": "Int64",
+      "Int128 % UInt128": "Int128",
+      "Int128 % UInt256": "Int256",
+      "Int256 % Int8": "Int16",
+      "Int256 % Int16": "Int32",
+      "Int256 % Int32": "Int64",
+      "Int256 % Int64": "Int64",
+      "Int256 % Int128": "Int128",
+      "Int256 % Int256": "Int256",
+      "Int256 % UInt8": "Int16",
+      "Int256 % UInt16": "Int32",
+      "Int256 % UInt32": "Int64",
+      "Int256 % UInt64": "Int64",
+      "Int256 % UInt128": "Int128",
+      "Int256 % UInt256": "Int256",
+      "UInt8 % Int8": "UInt8",
+      "UInt8 % Int16": "UInt16",
+      "UInt8 % Int32": "UInt32",
+      "UInt8 % Int64": "UInt64",
+      "UInt8 % Int128": "UInt128",
+      "UInt8 % Int256": "UInt256",
+      "UInt8 % UInt8": "UInt8",
+      "UInt8 % UInt16": "UInt16",
+      "UInt8 % UInt32": "UInt32",
+      "UInt8 % UInt64": "UInt64",
+      "UInt8 % UInt128": "UInt128",
+      "UInt8 % UInt256": "UInt256",
+      "UInt16 % Int8": "UInt8",
+      "UInt16 % Int16": "UInt16",
+      "UInt16 % Int32": "UInt32",
+      "UInt16 % Int64": "UInt64",
+      "UInt16 % Int128": "UInt128",
+      "UInt16 % Int256": "UInt256",
+      "UInt16 % UInt8": "UInt8",
+      "UInt16 % UInt16": "UInt16",
+      "UInt16 % UInt32": "UInt32",
+      "UInt16 % UInt64": "UInt64",
+      "UInt16 % UInt128": "UInt128",
+      "UInt16 % UInt256": "UInt256",
+      "UInt32 % Int8": "UInt8",
+      "UInt32 % Int16": "UInt16",
+      "UInt32 % Int32": "UInt32",
+      "UInt32 % Int64": "UInt64",
+      "UInt32 % Int128": "UInt128",
+      "UInt32 % Int256": "UInt256",
+      "UInt32 % UInt8": "UInt8",
+      "UInt32 % UInt16": "UInt16",
+      "UInt32 % UInt32": "UInt32",
+      "UInt32 % UInt64": "UInt64",
+      "UInt32 % UInt128": "UInt128",
+      "UInt32 % UInt256": "UInt256",
+      "UInt64 % Int8": "UInt8",
+      "UInt64 % Int16": "UInt16",
+      "UInt64 % Int32": "UInt32",
+      "UInt64 % Int64": "UInt64",
+      "UInt64 % Int128": "UInt128",
+      "UInt64 % Int256": "UInt256",
+      "UInt64 % UInt8": "UInt8",
+      "UInt64 % UInt16": "UInt16",
+      "UInt64 % UInt32": "UInt32",
+      "UInt64 % UInt64": "UInt64",
+      "UInt64 % UInt128": "UInt128",
+      "UInt64 % UInt256": "UInt256",
+      "UInt128 % Int8": "UInt8",
+      "UInt128 % Int16": "UInt16",
+      "UInt128 % Int32": "UInt32",
+      "UInt128 % Int64": "UInt64",
+      "UInt128 % Int128": "UInt128",
+      "UInt128 % Int256": "UInt256",
+      "UInt128 % UInt8": "UInt8",
+      "UInt128 % UInt16": "UInt16",
+      "UInt128 % UInt32": "UInt32",
+      "UInt128 % UInt64": "UInt64",
+      "UInt128 % UInt128": "UInt128",
+      "UInt128 % UInt256": "UInt256",
+      "UInt256 % Int8": "UInt8",
+      "UInt256 % Int16": "UInt16",
+      "UInt256 % Int32": "UInt32",
+      "UInt256 % Int64": "UInt64",
+      "UInt256 % Int128": "UInt128",
+      "UInt256 % Int256": "UInt256",
+      "UInt256 % UInt8": "UInt8",
+      "UInt256 % UInt16": "UInt16",
+      "UInt256 % UInt32": "UInt32",
+      "UInt256 % UInt64": "UInt64",
+      "UInt256 % UInt128": "UInt128",
+      "UInt256 % UInt256": "UInt256"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mod-signs",
+   "answer": {
+    "rows": [
+     {
+      "pairs": "7,3: % 1 intDiv 2 positiveModulo 1 floored mod 1 floored div 2; -7,3: % -1 intDiv -2 positiveModulo 2 floored mod 2 floored div -3; 7,-3: % 1 intDiv -2 positiveModulo 1 floored mod -2 floored div -3; -7,-3: % -1 intDiv 2 positiveModulo 2 floored mod -1 floored div 2; -6,3: % 0 intDiv -2 positiveModulo 0 floored mod 0 floored div -2"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mod-zero",
+   "answer": {
+    "rows": [
+     {
+      "mod_by_zero": "NULL",
+      "div_by_zero": "NULL",
+      "mod_type": "Nullable(Int64)",
+      "smallest_by_minus_one": "NULL"
+     }
+    ]
+   }
+  },
+  {
+   "id": "mod-float",
+   "answer": {
+    "rows": [
+     {
+      "float_remainder": "-1.5",
+      "float_type": "Float64",
+      "float_by_zero": "nan",
+      "float_by_zero_or_null": "NULL",
+      "decimal_remainder": "-1.5",
+      "decimal_type": "Decimal(9, 2)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "functions",
+   "answer": {
+    "rows": [
+     {
+      "present": "arrayElementOrNull arrayFilter arrayMap endsWith has intDivOrNull isNaN lagInFrame length lengthUTF8 like lowerUTF8 mapContains mapKeys moduloOrNull position positiveModulo startsWith substring substringUTF8 toDayOfMonth toHour toMinute toMonth toSecond toStartOfInterval toYear upperUTF8"
+     }
+    ]
+   }
+  },
+  {
+   "id": "str",
+   "answer": {
+    "rows": [
+     {
+      "str_len": "6",
+      "bytes_len": "8",
+      "str_lower": "zés ño",
+      "str_upper": "ZÉS ÑO",
+      "lower_by_bytes": "zés Ño",
+      "str_slice": "és ",
+      "bytes_slice": "C3A973",
+      "contains": "1",
+      "starts_with": "1",
+      "ends_with": "1",
+      "like_one_character": "1",
+      "like_two_bytes": "0"
+     }
+    ]
+   }
+  },
+  {
+   "id": "str-types",
+   "answer": {
+    "rows": [
+     {
+      "len_of_null": "NULL",
+      "len_type": "Nullable(UInt64)",
+      "lower_of_low_cardinality": "LowCardinality(String)",
+      "len_of_low_cardinality": "LowCardinality(UInt64)"
+     }
+    ]
+   }
+  },
+  {
+   "id": "str-slice-zero",
+   "answer": {
+    "code": 135,
+    "error": "Indices in strings are 1-based: while executing function substringUTF8 on arguments __table1.s String String(size = 0), 0_UInt8 UInt8 Const(size = 0, UInt8(size = 1)), 2_UInt8 UInt8 Const(size = 0, UInt8(size = 1)). (ZERO_ARRAY_OR_TUPLE_INDEX)"
+   }
+  },
+  {
+   "id": "dt-parts",
+   "answer": {
+    "rows": [
+     {
+      "year": "2027",
+      "month": "1",
+      "day": "1",
+      "hour": "1",
+      "minute_kolkata": "40",
+      "minute_utc": "10",
+      "minute_unstated": "10",
+      "second": "5",
+      "year_type": "UInt16",
+      "minute_type": "UInt8"
+     }
+    ]
+   }
+  },
+  {
+   "id": "dt-floor",
+   "answer": {
+    "rows": [
+     {
+      "minutes": "DateTime('UTC')",
+      "day": "DateTime('America/New_York')",
+      "month": "DateTime('UTC')",
+      "milliseconds": "DateTime64(3, 'UTC')",
+      "month_value": "2026-12-01 00:00:00"
+     }
+    ]
+   }
+  },
+  {
+   "id": "plus-types",
+   "answer": {
+    "rows": [
+     {
+      "datetime_plus_seconds": "DateTime('UTC')",
+      "datetime_plus_ms": "DateTime64(3, 'UTC')",
+      "datetime64_3_plus_ns": "DateTime64(9, 'UTC')",
+      "date_plus_day": "Date",
+      "date_plus_hour": "DateTime",
+      "date_plus_hour_value": "2026-12-31 01:00:00"
+     }
+    ]
+   }
+  },
+  {
+   "id": "arr",
+   "answer": {
+    "rows": [
+     {
+      "len": "3",
+      "at_1": "10",
+      "at_9": "NULL",
+      "at_0": "NULL",
+      "at_minus_1": "30",
+      "contains": "1",
+      "mapped": "[11,21,31]",
+      "filtered": "[20,30]"
+     }
+    ]
+   }
+  },
+  {
+   "id": "arr-lambda",
+   "answer": {
+    "rows": [
+     {
+      "shadowed": "[[20,22],[40,42]]",
+      "numbered": "[[11,12],[21,22]]"
+     }
+    ]
+   }
+  },
+  {
+   "id": "collations",
+   "answer": {
+    "rows": [
+     {
+      "collations": "145",
+      "plain_words": "145",
+      "longest": "11"
+     }
+    ]
+   }
+  },
+  {
+   "id": "collate",
+   "answer": {
+    "rows": [
+     {
+      "by_bytes": "B Z a b z é",
+      "collated": "a b B é z Z"
+     }
+    ]
+   }
+  },
+  {
+   "id": "map",
+   "answer": {
+    "rows": [
+     {
+      "keys": "['a']",
+      "at_absent": "0",
+      "at_absent_guarded": "NULL"
+     }
+    ]
+   }
+  }
+ ]
+}

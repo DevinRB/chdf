@@ -1,0 +1,199 @@
+{
+ "ranAt": "2026-11-27T03:01:29Z",
+ "maxEntries": 1000000,
+ "servers": {
+  "play": {
+   "version": "26.12.1.396",
+   "databases": 4,
+   "statements": {
+    "tables": {
+     "rows": 84,
+     "bytes": 63898,
+     "ms": 68
+    },
+    "columns": {
+     "rows": 1458,
+     "bytes": 94538,
+     "ms": 52
+    },
+    "dictionaries": {
+     "code": 497,
+     "error": "Code: 497. DB::Exception: explorer: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.dictionaries. (ACCESS_DENIED) (version 26.12.1.396 (official build))"
+    }
+   },
+   "snapshotOf": "every table",
+   "catalogAsPulled": "loaded in 26 ms",
+   "catalogWithoutTablesOfNoColumn": "loaded in 16 ms",
+   "copiesUnderTheLimit": 228,
+   "dictionariesInSystemTables": {
+    "listed": "0",
+    "with_a_readable_definition": "0",
+    "columns": "0"
+   },
+   "census": {
+    "tables": 84,
+    "columns": 1458,
+    "engines": {
+     "ReplicatedMergeTree": 56,
+     "Proxy": 18,
+     "ReplicatedReplacingMergeTree": 7,
+     "View": 3
+    },
+    "tablesWithNoColumn": [],
+    "tablesNamedWithALeadingDot": [],
+    "opaqueColumns": {
+     "MultiPolygon": 1,
+     "Point": 1,
+     "JSON": 1
+    },
+    "lowCardinalityColumns": 183,
+    "nullableColumns": 19,
+    "floatColumns": 147,
+    "integerColumns": 527,
+    "unsignedIntegerColumns": 263,
+    "enumColumns": 24,
+    "enumNumbering": {
+     "0..n-1": 12,
+     "1..n": 9,
+     "another numbering": 3
+    },
+    "enumExamples": [
+     "blogs.noaa.weatherType: Enum8('Normal' = 0, 'Fog' = 1, 'Heavy Fog' = 2, 'Thunder' = 3, 'Small Hail' = 4, 'Hail' = 5, 'Gl",
+     "blogs.noaa_v2.weatherType: Enum8('Normal' = 0, 'Fog' = 1, 'Heavy Fog' = 2, 'Thunder' = 3, 'Small Hail' = 4, 'Hail' = 5, 'Gl",
+     "default.cell_towers.radio: Enum8('' = 0, 'CDMA' = 1, 'GSM' = 2, 'LTE' = 3, 'NR' = 4, 'UMTS' = 5)"
+    ],
+    "columnsNamedWithADot": 0,
+    "constraints": 0,
+    "constraintsRecognised": 0,
+    "constraintShapes": {},
+    "sortingKeyEntriesThatAreExpressions": 0,
+    "sortingKeyExpressionExamples": [],
+    "closedLists": 49,
+    "inferredDimensions": 232,
+    "largestTableRows": "11581517103",
+    "jsonBytes": 353734
+   }
+  },
+  "cloud": {
+   "version": "26.11.1.1102",
+   "databases": 42,
+   "dogfood": {
+    "chain": "catalog.db.stockhouse.trades.filter((r) => r.sym.isIn([\"NVDA\", \"TSLA\", \"AAPL\"])).agg((r) => ({ trades: count(), first_t: r.t.min(), last_t: r.t.max(), mean_t: r.t.mean() }))",
+    "sql": "SELECT count() AS `trades`, minOrNull(_chdf_0.`t`) AS `first_t`, maxOrNull(_chdf_0.`t`) AS `last_t`, avgOrNull(_chdf_0.`t`) AS `mean_t` FROM `stockhouse`.`trades` AS _chdf_0 WHERE (_chdf_0.`sym` IN ({_chdf_p0:String}, {_chdf_p1:String}, {_chdf_p2:String}))",
+    "params": [
+     {
+      "name": "_chdf_p0",
+      "type": "String",
+      "value": "NVDA"
+     },
+     {
+      "name": "_chdf_p1",
+      "type": "String",
+      "value": "TSLA"
+     },
+     {
+      "name": "_chdf_p2",
+      "type": "String",
+      "value": "AAPL"
+     }
+    ],
+    "planHash": "f0f6ed98be2643648667e5f8a7049156",
+    "answer": {
+     "trades": "13754692",
+     "first_t": "1758889611119",
+     "last_t": "1795643244377",
+     "mean_t": "436989782620.6638"
+    }
+   },
+   "statements": {
+    "tables": {
+     "rows": 324,
+     "bytes": 248498,
+     "ms": 81
+    },
+    "columns": {
+     "rows": 4151,
+     "bytes": 289001,
+     "ms": 37
+    },
+    "dictionaries": {
+     "code": 497,
+     "error": "Code: 497. DB::Exception: demo: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.dictionaries. (ACCESS_DENIED) (version 26.11.1.1102 (official build))"
+    }
+   },
+   "snapshotOf": "every table",
+   "catalogAsPulled": "E-IR: The snapshot was refused: the table \"search_stackoverflow\" with no column. Write the snapshot again with this version's chdf pull.",
+   "catalogWithoutTablesOfNoColumn": "loaded in 21 ms",
+   "copiesUnderTheLimit": 77,
+   "dictionariesInSystemTables": {
+    "listed": "19",
+    "with_a_readable_definition": "19",
+    "columns": "55"
+   },
+   "census": {
+    "tables": 324,
+    "columns": 4093,
+    "engines": {
+     "SharedMergeTree": 198,
+     "MaterializedView": 54,
+     "SharedAggregatingMergeTree": 20,
+     "SharedSummingMergeTree": 19,
+     "SharedReplacingMergeTree": 13,
+     "URL": 12,
+     "View": 3,
+     "S3Queue": 2,
+     "Null": 2,
+     "SharedCollapsingMergeTree": 1
+    },
+    "tablesWithNoColumn": [
+     "stackoverflow.search_stackoverflow (View)"
+    ],
+    "tablesNamedWithALeadingDot": [],
+    "opaqueColumns": {
+     "AggregateFunction(…)": 49,
+     "SimpleAggregateFunction(…)": 24,
+     "Dynamic": 12,
+     "JSON": 9,
+     "JSON(…)": 5,
+     "Point": 3,
+     "MultiPolygon": 1
+    },
+    "lowCardinalityColumns": 686,
+    "nullableColumns": 275,
+    "floatColumns": 196,
+    "integerColumns": 1363,
+    "unsignedIntegerColumns": 969,
+    "enumColumns": 73,
+    "enumNumbering": {
+     "0..n-1": 42,
+     "1..n": 23,
+     "another numbering": 8
+    },
+    "enumExamples": [
+     "geo.cell_towers.radio: Enum8('' = 0, 'CDMA' = 1, 'GSM' = 2, 'LTE' = 3, 'NR' = 4, 'UMTS' = 5)",
+     "git.clickhouse_line_changes.line_type: Enum8('Empty' = 0, 'Comment' = 1, 'Punct' = 2, 'Code' = 3)",
+     "git.github_events.action: Enum8('none' = 0, 'created' = 1, 'added' = 2, 'edited' = 3, 'deleted' = 4, 'opened' = 5, 'closed"
+    ],
+    "columnsNamedWithADot": 111,
+    "constraints": 8,
+    "constraintsRecognised": 0,
+    "constraintShapes": {
+     "CHECK length(embedding) = 32": 8
+    },
+    "sortingKeyEntriesThatAreExpressions": 43,
+    "sortingKeyExpressionExamples": [
+     "toDate(created_at)",
+     "toStartOfMinute(time)",
+     "toStartOfHour(time)",
+     "toStartOfHour(time_local)",
+     "toStartOfDay(time_local)",
+     "intHash32(UserID)"
+    ],
+    "closedLists": 99,
+    "inferredDimensions": 785,
+    "largestTableRows": "3788887685303",
+    "jsonBytes": 1061417
+   }
+  }
+ }
+}

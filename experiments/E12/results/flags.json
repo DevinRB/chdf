@@ -1,0 +1,514 @@
+{
+ "ranAt": "2026-11-27T03:00:40Z",
+ "servers": {
+  "play": {
+   "table": "blogs.forex",
+   "engine": "ReplicatedMergeTree",
+   "rows": "11581517103",
+   "sorting_key": "base, quote, datetime",
+   "forms": [
+    {
+     "id": "specialised: base = a",
+     "where": "base = {a:String}",
+     "params": {
+      "a": "EUR"
+     },
+     "like": null,
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "1/1",
+     "granules": "318013/1413760"
+    },
+    {
+     "id": "specialised: base = b",
+     "where": "base = {b:String}",
+     "params": {
+      "b": "GBP"
+     },
+     "like": null,
+     "condition": "(base in ['GBP', 'GBP'])",
+     "parts": "1/1",
+     "granules": "207828/1413760"
+    },
+    {
+     "id": "specialised: base = a OR base = b",
+     "where": "(base = {a:String} OR base = {b:String})",
+     "params": {
+      "a": "EUR",
+      "b": "GBP"
+     },
+     "like": null,
+     "condition": "(base in 2-element set)",
+     "parts": "1/1",
+     "granules": "525841/1413760"
+    },
+    {
+     "id": "specialised: quote = b",
+     "where": "quote = {b:String}",
+     "params": {
+      "b": "USD"
+     },
+     "like": null,
+     "condition": "(quote in ['USD', 'USD'])",
+     "parts": "1/1",
+     "granules": "240677/1413760"
+    },
+    {
+     "id": "specialised: base = a AND quote = b",
+     "where": "(base = {a:String} AND quote = {b:String})",
+     "params": {
+      "a": "EUR",
+      "b": "USD"
+     },
+     "like": null,
+     "condition": "and((quote in ['USD', 'USD']), (base in ['EUR', 'EUR']))",
+     "parts": "1/1",
+     "granules": "30120/1413760"
+    },
+    {
+     "id": "beside an and, set",
+     "where": "({_chdf_set_a:UInt8} = 0 OR base = {a:String})",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR"
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "1/1",
+     "granules": "318013/1413760"
+    },
+    {
+     "id": "beside an and, omitted",
+     "where": "({_chdf_set_a:UInt8} = 0 OR base = {a:String})",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": ""
+     },
+     "like": "everything",
+     "condition": "true",
+     "parts": "1/1",
+     "granules": "1413760/1413760"
+    },
+    {
+     "id": "beside an or, set",
+     "where": "({_chdf_set_a:UInt8} = 1 AND base = {a:String})",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR"
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "1/1",
+     "granules": "318013/1413760"
+    },
+    {
+     "id": "beside an or, omitted",
+     "where": "({_chdf_set_a:UInt8} = 1 AND base = {a:String})",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": ""
+     },
+     "like": "nothing",
+     "condition": "no index step: the filter is a constant",
+     "parts": null,
+     "granules": null
+    },
+    {
+     "id": "control: if(flag = 1, criterion, true)",
+     "where": "if({_chdf_set_a:UInt8} = 1, base = {a:String}, true)",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR"
+     },
+     "like": null,
+     "condition": "true",
+     "parts": "1/1",
+     "granules": "1413760/1413760"
+    },
+    {
+     "id": "guard before an or (1, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 1,
+      "b": "GBP"
+     },
+     "like": "specialised: base = a OR base = b",
+     "condition": "or((base in ['GBP', 'GBP']), (base in ['EUR', 'EUR']))",
+     "parts": "1/1",
+     "granules": "525841/1413760"
+    },
+    {
+     "id": "guard before an or (1, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "1/1",
+     "granules": "318013/1413760"
+    },
+    {
+     "id": "guard before an or (0, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 1,
+      "b": "GBP"
+     },
+     "like": "specialised: base = b",
+     "condition": "(base in ['GBP', 'GBP'])",
+     "parts": "1/1",
+     "granules": "207828/1413760"
+    },
+    {
+     "id": "guard before an or (0, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "everything",
+     "condition": "true",
+     "parts": "1/1",
+     "granules": "1413760/1413760"
+    },
+    {
+     "id": "guard before an and (1, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 1,
+      "b": "USD"
+     },
+     "like": "specialised: base = a AND quote = b",
+     "condition": "and((quote in ['USD', 'USD']), (base in ['EUR', 'EUR']))",
+     "parts": "1/1",
+     "granules": "30120/1413760"
+    },
+    {
+     "id": "guard before an and (1, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "1/1",
+     "granules": "318013/1413760"
+    },
+    {
+     "id": "guard before an and (0, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 1,
+      "b": "USD"
+     },
+     "like": "specialised: quote = b",
+     "condition": "(quote in ['USD', 'USD'])",
+     "parts": "1/1",
+     "granules": "240677/1413760"
+    },
+    {
+     "id": "guard before an and (0, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "nothing",
+     "condition": "no index step: the filter is a constant",
+     "parts": null,
+     "granules": null
+    }
+   ],
+   "unsetSubstitution": {
+    "code": 456,
+    "error": "Substitution `a` is not set. (UNKNOWN_QUERY_PARAMETER) (version 26.12.1.396 (official build))"
+   },
+   "stringKey": {
+    "table": "default.dns",
+    "key": "domain String",
+    "forms": [
+     {
+      "id": "specialised",
+      "where": "domain = {a:String}",
+      "condition": "(domain in ['clickhouse.com.', 'clickhouse.com.'])",
+      "parts": "2/2",
+      "granules": "2/267491"
+     },
+     {
+      "id": "beside an and, set",
+      "where": "({_chdf_set_a:UInt8} = 0 OR domain = {a:String})",
+      "condition": "(domain in ['clickhouse.com.', 'clickhouse.com.'])",
+      "parts": "2/2",
+      "granules": "2/267491"
+     },
+     {
+      "id": "control: if(flag = 1, criterion, true)",
+      "where": "if({_chdf_set_a:UInt8} = 1, domain = {a:String}, true)",
+      "condition": "(domain in ['clickhouse.com.', 'clickhouse.com.'])",
+      "parts": "2/2",
+      "granules": "2/267491"
+     }
+    ]
+   }
+  },
+  "cloud": {
+   "table": "forex.forex_v2",
+   "engine": "SharedMergeTree",
+   "rows": "11581517103",
+   "sorting_key": "base, quote, datetime",
+   "forms": [
+    {
+     "id": "specialised: base = a",
+     "where": "base = {a:String}",
+     "params": {
+      "a": "EUR"
+     },
+     "like": null,
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "3/4",
+     "granules": "318014/1413761"
+    },
+    {
+     "id": "specialised: base = b",
+     "where": "base = {b:String}",
+     "params": {
+      "b": "GBP"
+     },
+     "like": null,
+     "condition": "(base in ['GBP', 'GBP'])",
+     "parts": "3/4",
+     "granules": "207830/1413761"
+    },
+    {
+     "id": "specialised: base = a OR base = b",
+     "where": "(base = {a:String} OR base = {b:String})",
+     "params": {
+      "a": "EUR",
+      "b": "GBP"
+     },
+     "like": null,
+     "condition": "(base in 2-element set)",
+     "parts": "3/4",
+     "granules": "525842/1413761"
+    },
+    {
+     "id": "specialised: quote = b",
+     "where": "quote = {b:String}",
+     "params": {
+      "b": "USD"
+     },
+     "like": null,
+     "condition": "(quote in ['USD', 'USD'])",
+     "parts": "3/4",
+     "granules": "240686/1413761"
+    },
+    {
+     "id": "specialised: base = a AND quote = b",
+     "where": "(base = {a:String} AND quote = {b:String})",
+     "params": {
+      "a": "EUR",
+      "b": "USD"
+     },
+     "like": null,
+     "condition": "and((quote in ['USD', 'USD']), (base in ['EUR', 'EUR']))",
+     "parts": "3/4",
+     "granules": "30122/1413761"
+    },
+    {
+     "id": "beside an and, set",
+     "where": "({_chdf_set_a:UInt8} = 0 OR base = {a:String})",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR"
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "3/4",
+     "granules": "318014/1413761"
+    },
+    {
+     "id": "beside an and, omitted",
+     "where": "({_chdf_set_a:UInt8} = 0 OR base = {a:String})",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": ""
+     },
+     "like": "everything",
+     "condition": "true",
+     "parts": "4/4",
+     "granules": "1413761/1413761"
+    },
+    {
+     "id": "beside an or, set",
+     "where": "({_chdf_set_a:UInt8} = 1 AND base = {a:String})",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR"
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "3/4",
+     "granules": "318014/1413761"
+    },
+    {
+     "id": "beside an or, omitted",
+     "where": "({_chdf_set_a:UInt8} = 1 AND base = {a:String})",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": ""
+     },
+     "like": "nothing",
+     "condition": "no index step: the filter is a constant",
+     "parts": null,
+     "granules": null
+    },
+    {
+     "id": "control: if(flag = 1, criterion, true)",
+     "where": "if({_chdf_set_a:UInt8} = 1, base = {a:String}, true)",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR"
+     },
+     "like": null,
+     "condition": "true",
+     "parts": "4/4",
+     "granules": "1413761/1413761"
+    },
+    {
+     "id": "guard before an or (1, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 1,
+      "b": "GBP"
+     },
+     "like": "specialised: base = a OR base = b",
+     "condition": "or((base in ['GBP', 'GBP']), (base in ['EUR', 'EUR']))",
+     "parts": "3/4",
+     "granules": "525842/1413761"
+    },
+    {
+     "id": "guard before an or (1, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "3/4",
+     "granules": "318014/1413761"
+    },
+    {
+     "id": "guard before an or (0, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 1,
+      "b": "GBP"
+     },
+     "like": "specialised: base = b",
+     "condition": "(base in ['GBP', 'GBP'])",
+     "parts": "3/4",
+     "granules": "207830/1413761"
+    },
+    {
+     "id": "guard before an or (0, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 0 AND {_chdf_set_b:UInt8} = 0) OR (({_chdf_set_a:UInt8} = 1 AND base = {a:String}) OR ({_chdf_set_b:UInt8} = 1 AND base = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "everything",
+     "condition": "true",
+     "parts": "4/4",
+     "granules": "1413761/1413761"
+    },
+    {
+     "id": "guard before an and (1, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 1,
+      "b": "USD"
+     },
+     "like": "specialised: base = a AND quote = b",
+     "condition": "and((quote in ['USD', 'USD']), (base in ['EUR', 'EUR']))",
+     "parts": "3/4",
+     "granules": "30122/1413761"
+    },
+    {
+     "id": "guard before an and (1, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 1,
+      "a": "EUR",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "specialised: base = a",
+     "condition": "(base in ['EUR', 'EUR'])",
+     "parts": "3/4",
+     "granules": "318014/1413761"
+    },
+    {
+     "id": "guard before an and (0, 1)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 1,
+      "b": "USD"
+     },
+     "like": "specialised: quote = b",
+     "condition": "(quote in ['USD', 'USD'])",
+     "parts": "3/4",
+     "granules": "240686/1413761"
+    },
+    {
+     "id": "guard before an and (0, 0)",
+     "where": "(({_chdf_set_a:UInt8} = 1 OR {_chdf_set_b:UInt8} = 1) AND (({_chdf_set_a:UInt8} = 0 OR base = {a:String}) AND ({_chdf_set_b:UInt8} = 0 OR quote = {b:String})))",
+     "params": {
+      "_chdf_set_a": 0,
+      "a": "",
+      "_chdf_set_b": 0,
+      "b": ""
+     },
+     "like": "nothing",
+     "condition": "no index step: the filter is a constant",
+     "parts": null,
+     "granules": null
+    }
+   ],
+   "unsetSubstitution": {
+    "code": 456,
+    "error": "Substitution `a` is not set. (UNKNOWN_QUERY_PARAMETER) (version 26.11.1.1102 (official build))"
+   }
+  }
+ }
+}
