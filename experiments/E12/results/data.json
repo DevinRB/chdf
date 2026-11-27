@@ -1,0 +1,141 @@
+{
+ "ranAt": "2026-11-27T03:00:39Z",
+ "mean": {
+  "table": "stockhouse.trades",
+  "where": "sym IN ('NVDA', 'TSLA', 'AAPL')",
+  "runs": [
+   {
+    "trades": "13754692",
+    "first_t": "1758889611119",
+    "last_t": "1795643244377",
+    "mean_as_lowered": "436989782620.6638",
+    "mean_through_float": "1778113529608.932",
+    "mean_over_wide_sum": "1778113529608.9316",
+    "exact_sum": "24457403940803735360",
+    "sum_in_64_bits": "6010659867094183744"
+   },
+   {
+    "trades": "13754692",
+    "first_t": "1758889611119",
+    "last_t": "1795643244377",
+    "mean_as_lowered": "436989782620.6638",
+    "mean_through_float": "1778113529608.9316",
+    "mean_over_wide_sum": "1778113529608.9316",
+    "exact_sum": "24457403940803735360",
+    "sum_in_64_bits": "6010659867094183744"
+   },
+   {
+    "trades": "13754692",
+    "first_t": "1758889611119",
+    "last_t": "1795643244377",
+    "mean_as_lowered": "436989782620.6638",
+    "mean_through_float": "1778113529608.932",
+    "mean_over_wide_sum": "1778113529608.9316",
+    "exact_sum": "24457403940803735360",
+    "sum_in_64_bits": "6010659867094183744"
+   },
+   {
+    "trades": "13754692",
+    "first_t": "1758889611119",
+    "last_t": "1795643244377",
+    "mean_as_lowered": "436989782620.6638",
+    "mean_through_float": "1778113529608.932",
+    "mean_over_wide_sum": "1778113529608.9316",
+    "exact_sum": "24457403940803735360",
+    "sum_in_64_bits": "6010659867094183744"
+   }
+  ]
+ },
+ "meanCost": {
+  "as lowered": {
+   "play": {
+    "fastest": 46,
+    "runs": [
+     46,
+     46,
+     46,
+     50,
+     55,
+     50,
+     62
+    ]
+   },
+   "cloud": {
+    "fastest": 66,
+    "runs": [
+     66,
+     66
+    ]
+   }
+  },
+  "through Float64": {
+   "play": {
+    "fastest": 69,
+    "runs": [
+     117,
+     71,
+     74,
+     71,
+     69,
+     71,
+     77
+    ]
+   },
+   "cloud": {
+    "fastest": 108,
+    "runs": [
+     110,
+     108
+    ]
+   }
+  },
+  "over a 128-bit sum": {
+   "play": {
+    "fastest": 164,
+    "runs": [
+     214,
+     167,
+     166,
+     171,
+     172,
+     171,
+     164
+    ]
+   },
+   "cloud": {
+    "fastest": 204,
+    "runs": [
+     207,
+     204
+    ]
+   }
+  }
+ },
+ "pctChange": [
+  {
+   "sym": "NVDA",
+   "pairs": "4310",
+   "price_moved": "2198",
+   "formulas_differ": "2195",
+   "within_a_factor_of_two": "4310",
+   "largest_relative_difference": "3.1774445542175516e-12",
+   "median_relative_difference": "3.2855909291024845e-13",
+   "largest_change": "0.0035325898732423"
+  },
+  {
+   "sym": "SPY",
+   "pairs": "35114",
+   "price_moved": "20672",
+   "formulas_differ": "20651",
+   "within_a_factor_of_two": "35114",
+   "largest_relative_difference": "7.62948174127708e-10",
+   "median_relative_difference": "1.2950461016082003e-12",
+   "largest_change": "0.004561006026309113"
+  }
+ ],
+ "pctChangeWindow": {
+  "from": "2026-11-25T15:00:00.000Z",
+  "to": "2026-11-25T16:00:00.000Z",
+  "order": "t, q, i within a symbol"
+ }
+}
