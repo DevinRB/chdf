@@ -31,7 +31,7 @@ test("§14 law suite: every row of LAWS.md is read, with its evidence, check and
   assert.equal(closed, "none", "M0 is in progress");
   const own = laws.filter((law) => !law.part);
   assert.equal(own.filter((law) => law.kind === "law").length, 15);
-  assert.equal(own.filter((law) => law.kind === "rule").length, 26);
+  assert.equal(own.filter((law) => law.kind === "rule").length, 27);
   const by = Object.fromEntries(laws.map((law) => [law.id, law]));
   assert.deepEqual(by["L13"]!.evidence, ["property", "fixture"]);
   assert.equal(by["S10"]!.due, "M2");

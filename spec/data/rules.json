@@ -19,10 +19,10 @@
   ],
   "rules": [
     {"id": "S1", "rule": "An order-dependent operation compiles only when its order is total within its partition; otherwise `E-ORDER`."},
-    {"id": "S2", "rule": "Every sort emits explicit NULL placement, last by default in both directions. A result with no total sort says its order is arbitrary."},
-    {"id": "S3", "rule": "NULL is the only missing marker and NaN is a value. Reductions skip NULL, not NaN. `x.count()` counts non-NULL values; `count()` counts rows."},
+    {"id": "S2", "rule": "Every sort emits explicit NULL placement, last by default in both directions. NaN sorts beside NULL, nearer the values. A result with no total sort says its order is arbitrary."},
+    {"id": "S3", "rule": "NULL is the only missing marker and NaN is a value. Reductions skip NULL; `min`, `max` and `quantile` also pass over NaN, and every other reduction takes it as the value it is. `x.count()` counts non-NULL values; `count()` counts rows."},
     {"id": "S4", "rule": "Over no rows, `count`, `nunique` and `sum` are 0, `sumOrNull` is NULL, and every other kernel is NULL, whatever the server's settings and the input's nullability."},
-    {"id": "S5", "rule": "NULL is a group key and forms a group, unless `dropNull` is set."},
+    {"id": "S5", "rule": "NULL is a group key and forms a group, unless `dropNull` is set. Every NaN is one key, and −0 is the key 0."},
     {"id": "S6", "rule": "A NULL join key matches nothing, unless `nullsEqual` is set and the server supports it."},
     {"id": "S7", "rule": "A join whose right side has no uniqueness evidence raises `A-FANOUT`. `ANY` strictness is never emitted implicitly."},
     {"id": "S8", "rule": "A right-side column of an outer or as-of join is NULL exactly when no right row matched, under both values of `join_use_nulls`."},
@@ -30,7 +30,7 @@
     {"id": "S10", "rule": "A row pick takes every attribute from one row. Without uniqueness evidence it is still deterministic, and raises `A-NONUNIQUE-ORDER`."},
     {"id": "S11", "rule": "Distinct counts and quantiles are exact unless `approx` is set. An approximate result marks its column."},
     {"id": "S12", "rule": "Variance, standard deviation and covariance are sample statistics by default. Fewer than two values give NULL."},
-    {"id": "S13", "rule": "Decimal sums, differences and products are exact. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL."},
+    {"id": "S13", "rule": "Decimal addition, subtraction and multiplication are exact. The `sum` of a decimal column of up to 38 digits is exact or the query fails; of a wider column it can wrap. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL."},
     {"id": "S14", "rule": "`/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor, and where the quotient leaves the type. `mean` of integers does not wrap. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`."},
     {"id": "S15", "rule": "A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used."},
     {"id": "S16", "rule": "Buckets are left-closed, right-open and left-labelled at every grain."},
@@ -43,6 +43,7 @@
     {"id": "S23", "rule": "A JavaScript number beside an integer column is a safe integer in range; beside a decimal column it is a safe integer, a `bigint` or decimal text. Anything else is `E-TYPE` at plan compile."},
     {"id": "S24", "rule": "Integer arithmetic follows the server's promotion. A result of 64 bits or more arrives as a `bigint`."},
     {"id": "S25", "rule": "A value outside a closed domain is `E-VALUE`. Outside a declared list it compiles with an advisory. An untyped parameter takes the type and domain of the column beside it; a `search` parameter is a `String`."},
-    {"id": "S26", "rule": "Omitting an optional parameter removes every criterion that mentions it from its `and`, `or` or `not`, and nothing else. `null` is never an omission. A misplaced, inconsistent or unused parameter is `E-PARAM`."}
+    {"id": "S26", "rule": "Omitting an optional parameter removes every criterion that mentions it from its `and`, `or` or `not`, and nothing else. `null` is never an omission. A misplaced, inconsistent or unused parameter is `E-PARAM`."},
+    {"id": "S27", "rule": "Comparisons with NaN follow IEEE 754, and a NaN written or bound in one is `E-TYPE`. `isIn` is the `or` of `eq` over its list: the empty list holds nothing, NULL included, and a zero in it is both zeros. A decimal does not compare with a float, nor a `Date` with a `DateTime`: `E-TYPE`."}
   ]
 }

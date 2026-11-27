@@ -227,14 +227,21 @@ class Printer {
         const keys = node.keys.map(([name, expr]) => ({ name, ...this.expr(expr, stage) }));
         if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) stage.where.push(`(${key.sql} IS NOT NULL)`);
         const measures = node.measures.map(([name, expr]) => ({ name, ...this.expr(expr, stage) }));
+        // A float key is grouped by what it means, not by its bits (S5).
+        const grouped = keys.map((key) => ({ ...key, sql: identity(key.sql, key.rt) }));
         stage.aggregated = true;
-        stage.groupBy = keys.map((k) => k.sql);
-        stage.out = [...keys, ...measures];
+        stage.groupBy = grouped.map((k) => k.sql);
+        stage.out = [...grouped, ...measures];
         return stage;
       }
       case "distinct": {
         let stage = this.build(node.source);
         if (stage.aggregated || stage.distinct || stage.orderBy.length || stage.limit) stage = this.#wrap(stage);
+        // Rows are one row when their values are one value: every NaN is one, and -0 is 0 (S5).
+        if (this.outputs(stage).some((c) => c.rt.kind === "float")) {
+          const out = stage.out ?? stage.input.map((c) => ({ name: c.name, sql: `${stage.alias}.${quote(c.name)}`, rt: c.rt }));
+          stage.out = out.map((c) => ({ ...c, sql: identity(c.sql, c.rt) }));
+        }
         stage.distinct = true;
         return stage;
       }
@@ -360,11 +367,31 @@ class Printer {
       case "bin":
         return this.#bin(node, stage);
       case "in": {
+        // The `or` of `eq` over the list (S27). The empty list holds nothing, NULL included: the server's `IN` of an empty
+        // bound list is NULL for a NULL value, so beside a value that can be NULL the list is asked whether it is empty first.
         const arg = this.expr(node.arg, stage, true);
         const first = node.values[0];
-        if (first?.kind === "param" && first.many) return { sql: `(${arg.sql} IN ${this.expr(first, stage, true).sql})`, rt: nullable(BOOL, arg.rt.nullable) };
+        if (first?.kind === "param" && first.many) {
+          const list = this.expr(first, stage, true).sql;
+          return { sql: arg.rt.nullable ? `(notEmpty(${list}) AND (${arg.sql} IN ${list}))` : `(${arg.sql} IN ${list})`, rt: nullable(BOOL, arg.rt.nullable) };
+        }
         if (node.values.length === 0) return { sql: "false", rt: BOOL };
-        return { sql: `(${arg.sql} IN (${node.values.map((v) => this.expr(v, stage, true).sql).join(", ")}))`, rt: nullable(BOOL, arg.rt.nullable) };
+        const float = arg.rt.kind === "float";
+        // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
+        const zeros = new Set(node.values.flatMap((v) => (v.kind === "lit" && /^-?0$/.test(String(v.value)) ? [String(v.value)] : [])));
+        const values = node.values.flatMap((v): Node[] => {
+          if (float && v.kind !== "lit") return [];
+          const twin = float && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
+          if (!twin || zeros.has(twin)) return [v];
+          zeros.add(twin);
+          return [v, { kind: "lit", type: arg.rt.text, value: twin }];
+        });
+        const terms = values.length ? [`(${arg.sql} IN (${values.map((v) => this.expr(v, stage, true).sql).join(", ")}))`] : [];
+        // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
+        // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
+        // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
+        if (float) for (const v of node.values) if (v.kind !== "lit") terms.push(`(${arg.sql} = ${this.expr(v, stage, true).sql})`);
+        return { sql: terms.reduce((joined, term) => `(${joined} OR ${term})`), rt: nullable(BOOL, arg.rt.nullable) };
       }
       case "agg":
         return this.#agg(node, stage);
@@ -397,9 +424,9 @@ class Printer {
     const arg = condition ? `if(${condition}, ${input.sql}, NULL)` : input.sql;
     switch (node.kernel) {
       case "count": return { sql: `count(${arg})`, rt: UINT64 };
-      case "nunique": return { sql: `uniqExact(${arg})`, rt: UINT64 };
-      case "sum": return { sql: `ifNull(sum(${arg}), 0)`, rt: sumType(input.rt) };
-      case "mean": return { sql: `avgOrNull(${arg})`, rt: nullable(FLOAT) };
+      case "nunique": return { sql: `uniqExact(${identity(arg, input.rt)})`, rt: UINT64 };
+      case "sum": return { sql: `ifNull(${exactSum(arg, input.rt)}, 0)`, rt: sumType(input.rt) };
+      case "mean": return { sql: `avgOrNull(${exactMean(arg, input.rt)})`, rt: nullable(FLOAT) };
       case "min": return { sql: `minOrNull(${arg})`, rt: nullable(input.rt) };
       case "max": return { sql: `maxOrNull(${arg})`, rt: nullable(input.rt) };
       case "quantile": {
@@ -430,6 +457,37 @@ function stated(sql: string, type: string, sent: string, compared: boolean): str
   if (type.endsWith("')")) return `CAST(${sql} AS ${typeText(type)})`;
   const precision = /^DateTime64\((\d)\)$/.exec(type)?.[1];
   return precision === undefined ? `CAST(toUnixTimestamp(${sql}) AS ${typeText(type)})` : `CAST(CAST(${sql} AS ${typeText(`Decimal(38, ${precision})`)}) AS ${typeText(type)})`;
+}
+
+/**
+ * A float as a key, under `distinct` and in `nunique`: every NaN one value and -0 the value 0 (S5). The server keeps a
+ * float by its bits, and the bits of NaN depend on the machine and the function. `Nullable` and the type are kept.
+ */
+function identity(sql: string, rt: RType): string {
+  if (rt.kind !== "float") return sql;
+  const key = `if(isNaN(${sql}), nan, ${sql} + 0)`;
+  return rt.bits === 32 ? `toFloat32(${key})` : key;
+}
+
+/**
+ * The mean of integers is the exact sum over the count (S14): the sum of 32 and 64 bits is taken in 128, and of 128
+ * in 256, so it does not wrap. Of 8 and 16 bits the server's own 64-bit sum cannot wrap below 2^48 rows. Of 256 bits
+ * there is nothing wider, and the mean is taken over the values as `Float64`: it cannot wrap, and it is not exact (§17).
+ */
+function exactMean(sql: string, rt: RType): string {
+  const bits = rt.kind === "int" ? (rt.bits ?? 64) : 0;
+  if (bits < 32) return sql;
+  return bits === 256 ? `toFloat64(${sql})` : `to${rt.signed === false ? "U" : ""}Int${bits === 128 ? 256 : 128}(${sql})`;
+}
+
+/**
+ * The sum of a decimal of 19 to 38 digits is taken in 76 and brought back to 38, so it is exact or the query fails
+ * with the server's overflow error (S13); the server's own sum of one would wrap. Of up to 18 digits the server sums
+ * in 38, which no table fills. Of more than 38 there is nothing wider, and the sum can wrap (§17).
+ */
+function exactSum(sql: string, rt: RType): string {
+  const digits = rt.kind === "decimal" ? (rt.bits ?? 38) : 0;
+  return digits > 18 && digits <= 38 ? `toDecimal128(sum(toDecimal256(${sql}, ${rt.scale ?? 0})), ${rt.scale ?? 0})` : `sum(${sql})`;
 }
 
 /** The presence flag of an optional parameter: named by it, a `UInt8` the caller sends as 0 or 1 (spec §10). */

@@ -55,7 +55,7 @@ test("L8 [fixture]: every value is a parameter and every identifier is quoted", 
 test("L8 [fixture]: a float is bound in a slot of its own type and travels as its canonical text (decisions/0023)", () => {
   const floats = tableRef("x", "y", { d: t.Nullable(t.Float64), s: t.LowCardinality(t.Float32) });
   const q = floats
-    .filter((r) => [r.d.eq(1.5), r.s.eq(1.5), r.d.eq(NaN), r.d.eq(-0), r.d.eq(5e-324), r.d.eq(-Infinity), r.s.eq(16777217), r.d.isIn(param("ds")), r.s.isIn(param("ss")), r.d.isIn(param("none"))])
+    .filter((r) => [r.d.eq(1.5), r.s.eq(1.5), r.d.eq(Infinity), r.d.eq(-0), r.d.eq(5e-324), r.d.eq(-Infinity), r.s.eq(16777217), r.d.isIn(param("ds")), r.s.isIn(param("ss")), r.d.isIn(param("none"))])
     .bind({ ds: [1, 2, 0.1], ss: [0.1, 3.4028234663852886e38], none: [] })
     .agg((r) => ({ p: r.d.quantile(0.95) }))
     .sql();
@@ -65,9 +65,10 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
     "SELECT quantileExactInclusiveOrNull({_chdf_p7:Float64})(_chdf_0.`d`) AS `p` FROM `x`.`y` AS _chdf_0 WHERE " +
       [
         ...(["d", "s", "d", "d", "d", "d", "s"] as const).map((column, n) => `(_chdf_0.\`${column}\` = {_chdf_p${n}:Float${column === "d" ? 64 : 32}})`),
-        "(_chdf_0.`d` IN {ds:Array(Float64)})",
+        // d can be NULL, and the empty list holds nothing, NULL included (S27).
+        "(notEmpty({ds:Array(Float64)}) AND (_chdf_0.`d` IN {ds:Array(Float64)}))",
         "(_chdf_0.`s` IN {ss:Array(Float32)})",
-        "(_chdf_0.`d` IN {none:Array(Float64)})",
+        "(notEmpty({none:Array(Float64)}) AND (_chdf_0.`d` IN {none:Array(Float64)}))",
       ].join(" AND "),
   );
   assert.ok(!/reinterpret|unhex/.test(q.sql), "no float goes as bytes: the baseline reads float text exactly (decisions/0023)");
@@ -75,7 +76,7 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
   assert.deepEqual(q.params.map((p) => [p.name, p.type, p.value]), [
     ["_chdf_p0", "Float64", "1.5"],
     ["_chdf_p1", "Float32", "1.5"],
-    ["_chdf_p2", "Float64", "NaN"],
+    ["_chdf_p2", "Float64", "Infinity"],
     ["_chdf_p3", "Float64", "-0"],
     ["_chdf_p4", "Float64", "5e-324"],
     ["_chdf_p5", "Float64", "-Infinity"],
@@ -86,11 +87,11 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
     ["none", "Array(Float64)", []],
   ]);
   // On the wire: the canonical text itself, the shortest that reads back as the same float, and a list is one text.
-  // The supported servers read each of these exactly, `NaN`, `-Infinity` and `-0` included (test/engine.test.ts).
+  // The supported servers read each of these exactly, `Infinity`, `-Infinity` and `-0` included, and `NaN` (test/engine.test.ts).
   assert.deepEqual(wireParams(q), {
     _chdf_p0: "1.5",
     _chdf_p1: "1.5",
-    _chdf_p2: "NaN",
+    _chdf_p2: "Infinity",
     _chdf_p3: "-0",
     _chdf_p4: "5e-324",
     _chdf_p5: "-Infinity",
@@ -100,6 +101,13 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
     none: "[]",
     _chdf_p7: "0.95",
   });
+  // A NaN in a comparison is refused (S27): it is false for every row, or true for every row under ne. Where it is still a value,
+  // selected, it is bound in a slot of its own type as its canonical text, as every float is.
+  assert.equal(code(() => floats.filter((r) => r.d.eq(NaN))), "E-TYPE");
+  const nan = floats.select(() => ({ v: lit(NaN, t.Float64), w: lit(NaN, t.Float32) })).sql();
+  assert.deepEqual(nan.params.map((p) => [p.name, p.type, p.value]), [["_chdf_p0", "Float64", "NaN"], ["_chdf_p1", "Float32", "NaN"]]);
+  assert.deepEqual(wireParams(nan), { _chdf_p0: "NaN", _chdf_p1: "NaN" });
+  assert.match(nan.sql, /^SELECT \{_chdf_p0:Float64\} AS `v`, \{_chdf_p1:Float32\} AS `w` FROM/);
   // A list of floats has no place for NULL, and a bound one has already been refused (S26). The wire does not send one as something else.
   assert.equal(code(() => floats.filter((r) => r.d.isIn(param("ds"))).bind({ ds: [1, null] as never }).sql()), "E-TYPE");
   assert.equal(code(() => wireParams({ params: [{ name: "ds", type: "Array(Float64)", value: ["1", null] }] } as never)), "E-CAPABILITY");
@@ -163,6 +171,19 @@ test("S15 [fixture]: an instant is exact ticks, and travels as text in UTC, in a
     const ms = Math.floor(-62135596800000 + next() * (253402300799999 + 62135596800000));
     assert.equal(sent("DateTime64(3, 'UTC')", String(ms)), new Date(ms).toISOString().replace("T", " ").replace("Z", ""), String(ms));
   }
+  // A timestamp string is read with its year in full. `Date.UTC` takes a year from 0 to 99 as 1900 to 1999, which refused the years 1 to 99
+  // as "not a calendar date" (issue #140). So the first instant the type holds can be written, and is the instant a Date of it is.
+  const early = (value: string | Date) => zoned.filter((r) => r.fine.ge(value)).sql();
+  assert.equal(early("0001-01-01T00:00:00Z").params[0]?.value, "-62135596800000");
+  assert.deepEqual(wireParams(early("0001-01-01T00:00:00Z")), { _chdf_p0: "0001-01-01 00:00:00.000" });
+  assert.equal(early("0050-01-01T00:00:00Z").params[0]?.value, early(new Date(-60589296000000)).params[0]?.value);
+  assert.equal(early("0099-12-31T23:59:59.999Z").params[0]?.value, "-59011459200001");
+  assert.equal(early("0004-02-29T12:00:00+01:00").params[0]?.value, "-62035851600000");
+  // A year the type cannot hold is refused for its range, as a Date of it is, and a day the calendar lacks for that: the year 100 has no leap day.
+  assert.throws(() => early("0000-12-31T23:59:59Z"), /E-TYPE: "0000-12-31T23:59:59Z" is outside the range of DateTime64\(3\)\./);
+  assert.throws(() => early("0001-01-01T00:00:00+01:00"), /is outside the range of DateTime64\(3\)\./);
+  assert.throws(() => zoned.filter((r) => r.plain.ge("0050-01-01T00:00:00Z")), /E-TYPE: "0050-01-01T00:00:00Z" is outside the range of DateTime\./);
+  assert.throws(() => early("0100-02-29T00:00:00Z"), /E-TYPE: "0100-02-29T00:00:00Z" is not a calendar date and time\./);
 });
 
 test("S23, S25 [fixture]: literals are strict and a closed domain is closed", () => {

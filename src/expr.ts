@@ -5,7 +5,7 @@
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { ident, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { ANY, BOOL, FLOAT, UINT64, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -373,22 +373,30 @@ export function closed(node: Node, what: string): Node {
   return SCOPED.has(node) ? (rename(node, 0, new Map(), what) as Node) : node;
 }
 
-function rename(value: unknown, level: number, names: ReadonlyMap<object, string>, what: string): unknown {
+/**
+ * `closed`, below a level, with each variable in scope mapped to the node that stands for it in the plan. A renamed
+ * lambda binds the variable nodes its body holds, one node a variable shared by every use, and what this makes is
+ * known to hold a lambda: so the result read back and closed again is the same node.
+ */
+function rename(value: unknown, level: number, names: ReadonlyMap<object, Node>, what: string): unknown {
   if (value === null || typeof value !== "object" || CLOSED.has(value)) return value;
   const node = value as Record<string, unknown>;
-  if (node["kind"] === "var") {
-    const name = names.get(value) ?? fail("E-TYPE", `${what} holds ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." });
-    return name === node["name"] ? value : freeze({ kind: "var", name });
-  }
+  if (node["kind"] === "var") return names.get(value) ?? fail("E-TYPE", `${what} holds ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." });
   if (node["kind"] === "lambda") {
     const vars = BINDS.get(value) ?? [];
     const inner = new Map(names);
-    vars.forEach((v, i) => inner.set(v, variable(level + i)));
+    const bound = vars.map((v, i) => {
+      const name = variable(level + i);
+      const named: Node = (v as { name: string }).name === name ? v : freeze({ kind: "var", name });
+      SCOPED.add(named);
+      inner.set(v, named);
+      return named;
+    });
     const body = rename(node["body"], level + vars.length, inner, what);
-    const params = vars.map((v) => inner.get(v)!);
-    if (body === node["body"] && params.every((param, i) => param === (node["params"] as string[])[i])) return value;
-    const made = freeze({ kind: "lambda", params: freeze(params), body });
-    BINDS.set(made, vars);
+    if (body === node["body"] && bound.every((v, i) => v === vars[i])) return value;
+    const made = freeze({ kind: "lambda", params: freeze(bound.map((v) => (v as { name: string }).name)), body });
+    BINDS.set(made, bound);
+    SCOPED.add(made);
     return made;
   }
   let changed = false;
@@ -398,10 +406,15 @@ function rename(value: unknown, level: number, names: ReadonlyMap<object, string
     return after;
   });
   if (!changed) return value;
-  if (Array.isArray(value)) return freeze(parts);
-  const copy: Record<string, unknown> = {};
-  Object.keys(value).forEach((key, i) => (copy[key] = parts[i]));
-  return freeze(copy);
+  let made: object;
+  if (Array.isArray(value)) made = freeze(parts);
+  else {
+    const copy: Record<string, unknown> = {};
+    Object.keys(value).forEach((key, i) => (copy[key] = parts[i]));
+    made = freeze(copy);
+  }
+  SCOPED.add(made);
+  return made;
 }
 
 /**
@@ -484,13 +497,14 @@ export class Ex {
     return this.ge(from).and(this.lt(to));
   }
 
+  /** The `or` of `eq` over the list: the empty list holds nothing, NULL included, and a zero in it is both zeros (S27). */
   isIn(values: unknown): Ex {
     if (values instanceof Placeholder) {
       const node: Node = freeze({ kind: "param", name: values.name, many: true, ...(values.required ? {} : { optional: true }) });
       return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze([node]) }), nullable(BOOL, this.rt.nullable));
     }
     if (!Array.isArray(values)) fail("E-TYPE", "isIn takes a list of values or a placeholder.");
-    const list = (values as unknown[]).map((value) => lit(value, this.rt));
+    const list = (values as unknown[]).map((value) => compared(lit(value, this.rt), this.rt));
     return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable));
   }
 
@@ -703,8 +717,9 @@ export class Ex {
     if (!isNumeric(this.rt) && this.rt.kind !== "bool") fail("E-TYPE", `mean needs a number, not ${this.rt.text}.`);
     return this.#reduce("mean", nullable(FLOAT));
   }
-  min(): Ex { return this.#reduce("min", nullable(this.rt)); }
-  max(): Ex { return this.#reduce("max", nullable(this.rt)); }
+  /** Over the values that are not NaN, and NaN when there is nothing else (S3). A type with no order has neither (contracts: types.json). */
+  min(): Ex { return this.#reduce("min", rankedType(this.rt, "min")); }
+  max(): Ex { return this.#reduce("max", rankedType(this.rt, "max")); }
   /** R-7 interpolation, exact unless `approx` (S11). */
   quantile(p: number, options?: { approx?: unknown }): Ex {
     if (this.rt.kind === "decimal") notYet("Exact quantiles of a Decimal (O-5)");
@@ -795,17 +810,24 @@ export class Ex {
       return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: node }), nullable(BOOL, this.rt.nullable));
     }
     const rhs = this.#operand(other);
-    if (!comparable(this.rt, rhs.rt)) fail("E-TYPE", `${this.rt.text || this.rt.kind} is not comparable with ${rhs.rt.text || rhs.rt.kind}.`);
+    if (!comparable(this.rt, rhs.rt)) {
+      // S27 names two pairs, and each has a fix of its own. Any other pair is the contracts' `Peer`, as it was.
+      const fix = castOneSide(this.rt, rhs.rt);
+      fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(rhs.rt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+    }
+    compared(this.node, this.rt);
+    compared(rhs.node, rhs.rt);
     // A literal of another type beside a closed domain is still a value the domain must hold (S25).
     for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.type !== closed.rt.text) canonical(node.value, closed.rt);
     return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable));
   }
 
   #ordered(op: BinOp, other: unknown): Ex {
-    if (this.rt.kind === "enum") fail("E-TYPE", "An Enum has no order; compare with eq, ne or isIn.");
-    if (this.rt.kind === "bool" || this.rt.kind === "array" || this.rt.kind === "map" || this.rt.kind === "opaque") {
-      fail("E-TYPE", `${this.rt.text} has no order.`);
-    }
+    // An Enum has no order to compare by, on either side: beside a string the server would compare text with a column
+    // and the Enum's numbers with a parameter (decision 0036). It still equals a string by its label.
+    if (this.rt.kind === "enum" || (other instanceof Ex && other.rt.kind === "enum" && comparable(this.rt, other.rt))) fail("E-TYPE", "An Enum has no order; compare with eq, ne or isIn.");
+    // A UUID and an address sort as the server sorts them (S2), and have no order to compare by (contracts: types.json).
+    if (/^(bool|array|map|opaque|uuid|ip)$/.test(this.rt.kind)) fail("E-TYPE", `${this.rt.text} has no order; compare with eq, ne or isIn.`);
     return this.#compare(op, other);
   }
 
@@ -899,6 +921,27 @@ export class Ex {
 }
 
 const isBool = (rt: RType): boolean => rt.kind === "bool" || rt.kind === "any";
+
+/** The type of `min` and `max` of a value of `rt`: a number, a string, a date or a time, as the contracts give them (types.json). */
+function rankedType(rt: RType, what: string): RType {
+  if (!/^(int|float|decimal|string|date|time|any)$/.test(rt.kind)) fail("E-TYPE", `${what} needs a number, a string, a date or a time, not ${name(rt)}.`);
+  return nullable(rt);
+}
+
+/**
+ * A NaN that is an operand of a comparison or an entry of a list: false for every row, or true under `ne` (S27).
+ * Only a float can be one: the text "NaN" beside a string or as an Enum's label is a value like any other.
+ */
+export function noNaN(value: unknown, rt: RType, what: string): void {
+  if (rt.kind === "float" && value === "NaN") fail("E-TYPE", `${what} is NaN, and a comparison with NaN is false for every row, or true for every row under ne (S27).`, { suggestion: "Test NaN with isNaN()." });
+}
+
+/** A literal of type `rt` that a comparison or a list holds. */
+const compared = (node: Node, rt: RType): Node => {
+  if (node.kind === "lit") noNaN(node.value, rt, "A literal compared");
+  return node;
+};
+
 
 /** A literal node of type `rt`, validated (S23, S25). */
 export function lit(value: unknown, rt: RType): Node {

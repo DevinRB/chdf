@@ -16,7 +16,7 @@ The table is the pinned answer, in order, as canonical text (contracts: `Canonic
 
 The sources are the embedded engine, ClickHouse 26.8 and the newest release over HTTP, and the reference interpreter (`test/reference.ts`). A source that declines a case has not agreed with it.
 
-**Every source agrees: 21 of 24 computed cases.**
+**Every source agrees: 23 of 24 computed cases.**
 
 - trades and quotes / group by venue
 - trades and quotes / group by venue, dropping NULL
@@ -24,6 +24,7 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - trades and quotes / no rows
 - trades and quotes / an empty group
 - trades and quotes / sort, NULLs last
+- trades and quotes / exact statistics
 - trades and quotes / a half-open range, to the nanosecond
 - trades and quotes / time order, with its tie-break
 - trades and quotes / integer arithmetic
@@ -33,6 +34,7 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - trades and quotes / the sides, counted
 - trades and quotes / the venues, listed
 - discovery / status, counted
+- discovery / status, listed
 - discovery / tier, listed
 - discovery / tier, counted
 - discovery / region, counted
@@ -40,10 +42,8 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - discovery / the regions that remain
 - discovery / an ASSUME is not relied on
 
-**Not every source: 3.**
+**Not every source: 1.**
 
-- trades and quotes / exact statistics: agreed: embedded, 26.8, newest; reference interpreter declined: enum-order
-- discovery / status, listed: agreed: embedded, 26.8, newest; reference interpreter declined: enum-order
 - discovery / region, counted by the restricted identity: agreed: 26.8, newest; embedded declined: no identities; reference interpreter declined: no identities
 
 **Computed by the build alone, where the answer is not a table: 1.**
@@ -67,7 +67,7 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - discovery / info(): the domains: `info()` refuses when called, so the chain builds no plan
 - discovery / the constraints, as the catalog shows them: `connect()` refuses when called, so the chain builds no plan
 
-What a declined reason means: `enum-order` is the interpreter's name for sorting by an Enum, which it holds the spec not to decide (`UNSPECIFIED` in `test/reference.ts`, issue #110); `no identities` is a source that cannot ask as another identity, which is the embedded engine and the interpreter.
+What a declined reason means: `no identities` is a source that cannot ask as another identity, which is the embedded engine and the interpreter. The interpreter also declines a case in which it meets something it holds the spec not to decide (`UNSPECIFIED` and `INDETERMINATE` in `test/reference.ts`), and names it; none does today.
 
 ## trades and quotes
 
@@ -289,7 +289,7 @@ trades
   .sortBy("side")
 ```
 
-**Computed, and not by every source.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: **declined** (enum-order).
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
 
 | side | n | median_qty | q25 | venues |
 | :-- | :-- | :-- | :-- | :-- |
@@ -832,7 +832,7 @@ orders.valueCounts("status")
 orders.distinctValues("status")
 ```
 
-**Computed, and not by every source.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: **declined** (enum-order).
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
 
 | value |
 | :-- |

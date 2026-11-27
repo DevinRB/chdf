@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, t, tableRef, when, type AnyFrame } from "../src/index.ts";
-import { BINARY, BUILTINS, KERNELS, NOW, UNARY } from "../src/expr.ts";
+import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
 import { sourceKey, type Col } from "../src/sql.ts";
@@ -446,9 +446,10 @@ test("join and asofJoin: keys merge, a right name the left has takes the suffix,
   // A reference taken from a side carries it (spec §5.1), and the tie-break and the validation are of the right side.
   const node = (probe.join(other, { on: "n", where: (l, r) => l.x.lt(r.x) }).toIR().root as unknown as { where: { lhs: object; rhs: object }[] }).where[0]!;
   assert.deepEqual([node.lhs, node.rhs], [{ kind: "col", name: "x", side: "left" }, { kind: "col", name: "x", side: "right" }]);
-  const asof = probe.asofJoin(other, { time: ["d", "ts"], tieBreak: ["seq"] }).toIR().root as unknown as { tieBreak: object[]; time: string[]; on: string[] };
+  // A Date beside a DateTime is no time pair (S27): which instant the date begins at needs a zone. It is in the refusals below.
+  const asof = probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: ["seq"] }).toIR().root as unknown as { tieBreak: object[]; time: string[]; on: string[] };
   assert.deepEqual(asof.tieBreak, [{ expr: { kind: "col", name: "seq", side: "right" }, dir: "asc", nulls: "last" }]);
-  assert.deepEqual([asof.time, asof.on], [["d", "ts"], []]);
+  assert.deepEqual([asof.time, asof.on], [["ts", "ts"], []]);
 });
 
 test("resample: the bucket keeps the name of `on`, is never NULL and comes first, then the keys, then the reductions (spec §5.2, S16)", () => {
@@ -647,6 +648,7 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "asofJoin: no time": ["E-TYPE", () => probe.asofJoin(other, { tieBreak: "unique" } as never)],
     "asofJoin: a time that is no time": ["E-TYPE", () => probe.asofJoin(other, { time: ["s" as never, "ts"], tieBreak: "unique" })],
     "asofJoin: a time the right lacks": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "d" as never], tieBreak: "unique" })],
+    "asofJoin: a Date beside a DateTime (S27)": ["E-TYPE", () => probe.asofJoin(other, { time: ["d", "ts"], tieBreak: ["seq"] })],
     "asofJoin: a tolerance in months": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", tolerance: "1mo" as never })],
     "asofJoin: a semi join": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", how: "semi" as never })],
     "asofJoin: a status with a reserved name": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x.gt(0), as: "_chdf_seen" } })],
@@ -732,6 +734,20 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "ago: a month": ["E-TYPE", () => ago("1mo" as never)],
     "ago: nothing": ["E-TYPE", () => (ago as unknown as () => unknown)()],
     "ago: beside a literal, which it cannot type": ["E-TYPE", () => ago("1h").lt("2026-01-01T00:00:00Z" as never)],
+    "ago: beside a Date, which is not an instant (S27)": ["E-TYPE", () => r.d.inRange(ago("7d") as never, "2026-10-05")],
+    "a Date beside a DateTime (S27)": ["E-TYPE", () => r.d.le(r.ts as never)],
+    "NaN in a comparison (S27)": ["E-TYPE", () => r.x.eq(NaN)],
+    "NaN as a bound of between (S27)": ["E-TYPE", () => r.q.between(0, NaN)],
+    "NaN in a list (S27)": ["E-TYPE", () => r.x.isIn([1, NaN])],
+    "NaN written on the left of a comparison (S27)": ["E-TYPE", () => lit(NaN, t.Float64).ne(r.x)],
+    "NaN bound in a comparison (S27)": ["E-TYPE", () => probe.filter((row) => row.x.lt(param("p"))).bind({ p: NaN }).sql()],
+    "NaN bound in a list (S27)": ["E-TYPE", () => probe.filter((row) => row.x.isIn(param("p"))).bind({ p: [NaN] }).sql()],
+    "lt on an Enum": ["E-TYPE", () => (r.e as unknown as { lt(other: unknown): unknown }).lt("up")],
+    "min of an Enum (S2)": ["E-TYPE", () => (r.e as unknown as { min(): unknown }).min()],
+    "max of a Bool": ["E-TYPE", () => (r.b as unknown as { max(): unknown }).max()],
+    "lt on a UUID (S2)": ["E-TYPE", () => (tableRef("x", "ids", { u: t.UUID }).c.u as unknown as { lt(other: unknown): unknown }).lt("61f0c404-5cb3-11e7-907b-a6006ad3dba0")],
+    "max of an address (S2)": ["E-TYPE", () => (tableRef("x", "ips", { ip: t.IPv6 }).c.ip as unknown as { max(): unknown }).max()],
+    "a decimal beside a float (S27)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), f: t.Float64 }).c.p.eq(probe.c.x as never)],
     "ago: of no length, which only last writes": ["E-TYPE", () => ago("0s")],
     // Issue #114 (decisions/0037).
     "mod: by another integer type (S14)": ["E-TYPE", () => r.n.mod(r.n.widen() as never)],
@@ -976,6 +992,11 @@ test("L11 [fixture]: a lambda's variables are named by their level, the same cha
   let inside: unknown;
   r.a.arr.map((x) => ((inside = r.a.arr.map((y) => y.add(1))), x));
   assert.deepEqual(loads(probe.select(() => ({ w: inside as typeof r.a }))), ["v0"]);
+  // What a verb wrote, read back out of its plan and closed again, is the same node: a renamed lambda binds the
+  // variable nodes its body holds, so naming it again finds each of them bound and changes nothing.
+  for (const frame of [lifted, probe.select(() => ({ w: inside as typeof r.a }))]) {
+    for (const [, written] of (frame.toIR().root as unknown as { exprs: [string, never][] }).exprs) assert.equal(closed(written, "again"), written);
+  }
   // Three deep, with the innermost lifted out of the two around it, and the same chain built twice.
   const deep = () =>
     probe.select((row) => {

@@ -216,7 +216,7 @@ test("§14: the xref gate fails when a data file and the table it mirrors disagr
     writeFileSync(path, verbsWas.replace('"order": "total if keys are unique"', '"order": "total"'));
     const failed = xref();
     assert.equal(failed.status, 1);
-    assert.match(failed.output, /verbs\.json: sortBy is \["same","total","S2"\], and spec §5\.2 says \["same","total if keys are unique","S2"\]/);
+    assert.match(failed.output, /verbs\.json: sortBy is \["same","total","S2\. A UUID [^"]*"\], and spec §5\.2 says \["same","total if keys are unique","S2\. A UUID [^"]*"\]/);
     writeFileSync(path, verbsWas);
 
     // The slice the core imports, against the file it is generated from: an edit to either fails the gate.

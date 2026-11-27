@@ -60,10 +60,10 @@ Each has fixtures, run across the settings matrix (L9): the Evidence column says
 | | Rule | Evidence | Check | Due |
 | :-- | :-- | :-- | :-- | :-- |
 | S1 | An order-dependent operation compiles only when its order is total within its partition; otherwise `E-ORDER`. | fixture | `semantics/S01` | M1A |
-| S2 | Every sort emits explicit NULL placement, last by default in both directions. A result with no total sort says its order is arbitrary. | fixture | `semantics/S02` | M1A |
-| S3 | NULL is the only missing marker and NaN is a value. Reductions skip NULL, not NaN. `x.count()` counts non-NULL values; `count()` counts rows. | fixture | `semantics/S03` | M1A |
+| S2 | Every sort emits explicit NULL placement, last by default in both directions. NaN sorts beside NULL, nearer the values. A result with no total sort says its order is arbitrary. | fixture | `semantics/S02` | M1A |
+| S3 | NULL is the only missing marker and NaN is a value. Reductions skip NULL; `min`, `max` and `quantile` also pass over NaN, and every other reduction takes it as the value it is. `x.count()` counts non-NULL values; `count()` counts rows. | fixture | `semantics/S03` | M1A |
 | S4 | Over no rows, `count`, `nunique` and `sum` are 0, `sumOrNull` is NULL, and every other kernel is NULL, whatever the server's settings and the input's nullability. | fixture | `semantics/S04` | M1A |
-| S5 | NULL is a group key and forms a group, unless `dropNull` is set. | fixture | `semantics/S05` | M1A |
+| S5 | NULL is a group key and forms a group, unless `dropNull` is set. Every NaN is one key, and −0 is the key 0. | fixture | `semantics/S05` | M1A |
 | S6 | A NULL join key matches nothing, unless `nullsEqual` is set and the server supports it. | fixture | `semantics/S06` | M1A |
 | S7 | A join whose right side has no uniqueness evidence raises `A-FANOUT`. `ANY` strictness is never emitted implicitly. | fixture | `semantics/S07` | M1A |
 | S8 | A right-side column of an outer or as-of join is NULL exactly when no right row matched, under both values of `join_use_nulls`. | fixture | `semantics/S08` | M1A |
@@ -71,7 +71,7 @@ Each has fixtures, run across the settings matrix (L9): the Evidence column says
 | S10 | A row pick takes every attribute from one row. Without uniqueness evidence it is still deterministic, and raises `A-NONUNIQUE-ORDER`. | fixture | `semantics/S10` | M2 |
 | S11 | Distinct counts and quantiles are exact unless `approx` is set. An approximate result marks its column. | fixture | `semantics/S11` | M1A |
 | S12 | Variance, standard deviation and covariance are sample statistics by default. Fewer than two values give NULL. | fixture | `semantics/S12` | M1A |
-| S13 | Decimal sums, differences and products are exact. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL. | fixture | `semantics/S13` | M1A |
+| S13 | Decimal addition, subtraction and multiplication are exact. The `sum` of a decimal column of up to 38 digits is exact or the query fails; of a wider column it can wrap. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL. | fixture | `semantics/S13` | M1A |
 | S14 | `/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor, and where the quotient leaves the type. `mean` of integers does not wrap. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`. | fixture | `semantics/S14` | M1A |
 | S15 | A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used. | fixture | `semantics/S15` | M1A for ranges |
 | S15/buckets | A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used. | fixture | `semantics/S15/buckets` | M2 for buckets |
@@ -87,6 +87,7 @@ Each has fixtures, run across the settings matrix (L9): the Evidence column says
 | S24 | Integer arithmetic follows the server's promotion. A result of 64 bits or more arrives as a `bigint`. | fixture | `semantics/S24` | M1A |
 | S25 | A value outside a closed domain is `E-VALUE`. Outside a declared list it compiles with an advisory. An untyped parameter takes the type and domain of the column beside it; a `search` parameter is a `String`. | fixture | `semantics/S25` | M1A |
 | S26 | Omitting an optional parameter removes every criterion that mentions it from its `and`, `or` or `not`, and nothing else. `null` is never an omission. A misplaced, inconsistent or unused parameter is `E-PARAM`. | fixture | `semantics/S26` | M1A |
+| S27 | Comparisons with NaN follow IEEE 754, and a NaN written or bound in one is `E-TYPE`. `isIn` is the `or` of `eq` over its list: the empty list holds nothing, NULL included, and a zero in it is both zeros. A decimal does not compare with a float, nor a `Date` with a `DateTime`: `E-TYPE`. | fixture | `semantics/S27` | M1A |
 
 ---
 
