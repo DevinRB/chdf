@@ -212,6 +212,16 @@ test("a dictionary whose definition the identity is not shown is left out, a tab
     "CREATE DICTIONARY d.x (`id` UInt64, `id` String) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
     "CREATE DICTIONARY d.x PRIMARY KEY id SOURCE(NULL())",
     "SELECT 1",
+    // As the server prints it, or not at all: PRIMARY KEY right after the columns, a list of names, then a clause.
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) LAYOUT(FLAT()) PRIMARY KEY id SOURCE(NULL()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) PRIMARY KEY id, SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) PRIMARY KEY (id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) PRIMARY KEY id FOO SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String) PRIMARY KEY id, id SOURCE(NULL()) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `s` Date, `name` String) PRIMARY KEY id SOURCE(NULL()) LAYOUT(RANGE_HASHED()) LIFETIME(0) RANGE(MIN s MAX other)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `s` Date, `name` String) PRIMARY KEY id SOURCE(NULL()) LAYOUT(RANGE_HASHED()) LIFETIME(0) RANGE(s)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` DEFAULT 'a') PRIMARY KEY id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+    "CREATE DICTIONARY d.x (`id` UInt64, `name` String DEFAULT) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
   ]) {
     assert.throws(() => snapshotOf(rows(broken)), Error, broken);
   }
@@ -239,4 +249,25 @@ test("a table for which the server lists no column is left out of the snapshot, 
   catalog(snapshot);
   const handed = { ...snapshot, tables: [...snapshot.tables, { ...snapshot.tables[0]!, table: "search", engine: "View", columns: [] }] };
   assert.throws(() => catalog(handed), /E-IR: The snapshot was refused: the table "search" with no column/);
+});
+
+test("L8 [fixture]: a dictionary's type is a word and at most one bracket group, followed only by the options the server prints, and passes the type grammar, or the pull fails: nothing unclassified is written into a snapshot", () => {
+  const read = (columns: string): unknown => dictionaryOf(`CREATE DICTIONARY d.x (\`id\` UInt64, ${columns}) PRIMARY KEY id SOURCE(NULL()) LAYOUT(HASHED()) LIFETIME(0)`);
+  // A type with brackets, quotes and commas inside, and an expression with them after it, as the server prints both.
+  assert.deepEqual(read("`e` Enum8('a,b' = 1, ')' = 2) DEFAULT 'a,b' INJECTIVE, `t` DateTime64(3, 'UTC') EXPRESSION toDateTime64(concat('2026', '-01-01'), 3)"), {
+    keys: [["id", "UInt64"]],
+    attributes: [["e", "Enum8('a,b' = 1, ')' = 2)"], ["t", "DateTime64(3, 'UTC')"]],
+  });
+  for (const columns of [
+    // A word after the type that is no option: it was folded into the type before review.
+    "`v` String FOO bar",
+    "`v` String COMMENT 'c'",
+    "`v` Array(String) (UInt8)",
+    // Text the type grammar refuses never reaches a snapshot.
+    "`v` Tuple(`a` UInt8)",
+    "`v` String;",
+    "`v` Map(String, {x:String})",
+  ]) {
+    assert.throws(() => read(columns), Error, columns);
+  }
 });

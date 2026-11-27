@@ -3,9 +3,11 @@
 //   NODE_USE_ENV_PROXY=1 node experiments/E12/chdf.ts [embedded] [catalog] [compatibility]      6 statements to the Cloud service
 //
 //   embedded        the probes of probes.mjs on the embedded engine, the one every commit is tested on
-//   catalog         chdf's pull (the three statements of src/pull.ts) against both hosted catalogs, into
+//   catalog         chdf's pull (the statements of src/pull.ts) against both hosted catalogs, into
 //                   snapshotOf() and catalog(), with a census of what real catalogs hold; and one chain
-//                   built on the Cloud catalog, compiled by chdf and run there
+//                   built on the Cloud catalog, compiled by chdf and run there. The committed results
+//                   were recorded at commit 339aa66, when the pull was three statements; it follows
+//                   STATEMENTS, so run again it sends the two of decision 0033
 //   compatibility   which defaults the hosted Cloud service holds at an older value than the embedded engine
 //
 // The snapshots themselves are not kept: the census is.

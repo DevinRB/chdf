@@ -387,7 +387,7 @@ test("L11 [fixture]: an Enum the server numbers its own way is closed like any o
 
 test("every hostile snapshot is refused whole, by E-IR or E-CATALOG-SIZE: nothing else is thrown, nothing in it runs, nothing hangs", () => {
   const wrong: string[] = [];
-  for (const { what, make, code } of hostile) {
+  for (const { what, make, code, why } of hostile) {
     const started = performance.now();
     let refused: unknown;
     ran.count = 0;
@@ -404,6 +404,7 @@ test("every hostile snapshot is refused whole, by E-IR or E-CATALOG-SIZE: nothin
     else if (refused.code !== code) wrong.push(`${what}: ${refused.message}, where ${code} belongs`);
     else if (!refused.message.startsWith(`${code}: The snapshot was refused: `)) wrong.push(`${what}: ${refused.message}`);
     else if (refused.message.length > 420) wrong.push(`${what}: a message of ${refused.message.length} characters`);
+    else if (why && !why.test(refused.message)) wrong.push(`${what}: ${refused.message}, which does not say ${why}`);
     if (performance.now() - started > 2_000) wrong.push(`${what}: took ${Math.round(performance.now() - started)} ms`);
   }
   assert.deepEqual(wrong, []);
@@ -735,6 +736,48 @@ test("what a pull leaves out, on the engine: the storage of a materialized view,
   assert.deepEqual(pulled.tables.map((one) => one.table), ["venues"]);
   assert.deepEqual(pulled.dictionaries, [{ database: db, name: "venue_names", keys: [["id", "UInt8"]], attributes: [["name", "String"]], comment: "Names of venues" }]);
   assert.deepEqual(Object.keys(load(pulled).db[db]!), ["venues"]);
+});
+
+test("a dictionary as the pull reads it from its definition is what system.dictionaries says, key names, attribute names and attribute types, on a spread of dictionaries; and the declared key type is the definition's", () => {
+  const db = "dictionary_spread";
+  const from = `SOURCE(CLICKHOUSE(DATABASE '${db}' TABLE 'src')) LIFETIME(0)`;
+  // Name, the column list and what follows it, and the key types the definition declares where system.dictionaries says another.
+  const spread: readonly (readonly [string, string, Readonly<Record<string, string>>?])[] = [
+    // A key named as a clause is: the server prints it unquoted (issue #135's review).
+    ...["source", "comment", "range", "layout", "lifetime", "settings"].map((key) => [`key_${key}`, `(${key} UInt64, name String) PRIMARY KEY ${key} ${from} LAYOUT(HASHED())`] as const),
+    ["two_ending_in_a_clause_word", `(a String, layout UInt64, name String) PRIMARY KEY a, layout ${from} LAYOUT(COMPLEX_KEY_HASHED())`],
+    ["two_strings", `(base String, quote String, rate Float64) PRIMARY KEY (base, quote) ${from} LAYOUT(COMPLEX_KEY_HASHED())`],
+    // A RANGE dictionary: the two bounds are neither keys nor attributes to the server (decision 0033).
+    ["ranged", `(id UInt64, \`from\` Date, \`to day\` Date, a String) PRIMARY KEY id ${from} LAYOUT(RANGE_HASHED()) RANGE(MIN \`from\` MAX \`to day\`)`],
+    ["odd_names", "(`a key` UInt64, `a.b` String, `c,d` String, `e(f` String, `g\\`h` String, `i'j` String) PRIMARY KEY `a key` " + `${from} LAYOUT(HASHED())`],
+    ["typed", `(id UInt64, d Decimal(18, 4), n Nullable(String), arr Array(String), t DateTime64(3, 'UTC')) PRIMARY KEY id ${from} LAYOUT(HASHED())`],
+    ["options", `(id UInt64, parent UInt64 DEFAULT 0 HIERARCHICAL, label String DEFAULT 'a, (b) INJECTIVE', x String EXPRESSION concat('a', '(', 'b'), inj String DEFAULT 'q' INJECTIVE, obj UInt64 IS_OBJECT_ID) PRIMARY KEY id ${from} LAYOUT(HASHED())`],
+    ["bidirectional", `(id UInt64, parent UInt64 HIERARCHICAL BIDIRECTIONAL) PRIMARY KEY id ${from} LAYOUT(HASHED())`],
+    ["commented", `(id UInt64, v String) PRIMARY KEY id ${from} LAYOUT(FLAT()) SETTINGS(format_csv_allow_single_quotes = 0) COMMENT 'PRIMARY KEY (x) SOURCE('`],
+    // A flat dictionary declared UInt8: system.dictionaries and system.columns say UInt64, which is why the definition is the source.
+    ["flat", `(id UInt8, name String) PRIMARY KEY id ${from} LAYOUT(FLAT())`, { id: "UInt8" }],
+  ];
+  engine.exec(`CREATE DATABASE ${db}`);
+  engine.exec(`CREATE TABLE ${db}.src (id UInt64) ENGINE = Memory`);
+  for (const [name, rest] of spread) engine.exec(`CREATE DICTIONARY ${db}.${name} ${rest}`);
+  const told = new Map(
+    engine
+      .query(`SELECT name, toJSONString(\`key.names\`) AS k, toJSONString(\`key.types\`) AS kt, toJSONString(\`attribute.names\`) AS a, toJSONString(\`attribute.types\`) AS at FROM system.dictionaries WHERE database = '${db}'`)
+      .map((row) => [row["name"]!, { keys: JSON.parse(row["k"]!) as string[], keyTypes: JSON.parse(row["kt"]!) as string[], attributes: JSON.parse(row["a"]!) as string[], attributeTypes: JSON.parse(row["at"]!) as string[] }]),
+  );
+  const pulled = pull(engine, [db], { pulledAt: "2026-11-27T12:00:00Z", stats: false });
+  assert.deepEqual(pulled.tables.map((one) => one.table), ["src"]);
+  assert.deepEqual(pulled.dictionaries.map((one) => one.name), spread.map(([name]) => name).sort());
+  for (const [name, , declared = {}] of spread) {
+    const read = pulled.dictionaries.find((one) => one.name === name)!;
+    const server = told.get(name)!;
+    assert.deepEqual(read.keys.map(([key]) => key), server.keys, name);
+    assert.deepEqual(read.attributes, server.attributes.map((attribute, i) => [attribute, server.attributeTypes[i]]), name);
+    assert.deepEqual(read.keys.map(([key, type]) => [key, type]), server.keys.map((key, i) => [key, declared[key] ?? server.keyTypes[i]]), name);
+  }
+  assert.deepEqual(told.get("flat")!.keyTypes, ["UInt64"]);
+  assert.deepEqual(pulled.dictionaries.find((one) => one.name === "commented")!.comment, "PRIMARY KEY (x) SOURCE(");
+  load(pulled);
 });
 
 test("an annotation is written into the snapshot: a declared list beside what the constraints declare, and never on a type that closes itself", () => {

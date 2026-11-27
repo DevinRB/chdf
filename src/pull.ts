@@ -18,6 +18,7 @@
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo } from "../spec/contracts.ts";
 import { specOf, versionOf } from "./catalog.ts";
+import { typeText } from "./classify.ts";
 import { readRoles } from "./load.ts";
 import type { RType } from "./types.ts";
 import { canonical } from "./value.ts";
@@ -287,20 +288,24 @@ export function shownConstraints(definition: string | null | undefined, readable
 
 // ---- a dictionary out of its definition ----------------------------------------------
 
-/** What may follow a column's type in the column list of a `CREATE DICTIONARY` statement. */
-const ATTRIBUTE_WORDS = new Set(["DEFAULT", "EXPRESSION", "HIERARCHICAL", "BIDIRECTIONAL", "INJECTIVE", "IS_OBJECT_ID"]);
+/** What may follow a column's type in the column list of a `CREATE DICTIONARY` statement: two that take an expression, and flags. */
+const VALUED = new Set(["DEFAULT", "EXPRESSION"]);
+const FLAGS = new Set(["HIERARCHICAL", "BIDIRECTIONAL", "INJECTIVE", "IS_OBJECT_ID"]);
 /** What may follow the `PRIMARY KEY` clause. */
 const CLAUSE_WORDS = new Set(["SOURCE", "LAYOUT", "LIFETIME", "RANGE", "SETTINGS", "COMMENT"]);
+const isName = (token: Token | undefined): token is Token => token?.kind === "word" || token?.kind === "quoted";
+const isWordOf = (token: Token | undefined, words: ReadonlySet<string>): boolean => token?.kind === "word" && words.has(token.text.toUpperCase());
 
 /**
  * The keys and attributes of a dictionary, from its definition as `system.tables.create_table_query` prints it
  * (decision 0033): the column list gives every name its declared type, `PRIMARY KEY` names the keys, in its order,
- * and the rest are attributes, in theirs. `system.columns` and `system.dictionaries` give the key of a flat
+ * and the rest are attributes, in theirs, apart from the two columns a `RANGE(MIN a MAX b)` clause names, which the
+ * server gives neither as keys nor as attributes. `system.columns` and `system.dictionaries` give the key of a flat
  * dictionary as `UInt64` whatever was declared, and only the definition says what was (experiment E12).
  *
  * Null for a definition that is not a `CREATE DICTIONARY` statement: a table whose engine is `Dictionary` reads
- * from one and is neither a dictionary nor, here, a table. Anything it cannot read to the end throws, as a table
- * definition does: it never guesses.
+ * from one and is neither a dictionary nor, here, a table. Anything else it cannot read to the end, as the server
+ * prints it, throws, as a table definition does, and so does a type the type grammar refuses: it never guesses.
  */
 export function dictionaryOf(definition: string): { keys: [string, string][]; attributes: [string, string][] } | null {
   const list = tokens(definition);
@@ -312,30 +317,48 @@ export function dictionaryOf(definition: string): { keys: [string, string][]; at
   const close = closing(list, open);
   const declared = new Map<string, string>();
   for (const element of parts(list, open + 1, close)) {
-    const [name] = element;
-    if (!name || (name.kind !== "word" && name.kind !== "quoted")) throw new Error(`a dictionary column with no name at ${element[0]?.from ?? open}`);
-    let end = 1;
-    while (end < element.length && !(element[end]!.kind === "word" && ATTRIBUTE_WORDS.has(element[end]!.text.toUpperCase()))) end = after(element, end);
-    if (end === 1) throw new Error(`the dictionary column ${name.text} has no type`);
+    const [name, type] = element;
+    if (!isName(name)) throw new Error(`a dictionary column with no name at ${element[0]?.from ?? open}`);
+    // A type is a word, and at most one bracket group after it.
+    if (type?.kind !== "word" || isWordOf(type, VALUED) || isWordOf(type, FLAGS)) throw new Error(`the dictionary column ${name.text} has no type`);
+    const end = isPunct(element[2], "(") ? closing(element, 2) + 1 : 2;
+    // Then only options: DEFAULT or EXPRESSION with an expression, which runs to the next option, and flags.
+    for (let at = end; at < element.length; ) {
+      if (isWordOf(element[at], FLAGS)) at++;
+      else if (isWordOf(element[at], VALUED)) {
+        const from = ++at;
+        while (at < element.length && !isWordOf(element[at], FLAGS) && !isWordOf(element[at], VALUED)) at = after(element, at);
+        if (at === from) throw new Error(`the dictionary column ${name.text} has ${element[from - 1]!.text} with no expression`);
+      } else throw new Error(`the dictionary column ${name.text} has ${JSON.stringify(element[at]!.text)} after its type`);
+    }
     if (declared.has(name.value)) throw new Error(`the dictionary column ${name.text} twice`);
-    declared.set(name.value, definition.slice(element[1]!.from, element[end - 1]!.to));
+    declared.set(name.value, typeText(definition.slice(type.from, element[end - 1]!.to)));
   }
-  let at = close + 1;
-  while (at < list.length && !(isWord(list[at], "PRIMARY") && isWord(list[at + 1], "KEY"))) at = after(list, at);
-  if (at >= list.length) throw new Error("a dictionary with no PRIMARY KEY");
-  let from = at + 2;
-  let to = from;
-  while (to < list.length && !(list[to]!.kind === "word" && CLAUSE_WORDS.has(list[to]!.text.toUpperCase()))) to = after(list, to);
-  // `PRIMARY KEY a, b`, as the server prints it, or `PRIMARY KEY (a, b)`.
-  if (isPunct(list[from], "(") && closing(list, from) === to - 1) [from, to] = [from + 1, to - 1];
-  const keys = parts(list, from, to).map((part): [string, string] => {
-    const [name] = part;
-    if (part.length !== 1 || (name!.kind !== "word" && name!.kind !== "quoted") || !declared.has(name!.value)) throw new Error(`a dictionary key that is not one of its columns at ${part[0]?.from ?? list[at]!.from}`);
-    return [name!.value, declared.get(name!.value)!];
-  });
-  const named = new Set(keys.map(([name]) => name));
-  if (named.size !== keys.length) throw new Error("a dictionary key named twice");
-  return { keys, attributes: [...declared].filter(([name]) => !named.has(name)) };
+  const column = (token: Token | undefined, what: string): string => {
+    if (!isName(token) || !declared.has(token.value)) throw new Error(`a dictionary ${what} that is not one of its columns at ${token?.from ?? definition.length}`);
+    return token.value;
+  };
+  // The server prints `PRIMARY KEY a, b` right after the column list: a name, then a comma and a name, and so on.
+  // A key may be called `source` or `layout`, so the list is read by its commas and never ended by a word.
+  if (!(isWord(list[close + 1], "PRIMARY") && isWord(list[close + 2], "KEY"))) throw new Error("a dictionary with no PRIMARY KEY after its columns");
+  let at = close + 3;
+  const bracketed = isPunct(list[at], "(");
+  if (bracketed) at++;
+  const keys: string[] = [column(list[at++], "key")];
+  while (isPunct(list[at], ",")) keys.push(column(list[++at], "key")), at++;
+  if (bracketed && !isPunct(list[at++], ")")) throw new Error(`an unclosed PRIMARY KEY at ${list[close + 1]!.from}`);
+  if (new Set(keys).size !== keys.length) throw new Error("a dictionary key named twice");
+  if (at < list.length && !isWordOf(list[at], CLAUSE_WORDS)) throw new Error(`${JSON.stringify(list[at]!.text)} after PRIMARY KEY`);
+  // `RANGE(MIN a MAX b)`: the columns that bound each key's validity, which the server gives as neither key nor attribute.
+  const ranged = new Set<string>();
+  for (; at < list.length; at = after(list, at)) {
+    if (!isWord(list[at], "RANGE")) continue;
+    const [o, min, a, max, b, c] = list.slice(at + 1, at + 7);
+    if (!(isPunct(o, "(") && isWord(min, "MIN") && isWord(max, "MAX") && isPunct(c, ")"))) throw new Error(`a RANGE clause that is not RANGE(MIN a MAX b) at ${list[at]!.from}`);
+    ranged.add(column(a, "range bound")).add(column(b, "range bound"));
+  }
+  const keyed = (name: string): [string, string] => [name, declared.get(name)!];
+  return { keys: keys.map(keyed), attributes: [...declared.keys()].filter((name) => !keys.includes(name) && !ranged.has(name)).map(keyed) };
 }
 
 // ---- the four shapes of spec §4.2 -------------------------------------------------
