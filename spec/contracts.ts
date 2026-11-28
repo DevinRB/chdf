@@ -1435,11 +1435,16 @@ export interface NumericKernels<T extends NumLike> {
   median(options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
   /** R-7 interpolation, exact unless `approx` (S11). */
   quantile(p: number, options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
-  /** Sample by default; NULL for fewer than two values (S12). */
+  /** Sample by default; NULL for fewer than ddof + 1 values (S12). */
   std(options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
   var(options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
   cov(other: Typed<"row", NumLike, boolean>, options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
   corr(other: Typed<"row", NumLike, boolean>): Agg<FloatOf<T>, true>;
+  /**
+   * Σ(x·w) / Σw over the rows where both are present, computed in `Float64` from the values as `Float64` (S11, §17). For two
+   * integer columns the quotient of the exact sums is written out, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`, at
+   * about twice the time.
+   */
   wavg(weight: Typed<"row", NumLike, boolean>): Agg<MeanOf<T>, true>;
   ewm(options: { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly orderBy?: OrderSpec }): Agg<FloatOf<T>, true>;
   diff(n?: number, options?: PartitionOrder): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;

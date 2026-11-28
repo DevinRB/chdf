@@ -44,6 +44,20 @@
         "distinct, of Float64": [
           "4.5"
         ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toInt128(x) * toInt128(w))), 0)) / toFloat64(ifNull(sum(toInt128(w)), 0)))",
+          "answers": [
+            "4.5"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toInt256(toInt128(x)) * toInt256(toInt128(w)))), 0)) / toFloat64(ifNull(sum(toInt256(toInt128(w))), 0)))",
+          "answers": [
+            "4.5"
+          ]
+        }
       }
     },
     {
@@ -87,6 +101,20 @@
         "distinct, of Float64": [
           "-inf"
         ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toInt128(x) * toInt128(w))), 0)) / toFloat64(ifNull(sum(toInt128(w)), 0)))",
+          "answers": [
+            "36893488147419103000"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toInt256(toInt128(x)) * toInt256(toInt128(w)))), 0)) / toFloat64(ifNull(sum(toInt256(toInt128(w))), 0)))",
+          "answers": [
+            "36893488147419103000"
+          ]
+        }
       }
     },
     {
@@ -130,6 +158,20 @@
         "distinct, of Float64": [
           "1"
         ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toUInt128(x) * toUInt128(w))), 0)) / toFloat64(ifNull(sum(toUInt128(w)), 0)))",
+          "answers": [
+            "0.9999999999999998"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toUInt256(toUInt128(x)) * toUInt256(toUInt128(w)))), 0)) / toFloat64(ifNull(sum(toUInt256(toUInt128(w))), 0)))",
+          "answers": [
+            "0.9999999999999998"
+          ]
+        }
       }
     },
     {
@@ -173,6 +215,14 @@
         "distinct, of Float64": [
           "nan"
         ]
+      },
+      "byHand": {
+        "widened once": {
+          "refused": "E-TYPE"
+        },
+        "widened twice": {
+          "refused": "E-TYPE"
+        }
       }
     },
     {
@@ -224,6 +274,20 @@
         "distinct, of Float64": [
           "3002399751580330.5"
         ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toInt128(x) * toInt128(w))), 0)) / toFloat64(ifNull(sum(toInt128(w)), 0)))",
+          "answers": [
+            "3002399751580330.5"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toInt256(toInt128(x)) * toInt256(toInt128(w)))), 0)) / toFloat64(ifNull(sum(toInt256(toInt128(w))), 0)))",
+          "answers": [
+            "3002399751580330.5"
+          ]
+        }
       }
     }
   ],
@@ -246,27 +310,37 @@
       {
         "form": "in 256 bits",
         "answer": "499985.9586013691",
-        "seconds": 1.37013973
+        "seconds": 1.069222101
       },
       {
         "form": "as the printer writes it",
         "answer": "499985.9586013691",
-        "seconds": 0.271614915
+        "seconds": 0.163008311
       },
       {
         "form": "Float64 by hand",
         "answer": "499985.95860136993",
-        "seconds": 0.256732311
+        "seconds": 0.181949721
       },
       {
         "form": "sums exact in 256 bits",
         "answer": "499985.9586013697",
-        "seconds": 0.773643716
+        "seconds": 0.732801516
       },
       {
         "form": "as the column stands",
         "answer": "499985.9586013697",
-        "seconds": 0.148194829
+        "seconds": 0.134143214
+      },
+      {
+        "form": "exact sums written in chdf, widened once",
+        "answer": "499985.9586013697",
+        "seconds": 0.345305287
+      },
+      {
+        "form": "exact sums written in chdf, widened twice",
+        "answer": "499985.9586013697",
+        "seconds": 0.955063682
       }
     ]
   }

@@ -12,6 +12,8 @@
 // which this script computes in whole numbers.
 // Then what the server makes of an integer past 2^64 when it takes it to a Float64, which is the last step of every exact sum: of
 // 2^64 + 2049, one past the middle of two Float64s, and of the mean of 2^64 - 1 and 2050, which sum to it.
+// And the exact sums as a user of chdf can write them today, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`, widened once
+// and twice: the SQL chdf itself writes for each input's types, what it gives, and how long it takes beside wavg.
 // Last, how long each form takes over E19_ROWS rows of two Int64 columns made from `numbers` (fifty million unless it says
 // otherwise, where the sum of the products passes 2^53): the least of three runs each, on whatever machine this is, so the
 // ratios are what to read and not the seconds.
@@ -19,6 +21,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { Engine } from "../../dogfood/engine.ts";
+import { ChdfError, t, tableRef } from "../../src/index.ts";
 
 interface Input {
   readonly id: string;
@@ -93,10 +96,43 @@ const rounding = {
   mean: { of: [String(2n ** 64n - 1n), "2050"], roundedOnce: String(BigInt(Number(PAST) / 2)), given: ask("SELECT toString(toUInt128(avgOrNull(toUInt128(x)))) AS `v` FROM (SELECT arrayJoin([toUInt64(18446744073709551615), toUInt64(2050)]) AS x)") },
 };
 
+// ---- the exact sums written by hand in chdf ---------------------------------------------------------------------------------
+
+type Ex = { widen(): Ex; mul(other: Ex): Ex; sum(): Ex; div(other: Ex): Ex };
+const widened = (x: Ex, times: number): Ex => (times ? widened(x.widen(), times - 1) : x);
+/** `x.widen().mul(w.widen()).sum().div(w.widen().sum())` over a table of these types, widened `times` times: chdf's SQL, or its refusal. */
+function written(table: string, input: Pick<Input, "x" | "w">, times: number, keyed: boolean): { sql: string } | { refused: string } {
+  const types = t as unknown as Record<string, never>;
+  const ref = tableRef("e19w", table, { g: t.UInt8, x: types[input.x]!, w: types[input.w]! }) as unknown as { agg(f: (r: { x: Ex; w: Ex }) => object): { sql(): { sql: string } }; groupBy(key: string): { agg(f: (r: { x: Ex; w: Ex }) => object): { sql(): { sql: string } } } };
+  const measure = (r: { x: Ex; w: Ex }) => ({ v: widened(r.x, times).mul(widened(r.w, times)).sum().div(widened(r.w, times).sum()) });
+  try {
+    return { sql: (keyed ? ref.groupBy("g") : ref).agg(measure).sql().sql };
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { refused: error.code };
+  }
+}
+/** The measure alone, as chdf wrote it, with the stage's alias taken off: the text to time over another source. */
+const measureOf = (sql: string): string => /^SELECT (.*) AS `v` FROM /.exec(sql)![1]!.replaceAll("_chdf_0.", "").replaceAll("`", "");
+type Written = { readonly refused: string } | { readonly measure: string; readonly answers: readonly string[] };
+const byHand: Record<string, Written>[] = INPUTS.map((input, n) => Object.fromEntries(([["widened once", 1], ["widened twice", 2]] as const).map(([name, times]): [string, Written] => {
+  const plain = written(`t${n}`, input, times, false);
+  if ("refused" in plain) return [name, { refused: plain.refused }];
+  const grouped = written(`t${n}`, input, times, true) as { sql: string };
+  const answers = [...new Set(SETTINGS.flatMap((settings) => [plain.sql, grouped.sql].map((sql) => ask(`${sql.replace(/^SELECT (.*) AS `v` FROM /, (_, m: string) => `SELECT toString(${/^(?:_chdf_0\.`g` AS `g`, )?(.*)$/.exec(m)![1]}) AS \`v\` FROM `)}${settings}`))))].sort();
+  return [name, { measure: measureOf(plain.sql), answers }];
+})));
+
 // ---- how long each form takes ---------------------------------------------------------------------------------------------
 
 const ROWS = Number(process.env["E19_ROWS"] ?? 50_000_000);
-const TIMED = FORMS.filter((form) => !form.id.startsWith("distinct"));
+const once = byHand[0]!["widened once"] as { measure: string };
+const twice = byHand[0]!["widened twice"] as { measure: string };
+const TIMED = [
+  ...FORMS.filter((form) => !form.id.startsWith("distinct")),
+  { id: "exact sums written in chdf, widened once", sql: () => once.measure },
+  { id: "exact sums written in chdf, widened twice", sql: () => twice.measure },
+];
 const timedInput: Input = { id: "timed", why: "", x: "Int64", w: "Int64", rows: [] };
 const source = `(SELECT toInt64(number % 1000003) AS x, toInt64(number % 997) AS w FROM numbers(${ROWS}))`;
 const timing = ROWS > 0 ? TIMED.map((form) => {
@@ -110,7 +146,7 @@ const timing = ROWS > 0 ? TIMED.map((form) => {
   return { form: form.id, answer, seconds: Math.min(...seconds) };
 }) : [];
 
-const out = { experiment: "E19, integers inside avgWeighted", version: db.version(), engine: db.target.url ? "server" : "embedded", inputs, rounding, timing: { rows: ROWS, forms: timing } };
+const out = { experiment: "E19, integers inside avgWeighted", version: db.version(), engine: db.target.url ? "server" : "embedded", inputs: inputs.map((input, n) => ({ ...input, byHand: byHand[n] })), rounding, timing: { rows: ROWS, forms: timing } };
 db.exec("DROP DATABASE IF EXISTS `e19w`");
 mkdirSync(new URL("results/", import.meta.url), { recursive: true });
 writeFileSync(new URL(`results/weights-${out.engine === "embedded" ? "embedded" : out.version}.json`, import.meta.url), `${JSON.stringify(out, null, 2)}\n`);
@@ -119,11 +155,12 @@ console.log(`ClickHouse ${out.version} (${out.engine})`);
 for (const input of inputs) {
   console.log(`\n${input.id} (${input.types.join(", ")}): ${input.why}\n  ${"the exact quotient, rounded once".padEnd(36)} ${input.exact}${input.exactDistinct === input.exact ? "" : `   over distinct pairs: ${input.exactDistinct}`}`);
   for (const [form, seen] of Object.entries(input.answers)) console.log(`  ${form.padEnd(36)} ${seen.join(" | ")}`);
+  for (const [form, made] of Object.entries(byHand[inputs.indexOf(input)]!)) console.log(`  ${`written in chdf, ${form}`.padEnd(36)} ${"refused" in made ? `chdf refuses it: ${made.refused}` : `${made.answers.join(" | ")}   ${made.measure}`}`);
 }
 console.log(`\n${rounding.integer} as a Float64: ${rounding.asFloat64}, where the nearest is ${rounding.nearest}`);
 console.log(`the mean of ${rounding.mean.of.join(" and ")}: ${rounding.mean.given}, where the exact sum over the count, rounded once, is ${rounding.mean.roundedOnce}`);
 if (timing.length) {
   const least = Math.min(...timing.map((t) => t.seconds));
   console.log(`\n${ROWS} rows of two Int64 columns, the least of three runs`);
-  for (const t of timing) console.log(`  ${t.form.padEnd(36)} ${t.seconds.toFixed(2)} s  ${(t.seconds / least).toFixed(1)}x  ${t.answer}`);
+  for (const t of timing) console.log(`  ${t.form.padEnd(42)} ${t.seconds.toFixed(2)} s  ${(t.seconds / least).toFixed(1)}x  ${t.answer}`);
 }

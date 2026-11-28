@@ -1,6 +1,6 @@
 # 0041: Reductions of scope `none`: what each kernel and `.distinct()` mean, the SQL that gives it on every reference server, and `reductions.json` established by a run
 
-2026-11-27 · accepted · issue #31 · the scope and rulings 1 to 10 below are the coordinator's and **provisional**: the owner's to confirm or change (issues #31 and #166)
+2026-11-27 · accepted · issue #31 · the scope and rulings 1 to 10 below are the coordinator's and **provisional**: the owner's to confirm or change (issues #31 and #166) · `wavg` in `Float64` is the owner's ruling of 2026-11-28 (point 6)
 
 **Context.** Issue #31 (A9): every reduction means the same thing whatever the server's settings say. Before this record `count`, `sum`, `mean`, `min`, `max`, `nunique`, `quantile` and `.where` had lowerings (decision 0006), and everything else refused by name: `std`, `var`, `cov`, `corr`, `wavg`, `first`, `last`, `ewm`, `.distinct()`, and every option but quantile's `p`. `spec/data/reductions.json` had no established cell: 300 were unknown. Experiment E19 measured, for each kernel and combinator set of scope `none`, which SQL gives what spec §5.3 and S3, S4, S5, S11 and S12 say. It ran on the embedded engine, on 26.8.49.6 under both analyzers, and on 26.11.4.11, under both values of `aggregate_functions_null_for_empty`, as the server stands and with every expression and aggregate compiled at first sight.
 
@@ -13,7 +13,7 @@
    - No expected value under `fixtures/` changes. The pins are in `test/engine.test.ts`, with rows worked out by hand.
 
 2. *What a kernel is where a rule does not say (rulings 2, 3 and 4).* A reduction is NULL where it has too few values to be defined (S4: none; S12: fewer than ddof + 1). Otherwise it is what its formula gives in IEEE arithmetic.
-   - `var`, `std` and `cov` with ddof 0 of one value or one pair are 0. With ddof 1 they are NULL, and `corr` below two pairs is NULL. S12 says so. The comment on `std` in `src/expr.ts` follows.
+   - `var`, `std` and `cov` with ddof 0 of one value or one pair are 0. With ddof 1 they are NULL, and `corr` below two pairs is NULL. S12 says so. The row for S12 in `LAWS.md` and the comment on `std` in the contracts said "fewer than two values", which is the default alone; both now say ddof + 1, and the comment on `std` in `src/expr.ts` follows.
    - `corr` where a side does not vary is NaN, which is what 0/0 is.
    - `wavg(w)` is Σ(x·w) / Σw as a true division (S14), over the rows where both are present. An empty joint sample is NULL. Weights that sum to zero give NaN where the numerator is zero, and ±inf by its sign otherwise: what the formula gives when written by hand (§10's fixture writes `sum(price * qty) / sum(qty)`). There is no zero-weight guard. This overrules the recommendation of E19's first answer, so that `corr` with no variance and `wavg` with no weight are one case.
    - An infinity among the values makes `var`, `std` and `corr` NaN: a deviation from an infinite mean is inf − inf. A `cov` with an infinity among its values is NaN or an infinity, by the order in which the server meets the rows: over the same four rows, arranged four ways, every engine gave both (E19, `infinity.ts`). No rule promises one of them, and §17 says so. One value alone is not in doubt: under ddof 0 it is (x − x)², NaN, and the term of point 4 makes it so on every server.
@@ -54,7 +54,7 @@
      - a float value beside an integer weight it takes as an integer: 0.5 and 1.5 weighted by 1 and 3 give 0.75, where 1.25 is due;
      - an integer of more than 64 bits it takes as a `Float64`, and it multiplies and sums in `Float64`. Written in 256 bits, the weights −(2^63 − 1) and 2^63 − 2 are 2^63 each and sum to 0, not to −1.
 
-     So an integer is written as the `Float64` the function would make of it, `toFloat64(x)`. That cannot wrap, keeps a float's fraction beside an integer weight, and is the meaning ruling 6 gives every reduction whose result is a `Float64`. The first form built here wrote the integer in 256 bits, on a reading of E19's first inputs as exact sums; `weights.ts` shows the two forms give the same answer on every input, and over fifty million rows the 256-bit form took about five times as long. Under `.distinct()` the integer is still written in 256 bits: the answer is the same, and two integers that one `Float64` stands for stay two pairs, where `toFloat64` would make them one.
+     So an integer is written as the `Float64` the function would make of it, `toFloat64(x)`. That cannot wrap, keeps a float's fraction beside an integer weight, and is the meaning ruling 6 gives every reduction whose result is a `Float64`. The first form built here wrote the integer in 256 bits, on a reading of E19's first inputs as exact sums; `weights.ts` shows the two forms give the same answer on every input, and over fifty million rows the 256-bit form took five times as long or more. Under `.distinct()` the integer is still written in 256 bits: the answer is the same, and two integers that one `Float64` stands for stay two pairs, where `toFloat64` would make them one.
    - *`OrNull` gives NULL for an empty joint sample* under both values of `aggregate_functions_null_for_empty`, on every engine, so `wavg` needs no `joint >= 1` (ruling 4).
    - *`-Distinct` and `-OrNull` in either order* (`avgDistinctOrNull` and `avgOrNullDistinct`, `sumDistinctOrNull` and `sumOrNullDistinct`) gave the same answer on every input, empty and not, on every engine.
 
@@ -70,7 +70,9 @@
 
    The exact sum S14 gives the `mean` of integers has a last step of its own, measured here because the candidate above shares it: the servers make an integer past 2^64 a `Float64` by rounding twice, so the mean of the `UInt64` values 2^64 − 1 and 2050 is 2^63 on every engine, where the exact sum over the count, rounded once, is 2^63 + 2048 (E19, `weights.ts`). It is one unit in the last place, inside the twelve digits a float is compared to (§14). §17 says it; S14 and its lowering stand.
 
-   Whether integers should have an exact form waits in issue #166. For `wavg` one was measured: two integers of at most 64 bits multiplied and summed in 256 bits, each sum then a `Float64`, give the quotient of the exact sums on every engine (E19's candidate), at about three times the time of the form above. It is not built, and it has no like under `.distinct()`. A decimal under `var`, `std`, `cov` and `corr` is taken as `Float64` by the same rule. That is not S13's question, which governs a decimal result: these kernels return `Float64` by the contracts (`FloatOf`).
+   Whether integers should have an exact form waits in issue #166. For `wavg` one was measured: two integers of at most 64 bits multiplied and summed in 256 bits, each sum then a `Float64`, give the quotient of the exact sums on every engine (E19's candidate), at three to four times the time of the form above. It is not built, and it has no like under `.distinct()`.
+
+   **The owner's ruling, 2026-11-28:** keep `wavg` in `Float64`, and say in the documentation what exact integer sums cost. So §5.3, §17 and the comment on `wavg` in the contracts say it. Built in, exact sums are three to four times the time. Written out in chdf as it stands, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`, they are about twice the time and gave the exact sums' answer on every input of 64-bit integers, on every engine (E19, `weights.ts`). For `wavg` the question of issue #166 is closed. For `var`, `std`, `cov` and `quantile` it stays open. A decimal under `var`, `std`, `cov` and `corr` is taken as `Float64` by the same rule. That is not S13's question, which governs a decimal result: these kernels return `Float64` by the contracts (`FloatOf`).
 
 7. *The cells (ruling 7).*
    - `tools/reductions.ts` builds, for each cell of scope `none`, chains of the kernel over every option it lowers (a float, an integer, a column that can be NULL, grouped and not). It runs the SQL chdf writes on the engine the environment names, and holds the rows to the reference interpreter. Every chain agrees: the cell is `ok`. The builders or pass 1 refuse it with a code that is not `E-CAPABILITY`: the cell is `{ error }`. It does not compile: it stays unknown.
@@ -163,7 +165,13 @@
   - `single-value-term-dropped`, which is harmless from 26.11 and is held there to not being found.
 
   `mean-null-guard` now covers `avgDistinctOrNull` too.
-- The long run's statistics, 20 000 generated cases on the embedded engine: 576 statistics compared, 427 of them exactly. The largest difference of the rest was 3.3 × 10⁻¹⁶ of their size, about one and a half units in the last place. `STATISTIC_TOLERANCE` is 10⁻¹⁴, thirty times that. Every mutant is still found within its bound under it.
+- The long runs. The SQL is the same in all of them; the reference took its last corrections (point 8) between the first group and the rest.
+  - **Every seed three ways**, as the generator draws it, over hostile names and values, and as its reduction case, for 5 000 seeds, before those corrections: on 26.8.49.6 under its defaults, with the old analyzer, with everything compiled at first sight, and with both, 14 211 cases agree each time and four do not, which are the two seeds of issue #160 and their twins. On 26.11.4.11 under its defaults all 14 215 agree.
+  - **The same, after them**, under the defaults: on 26.8.49.6, 14 209 agree and the same four do not; on 26.11.4.11 all 14 213 agree. Two reduction cases fewer are compared, which the reference now names for a spread too small to square.
+  - **The reduction case of each of 20 000 seeds**, of which the comparison accepts 16 777: every one agrees on the embedded engine; on 26.8.49.6 under its defaults, with the old analyzer, and with the old analyzer and everything compiled; and on 26.11.4.11 under its defaults and with everything compiled.
+  - **The differential test on the embedded engine** at 5 000 and at 20 000 cases (`CHDF_REFERENCE_CASES`): every property holds, and every mutant is found within its bound.
+  - **Statistics.** Over the reductions of 20 000 seeds, 12 070 were compared, 5 704 of them exactly, and the largest difference of the rest was 7.4 × 10⁻¹⁷ of the size it is held to, the same on all three engines. `STATISTIC_TOLERANCE` is 2 × 10⁻¹⁵, about thirty times that.
+- The conformance matrix on the branch, [run 46125513312](https://github.com/DevinRB/chdf/actions/runs/46125513312): 138 tests in every cell, on 26.8.49.6 under the eight profiles whose settings it has and on 26.11.4.11 under all ten.
 
 **Consequences.**
 
@@ -172,4 +180,4 @@
 - Provisional, for the owner: everything marked as a ruling above. In particular:
   - the IEEE principle, and so NaN for `corr` with no variance and the infinities of `wavg` with no weight;
   - the meaning of `.distinct()` for `cov`, `corr` and `wavg`;
-  - option (b) of issue #166.
+  - option (b) of issue #166 for `var`, `std`, `cov` and `quantile`. For `wavg` the owner has ruled (point 6).

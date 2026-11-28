@@ -797,7 +797,11 @@ export class Ex {
   var(options?: { ddof?: unknown }): Ex { return this.#stat("var", ddof(options)); }
   cov(other: unknown, options?: { ddof?: unknown }): Ex { return this.#stat("cov", ddof(options), other); }
   corr(other: unknown): Ex { return this.#stat("corr", {}, other); }
-  /** A decimal value or weight waits for S13: the server would take it as a `Float64`, which is not decimal arithmetic. */
+  /**
+   * Σ(x·w) / Σw in `Float64` from the values as `Float64` (S11, §17): the owner's ruling, decision 0041. Exact sums of integers
+   * are written out, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`. A decimal value or weight waits for S13: the server
+   * would take it as a `Float64`, which is not decimal arithmetic.
+   */
   wavg(weight: unknown): Ex {
     if (this.rt.kind === "decimal") notYet("wavg of a Decimal (S13)");
     const by = row(weight, "The second argument of wavg");

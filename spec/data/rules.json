@@ -29,7 +29,7 @@
     {"id": "S9", "rule": "Join keys merge. Another duplicate name takes the suffix on the right side. A collision that survives is `E-DUPCOL`."},
     {"id": "S10", "rule": "A row pick takes every attribute from one row. Without uniqueness evidence it is still deterministic, and raises `A-NONUNIQUE-ORDER`."},
     {"id": "S11", "rule": "Distinct counts and quantiles are exact unless `approx` is set. An approximate result marks its column."},
-    {"id": "S12", "rule": "Variance, standard deviation and covariance are sample statistics by default. Fewer than two values give NULL."},
+    {"id": "S12", "rule": "Variance, standard deviation and covariance are sample statistics by default. Fewer than ddof + 1 values give NULL, and a correlation of fewer than two pairs."},
     {"id": "S13", "rule": "Decimal addition, subtraction and multiplication are exact. The `sum` of a decimal column of up to 38 digits is exact or the query fails; of a wider column it can wrap. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL."},
     {"id": "S14", "rule": "`/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor, and where the quotient leaves the type. `mean` of integers does not wrap. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`."},
     {"id": "S15", "rule": "A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used."},

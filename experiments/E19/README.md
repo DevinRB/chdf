@@ -50,7 +50,7 @@ What the alternatives show:
 
 - `varSampStable`, `covarSampStable` and `corrStable` alone give `inf` for one value or one pair, and `varPopStable` gives `inf` for none, under both values of `aggregate_functions_null_for_empty`: the count guard is needed.
 - The ddof 0 forms without the term give 0 for one NaN or one infinity on 26.8 only.
-- `avgWeighted` as the columns stand is three things by their types. Two integers of up to 64 bits are multiplied and summed in their own width: two rows of 2^63 − 1 weighted by themselves give −1, and `UInt64` at its ends overflows to `inf`. A float value beside an integer weight is taken as an integer: 0.5 and 1.5 weighted by 1 and 3 give 0.75, where 1.25 is due. An integer of more than 64 bits is taken as a `Float64`. So the proposed form writes every integer as a `Float64` itself: it does not wrap, it keeps the fraction, and it gave the same answer as the integer written in 256 bits on every input, in about a fifth of the time (below). Where the weights sum to 0 it gives `nan` or `±inf`, which is what Σ(x·w)/Σw gives, and decision 0041 takes that as the meaning. `OrNull` gives NULL for an empty joint sample under both values of `aggregate_functions_null_for_empty`, so no guard is written.
+- `avgWeighted` as the columns stand is three things by their types. Two integers of up to 64 bits are multiplied and summed in their own width: two rows of 2^63 − 1 weighted by themselves give −1, and `UInt64` at its ends overflows to `inf`. A float value beside an integer weight is taken as an integer: 0.5 and 1.5 weighted by 1 and 3 give 0.75, where 1.25 is due. An integer of more than 64 bits is taken as a `Float64`. So the proposed form writes every integer as a `Float64` itself: it does not wrap, it keeps the fraction, and it gave the same answer as the integer written in 256 bits on every input, in a fifth of the time or less (below). Where the weights sum to 0 it gives `nan` or `±inf`, which is what Σ(x·w)/Σw gives, and decision 0041 takes that as the meaning. `OrNull` gives NULL for an empty joint sample under both values of `aggregate_functions_null_for_empty`, so no guard is written.
 - Under `.distinct()` the integer is written in 256 bits and not as a `Float64`: 2^53 and 2^53 + 1 are one `Float64`, and `avgWeightedDistinctOrNull` over `toFloat64` takes the pairs (2^53, 1) and (2^53 + 1, 1) as one.
 - `avgDistinctOrNull(x)` without the S5 key counts −0 and 0 as two values: 0.75 where 1 is due. `avgWeightedDistinctOrNull` without it gives 0.5 for pairs equal but for the sign of a zero. `sumDistinct` without the key was right on every input, because adding a second zero or a second NaN changes no sum. The key is written anyway, so that one rule holds under `.distinct()`.
 - `avgDistinctOrNull` and `avgOrNullDistinct` agree, and so do `sumDistinctOrNull` and `sumOrNullDistinct`, empty and not.
@@ -215,7 +215,8 @@ The forms:
 - **as the printer writes it:** `avgWeightedOrNull(toFloat64(x), toFloat64(w))`;
 - **`Float64` by hand:** `sum(toFloat64(x) * toFloat64(w)) / sum(toFloat64(w))`;
 - **sums exact in 256 bits:** `toFloat64(sum(toInt256(x) * toInt256(w))) / toFloat64(sum(toInt256(w)))`;
-- **as the columns stand:** `avgWeightedOrNull(x, w)`.
+- **as the columns stand:** `avgWeightedOrNull(x, w)`;
+- **exact sums written in chdf:** `x.widen().mul(w.widen()).sum().div(w.widen().sum())` as chdf compiles it, and the same with each `widen()` doubled. Their answers are in the paragraph after the timings.
 
 | Input | The exact quotient, rounded once | In 256 bits | As the printer writes it | `Float64` by hand | Sums exact in 256 bits | As the columns stand |
 | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
@@ -235,15 +236,19 @@ How long each form takes, over fifty million rows of two `Int64` columns made fr
 
 | Form | Embedded 26.11.1.1 | 26.8.49.6 | 26.11.4.11 | Answer |
 | :-- | --: | --: | --: | :-- |
-| In 256 bits | 1.34 s | 1.37 s | 1.40 s | 499985.9586013691 |
-| As the printer writes it | 0.28 s | 0.27 s | 0.26 s | 499985.9586013691 |
-| `Float64` by hand | 0.28 s | 0.26 s | 0.25 s | 499985.95860136993 |
-| Sums exact in 256 bits | 0.82 s | 0.77 s | 0.80 s | 499985.9586013697 |
-| As the columns stand | 0.16 s | 0.15 s | 0.15 s | 499985.9586013697 |
+| In 256 bits | 1.13 s | 1.07 s | 1.17 s | 499985.9586013691 |
+| As the printer writes it | 0.20 s | 0.16 s | 0.18 s | 499985.9586013691 |
+| `Float64` by hand | 0.23 s | 0.18 s | 0.19 s | 499985.95860136993 |
+| Sums exact in 256 bits | 0.61 s | 0.73 s | 0.72 s | 499985.9586013697 |
+| As the columns stand | 0.12 s | 0.13 s | 0.14 s | 499985.9586013697 |
+| Exact sums written in chdf, widened once | 0.28 s | 0.35 s | 0.35 s | 499985.9586013697 |
+| Exact sums written in chdf, widened twice | 0.71 s | 0.96 s | 0.91 s | 499985.9586013697 |
 
-The sum of the products is past 2^53 here, so the forms that add in `Float64` round as they go: they part from the exact sums in the sixteenth digit, and from each other by the order of addition. Written as a `Float64`, the integer costs about a fifth of what it costs in 256 bits, for the same answer. The exact sums cost about three times what the proposed form does.
+The sum of the products is past 2^53 here, so the forms that add in `Float64` round as they go: they part from the exact sums in the sixteenth digit, and from each other by the order of addition. Written as a `Float64`, the integer costs a fifth of what it costs in 256 bits, or less, for the same answer. The exact sums cost three to four times what the proposed form does. The seconds move from run to run by a third; the order of the forms did not.
 
-Decision 0041 takes from this that `wavg` computes in `Float64`, as ruling 1 has every reduction whose result is a `Float64` do, and writes the integer as one. Under `.distinct()` it keeps the 256 bits, which tell the pairs apart as integers. The exact sums are a candidate in `run.ts`, right over every input of integers up to 64 bits, and wait in issue #166 with the exact variance.
+The exact sums can be written in chdf as it stands: `x.widen().mul(w.widen()).sum().div(w.widen().sum())`. Over two `Int64` columns chdf writes `toFloat64(ifNull(sum(toInt128(x) * toInt128(w)), 0)) / toFloat64(ifNull(sum(toInt128(w)), 0))` for it, and with each `widen()` doubled the same in 256 bits. Both gave the answer of the exact sums on every input of 64-bit integers, on every engine. chdf refuses the fourth input (`E-TYPE`): a signed weight beside an unsigned value of more than 64 bits (S14). The last two rows of the table above are these two, timed.
+
+Decision 0041 takes from this that `wavg` computes in `Float64`, as ruling 1 has every reduction whose result is a `Float64` do, and writes the integer as one. Under `.distinct()` it keeps the 256 bits, which tell the pairs apart as integers. The owner ruled on it on 2026-11-28: `wavg` stays in `Float64`, and the documentation says what exact sums cost. §5.3 and §17 say it, and the comment on `wavg` in the contracts: built in, three to four times the time; written out with one `widen()`, about twice.
 
 ## What was run
 
