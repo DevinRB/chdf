@@ -183,6 +183,8 @@ export interface Model {
 
 /** About the event time: each goes when it goes. */
 const ABOUT_TIME: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"];
+/** They say how rows arrive: what can change or remove a row of any event time as rows arrive keeps neither (spec §8.1). */
+const ARRIVING: readonly Key[] = ["lateness", "appendOnly"];
 /** They say that rows can be told apart: they go with the entity keys too, and where a row can be there twice (spec §8.1, §8.4). */
 const TELL_APART: readonly Key[] = ["tieBreakSeq", "uniqueOrder"];
 
@@ -338,16 +340,28 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   const asof = step.verb === "asofJoin";
   const none = step.how === "semi" || step.how === "anti";
   const has = (model: Model, role: Key): boolean => model.claims.some((claim) => claim.role === role);
-  const repeats = !asof && !none && step.expect !== "1:1" && step.expect !== "m:1";
+  const expect = step.verb === "join" ? step.expect : undefined;
+  // A join can repeat a left row unless it gives it one match at most, and a right row unless one left row at most meets it.
+  const repeats = !asof && !none && expect !== "1:1" && expect !== "m:1";
+  const repeatsRight = asof || (expect !== "1:1" && expect !== "1:m");
+  /** A row that is there twice is counted twice: what its side said adds up no longer does. */
+  const counted = (claim: Claim, twice: boolean): boolean => twice && measureIn(claim)?.kind === "additive";
   const append = !asof && (step.how === "inner" || step.how === "semi") && has(m, "appendOnly") && has(right, "appendOnly");
-  const goes = (claim: Claim): boolean => (claim.role === "knownAt" && has(right, "knownAt") && !none) || (TELL_APART.includes(claim.role) && repeats) || (claim.role === "appendOnly" && !append);
+  // A row is known when both halves are, and a row of a semi join when a match is: no column says when. An anti join's rows have nothing beside them.
+  // When a row is known: its `knownAt`, or the `assumedLag` that stands in for one. Where both sides say, the joined row is known at the later.
+  const knows = (model: Model): boolean => has(model, "knownAt") || has(model, "assumedLag");
+  const known = (claim: Claim): boolean => (claim.role === "knownAt" || claim.role === "assumedLag") && knows(right) && step.how !== "anti";
+  // A row of the right side that arrives adds to the rows of any event time or changes them: no join keeps `lateness`.
+  const goes = (claim: Claim): boolean => known(claim) || claim.role === "lateness" || (TELL_APART.includes(claim.role) && repeats) || (claim.role === "appendOnly" && !append) || counted(claim, repeats);
   // The right side's columns as the join names them (S9): one the left has too takes the suffix. A key is the left side's column, with the left side's roles.
   const there = (column: string): string | undefined => (none || step.on.includes(column) ? undefined : leftColumns.includes(column) ? column + step.suffix : column);
-  const mine = through({ claims: right.claims.filter((claim) => claim.role === "measures" || claim.role === "dimensions") }, there);
+  const twice = right.claims.filter((claim) => counted(claim, repeatsRight));
+  const mine = through({ claims: right.claims.filter((claim) => (claim.role === "measures" || claim.role === "dimensions") && !twice.includes(claim)) }, there);
   // The right side's clocks are lost, each reported, and `appendOnly` once for the two sides.
   const clocks = right.claims.filter((claim) => claim.role !== "measures" && claim.role !== "dimensions" && claim.role !== "appendOnly");
   const appendLost = !append && !has(m, "appendOnly") ? right.claims.filter((claim) => claim.role === "appendOnly") : [];
-  return next(m, [...m.claims.filter((claim) => !goes(claim)), ...mine.kept], [...m.claims.filter(goes), ...clocks, ...mine.lost, ...appendLost]);
+  // What either side folded is folded in what is joined of them.
+  return next(m, [...m.claims.filter((claim) => !goes(claim)), ...mine.kept], [...m.claims.filter(goes), ...clocks, ...twice, ...mine.lost, ...appendLost], m.bounded, m.folded || right.folded);
 }
 
 const canon = (value: unknown): unknown => (Array.isArray(value) ? value.map(canon) : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, canon(v)])) : value);
@@ -425,9 +439,9 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       const floats = columns.filter((name) => kinds.get(name) === "float");
       return floats.length ? projected(m, floats.map((name) => [name, { nan: name }] as const), false) : { model: m };
     }
-    // A limit lets a row go as rows arrive.
+    // A limit lets a row go as rows arrive, of whatever event time.
     case "limit":
-      return losing(m, (claim) => claim.role === "appendOnly");
+      return losing(m, (claim) => ARRIVING.includes(claim.role));
     // A row of the result stands for every row equal to it: a column that added up no longer does. A level and a ratio are what they were.
     case "distinct":
       return losing(m, (claim) => measureIn(claim)?.kind === "additive");
@@ -468,7 +482,7 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     // The latest row of a key is replaced as rows arrive, and folds every revision unless a filter held them to an instant.
     case "latestBy":
-      return losing(m, (claim) => claim.role === "appendOnly", m.bounded, m.folded || !(known !== undefined && m.bounded));
+      return losing(m, (claim) => ARRIVING.includes(claim.role), m.bounded, m.folded || !(known !== undefined && m.bounded));
     case "withRoles": return declared(m, step.roles);
   }
 }

@@ -55,7 +55,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
 test("L12 [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, read the oracle against it, and then pin the new hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "0864ef799272f3bc90081c647a305a5a", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "b9077e43270c48cb0b9c220221d52a65", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -271,15 +271,25 @@ test("§8.1: a join has the clocks of its left side and the measures and dimensi
   const QUOTED: Roles = { entityKeys: ["sym"], eventTime: "ts", knownAt: { column: "t2" }, measures: [["size", { kind: "additive" }], ["px", { kind: "additive", unit: "usd" }]], dimensions: [["src", {}], ["sym", { values: ["A"] }]], appendOnly: true };
   const { trades: left, quotes } = tables(DECLARED, QUOTED);
   const joined = left.join(quotes, { on: "sym", how: "left", suffix: "_q" }).roles();
-  // The right side's `px` is `px_q` in the result, and a key is the left's column, with the left's role.
-  assert.deepEqual(joined.roles.measures.slice(4), [["size", { kind: "additive" }], ["px_q", { kind: "additive", unit: "usd" }]]);
+  // A key is the left's column, with the left's role, and the right side's dimension follows the left's.
   assert.deepEqual(joined.roles.dimensions, [["sym", {}], ["venue", { values: ["XNAS", "XNYS"] }], ["src", {}]]);
+  // Nothing says how many rows of one side a row of the other meets, so a row of either can be there several times and be
+  // counted each time: what added up no longer does. A level and a ratio are true of each copy.
+  assert.deepEqual(joined.roles.measures, [["bal", { kind: "snapshot", entityKey: ["acct"] }], ["px", { kind: "ratio", numerator: "fee", denominator: "qty" }]]);
+  const counted = (expect: string): unknown => left.join(quotes, { on: "sym", expect, suffix: "_q" }).roles().roles.measures.filter(([, measure]: [string, { kind: string }]) => measure.kind === "additive");
+  const [qty, fee, size, quoted] = [["qty", { kind: "additive", unit: "shares" }], ["fee", { kind: "additive", unit: "shares" }], ["size", { kind: "additive" }], ["px_q", { kind: "additive", unit: "usd" }]];
+  // The side that cannot repeat keeps its own: both in a 1:1 join, where the right side's `px` is `px_q` (S9).
+  assert.deepEqual([counted("1:1"), counted("m:1"), counted("1:m"), counted("m:m")], [[qty, fee, size, quoted], [qty, fee], [size, quoted], []]);
+  assert.deepEqual(joined.dropped.filter((drop: { role: string }) => drop.role === "measures").map((drop: { column: string; reason: string }) => [drop.column, drop.reason]), [
+    ...["qty", "fee"].map((column) => [column, "The join can repeat a row of its left side, so the column no longer adds up."]),
+    ...["size", "px"].map((column) => [column, "The join can repeat a row of its right side, so the column no longer adds up."]),
+  ]);
   // A left row can be there twice, so nothing tells its copies apart: neither `uniqueOrder` nor the tie-break (§8.4).
   assert.deepEqual([joined.roles.eventTime, joined.roles.entityKeys, joined.roles.knownAt, joined.roles.tieBreakSeq, joined.roles.uniqueOrder, joined.roles.appendOnly], ["ts", ["sym"], undefined, undefined, undefined, undefined]);
   // The left side's first, then the right side's, each named as its own side names it: both have a `knownAt` on a column called t2.
-  assert.deepEqual(dropped(joined), ["knownAt t2 @1", "tieBreakSeq seq @1", "uniqueOrder @1", "appendOnly @1", "entityKeys sym @1", "eventTime ts @1", "knownAt t2 @1", "dimensions sym @1"]);
+  assert.deepEqual(dropped(joined).filter((line) => !line.startsWith("measures")), ["knownAt t2 @1", "lateness @1", "tieBreakSeq seq @1", "uniqueOrder @1", "appendOnly @1", "entityKeys sym @1", "eventTime ts @1", "knownAt t2 @1", "dimensions sym @1"]);
   assert.deepEqual(joined.dropped.filter((drop: { role: string }) => drop.role === "knownAt").map((drop: { reason: string }) => drop.reason), [
-    "Both sides have one, and the row is known at the later of the two, which is a column of neither.",
+    "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.",
     "It is the right side's, and a join keeps the clocks of its left side.",
   ]);
   // A key is the left side's column: the right side's dimension of it, with a list the left's values were never held to, is not the result's.
@@ -289,9 +299,39 @@ test("§8.1: a join has the clocks of its left side and the measures and dimensi
   // A join that cannot repeat a left row keeps what tells rows apart, and an inner join of two append-only sides is append-only.
   const one = left.join(quotes, { on: "sym", expect: "m:1", suffix: "_q" }).roles().roles;
   assert.deepEqual([one.tieBreakSeq, one.uniqueOrder, one.appendOnly], ["seq", true, true]);
-  assert.deepEqual(left.join(quotes, { on: "sym", how: "semi" }).roles().roles, left.roles().roles);
+  // A semi join has rows of its left side, each once, and a row is there once a match is known: with a `knownAt` on both
+  // sides no column says when. An anti join's rows have nothing beside them, and were there from when they were known.
+  // No join keeps `lateness`: a row of the right side that arrives adds to the rows of any event time, or changes them.
+  const { lateness: _late, ...late } = left.roles().roles;
+  const { knownAt: _known, ...unknown } = late;
+  const { appendOnly: _append, ...changing } = late;
+  assert.deepEqual(left.join(quotes, { on: "sym", how: "semi" }).roles().roles, unknown);
+  assert.deepEqual(left.join(tables(DECLARED, { eventTime: "ts", appendOnly: true }).quotes, { on: "sym", how: "semi" }).roles().roles, late);
+  assert.deepEqual(left.join(quotes, { on: "sym", how: "anti" }).roles().roles, changing);
+  // `assumedLag` stands in for a `knownAt`, on either side: where both sides say when a row is known, neither says it of the joined row.
+  const lagged: Roles = { eventTime: "ts", assumedLag: hour };
+  const known = (l: Roles, r: Roles): unknown => {
+    const both = tables(l, r);
+    const { knownAt, assumedLag } = both.trades.join(both.quotes, { on: "sym", expect: "m:1", suffix: "_q" }).roles().roles;
+    return [knownAt, assumedLag];
+  };
+  assert.deepEqual([known(lagged, { knownAt: { column: "t2" } }), known({ knownAt: { column: "t2" } }, lagged), known(lagged, lagged), known(lagged, { eventTime: "ts" }), known({ knownAt: { column: "t2" } }, {})], [
+    [undefined, undefined],
+    [undefined, undefined],
+    [undefined, undefined],
+    [undefined, hour],
+    [{ column: "t2" }, undefined],
+  ]);
+  // What either side folded is folded in what is joined of them: a pick of the latest quotes, and quotes declared folded.
+  const latest = tables(DECLARED, {}).quotes.latestBy({ key: "sym", orderBy: "ts" });
+  assert.deepEqual(left.join(latest, { on: "sym", expect: "m:1", suffix: "_q" }).roles().roles.knownAt, { column: "t2", collapsed: true });
+  const stale = tables(DECLARED, { knownAt: { column: "t2", collapsed: true } });
+  assert.deepEqual(stale.trades.join(stale.quotes, { on: "sym", how: "anti" }).roles().roles.knownAt, { column: "t2", collapsed: true });
+  assert.deepEqual(tables({}, {}).trades.join(latest, { on: "sym", suffix: "_q" }).withRoles({ knownAt: { column: "t2" } }).roles().roles, { knownAt: { column: "t2", collapsed: true } });
   const asof = left.asofJoin(quotes, { on: "sym", time: ["ts", "ts"], tieBreak: "unique", suffix: "_q" }).roles().roles;
   assert.deepEqual([asof.tieBreakSeq, asof.uniqueOrder, asof.appendOnly, asof.knownAt], ["seq", true, undefined, undefined]);
+  // It gives a left row one match at most, and a right row to any number of left rows: the left side's measures add up still.
+  assert.deepEqual(asof.measures.filter(([, measure]: [string, { kind: string }]) => measure.kind === "additive"), [qty, fee]);
 
   // A union: what every input has, and the same. Two inputs can each hold a row.
   const other = left.withRoles({ eventTime: "t3", tieBreakSeq: "seq", lateness: hour, uniqueOrder: true, measures: [["qty", { kind: "additive", unit: "usd" }]] });
@@ -304,6 +344,11 @@ test("§8.1: a join has the clocks of its left side and the measures and dimensi
   const guessed = tables({}, {}).trades;
   const half = tablesOf({ trades: { inferred: { eventTime: "ts", entityKeys: ["sym"] }, annotated: {} }, quotes: NONE }).trades as any;
   assert.deepEqual([half.union(half).roles().inferred, half.union(half.withRoles({ eventTime: "ts" })).roles().inferred, guessed.union(guessed).roles().inferred], [["entityKeys", "eventTime"], ["entityKeys"], []]);
+
+  // The latest row of a key is replaced whenever a later one arrives, and a limit lets a row go: neither result is
+  // append-only, and the rows of an event time do not stop changing a while after it.
+  assert.deepEqual([dropped(left.latestBy({ key: "sym", orderBy: "ts" }).roles()), dropped(left.limit(3).roles())], [["lateness @1", "appendOnly @1"], ["lateness @1", "appendOnly @1"]]);
+  assert.equal(left.limit(3).roles().dropped[0].reason, "A limit lets a row go as rows arrive.");
 
   // `latestBy`, and the filter that holds what it folds to an instant.
   const pick = (frame: any): unknown => frame.latestBy({ key: "sym", orderBy: ["ts", "seq"] }).roles().roles.knownAt;

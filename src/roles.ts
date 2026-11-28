@@ -47,6 +47,8 @@ const TIMED: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueO
  * tie-break (§8.4). They go with the entity keys too, and where a row can be there twice.
  */
 const IDENTIFY: readonly Key[] = ["tieBreakSeq", "uniqueOrder"];
+/** The two that say how rows arrive: that the rows of an event time stop arriving, and that a row that is there stays as it is. */
+const ARRIVING = ["lateness", "appendOnly"] as const;
 /** The column a value is: a column, or a column with NaN made NULL, which every role takes for the column (§8.1). */
 function columnOf(value: Node | undefined): string | undefined {
   const inner = value?.kind === "unary" && value.op === "NAN_TO_NULL" ? value.arg : value;
@@ -365,10 +367,22 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     delete out[key];
     drops.push(lost(key, verb, reason, key === "knownAt" ? left.roles.knownAt!.column : key === "tieBreakSeq" ? left.roles.tieBreakSeq : undefined));
   };
-  // The row is known when both halves are, which is a column of neither side.
-  if (right.roles.knownAt && !none) go("knownAt", "Both sides have one, and the row is known at the later of the two, which is a column of neither.");
-  // A left row that meets several right rows is there several times, and nothing tells its copies apart. An as-of join gives it one at most.
-  if (!asof && !none && node.expect !== "1:1" && node.expect !== "m:1") for (const key of IDENTIFY) go(key, "The join can repeat a row of its left side.");
+  // The row is known when both halves are, which is a column of neither side: and a row of a semi join is there once a
+  // match is known. A row of an anti join has nothing beside it, and was there from when it was known.
+  // `assumedLag` stands in for a `knownAt`, on either side.
+  if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) go(key, "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.");
+  go("lateness", "A row of the right side that arrives adds to the rows of any event time, or changes them.");
+  // A row that meets several of the other side is there once for each: nothing tells its copies apart, and what it adds
+  // up to is counted once for each. An as-of join gives a left row one match at most, and a right row to any number.
+  const again = { left: !asof && !none && node.expect !== "1:1" && node.expect !== "m:1", right: asof || (node.expect !== "1:1" && node.expect !== "1:m") };
+  if (again.left) for (const key of IDENTIFY) go(key, "The join can repeat a row of its left side.");
+  const counted = (side: "left" | "right", list: Roles["measures"]): readonly (readonly [string, Measure])[] | undefined =>
+    list?.filter(([column, measure]) => {
+      if (!again[side] || measure.kind !== "additive") return true;
+      drops.push(lost("measures", verb, `The join can repeat a row of its ${side} side, so the column no longer adds up.`, column));
+      return false;
+    });
+  out.measures = counted("left", out.measures);
   // A row that was there stays as it was only where no later row of either side can change it or take it away.
   const append = !asof && (node.how === "inner" || node.how === "semi") && left.roles.appendOnly === true && right.roles.appendOnly === true;
   if (!append && (left.roles.appendOnly || right.roles.appendOnly)) {
@@ -381,7 +395,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   const there = (column: string): string | undefined => (none || node.on.includes(column) ? undefined : taken(column) ? column + node.rightSuffix : column);
   const clocks = "It is the right side's, and a join keeps the clocks of its left side.";
   const mine = carry(
-    right,
+    none ? right : { ...right, roles: { ...right.roles, measures: counted("right", right.roles.measures) } },
     verb,
     (column, role) => (role === "measures" || role === "dimensions" ? there(column) : undefined),
     (column, role) => (role !== "measures" && role !== "dimensions" ? clocks : none ? `It is the right side's, and ${node.how === "anti" ? "an anti" : "a semi"} join has no column of its right side.` : `It is the right side's, and ${quote(column)} is a key of the join: the left side's column.`),
@@ -396,7 +410,8 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     }
     (out as Record<string, unknown>)[key] = listOf(list);
   }
-  return after(left, verb, out, inferred, drops);
+  // Revisions folded on either side are folded in what is joined of them.
+  return after(left, verb, out, inferred, drops, left.bounded, left.folded || right.folded);
 }
 
 /** The roles of a union: each where every input has it, and the same (§8.1). */
@@ -456,13 +471,14 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
   // Nothing in, nothing out: only a declaration and a bucket make a role where there was none. A frame with no role is
   // folded all the same by a pick of the latest row, for the `knownAt` it may be given later.
   if (inputs.every((input) => input.roles === NO_ROLES) && node.kind !== "annotate" && !(node.kind === "aggregate" && node.bucket)) {
-    return { ...from, folded: node.kind === "latestBy" || (node.kind === "union" ? inputs.some((input) => input.folded) : from.folded), verb };
+    return { ...from, folded: node.kind === "latestBy" || inputs.some((input) => input.folded), verb };
   }
-  /** Without `appendOnly`, where a verb can change or remove a row that is there; folded too, where it folds. */
+  /** Without `appendOnly` and `lateness`, where a verb can change or remove a row of any event time as rows arrive; folded too, where it folds. */
   const without = (reason: string, folded = from.folded): Facts => {
     const out: Out = { ...from.roles };
-    delete out.appendOnly;
-    return after(from, verb, out, from.inferred, from.roles.appendOnly ? [lost("appendOnly", verb, reason)] : [], from.bounded, folded);
+    const drops = ARRIVING.filter((key) => out[key]).map((key) => lost(key, verb, reason));
+    for (const key of ARRIVING) delete out[key];
+    return after(from, verb, out, from.inferred, drops, from.bounded, folded);
   };
   switch (node.kind) {
     case "filter": {

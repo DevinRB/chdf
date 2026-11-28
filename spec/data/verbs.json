@@ -7,7 +7,7 @@
       "schema": "same",
       "order": "kept",
       "notes": "Variadic predicates are ANDed.",
-      "clocks": "Kept for columns that remain.",
+      "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null
     },
@@ -16,8 +16,8 @@
       "schema": "subset / renamed",
       "order": "kept",
       "notes": "",
-      "clocks": "Kept for columns that remain.",
-      "measures": "Kept.",
+      "clocks": "Kept for columns that remain. What is about the event time goes with it.",
+      "measures": "Kept for columns that remain. `additive ± additive` stays additive, as in `assign`.",
       "staging": null
     },
     {
@@ -25,7 +25,7 @@
       "schema": "subset / renamed",
       "order": "kept",
       "notes": "",
-      "clocks": "Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role and reports it.",
+      "clocks": "Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role, and what is about the event time with it, and reports it.",
       "measures": "Same.",
       "staging": null
     },
@@ -34,7 +34,7 @@
       "schema": "subset / renamed",
       "order": "kept",
       "notes": "",
-      "clocks": "Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role and reports it.",
+      "clocks": "Kept for columns that remain, under the new name after `rename`. Dropping a role column drops the role, and what is about the event time with it, and reports it.",
       "measures": "Same.",
       "staging": null
     },
@@ -43,7 +43,7 @@
       "schema": "adds or replaces",
       "order": "kept",
       "notes": "Replacing a column removes that column's role.",
-      "clocks": "Kept. A new column has no role unless declared. Replacing a role column drops the role.",
+      "clocks": "Kept. A new column has no role unless declared. Replacing a role column drops the role, and what is about the event time with it.",
       "measures": "`additive ± additive` stays additive. A ratio is recognised only where a `ratio` measure is annotated with its numerator and denominator columns.",
       "staging": null
     },
@@ -52,7 +52,7 @@
       "schema": "same",
       "order": "total if keys are unique",
       "notes": "S2. A UUID sorts by its second half first, so one that begins with its time does not sort by time.",
-      "clocks": "Kept for columns that remain.",
+      "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null
     },
@@ -61,7 +61,7 @@
       "schema": "same",
       "order": "kept",
       "notes": "On an unordered frame the result is arbitrary and flagged. The terminal `head(n)` is `limit(n)` with a truncation probe (§9.5).",
-      "clocks": "Kept for columns that remain.",
+      "clocks": "Kept, but for `appendOnly` and `lateness`.",
       "measures": "Kept.",
       "staging": null
     },
@@ -70,7 +70,7 @@
       "schema": "same",
       "order": "kept",
       "notes": "Sugar for a filter on the event-time column against a relative time (§11.3).",
-      "clocks": "Kept for columns that remain.",
+      "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null
     },
@@ -79,8 +79,8 @@
       "schema": "same",
       "order": "none",
       "notes": "",
-      "clocks": "Kept for columns that remain.",
-      "measures": "Kept.",
+      "clocks": "Kept.",
+      "measures": "Kept, but for an additive measure: a row of the result stands for every row equal to it, so the column no longer adds up.",
       "staging": null
     },
     {
@@ -89,7 +89,7 @@
       "order": "total by `value`",
       "notes": "One row per distinct value of a column, without counts. NULL is a value unless `dropNull` (S5). §4.4, §12.2",
       "clocks": "What names the column alone is kept on `value`, as the `select` and the `distinct` or the aggregation they expand to keep it (§3.1). The rest is dropped.",
-      "measures": "`value` keeps a dimension role; `count` has none.",
+      "measures": "`value` keeps a dimension role and no measure; `count` has none.",
       "staging": null
     },
     {
@@ -98,7 +98,7 @@
       "order": "total: count, then value",
       "notes": "pandas' `value_counts`: one row per value of a column with its row count. Expands to `groupBy`, `count` and `sortBy`. NULL is a value (S5). §4.4",
       "clocks": "What names the column alone is kept on `value`, as the `select` and the `distinct` or the aggregation they expand to keep it (§3.1). The rest is dropped.",
-      "measures": "`value` keeps a dimension role; `count` has none.",
+      "measures": "`value` keeps a dimension role and no measure; `count` has none.",
       "staging": null
     },
     {
@@ -106,7 +106,7 @@
       "schema": "float columns become nullable",
       "order": "kept",
       "notes": "Converts NaN to NULL in every float column: pandas-style missing values in one call (S3).",
-      "clocks": "Kept for columns that remain.",
+      "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null
     },
@@ -115,8 +115,8 @@
       "schema": "keys + reductions",
       "order": "none",
       "notes": "S4, S5",
-      "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. Otherwise dropped.",
-      "measures": "As above.",
+      "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. What is about the event time is kept only where the event time is a group key, and `appendOnly` never. Otherwise dropped.",
+      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -124,8 +124,8 @@
       "schema": "reductions",
       "order": "one row",
       "notes": "The whole frame as one group: `groupBy` with no keys (S4).",
-      "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. Otherwise dropped.",
-      "measures": "As above.",
+      "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. What is about the event time is kept only where the event time is a group key, and `appendOnly` never. Otherwise dropped.",
+      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -134,7 +134,7 @@
       "order": "none",
       "notes": "S16",
       "clocks": "`eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if there is none.**",
-      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
+      "measures": "As for `groupBy().agg()`.",
       "staging": null
     },
     {
@@ -142,8 +142,8 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "The left side's. With `knownAt` on both sides the row is known at the later of the two, which is a column of neither: the role is dropped.",
-      "measures": "Each side's.",
+      "clocks": "The left side's, but for `tieBreakSeq` and `uniqueOrder` where the join can repeat a left row, for `lateness`, and for `appendOnly` unless the join is `inner` or `semi` and both sides have it. With `knownAt` on both sides, or the `assumedLag` that stands in for it, the row is known at the later of the two, which is a column of neither: the role is dropped, but by an `anti` join, whose rows have nothing beside them. `knownAt` is `collapsed` where either side's is.",
+      "measures": "Each side's, the right side's under the names the join gives its columns (S9), but for an additive measure of a side whose rows the join can repeat. A key of the join has the left side's alone.",
       "staging": null
     },
     {
@@ -151,8 +151,8 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "The left side's `eventTime`; `knownAt` as for `join`.",
-      "measures": "Each side's.",
+      "clocks": "The left side's, but for `appendOnly` and `lateness`; `knownAt` as for `join`.",
+      "measures": "As for `join`: it can repeat a row of its right side, and not one of its left.",
       "staging": null
     },
     {
@@ -160,7 +160,7 @@
       "schema": "same",
       "order": "none",
       "notes": "Schemas must match by name and type.",
-      "clocks": "Kept where every input agrees.",
+      "clocks": "Kept where every input agrees, but for `tieBreakSeq` and `uniqueOrder`. `knownAt` is `collapsed` where any input's is.",
       "measures": "Kept where every input agrees.",
       "staging": null
     },
@@ -169,7 +169,7 @@
       "schema": "same",
       "order": "none",
       "notes": "S10",
-      "clocks": "Kept. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
+      "clocks": "Kept, but for `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
       "measures": "Kept.",
       "staging": null
     },
@@ -204,7 +204,7 @@
   "propagation": [
     {
       "name": "FINAL",
-      "clocks": "Kept. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
+      "clocks": "Kept, but for `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
       "measures": "Kept."
     },
     {
@@ -219,8 +219,8 @@
     },
     {
       "name": "withRoles",
-      "clocks": "The roles it names replace any earlier ones from this point on, and count as annotated.",
-      "measures": "Same."
+      "clocks": "The roles it names replace any earlier ones from this point on, and count as annotated. What was declared of an earlier event time goes unless it is said again, and so does what told apart the rows of earlier entity keys.",
+      "measures": "Same, a measure by its column."
     },
     {
       "name": "expect",
