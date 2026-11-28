@@ -4,11 +4,16 @@ Issue #31 (A9), for decision 0041. Spec §5.3; S3, S4, S5, S11, S12, and S21 as 
 
 **Hypothesis.** For each kernel and combinator set of scope `none` there is SQL that gives what the rules say over every input, on the embedded engine, on 26.8 under both analyzers and on the newest release, whatever `aggregate_functions_null_for_empty` says, whether the input is `Nullable` or not, and whether the server has compiled the expression or not.
 
-**Answer.** Yes, for every input whose values a `Float64` holds exactly. Over those inputs each proposed form below was right in every statement on all three engines, under every profile. A run asks every candidate over every input: 32 240 statements on the embedded engine and on 26.11.4.11, and 64 480 on 26.8.49.6, which has two analyzers. No profile changed the answer of a proposed form, so the forms do not rest on a setting. What is not right comes from the server taking a value as a `Float64` before it computes, which decision 0041 makes the rule (S11, S12, §17):
+**Answer.** Yes, for every input whose values a `Float64` holds exactly. Over those inputs each proposed form below was right in every statement on all three engines, under every profile. A run asks every candidate over every input: 33 320 statements on the embedded engine and on 26.11.4.11, and 66 640 on 26.8.49.6, which has two analyzers. No profile changed the answer of a proposed form, so the forms do not rest on a setting. What is not right is of two kinds, and §17 lists both. First, the server takes a value as a `Float64` before it computes, which decision 0041 makes the rule (S11, S12):
 
 - the variance, standard deviation and covariance of integers past 2^53, and of a decimal with more significant digits than a `Float64` holds. The values 2^53 + 1 and 2^53 + 3 have a sample variance of 2, and every engine gives 8. Two `Decimal(38, 10)` values 10^27 + 0.1 and 10^27 + 0.3 have a sample variance of 0.02, and every engine gives 0. Two `UInt128` values one apart are one `Float64`, so their covariance comes back 0 and their correlation NaN;
 - the median (`quantileExactInclusive`) of `Int64` values: 0 where −0.5 is due at the ends of the type, and 2^53 where 2^53 + 2 is due past 2^53. The function refuses `Int128` arguments;
 - the weighted average of integers past 2^53. The values 7 and 3 weighted by −(2^63 − 1) and 2^63 − 2 are 2^65 − 1 by the exact sums, and every engine gives −inf: each weight is 2^63 as a `Float64`, and the two cancel. The section on integers inside `avgWeighted` below is about this.
+
+Second, the statistics are computed in `Float64` from deviations, and each deviation is taken from a mean that is itself a `Float64`:
+
+- values far from zero and close to each other lose digits. The `Int32` values 2147483647, 2147483647 and 2147483646 have a population variance of 2/9, and every engine gives 0.22222224871317545: seven places. A `Float64` holds each value exactly; it is the mean, 2^31 − 4/3, that it holds only to seven places past the point. The candidate "exact over Int256" is right here;
+- a spread too small to square is lost. The correlation of 0 and 5e-324 with −2.25 and −7.75 is −1, and every engine gives −inf: the squared deviation of the first is no `Float64`, so the variance is 0 and the covariance is not.
 
 Integers summed exactly in 256 bits, n·Σx² − (Σx)² over n(n − 1), give the right variance for every integer type up to 64 bits (the candidate "exact over Int256"). Two integers of up to 64 bits multiplied and summed in 256 bits give the weighted average of the exact sums (the candidate "sums exact in 256 bits"). Decision 0041 builds neither: issue #166 holds the question. Nothing here gives the variance of a wide decimal.
 
@@ -57,102 +62,102 @@ Each row is one form, summed over its profiles. A statement is one input on one 
 
 | Kernel | Combinators | Form | Embedded 26.11.1.1 | 26.8.49.6 | 26.11.4.11 | What was not right |
 | :-- | :-- | :-- | --: | --: | --: | :-- |
-| count | none | **proposed** `count(x)` | 380 right | 760 right | 380 right |  |
-| count | where | **proposed** `count(x)` | 380 right | 760 right | 380 right |  |
+| count | none | **proposed** `count(x)` | 400 right | 800 right | 400 right |  |
+| count | where | **proposed** `count(x)` | 400 right | 800 right | 400 right |  |
 | count | distinct | **proposed** `uniqExact(key(x))` | 160 right | 320 right | 160 right |  |
 | count | where+distinct | **proposed** `uniqExact(key(x))` | 160 right | 320 right | 160 right |  |
-| sum | none | **proposed** `ifNull(sum(x), 0)` | 360 right | 720 right | 360 right |  |
-| sum | where | **proposed** `ifNull(sum(x), 0)` | 360 right | 720 right | 360 right |  |
+| sum | none | **proposed** `ifNull(sum(x), 0)` | 380 right | 760 right | 380 right |  |
+| sum | where | **proposed** `ifNull(sum(x), 0)` | 380 right | 760 right | 380 right |  |
 | sum | distinct | **proposed** `ifNull(sumDistinct(key(x)), 0)` | 160 right | 320 right | 160 right |  |
 | sum | distinct | `ifNull(sumDistinct(x), 0)` | 160 right | 320 right | 160 right |  |
 | sum | where+distinct | **proposed** `ifNull(sumDistinct(key(x)), 0)` | 160 right | 320 right | 160 right |  |
 | sum | where+distinct | `ifNull(sumDistinct(x), 0)` | 160 right | 320 right | 160 right |  |
-| sumOrNull | none | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL), k = 1` | 360 right | 720 right | 360 right |  |
-| sumOrNull | none | `sumOrNull(x)` | 360 right | 720 right | 360 right |  |
-| sumOrNull | where | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL), k = 1` | 360 right | 720 right | 360 right |  |
-| sumOrNull | where | `sumOrNull(x)` | 360 right | 720 right | 360 right |  |
+| sumOrNull | none | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL), k = 1` | 380 right | 760 right | 380 right |  |
+| sumOrNull | none | `sumOrNull(x)` | 380 right | 760 right | 380 right |  |
+| sumOrNull | where | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL), k = 1` | 380 right | 760 right | 380 right |  |
+| sumOrNull | where | `sumOrNull(x)` | 380 right | 760 right | 380 right |  |
 | sumOrNull | distinct | **proposed** `if(uniqExact(key(x)) >= k, ifNull(sumDistinct(key(x)), 0), NULL), k = 1` | 160 right | 320 right | 160 right |  |
 | sumOrNull | distinct | `sumDistinctOrNull(key(x))` | 160 right | 320 right | 160 right |  |
 | sumOrNull | distinct | `sumOrNullDistinct(key(x))` | 160 right | 320 right | 160 right |  |
 | sumOrNull | where+distinct | **proposed** `if(uniqExact(key(x)) >= k, ifNull(sumDistinct(key(x)), 0), NULL), k = 1` | 160 right | 320 right | 160 right |  |
 | sumOrNull | where+distinct | `sumDistinctOrNull(key(x))` | 160 right | 320 right | 160 right |  |
 | sumOrNull | where+distinct | `sumOrNullDistinct(key(x))` | 160 right | 320 right | 160 right |  |
-| sumMin2 | none | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL)` | 360 right | 720 right | 360 right |  |
-| sumMin2 | where | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL)` | 360 right | 720 right | 360 right |  |
+| sumMin2 | none | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL)` | 380 right | 760 right | 380 right |  |
+| sumMin2 | where | **proposed** `if(count(x) >= k, ifNull(sum(x), 0), NULL)` | 380 right | 760 right | 380 right |  |
 | sumMin2 | distinct | **proposed** `if(uniqExact(key(x)) >= k, ifNull(sumDistinct(key(x)), 0), NULL)` | 160 right | 320 right | 160 right |  |
 | sumMin2 | where+distinct | **proposed** `if(uniqExact(key(x)) >= k, ifNull(sumDistinct(key(x)), 0), NULL)` | 160 right | 320 right | 160 right |  |
-| mean | none | **proposed** `avgOrNull(x)` | 340 right | 680 right | 340 right |  |
-| mean | where | **proposed** `avgOrNull(x)` | 340 right | 680 right | 340 right |  |
+| mean | none | **proposed** `avgOrNull(x)` | 360 right | 720 right | 360 right |  |
+| mean | where | **proposed** `avgOrNull(x)` | 360 right | 720 right | 360 right |  |
 | mean | distinct | **proposed** `avgDistinctOrNull(key(x))` | 160 right | 320 right | 160 right |  |
 | mean | distinct | `avgOrNullDistinct(key(x))` | 160 right | 320 right | 160 right |  |
 | mean | distinct | `avgDistinctOrNull(x)` | **140 of 160** | **280 of 320** | **140 of 160** | repeats and both zeros: "0.75" |
 | mean | where+distinct | **proposed** `avgDistinctOrNull(key(x))` | 160 right | 320 right | 160 right |  |
 | mean | where+distinct | `avgOrNullDistinct(key(x))` | 160 right | 320 right | 160 right |  |
 | mean | where+distinct | `avgDistinctOrNull(x)` | **140 of 160** | **280 of 320** | **140 of 160** | repeats and both zeros: "0.75" |
-| min | none | **proposed** `minOrNull(x)` | 360 right | 720 right | 360 right |  |
-| min | where | **proposed** `minOrNull(x)` | 360 right | 720 right | 360 right |  |
+| min | none | **proposed** `minOrNull(x)` | 380 right | 760 right | 380 right |  |
+| min | where | **proposed** `minOrNull(x)` | 380 right | 760 right | 380 right |  |
 | min | distinct | **proposed** `minOrNull(x)` | 160 right | 320 right | 160 right |  |
 | min | where+distinct | **proposed** `minOrNull(x)` | 160 right | 320 right | 160 right |  |
-| max | none | **proposed** `maxOrNull(x)` | 360 right | 720 right | 360 right |  |
-| max | where | **proposed** `maxOrNull(x)` | 360 right | 720 right | 360 right |  |
+| max | none | **proposed** `maxOrNull(x)` | 380 right | 760 right | 380 right |  |
+| max | where | **proposed** `maxOrNull(x)` | 380 right | 760 right | 380 right |  |
 | max | distinct | **proposed** `maxOrNull(x)` | 160 right | 320 right | 160 right |  |
 | max | where+distinct | **proposed** `maxOrNull(x)` | 160 right | 320 right | 160 right |  |
-| nunique | none | **proposed** `uniqExact(key(x))` | 380 right | 760 right | 380 right |  |
-| nunique | where | **proposed** `uniqExact(key(x))` | 380 right | 760 right | 380 right |  |
+| nunique | none | **proposed** `uniqExact(key(x))` | 400 right | 800 right | 400 right |  |
+| nunique | where | **proposed** `uniqExact(key(x))` | 400 right | 800 right | 400 right |  |
 | nunique | distinct | **proposed** `uniqExact(key(x))` | 160 right | 320 right | 160 right |  |
 | nunique | where+distinct | **proposed** `uniqExact(key(x))` | 160 right | 320 right | 160 right |  |
-| median | none | **proposed** `quantileExactInclusiveOrNull(p)(x)` | **300 of 340** | **600 of 680** | **300 of 340** | Int64 at its ends: "0"; Int64 past 2^53: "9007199254740992" |
-| median | where | **proposed** `quantileExactInclusiveOrNull(p)(x)` | **300 of 340** | **600 of 680** | **300 of 340** | Int64 at its ends: "0"; Int64 past 2^53: "9007199254740992" |
+| median | none | **proposed** `quantileExactInclusiveOrNull(p)(x)` | **320 of 360** | **640 of 720** | **320 of 360** | Int64 at its ends: "0"; Int64 past 2^53: "9007199254740992" |
+| median | where | **proposed** `quantileExactInclusiveOrNull(p)(x)` | **320 of 360** | **640 of 720** | **320 of 360** | Int64 at its ends: "0"; Int64 past 2^53: "9007199254740992" |
 | median | distinct | **proposed** `quantileExactInclusiveDistinctOrNull(p)(key(x))` | 160 right | 320 right | 160 right |  |
 | median | where+distinct | **proposed** `quantileExactInclusiveDistinctOrNull(p)(key(x))` | 160 right | 320 right | 160 right |  |
-| var1 | none | **proposed** `if(count(x) >= 2, varSampStable(x), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0" |
-| var1 | none | `varSampStable(x)` | **280 of 380** | **560 of 760** | **280 of 380** | one value: "inf"; one NaN: "inf"; one infinity: "inf"; Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0" |
-| var1 | none | `exact over Int256 for an integer, else if(count(x) >= 2, varSampStable(x), NULL)` | **360 of 380** | **720 of 760** | **360 of 380** | Decimal(38, 10) past Float64: "0" |
-| var1 | where | **proposed** `if(count(x) >= 2, varSampStable(x), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0" |
-| var1 | where | `varSampStable(x)` | **280 of 380** | **560 of 760** | **280 of 380** | one value: "inf"; one NaN: "inf"; one infinity: "inf"; Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0" |
-| var1 | where | `exact over Int256 for an integer, else if(count(x) >= 2, varSampStable(x), NULL)` | **360 of 380** | **720 of 760** | **360 of 380** | Decimal(38, 10) past Float64: "0" |
+| var1 | none | **proposed** `if(count(x) >= 2, varSampStable(x), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.3333333730697632" |
+| var1 | none | `varSampStable(x)` | **280 of 400** | **560 of 800** | **280 of 400** | one value: "inf"; one NaN: "inf"; one infinity: "inf"; Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.3333333730697632" |
+| var1 | none | `exact over Int256 for an integer, else if(count(x) >= 2, varSampStable(x), NULL)` | **380 of 400** | **760 of 800** | **380 of 400** | Decimal(38, 10) past Float64: "0" |
+| var1 | where | **proposed** `if(count(x) >= 2, varSampStable(x), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.3333333730697632" |
+| var1 | where | `varSampStable(x)` | **280 of 400** | **560 of 800** | **280 of 400** | one value: "inf"; one NaN: "inf"; one infinity: "inf"; Int64 past 2^53: "8"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.3333333730697632" |
+| var1 | where | `exact over Int256 for an integer, else if(count(x) >= 2, varSampStable(x), NULL)` | **380 of 400** | **760 of 800** | **380 of 400** | Decimal(38, 10) past Float64: "0" |
 | var1 | distinct | **proposed** `if(uniqExact(key(x)) >= 2, varSampStableDistinct(key(x)), NULL)` | 160 right | 320 right | 160 right |  |
 | var1 | where+distinct | **proposed** `if(uniqExact(key(x)) >= 2, varSampStableDistinct(key(x)), NULL)` | 160 right | 320 right | 160 right |  |
-| var0 | none | **proposed** `if(count(x) >= 1, varPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0" |
-| var0 | none | `varPopStable(x)` | **340 of 380** | **600 of 760** | **340 of 380** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
-| var0 | none | `if(count(x) >= 1, varPopStable(x), NULL)` | **340 of 380** | **600 of 760** | **340 of 380** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
-| var0 | where | **proposed** `if(count(x) >= 1, varPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0" |
-| var0 | where | `varPopStable(x)` | **340 of 380** | **600 of 760** | **340 of 380** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
-| var0 | where | `if(count(x) >= 1, varPopStable(x), NULL)` | **340 of 380** | **600 of 760** | **340 of 380** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
+| var0 | none | **proposed** `if(count(x) >= 1, varPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.22222224871317545" |
+| var0 | none | `varPopStable(x)` | **340 of 400** | **600 of 800** | **340 of 400** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.22222224871317545"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
+| var0 | none | `if(count(x) >= 1, varPopStable(x), NULL)` | **340 of 400** | **600 of 800** | **340 of 400** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.22222224871317545"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
+| var0 | where | **proposed** `if(count(x) >= 1, varPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.22222224871317545" |
+| var0 | where | `varPopStable(x)` | **340 of 400** | **600 of 800** | **340 of 400** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.22222224871317545"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
+| var0 | where | `if(count(x) >= 1, varPopStable(x), NULL)` | **340 of 400** | **600 of 800** | **340 of 400** | Int64 past 2^53: "4"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.22222224871317545"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
 | var0 | distinct | **proposed** `if(uniqExact(key(x)) >= 1, varPopStableDistinct(key(x)) + any(toFloat64(key(x)) * 0), NULL)` | 160 right | 320 right | 160 right |  |
 | var0 | distinct | `if(uniqExact(key(x)) >= 1, varPopStableDistinct(key(x)), NULL)` | 160 right | **280 of 320** | 160 right | one NaN: "0" (26.8.49.6) |
 | var0 | where+distinct | **proposed** `if(uniqExact(key(x)) >= 1, varPopStableDistinct(key(x)) + any(toFloat64(key(x)) * 0), NULL)` | 160 right | 320 right | 160 right |  |
 | var0 | where+distinct | `if(uniqExact(key(x)) >= 1, varPopStableDistinct(key(x)), NULL)` | 160 right | **280 of 320** | 160 right | one NaN: "0" (26.8.49.6) |
-| std1 | none | **proposed** `if(count(x) >= 2, stddevSampStable(x), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "2.8284271247461903"; Decimal(38, 10) past Float64: "0" |
-| std1 | where | **proposed** `if(count(x) >= 2, stddevSampStable(x), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "2.8284271247461903"; Decimal(38, 10) past Float64: "0" |
+| std1 | none | **proposed** `if(count(x) >= 2, stddevSampStable(x), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "2.8284271247461903"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.5773503036023825" |
+| std1 | where | **proposed** `if(count(x) >= 2, stddevSampStable(x), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "2.8284271247461903"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.5773503036023825" |
 | std1 | distinct | **proposed** `if(uniqExact(key(x)) >= 2, stddevSampStableDistinct(key(x)), NULL)` | 160 right | 320 right | 160 right |  |
 | std1 | where+distinct | **proposed** `if(uniqExact(key(x)) >= 2, stddevSampStableDistinct(key(x)), NULL)` | 160 right | 320 right | 160 right |  |
-| std0 | none | **proposed** `if(count(x) >= 1, stddevPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0" |
-| std0 | none | `if(count(x) >= 1, stddevPopStable(x), NULL)` | **340 of 380** | **600 of 760** | **340 of 380** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
-| std0 | where | **proposed** `if(count(x) >= 1, stddevPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 380** | **680 of 760** | **340 of 380** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0" |
-| std0 | where | `if(count(x) >= 1, stddevPopStable(x), NULL)` | **340 of 380** | **600 of 760** | **340 of 380** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
+| std0 | none | **proposed** `if(count(x) >= 1, stddevPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.47140454888892985" |
+| std0 | none | `if(count(x) >= 1, stddevPopStable(x), NULL)` | **340 of 400** | **600 of 800** | **340 of 400** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.47140454888892985"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
+| std0 | where | **proposed** `if(count(x) >= 1, stddevPopStable(x) + any(toFloat64(x) * 0), NULL)` | **340 of 400** | **680 of 800** | **340 of 400** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.47140454888892985" |
+| std0 | where | `if(count(x) >= 1, stddevPopStable(x), NULL)` | **340 of 400** | **600 of 800** | **340 of 400** | Int64 past 2^53: "2"; Decimal(38, 10) past Float64: "0"; Int32 near its top, one apart: "0.47140454888892985"; one NaN: "0" (26.8.49.6); one infinity: "0" (26.8.49.6) |
 | std0 | distinct | **proposed** `if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)) + any(toFloat64(key(x)) * 0), NULL)` | 160 right | 320 right | 160 right |  |
 | std0 | distinct | `if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)), NULL)` | 160 right | **280 of 320** | 160 right | one NaN: "0" (26.8.49.6) |
 | std0 | where+distinct | **proposed** `if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)) + any(toFloat64(key(x)) * 0), NULL)` | 160 right | 320 right | 160 right |  |
 | std0 | where+distinct | `if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)), NULL)` | 160 right | **280 of 320** | 160 right | one NaN: "0" (26.8.49.6) |
-| cov1 | none | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
-| cov1 | none | `covarSampStable(x, y)` | **300 of 420** | **600 of 840** | **300 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
-| cov1 | where | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
-| cov1 | where | `covarSampStable(x, y)` | **300 of 420** | **600 of 840** | **300 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
+| cov1 | none | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **380 of 440** | **760 of 880** | **380 of 440** | Int64 past 2^53: "8"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.3333333730697632" |
+| cov1 | none | `covarSampStable(x, y)` | **300 of 440** | **600 of 880** | **300 of 440** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.3333333730697632" |
+| cov1 | where | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **380 of 440** | **760 of 880** | **380 of 440** | Int64 past 2^53: "8"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.3333333730697632" |
+| cov1 | where | `covarSampStable(x, y)` | **300 of 440** | **600 of 880** | **300 of 440** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.3333333730697632" |
 | cov1 | distinct | **proposed** `if(uniqExact(kx, ky) >= 2, covarSampStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
 | cov1 | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 2, covarSampStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
-| cov0 | none | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0" |
-| cov0 | none | `if(joint >= 1, covarPopStable(x, y), NULL)` | **380 of 420** | **640 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
-| cov0 | where | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0" |
-| cov0 | where | `if(joint >= 1, covarPopStable(x, y), NULL)` | **380 of 420** | **640 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
+| cov0 | none | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **380 of 440** | **760 of 880** | **380 of 440** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.22222224871317545" |
+| cov0 | none | `if(joint >= 1, covarPopStable(x, y), NULL)` | **380 of 440** | **640 of 880** | **380 of 440** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.22222224871317545"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
+| cov0 | where | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **380 of 440** | **760 of 880** | **380 of 440** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.22222224871317545" |
+| cov0 | where | `if(joint >= 1, covarPopStable(x, y), NULL)` | **380 of 440** | **640 of 880** | **380 of 440** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; Int32 near its top, one apart: "0.22222224871317545"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
 | cov0 | distinct | **proposed** `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky) + any(toFloat64(kx) * 0 + toFloat64(ky) * 0), NULL)` | 160 right | 320 right | 160 right |  |
 | cov0 | distinct | `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky), NULL)` | 160 right | **280 of 320** | 160 right | one pair with a NaN: "0" (26.8.49.6) |
 | cov0 | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky) + any(toFloat64(kx) * 0 + toFloat64(ky) * 0), NULL)` | 160 right | 320 right | 160 right |  |
 | cov0 | where+distinct | `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky), NULL)` | 160 right | **280 of 320** | 160 right | one pair with a NaN: "0" (26.8.49.6) |
-| corr | none | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | **400 of 420** | **800 of 840** | **400 of 420** | UInt128 values that differ by one: "nan" |
-| corr | none | `corrStable(x, y)` | **320 of 420** | **640 of 840** | **320 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; UInt128 values that differ by one: "nan" |
-| corr | where | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | **400 of 420** | **800 of 840** | **400 of 420** | UInt128 values that differ by one: "nan" |
-| corr | where | `corrStable(x, y)` | **320 of 420** | **640 of 840** | **320 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; UInt128 values that differ by one: "nan" |
+| corr | none | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | **420 of 460** | **840 of 920** | **420 of 460** | UInt128 values that differ by one: "nan"; a spread too small to square: "-inf" |
+| corr | none | `corrStable(x, y)` | **340 of 460** | **680 of 920** | **340 of 460** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; UInt128 values that differ by one: "nan"; a spread too small to square: "-inf" |
+| corr | where | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | **420 of 460** | **840 of 920** | **420 of 460** | UInt128 values that differ by one: "nan"; a spread too small to square: "-inf" |
+| corr | where | `corrStable(x, y)` | **340 of 460** | **680 of 920** | **340 of 460** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; UInt128 values that differ by one: "nan"; a spread too small to square: "-inf" |
 | corr | distinct | **proposed** `if(uniqExact(kx, ky) >= 2, corrStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
 | corr | distinct | `if(uniqExact(x, y) >= 2, corrStableDistinct(x, y), NULL)` | 160 right | 320 right | 160 right |  |
 | corr | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 2, corrStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
@@ -256,8 +261,8 @@ NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28141 node --no-warnings exp
 
 Every candidate was asked over every input of its kind:
 
-- **One argument:** no rows; only NULL; one value; two equal values; ordinary values with a NULL, not `Nullable`, as `Float32` and as `Decimal(18, 4)`; a NaN among values; only NaN, of two bit patterns; both zeros; an infinity; `Int64`, `UInt64` and `Int8` at their ends; `Int64` past 2^53; `Decimal(38, 10)` past what a `Float64` holds.
-- **Two arguments:** no rows; only NULL pairs; a NULL in one argument and not the other; one pair; ordinary pairs, `Nullable`, not, and `Int32`; one side that does not vary; a NaN; weights that sum to zero; zero weights; `Int64` at its top as weight too; `UInt64` at its ends; `Int64` past 2^53; weights past 2^53 that cancel; `UInt128` values one apart; an integer weighted by a float, and a float by an integer.
+- **One argument:** no rows; only NULL; one value; two equal values; ordinary values with a NULL, not `Nullable`, as `Float32` and as `Decimal(18, 4)`; a NaN among values; only NaN, of two bit patterns; both zeros; an infinity; `Int64`, `UInt64` and `Int8` at their ends; `Int64` past 2^53; `Decimal(38, 10)` past what a `Float64` holds; `Int32` near its top, one apart.
+- **Two arguments:** no rows; only NULL pairs; a NULL in one argument and not the other; one pair; ordinary pairs, `Nullable`, not, and `Int32`; one side that does not vary; a NaN; weights that sum to zero; zero weights; `Int64` at its top as weight too; `UInt64` at its ends; `Int64` past 2^53; weights past 2^53 that cancel; `UInt128` values one apart; an integer weighted by a float, and a float by an integer; `Int32` near its top, one apart, on both sides; a spread too small to square.
 - **Under `.distinct()`:** repeats and both zeros; two NaNs of other bits and a value; a repeated pair; pairs equal but for the sign of a zero; integer pairs that one `Float64` stands for; and the empty, the NULL and the one-value inputs.
 
 Each was asked on a Memory and a MergeTree table, without a group key and grouped by `g`, plain and under `.where`. Under `.where` the table also held rows the condition removes, values that would change every answer (1000, NaN), and the expected value is the plain one. Grouped over no kept rows, the group exists and gives the empty result of S4.

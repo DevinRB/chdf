@@ -456,6 +456,41 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
   for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
 });
 
+test("a statistic the range of a Float64 decides is named for each way that happens, and its neighbours are decided (decision 0041): a spread too small to square, an infinity among the pairs of a covariance, and co-moments whose product alone passes the largest double", () => {
+  const paired = (method: string, a: string, b: string, options?: Record<string, number>): Case["steps"] => [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method, on: on(a), args: [on(b), ...(options ? [{ o: options }] : [])] }]] }];
+  const pairs = (rows: Case["rows"], steps: Case["steps"]): Case => ({ table: "open", columns: [["a", "Float64"], ["b", "Float64"]], rows, steps });
+  const named: Case[] = [
+    // The deviation of a, 2.5e-324, has no square a Float64 holds: a server's variance of it is 0 and its covariance is not.
+    pairs([[0, -2.25], [5e-324, -7.75]], paired("corr", "a", "b")),
+    // A square of 2.5e-301 is among the subnormal doubles, which keep fewer digits the smaller they are.
+    pairs([[0, 1], [1e-150, 2]], measured("var", "a")),
+    // An infinity among several pairs of a covariance: NaN or an infinity by the order of the rows (experiment E19, infinity.ts).
+    pairs([[3, 3], [1.5, Infinity], [2, 7]], paired("cov", "a", "b", { ddof: 1 })),
+    pairs([[3, 3], [1.5, Infinity]], paired("cov", "a", "b", { ddof: 0 })),
+  ];
+  for (const c of named) {
+    assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], ["float-statistic-range"], show(c));
+    assert.ok(!accepts(c), `the generator would draw ${show(c)}`);
+  }
+  const decided: (readonly [Case, number])[] = [
+    // One pair is (x − x)(y − y), which is NaN for an infinity in any order; corr and var are NaN wherever an infinity is.
+    [pairs([[1.5, Infinity]], paired("cov", "a", "b", { ddof: 0 })), NaN],
+    [pairs([[3, 3], [1.5, Infinity]], paired("corr", "a", "b")), NaN],
+    [pairs([[3, 3], [1.5, Infinity]], measured("var", "b")), NaN],
+    // A NaN among the values is NaN whatever else is there (S3).
+    [pairs([[3, NaN], [1.5, Infinity]], paired("cov", "a", "b", { ddof: 1 })), NaN],
+    // A spread a Float64 does square: two points, the one falling as the other rises.
+    [pairs([[0, -2.25], [1e-140, -7.75]], paired("corr", "a", "b")), -1],
+    // Each co-moment is 2^512 and their product 2^1024, past the largest double, where the correlation of a column with itself is 1.
+    [{ table: "open", columns: [["a", "Int256"]], rows: [[0n], [0n], [-(2n ** 255n)], [-(2n ** 255n)]], steps: paired("corr", "a", "a") }, 1],
+  ];
+  for (const [c, m] of decided) {
+    const answer = reference(c);
+    assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [], show(c));
+    assert.ok(Object.is(answer.rows[0]![0], m), `${show(c)}: the reference gives ${String(answer.rows[0]![0])}`);
+  }
+});
+
 const listed = (column: string, list: readonly number[]): Case["steps"] => [{ verb: "selectAs", exprs: [["b", { x: "call", method: "isIn", on: on(column), args: [{ v: list }] }]] }];
 
 /**

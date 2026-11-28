@@ -102,12 +102,15 @@ export const allowances = { boolAsUInt8: true };
 /**
  * The results of var, std, cov and corr, which a server computes by its own algorithm in Float64 and the reference exactly and
  * rounded once (decision 0041). One the algorithm gives exactly (0 where a side does not vary) is compared exactly; any other is
- * compared within this tolerance of the size of its deviations: the value itself for var and std, √(var x · var y) for cov, 1 for
- * corr. The bound is set a margin above the largest difference measured over the long run (`statistics`): over 20 000 cases
- * on the embedded engine, 576 statistics, 427 of them compared exactly, and the largest difference of the rest 3.3e-16 of
- * their size, about one and a half units in the last place. The bound is thirty times that.
+ * compared within this tolerance of the size the reference holds it to (`#statistic` in test/reference.ts). That size is the size
+ * of its deviations (the value itself for var and std, the product of the two spreads for cov, 1 for corr) and, beside it, n
+ * times the size of the values times the other side's spread: the server takes each deviation from a mean that is a Float64, so
+ * values far from zero and close to each other lose that many digits (spec §17). The bound is set a margin above the largest
+ * difference measured over the long run (`statistics`), which the differential test prints: over the reductions of 20 000 seeds,
+ * on the embedded engine, 26.8.49.6 and 26.11.4.11 alike, 12 070 statistics, 5 704 of them compared exactly, and the largest
+ * difference of the rest 7.4e-17 of their size. The bound is about thirty times that.
  */
-export const STATISTIC_TOLERANCE = 1e-14;
+export const STATISTIC_TOLERANCE = 2e-15;
 /** The largest difference seen between a server's statistic and the reference's, relative to its size, over this process. */
 export const statistics = { compared: 0, exact: 0, largest: 0 };
 

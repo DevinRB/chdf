@@ -76,6 +76,10 @@ const ONE: readonly Case[] = [
   { id: "Decimal(38, 10) past Float64", x: "Decimal(38, 10)", rows: [["toDecimal128('1000000000000000000000000000.1', 10)"], ["toDecimal128('1000000000000000000000000000.3', 10)"]], junk: [["1000"]], want: { count: "=2", nunique: "=2", var1: 0.02, var0: 0.01, std1: SQRT(0.02), std0: 0.1 } },
   // [127, -128]: sum -1, mean -0.5, deviations 127.5: 2 * 127.5^2 = 32512.5, and 16256.25.
   { id: "Int8 at its ends", x: "Int8", rows: [["127"], ["-128"]], junk: [["100"]], want: { count: "=2", sum: "=-1", sumOrNull: "=-1", sumMin2: "=-1", mean: -0.5, min: "=-128", max: "=127", nunique: "=2", median: -0.5, var1: 32512.5, var0: 16256.25, std1: SQRT(32512.5), std0: 127.5 } },
+  // Values far from zero and close to each other: 2^31 - 1 twice and 2^31 - 2. The mean is 2^31 - 4/3 and the deviations 1/3, 1/3
+  // and -2/3, whose squares sum to 2/3: 1/3 and 2/9. A Float64 holds every value; what it cannot hold is the mean to more than
+  // seven places past the point, so the deviations taken from it carry that error.
+  { id: "Int32 near its top, one apart", x: "Int32", rows: [["2147483647"], ["2147483647"], ["2147483646"]], junk: [["100"]], want: { count: "=3", sum: "=6442450940", sumOrNull: "=6442450940", sumMin2: "=6442450940", mean: 6442450940 / 3, min: "=2147483646", max: "=2147483647", nunique: "=2", median: 2147483647, var1: 1 / 3, var0: 2 / 9, std1: SQRT(1 / 3), std0: SQRT(2 / 9) } },
 ];
 
 // Under `.distinct()`, over the S5 keys: every NaN one value, -0 the value 0. Cases where that changes an answer.
@@ -137,6 +141,11 @@ const PAIRS: readonly Case[] = [
   // (0.5 + 4.5) / 4. Deviations ±1 and ±0.5: a co-moment of 1; corr 1.
   { id: "an integer weighted by a float", x: "Int64", y: "Float64", rows: [["1", "0.5"], ["3", "1.5"]], junk: [["100", "1"]], want: { cov1: 1, cov0: 0.5, corr: 1, wavg: 2.5 } },
   { id: "a float weighted by an integer", x: "Float64", y: "Int64", rows: [["0.5", "1"], ["1.5", "3"]], junk: [["100", "1"]], want: { cov1: 1, cov0: 0.5, corr: 1, wavg: 1.25 } },
+  // The same values far from zero on both sides: a co-moment of 2/3, so 1/3 and 2/9, and corr 1.
+  { id: "Int32 near its top, one apart", x: "Int32", y: "Int32", rows: [["2147483647", "2147483647"], ["2147483647", "2147483647"], ["2147483646", "2147483646"]], junk: [["100", "1"]], want: { cov1: 1 / 3, cov0: 2 / 9, corr: 1 } },
+  // A spread too small to square: x is 0 and the smallest Float64, 5e-324. Two points with y falling as x rises: corr -1. The
+  // square of the deviation of x, about 6e-648, is no Float64 at all. Only corr is asked: the others are single units of the last place.
+  { id: "a spread too small to square", x: "Float64", y: "Float64", rows: [["0", "-2.25"], ["5e-324", "-7.75"]], junk: [["1000", "1"], ["nan", "1"]], want: { corr: -1 } },
 ];
 
 // Under `.distinct()`, over distinct pairs of S5 keys.

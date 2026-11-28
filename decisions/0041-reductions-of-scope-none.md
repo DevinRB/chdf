@@ -85,9 +85,12 @@
 8. *The comparison of statistics (ruling 1).* A server computes `var`, `std`, `cov` and `corr` by its own algorithm in `Float64`. The reference computes them exactly, from the same values as doubles, and rounds once.
    - The algorithms are not exact where the result is a double. 1914.25 came back as 1914.2500000000002, and 2500.5 as 2500.4999999999995, so "exact wherever the result is representable" does not hold.
    - What they give exactly is 0 where a side does not vary, where every deviation is 0. Those are compared exactly, and so are NULL, NaN and the infinities.
-   - Every other statistic is compared within `STATISTIC_TOLERANCE` of the size of its deviations: its own value for `var` and `std`, √(var x · var y) for `cov`, 1 for `corr`. A covariance that cancels to nearly 0 is held to that size and not to its own.
+   - Every other statistic is compared within `STATISTIC_TOLERANCE` of the size it is held to. That is the size of its deviations (its own value for `var` and `std`, the product of the two spreads for `cov`, 1 for `corr`) and, beside it, n times the size of the values times the other side's spread. A covariance that cancels to nearly 0 is held to that size and not to its own.
+   - The second part is there because the server takes each deviation from a mean that is itself a `Float64`, so a deviation carries an error of about the last place of the mean. Values far from zero and close to each other lose that many digits. The population variance of the `Int32` values 2147483647, 2147483647 and 2147483646 is 2/9, and every engine gives 0.22222224871317545: seven places (E19). The first tolerance held every statistic to the size of its deviations alone, and reduction case 15758 of the long run failed it. §17 states the limit.
    - The bound is set a margin above the largest difference measured over the long run (Evidence). `compare` in `test/differential.ts` documents it.
    - Where a deviation, a sum of n values or a product of two deviations can pass the largest double, the server's algorithm overflows on the way, to NaN or an infinity by the order it meets the values. The reference names such a statistic `float-statistic-range`, an indeterminate result as `float-sum-order` is, and §17 says so. Case 1109 of the long run found it: a covariance of 1.8 × 10³⁰⁸ against integers near 2³², which is −inf exactly rounded and NaN on the server, by the SQL as written and by every simpler form of it.
+   - At the bottom of the range it is the same. Where the square of a side's spread is too small for a `Float64` to hold with its digits (the reference takes 10⁻²⁹⁰), the products the server sums are lost, and the result is 0, NaN or an infinity. The correlation of 0 and 5e-324 with −2.25 and −7.75 is −1, and every engine gives −inf (E19). The reference names that `float-statistic-range` too.
+   - The reference takes the square of a correlation as a rational before it is a double. Its first form divided by the root of the product of the two co-moments as doubles. Reduction case 12708 showed that product pass the largest double where the answer is plain: the correlation of `Int256` values near −2^255 with themselves is 1, and the reference said 0. Case 4310 showed the same product fall to 0 at the other end, where the reference had agreed with the server's −inf by making the server's own mistake.
 
 9. *Matrix profile (ruling 10).* E19's compiled-at-first-sight runs set `min_count_to_compile_expression = 0` and `min_count_to_compile_aggregate_expression = 0`. A profile of two settings goes through `PROFILES`, the workflow, the cell file names and `CHDF_ENGINE_PROFILE` cleanly. But `test/support.json` holds cells that run 46090468651 recorded under `min_count_to_compile_expression=0`, and a test holds every recorded profile to be one the matrix has. So `min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0` is added as a second profile, and the recorded one keeps its name.
 
@@ -125,11 +128,11 @@
 **Evidence.**
 
 - Experiment E19, every proposed form, every input, on all three engines and under every profile:
-  - **Embedded 26.11.1.1:** 5 profiles, 32 240 statements.
-  - **26.8.49.6:** 10 profiles, 64 480 statements.
-  - **26.11.4.11:** 5 profiles, 32 240 statements.
+  - **Embedded 26.11.1.1:** 5 profiles, 33 320 statements.
+  - **26.8.49.6:** 10 profiles, 66 640 statements.
+  - **26.11.4.11:** 5 profiles, 33 320 statements.
 
-  No profile changes an answer. The only failures of a proposed form are over inputs whose values or sums a `Float64` does not hold, which ruling 1 accepts: the rows of point 6, and two `UInt128` values one apart.
+  No profile changes an answer. The only failures of a proposed form are the limits §17 lists: inputs whose values or sums a `Float64` does not hold, which ruling 1 accepts (the rows of point 6, and two `UInt128` values one apart), and the two of point 8, values far from zero and close to each other and a spread too small to square.
 - Experiment E19, `weights.ts`: what `avgWeighted` does with an integer in 256 bits, on five inputs and over fifty million rows, the same on all three engines.
 - Experiment E19, `infinity.ts`: a covariance with an infinity among its values, over the same four rows in sixteen arrangements on each engine.
 - `test/engine.test.ts`, each under both analyzers, both values of `aggregate_functions_null_for_empty`, and with everything compiled at first sight:

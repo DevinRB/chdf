@@ -39,7 +39,7 @@ export type Unspecified = keyof typeof UNSPECIFIED;
 export const INDETERMINATE = {
   "limit-arbitrary": "A limit that cuts through rows the order does not separate (§5.2: on an unordered frame the result is arbitrary).",
   "float-sum-order": "A float sum or mean whose value depends on the order of addition (§17: no law promises bit-identical floats).",
-  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64, or a cov of two pairs or more with an infinity among them: the server's algorithm gives NaN or an infinity by the order it meets the values (§17, decision 0041).",
+  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64, at its top or at its bottom, or a cov of two pairs or more with an infinity among them: the server's algorithm gives 0, NaN or an infinity by what it loses on the way and by the order it meets the values (§17, decision 0041).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -714,22 +714,40 @@ class Machine {
     const still = constant(xs) || constant(ys);
     // n·Σxy − Σx·Σy over a common denominator: the co-moment times n.
     const comoment = (a: readonly Rational[], b: readonly Rational[]): Rational => sub(mul([N, 1n], sumOf(a.map((v, i) => mul(v, b[i]!)))), mul(sumOf(a), sumOf(b)));
+    const [xx, yy] = [comoment(xs, xs), comoment(ys, ys)];
+    /**
+     * The spread of one side, its population standard deviation, as a double: the largest value times √(co-moment / (n·largest)²),
+     * a ratio of at most 2, so that nothing passes the range of a double on the way. Asked only of a side that varies.
+     */
+    const spread = (m: Rational, most: number): number => most * Math.sqrt(toNumber(div(m, mul([N * N, 1n], mul(rational(most), rational(most))))));
+    // At the other end of the range: where the square of a side's spread is too small for a Float64 to hold with its digits, the
+    // products of deviations the server sums are lost, wholly or in part, and the result is 0, NaN or an infinity by what is left.
+    const lost = (m: Rational, most: number): boolean => m[0] !== 0n && spread(m, most) ** 2 < SMALLEST_SQUARE;
+    if (lost(xx, mx) || lost(yy, my)) this.indeterminate.add("float-statistic-range");
     if (kernel === "corr") {
       const top = comoment(xs, ys);
-      const bottom = mul(comoment(xs, xs), comoment(ys, ys));
+      const bottom = mul(xx, yy);
       if (bottom[0] === 0n) return NaN;
-      return this.#rounded(toNumber(top) / Math.sqrt(toNumber(bottom)), 1);
+      // The square, top² over the product of the two co-moments, is at most 1 and is taken as a rational before it is a double. The
+      // product itself can pass the largest double where the answer is plain: of values near 2^255 each co-moment is near 2^512.
+      const r = Math.sqrt(toNumber(div(mul(top, top), bottom)));
+      return this.#rounded(top[0] < 0n ? -r : r, 1 + n * (mx / spread(xx, mx) + my / spread(yy, my)));
     }
     // The (co)variance: the co-moment over n(n − ddof).
     const over = (m: Rational): Rational => div(m, [N * (N - BigInt(ddof)), 1n]);
     const moment = over(comoment(xs, ys));
     if (still) return this.#exactly(0);
-    if (kernel === "var") return this.#rounded(toNumber(moment), Math.abs(toNumber(moment)));
+    // The size a statistic is held to (`#rounded`). The server takes each deviation from a mean that is a Float64, so a deviation
+    // carries an error of about the last place of the mean, and what is summed from n of them an error of about n times that times
+    // the other side's spread. For values near zero that is the size of the deviations; for values far from zero and close to each
+    // other it is far more, and the statistic has that many fewer digits (§17, decision 0041).
+    const [dx, dy] = [spread(xx, mx), spread(yy, my)];
+    if (kernel === "var") return this.#rounded(toNumber(moment), Math.abs(toNumber(moment)) + n * mx * dx);
     if (kernel === "std") {
       const root = Math.sqrt(toNumber(moment));
-      return this.#rounded(root, root);
+      return this.#rounded(root, root + n * mx);
     }
-    return this.#rounded(toNumber(moment), Math.sqrt(toNumber(over(comoment(xs, xs)))) * Math.sqrt(toNumber(over(comoment(ys, ys)))));
+    return this.#rounded(toNumber(moment), dx * dy + n * (mx * dy + my * dx));
   }
 
   #exactly(v: number): number {
@@ -898,6 +916,12 @@ export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindin
 }
 
 // ---- exact arithmetic on doubles, for the statistical kernels ------------------------------------
+
+/**
+ * The least square of a spread the server's statistics are held to: below it a product of two deviations is among the subnormal
+ * doubles, which have fewer digits the smaller they are, or is 0. The smallest double with all its digits is 2.2e-308.
+ */
+const SMALLEST_SQUARE = 1e-290;
 
 /** A rational number, numerator over a positive denominator. Every finite double is one, with a power of two below. */
 type Rational = readonly [bigint, bigint];
