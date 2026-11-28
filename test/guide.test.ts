@@ -34,9 +34,10 @@ const under = (heading: string): string[] => {
  * The guide grows with the DSL; past the tolerance, measure again
  * (`npm run guide -- --size`), move these, and say so in the pull request.
  * Issue #114 added functions.json and the section that renders it, and
- * re-measured (decisions/0037).
+ * re-measured (decisions/0037). Issue #29 restated the rows of §8.1 so that
+ * each says what its verb does on its own, and re-measured (decisions/0047).
  */
-const MEASURED = { chars: 20_027, gzip: 7_543, entry: 9_827, besideCore: 9_488 };
+const MEASURED = { chars: 22_468, gzip: 8_250, entry: 10_591, besideCore: 10_146 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() names every verb of verbs.json, with its schema, order and role effect", () => {

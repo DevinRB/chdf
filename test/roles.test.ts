@@ -19,8 +19,11 @@ import { hashOf } from "../src/plan.ts";
 import { applySteps, generateCase, rng, tableOf } from "./generate.ts";
 import { ROW_OF, QUOTES, TRADES, drawCase, shrink, snapshot, tablesOf, violates } from "./roles.ts";
 
-/** Every mutant of experiments/A7 is found within 1 600 of these cases. */
-const CASES = Number(process.env["CHDF_ROLES_CASES"] ?? 2500);
+/**
+ * Every mutant of experiments/A7 is found within 700 of these cases. `CHDF_ROLES_CASES` asks for more, never for fewer:
+ * the property also counts what its cases reach, and holds each count to a floor that this many cases clear.
+ */
+const CASES = Math.max(2500, Number(process.env["CHDF_ROLES_CASES"] ?? 0));
 const NONE: TableRoles = { inferred: {}, annotated: {} };
 const hour = { kind: "fixed", ns: "3600000000000" } as const;
 
@@ -71,6 +74,8 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
     "a plan read back": 0,
   };
   const refusals: Record<string, number> = {};
+  /** What pass 1 has no lowering for yet, among the plans the chains wrote. */
+  const waiting = new Set<string>();
   const lostRoles = new Set<string>();
   const keptRoles = new Set<string>();
   for (let seed = 1; seed <= CASES; seed++) {
@@ -112,6 +117,8 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
       // Not every plan a chain writes is one pass 1 takes: a node with no lowering yet is refused by name, and a
       // plan's parameters are held to S25 and S26 over the whole plan, which no single verb can do.
       if (!(error instanceof ChdfError && (error.code === "E-CAPABILITY" || error.code === "E-PARAM" || / \(S25\)\. /.test(error.message)))) throw error;
+      const named = /^E-CAPABILITY: Compiling (.+) is specified but not implemented yet\./.exec(error.message)?.[1];
+      if (named !== undefined) waiting.add(named);
     }
   }
 
@@ -123,6 +130,9 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
     else assert.ok((reached[row] ?? 0) >= CASES / 60, `${row}: ${reached[row] ?? 0} steps of ${seen.steps}`);
   }
   assert.deepEqual(Object.keys(reached).filter((row) => !rows.includes(row)), [], "a step of the generator names a row verbs.json does not have");
+  // A plan as data has roles where pass 1 takes it. These are the nodes it does not take yet: the day one is lowered its
+  // name leaves this list, and from then on every plan with it is held to the roles of the chain that wrote it.
+  assert.deepEqual([...waiting].sort(), ["ago() and last()", "asofJoin()", "ewm()", "expect()", "first()", "join()", "last()", "latestBy()", "nanToNull()", "union()"]);
   // And every outcome: each role lost somewhere and kept somewhere, each refusal, a fold and a pick a filter held, standing through a union and a sum.
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
   const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];

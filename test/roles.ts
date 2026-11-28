@@ -46,12 +46,14 @@ export interface Reduction {
   readonly kernel: "sum" | "mean" | "first" | "last" | "min" | "max" | "count" | "quantile" | "std" | "wavg" | "ewm";
   readonly of: Value;
   readonly weight?: string;
+  /** The weight with NaN made NULL: the column still, to every role. */
+  readonly weightNan?: true;
   readonly where?: true;
   readonly distinct?: true;
 }
 /** How a filter holds a column: the forms that bound it from above by what no row decides, and those that do not. */
-export type Hold = "le" | "lt" | "eq" | "turned" | "and" | "param" | "ge" | "optional" | "or" | "column" | "not";
-export const BOUNDING: readonly Hold[] = ["le", "lt", "eq", "turned", "and", "param"];
+export type Hold = "le" | "lt" | "eq" | "turned" | "same" | "and" | "param" | "ge" | "optional" | "or" | "column" | "not";
+export const BOUNDING: readonly Hold[] = ["le", "lt", "eq", "turned", "same", "and", "param"];
 
 export type Step =
   | { readonly verb: "filter"; readonly on: string; readonly hold: Hold }
@@ -86,7 +88,7 @@ const value = (r: Row, v: Value): any => ("c" in v ? r[v.c] : "sum" in v ? r[v.s
 const record = (r: Row, exprs: readonly (readonly [string, Value])[]): Row => Object.fromEntries(exprs.map(([name, v]) => [name, value(r, v)]));
 function reduction(r: Row, m: Reduction): any {
   const of = value(r, m.of);
-  let made = m.kernel === "count" ? count() : m.kernel === "quantile" ? of.quantile(0.5) : m.kernel === "wavg" ? of.wavg(r[m.weight!]) : m.kernel === "ewm" ? of.ewm({ halflife: "1h" }) : of[m.kernel]();
+  let made = m.kernel === "count" ? count() : m.kernel === "quantile" ? of.quantile(0.5) : m.kernel === "wavg" ? of.wavg(m.weightNan ? r[m.weight!].nanToNull() : r[m.weight!]) : m.kernel === "ewm" ? of.ewm({ halflife: "1h" }) : of[m.kernel]();
   if (m.where) made = made.where(r[Object.keys(r)[0]!].notNull());
   return m.distinct ? made.distinct() : made;
 }
@@ -103,6 +105,7 @@ function criterion(r: Row, on: string, hold: Hold): any {
     case "eq": return column.eq(bound);
     // The bound on the left: `x >= column`.
     case "turned": return (lit as any)(bound, type).ge(column);
+    case "same": return (lit as any)(bound, type).eq(column);
     case "and": return column.le(bound).and(column.notNull());
     case "param": return column.le(param("asOf"));
     case "ge": return column.ge(bound);
@@ -565,7 +568,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
     const others = numbers.filter((name) => name !== column);
     if (roll < 0.12 && others.length > 1) measures.annotated.push([column, { kind: "ratio", numerator: others[0]!, denominator: pick(others.slice(1)) }]);
     else if (roll < 0.26) measures.annotated.push([column, { kind: "snapshot", entityKey: next() < 0.6 ? [pick(strings)] : strings.slice(0, 2) }]);
-    else measures[next() < 0.3 ? "inferred" : "annotated"].push([column, { kind: "additive", ...(next() < 0.7 ? { unit: pick(["shares", "usd"]) } : {}), ...(next() < 0.15 ? { currency: "USD" } : {}) }]);
+    else measures[next() < 0.3 ? "inferred" : "annotated"].push([column, { kind: "additive", ...(next() < 0.7 ? { unit: pick(["shares", "usd"]) } : {}), ...(next() < 0.3 ? { currency: pick(["USD", "EUR"]) } : {}) }]);
   }
   const dimensions: { inferred: [string, Dimension][]; annotated: [string, Dimension][] } = { inferred: [], annotated: [] };
   for (const column of strings) {
@@ -607,41 +610,65 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     const both = roled.filter((name) => from.includes(name));
     return both.length && next() < 0.6 ? pick(both) : pick(from);
   };
+  // What the frame has that a rule is about: a ratio, a level, a measure held by inference, a clock. A value or a
+  // reduction of one is drawn now and then, where a draw of any column would meet its rule too rarely.
+  type Held = Model["claims"][number];
+  const whole = (claim: Held): boolean => claim.names.every((name) => kinds.has(name));
+  const held = (is: (claim: Held) => boolean): Held[] => (plain ? [] : model.claims.filter((claim) => is(claim) && whole(claim)));
+  const [ratios, levels] = [held((claim) => measureIn(claim)?.kind === "ratio"), held((claim) => measureIn(claim)?.kind === "snapshot")];
+  const guesses = held((claim) => claim.role === "measures" && claim.inferred);
+  const clocks = held((claim) => claim.role === "eventTime" || claim.role === "knownAt").map((claim) => claim.names[0]!);
+  const measured = plain ? [] : floats.filter((name) => model.claims.some((claim) => claim.role === "measures" && claim.column === name));
+  /** A measure held by inference: by itself, or added to one of its unit and currency. The sum rests on inference only where both do. */
+  const guessed = (): Value => {
+    const guess = pick(guesses);
+    const unit = (claim: Held): string => {
+      const m = measureIn(claim) as { kind: string; unit?: string; currency?: string } | undefined;
+      return JSON.stringify([m?.kind, m?.unit, m?.currency]);
+    };
+    const beside = model.claims.filter((claim) => claim !== guess && claim.role === "measures" && whole(claim) && unit(claim) === unit(guess));
+    // One that someone declared, where there is one: that is the sum that is not inferred.
+    const declared = beside.filter((claim) => !claim.inferred);
+    return beside.length && next() < 0.6 ? { sum: [guess.column!, pick(declared.length ? declared : beside).column!] } : { c: guess.column! };
+  };
   const value = (name: string): Value => {
     const roll = next();
     const two = (): readonly [string, string] => [column(numbers), column(numbers)];
+    if (guesses.length && roll < 0.12) return guessed();
     if (roll < 0.4 || !numbers.length) return { c: next() < 0.5 && names.includes(name) ? name : column() };
     if (roll < 0.62) return { sum: two() };
     if (roll < 0.75) return { diff: two() };
     if (roll < 0.85 && floats.length) return { nan: names.includes(name) && floats.includes(name) ? name : pick(floats) };
     return { twice: column(numbers) };
   };
-  // Where the frame has a ratio, a level or a measure held by inference, a reduction of it now and then: the refusals are
-  // of the first two, and the third keeps its standing through a sum.
-  const whole = (claim: Model["claims"][number]): boolean => claim.names.every((name) => kinds.has(name));
-  const kindsOf = (kind: Measure["kind"]): Model["claims"][number][] => (plain ? [] : model.claims.filter((claim) => measureIn(claim)?.kind === kind && whole(claim)));
-  const [ratios, levels] = [kindsOf("ratio"), kindsOf("snapshot")];
-  const guesses = plain ? [] : model.claims.filter((claim) => claim.role === "measures" && claim.inferred && whole(claim));
   const reductions = (): Reduction[] =>
     Array.from({ length: 1 + Math.floor(next() * 3) }, (): Reduction => {
       const roll = next();
       const name = fresh();
       const steer = next();
+      // A ratio under what rolls it up, and its average by its denominator and by something else.
       if (ratios.length && steer < 0.3) {
         const ratio = pick(ratios);
         const kernel = pick(["wavg", "wavg", "wavg", "sum", "mean", "ewm"] as const);
         const m = measureIn(ratio) as Extract<Measure, { kind: "ratio" }>;
-        return kernel === "wavg" ? { name, kernel, of: { c: ratio.column! }, weight: next() < 0.5 ? m.denominator : column(numbers) } : { name, kernel, of: { c: ratio.column! } };
+        const weight = next() < 0.5 ? m.denominator : column(numbers);
+        return kernel === "wavg" ? { name, kernel, of: { c: ratio.column! }, weight, ...(floats.includes(weight) && next() < 0.5 ? { weightNan: true as const } : {}) } : { name, kernel, of: { c: ratio.column! } };
       }
-      if (levels.length && steer < 0.4) return { name, kernel: pick(["sum", "mean", "last"] as const), of: { c: pick(levels).column! } };
-      if (guesses.length && steer < 0.55) return { name, kernel: "sum", of: { c: pick(guesses).column! } };
+      // A level under each reduction that keeps it one, and under those that do not: its sum, its max, and its distinct values.
+      if (levels.length && steer < 0.4) return { name, kernel: pick(["sum", "mean", "last", "first", "max"] as const), of: { c: pick(levels).column! }, ...(next() < 0.2 ? { distinct: true as const } : {}) };
+      if (guesses.length && steer < 0.55) return { name, kernel: "sum", of: guessed() };
+      // A clock under what carries it, the max of every row of a group, and under what does not: its min, and its max over some.
+      if (clocks.length && steer < 0.68) return { name, kernel: pick(["max", "max", "min"] as const), of: { c: pick(clocks) }, ...(next() < 0.3 ? { where: true as const } : {}) };
       const extra = { ...(next() < 0.15 ? { where: true as const } : {}), ...(next() < 0.1 ? { distinct: true as const } : {}) };
       if (roll < 0.1 || !numbers.length) return { name, kernel: "count", of: { c: column() } };
       if (roll < 0.25 && times.length) return { name, kernel: next() < 0.75 ? "max" : "min", of: { c: column(times) }, ...(next() < 0.1 ? { where: true as const } : {}) };
       if (roll < 0.33) return { name, kernel: "sum", of: { sum: [column(numbers), column(numbers)] }, ...extra };
-      if (roll < 0.4 && numbers.length > 1) return { name, kernel: "wavg", of: { c: column(numbers) }, weight: column(numbers) };
-      // A float with NaN made NULL is the column still, to every role.
-      const of: Value = floats.length && next() < 0.15 ? { nan: pick(floats) } : { c: column(numbers) };
+      if (roll < 0.4 && numbers.length > 1) {
+        const weight = column(numbers);
+        return { name, kernel: "wavg", of: { c: column(numbers) }, weight, ...(!plain && floats.includes(weight) && next() < 0.3 ? { weightNan: true as const } : {}) };
+      }
+      // A float with NaN made NULL is the column still, to every role: one that is a measure, more often than not.
+      const of: Value = measured.length && next() < 0.3 ? { nan: pick(measured) } : floats.length && next() < 0.15 ? { nan: pick(floats) } : { c: column(numbers) };
       return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of, ...extra };
     });
   const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union"];
@@ -658,7 +685,16 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     case "filter": return { verb, on: !plain && known !== undefined && kinds.has(known) && next() < 0.4 ? known : column(), hold: pick(HOLDS) };
     case "select": return { verb, names: some(names, Math.min(names.length, 5)).map((name) => (next() < 0.5 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i) };
     case "selectAs": {
+      // A measure held by inference, or its sum with a declared one, and no other measure beside it: the list of
+      // measures rests on inference only where each of them does, so only alone does the sum show how it stands.
+      if (guesses.length && next() < 0.15) return { verb, exprs: [[fresh(), guessed()], ...(next() < 0.5 ? [[fresh(), { c: pick(names) }] as const] : [])] };
       const out = new Map<string, Value>();
+      // A column under another name first and then under its own: its roles are under its own.
+      if (!plain && roled.length && next() < 0.15) {
+        const twice = pick(roled);
+        out.set(fresh(), { c: twice });
+        out.set(twice, { c: twice });
+      }
       for (let i = 1 + Math.floor(next() * 4); i > 0; i--) {
         const name = next() < 0.5 ? column() : fresh();
         out.set(name, value(name));
@@ -683,7 +719,12 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     case "last": return next() < (model.claims.some((claim) => claim.role === "eventTime") ? 0.6 : plain ? 0.08 : 0.2) ? { verb } : { verb, on: column(times) };
     case "distinctValues": return { verb, column: column(), dropNull: next() < 0.3 };
     case "valueCounts": return { verb, column: column() };
-    case "groupBy": return { verb, keys: some(names, 3).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i), measures: reductions() };
+    case "groupBy": {
+      const keys = some(names, 3).map((name) => (next() < 0.6 ? column() : name));
+      // The entity key of a level among them, now and then: only then is its mean, first or last a level still.
+      if (levels.length && next() < 0.4) keys.push(...(measureIn(pick(levels)) as Extract<Measure, { kind: "snapshot" }>).entityKey);
+      return { verb, keys: keys.filter((name, i, all) => all.indexOf(name) === i), measures: reductions() };
+    }
     case "agg": return { verb, measures: reductions() };
     case "join": return { verb, how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q" };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
@@ -735,28 +776,50 @@ function drawDeclared(next: () => number, kinds: ReadonlyMap<string, string>, mo
   return roles as Roles;
 }
 
-const HOLDS: readonly Hold[] = ["le", "lt", "eq", "turned", "and", "param", "ge", "optional", "or", "column", "not"];
+const HOLDS: readonly Hold[] = ["le", "lt", "eq", "turned", "same", "and", "param", "ge", "optional", "or", "column", "not"];
 
 /**
- * A chain whose verbs only show together, which a draw of one verb at a time meets too rarely: a filter on the `knownAt`
- * column, another filter or none, and then the pick of the latest row; and a union where a role is annotated in one
- * input and inferred in another: said again on the chain, with the table as it was beside it, or said on an input beside it.
+ * A chain whose verbs only show together, which a draw of one verb at a time meets too rarely. Each is a rule of spec
+ * §8.1 that reaches across verbs:
+ *
+ *   - a filter on the `knownAt` column, another filter or none, and then the pick of the latest row;
+ *   - a role annotated in one input of a union and inferred in another: said again on the chain, with the table as it
+ *     was beside it, or said on an input beside it;
+ *   - a filter that holds `knownAt`, then a declaration of `knownAt`, on that column or another, then the pick;
+ *   - a filter that holds `knownAt`, then a union with inputs nothing holds, then the pick;
+ *   - a table with no role at all, the pick of its latest rows, and a `knownAt` declared of what was picked;
+ *   - quotes whose revisions are folded, a join with them, and a `knownAt` declared of what was joined.
+ *
+ * It gives the steps, and the roles of a table where the chain needs them to be other than drawn.
  */
-function scripted(next: () => number, trades: TableRoles): Case["steps"] | undefined {
+function scripted(next: () => number, trades: TableRoles, quotes: TableRoles): Partial<Case> | undefined {
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const roll = next();
   const known = (trades.annotated.knownAt ?? trades.inferred.knownAt)?.column;
+  const latest: Step = { verb: "latestBy", key: ["sym"], orderBy: ["seq"] };
   if (roll < 0.07 && known !== undefined) {
     const between: Step[] = next() < 0.5 ? [{ verb: "filter", on: next() < 0.5 ? known : pick(["qty", "sym", "ts"]), hold: pick(HOLDS) }] : [];
-    return [{ verb: "filter", on: known, hold: pick(HOLDS) }, ...between, { verb: "latestBy", key: ["sym"], orderBy: ["seq"] }];
+    return { steps: [{ verb: "filter", on: known, hold: pick(HOLDS) }, ...between, latest] };
   }
   const inferred = (["eventTime", "entityKeys"] as const).filter((key) => trades.inferred[key] !== undefined && trades.annotated[key] === undefined);
   if (roll < 0.11 && inferred.length) {
     const said = { [pick(inferred)]: undefined } as Record<string, unknown>;
     for (const key of Object.keys(said)) said[key] = trades.inferred[key as "eventTime"];
     // Said on the chain or on another input: whichever says it, and wherever it stands among the inputs.
-    if (next() < 0.5) return [{ verb: "withRoles", roles: said as Roles }, { verb: "union", others: next() < 0.5 ? [{}] : [{}, {}] }];
-    return [{ verb: "union", others: pick([[said], [{}, said], [said, {}]]) as Roles[] }];
+    if (next() < 0.5) return { steps: [{ verb: "withRoles", roles: said as Roles }, { verb: "union", others: next() < 0.5 ? [{}] : [{}, {}] }] };
+    return { steps: [{ verb: "union", others: pick([[said], [{}, said], [said, {}]]) as Roles[] }] };
+  }
+  if (roll < 0.13 && known !== undefined) {
+    const again = next() < 0.5 ? known : pick(["ts", "t2", "t3"].filter((time) => time !== known));
+    return { steps: [{ verb: "filter", on: known, hold: pick(BOUNDING) }, { verb: "withRoles", roles: { knownAt: { column: again } } }, latest] };
+  }
+  if (roll < 0.15 && known !== undefined) return { steps: [{ verb: "filter", on: known, hold: pick(BOUNDING) }, { verb: "union", others: next() < 0.5 ? [{}] : [{}, {}] }, latest] };
+  const declared: Step = { verb: "withRoles", roles: { knownAt: { column: pick(["ts", "t2", "t3"]) } } };
+  if (roll < 0.165) return { trades: { inferred: {}, annotated: {} }, steps: [...(next() < 0.3 ? [{ verb: "sortBy", by: "ts" } as const] : []), latest, declared] };
+  if (roll < 0.18) {
+    const folded: TableRoles = quotes.annotated.knownAt?.collapsed ? quotes : { inferred: quotes.inferred, annotated: { ...quotes.annotated, knownAt: { column: "t2", collapsed: true } } };
+    const join: Step = { verb: "join", how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: ["sym"], suffix: "_q" };
+    return { quotes: folded, steps: [join, declared] };
   }
   return undefined;
 }
@@ -770,8 +833,8 @@ function about(error: ChdfError): "E-ROLE" | "E-TYPE" | undefined {
 export function drawCase(next: () => number, plain = false): Case {
   const trades = drawRoles(next, TRADES);
   const quotes = drawRoles(next, QUOTES, 0.8);
-  const script = plain ? undefined : scripted(next, trades);
-  if (script) return { trades, quotes, steps: script };
+  const script = plain ? undefined : scripted(next, trades, quotes);
+  if (script) return { trades, quotes, steps: [], ...script };
   const tables = tablesOf({ trades, quotes });
   let frame = tables.trades;
   let model = scanned(trades);
