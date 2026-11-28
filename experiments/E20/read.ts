@@ -25,8 +25,14 @@ const kindOf = (e: Example): string =>
   : e.got === "NULL" || e.got === "no row" ? "NULL where a value is due"
   : "another value";
 
-console.log(`| Engine | Profiles | Statements | Rows compared |\n| :-- | :-- | --: | --: |`);
-for (const run of runs) console.log(`| ${run.engine} | ${run.profiles.length}: ${run.profiles.join("; ")} | ${number(run.cells.reduce((n, c) => n + c.statements, 0))} | ${number(run.cells.reduce((n, c) => n + count(c, () => true), 0))} |`);
+const wrongIn = (cell: Cell): number => count(cell, (what) => what.startsWith("WRONG"));
+const sum = (cells: readonly Cell[], of: (cell: Cell) => number): number => cells.reduce((n, cell) => n + of(cell), 0);
+console.log(`| Engine | Profiles | Statements | Rows compared | Of them by a proposed form | Wrong by a proposed form |\n| :-- | :-- | --: | --: | --: | --: |`);
+for (const run of runs) {
+  const proposed = run.cells.filter((cell) => cell.proposed);
+  console.log(`| ${run.engine} | ${run.profiles.length}: ${run.profiles.map((profile) => (profile === "defaults" ? profile : `\`${profile}\``)).join(", ")} | ${number(sum(run.cells, (c) => c.statements))} | ${number(sum(run.cells, (c) => count(c, () => true)))} | ${number(sum(proposed, (c) => count(c, () => true)))} | ${number(sum(proposed, wrongIn))} |`);
+}
+console.log(`\nIn all: ${number(sum(runs.flatMap((run) => run.cells), (c) => c.statements))} statements, ${number(sum(runs.flatMap((run) => run.cells), (c) => count(c, () => true)))} rows compared, ${number(sum(runs.flatMap((run) => run.cells.filter((c) => c.proposed)), (c) => count(c, () => true)))} of them by a proposed form, ${number(sum(runs.flatMap((run) => run.cells.filter((c) => c.proposed)), wrongIn))} of those wrong.`);
 console.log("");
 console.log(`| Operator | Form | ${runs.map((run) => run.engine).join(" | ")} | What was not right |\n| :-- | :-- | ${runs.map(() => "--:").join(" | ")} | :-- |`);
 for (const first of runs[0]!.cells) {
@@ -35,8 +41,8 @@ for (const first of runs[0]!.cells) {
     if (!cell) return "not asked";
     const wrong = count(cell, (what) => what.startsWith("WRONG"));
     const total = count(cell, () => true);
-    const [right, fails, past] = [count(cell, (what) => what === "right"), count(cell, (what) => what.startsWith("fails")), count(cell, (what) => what.startsWith("past 256 bits"))];
-    return wrong ? `**${number(wrong)} wrong of ${number(total)}**` : `${number(right)} right${fails ? `, ${number(fails)} fail as due` : ""}${past ? `, ${number(past)} past 256 bits` : ""}`;
+    const [right, fails, guard, past] = [count(cell, (what) => what === "right"), count(cell, (what) => what.startsWith("fails as due")), count(cell, (what) => what.startsWith("fails where its guard digit")), count(cell, (what) => what.startsWith("past 256 bits"))];
+    return wrong ? `**${number(wrong)} wrong of ${number(total)}**` : `${number(right)} right${fails ? `, ${number(fails)} fail as due` : ""}${guard ? `, ${number(guard)} fail at the guard digit` : ""}${past ? `, ${number(past)} past 256 bits` : ""}`;
   });
   // What was wrong, by kind, with an example of the kind where a run kept one (each keeps the first forty of a form):
   // one under the defaults where any engine has one. A statement of many rows that failed is counted as its rows are, and
@@ -54,7 +60,7 @@ for (const first of runs[0]!.cells) {
       }
     });
   }
-  console.log(`| ${first.section} ${first.op} | ${first.proposed ? "**proposed** " : ""}${first.form.replace(/^proposed: /, "")} | ${told.join(" | ")} | ${[...kinds.values()].sort((a, b) => Number(b.includes(" gave ")) - Number(a.includes(" gave "))).join("; ")} |`);
+  console.log(`| ${first.section} ${first.op} | ${first.proposed ? "**proposed** " : ""}${first.proposed && first.op.includes("truncated") ? "the same with no guard digit" : first.form.replace(/^proposed: /, "")} | ${told.join(" | ")} | ${[...kinds.values()].sort((a, b) => Number(b.includes(" gave ")) - Number(a.includes(" gave "))).join("; ")} |`);
 }
 
 // The timings: seconds for each form over the rows of the table, on each engine, and how many times the form before it

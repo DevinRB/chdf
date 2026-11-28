@@ -4,9 +4,15 @@ Issues #32 (A10) and #160, for decision 0045. Spec S13, S14 and S27.
 
 **Hypothesis.** For each numeric operator there is SQL that gives what the rules say over every pair of values of every pair of types: the exact answer, or a failed query where the answer does not fit its type. It does so on the embedded engine, on 26.8 under both analyzers and on the newest release, whatever the session says of decimal overflow, of short-circuit evaluation and of compiled expressions, whether an operand can be NULL or not, and whatever a table stores under a NULL. And it writes each operand once.
 
-**Answer.** Yes, as far as 256 bits go. Every proposed form below was right in every row, on all three engines, under every profile: no row wrong in @ROWS@ compared. A run asks every form, and beside it the operator as the server takes it, over every pair of the values of two types:
+**Answer.** Yes, as far as 256 bits go. Every proposed form below was right in every row, on all three engines, under every profile. A run asks every form, and beside it the operator as the server takes it, over every pair of the values of two types:
 
-@RUNS@
+| Engine | Profiles | Statements | Rows compared | Of them by a proposed form | Wrong by a proposed form |
+| :-- | :-- | --: | --: | --: | --: |
+| embedded 26.11.1.1 | 5: defaults, `decimal_check_overflow=0`, `short_circuit_function_evaluation=disable`, `short_circuit_function_evaluation=force_enable`, `min_count_to_compile_expression=0` | 157 827 | 8 346 279 | 3 987 933 | 0 |
+| ClickHouse 26.8.49.6 | 8: defaults, `decimal_check_overflow=0`, `short_circuit_function_evaluation=disable`, `short_circuit_function_evaluation=force_enable`, `min_count_to_compile_expression=0`, `enable_analyzer=0`, `enable_analyzer=0,decimal_check_overflow=0`, `enable_analyzer=0,short_circuit_function_evaluation=disable` | 222 347 | 13 342 035 | 6 377 787 | 0 |
+| ClickHouse 26.11.4.11 | 5: defaults, `decimal_check_overflow=0`, `short_circuit_function_evaluation=disable`, `short_circuit_function_evaluation=force_enable`, `min_count_to_compile_expression=0` | 157 827 | 8 346 279 | 3 987 933 | 0 |
+
+In all 538 001 statements and 30 034 593 rows compared with the oracle, 14 353 653 of them by a proposed form. Of those, 14 265 180 gave the value or the NULL that is due, 71 712 failed where a failure is due, 2 232 failed where the quotient with its guard digit passes 76 digits (a limit, below), and 14 529 are past what 256 bits hold and are held to nothing. None was wrong.
 
 No profile changed what a proposed form answered, so the forms rest on no setting. What the server's own operators do is the rest of the table, and most of it is wrong. Three things are not promised, all at the end of 256 bits, and §17 lists them:
 
@@ -52,11 +58,11 @@ No profile changed what a proposed form answered, so the forms rest on no settin
 
 ## What the server's own operators do
 
-- **`+`, `−`, `×` as they stand.** The server takes the two at the wider of their decimal widths, and an integer at the decimal's width whatever its own. A product of two `Decimal(38, S)` wraps with no error under both values of `decimal_check_overflow`; a sum of two of different places wraps where one is rescaled; `Decimal(9, 2)` times `Decimal(9, 2)` is refused past nine digits (error 407) or wraps with the check off; and a product of two scales past the digits is refused (error 69). Half of all rows and more are wrong or fail.
+- **`+`, `−`, `×` as they stand.** The server takes the two at the wider of their decimal widths, and an integer at the decimal's width whatever its own. A product of two `Decimal(38, S)` wraps with no error under both values of `decimal_check_overflow`, and so does a sum of two of 38 digits and different places, where one is rescaled. In 32 and in 64 bits the same is refused (error 407), or wraps with the check off: `Decimal(9, 2)` times `Decimal(9, 2)` past nine digits, a `Decimal(18, 4)` and a `Decimal(18, 18)` added. A product whose scales together pass the digits is refused (error 69). Over these values, which are mostly ends, between four and seven rows of ten are wrong or fail.
 - **`/` as it stands** has the places of its dividend, truncated; refuses a dividend of fewer places than its divisor (error 69); and fails on a zero divisor (error 153). Over `nullIf(b, 0)` it gives NULL and divides nothing: this is what S13's **[HYP M1]** asked.
-- **`divideDecimal` as it stands** fails on a zero divisor, and on a NULL one on 26.8 and the embedded engine, where a NULL is a zero underneath. On 26.8 it gives 0 for a dividend of one digit it has no zero to append to (0.01 over 1 at two places), which is why the proposed form asks it for one place more than the scale and lets the conversion truncate. With a divisor of 76 digits, and with the dividend −2^255, it is wrong on every engine: nothing mends that, and §17 says so. It takes eight to fifteen times as long as the server's division (below), which is why the proposed form uses it only where the dividend with its places added does not fit 256 bits.
+- **`divideDecimal` as it stands** fails on a zero divisor, and on a NULL one on 26.8 and the embedded engine, where a NULL is a zero underneath. On 26.8 it gives 0 for a dividend of one digit over a divisor of no places, where it has no zero to append: 0.01 over the integer 1, at two places. That is why the proposed form asks it for one place more than the scale and lets the conversion truncate. With a divisor of 76 digits, and with the dividend −2^255, it is wrong on every engine: nothing mends that, and §17 says so. For the same quotient it takes ten to twenty times as long as the server's division with a guard digit (below), which is why the proposed form uses it only where the dividend with its places added does not fit 256 bits.
 - **`intDiv` and `modulo`** round toward zero and fail on a zero divisor; `intDivOrNull` and `moduloOrNull` round toward zero and are NULL there and for the least value by −1; `positiveModulo` has the sign of nothing S14 names.
-- **A comparison as it stands** brings the integer to the decimal's scale in the decimal's width. Where it does not fit, the server fails (error 407), and on 26.8 at the widest integers it answers, wrongly (#160). Two decimals of different places are compared in the wider of their widths: 26.8 is wrong under its defaults where the rescaled side leaves 128 bits, and every server is with `decimal_check_overflow = 0`.
+- **A comparison as it stands** brings the integer to the decimal's scale in the decimal's width. Where it does not fit, the server fails (error 407): `Decimal(9, 2)` beside the largest `Int64` is an error on every engine. Two decimals of different places are compared in the wider of their widths: 26.8 is wrong under its defaults where the rescaled side leaves 128 bits (−2.5 as `Decimal(9, 2)` is not below 0 as `Decimal(38, 38)`), and every server is with `decimal_check_overflow = 0`.
 - **`avg` of a decimal** is a `Float64`, and the server has no `avgWeighted` of a decimal at all (error 43).
 
 ## A NULL keeps a value under it (`under.ts`)
@@ -97,13 +103,88 @@ The experiment asks its forms as text, so that it can ask them beside the server
 
 ## What the forms cost (`timing.ts`)
 
-@TIMING@
+Seconds over 10 000 000 rows, the best of three.
+
+| | Form | embedded 26.11.1.1 | ClickHouse 26.8.49.6 | ClickHouse 26.11.4.11 |
+| :-- | :-- | --: | --: | --: |
+| control | a column read and hashed | 0.19 | 0.17 | 0.23 |
+| control | a Float64 quotient, as `/` of two integers is written | 0.28 | 0.19 | 0.21 |
+| product | the server's own: Decimal(18, 4) * Int32 | 0.14 | 0.20 | 0.19 |
+| product | chdf, in 128 bits: Decimal(18, 4) * Int32 | 0.20 | 0.26 | 0.24 |
+| product | the server's own: Decimal(38, 10) * Decimal(18, 4), which wraps | 0.27 | 0.32 | 0.40 |
+| product | chdf, in 256 bits and back: Decimal(38, 10) * Decimal(18, 4) | 0.34 | 0.38 | 0.42 |
+| product | chdf, the same with an operand that can be NULL: 0 under the NULL | 0.38 | 0.46 | 0.48 |
+| sum | the server's own: Decimal(38, 10) + Decimal(18, 4) | 0.25 | 0.29 | 0.30 |
+| sum | chdf, in 256 bits and back: Decimal(38, 10) + Decimal(18, 4) | 0.30 | 0.36 | 0.38 |
+| quotient | the server's own, truncated, over nullIf: Decimal(18, 4) / Int32 | 0.17 | 0.20 | 0.20 |
+| quotient | chdf, in 128 bits: Decimal(18, 4) / Int32 | 0.27 | 0.32 | 0.30 |
+| quotient | chdf, in 128 bits, a dividend and a divisor that can be NULL | 0.26 | 0.32 | 0.47 |
+| quotient | divideDecimal for the same, in a function of its own | 5.83 | 5.02 | 3.15 |
+| quotient | the server's own, truncated, over nullIf: Decimal(38, 10) / Decimal(18, 4) | 0.26 | 0.30 | 0.41 |
+| quotient | chdf, in 256 bits: Decimal(38, 10) / Decimal(18, 4) | 0.66 | 0.78 | 0.55 |
+| quotient | chdf, the same with a dividend that can be NULL: 0 under the NULL | 0.72 | 0.84 | 0.64 |
+| quotient | chdf, by divideDecimal: Decimal(76, 20) / Decimal(18, 4) | 15.49 | 15.09 | 7.34 |
+| whole division | the server's own, toward zero: intDivOrNull(Int32, Int32) | 0.10 | 0.07 | 0.06 |
+| whole division | chdf: floordiv of Int32 | 0.09 | 0.12 | 0.10 |
+| whole division | chdf: mod of Int32 | 0.10 | 0.12 | 0.11 |
+| comparison | the server's own: Decimal(18, 4) < Int32 | 0.10 | 0.09 | 0.09 |
+| comparison | chdf: Decimal(18, 4) < Int32 | 0.34 | 0.34 | 0.21 |
+| comparison | chdf: Decimal(18, 4) = Int32 | 0.49 | 0.48 | 0.31 |
+
+- A sum or a product costs a quarter to a half more than the operator as it stands in 128 bits, and up to a third more through 256 bits and back. A value under a NULL costs a tenth to a fifth on top.
+- A quotient with its guard digit and its rounding takes half as long again as the server's truncated one in 128 bits, and up to two and a half times as long in 256.
+- `divideDecimal` is the one form that is slow: ten to twenty times the quotient above for the same operands, and 0.7 to 1.5 microseconds a row for a `Decimal(76, 20)` over a `Decimal(18, 4)`. Nothing else reaches those operands.
+- `floordiv` and `mod` of an integer take up to twice the server's `intDivOrNull`.
+- A decimal beside an integer is compared in two to five times the time of the server's comparison, which fails where the integer does not fit the decimal.
+
+A cell is the best of three runs on a machine of two cores, so a tenth of a second either way is noise.
 
 ## The full table
 
 Each row is one form, summed over its profiles and its tables. A row counted "past 256 bits" is one whose answer 256 bits cannot hold, which is held to nothing.
 
-@TABLE@
+| Operator | Form | embedded 26.11.1.1 | ClickHouse 26.8.49.6 | ClickHouse 26.11.4.11 | What was not right |
+| :-- | :-- | --: | --: | --: | :-- |
+| arithmetic + | **proposed** in 128 bits, or in 256 and back | 344 560 right, 5 815 fail as due, 529 past 256 bits | 551 296 right, 9 304 fail as due, 529 past 256 bits | 344 560 right, 5 815 fail as due, 529 past 256 bits |  |
+| arithmetic + | as the server takes the two | **239 404 wrong of 346 252** | **361 530 wrong of 552 988** | **239 404 wrong of 346 252** | error 407: Decimal(9, 2), Decimal(9, 2), -2.5 and -21474836.48 gave error 407 where -21474838.98 is due (embedded 26.11.1.1, defaults / Memory); another value: Decimal(9, 2), Decimal(9, 2), -2.5 and -21474836.48 gave 21474833.98 where -21474838.98 is due (embedded 26.11.1.1, decimal_check_overflow=0 / Memory); a value where the query is due to fail |
+| arithmetic - | **proposed** in 128 bits, or in 256 and back | 343 060 right, 5 770 fail as due, 613 past 256 bits | 548 896 right, 9 232 fail as due, 613 past 256 bits | 343 060 right, 5 770 fail as due, 613 past 256 bits |  |
+| arithmetic - | as the server takes the two | **249 888 wrong of 344 827** | **377 664 wrong of 550 663** | **249 888 wrong of 344 827** | error 407: Decimal(9, 2), Decimal(9, 2), 0 and -21474836.48 gave error 407 where 21474836.48 is due (embedded 26.11.1.1, defaults / Memory); another value: Decimal(9, 2), Decimal(9, 2), 0 and -21474836.48 gave -21474836.48 where 21474836.48 is due (embedded 26.11.1.1, decimal_check_overflow=0 / Memory); a value where the query is due to fail |
+| arithmetic * | **proposed** in 128 bits, or in 256 and back | 324 290 right, 4 095 fail as due, 749 past 256 bits | 518 864 right, 6 552 fail as due, 749 past 256 bits | 324 290 right, 4 095 fail as due, 749 past 256 bits |  |
+| arithmetic * | as the server takes the two | **150 789 wrong of 325 858** | **191 049 wrong of 520 432** | **150 789 wrong of 325 858** | error 407: Decimal(9, 2), Decimal(9, 2), 1.5 and 9999999.99 gave error 407 where 14999999.985 is due (embedded 26.11.1.1, defaults / Memory); another value: Decimal(9, 2), Decimal(9, 2), 1.5 and 9999999.99 gave -32385.551 where 14999999.985 is due (embedded 26.11.1.1, decimal_check_overflow=0 / Memory); error 69: Decimal(9, 2), Decimal(18, 18), 0 and 0 gave error 69 where 0 is due (26.8.49.6, defaults / Memory); a value where the query is due to fail: Decimal(9, 2), Decimal(38, 10), 1.5 and 9999999999999999999999999999.9999999999 gave 27575855478707607611517273.002198695786 where a failed query is due (26.8.49.6, defaults / Memory) |
+| quotient / half away from zero | **proposed** a guard digit, over nullIf | 328 780 right, 2 120 fail as due, 310 fail at the guard digit, 747 past 256 bits | 526 048 right, 3 392 fail as due, 496 fail at the guard digit, 747 past 256 bits | 328 780 right, 2 120 fail as due, 310 fail at the guard digit, 747 past 256 bits |  |
+| quotient / half away from zero | divideDecimal as it stands | **317 071 wrong of 323 357** | **509 347 wrong of 515 633** | **317 071 wrong of 323 357** | error 153: Decimal(9, 2), Decimal(9, 2), 0 and 0 gave error 153 where NULL is due (embedded 26.11.1.1, defaults / Memory); a value where the query is due to fail |
+| quotient / truncated | **proposed** the same with no guard digit | 328 780 right, 2 120 fail as due, 310 fail at the guard digit, 747 past 256 bits | 526 048 right, 3 392 fail as due, 496 fail at the guard digit, 747 past 256 bits | 328 780 right, 2 120 fail as due, 310 fail at the guard digit, 747 past 256 bits |  |
+| quotient / truncated | as the server divides the two | **318 144 wrong of 323 357** | **510 387 wrong of 515 633** | **318 144 wrong of 323 357** | error 153: Decimal(9, 2), Decimal(9, 2), 0 and 0 gave error 153 where NULL is due (embedded 26.11.1.1, defaults / Memory); error 407: Decimal(9, 2), Decimal(9, 2), 9999999.99 and 0 gave error 407 where NULL is due (embedded 26.11.1.1, defaults / Memory); error 69: Decimal(9, 2), Decimal(18, 4), 0 and 0 gave error 69 where NULL is due (26.8.49.6, defaults / Memory); another value; a value where the query is due to fail |
+| quotient / truncated | divideDecimal as it stands | **317 075 wrong of 323 357** | **509 429 wrong of 515 633** | **317 075 wrong of 323 357** | error 153: Decimal(9, 2), Decimal(9, 2), 0 and 0 gave error 153 where NULL is due (embedded 26.11.1.1, defaults / Memory); a value where the query is due to fail; another value |
+| whole division floordiv | **proposed** the server's quotient, one less where the remainder has not the divisor's sign | 25 600 right | 40 960 right | 25 600 right |  |
+| whole division floordiv | intDivOrNull | **1 700 wrong of 25 600** | **2 720 wrong of 40 960** | **1 700 wrong of 25 600** | another value: Int8, Int8, 1 and -8 gave 0 where -1 is due (embedded 26.11.1.1, defaults / Memory) |
+| whole division floordiv | intDiv | **25 242 wrong of 25 600** | **40 602 wrong of 40 960** | **25 242 wrong of 25 600** | error 153: Int8, Int8, 0 and 0 gave error 153 where NULL is due (embedded 26.11.1.1, defaults / Memory); another value: Int8, Int8, 1 and -8 gave 0 where -1 is due (embedded 26.11.1.1, defaults / Memory) |
+| whole division mod | **proposed** the server's quotient, one less where the remainder has not the divisor's sign | 25 600 right | 40 960 right | 25 600 right |  |
+| whole division mod | moduloOrNull | **1 700 wrong of 25 600** | **2 720 wrong of 40 960** | **1 700 wrong of 25 600** | another value: Int8, Int8, 1 and -8 gave 1 where -7 is due (embedded 26.11.1.1, defaults / Memory) |
+| whole division mod | modulo | **25 242 wrong of 25 600** | **40 602 wrong of 40 960** | **25 242 wrong of 25 600** | error 153: Int8, Int8, 0 and 0 gave error 153 where NULL is due (embedded 26.11.1.1, defaults / Memory); another value: Int8, Int8, 1 and -8 gave 1 where -7 is due (embedded 26.11.1.1, defaults / Memory) |
+| whole division mod | positiveModulo | **25 212 wrong of 25 600** | **40 572 wrong of 40 960** | **25 212 wrong of 25 600** | error 153: Int8, Int8, 0 and 0 gave error 153 where NULL is due (embedded 26.11.1.1, defaults / Memory); another value: Int8, Int8, 1 and -8 gave 1 where -7 is due (embedded 26.11.1.1, defaults / Memory) |
+| comparison = | **proposed** a decimal beside an integer by its whole parts | 279 040 right, 128 past 256 bits | 446 464 right, 128 past 256 bits | 279 040 right, 128 past 256 bits |  |
+| comparison = | **proposed** two decimals in 76 digits where their scales differ | 94 500 right, 115 past 256 bits | 151 200 right, 115 past 256 bits | 94 500 right, 115 past 256 bits |  |
+| comparison = | as the server compares the two | **83 736 wrong of 373 783** | **175 002 wrong of 597 907** | **83 736 wrong of 373 783** | another value: Decimal(18, 4), Decimal(18, 18), -922337203685477.5808 and 0 gave 1 where 0 is due (embedded 26.11.1.1, decimal_check_overflow=0 / Memory); error 407: Decimal(9, 2), Int64, 0 and 9223372036854775807 gave error 407 where 0 is due (embedded 26.11.1.1, defaults / Memory) |
+| comparison != | **proposed** a decimal beside an integer by its whole parts | 279 040 right, 128 past 256 bits | 446 464 right, 128 past 256 bits | 279 040 right, 128 past 256 bits |  |
+| comparison != | **proposed** two decimals in 76 digits where their scales differ | 94 500 right, 115 past 256 bits | 151 200 right, 115 past 256 bits | 94 500 right, 115 past 256 bits |  |
+| comparison != | as the server compares the two | **83 736 wrong of 373 783** | **175 002 wrong of 597 907** | **83 736 wrong of 373 783** | another value: Decimal(18, 4), Decimal(18, 18), -922337203685477.5808 and 0 gave 0 where 1 is due (embedded 26.11.1.1, decimal_check_overflow=0 / Memory); error 407: Decimal(9, 2), Int64, 0 and 9223372036854775807 gave error 407 where 1 is due (embedded 26.11.1.1, defaults / Memory) |
+| comparison < | **proposed** a decimal beside an integer by its whole parts | 279 040 right, 128 past 256 bits | 446 464 right, 128 past 256 bits | 279 040 right, 128 past 256 bits |  |
+| comparison < | **proposed** two decimals in 76 digits where their scales differ | 94 500 right, 115 past 256 bits | 151 200 right, 115 past 256 bits | 94 500 right, 115 past 256 bits |  |
+| comparison < | as the server compares the two | **87 696 wrong of 373 783** | **192 181 wrong of 597 907** | **87 696 wrong of 373 783** | another value: Decimal(9, 2), Decimal(38, 38), -2.5 and 0 gave 0 where 1 is due (26.8.49.6, defaults / Memory); error 407 |
+| comparison <= | **proposed** a decimal beside an integer by its whole parts | 279 040 right, 128 past 256 bits | 446 464 right, 128 past 256 bits | 279 040 right, 128 past 256 bits |  |
+| comparison <= | **proposed** two decimals in 76 digits where their scales differ | 94 500 right, 115 past 256 bits | 151 200 right, 115 past 256 bits | 94 500 right, 115 past 256 bits |  |
+| comparison <= | as the server compares the two | **87 696 wrong of 373 783** | **191 989 wrong of 597 907** | **87 696 wrong of 373 783** | another value: Decimal(9, 2), Decimal(38, 38), -2.5 and 0 gave 0 where 1 is due (26.8.49.6, defaults / Memory); error 407 |
+| comparison > | **proposed** a decimal beside an integer by its whole parts | 279 040 right, 128 past 256 bits | 446 464 right, 128 past 256 bits | 279 040 right, 128 past 256 bits |  |
+| comparison > | **proposed** two decimals in 76 digits where their scales differ | 94 500 right, 115 past 256 bits | 151 200 right, 115 past 256 bits | 94 500 right, 115 past 256 bits |  |
+| comparison > | as the server compares the two | **87 696 wrong of 373 783** | **191 989 wrong of 597 907** | **87 696 wrong of 373 783** | another value: Decimal(9, 2), Decimal(38, 38), -2.5 and 0 gave 1 where 0 is due (26.8.49.6, defaults / Memory); error 407 |
+| comparison >= | **proposed** a decimal beside an integer by its whole parts | 279 040 right, 128 past 256 bits | 446 464 right, 128 past 256 bits | 279 040 right, 128 past 256 bits |  |
+| comparison >= | **proposed** two decimals in 76 digits where their scales differ | 94 500 right, 115 past 256 bits | 151 200 right, 115 past 256 bits | 94 500 right, 115 past 256 bits |  |
+| comparison >= | as the server compares the two | **87 696 wrong of 373 783** | **192 181 wrong of 597 907** | **87 696 wrong of 373 783** | another value: Decimal(9, 2), Decimal(38, 38), -2.5 and 0 gave 1 where 0 is due (26.8.49.6, defaults / Memory); error 407 |
+| reductions mean | **proposed** the exact sum over the count, as a quotient | 320 right | 512 right | 320 right |  |
+| reductions mean | avg, as the server takes it | **200 wrong of 320** | **320 wrong of 512** | **200 wrong of 320** | not what is due: Decimal(18, 4), Int32, ordinary prices gave 1.3334333333333335 where 1.3334 is due (embedded 26.11.1.1, defaults / Memory / no key) |
+| reductions wavg | **proposed** the exact sum of the products over the exact sum of the weights, as a quotient | 320 right | 512 right | 320 right |  |
+| reductions wavg | avgWeighted, as the server takes it | **320 wrong of 320** | **512 wrong of 512** | **320 wrong of 320** | not what is due: Decimal(18, 4), Int32, no rows gave error 43 where NULL is due (embedded 26.11.1.1, defaults / Memory / no key) |
 
 ## Files
 
@@ -111,7 +192,7 @@ Each row is one form, summed over its profiles and its tables. A row counted "pa
 | :-- | :-- |
 | `forms.ts` | The proposed forms, as text over two operands, and the exact oracle |
 | `run.ts` | Every form and the server's own operators over every pair of values; `results/<engine>.json` |
-| `read.ts` | The table above, from those results |
+| `read.ts` | The tables of this page, from the results |
 | `under.ts` | A NULL over the largest values; `results/under-<engine>.json` |
 | `removed.ts` | A row the plan removes; `results/removed-<engine>.json` |
 | `mirror.ts` | The forms against the printer's text |
