@@ -103,9 +103,11 @@ export const allowances = { boolAsUInt8: true };
  * The results of var, std, cov and corr, which a server computes by its own algorithm in Float64 and the reference exactly and
  * rounded once (decision 0041). One the algorithm gives exactly (0 where a side does not vary) is compared exactly; any other is
  * compared within this tolerance of the size of its deviations: the value itself for var and std, √(var x · var y) for cov, 1 for
- * corr. The bound is set a margin above the largest difference measured over the long run (`statistics`).
+ * corr. The bound is set a margin above the largest difference measured over the long run (`statistics`): over 20 000 cases
+ * on the embedded engine, 576 statistics, 427 of them compared exactly, and the largest difference of the rest 3.3e-16 of
+ * their size, about one and a half units in the last place. The bound is thirty times that.
  */
-export const STATISTIC_TOLERANCE = 1e-12;
+export const STATISTIC_TOLERANCE = 1e-14;
 /** The largest difference seen between a server's statistic and the reference's, relative to its size, over this process. */
 export const statistics = { compared: 0, exact: 0, largest: 0 };
 

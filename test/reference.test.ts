@@ -19,7 +19,7 @@ import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reductionSample, reference, refusals, sample, stands, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, accepts, allowances, compare, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -327,6 +327,8 @@ test("S2, S3, S4, S5, S11, S12, S14, S15, S19, S21, S24, S25, S26 [property]: on
   // What a known limit of this server let through (spec §17), counted: none on the embedded engine or under the defaults.
   for (const issue of lab.limited.keys()) assert.ok(LIMITS.some((limit) => limit.issue === issue), issue);
   if (!lab.oldAnalyzerOff) assert.equal(lab.limited.size, 0);
+  // The statistical kernels, held to their tolerance (decision 0041): what was compared, and the largest difference seen.
+  console.log(`statistics compared: ${statistics.compared}, ${statistics.exact} of them exactly; largest difference ${statistics.largest} of their size, against a tolerance of ${STATISTIC_TOLERANCE}`);
   console.log(`known limits let through: ${JSON.stringify(Object.fromEntries(lab.limited))} over ${CASES} cases, ${lab.oldAnalyzerOff ? "on a server with the old analyzer, run with it off" : "where no limit applies"}`);
 });
 

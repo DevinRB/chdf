@@ -1,0 +1,154 @@
+# 0041: Reductions of scope `none`: what each kernel and `.distinct()` mean, the SQL that gives it on every reference server, and `reductions.json` established by a run
+
+2026-11-28 · provisional · issue #31 · the scope and rulings 1 to 10 below are the coordinator's, for the owner to confirm or change
+
+**Context.** Issue #31 (A9): every reduction means the same thing whatever the server's settings say. Before this record `count`, `sum`, `mean`, `min`, `max`, `nunique`, `quantile` and `.where` had lowerings (decision 0006), and everything else refused by name: `std`, `var`, `cov`, `corr`, `wavg`, `first`, `last`, `ewm`, `.distinct()`, and every option but quantile's `p`. `spec/data/reductions.json` had no established cell: 300 were unknown. Experiment E19 measured, for each kernel and combinator set of scope `none`, which SQL gives what spec §5.3 and S3, S4, S5, S11 and S12 say. It ran on the embedded engine, on 26.8.49.6 under both analyzers, and on 26.11.4.11, under both values of `aggregate_functions_null_for_empty`, as the server stands and with every expression and aggregate compiled at first sight.
+
+**Decision.**
+
+1. *Scope (the coordinator's ruling).*
+   - Scope `none` only, the reduction inside `agg`. The window scopes (`roll.time`, `roll.rows`, `cum`, `over`) have no lowering until M2, and stay refused by name. Their 240 cells stay unknown: a cell is established by running the SQL chdf writes for it, and chdf writes none.
+   - `first`, `last` and `ewm` stay refused by name. S1 gives them `E-ORDER` unless the order is total, and the check that says whether it is belongs to A7.
+   - A decimal `mean`, `wavg` and exact quantile stay refused (S13 is A10; O-5 is open).
+   - No expected value under `fixtures/` changes. The pins are in `test/engine.test.ts`, with rows worked out by hand.
+
+2. *What a kernel is where a rule does not say (rulings 2, 3 and 4).* A reduction is NULL where it has too few values to be defined (S4: none; S12: fewer than ddof + 1). Otherwise it is what its formula gives in IEEE arithmetic.
+   - `var`, `std` and `cov` with ddof 0 of one value or one pair are 0. With ddof 1 they are NULL, and `corr` below two pairs is NULL. S12 says so. The comment on `std` in `src/expr.ts` follows.
+   - `corr` where a side does not vary is NaN, which is what 0/0 is.
+   - `wavg(w)` is Σ(x·w) / Σw as a true division (S14), over the rows where both are present. An empty joint sample is NULL. Weights that sum to zero give NaN where the numerator is zero, and ±inf by its sign otherwise: what the formula gives when written by hand (§10's fixture writes `sum(price * qty) / sum(qty)`). There is no zero-weight guard. This overrules the recommendation of E19's first answer, so that `corr` with no variance and `wavg` with no weight are one case.
+   - An infinity among the values makes every variance NaN: a deviation from an infinite mean is inf − inf.
+
+3. *`.distinct()` (ruling 5).* It is the reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (every NaN one value, −0 the value 0), after `.where`.
+   - It is `ok` for every kernel that takes an argument, `wavg` included (over distinct pairs). `min`, `max` and `nunique` keep their form.
+   - `count()`, which has no argument, refuses `.distinct()` with `E-COMBO`, at the node: the builder refuses it, and so does pass 1 for a plan that arrived as data.
+   - `sum({ minCount })` under it counts distinct values.
+   - The S5 key stands under `.distinct()` for every kernel, though `sumDistinct` is right without it: one rule.
+
+4. *The forms (E19).*
+   - **Notation.** `x` is the argument as the printer writes it, `if(c, x, NULL)` under `.where(c)`. `k(x)` is the S5 key of a float, and `x` for any other type. `W(x)` is `toInt256` or `toUInt256` of an integer, and `x` otherwise.
+   - **The joint count** is written over what can be NULL only:
+     - `countIf((x IS NOT NULL) AND (y IS NOT NULL))` when both can be;
+     - `count(x)` or `count(y)` when one can be;
+     - `count()` when neither can be.
+
+     A null test of what cannot be NULL folds (E18). Under `.distinct()` the joint count is `uniqExact(k(x), k(y))`, which skips a row with NULL in either argument.
+
+   | Kernel | Plain, and under `.where` | Under `.distinct()`, and both |
+   | :-- | :-- | :-- |
+   | `count(x)` | `count(x)` | `uniqExact(k(x))` (with `nunique`'s `uniqExactIf` where it applies, decision 0040) |
+   | `sum` | `ifNull(sum(x), 0)` | `ifNull(sumDistinct(k(x)), 0)` |
+   | `sum({ minCount: k })`, and `sumOrNull()`, which is k = 1 | `if(count(x) >= {k:UInt64}, ifNull(sum(x), 0), NULL)` | `if(uniqExact(k(x)) >= {k:UInt64}, ifNull(sumDistinct(k(x)), 0), NULL)` |
+   | `mean` | `avgOrNull(x)`, integers widened as before | `avgDistinctOrNull(k(x))`, widened the same way |
+   | `min`, `max`, `nunique` | as before | the same |
+   | `quantile` | as before | `quantileExactInclusiveDistinctOrNull({p:Float64})(k(x))` |
+   | `var`, `std`, ddof 1 | `if(count(x) >= 2, varSampStable(x), NULL)`, and `stddevSampStable` | `if(uniqExact(k(x)) >= 2, varSampStableDistinct(k(x)), NULL)`, and the like |
+   | `var`, `std`, ddof 0 | `if(count(x) >= 1, varPopStable(x) + any(toFloat64(x) * 0), NULL)`, and `stddevPopStable` | the same over `k(x)`, with `uniqExact(k(x))` and the `Distinct` kernel |
+   | `cov`, ddof 1 | `if(joint >= 2, covarSampStable(x, y), NULL)` | over distinct pairs, `covarSampStableDistinct` |
+   | `cov`, ddof 0 | `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | over distinct pairs |
+   | `corr` | `if(joint >= 2, corrStable(x, y), NULL)` | over distinct pairs, `corrStableDistinct` |
+   | `wavg(w)` | `avgWeightedOrNull(W(x), W(w))` | `avgWeightedDistinctOrNull(W(k(x)), W(k(w)))` |
+
+   - *The term under ddof 0.* 26.8 gives the population variance, standard deviation and covariance of one NaN, or one infinity, as 0, where S3 and IEEE arithmetic give NaN. 26.11 and the embedded engine give NaN. Adding the value times 0, which is 0 for a finite value and NaN otherwise, makes one value (x − x)² on every server. From two values on, the server's variance is already NaN wherever a value is not finite, so the term changes nothing there. It is one term inside the same guard, so the guard's count is written once.
+   - *`avgWeighted` of integers* multiplies in their own width. Two rows of 2^63 − 1 weighted by themselves give −1. Over 256 bits a product of two 64-bit values and a sum of many of them hold, and the answer is right past 2^53 too.
+   - *`OrNull` gives NULL for an empty joint sample* under both values of `aggregate_functions_null_for_empty`, on every engine, so `wavg` needs no `joint >= 1` (ruling 4).
+   - *`-Distinct` and `-OrNull` in either order* (`avgDistinctOrNull` and `avgOrNullDistinct`, `sumDistinctOrNull` and `sumOrNullDistinct`) gave the same answer on every input, empty and not, on every engine.
+
+5. *`sumOrNull()` and `minCount` (ruling 6).* The builders write one node for both, `sum` with `minCount`, and the printer lowers it one way, the guarded form, for every k, 0 included. With k = 0 the guard is always true, so the value is plain `sum`, and the result keeps the `Nullable` type the contracts give `sum({ minCount })`. `k` is a parameter `{_chdf_pN:UInt64}` (L8). The thresholds 1 and 2 of the ddof guards, and the 0 of the single-value term, are the printer's own constants from a closed set, decided by the kernel and not by a user. They are written as they are, as `count() >= 2` would be in any SQL, and no user's value reaches them, so L8 holds: every value a user gives is a parameter.
+
+6. *Values taken as `Float64` (ruling 1: option (b) of issue #166).* The functions the spec names stay: `quantileExactInclusive` and the `Stable` variants. S11 now says what "exact" means: no sketch and no sampling. A reduction whose result is a `Float64` computes in `Float64`, from its values as `Float64`, except where a rule says it sums exactly (the mean of integers and `wavg` of integers, S14). S12 says the same of the variance. §17 gets the limit, with E19's four measured rows:
+   - the median of `Int64` at its ends is 0 where −0.5 is exact;
+   - the median of 2^53 + 1 and 2^53 + 3 is 2^53;
+   - their sample variance is 8;
+   - the sample variance of the `Decimal(38, 10)` values 10^27 + 0.1 and 10^27 + 0.3 is 0.
+
+   Whether integers should have an exact form waits in issue #166. A decimal under `var`, `std`, `cov` and `corr` is taken as `Float64` by the same rule. That is not S13's question, which governs a decimal result: these kernels return `Float64` by the contracts (`FloatOf`).
+
+7. *The cells (ruling 7).*
+   - `tools/reductions.ts` builds, for each cell of scope `none`, chains of the kernel over every option it lowers (a float, an integer, a column that can be NULL, grouped and not). It runs the SQL chdf writes on the engine the environment names, and holds the rows to the reference interpreter. Every chain agrees: the cell is `ok`. The builders or pass 1 refuse it with a code that is not `E-CAPABILITY`: the cell is `{ error }`. It does not compile: it stays unknown.
+   - Established on embedded 26.11.1.1, ClickHouse 26.8.49.6 and ClickHouse 26.11.4.11: the twelve kernels with a lowering under each of the four combinator sets, 48 cells, all `ok`. The other 252 stay unknown, each saying what it waits for:
+     - `first`, `last` and `ewm`: A7's check that an order is total within each group;
+     - a window scope: its lowering, in M2.
+
+     `needs` names a server capability, so these are not `needs`.
+   - Pass 1 compiles a reduction only where its cell is `ok`. It reads `spec/data/cells.json`, which `tools/data.ts` and the tool generate from `reductions.json` and the `xref` gate holds to it, as `fixes.json` is held to `errors.json`. So the core carries the 48 cells, about a kilobyte, and not the 21 kB of the matrix.
+   - `test/reductions.test.ts` derives the cells again on every engine it runs on, and the conformance matrix runs it on every server and profile. It also holds pass 1 and the file to each other both ways.
+
+8. *The comparison of statistics (ruling 1).* A server computes `var`, `std`, `cov` and `corr` by its own algorithm in `Float64`. The reference computes them exactly, from the same values as doubles, and rounds once.
+   - The algorithms are not exact where the result is a double. 1914.25 came back as 1914.2500000000002, and 2500.5 as 2500.4999999999995, so "exact wherever the result is representable" does not hold.
+   - What they give exactly is 0 where a side does not vary, where every deviation is 0. Those are compared exactly, and so are NULL, NaN and the infinities.
+   - Every other statistic is compared within `STATISTIC_TOLERANCE` of the size of its deviations: its own value for `var` and `std`, √(var x · var y) for `cov`, 1 for `corr`. A covariance that cancels to nearly 0 is held to that size and not to its own.
+   - The bound is set a margin above the largest difference measured over the long run (Evidence). `compare` in `test/differential.ts` documents it.
+
+9. *Matrix profile (ruling 10).* E19's compiled-at-first-sight runs set `min_count_to_compile_expression = 0` and `min_count_to_compile_aggregate_expression = 0`. A profile of two settings goes through `PROFILES`, the workflow, the cell file names and `CHDF_ENGINE_PROFILE` cleanly. But `test/support.json` holds cells that run 46090468651 recorded under `min_count_to_compile_expression=0`, and a test holds every recorded profile to be one the matrix has. So `min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0` is added as a second profile, and the recorded one keeps its name.
+
+10. *Result types (ruling 8)*, as measured and as pass 1 says them:
+    - `count` and `nunique`: `UInt64`.
+    - `var`, `std`, `cov`, `corr`, `wavg` and `mean`: `Nullable(Float64)`, whatever the input.
+    - `sum({ minCount })`: `Nullable` of `sum`'s type.
+    - `min` and `max`: `Nullable` of the input's.
+
+    A `Float32` sum is `Float64`, and so is pass 1's (`sumType`). `spec/data/types.json` has no table for the new kernels: its operator lists name them, and the contracts' `FloatOf` and `SumOf` give their types. The engine fixture reads the types from the answer itself and holds them to pass 1's.
+
+11. *What a new kernel touches in the staging (decision 0039).*
+    - `uses` counts each argument's writes as the lowering makes them (`writes` in `src/sql.ts`):
+      - `sum` once, and twice with `minCount`;
+      - `var`, `std` and `cov` twice with ddof 1 and three times with ddof 0;
+      - `corr` twice;
+      - `wavg` once;
+      - each doubled under `.distinct()` for the S5 key.
+
+      So a column past the bound is read from the stage before where that is more than once. The condition of a `.where` is counted the same.
+    - A new measure is a measure as written. With no key, a projection that keeps it joins its stage, and one that keeps only an expression over it opens one (point 6 of 0039). In `HAVING` and as a sort key it is written again as its expression.
+    - The naming rule reads the arguments, so nothing changes there. The L13 nesting test lists reductions among what cannot take its own result.
+
+12. *The reference interpreter and the generator.*
+    - The interpreter reads the new kernels, options and `.distinct()` as above. The statistics are taken exactly from values as `Float64`, and `wavg` of integers from exact sums. It already took a quantile's values as `Float64` before interpolating. That is what the server does, and now what the rule says, so 20 000 generated cases agreed.
+    - The generator draws the new kernels in place of a kernel it drew, from a stream of their own, and a side stream adds copies of rows with the other zero. The coverage test holds each at a floor.
+    - The mutant search asks each seed three ways:
+      - as the generator drew it before this record, where every earlier mutant is found;
+      - as it draws now;
+      - as one reduction of its table by what this record lowered (`reductionCase`).
+
+**Evidence.**
+
+- Experiment E19, every proposed form, every input, on all three engines and under every profile:
+  - **Embedded 26.11.1.1:** 5 profiles, 28 520 statements.
+  - **26.8.49.6:** 10 profiles, 57 040 statements.
+  - **26.11.4.11:** 5 profiles, 28 520 statements.
+
+  No profile changes an answer. The only failures of a proposed form are the four rows ruling 1 accepts.
+- `test/engine.test.ts`, each under both analyzers, both values of `aggregate_functions_null_for_empty`, and with everything compiled at first sight:
+  - "S12, S3, S4, S21 [fixture]: …", over five groups worked out by hand and an empty table, with the result types read from the answer;
+  - "S21 [fixture]: the sample of cov, corr and wavg …";
+  - "S5 [fixture]: a reduction under distinct …", with −0 and 0, and two NaNs of other bits;
+  - "S14 [fixture]: wavg of integers …", at the ends of `Int64` and `UInt64`;
+  - "§10 staging [fixture]: a measure decision 0041 lowered stands in HAVING …".
+
+  Each passes on the embedded engine, 26.8.49.6 and 26.11.4.11.
+- Each fixture fails without the part of the lowering it is for, shown in a scratch copy of the tree on the embedded engine and on 26.8.49.6:
+  - without the ddof guard, the S12 fixture and the staging fixture;
+  - without the single-value term, the S12 fixture, on 26.8 only, as point 4 says;
+  - without the joint count, the S12 fixture;
+  - without the S5 key, the S5 fixture;
+  - without the 256-bit widening, the S14 fixture and the S12 fixture;
+  - with `minCount` strict, the S12 and S5 fixtures.
+- `test/sql.test.ts`, "golden: a reduction decision 0041 lowered writes its argument as often as its form does …": the stage counts for writes of one to four, and the joint count over what can be NULL only.
+- `test/reductions.test.ts` on every engine; `test/load.test.ts`'s L13 nesting test unchanged.
+- Mutants, each found within its bound:
+  - `statistic-guard-dropped`, `ddof-exchanged` and `min-count-strict`;
+  - `distinct-key-dropped` (three rows at least: both zeros and a value besides) and `pair-key-dropped`;
+  - `wavg-narrow`;
+  - `joint-per-leaf`, stated in `FOUND_LATER` at case 869;
+  - `single-value-term-dropped`, which is harmless from 26.11 and is held there to not being found.
+
+  `mean-null-guard` now covers `avgDistinctOrNull` too.
+- The long run's statistics, 20 000 generated cases on the embedded engine: 576 statistics compared, 427 of them exactly. The largest difference of the rest was 3.3 × 10⁻¹⁶ of their size, about one and a half units in the last place. `STATISTIC_TOLERANCE` is 10⁻¹⁴, thirty times that. Every mutant is still found within its bound under it.
+
+**Consequences.**
+
+- 48 cells of `reductions.json` are established and 252 wait. A cell moves only by a run of `tools/reductions.ts --write` on the reference servers.
+- The single-value term can go the day 26.8 is no longer a reference server.
+- Provisional, for the owner: everything marked as a ruling above. In particular:
+  - the IEEE principle, and so NaN for `corr` with no variance and the infinities of `wavg` with no weight;
+  - the meaning of `.distinct()` for `cov`, `corr` and `wavg`;
+  - option (b) of issue #166.
