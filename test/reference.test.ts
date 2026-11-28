@@ -118,10 +118,9 @@ const NOT_COMPILED: readonly string[] = [
   "ago", "when", "law.unique", "law.notNull", "law.causal",
   // Operators: numerics (A10) and the rest of pass 1 (A6).
   "CoreOps.fillNull", "CoreOps.cast", "CoreOps.as", "NumericOps.floordiv", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
-  // Reductions, combinators and scopes (A9), and what needs an order (M2).
-  "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift",
-  "NumericKernels.sumOrNull", "NumericKernels.std", "NumericKernels.var", "NumericKernels.cov", "NumericKernels.corr", "NumericKernels.wavg", "NumericKernels.ewm", "NumericKernels.diff",
-  "AggOps.distinct", "AggOps.cum", "AggOps.over",
+  // What needs a total order within the group (A7) or a window (M2): the scopes of decision 0041 that wait.
+  "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift", "NumericKernels.ewm", "NumericKernels.diff",
+  "AggOps.cum", "AggOps.over",
   // What issue #114 ruled (decisions/0037): numerics (A10), windows and relative times (M2), and the built-ins, whose
   // printer table is A8's. `cached` writes a grid that only a relative time reads, and its use resamples.
   "Frame.last", "Frame.cached", "NumericOps.mod", "NumericKernels.pctChange", "AggOps.roll",

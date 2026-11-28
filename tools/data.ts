@@ -181,6 +181,19 @@ export interface Cell {
   readonly kernel: string;
   readonly combinators: readonly string[];
   readonly scope: string;
+  /** Of a cell that is not established: what it waits for (decision 0041). */
+  readonly waits?: string;
+}
+
+/**
+ * What a cell that is not established waits for (decision 0041). A cell is established by running the SQL chdf writes for it
+ * (tools/reductions.ts), so one with no lowering waits for the lowering: first, last and ewm for the check that an order is total
+ * within each group (S1, L7), which belongs to A7; a window scope for its lowering, in M2.
+ */
+export function waitsFor(cell: Pick<Cell, "kernel" | "scope">): string {
+  if (cell.scope !== "none") return `the window lowering of scope ${cell.scope} (M2)`;
+  if (/^(first|last|ewm)$/.test(cell.kernel)) return "A7: the check that an order is total within each group (S1, L7)";
+  return "tools/reductions.ts: a run on the reference servers";
 }
 
 export interface ReductionsFile {
@@ -229,8 +242,20 @@ export function reductionsProblems(spec: string, contracts: string, file: Reduct
     else if (count > 1) problems.push(`reductions.json: ${key} appears ${count} times`);
   }
   if (file.cells.length && !file.servers.length) problems.push("reductions.json: a cell is established and no server is named (spec §5.3)");
+  for (const cell of file.unknown) if (cell.waits !== waitsFor(cell)) problems.push(`reductions.json: ${id(cell)} does not say what it waits for, which is ${waitsFor(cell)}`);
   for (const cell of file.cells) if (cell.result === undefined || cell.result === "unknown") problems.push(`reductions.json: ${id(cell)} is among the established cells with no result`);
   return problems;
+}
+
+/**
+ * cells.json: the established cells of scope `none`, which pass 1 reads (src/bind.ts), keyed `kernel [combinators]`. The core
+ * imports this and not reductions.json, whose unknown cells it does not need. Generated from reductions.json, as fixes.json is from
+ * errors.json.
+ */
+export type CellsFile = Readonly<Record<string, unknown>>;
+export const cellsTable = (file: ReductionsFile): CellsFile => Object.fromEntries(file.cells.filter((cell) => cell.scope === "none").map((cell) => [`${cell.kernel} [${cell.combinators.join(", ")}]`, cell.result]));
+export function cellsProblems(file: unknown, generated: CellsFile): string[] {
+  return same(file, generated) ? [] : ["cells.json: it is not the established cells of scope none in reductions.json. It is generated: node tools/data.ts --write"];
 }
 
 // ---- types.json (§6.1) ------------------------------------------------------
@@ -555,6 +580,7 @@ export function dataProblems(): string[] {
     ...functionsProblems(file("functions.json"), functionsTable(contracts, types)),
     ...rulesProblems(file("rules.json"), rulesTable(read("LAWS.md"))),
     ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
+    ...cellsProblems(file("cells.json"), cellsTable(file("reductions.json") as ReductionsFile)),
   ];
 }
 
@@ -569,8 +595,9 @@ if (import.meta.main) {
     }
     const id = (cell: Cell): string => JSON.stringify([cell.kernel, cell.combinators, cell.scope]);
     const established = new Set(was.cells.map(id));
-    const reductions = { source: "spec/contracts.ts (Kernel, ReductionCell), by tools/data.ts", version: "0", servers: was.servers, cells: was.cells, unknown: reductionCells(contracts).filter((cell) => !established.has(id(cell))) };
+    const reductions = { source: "spec/contracts.ts (Kernel, ReductionCell), by tools/data.ts", version: "0", servers: was.servers, cells: was.cells, unknown: reductionCells(contracts).filter((cell) => !established.has(id(cell))).map((cell) => ({ ...cell, waits: waitsFor(cell) })) };
     writeFileSync(new URL("spec/data/reductions.json", root), `${render(reductions)}\n`);
+    writeFileSync(new URL("spec/data/cells.json", root), `${JSON.stringify(cellsTable(reductions), null, 2)}\n`);
     // Before the library is loaded: it imports this file.
     writeFileSync(new URL("spec/data/fixes.json", root), `${JSON.stringify(fixesTable(JSON.parse(read("spec/data/errors.json")) as ErrorsFile), null, 2)}\n`);
     // The walk needs the library and an engine, which the checks above must not: the gate reads this file alone.

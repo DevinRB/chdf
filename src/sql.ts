@@ -333,7 +333,7 @@ export function apart<T>(run: () => T): T {
 /**
  * How many times an expression names each column, `times` over. An `in` beside a float writes its argument once more for each
  * value that is not a literal, an `in` of a bound or empty list writes it once (its guard, `guarded`, does not write it again),
- * and `nunique` writes its argument three times, as the S5 key.
+ * and a reduction writes each argument, and its where, as often as `writes` says.
  */
 function uses(nodes: readonly Node[], times: number, into = new Map<string, number>()): Map<string, number> {
   const visit = (node: Node, n: number): void => {
@@ -347,13 +347,37 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
         for (const v of node.values) visit(v, n);
         break;
       }
-      // nunique writes its argument as the S5 key, three times.
-      case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) visit(part, node.kernel === "nunique" && part !== node.where ? n * 3 : n); break;
+      // A reduction writes each argument as many times as its lowering does (`writes`), and the condition of its where inside each.
+      case "agg": {
+        const times = writes(node);
+        for (const part of node.args) visit(part, n * times);
+        if (node.where) visit(node.where, n * times);
+        break;
+      }
       default: break;
     }
   };
   for (const node of nodes) visit(node, times);
   return into;
+}
+
+/**
+ * How many times a reduction's lowering writes each of its arguments (`#agg`), at most: what `uses` counts, so that a column past the
+ * bound is read from the stage before rather than written again that often (decision 0039, point 3). The S5 key writes a float twice,
+ * and is counted so whatever the type. nunique, and count under distinct, write the key at most twice and are counted three times,
+ * as before. Under distinct the guards count distinct keys.
+ */
+function writes(node: Extract<Node, { kind: "agg" }>): number {
+  const keyed = node.distinct ? 2 : 1;
+  switch (node.kernel) {
+    case "nunique": return 3;
+    case "count": return node.distinct ? 3 : 1;
+    case "min": case "max": return 1;
+    case "sum": return keyed * (node.options.minCount === undefined ? 1 : 2);
+    case "var": case "std": case "cov": return keyed * (node.options.ddof === 0 ? 3 : 2);
+    case "corr": return keyed * 2;
+    default: return keyed;
+  }
 }
 
 class Printer {
@@ -883,29 +907,82 @@ class Printer {
     const first = node.args[0];
     if (node.kernel === "count" && !first) return { sql: condition ? ["countIf(", condition, ")"] : "count()", rt: UINT64 };
     if (!first) return defect(node.kernel);
-    const input = this.expr(first, below(at, "args", 0), stage);
-    const arg: Frag = condition ? ["if(", condition, ", ", input.sql, ", NULL)"] : input.sql;
+    const inputs = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
+    // Each argument as the kernel takes it: over the rows the condition keeps, which can then be NULL (decision 0006).
+    const args: Frag[] = inputs.map((input) => (condition ? ["if(", condition, ", ", input.sql, ", NULL)"] : input.sql));
+    const canBeNull = inputs.map((input) => condition !== undefined || input.rt.nullable);
+    const input = inputs[0]!;
+    const arg = args[0]!;
+    // Under distinct, over the S5 key of each argument: every NaN one value and -0 the value 0 (decision 0041).
+    const distinct = node.distinct;
+    const keyed = args.map((part, i) => (distinct ? identity(part, inputs[i]!.rt) : part));
+    const fn = (name: string): string => (distinct ? `${name}Distinct` : name);
+    // How many values there are: the rows where the argument is not NULL, or its distinct values.
+    const counted = (): Frag => (distinct ? this.#distinctCount(node, stage, keyed[0]!, input.rt, condition) : ["count(", arg, ")"]);
+    // How many rows the sample of two arguments has: where neither is NULL, a null test written over what can be NULL only (E18);
+    // under distinct, the distinct pairs, which the server counts over the rows where neither is NULL.
+    const joint = (): Frag => {
+      if (distinct) return ["uniqExact(", keyed[0]!, ", ", keyed[1]!, ")"];
+      const tested = args.filter((_, i) => canBeNull[i]);
+      return tested.length === 2 ? ["countIf(((", tested[0]!, ") IS NOT NULL) AND ((", tested[1]!, ") IS NOT NULL))"] : tested.length === 1 ? ["count(", tested[0]!, ")"] : "count()";
+    };
+    // A single value under ddof 0 is (x - x)², which is NaN for NaN and the infinities: 26.8 gives 0 there, so the value times 0
+    // is added. From two values on the server's variance is NaN wherever a value is not finite, so the term changes nothing.
+    const single = (parts: readonly Frag[]): Frag => ["any(", ...parts.flatMap((part, i) => [i ? " + " : "", "toFloat64(", part, ") * 0"]), ")"];
     switch (node.kernel) {
-      case "count": return { sql: ["count(", arg, ")"], rt: UINT64 };
-      case "nunique": {
-        // An argument that can be NULL, written as an input column of its stage, is counted where it is not NULL: 26.8 rewrites
-        // uniqExact of a subquery's only GROUP BY key or DISTINCT column to a count of its rows (`optimize_uniq_to_count`), which
-        // counts the NULL group (experiment E17, decision 0040). Anything else is already an expression, or cannot be NULL.
-        const bare = !condition && input.rt.nullable && input.rt.kind !== "float" && first.kind === "col" && this.#col(stage, first.name).sql === undefined;
-        return { sql: bare ? ["uniqExactIf(", arg, ", (", arg, " IS NOT NULL))"] : ["uniqExact(", identity(arg, input.rt), ")"], rt: UINT64 };
+      case "count": return { sql: distinct ? this.#distinctCount(node, stage, keyed[0]!, input.rt, condition) : ["count(", arg, ")"], rt: UINT64 };
+      case "nunique": return { sql: this.#distinctCount(node, stage, identity(arg, input.rt), input.rt, condition), rt: UINT64 };
+      case "sum": {
+        const total: Frag = ["ifNull(", exactSum(keyed[0]!, input.rt, fn("sum")), ", 0)"];
+        if (node.options.minCount === undefined) return { sql: total, rt: sumType(input.rt) };
+        // sumOrNull() is sum({ minCount: 1 }): one node, one form, for every k (S4).
+        const name = `${RESERVED}p${this.#literals++}`;
+        this.params.push({ name, type: "UInt64", value: String(node.options.minCount) as Canonical });
+        return { sql: ["if(", counted(), ` >= ${slot(name, "UInt64")}, `, total, ", NULL)"], rt: nullable(sumType(input.rt)) };
       }
-      case "sum": return { sql: ["ifNull(", exactSum(arg, input.rt), ", 0)"], rt: sumType(input.rt) };
-      case "mean": return { sql: ["avgOrNull(", exactMean(arg, input.rt), ")"], rt: nullable(FLOAT) };
+      case "mean": return { sql: [`${fn("avg")}OrNull(`, exactMean(keyed[0]!, input.rt), ")"], rt: nullable(FLOAT) };
+      // The least and the greatest of the distinct values are those of the values.
       case "min": return { sql: ["minOrNull(", arg, ")"], rt: nullable(input.rt) };
       case "max": return { sql: ["maxOrNull(", arg, ")"], rt: nullable(input.rt) };
       case "quantile": {
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
-        return { sql: [`quantileExactInclusiveOrNull(${slot(name, "Float64")})(`, arg, ")"], rt: nullable(FLOAT) };
+        return { sql: [`${fn("quantileExactInclusive")}OrNull(${slot(name, "Float64")})(`, keyed[0]!, ")"], rt: nullable(FLOAT) };
       }
+      // NULL below ddof + 1 values (S12); the thresholds are the printer's own constants, written as they are (decision 0041).
+      case "var": case "std": {
+        const kernel = `${node.kernel === "var" ? "var" : "stddev"}${node.options.ddof === 0 ? "Pop" : "Samp"}Stable`;
+        return {
+          sql: node.options.ddof === 0
+            ? ["if(", counted(), " >= 1, ", fn(kernel), "(", keyed[0]!, ") + ", single([keyed[0]!]), ", NULL)"]
+            : ["if(", counted(), " >= 2, ", fn(kernel), "(", keyed[0]!, "), NULL)"],
+          rt: nullable(FLOAT),
+        };
+      }
+      case "cov": return {
+        sql: node.options.ddof === 0
+          ? ["if(", joint(), " >= 1, ", fn("covarPopStable"), "(", keyed[0]!, ", ", keyed[1]!, ") + ", single(keyed), ", NULL)"]
+          : ["if(", joint(), " >= 2, ", fn("covarSampStable"), "(", keyed[0]!, ", ", keyed[1]!, "), NULL)"],
+        rt: nullable(FLOAT),
+      };
+      case "corr": return { sql: ["if(", joint(), " >= 2, ", fn("corrStable"), "(", keyed[0]!, ", ", keyed[1]!, "), NULL)"], rt: nullable(FLOAT) };
+      // Σ(x·w) / Σw over the joint sample, as a true division (S14): integers multiplied and summed in 256 bits (decision 0041).
+      case "wavg": return { sql: [`${fn("avgWeighted")}OrNull(`, wide(keyed[0]!, inputs[0]!.rt), ", ", wide(keyed[1]!, inputs[1]!.rt), ")"], rt: nullable(FLOAT) };
       default:
         return defect(node.kernel);
     }
+  }
+
+  /**
+   * How many distinct values an argument has, over its S5 key. An argument that can be NULL, written as an input column of its
+   * stage, is counted where it is not NULL: 26.8 rewrites uniqExact of a subquery's only GROUP BY key or DISTINCT column to a count
+   * of its rows (`optimize_uniq_to_count`), which counts the NULL group (experiment E17, decision 0040). Anything else is already an
+   * expression, or cannot be NULL.
+   */
+  #distinctCount(node: Extract<Node, { kind: "agg" }>, stage: Stage, key: Frag, rt: RType, condition: Frag | undefined): Frag {
+    const first = node.args[0]!;
+    const bare = !condition && rt.nullable && rt.kind !== "float" && first.kind === "col" && this.#col(stage, first.name).sql === undefined;
+    return bare ? ["uniqExactIf(", key, ", (", key, " IS NOT NULL))"] : ["uniqExact(", key, ")"];
   }
 }
 
@@ -954,9 +1031,14 @@ function exactMean(sql: Frag, rt: RType): Frag {
  * with the server's overflow error (S13); the server's own sum of one would wrap. Of up to 18 digits the server sums
  * in 38, which no table fills. Of more than 38 there is nothing wider, and the sum can wrap (§17).
  */
-function exactSum(sql: Frag, rt: RType): Frag {
+function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
   const digits = rt.kind === "decimal" ? (rt.bits ?? 38) : 0;
-  return digits > 18 && digits <= 38 ? ["toDecimal128(sum(toDecimal256(", sql, `, ${rt.scale ?? 0})), ${rt.scale ?? 0})`] : ["sum(", sql, ")"];
+  return digits > 18 && digits <= 38 ? [`toDecimal128(${fn}(toDecimal256(`, sql, `, ${rt.scale ?? 0})), ${rt.scale ?? 0})`] : [`${fn}(`, sql, ")"];
+}
+
+/** Integers multiplied and summed: in 256 bits, which hold a product of two 64-bit values and many of them (decision 0041). */
+function wide(sql: Frag, rt: RType): Frag {
+  return rt.kind === "int" ? [`to${rt.signed === false ? "U" : ""}Int256(`, sql, ")"] : sql;
 }
 
 /** The presence flag of an optional parameter: named by it, a `UInt8` the caller sends as 0 or 1 (spec §10). */

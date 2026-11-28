@@ -1,0 +1,139 @@
+// reductions.json by a run (spec §5.3, decision 0041). For each cell of scope `none`, the SQL chdf writes for it, run on the
+// engine the environment names (dogfood/engine.ts) and held to the reference interpreter. A cell is `ok` where every chain
+// of it agrees; `{ error }` where the builders or pass 1 refuse it with a code that is not E-CAPABILITY; and it stays unknown,
+// saying what it waits for, where it does not compile yet. The window scopes have no lowering, so their cells stay unknown:
+// a cell is established by running the SQL chdf writes for it, and chdf writes none (decision 0041).
+//
+//   node tools/reductions.ts            the cells as derived on the engine, against spec/data/reductions.json
+//   node tools/reductions.ts --write    write them, with this engine added to `servers`
+//
+// test/reductions.test.ts derives them again on every commit, and the conformance matrix on every server and profile.
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { Engine } from "../dogfood/engine.ts";
+import { establish } from "../src/bind.ts";
+import { ChdfError, count, t, tableRef } from "../src/index.ts";
+import { canonicalize, type Plan } from "../src/plan.ts";
+import { wireParams } from "../src/wire.ts";
+import { cellSql, compare, tableData } from "../test/differential.ts";
+import { interpret, parseType } from "../test/reference.ts";
+import { cellsTable, reductionCells, render, waitsFor, type Cell, type ReductionsFile } from "./data.ts";
+
+export const DATABASE = "chdf_reductions";
+const COLUMNS = { g: t.String, k: t.UInt8, x: t.Nullable(t.Float64), y: t.Nullable(t.Float64), i: t.Int64, w: t.Nullable(t.Int32) };
+const TYPES: readonly (readonly [string, string])[] = [["g", "String"], ["k", "UInt8"], ["x", "Nullable(Float64)"], ["y", "Nullable(Float64)"], ["i", "Int64"], ["w", "Nullable(Int32)"]];
+/**
+ * Rows that meet every rule a cell is held to: a repeat, which distinct takes once; both zeros, which distinct takes as one; a NULL
+ * in one argument and not the other, which the joint sample skips; a NaN; a group with no value of x, and one with a single value;
+ * and rows the condition of `where` removes (k = 0), which would change every answer. Every float sum here is exact, so no answer
+ * depends on the order of addition.
+ */
+const ROWS: readonly (readonly (string | number | null)[])[] = [
+  ["a", 1, 1, 2, 3, 1],
+  ["a", 1, 1, 2, 3, 1],
+  ["a", 1, -0, 4, -5, 2],
+  ["a", 1, 0, null, 7, null],
+  ["a", 0, 1000, 1000, 1000, 9],
+  ["b", 1, NaN, 1, 2, 3],
+  ["b", 1, null, 5, 4, 2],
+  ["b", 0, null, null, 100, null],
+  ["c", 1, null, null, 9, null],
+  ["d", 1, 2.5, 3, 1, 4],
+];
+
+type Row = typeof COLUMNS extends infer C ? { readonly [K in keyof C]: any } : never;
+/** What each kernel is asked: every option it lowers, over a float, an integer and a column that can be NULL. */
+const MEASURES: Readonly<Record<string, (r: Row) => readonly any[]>> = {
+  count: (r) => [r.x.count(), r.w.count(), count()],
+  sum: (r) => [r.x.sum(), r.i.sum(), r.x.sum({ minCount: 2 }), r.x.sumOrNull(), r.w.sum({ minCount: 0 })],
+  mean: (r) => [r.x.mean(), r.i.mean()],
+  min: (r) => [r.x.min(), r.i.min()],
+  max: (r) => [r.x.max(), r.w.max()],
+  nunique: (r) => [r.x.nunique(), r.w.nunique()],
+  quantile: (r) => [r.x.quantile(0.25), r.i.median()],
+  var: (r) => [r.x.var(), r.x.var({ ddof: 0 }), r.i.var(), r.w.var({ ddof: 0 })],
+  std: (r) => [r.x.std(), r.x.std({ ddof: 0 }), r.i.std(), r.w.std({ ddof: 0 })],
+  cov: (r) => [r.x.cov(r.y), r.x.cov(r.y, { ddof: 0 }), r.i.cov(r.w), r.w.cov(r.x, { ddof: 0 })],
+  corr: (r) => [r.x.corr(r.y), r.i.corr(r.w)],
+  wavg: (r) => [r.x.wavg(r.y), r.i.wavg(r.w), r.x.wavg(r.w)],
+  first: (r) => [r.x.first()],
+  last: (r) => [r.x.last()],
+  ewm: (r) => [r.x.ewm({ halflife: { rows: 2 } })],
+};
+
+const label = (db: Engine): string => `${db.target.url ? "ClickHouse" : "embedded"} ${db.version()}`;
+
+export interface Derived {
+  readonly server: string;
+  readonly cells: ReductionsFile["cells"];
+  readonly unknown: ReductionsFile["unknown"];
+  /** Chains whose answer on the engine is not the reference's. A cell with one is not established. */
+  readonly problems: readonly string[];
+}
+
+/** The cells of scope `none`, derived on `db` under its profile. */
+export function derive(db: Engine = new Engine()): Derived {
+  db.create(DATABASE);
+  db.exec(`CREATE TABLE IF NOT EXISTS \`${DATABASE}\`.\`reductions\` (${TYPES.map(([name, type]) => `\`${name}\` ${type}`).join(", ")}) ENGINE = Memory`);
+  db.exec(`TRUNCATE TABLE \`${DATABASE}\`.\`reductions\``);
+  const data = tableData({ columns: TYPES, rows: ROWS.map((row) => row.map((v) => (typeof v === "number" ? v : v))) as never });
+  const types = TYPES.map(([, type]) => parseType(type));
+  db.exec(`INSERT INTO \`${DATABASE}\`.\`reductions\` VALUES ${data.rows.map((row) => `(${row.map((cell, i) => cellSql(cell, types[i]!)).join(", ")})`).join(", ")}`);
+  const tables = new Map([[`${DATABASE}.reductions`, data]]);
+  const table = tableRef(DATABASE, "reductions", COLUMNS);
+  const cells: { -readonly [K in keyof ReductionsFile["cells"][number]]: ReductionsFile["cells"][number][K] }[] = [];
+  const unknown: Cell[] = [];
+  const problems: string[] = [];
+  for (const cell of reductionCells(readFileSync(new URL("../spec/contracts.ts", import.meta.url), "utf8"))) {
+    if (cell.scope !== "none") {
+      unknown.push({ ...cell, waits: waitsFor(cell) });
+      continue;
+    }
+    const where = cell.combinators.includes("where");
+    const distinct = cell.combinators.includes("distinct");
+    const measures = (r: Row) => {
+      const made = MEASURES[cell.kernel]!(r)
+        // count() has no argument, and under distinct it is E-COMBO at the node: the cell is count(x)'s.
+        .filter((m) => !(distinct && m.node.kind === "agg" && m.node.args.length === 0))
+        .map((m) => (where ? m.where(r.k.eq(1)) : m))
+        .map((m) => (distinct ? m.distinct() : m));
+      return Object.fromEntries(made.map((m, i) => [`m${i}`, m]));
+    };
+    let result: ReductionsFile["cells"][number]["result"] = "ok";
+    try {
+      for (const frame of [table.agg(measures as never), table.groupBy("g").agg(measures as never)] as any[]) {
+        const compiled = establish(() => frame.sql());
+        const rows = db.query(compiled.sql, wireParams(compiled));
+        const answer = interpret(JSON.parse(canonicalize(frame.toIR())) as Plan, tables);
+        const open = [...answer.unspecified, ...answer.indeterminate];
+        const why = open.length ? `the reference leaves it open: ${open.join(", ")}` : compare(rows, answer);
+        if (why) problems.push(`${cell.kernel} [${cell.combinators.join(", ")}]: ${why}\n  ${compiled.sql}`);
+      }
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      if (error.code === "E-CAPABILITY") {
+        unknown.push({ ...cell, waits: waitsFor(cell) });
+        continue;
+      }
+      result = { error: error.code };
+    }
+    if (!problems.some((p) => p.startsWith(`${cell.kernel} [${cell.combinators.join(", ")}]`))) cells.push({ ...cell, result });
+  }
+  return { server: label(db), cells, unknown, problems };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const file = new URL("../spec/data/reductions.json", import.meta.url);
+  const derived = derive();
+  for (const problem of derived.problems) console.log(problem);
+  console.log(`${derived.server}: ${derived.cells.length} cells established, ${derived.unknown.length} unknown, ${derived.problems.length} problems`);
+  if (process.argv.includes("--write")) {
+    if (derived.problems.length) process.exit(1);
+    const was = JSON.parse(readFileSync(file, "utf8")) as ReductionsFile & { readonly source: string; readonly version: string };
+    const servers = [...new Set([...was.servers, derived.server])].sort();
+    const written = { source: was.source, version: was.version, servers, cells: derived.cells, unknown: derived.unknown };
+    writeFileSync(file, `${render(written)}\n`);
+    writeFileSync(new URL("../spec/data/cells.json", import.meta.url), `${JSON.stringify(cellsTable(written), null, 2)}\n`);
+    console.log(`spec/data/reductions.json: written, servers ${servers.join(", ")}`);
+  }
+}

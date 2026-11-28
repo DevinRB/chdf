@@ -48,7 +48,7 @@ function instantText(ticks: bigint, digits: number): string {
 }
 
 /** One cell as an expression of an INSERT. Nothing the generator drew is spliced: text travels as hex and floats as their bytes. */
-function cellSql(text: string | null, ty: Ty): string {
+export function cellSql(text: string | null, ty: Ty): string {
   if (text === null) return "NULL";
   switch (ty.kind) {
     case "float": {
@@ -99,12 +99,36 @@ export function serverText(v: Exclude<Value, null>, ty: Ty): string {
  */
 export const allowances = { boolAsUInt8: true };
 
-function sameCell(text: string | null, v: Value, ty: Ty, reduced = false): boolean {
+/**
+ * The results of var, std, cov and corr, which a server computes by its own algorithm in Float64 and the reference exactly and
+ * rounded once (decision 0041). One the algorithm gives exactly (0 where a side does not vary) is compared exactly; any other is
+ * compared within this tolerance of the size of its deviations: the value itself for var and std, √(var x · var y) for cov, 1 for
+ * corr. The bound is set a margin above the largest difference measured over the long run (`statistics`).
+ */
+export const STATISTIC_TOLERANCE = 1e-12;
+/** The largest difference seen between a server's statistic and the reference's, relative to its size, over this process. */
+export const statistics = { compared: 0, exact: 0, largest: 0 };
+
+function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats?: Answer["floats"], record = false): boolean {
   if (text === null || v === null) return text === null && v === null;
   if (ty.kind === "bool" && allowances.boolAsUInt8 && (text === "1" || text === "0")) return (text === "1") === v;
   if (ty.kind !== "float") return text === serverText(v, ty);
   const parsed = text === "nan" ? NaN : text === "inf" ? Infinity : text === "-inf" ? -Infinity : Number(text);
-  return sameFloat(ty.bits === 32 ? Math.fround(parsed) : parsed, v as number, reduced);
+  const got = ty.bits === 32 ? Math.fround(parsed) : parsed;
+  const want = v as number;
+  const size = floats?.rounded.get(want);
+  if (floats && Number.isFinite(want) && (size !== undefined || floats.exact.has(want))) {
+    if (record) statistics.compared++;
+    if (size === undefined) {
+      if (record) statistics.exact++;
+      return got === want && (reduced || Object.is(got, want));
+    }
+    if (!Number.isFinite(got)) return false;
+    const difference = got === want ? 0 : size === 0 ? Infinity : Math.abs(got - want) / size;
+    if (record) statistics.largest = Math.max(statistics.largest, difference);
+    return difference <= STATISTIC_TOLERANCE;
+  }
+  return sameFloat(got, want, reduced);
 }
 
 const printed = (row: readonly Value[], answer: Answer): string => answer.columns.map(({ type }, i) => (row[i] === null ? "NULL" : type.kind === "float" ? show(row[i]) : JSON.stringify(serverText(row[i]!, type)))).join(", ");
@@ -126,7 +150,8 @@ export function compare(server: readonly Row[], answer: Answer): string | undefi
     while (to < server.length && (answer.ranks === null || answer.ranks[to] === answer.ranks[from])) to++;
     const left = server.slice(from, to);
     for (const row of answer.rows.slice(from, to)) {
-      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced)));
+      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats)));
+      if (at >= 0) answer.columns.forEach((col, i) => sameCell(left[at]![col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, true));
       if (at < 0) return `the reference has the row (${printed(row, answer)})${answer.ranks ? ` at ${from === to - 1 ? `position ${from}` : `positions ${from} to ${to - 1}`}` : ""}, and the server does not${both()}`;
       left.splice(at, 1);
     }

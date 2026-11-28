@@ -41,8 +41,8 @@ export type X =
   | { readonly x: "is"; readonly on: X; readonly label: string }
   | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
 
-/** An argument: an expression, a plain value or list of values, or `param(name)` with no type. */
-export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean };
+/** An argument: an expression, a plain value or list of values, `param(name)` with no type, or an options object (`{ ddof: 0 }`). */
+export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, V>> };
 
 export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
 type NamedX = readonly [name: string, value: X];
@@ -175,6 +175,7 @@ function build(x: X, row: Row): any {
       const args = x.args.map((arg) => {
         if ("x" in arg) return build(arg, row);
         if ("v" in arg) return arg.v;
+        if ("o" in arg) return arg.o;
         reached.add(arg.optional ? "param.optional" : "param");
         return (arg.optional ? param.optional : param)(arg.p);
       });
@@ -454,11 +455,35 @@ class Drawing {
       const numbers = this.frame.cols.some((c) => numericKind(c.rt));
       const on = numbers && this.chance(0.25) ? this.number(1) : kernel === "count" || kernel === "nunique" ? this.col() : kernel === "min" || kernel === "max" ? this.col(ranked) : this.col((rt) => numericKind(rt) || rt.kind === "bool");
       x = kernel === "quantile" ? call(kernel, on, { v: this.pick([0, 0.25, 0.5, 0.95, 1]) }) : call(kernel, on);
+      x = this.reduction(x, kernel, on);
     }
     if (this.chance(0.3)) x = call("where", x, this.predicate(1));
+    // Under distinct (decision 0041), from the side stream: count() has no argument, and is not given it.
+    if (x.x === "call" && this.side() < 0.15) x = call("distinct", x);
     if (depth > 0 && this.chance(0.15)) x = call(this.pick(["add", "sub", "mul", "div"]), x, this.chance(0.6) ? this.measure(0) : { v: this.value(this.ex(x).rt) });
     this.ex(x);
     return x;
+  }
+
+  /**
+   * The kernels and options decision 0041 lowers, drawn from the side stream in place of a kernel the main stream drew, so that a
+   * seed still draws what it drew before up to here: a sum with minCount or sumOrNull; var and std with each ddof; cov with each
+   * ddof, corr and wavg, over a second column of numbers.
+   */
+  reduction(x: X, kernel: string, on: X): X {
+    const roll = this.side();
+    const pick = <T>(from: readonly T[]): T => from[Math.floor(this.side() * from.length)]!;
+    const rt = this.ex(on).rt;
+    // A mean is replaced less often than a median or a quantile, so that a mean over no rows is still met (the mutant mean-null-guard).
+    if (roll >= (kernel === "mean" ? 0.15 : 0.45) || !numericKind(rt) || rt.kind === "bool") return x;
+    if (kernel === "sum") return roll < 0.25 ? call("sum", on, { o: { minCount: pick([0, 1, 2, 3]) } }) : call("sumOrNull", on);
+    const others = this.frame.cols.filter((c) => c.rt.kind === "int" || c.rt.kind === "float");
+    const ddof = (): Arg => ({ o: { ddof: pick([0, 1]) } });
+    const choice = pick(["var", "std", "var", "std", "cov", "corr", "wavg"] as const);
+    if (choice === "var" || choice === "std") return call(choice, on, ddof());
+    if (!others.length || (choice === "wavg" && rt.kind === "decimal")) return x;
+    const other: X = { x: "col", name: pick(others).name };
+    return choice === "cov" ? call("cov", on, other, ddof()) : call(choice, on, other);
   }
 
   named(make: () => X, replace: boolean): NamedX[] {

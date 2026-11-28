@@ -268,7 +268,7 @@ const NEGATIVE: readonly Negative[] = [
   // E-CAPABILITY: what is built and has no lowering yet refuses by name, in pass 1, so no SQL is half written.
   { what: "a join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling join\(\)/, built: () => frame.join(trades, { on: "symbol", how: "semi" }), loaded: (frame.join(trades, { on: "symbol", how: "semi" }) as Frame).toIR().root },
   { what: "a conversion that is not a widening", code: "E-CAPABILITY", says: /Compiling a cast to String from UInt32/, built: () => frame.select((row: Row) => ({ x: row.qty.cast(t.String) })), loaded: project("select", [["x", { kind: "cast", arg: col("qty"), to: "String" }]]) },
-  { what: "a reduction with no lowering yet", code: "E-CAPABILITY", says: /Compiling std\(\)/, built: () => frame.agg((row: Row) => ({ s: row.price.std() })), loaded: aggregate([], [["s", reduce("std", [col("price")], null, { ddof: 1 })]]) },
+  { what: "a reduction with no lowering yet", code: "E-CAPABILITY", says: /Compiling first\(\)/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
 
   // E-IR: an invalid or unsupported plan, which only data can be.
   { what: "a node this version does not read", code: "E-IR", loaded: { kind: "rawQuery", sql: "SELECT 1" }, atLoad: true },

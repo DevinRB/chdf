@@ -195,9 +195,9 @@ test("O-19: the guide's size is what was measured, within a tenth, and the core 
   assert.equal(size.tokens, Math.round(size.chars / 4));
   // What the guide costs the core is no longer a difference to estimate. It is
   // nothing, by the bundler's own account of what each bundle carries: the core
-  // has the fixes and no other data, and the five files the guide renders
-  // travel with the guide.
-  assert.deepEqual(size.coreData, ["fixes.json"]);
+  // has the fixes and the established cells of reductions.json (decision 0041)
+  // and no other data, and the five files the guide renders travel with the guide.
+  assert.deepEqual(size.coreData, ["cells.json", "fixes.json"]);
   assert.deepEqual(size.entryData, ["errors.json", "functions.json", "rules.json", "types.json", "verbs.json"]);
   // The two entry points share no bytes, so both together cost about their sum.
   assert.ok(size.both > size.core && size.both <= size.core + size.entry);

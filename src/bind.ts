@@ -20,6 +20,7 @@ import type { Named, PlanNode } from "./plan.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
 import { ANY, nullable, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
+import cells from "../spec/data/cells.json" with { type: "json" };
 
 // ---- what is built and not compiled yet ------------------------------------------
 //
@@ -32,7 +33,44 @@ import { canonical, type Canonical } from "./value.ts";
 
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|col|param|lit|unary|bin|cast|in|agg)$/;
-const KERNELS = /^(count|sum|mean|min|max|nunique|quantile)$/;
+/** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
+const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg)$/;
+/** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
+const OPTIONS = /^(p|ddof|minCount)$/;
+/**
+ * The established cells of scope `none` (spec §5.3): `ok`, or an error with its code, from spec/data/cells.json, which is generated
+ * from reductions.json. A reduction whose cell is not established refuses by name, whatever the printer could write, until a run of
+ * tools/reductions.ts on the reference servers establishes it.
+ */
+const CELLS: ReadonlyMap<string, unknown> = new Map(Object.entries(cells));
+let establishing = false;
+/**
+ * `run` with every cell of a lowered kernel taken as `ok`: what tools/reductions.ts runs a cell under, to establish it. Not
+ * public surface.
+ */
+export function establish<T>(run: () => T): T {
+  const was = establishing;
+  establishing = true;
+  try {
+    return run();
+  } finally {
+    establishing = was;
+  }
+}
+
+/** Why a reduction does not compile, or nothing: its kernel has no lowering, its cell is not `ok`, or it carries an option with none. */
+function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean; options?: object }): string | undefined {
+  if (!KERNELS.test(node.kernel!)) return `${node.kernel}()`;
+  const combinators = [...(node.where ? ["where"] : []), ...(node.distinct ? ["distinct"] : [])];
+  const result = establishing ? "ok" : CELLS.get(`${node.kernel} [${combinators.join(", ")}]`);
+  if (result === undefined) return `${node.kernel}()${combinators.length ? ` with ${combinators.join(" and ")}` : ""}, whose cell of reductions.json is not established`;
+  if (result !== "ok") {
+    const code = (result as { error?: string }).error;
+    return code ? fail(code as "E-COMBO", `${node.kernel}() with ${combinators.join(" and ")} is not a combination that means something (spec §5.3, reductions.json).`) : `${node.kernel}()`;
+  }
+  const option = Object.keys(node.options!).find((name) => !OPTIONS.test(name));
+  return option && `${node.kernel}({ ${option} })`;
+}
 /** The verb or operator a user wrote, where the node does not carry its name. */
 const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago() and last", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod" };
 const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
@@ -44,7 +82,6 @@ function compiles(root: PlanNode): void {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean };
-    const option = node.kind === "agg" ? Object.keys(node.options!).find((name) => name !== "p") : undefined;
     const waits =
       node.kind === undefined || Array.isArray(value) ? undefined
       : !LOWERED.test(node.kind) ? written(node.kind === "builtin" ? node.name! : node.scope?.kind ?? node.kind)
@@ -52,9 +89,7 @@ function compiles(root: PlanNode): void {
       : node.bucket ? "resample()"
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
       : node.kind !== "agg" ? undefined
-      : !KERNELS.test(node.kernel!) ? `${node.kernel}()`
-      : node.distinct ? "distinct() on a reduction"
-      : option && `${node.kernel}({ ${option} })`;
+      : reduction(node as Parameters<typeof reduction>[0]);
     if (waits) notYet(`Compiling ${waits}`);
     // Pushed one by one: a list may be longer than a call takes arguments.
     for (const part of Object.values(value)) todo.push(part);
@@ -174,9 +209,18 @@ class Binder {
       case "agg": {
         // The condition first: it is written first.
         const where = node.where && this.ex(node.where, c, true);
-        const [arg] = node.args.map((part) => ex(part));
-        const made = !arg ? count() : node.kernel === "quantile" ? arg.quantile(Number(node.options.p)) : (arg as unknown as Call)[node.kernel]!();
-        return where ? made.where(where) : made;
+        const [arg, other] = node.args.map((part) => ex(part));
+        const { p, ddof, minCount } = node.options;
+        const made =
+          !arg ? count()
+          : node.kernel === "quantile" ? arg.quantile(Number(p))
+          : node.kernel === "sum" && minCount !== undefined ? arg.sum({ minCount })
+          : node.kernel === "std" || node.kernel === "var" ? arg[node.kernel]({ ddof })
+          : node.kernel === "cov" ? arg.cov(other, { ddof })
+          : node.kernel === "corr" || node.kernel === "wavg" ? arg[node.kernel](other)
+          : (arg as unknown as Call)[node.kernel]!();
+        const restricted = where ? made.where(where) : made;
+        return node.distinct ? restricted.distinct() : restricted;
       }
       default:
         return notYet(`Compiling ${node.kind}`);
