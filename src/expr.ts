@@ -797,9 +797,12 @@ export class Ex {
   var(options?: { ddof?: unknown }): Ex { return this.#stat("var", ddof(options)); }
   cov(other: unknown, options?: { ddof?: unknown }): Ex { return this.#stat("cov", ddof(options), other); }
   corr(other: unknown): Ex { return this.#stat("corr", {}, other); }
+  /** A decimal value or weight waits for S13: the server would take it as a `Float64`, which is not decimal arithmetic. */
   wavg(weight: unknown): Ex {
     if (this.rt.kind === "decimal") notYet("wavg of a Decimal (S13)");
-    return this.#stat("wavg", {}, weight);
+    const by = row(weight, "The second argument of wavg");
+    if (by.rt.kind === "decimal") notYet("wavg by a Decimal weight (S13)");
+    return this.#stat("wavg", {}, by);
   }
   ewm(options: { halflife?: unknown; orderBy?: unknown }): Ex {
     const half = options?.halflife as { rows?: unknown } | undefined;

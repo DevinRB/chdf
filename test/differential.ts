@@ -559,6 +559,20 @@ function unkeyedIn(sql: string, name: string, pairs = false): string {
   }
   return out + sql.slice(at);
 }
+/**
+ * Each weighted average with what the printer writes round an integer taken off its two arguments: `toFloat64`, or the 256 bits it
+ * is given under distinct. The function then takes each integer as its column has it.
+ */
+function narrowed(sql: string, name: string): string {
+  const bare = (arg: string): string => {
+    const open = /^to(?:Float64|U?Int256)\(/.exec(arg)?.[0].length;
+    return open !== undefined && closing(arg, open) === arg.length - 1 ? arg.slice(open, -1) : arg;
+  };
+  return rewriteCalls(sql, name, (args) => {
+    const comma = firstComma(args);
+    return `${name}(${bare(args.slice(0, comma))}, ${bare(args.slice(comma + 2))})`;
+  });
+}
 const DISTINCT_PAIRS = ["covarSampStableDistinct", "covarPopStableDistinct", "corrStableDistinct", "avgWeightedDistinctOrNull"] as const;
 const DISTINCT_ONE = ["sumDistinct", "avgDistinctOrNull", "quantileExactInclusiveDistinctOrNull", "varSampStableDistinct", "varPopStableDistinct", "stddevSampStableDistinct", "stddevPopStableDistinct"] as const;
 
@@ -580,7 +594,7 @@ export const MUTANTS: readonly Mutant[] = [
   { id: "min-count-strict", rule: "S4", bug: "sum({ minCount: k }) NULL at k values, not below them", mutate: (sql) => sql.replace(/ >= (\{_chdf_p\d+:UInt64\})/g, " > $1") },
   { id: "distinct-key-dropped", rule: "S5", bug: "a reduction under distinct over the bits of a float: -0 and 0, or two NaNs, are two values", rows: { least: 3, why: "both zeros and a value besides: over 0 and -0 alone every kernel under distinct gives one answer by the key and by the bits" }, mutate: (sql) => DISTINCT_ONE.reduce((text, name) => unkeyedIn(text, name), sql) },
   { id: "pair-key-dropped", rule: "S5", bug: "a reduction of two arguments under distinct over the bits of their floats", mutate: (sql) => unkeyedIn(DISTINCT_PAIRS.reduce((text, name) => unkeyedIn(text, name), sql), "uniqExact", true) },
-  { id: "wavg-narrow", rule: "S14", bug: "wavg of integers multiplied in their own width, which wraps", mutate: (sql) => rewriteCalls(sql, "avgWeightedOrNull", (args) => `avgWeightedOrNull(${args.replace(/\btoU?Int256\(/g, "(")})`) },
+  { id: "wavg-narrow", rule: "S14", bug: "wavg of integers multiplied in their own width, which wraps", mutate: (sql) => narrowed(narrowed(sql, "avgWeightedOrNull"), "avgWeightedDistinctOrNull") },
   { id: "lt-for-le", rule: "§5.4 comparisons", bug: "<= lowered as <", mutate: (sql) => sql.replaceAll(" <= ", " < ") },
   { id: "flag-unread", rule: "S26, §10", bug: "a presence flag beside an and that is not read: an omitted parameter restricts, by the value sent in its place", mutate: (sql) => sql.replace(/\{_chdf_set_\w+:UInt8\} = 0 OR /g, "1 = 0 OR ") },
   { id: "flag-forms-exchanged", rule: "S26, §10", bug: "beside an or, the form that belongs beside an and: an omitted parameter lets every row through", mutate: (sql) => sql.replace(/\{(_chdf_set_\w+):UInt8\} = 1 AND /g, "{$1:UInt8} = 0 OR ") },

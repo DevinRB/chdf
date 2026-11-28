@@ -593,8 +593,9 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
 /**
  * A case whose one step is a reduction of the generated table, measured by what decision 0041 lowered: var and std, cov, corr and
  * wavg over two columns of numbers (a float first where there is one, one that can be NULL second where there is one), sum with
- * minCount, and the others under distinct. From a stream of its own. What the mutant search asks of each seed besides the cases the
- * generator draws (test/reference.test.ts), where these meet what shows a bug in their lowering too rarely.
+ * minCount, and the others under distinct. From a stream of its own. What a property compares, seed by seed, as the compiler writes
+ * it, and what the mutant search asks of each seed besides the cases the generator draws (test/reference.test.ts), where these meet
+ * what shows a bug in their lowering too rarely.
  */
 export function reductionCase(seed: number, options: Omit<Options, "accept"> = {}): Case {
   const data = generateData(seed, `t${seed}`, options);

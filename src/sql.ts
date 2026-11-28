@@ -966,8 +966,11 @@ class Printer {
         rt: nullable(FLOAT),
       };
       case "corr": return { sql: ["if(", joint(), " >= 2, ", fn("corrStable"), "(", keyed[0]!, ", ", keyed[1]!, "), NULL)"], rt: nullable(FLOAT) };
-      // Σ(x·w) / Σw over the joint sample, as a true division (S14): integers multiplied and summed in 256 bits (decision 0041).
-      case "wavg": return { sql: [`${fn("avgWeighted")}OrNull(`, wide(keyed[0]!, inputs[0]!.rt), ", ", wide(keyed[1]!, inputs[1]!.rt), ")"], rt: nullable(FLOAT) };
+      // Σ(x·w) / Σw over the joint sample, as a true division (S14), in Float64 from the values as Float64 (S11). An integer is
+      // written as one: the function multiplies integers of up to 64 bits in their own width, which wraps, and takes a wider one
+      // as a Float64 itself. Under distinct an integer is written in 256 bits instead, which the function takes the same way, so
+      // that two integers one Float64 stands for are still two pairs (decision 0041, E19).
+      case "wavg": return { sql: [`${fn("avgWeighted")}OrNull(`, ...keyed.flatMap((part, i) => [i ? ", " : "", (distinct ? wide : float)(part, inputs[i]!.rt)]), ")"], rt: nullable(FLOAT) };
       default:
         return defect(node.kernel);
     }
@@ -1036,7 +1039,15 @@ function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
   return digits > 18 && digits <= 38 ? [`toDecimal128(${fn}(toDecimal256(`, sql, `, ${rt.scale ?? 0})), ${rt.scale ?? 0})`] : [`${fn}(`, sql, ")"];
 }
 
-/** Integers multiplied and summed: in 256 bits, which hold a product of two 64-bit values and many of them (decision 0041). */
+/** An integer as the Float64 a weighted average takes it as; anything else as it is (decision 0041). */
+function float(sql: Frag, rt: RType): Frag {
+  return rt.kind === "int" ? ["toFloat64(", sql, ")"] : sql;
+}
+
+/**
+ * An integer in 256 bits, for a weighted average under distinct: the pairs are told apart as integers, and the function takes
+ * each as a Float64 then, as it takes every integer of more than 64 bits (E19). Anything else as it is.
+ */
 function wide(sql: Frag, rt: RType): Frag {
   return rt.kind === "int" ? [`to${rt.signed === false ? "U" : ""}Int256(`, sql, ")"] : sql;
 }

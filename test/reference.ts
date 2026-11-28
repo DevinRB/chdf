@@ -39,7 +39,7 @@ export type Unspecified = keyof typeof UNSPECIFIED;
 export const INDETERMINATE = {
   "limit-arbitrary": "A limit that cuts through rows the order does not separate (§5.2: on an unordered frame the result is arbitrary).",
   "float-sum-order": "A float sum or mean whose value depends on the order of addition (§17: no law promises bit-identical floats).",
-  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64: the server's algorithm gives NaN or an infinity by the order it meets the values (§17, decision 0041).",
+  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64, or a cov with an infinity among its values: the server's algorithm gives NaN or an infinity by the order it meets the values (§17, decision 0041).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -590,20 +590,17 @@ class Machine {
         };
       }
       case "wavg": {
-        if (!numeric(ty) || !other || !numeric(other.ty) || ty.kind === "decimal") return refuse(`wavg of ${ty.text}`);
+        // A decimal value or weight waits for S13.
+        if (!numeric(ty) || !other || !numeric(other.ty) || ty.kind === "decimal" || other.ty.kind === "decimal") return refuse(`wavg of ${ty.text}${other ? ` by ${other.ty.text}` : ""}`);
         const wt = other.ty;
         return {
           ty: orNull(FLOAT64),
           at: (_, group) => {
             const seen = tuples(group);
             if (seen.length === 0) return null;
-            // Σ(x·w) / Σw as a true division (S14). Integers are multiplied and summed exactly in 256 bits, and each sum is then a
-            // Float64; anything else is multiplied as Float64, row by row, and summed so (decision 0041).
-            if (ty.kind === "int" && wt.kind === "int") {
-              const top = seen.reduce((sum, [x, w]) => sum + (x as bigint) * (w as bigint), 0n);
-              const bottom = seen.reduce((sum, [, w]) => sum + (w as bigint), 0n);
-              return Number(top) / Number(bottom);
-            }
+            // Σ(x·w) / Σw as a true division (S14), in Float64 from the values as Float64 (S11): each value and each weight is a
+            // Float64 first, an integer too, the products are Float64, and so are the two sums. Nothing wraps, and past 2^53 it
+            // is not the quotient of the exact sums (§17, decision 0041). Under distinct the pairs are told apart as they are.
             const top = this.#floatSum(seen.map((t) => toFloat(t[0]!, ty)! * toFloat(t[1]!, wt)!));
             const bottom = this.#floatSum(seen.map((t) => toFloat(t[1]!, wt)!));
             return top / bottom;
@@ -689,16 +686,21 @@ class Machine {
    */
   /**
    * var, std, cov and corr over values taken as Float64 (S11, decision 0041), in exact arithmetic on those doubles and then
-   * rounded once: NULL below ddof + 1 values, or below two pairs for corr (S12); NaN where a value is NaN or infinite (S3, and IEEE
-   * arithmetic: a deviation from an infinite mean is inf - inf); otherwise the formula, where 0/0 is NaN (corr of a side that does
-   * not vary). A server computes these by its own algorithm in Float64, and is exact only where a side does not vary, where every
+   * rounded once: NULL below ddof + 1 values, or below two pairs for corr (S12); NaN where a value is NaN (S3), or infinite for var,
+   * std and corr (a deviation from an infinite mean is inf - inf), while a cov with an infinity is not one answer and is named
+   * indeterminate; otherwise the formula, where 0/0 is NaN (corr of a side that does not vary). A server computes these by its own algorithm in Float64, and is exact only where a side does not vary, where every
    * deviation is 0: there the result is recorded as exact, and anywhere else with the size of the deviations it is measured
    * against (`floats`), so that a covariance that cancels to nearly 0 is held to that size and not to its own.
    */
   #statistic(kernel: "var" | "std" | "cov" | "corr", ddof: number, seen: readonly number[][]): Value {
     const n = seen.length;
     if (n < (kernel === "corr" ? 2 : ddof + 1)) return null;
-    if (seen.some((t) => t.some((v) => !Number.isFinite(v)))) return NaN;
+    if (seen.some((t) => t.some((v) => !Number.isFinite(v)))) {
+      // A NaN among the values is NaN (S3), and an infinity makes var, std and corr NaN. A covariance with an infinity among its
+      // values, and no NaN, is NaN or an infinity by the order in which the server meets the rows (experiment E19, infinity.ts).
+      if (kernel === "cov" && !seen.some((t) => t.some((v) => Number.isNaN(v)))) this.indeterminate.add("float-statistic-range");
+      return NaN;
+    }
     // Where a deviation, a sum of n values or a product of two deviations can pass the largest double, the server's Float64
     // algorithm overflows on the way, to NaN or an infinity by the order it meets the values, and the exact answer is not its.
     const largest = (i: number): number => Math.max(...seen.map((t) => Math.abs(t[i] ?? t[0]!)));

@@ -127,6 +127,16 @@ const PAIRS: readonly Case[] = [
   // x (2^64 - 1, 0), weights (2^64 - 1, 1): wavg (2^64 - 1)^2 / 2^64; deviations (2^64 - 1)/2 and (2^64 - 2)/2, products summing to
   // (2^64 - 1)(2^64 - 2)/2; corr 1.
   { id: "UInt64 at its ends", x: "UInt64", y: "UInt64", rows: [[U64_MAX, U64_MAX], ["0", "1"]], junk: [["100", "1"]], want: { cov1: (2 ** 64 - 1) * (2 ** 64 - 2) / 2, cov0: (2 ** 64 - 1) * (2 ** 64 - 2) / 4, corr: 1, wavg: (2 ** 64 - 1) ** 2 / 2 ** 64 } },
+  // Weights past 2^53 that cancel: -(2^63 - 1) and 2^63 - 2 sum to -1, and Σ(x·w) is -7(2^63 - 1) + 3(2^63 - 2) = 1 - 2^65, so wavg
+  // is 2^65 - 1. x has mean 5 and deviations ±2; y has mean -0.5 and deviations ∓(2^63 - 1.5): a co-moment of 6 - 2^65; corr -1.
+  { id: "weights past 2^53 that cancel", x: "Int64", y: "Int64", rows: [["7", "-9223372036854775807"], ["3", "9223372036854775806"]], junk: [["100", "1"]], want: { cov1: 6 - 2 ** 65, cov0: 3 - 2 ** 64, corr: -1, wavg: 2 ** 65 } },
+  // Values past 2^64 that differ by one: Σ(x·w) is (2^128 - 1)(-2147483647) + (2^128 - 2)(2147483647) = -2147483647 over weights
+  // that sum to 0, -inf. x has deviations ±0.5 and y ∓2147483647: a co-moment of -2147483647; corr -1.
+  { id: "UInt128 values that differ by one", x: "UInt128", y: "Int32", rows: [["340282366920938463463374607431768211455", "-2147483647"], ["340282366920938463463374607431768211454", "2147483647"]], junk: [["100", "1"]], want: { cov1: -2147483647, cov0: -1073741823.5, corr: -1, wavg: "-inf" } },
+  // An integer beside a float, each way: x 1 and 3 weighted by 0.5 and 1.5 is (0.5 + 4.5) / 2; 0.5 and 1.5 weighted by 1 and 3 is
+  // (0.5 + 4.5) / 4. Deviations ±1 and ±0.5: a co-moment of 1; corr 1.
+  { id: "an integer weighted by a float", x: "Int64", y: "Float64", rows: [["1", "0.5"], ["3", "1.5"]], junk: [["100", "1"]], want: { cov1: 1, cov0: 0.5, corr: 1, wavg: 2.5 } },
+  { id: "a float weighted by an integer", x: "Float64", y: "Int64", rows: [["0.5", "1"], ["1.5", "3"]], junk: [["100", "1"]], want: { cov1: 1, cov0: 0.5, corr: 1, wavg: 1.25 } },
 ];
 
 // Under `.distinct()`, over distinct pairs of S5 keys.
@@ -138,6 +148,10 @@ const DISTINCT_PAIRS: readonly Case[] = [
   // Every pair distinct, so the answers are the plain ones: wavg's weights sum to zero.
   PAIRS.find((c) => c.id === "weights that sum to zero")!,
   { id: "pairs equal but for the sign of a zero", x: F, y: F, rows: [["0", "1"], ["-0.", "1"], ["1", "2"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 0.5, cov0: 0.25, corr: 1, wavg: 2 / 3 } },
+  // Integers one Float64 stands for: {(a, 1), (a + 1, 1), (0, 2)} for a = 2^53 are three pairs. wavg (2a + 1) / 4. x has mean
+  // (2a + 1)/3 and y 4/3: the co-moment is -(2a + 1)/3, so -(2a + 1)/6 and -(2a + 1)/9; corr -(2a + 1) / (2√(a² + a + 1)), -1 to
+  // thirty places. Told apart as Float64 they are two pairs, {(a, 1), (0, 2)}: wavg a/3, cov -a/2 and -a/4.
+  { id: "integer pairs one Float64 stands for", x: "Int64", y: "Int64", rows: [["9007199254740992", "1"], ["9007199254740993", "1"], ["0", "2"], ["0", "2"]], junk: [["100", "1"]], want: { cov1: -(2 ** 54 + 1) / 6, cov0: -(2 ** 54 + 1) / 9, corr: -1, wavg: (2 ** 54 + 1) / 4 } },
 ];
 
 // ---- candidates --------------------------------------------------------------------------------------------------------
@@ -151,8 +165,12 @@ const unsigned = (type: string) => /^(Nullable\()?UInt/.test(type);
 const key = (a: Arg): string => (!isFloat(a.type) ? a.sql : /Float32/.test(a.type) ? `toFloat32(if(isNaN(${a.sql}), nan, ${a.sql} + 0))` : `if(isNaN(${a.sql}), nan, ${a.sql} + 0)`);
 /** The exact mean of integers, as the printer writes it (S14). */
 const meanArg = (a: Arg): string => (isInt(a.type) && /(32|64)/.test(a.type) ? `to${unsigned(a.type) ? "U" : ""}Int128(${a.sql})` : a.sql);
-/** Integers multiplied: in 256 bits, which holds a product of two 64-bit values and a sum of 2^63 of them. */
+/** An integer in 256 bits. Inside avgWeighted that is a Float64 (weights.ts); it does not wrap, and distinct integers stay distinct. */
 const wide = (a: Arg): string => (isInt(a.type) ? `to${unsigned(a.type) ? "U" : ""}Int256(${a.sql})` : a.sql);
+/** An integer as a Float64, which is what avgWeighted makes of one in 256 bits; anything else as it is. */
+const float = (a: Arg): string => (isInt(a.type) ? `toFloat64(${a.sql})` : a.sql);
+/** Whether an argument is an integer of at most 64 bits: a product of two of them, and a sum of 2^63 such products, fit 256 bits. */
+const narrow = (a: Arg): boolean => isInt(a.type) && !/(128|256)/.test(a.type);
 /** How many rows the sample of two arguments has: those where neither is NULL, written over what can be NULL only. */
 const joint = (x: Arg, y: Arg): string => (x.nullable && y.nullable ? `countIf((${x.sql} IS NOT NULL) AND (${y.sql} IS NOT NULL))` : x.nullable ? `count(${x.sql})` : y.nullable ? `count(${y.sql})` : "count()");
 
@@ -200,8 +218,12 @@ const CANDIDATES: readonly Candidate[] = [
   { kernel: "corr", id: "corrStable(x, y)", proposed: false, two: (x, y) => `corrStable(${x.sql}, ${y.sql})` },
   { kernel: "corr", id: "if(joint >= 2, corrStable(x, y), NULL)", proposed: true, two: (x, y) => `if(${joint(x, y)} >= 2, corrStable(${x.sql}, ${y.sql}), NULL)` },
   { kernel: "wavg", id: "avgWeightedOrNull(x, w)", proposed: false, two: (x, w) => `avgWeightedOrNull(${x.sql}, ${w.sql})` },
-  { kernel: "wavg", id: "avgWeightedOrNull(wide x, wide w)", proposed: true, two: (x, w) => `avgWeightedOrNull(${wide(x)}, ${wide(w)})` },
-  { kernel: "wavg", id: "if(joint >= 1, avgWeighted(wide x, wide w), NULL)", proposed: false, two: (x, w) => `if(${joint(x, w)} >= 1, avgWeighted(${wide(x)}, ${wide(w)}), NULL)` },
+  { kernel: "wavg", id: "avgWeightedOrNull(float x, float w)", proposed: true, two: (x, w) => `avgWeightedOrNull(${float(x)}, ${float(w)})` },
+  { kernel: "wavg", id: "avgWeightedOrNull(wide x, wide w)", proposed: false, two: (x, w) => `avgWeightedOrNull(${wide(x)}, ${wide(w)})` },
+  { kernel: "wavg", id: "if(joint >= 1, avgWeighted(float x, float w), NULL)", proposed: false, two: (x, w) => `if(${joint(x, w)} >= 1, avgWeighted(${float(x)}, ${float(w)}), NULL)` },
+  // Two integers of at most 64 bits multiplied and summed in 256 bits, the weights summed where x is present, each sum then a
+  // Float64: the quotient of the exact sums. Anything else as proposed.
+  { kernel: "wavg", id: "sums exact in 256 bits for integers of at most 64 bits, else avgWeightedOrNull(float x, float w)", proposed: false, two: (x, w) => (narrow(x) && narrow(w) ? `toFloat64(sumOrNull(toInt256(${x.sql}) * toInt256(${w.sql}))) / toFloat64(sum(${x.nullable ? `if(${x.sql} IS NULL, NULL, toInt256(${w.sql}))` : `toInt256(${w.sql})`}))` : `avgWeightedOrNull(${float(x)}, ${float(w)})`) },
   // Under .distinct(), over S5 keys.
   { kernel: "count", id: "uniqExact(key(x))", proposed: true, distinct: true, one: (x) => `uniqExact(${key(x)})` },
   { kernel: "sum", id: "ifNull(sumDistinct(key(x)), 0)", proposed: true, distinct: true, one: (x) => `ifNull(sumDistinct(${key(x)}), 0)` },
@@ -230,6 +252,7 @@ const CANDIDATES: readonly Candidate[] = [
   { kernel: "corr", id: "if(uniqExact(x, y) >= 2, corrStableDistinct(x, y), NULL)", proposed: false, distinct: true, two: (x, y) => `if(uniqExact(${x.sql}, ${y.sql}) >= 2, corrStableDistinct(${x.sql}, ${y.sql}), NULL)` },
   { kernel: "wavg", id: "avgWeightedDistinctOrNull(wide kx, wide kw)", proposed: true, distinct: true, two: (x, w) => `avgWeightedDistinctOrNull(${wide({ ...x, sql: key(x) })}, ${wide({ ...w, sql: key(w) })})` },
   { kernel: "wavg", id: "avgWeightedDistinctOrNull(x, w)", proposed: false, distinct: true, two: (x, w) => `avgWeightedDistinctOrNull(${wide(x)}, ${wide(w)})` },
+  { kernel: "wavg", id: "avgWeightedDistinctOrNull(float kx, float kw)", proposed: false, distinct: true, two: (x, w) => `avgWeightedDistinctOrNull(${float({ ...x, sql: key(x) })}, ${float({ ...w, sql: key(w) })})` },
 ];
 
 // ---- the run ------------------------------------------------------------------------------------------------------------

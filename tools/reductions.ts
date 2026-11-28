@@ -76,7 +76,7 @@ export function derive(db: Engine = new Engine()): Derived {
   db.create(DATABASE);
   db.exec(`CREATE TABLE IF NOT EXISTS \`${DATABASE}\`.\`reductions\` (${TYPES.map(([name, type]) => `\`${name}\` ${type}`).join(", ")}) ENGINE = Memory`);
   db.exec(`TRUNCATE TABLE \`${DATABASE}\`.\`reductions\``);
-  const data = tableData({ columns: TYPES, rows: ROWS.map((row) => row.map((v) => (typeof v === "number" ? v : v))) as never });
+  const data = tableData({ columns: TYPES, rows: ROWS as never });
   const types = TYPES.map(([, type]) => parseType(type));
   db.exec(`INSERT INTO \`${DATABASE}\`.\`reductions\` VALUES ${data.rows.map((row) => `(${row.map((cell, i) => cellSql(cell, types[i]!)).join(", ")})`).join(", ")}`);
   const tables = new Map([[`${DATABASE}.reductions`, data]]);

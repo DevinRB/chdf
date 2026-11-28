@@ -332,6 +332,26 @@ test("S2, S3, S4, S5, S11, S12, S14, S15, S19, S21, S24, S25, S26 [property]: on
   console.log(`known limits let through: ${JSON.stringify(Object.fromEntries(lab.limited))} over ${CASES} cases, ${lab.oldAnalyzerOff ? "on a server with the old analyzer, run with it off" : "where no limit applies"}`);
 });
 
+test("S3, S4, S5, S11, S12, S14, S21 [property]: on generated tables, one reduction of every row or of each group by what decision 0041 lowered, under distinct too, gives on the server the rows the reference interpreter gives", () => {
+  // The cases above reach these kernels among everything else a chain holds. These are nothing else: var, std, cov, corr, wavg, sum
+  // with minCount, mean, quantile and count, over the columns of numbers of each seed's table, where the ends of the types are.
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  let compared = 0;
+  for (let seed = 1; seed <= CASES; seed++) {
+    const c = reductionSample(seed);
+    if (!c) continue;
+    compared++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the reductions`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: compared, open: 0, disagree: 0 });
+  // A seed gives no case where its table has no number, or where the answer is one the spec leaves open or the order of the rows
+  // decides (float-sum-order, float-statistic-range): two in three are compared.
+  assert.ok(compared * 3 >= CASES * 2, `${compared} of ${CASES} reduction cases were compared`);
+  console.log(`reductions compared: ${compared} of ${CASES}`);
+});
+
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
   for (const limit of LIMITS) {
     const frame = frameOf(limit.case);

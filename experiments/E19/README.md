@@ -4,18 +4,19 @@ Issue #31 (A9), for decision 0041. Spec §5.3; S3, S4, S5, S11, S12, and S21 as 
 
 **Hypothesis.** For each kernel and combinator set of scope `none` there is SQL that gives what the rules say over every input, on the embedded engine, on 26.8 under both analyzers and on the newest release, whatever `aggregate_functions_null_for_empty` says, whether the input is `Nullable` or not, and whether the server has compiled the expression or not.
 
-**Answer.** Yes, for every input whose values a `Float64` holds exactly. Each proposed form below was right in every statement on all three engines, under every profile: 28 520 statements on the embedded engine and on 26.11.4.11, and 57 040 on 26.8.49.6. No profile changed the answer of a proposed form, so the forms do not rest on a setting. What is not right comes from the server taking a value as a `Float64` before it computes, which decision 0041 makes the rule (S11, S12, §17):
+**Answer.** Yes, for every input whose values a `Float64` holds exactly. Over those inputs each proposed form below was right in every statement on all three engines, under every profile. A run asks every candidate over every input: 32 240 statements on the embedded engine and on 26.11.4.11, and 64 480 on 26.8.49.6, which has two analyzers. No profile changed the answer of a proposed form, so the forms do not rest on a setting. What is not right comes from the server taking a value as a `Float64` before it computes, which decision 0041 makes the rule (S11, S12, §17):
 
-- the variance, standard deviation and covariance of integers past 2^53, and of a decimal with more significant digits than a `Float64` holds. The values 2^53 + 1 and 2^53 + 3 have a sample variance of 2, and every engine gives 8. Two `Decimal(38, 10)` values 10^27 + 0.1 and 10^27 + 0.3 have a sample variance of 0.02, and every engine gives 0;
-- the median (`quantileExactInclusive`) of `Int64` values: 0 where −0.5 is due at the ends of the type, and 2^53 where 2^53 + 2 is due past 2^53. The function refuses `Int128` arguments.
+- the variance, standard deviation and covariance of integers past 2^53, and of a decimal with more significant digits than a `Float64` holds. The values 2^53 + 1 and 2^53 + 3 have a sample variance of 2, and every engine gives 8. Two `Decimal(38, 10)` values 10^27 + 0.1 and 10^27 + 0.3 have a sample variance of 0.02, and every engine gives 0. Two `UInt128` values one apart are one `Float64`, so their covariance comes back 0 and their correlation NaN;
+- the median (`quantileExactInclusive`) of `Int64` values: 0 where −0.5 is due at the ends of the type, and 2^53 where 2^53 + 2 is due past 2^53. The function refuses `Int128` arguments;
+- the weighted average of integers past 2^53. The values 7 and 3 weighted by −(2^63 − 1) and 2^63 − 2 are 2^65 − 1 by the exact sums, and every engine gives −inf: each weight is 2^63 as a `Float64`, and the two cancel. The section on integers inside `avgWeighted` below is about this.
 
-Integers summed exactly in 256 bits, n·Σx² − (Σx)² over n(n − 1), give the right variance for every integer type up to 64 bits (the candidate "exact over Int256"). Decision 0041 does not build it: issue #166 holds the question. Nothing here gives it for a wide decimal.
+Integers summed exactly in 256 bits, n·Σx² − (Σx)² over n(n − 1), give the right variance for every integer type up to 64 bits (the candidate "exact over Int256"). Two integers of up to 64 bits multiplied and summed in 256 bits give the weighted average of the exact sums (the candidate "sums exact in 256 bits"). Decision 0041 builds neither: issue #166 holds the question. Nothing here gives the variance of a wide decimal.
 
 One difference between servers: 26.8 gives `varPopStable`, `stddevPopStable` and `covarPopStable` of one NaN or one infinity as 0, where 26.11 and the embedded engine give NaN. The proposed form under ddof 0 adds `any(toFloat64(x) * 0)`, which is 0 for a finite value and NaN otherwise, and is then right on all three.
 
 ## The proposed forms
 
-These are the forms after the coordinator's rulings for decision 0041. `x` is the argument as the printer writes it: a column qualified by the stage's alias, or `if(c, x, NULL)` under `.where(c)`, with the condition's value a parameter. `key(x)` is the S5 key of a float, `if(isNaN(x), nan, x + 0)`, inside `toFloat32` for a `Float32`. For any other type `key(x)` is `x`. `wide(x)` is `toInt256(x)`, or `toUInt256(x)` for an unsigned integer, and `x` for anything else. `joint` is the number of rows where neither argument is NULL. It is written over what can be NULL only:
+These are the forms after the coordinator's rulings for decision 0041. `x` is the argument as the printer writes it: a column qualified by the stage's alias, or `if(c, x, NULL)` under `.where(c)`, with the condition's value a parameter. `key(x)` is the S5 key of a float, `if(isNaN(x), nan, x + 0)`, inside `toFloat32` for a `Float32`. For any other type `key(x)` is `x`. `float(x)` is `toFloat64(x)` for an integer, and `x` for anything else. `wide(x)` is `toInt256(x)`, or `toUInt256(x)` for an unsigned integer, and `x` for anything else. `joint` is the number of rows where neither argument is NULL. It is written over what can be NULL only:
 
 - `countIf((x IS NOT NULL) AND (y IS NOT NULL))` when both can be;
 - `count(x)` when only `x` can be, or `count(y)` when only `y` can be;
@@ -38,13 +39,14 @@ These are the forms after the coordinator's rulings for decision 0041. `x` is th
 | `cov`, ddof 1 | `if(joint >= 2, covarSampStable(x, y), NULL)` | `if(uniqExact(key(x), key(y)) >= 2, covarSampStableDistinct(key(x), key(y)), NULL)` |
 | `cov`, ddof 0 | `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | the same over distinct pairs |
 | `corr` | `if(joint >= 2, corrStable(x, y), NULL)` | `if(uniqExact(key(x), key(y)) >= 2, corrStableDistinct(key(x), key(y)), NULL)` |
-| `wavg(w)` | `avgWeightedOrNull(wide(x), wide(w))` | `avgWeightedDistinctOrNull(wide(key(x)), wide(key(w)))` |
+| `wavg(w)` | `avgWeightedOrNull(float(x), float(w))` | `avgWeightedDistinctOrNull(wide(key(x)), wide(key(w)))` |
 
 What the alternatives show:
 
 - `varSampStable`, `covarSampStable` and `corrStable` alone give `inf` for one value or one pair, and `varPopStable` gives `inf` for none, under both values of `aggregate_functions_null_for_empty`: the count guard is needed.
 - The ddof 0 forms without the term give 0 for one NaN or one infinity on 26.8 only.
-- `avgWeighted` of `Int64` multiplies in 64 bits: two rows of 2^63 − 1 weighted by themselves give −1, and `UInt64` at its ends overflows to `inf`. Over 256 bits it is right, past 2^53 too. Where the weights sum to 0 it gives `nan` or `±inf`, which is what Σ(x·w)/Σw gives, and decision 0041 takes that as the meaning. `OrNull` gives NULL for an empty joint sample under both values of `aggregate_functions_null_for_empty`, so no guard is written.
+- `avgWeighted` as the columns stand is three things by their types. Two integers of up to 64 bits are multiplied and summed in their own width: two rows of 2^63 − 1 weighted by themselves give −1, and `UInt64` at its ends overflows to `inf`. A float value beside an integer weight is taken as an integer: 0.5 and 1.5 weighted by 1 and 3 give 0.75, where 1.25 is due. An integer of more than 64 bits is taken as a `Float64`. So the proposed form writes every integer as a `Float64` itself: it does not wrap, it keeps the fraction, and it gave the same answer as the integer written in 256 bits on every input, in less than a fifth of the time (below). Where the weights sum to 0 it gives `nan` or `±inf`, which is what Σ(x·w)/Σw gives, and decision 0041 takes that as the meaning. `OrNull` gives NULL for an empty joint sample under both values of `aggregate_functions_null_for_empty`, so no guard is written.
+- Under `.distinct()` the integer is written in 256 bits and not as a `Float64`: 2^53 and 2^53 + 1 are one `Float64`, and `avgWeightedDistinctOrNull` over `toFloat64` takes the pairs (2^53, 1) and (2^53 + 1, 1) as one.
 - `avgDistinctOrNull(x)` without the S5 key counts −0 and 0 as two values: 0.75 where 1 is due. `avgWeightedDistinctOrNull` without it gives 0.5 for pairs equal but for the sign of a zero. `sumDistinct` without the key was right on every input, because adding a second zero or a second NaN changes no sum. The key is written anyway, so that one rule holds under `.distinct()`.
 - `avgDistinctOrNull` and `avgOrNullDistinct` agree, and so do `sumDistinctOrNull` and `sumOrNullDistinct`, empty and not.
 - The `-Distinct` forms with two arguments (`covarSampStableDistinct`, `corrStableDistinct`, `avgWeightedDistinct`, and `uniqExact(a, b)`) take distinct pairs. A row with NULL in either argument is skipped.
@@ -133,38 +135,44 @@ Each row is one form, summed over its profiles. A statement is one input on one 
 | std0 | distinct | `if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)), NULL)` | 160 right | **280 of 320** | 160 right | one NaN: "0" (26.8.49.6) |
 | std0 | where+distinct | **proposed** `if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)) + any(toFloat64(key(x)) * 0), NULL)` | 160 right | 320 right | 160 right |  |
 | std0 | where+distinct | `if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)), NULL)` | 160 right | **280 of 320** | 160 right | one NaN: "0" (26.8.49.6) |
-| cov1 | none | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **320 of 340** | **640 of 680** | **320 of 340** | Int64 past 2^53: "8" |
-| cov1 | none | `covarSampStable(x, y)` | **240 of 340** | **480 of 680** | **240 of 340** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8" |
-| cov1 | where | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **320 of 340** | **640 of 680** | **320 of 340** | Int64 past 2^53: "8" |
-| cov1 | where | `covarSampStable(x, y)` | **240 of 340** | **480 of 680** | **240 of 340** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8" |
-| cov1 | distinct | **proposed** `if(uniqExact(kx, ky) >= 2, covarSampStableDistinct(kx, ky), NULL)` | 140 right | 280 right | 140 right |  |
-| cov1 | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 2, covarSampStableDistinct(kx, ky), NULL)` | 140 right | 280 right | 140 right |  |
-| cov0 | none | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **320 of 340** | **640 of 680** | **320 of 340** | Int64 past 2^53: "4" |
-| cov0 | none | `if(joint >= 1, covarPopStable(x, y), NULL)` | **320 of 340** | **520 of 680** | **320 of 340** | Int64 past 2^53: "4"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
-| cov0 | where | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **320 of 340** | **640 of 680** | **320 of 340** | Int64 past 2^53: "4" |
-| cov0 | where | `if(joint >= 1, covarPopStable(x, y), NULL)` | **320 of 340** | **520 of 680** | **320 of 340** | Int64 past 2^53: "4"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
-| cov0 | distinct | **proposed** `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky) + any(toFloat64(kx) * 0 + toFloat64(ky) * 0), NULL)` | 140 right | 280 right | 140 right |  |
-| cov0 | distinct | `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky), NULL)` | 140 right | **240 of 280** | 140 right | one pair with a NaN: "0" (26.8.49.6) |
-| cov0 | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky) + any(toFloat64(kx) * 0 + toFloat64(ky) * 0), NULL)` | 140 right | 280 right | 140 right |  |
-| cov0 | where+distinct | `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky), NULL)` | 140 right | **240 of 280** | 140 right | one pair with a NaN: "0" (26.8.49.6) |
-| corr | none | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | 340 right | 680 right | 340 right |  |
-| corr | none | `corrStable(x, y)` | **260 of 340** | **520 of 680** | **260 of 340** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf" |
-| corr | where | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | 340 right | 680 right | 340 right |  |
-| corr | where | `corrStable(x, y)` | **260 of 340** | **520 of 680** | **260 of 340** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf" |
-| corr | distinct | **proposed** `if(uniqExact(kx, ky) >= 2, corrStableDistinct(kx, ky), NULL)` | 140 right | 280 right | 140 right |  |
-| corr | distinct | `if(uniqExact(x, y) >= 2, corrStableDistinct(x, y), NULL)` | 140 right | 280 right | 140 right |  |
-| corr | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 2, corrStableDistinct(kx, ky), NULL)` | 140 right | 280 right | 140 right |  |
-| corr | where+distinct | `if(uniqExact(x, y) >= 2, corrStableDistinct(x, y), NULL)` | 140 right | 280 right | 140 right |  |
-| wavg | none | **proposed** `avgWeightedOrNull(wide x, wide w)` | 340 right | 680 right | 340 right |  |
-| wavg | none | `avgWeightedOrNull(x, w)` | **280 of 340** | **560 of 680** | **280 of 340** | Int64 at its top, as weight too: "-1"; Int64 past 2^53: "4"; UInt64 at its ends: "inf" |
-| wavg | none | `if(joint >= 1, avgWeighted(wide x, wide w), NULL)` | 340 right | 680 right | 340 right |  |
-| wavg | where | **proposed** `avgWeightedOrNull(wide x, wide w)` | 340 right | 680 right | 340 right |  |
-| wavg | where | `avgWeightedOrNull(x, w)` | **280 of 340** | **560 of 680** | **280 of 340** | Int64 at its top, as weight too: "-1"; Int64 past 2^53: "4"; UInt64 at its ends: "inf" |
-| wavg | where | `if(joint >= 1, avgWeighted(wide x, wide w), NULL)` | 340 right | 680 right | 340 right |  |
-| wavg | distinct | **proposed** `avgWeightedDistinctOrNull(wide kx, wide kw)` | 140 right | 280 right | 140 right |  |
-| wavg | distinct | `avgWeightedDistinctOrNull(x, w)` | **120 of 140** | **240 of 280** | **120 of 140** | pairs equal but for the sign of a zero: "0.5" |
-| wavg | where+distinct | **proposed** `avgWeightedDistinctOrNull(wide kx, wide kw)` | 140 right | 280 right | 140 right |  |
-| wavg | where+distinct | `avgWeightedDistinctOrNull(x, w)` | **120 of 140** | **240 of 280** | **120 of 140** | pairs equal but for the sign of a zero: "0.5" |
+| cov1 | none | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
+| cov1 | none | `covarSampStable(x, y)` | **300 of 420** | **600 of 840** | **300 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
+| cov1 | where | **proposed** `if(joint >= 2, covarSampStable(x, y), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
+| cov1 | where | `covarSampStable(x, y)` | **300 of 420** | **600 of 840** | **300 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; Int64 past 2^53: "8"; UInt128 values that differ by one: "0" |
+| cov1 | distinct | **proposed** `if(uniqExact(kx, ky) >= 2, covarSampStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
+| cov1 | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 2, covarSampStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
+| cov0 | none | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0" |
+| cov0 | none | `if(joint >= 1, covarPopStable(x, y), NULL)` | **380 of 420** | **640 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
+| cov0 | where | **proposed** `if(joint >= 1, covarPopStable(x, y) + any(toFloat64(x) * 0 + toFloat64(y) * 0), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0" |
+| cov0 | where | `if(joint >= 1, covarPopStable(x, y), NULL)` | **380 of 420** | **640 of 840** | **380 of 420** | Int64 past 2^53: "4"; UInt128 values that differ by one: "0"; one pair with a NaN: "0" (26.8.49.6); one pair with an infinity: "0" (26.8.49.6); one pair, an infinite weight: "0" (26.8.49.6) |
+| cov0 | distinct | **proposed** `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky) + any(toFloat64(kx) * 0 + toFloat64(ky) * 0), NULL)` | 160 right | 320 right | 160 right |  |
+| cov0 | distinct | `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky), NULL)` | 160 right | **280 of 320** | 160 right | one pair with a NaN: "0" (26.8.49.6) |
+| cov0 | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky) + any(toFloat64(kx) * 0 + toFloat64(ky) * 0), NULL)` | 160 right | 320 right | 160 right |  |
+| cov0 | where+distinct | `if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky), NULL)` | 160 right | **280 of 320** | 160 right | one pair with a NaN: "0" (26.8.49.6) |
+| corr | none | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | **400 of 420** | **800 of 840** | **400 of 420** | UInt128 values that differ by one: "nan" |
+| corr | none | `corrStable(x, y)` | **320 of 420** | **640 of 840** | **320 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; UInt128 values that differ by one: "nan" |
+| corr | where | **proposed** `if(joint >= 2, corrStable(x, y), NULL)` | **400 of 420** | **800 of 840** | **400 of 420** | UInt128 values that differ by one: "nan" |
+| corr | where | `corrStable(x, y)` | **320 of 420** | **640 of 840** | **320 of 420** | one pair with a NaN: "inf"; one pair with an infinity: "inf"; one pair, an infinite weight: "inf"; one pair: "inf"; UInt128 values that differ by one: "nan" |
+| corr | distinct | **proposed** `if(uniqExact(kx, ky) >= 2, corrStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
+| corr | distinct | `if(uniqExact(x, y) >= 2, corrStableDistinct(x, y), NULL)` | 160 right | 320 right | 160 right |  |
+| corr | where+distinct | **proposed** `if(uniqExact(kx, ky) >= 2, corrStableDistinct(kx, ky), NULL)` | 160 right | 320 right | 160 right |  |
+| corr | where+distinct | `if(uniqExact(x, y) >= 2, corrStableDistinct(x, y), NULL)` | 160 right | 320 right | 160 right |  |
+| wavg | none | **proposed** `avgWeightedOrNull(float x, float w)` | **380 of 420** | **760 of 840** | **380 of 420** | weights past 2^53 that cancel: "-inf"; UInt128 values that differ by one: "nan" |
+| wavg | none | `avgWeightedOrNull(x, w)` | **320 of 420** | **640 of 840** | **320 of 420** | Int64 at its top, as weight too: "-1"; Int64 past 2^53: "4"; UInt64 at its ends: "inf"; weights past 2^53 that cancel: "-1"; a float weighted by an integer: "0.75" |
+| wavg | none | `avgWeightedOrNull(wide x, wide w)` | **380 of 420** | **760 of 840** | **380 of 420** | weights past 2^53 that cancel: "-inf"; UInt128 values that differ by one: "nan" |
+| wavg | none | `if(joint >= 1, avgWeighted(float x, float w), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | weights past 2^53 that cancel: "-inf"; UInt128 values that differ by one: "nan" |
+| wavg | none | `sums exact in 256 bits for integers of at most 64 bits, else avgWeightedOrNull(float x, float w)` | **400 of 420** | **800 of 840** | **400 of 420** | UInt128 values that differ by one: "nan" |
+| wavg | where | **proposed** `avgWeightedOrNull(float x, float w)` | **380 of 420** | **760 of 840** | **380 of 420** | weights past 2^53 that cancel: "-inf"; UInt128 values that differ by one: "nan" |
+| wavg | where | `avgWeightedOrNull(x, w)` | **320 of 420** | **640 of 840** | **320 of 420** | Int64 at its top, as weight too: "-1"; Int64 past 2^53: "4"; UInt64 at its ends: "inf"; weights past 2^53 that cancel: "-1"; a float weighted by an integer: "0.75" |
+| wavg | where | `avgWeightedOrNull(wide x, wide w)` | **380 of 420** | **760 of 840** | **380 of 420** | weights past 2^53 that cancel: "-inf"; UInt128 values that differ by one: "nan" |
+| wavg | where | `if(joint >= 1, avgWeighted(float x, float w), NULL)` | **380 of 420** | **760 of 840** | **380 of 420** | weights past 2^53 that cancel: "-inf"; UInt128 values that differ by one: "nan" |
+| wavg | where | `sums exact in 256 bits for integers of at most 64 bits, else avgWeightedOrNull(float x, float w)` | **400 of 420** | **800 of 840** | **400 of 420** | UInt128 values that differ by one: "nan" |
+| wavg | distinct | **proposed** `avgWeightedDistinctOrNull(wide kx, wide kw)` | 160 right | 320 right | 160 right |  |
+| wavg | distinct | `avgWeightedDistinctOrNull(x, w)` | **140 of 160** | **280 of 320** | **140 of 160** | pairs equal but for the sign of a zero: "0.5" |
+| wavg | distinct | `avgWeightedDistinctOrNull(float kx, float kw)` | **140 of 160** | **280 of 320** | **140 of 160** | integer pairs one Float64 stands for: "3002399751580330.5" |
+| wavg | where+distinct | **proposed** `avgWeightedDistinctOrNull(wide kx, wide kw)` | 160 right | 320 right | 160 right |  |
+| wavg | where+distinct | `avgWeightedDistinctOrNull(x, w)` | **140 of 160** | **280 of 320** | **140 of 160** | pairs equal but for the sign of a zero: "0.5" |
+| wavg | where+distinct | `avgWeightedDistinctOrNull(float kx, float kw)` | **140 of 160** | **280 of 320** | **140 of 160** | integer pairs one Float64 stands for: "3002399751580330.5" |
 
 ## What the expected values decide
 
@@ -173,6 +181,7 @@ The rules were silent on these. The coordinator ruled on each for decision 0041,
 - *Fewer than ddof + 1 values is NULL.* `var` and `std` with ddof 0 of one value are 0, and `cov` with ddof 0 of one pair is 0. `corr` is NULL below two pairs. S12 now says so.
 - *`corr` where one side does not vary is NaN*, as every engine gives it: 0/0.
 - *`wavg` is Σ(x·w)/Σw as a true division* over the joint sample. Weights that sum to zero give NaN or ±inf, as the formula does. An empty joint sample is NULL.
+- *A reduction whose result is a `Float64` computes in `Float64`, from its values as `Float64`* (ruling 1). The expected values in `run.ts` are still the exact ones, so the table shows a proposed form as not right where a `Float64` does not hold the values: those rows are the limit the ruling accepts, which §17 lists.
 - *An infinity among the values makes `var`, `std` and `corr` NaN*: a deviation from an infinite mean is inf − inf. One infinity alone, under ddof 0, is NaN too: (x − x)². A `cov` with an infinity among several values is not one answer: it depends on the order in which the server meets the rows (the next section), and no rule promises one.
 - *The sample of a two-argument kernel is joint* (S21): a row counts where neither argument is NULL. Every engine's kernel already skips such a row, and only the guard's count had to be written so.
 - *`.distinct()` is the reduction over distinct values, or distinct pairs, under S5's equality*, for every kernel that takes an argument.
@@ -191,6 +200,44 @@ The rules were silent on these. The coordinator ruled on each for decision 0041,
 
 With the infinity last in its insert the covariance is −inf, and NaN with it first or second; with a part for each row and four threads it is one or the other by the run, and on 26.11.4.11 the sample and the population covariance of one run differed. The exact value is neither: a deviation from an infinite mean is inf − inf. So decision 0041 says NaN of `var`, `std` and `corr`, and of `cov` only that it is NaN or an infinity, which §17 lists beside the overflow of a deviation on the way. The reference interpreter calls both `float-statistic-range` and the differential test does not compare them.
 
+## Integers inside `avgWeighted`
+
+The first lowering of `wavg` wrote each integer in 256 bits, `avgWeightedOrNull(toInt256(x), toInt256(w))`. `run.ts` found it right on every input it then had, the ends of `Int64` and `UInt64` and a pair past 2^53 among them, and decision 0041 read that as exact sums. A survey of 5 000 generated reductions on 26.8.49.6 and on 26.11.4.11 then disagreed with the reference interpreter three times, each time a `wavg` of integers with whole weights past 2^53. So `weights.ts` asks what the function does with an integer of more than 64 bits, over inputs where exact sums and `Float64` arithmetic part. Each form is asked with and without a key, as the server stands and with every aggregate and expression compiled at first sight. Each gave one answer, and the three engines gave the same answers.
+
+The forms:
+
+- **in 256 bits:** `avgWeightedOrNull(toInt256(x), toInt256(w))`, with `toUInt256` for an unsigned integer;
+- **as the printer writes it:** `avgWeightedOrNull(toFloat64(x), toFloat64(w))`;
+- **`Float64` by hand:** `sum(toFloat64(x) * toFloat64(w)) / sum(toFloat64(w))`;
+- **sums exact in 256 bits:** `toFloat64(sum(toInt256(x) * toInt256(w))) / toFloat64(sum(toInt256(w)))`;
+- **as the columns stand:** `avgWeightedOrNull(x, w)`.
+
+| Input | The exact quotient, rounded once | In 256 bits | As the printer writes it | `Float64` by hand | Sums exact in 256 bits | As the columns stand |
+| :-- | :-- | :-- | :-- | :-- | :-- | :-- |
+| 3 and 5 weighted by 2 and 6 (`Int64`) | 4.5 | 4.5 | 4.5 | 4.5 | 4.5 | 4.5 |
+| 7 and 3 weighted by −(2^63 − 1) and 2^63 − 2 (`Int64`) | 36893488147419103000, which is 2^65 − 1 | **−inf** | **−inf** | **−inf** | 36893488147419103000 | −1 |
+| 1 and 0 weighted by 2^53 + 1 and 1 (`UInt64`) | 0.9999999999999999 | **1** | **1** | **1** | 0.9999999999999998 | 0.9999999999999998 |
+| 2^128 − 1 and 2^128 − 2 (`UInt128`) weighted by −2147483647 and 2147483647 (`Int32`) | −inf | **nan** | **nan** | **nan** | −inf | −inf |
+| 2^53, 2^53 + 1, 0 and 0 weighted by 1, 1, 2 and 2 (`Int64`) | 3002399751580331 | 3002399751580330.5 | 3002399751580330.5 | 3002399751580330.5 | 3002399751580330.5 | 3002399751580330.5 |
+
+In 256 bits the function takes each value and each weight as a `Float64`, multiplies them as `Float64` and sums in `Float64`. The first three forms agree on every input, and they part from the exact sums wherever a `Float64` does not hold a value or a sum, in bold. The exact sums are not the exact quotient either, in the last place: each sum is rounded to a `Float64` before the division.
+
+Under `.distinct()`, over the last input, the three distinct pairs give 4503599627370496 written in 256 bits, which is 2^52. `avgWeightedDistinctOrNull(toFloat64(x), toFloat64(w))` gives 3002399751580330.5, 2^53 / 3: it took (2^53, 1) and (2^53 + 1, 1) as one pair.
+
+How long each form takes, over fifty million rows of two `Int64` columns made from `numbers` (`number % 1000003` weighted by `number % 997`), the least of three runs, on the two cores these ran on:
+
+| Form | Embedded 26.11.1.1 | 26.8.49.6 | 26.11.4.11 | Answer |
+| :-- | --: | --: | --: | :-- |
+| In 256 bits | 1.34 s | 1.33 s | 1.37 s | 499985.9586013691 |
+| As the printer writes it | 0.25 s | 0.25 s | 0.25 s | 499985.9586013691 |
+| `Float64` by hand | 0.24 s | 0.28 s | 0.25 s | 499985.95860136993 |
+| Sums exact in 256 bits | 0.78 s | 0.92 s | 0.90 s | 499985.9586013697 |
+| As the column stands | 0.19 s | 0.17 s | 0.16 s | 499985.9586013697 |
+
+The sum of the products is past 2^53 here, so the forms that add in `Float64` round as they go: they part from the exact sums in the sixteenth digit, and from each other by the order of addition. Written as a `Float64`, the integer costs less than a fifth of what it costs in 256 bits, for the same answer. The exact sums cost three to four times what the proposed form does.
+
+Decision 0041 takes from this that `wavg` computes in `Float64`, as ruling 1 has every reduction whose result is a `Float64` do, and writes the integer as one. Under `.distinct()` it keeps the 256 bits, which tell the pairs apart as integers. The exact sums are a candidate in `run.ts`, right over every input of integers up to 64 bits, and wait in issue #166 with the exact variance.
+
 ## What was run
 
 ```
@@ -200,13 +247,16 @@ NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28141 node --no-warnings exp
 node --no-warnings experiments/E19/infinity.ts                                                             # results/infinity-embedded.json
 NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28123 node --no-warnings experiments/E19/infinity.ts   # results/infinity-26.8.49.6.json
 NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28141 node --no-warnings experiments/E19/infinity.ts   # results/infinity-26.11.4.11.json
+node --no-warnings experiments/E19/weights.ts                                                              # results/weights-embedded.json
+NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28123 node --no-warnings experiments/E19/weights.ts    # results/weights-26.8.49.6.json
+NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28141 node --no-warnings experiments/E19/weights.ts    # results/weights-26.11.4.11.json
 ```
 
 Every candidate was asked over every input of its kind:
 
 - **One argument:** no rows; only NULL; one value; two equal values; ordinary values with a NULL, not `Nullable`, as `Float32` and as `Decimal(18, 4)`; a NaN among values; only NaN, of two bit patterns; both zeros; an infinity; `Int64`, `UInt64` and `Int8` at their ends; `Int64` past 2^53; `Decimal(38, 10)` past what a `Float64` holds.
-- **Two arguments:** no rows; only NULL pairs; a NULL in one argument and not the other; one pair; ordinary pairs, `Nullable`, not, and `Int32`; one side that does not vary; a NaN; weights that sum to zero; zero weights; `Int64` at its top as weight too; `UInt64` at its ends; `Int64` past 2^53.
-- **Under `.distinct()`:** repeats and both zeros; two NaNs of other bits and a value; a repeated pair; pairs equal but for the sign of a zero; and the empty, the NULL and the one-value inputs.
+- **Two arguments:** no rows; only NULL pairs; a NULL in one argument and not the other; one pair; ordinary pairs, `Nullable`, not, and `Int32`; one side that does not vary; a NaN; weights that sum to zero; zero weights; `Int64` at its top as weight too; `UInt64` at its ends; `Int64` past 2^53; weights past 2^53 that cancel; `UInt128` values one apart; an integer weighted by a float, and a float by an integer.
+- **Under `.distinct()`:** repeats and both zeros; two NaNs of other bits and a value; a repeated pair; pairs equal but for the sign of a zero; integer pairs that one `Float64` stands for; and the empty, the NULL and the one-value inputs.
 
 Each was asked on a Memory and a MergeTree table, without a group key and grouped by `g`, plain and under `.where`. Under `.where` the table also held rows the condition removes, values that would change every answer (1000, NaN), and the expected value is the plain one. Grouped over no kept rows, the group exists and gives the empty result of S4.
 

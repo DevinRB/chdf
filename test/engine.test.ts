@@ -1391,12 +1391,51 @@ test("S5 [fixture]: a reduction under distinct is over the distinct values of it
   for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
 });
 
-test("S14 [fixture]: wavg of integers multiplies and sums them where they cannot wrap: at the ends of Int64 and UInt64 (decision 0041)", () => {
+test("S14 [fixture]: wavg of integers does not wrap: at the ends of Int64 and UInt64 it is what the values give as Float64 (decision 0041)", () => {
   db.exec("CREATE TABLE market.weights (x Int64, w Int64, u UInt64, v UInt64) ENGINE = Memory");
   db.exec("INSERT INTO market.weights VALUES (9223372036854775807, 9223372036854775807, 18446744073709551615, 18446744073709551615), (9223372036854775807, 9223372036854775807, 0, 1)");
   const table = tableRef("market", "weights", { x: t.Int64, w: t.Int64, u: t.UInt64, v: t.UInt64 });
   // 2^63 - 1 weighted by itself twice is 2^63 - 1; (2^64 - 1)² + 0 over 2^64 weights. In 64 bits the first product wraps to 1.
   for (const settings of REDUCTION_SETTINGS) near(db.run(table.agg((r) => ({ a: r.x.wavg(r.w), b: r.u.wavg(r.v) })), settings), [{ a: 2 ** 63 - 1, b: (2 ** 64 - 1) ** 2 / 2 ** 64 }], JSON.stringify(settings));
+});
+
+test("S11, S14 [fixture]: wavg computes in Float64 from its values as Float64, an integer too: past 2^53 it is not the quotient of the exact sums, a float weighted by integers keeps its fraction, and under distinct two integers one Float64 stands for are two pairs (decision 0041, E19)", () => {
+  db.exec("CREATE TABLE market.rounding (g String, x Int64, w Int64, f Float64) ENGINE = Memory");
+  db.exec(`INSERT INTO market.rounding VALUES ('cancel', 7, -9223372036854775807, 0.5), ('cancel', 3, 9223372036854775806, 1.5),
+    ('past', 1, 9007199254740993, 0.5), ('past', 0, 1, 1.5),
+    ('pairs', 9007199254740992, 1, 0.5), ('pairs', 9007199254740993, 1, 0.5), ('pairs', 0, 2, 0.5), ('pairs', 0, 2, 0.5)`);
+  const table = tableRef("market", "rounding", { g: t.String, x: t.Int64, w: t.Int64, f: t.Float64 });
+  const frame = table.groupBy("g").agg((r) => ({ a: r.x.wavg(r.w), d: r.x.wavg(r.w).distinct(), m: r.f.wavg(r.x) })).sortBy("g");
+  // An integer is written as a Float64, and under distinct in 256 bits, which the function takes as one (E19, weights.ts).
+  assert.match(frame.sql().sql, /avgWeightedOrNull\(toFloat64\(_chdf_0\.`x`\), toFloat64\(_chdf_0\.`w`\)\) AS `a`, avgWeightedDistinctOrNull\(toInt256\(_chdf_0\.`x`\), toInt256\(_chdf_0\.`w`\)\) AS `d`, avgWeightedOrNull\(_chdf_0\.`f`, toFloat64\(_chdf_0\.`x`\)\) AS `m`/);
+  // By hand, group by group:
+  //   cancel: the weights -(2^63 - 1) and 2^63 - 2 sum to -1 and Σ(x·w) is 1 - 2^65, so the exact sums give 2^65 - 1. As Float64 each
+  //           weight is 2^63: Σ(x·w) is -7·2^63 + 3·2^63 and the weights sum to 0, which is -inf. f weighted by x: (3.5 + 4.5) / 10.
+  //   past:   the weights 2^53 + 1 and 1 sum to 2^53 + 2, and (2^53 + 1) / (2^53 + 2) is 0.9999999999999999. As Float64 the first
+  //           weight is 2^53 and one more does not move it: 2^53 / 2^53 is 1. f weighted by x: 0.5 / 1.
+  //   pairs:  x 2^53 and 2^53 + 1 are one Float64. Every row: (2^53 + 2^53) / 6. The distinct pairs are three as integers, (2^53, 1),
+  //           (2^53 + 1, 1) and (0, 2): (2^53 + 2^53) / 4, which is 2^52; taken apart as Float64 they would be two, and 2^53 / 3.
+  //           f weighted by x: every f is 0.5.
+  const due: Record<string, Due>[] = [
+    { g: "cancel", a: "-inf", d: "-inf", m: 0.8 },
+    { g: "pairs", a: 2 ** 54 / 6, d: "4503599627370496", m: 0.5 },
+    { g: "past", a: "1", d: "1", m: 0.5 },
+  ];
+  for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
+});
+
+test("S12, S11 [fixture]: var, std, cov and corr of a Decimal take its values as Float64, at 18 digits and at 38 (decision 0041)", () => {
+  db.exec("CREATE TABLE market.decimals (x Decimal(18, 4), y Nullable(Decimal(38, 10))) ENGINE = Memory");
+  db.exec("INSERT INTO market.decimals VALUES (1.5, 2), (2.5, 3), (4, 7), (100, NULL)");
+  const table = tableRef("market", "decimals", { x: t.Decimal(18, 4), y: t.Nullable(t.Decimal(38, 10)) });
+  const frame = table.agg((r) => ({
+    v1: r.y.var(), v0: r.y.var({ ddof: 0 }), s1: r.y.std(), c1: r.x.cov(r.y), c0: r.x.cov(r.y, { ddof: 0 }), r: r.x.corr(r.y), d: r.x.cov(r.y).distinct(),
+  }));
+  // y is 2, 3 and 7: mean 4, squared deviations 4 + 1 + 9: 14/2 and 14/3. The pairs are the three rows where y is present (S21): x
+  // 1.5, 2.5 and 4 has mean 8/3 and deviations -7/6, -1/6 and 4/3, so a co-moment of 7/3 + 1/6 + 4 = 6.5: 6.5/2 and 6.5/3; the
+  // squared deviations of x sum to 19/6, so corr is 6.5 / √(19/6 · 14). Every pair is distinct.
+  const due: Record<string, Due>[] = [{ v1: 7, v0: 14 / 3, s1: Math.sqrt(7), c1: 3.25, c0: 6.5 / 3, r: 6.5 / Math.sqrt((19 / 6) * 14), d: 3.25 }];
+  for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
 });
 
 test("§10 staging [fixture]: a measure decision 0041 lowered stands in HAVING, as a sort key, and as the only measure of a reduction of every row a projection follows, as it is written (decision 0039)", () => {

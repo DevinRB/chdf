@@ -1074,6 +1074,7 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "cov: with a reduction": ["E-COMBO", () => r.x.cov(r.n.sum() as never)],
     "cov: of a reduction": ["E-COMBO", () => (r.x.sum() as unknown as { cov(other: unknown): unknown }).cov(r.n)],
     "wavg: of a decimal, whose type waits for S13": ["E-CAPABILITY", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).c.p.wavg(probe.c.n)],
+    "wavg: by a decimal weight, which waits for S13 too": ["E-CAPABILITY", () => probe.c.n.wavg(tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).c.p as never)],
     "ewm: no halflife": ["E-TYPE", () => r.x.ewm({} as never)],
     "ewm: a halflife in months": ["E-TYPE", () => r.x.ewm({ halflife: "1mo" as never })],
     "ewm: a halflife of no rows": ["E-TYPE", () => r.x.ewm({ halflife: { rows: 0 } })],
