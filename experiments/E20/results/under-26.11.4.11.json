@@ -1,0 +1,33 @@
+{
+ "engine": "ClickHouse 26.11.4.11",
+ "date": "2026-11-28",
+ "types": [
+  "Decimal(9, 2)",
+  "Decimal(18, 4)",
+  "Decimal(38, 10)",
+  "Decimal(38, 38)",
+  "Decimal(38, 0)",
+  "Decimal(76, 4)",
+  "Int32",
+  "Int64",
+  "UInt64",
+  "Int128",
+  "UInt128",
+  "Int256",
+  "UInt256"
+ ],
+ "results": [
+  {
+   "table": "Memory",
+   "statements": 13560,
+   "refused": 42,
+   "notNull": []
+  },
+  {
+   "table": "MergeTree",
+   "statements": 13560,
+   "refused": 42,
+   "notNull": []
+  }
+ ]
+}
