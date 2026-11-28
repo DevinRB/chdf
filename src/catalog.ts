@@ -213,6 +213,5 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     }),
     annotate: later("annotate"),
     info: later("info"),
-    guide: later("guide", "Import guide from chdf/guide (decision 0022)."),
   });
 }

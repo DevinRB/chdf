@@ -135,7 +135,8 @@ const WAITS: Waits = [
   [39, "S2", ["toSource", "parseSource"]],
   // A frame built offline runs once it is attached. So does a dynamic one, `tableRef` with no columns, whose every
   // column is of no known type until a server says: it compiles next to nothing before that.
-  [41, "W1", ["connect", "Connection.capabilities", "Connection.attach", "Connection.view", "Connection.inline", "Connection.doctor", "Connection.disconnect", "DynamicAccessors.*"]],
+  // `connection.query` is the fourth escape hatch, a whole statement as a frame: its schema is the server's (decision 0048).
+  [41, "W1", ["connect", "Connection.capabilities", "Connection.attach", "Connection.view", "Connection.inline", "Connection.query", "Connection.doctor", "Connection.disconnect", "DynamicAccessors.*"]],
   [42, "W2", ["Table.numRows", "Table.columns", "Table.meta", "Table.col", "Table.rows", "Table.detach", "Column.*", "DecimalValue.*", "InstantValue.*", "DateValue.*"]],
   [43, "W3", ["Table.toArrow", "Frame.toArrow"]],
   [44, "W4", ["Frame.collect", "Frame.head", "Frame.show", "Frame.scalar", "Frame.stream", "Frame.schema", "Frame.estimate", "Frame.explain"]],
@@ -144,8 +145,8 @@ const WAITS: Waits = [
   [46, "M2", ["DateAccessors.dt.floor", "Frame.checkCausal", "Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
   [47, "M3", ["Frame.values", "Frame.describe", "Connection.observe"]],
   [49, "M5", ["toLocal", "LocalFrame.*"]],
-  // No package builds these, and no milestone of the spec names them. Where they go is the owner's to say.
-  [185, "owner", ["fn", "aggFn", "sql", "Connection.query", "Catalog.guide"]],
+  // The escape hatches, which the owner put in M1A (decision 0048).
+  [188, "A16", ["fn", "aggFn", "sql"]],
 ];
 
 /** Each member with what it waits for, where it is not built. Throws where the table and the library disagree. */
