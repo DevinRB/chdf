@@ -1187,7 +1187,7 @@ test("S13 [fixture]: the mean and the wavg of a decimal stay decimal: the exact 
     (6, '2', 3, '2', '1'), (6, '2', 3, '2', '1'), (6, '4', 5, '4', '1')`);
   const means = tableRef("market", "means32", { g: t.UInt8, p: t.Decimal(18, 4), w: t.Nullable(t.Int32), d: t.Decimal(38, 10), dw: t.Decimal(18, 4) });
   // The controls: the server's avg of a decimal is a Float64, and it has no avgWeighted of one, by an integer or by a decimal.
-  assert.deepEqual(db.query("SELECT toTypeName(avg(p)) AS mean FROM market.means32"), [{ mean: "Float64" }]);
+  assert.deepEqual(db.query("SELECT toTypeName(avg(p)) AS mean FROM market.means32 SETTINGS aggregate_functions_null_for_empty = 0"), [{ mean: "Float64" }]);
   for (const weight of ["toInt32(1)", "dw"]) assert.throws(() => db.query(`SELECT avgWeighted(p, ${weight}) FROM market.means32`), /Code: 43\b/, weight);
   const frame = means.groupBy("g").agg((r) => ({ mean: r.p.mean(), wavg: r.p.wavg(r.w), by: r.p.wavg(r.dw), wide: r.d.mean(), where: r.p.mean().where(r.w.gt(1)), distinct: r.p.mean().distinct(), float: r.w.wavg(r.p) })).sortBy("g");
   const due = [
