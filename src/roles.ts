@@ -44,6 +44,9 @@ const quote = (name: string): string => JSON.stringify(name);
 const mark = (key: Listed, column: string): string => `${key}\0${column}`;
 const lost = (role: Key, verb: number, reason: string, column?: string): RoleDrop => Object.freeze(column === undefined ? { role, verb, reason } : { role, column, verb, reason });
 
+/** A list of a frame's roles, from the map it was worked out in. */
+const listOf = <T>(list: ReadonlyMap<string, T>): readonly (readonly [string, T])[] => Object.freeze([...list].map((pair) => Object.freeze(pair)));
+
 /** The columns a measure names beside its own. */
 const beside = (m: Measure): readonly string[] => (m.kind === "ratio" ? [m.numerator, m.denominator] : m.kind === "snapshot" ? m.entityKey : []);
 const moved = (m: Measure, to: readonly string[]): Measure =>
@@ -99,7 +102,7 @@ function declare(base: Facts, roles: Roles, verb: number): Facts {
         if (key === "dimensions" && (one as Dimension).enabled === false) list.delete(column);
         else list.set(column, one);
       }
-      (out as Record<string, unknown>)[key] = Object.freeze([...list].map((pair) => Object.freeze(pair)));
+      (out as Record<string, unknown>)[key] = listOf(list);
     } else {
       (out as Record<string, unknown>)[key] = value;
       inferred.delete(key);
@@ -288,7 +291,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     if (leaves.some((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     for (const leaf of leaves) carried.add(leaf);
   }
-  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "No output carries it: the sum of an additive measure does, and the mean, first or last of a snapshot whose entity key is among the group keys.", column));
+  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "No output carries it: a sum carries an additive measure, and a mean, first or last a snapshot whose entity key is among the keys.", column));
   out.measures = Object.freeze(measures);
   return after(from, verb, out, inferred, drops);
 }
@@ -328,7 +331,7 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
     const at = drops.findIndex((drop) => drop.role === "measures" && drop.column === name && canonicalText(before.get(name)) === canonicalText(sum));
     if (at >= 0) drops.splice(at, 1);
   }
-  if (measures.size) out.measures = Object.freeze([...measures].map((pair) => Object.freeze(pair)));
+  if (measures.size) out.measures = listOf(measures);
   return after(from, verb, out, inferred, drops);
 }
 
@@ -373,7 +376,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
       list.set(column, value);
       if (mine.inferred.has(mark(key, column))) inferred.add(mark(key, column));
     }
-    (out as Record<string, unknown>)[key] = Object.freeze([...list].map((pair) => Object.freeze(pair)));
+    (out as Record<string, unknown>)[key] = listOf(list);
   }
   return after(left, verb, out, inferred, drops);
 }

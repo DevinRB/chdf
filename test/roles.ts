@@ -397,6 +397,8 @@ function declared(m: Model, roles: Roles): Outcome {
  * its type, `right` is the model of the quotes, and `base` that of the table the chain began from.
  */
 export function expected(m: Model, step: Step, kinds: ReadonlyMap<string, string>, right: Model, base: Model): Outcome {
+  // `pipe(fn)` is `fn(frame)`.
+  if (step.verb === "pipe") return expected(m, step.inner, kinds, right, base);
   // A law stated of a frame that is an `expect` joins that node. Every other verb that makes a node makes one more.
   if (step.verb === "expect") return m.expects ? { model: m } : { model: { ...(same(m) as { model: Model }).model, expects: true } };
   const made = rowOf(m, step, kinds, right, base);
@@ -460,7 +462,6 @@ function rowOf(m: Model, step: Step, kinds: ReadonlyMap<string, string>, right: 
       const fold = (claim: Claim): Claim => (claim.role !== "knownAt" || m.bounded ? claim : { ...claim, say: (n) => ({ column: n[0], collapsed: true }) });
       return { model: { ...picked, claims: picked.claims.map(fold) } };
     }
-    // `pipe(fn)` is `fn(frame)`.
     case "pipe": return expected(m, step.inner, kinds, right, base);
     case "withRoles": return declared(m, step.roles);
   }
@@ -567,8 +568,12 @@ export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
   groupBy: "groupBy().agg()", agg: "agg", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
 
-/** One step for a frame with these columns: `kinds` gives each column's kind, and `model` what the oracle knows of the frame. */
-export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>, model: Model, fresh: () => string, inner = false): Step {
+/**
+ * One step for a frame with these columns: `kinds` gives each column's kind, and `model` what the oracle knows of the
+ * frame. `prefer` is a verb to draw where the frame can take it: what a filter does to `knownAt` shows only in the
+ * `latestBy` after it.
+ */
+export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>, model: Model, fresh: () => string, inner = false, prefer?: Step["verb"]): Step {
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const names = [...kinds.keys()];
   const of = (kind: string): string[] => names.filter((name) => kinds.get(name) === kind);
@@ -602,12 +607,16 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     });
   const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union"];
   if (times.length) verbs.push("last");
+  // Where there is a `knownAt`, more filters: one may hold it.
+  if (model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
   if (!inner) verbs.push("pipe");
   // A join needs its keys on both sides, and names of the result that do not collide.
   if (["sym", "ts"].every((name) => kinds.has(name)) && !names.some((name) => /_q$|^(bid|size|src)$/.test(name))) verbs.push("join", "join", "asofJoin");
-  const verb = pick(verbs);
+  const verb = prefer && verbs.includes(prefer) ? prefer : pick(verbs);
+  const known = model.claims.find((claim) => claim.role === "knownAt")?.names[0];
   switch (verb) {
-    case "filter": return { verb, on: column(), hold: pick(["le", "lt", "eq", "turned", "and", "param", "ge", "optional", "or", "column", "not"] as const) };
+    // The `knownAt` column often, where there is one: a filter holds it to an instant, or does not.
+    case "filter": return { verb, on: known !== undefined && kinds.has(known) && next() < 0.4 ? known : column(), hold: pick(HOLDS) };
     case "select": return { verb, names: some(names, Math.min(names.length, 5)).map((name) => (next() < 0.5 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i) };
     case "selectAs": {
       const out = new Map<string, Value>();
@@ -638,9 +647,10 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     case "agg": return { verb, measures: reductions() };
     case "join": return { verb, how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q" };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
-    case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : drawDeclared(next, kinds, model, 0.5))) };
+    // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
+    case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5))) };
     case "latestBy": return { verb, key: some(names, 2), orderBy: some(names, 2) };
-    case "pipe": return { verb, inner: drawStep(next, kinds, model, fresh, true) };
+    case "pipe": return { verb, inner: drawStep(next, kinds, model, fresh, true, prefer) };
     case "withRoles": return { verb, roles: drawDeclared(next, kinds, model, 1) };
     case "expect": return { verb, column: pick(names) };
     default: return { verb };
@@ -673,15 +683,46 @@ function drawDeclared(next: () => number, kinds: ReadonlyMap<string, string>, mo
     roles["measures"] = [[column, roll < 0.2 && others.length > 1 ? { kind: "ratio", numerator: others[0], denominator: others[1] } : roll < 0.4 && strings.length ? { kind: "snapshot", entityKey: [pick(strings)] } : { kind: "additive", ...(next() < 0.6 ? { unit: pick(["shares", "usd"]) } : {}) }]];
   }
   if (strings.length && chance(0.35)) roles["dimensions"] = [[pick(strings), next() < 0.25 ? { enabled: false } : next() < 0.3 ? { values: ["a", "b"] } : {}]];
+  // A role the frame has by inference, said again as it is: the same role, and annotated from here on.
+  const inferred = model.claims.filter((claim) => claim.inferred && claim.names.every((name) => kinds.has(name)));
+  if (inferred.length && chance(0.25)) {
+    const claim = pick(inferred);
+    roles[claim.role] = claim.role === "measures" || claim.role === "dimensions" ? [claim.say(claim.names)] : claim.say(claim.names);
+  }
   // `withRoles` takes at least one role.
   if (!Object.keys(roles).length) roles["appendOnly"] = true;
   return roles as Roles;
 }
 
-/** A case: roles for the two tables, and a chain of one to three steps the builders take. */
+const HOLDS: readonly Hold[] = ["le", "lt", "eq", "turned", "and", "param", "ge", "optional", "or", "column", "not"];
+
+/**
+ * A chain whose verbs only show together, which a draw of one verb at a time meets too rarely: a filter on the `knownAt`
+ * column, another filter or none, and then the pick of the latest row; and an inferred role said again, then a union
+ * with the table as it was, where the role is annotated in one input and inferred in the other.
+ */
+function scripted(next: () => number, trades: TableRoles): Case["steps"] | undefined {
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const roll = next();
+  const known = (trades.annotated.knownAt ?? trades.inferred.knownAt)?.column;
+  if (roll < 0.07 && known !== undefined) {
+    const between: Step[] = next() < 0.5 ? [{ verb: "filter", on: next() < 0.5 ? known : pick(["qty", "sym", "ts"]), hold: pick(HOLDS) }] : [];
+    return [{ verb: "filter", on: known, hold: pick(HOLDS) }, ...between, { verb: "latestBy", key: ["sym"], orderBy: ["seq"] }];
+  }
+  const inferred = (["eventTime", "entityKeys"] as const).filter((key) => trades.inferred[key] !== undefined && trades.annotated[key] === undefined);
+  if (roll < 0.11 && inferred.length) {
+    const key = pick(inferred);
+    return [{ verb: "withRoles", roles: { [key]: trades.inferred[key] } }, { verb: "union", others: next() < 0.5 ? [{}] : [{}, {}] }];
+  }
+  return undefined;
+}
+
+/** A case: roles for the two tables, and a chain of one to four steps the builders take. */
 export function drawCase(next: () => number): Case {
   const trades = drawRoles(next, TRADES);
   const quotes = drawRoles(next, QUOTES, 0.8);
+  const script = scripted(next, trades);
+  if (script) return { trades, quotes, steps: script };
   const tables = tablesOf({ trades, quotes });
   let frame = tables.trades;
   let model = scanned(trades);
@@ -689,9 +730,12 @@ export function drawCase(next: () => number): Case {
   const steps: Step[] = [];
   let made = 0;
   const fresh = (): string => `n${++made}`;
-  for (let wanted = 1 + Math.floor(next() * 3), tries = 0; steps.length < wanted && tries < 40; tries++) {
+  // After a filter on the `knownAt` column, the pick of the latest row that shows what the filter held: at once, or a step later.
+  let pending = 0;
+  for (let wanted = 1 + Math.floor(next() * 4), tries = 0; steps.length < wanted && tries < 50; tries++) {
     const kinds = new Map(frame.cols.map((col) => [col.name, col.rt.kind]));
-    const step = drawStep(next, kinds, model, fresh);
+    const hint = next();
+    const step = drawStep(next, kinds, model, fresh, false, pending > 0 ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined);
     const want = expected(model, step, kinds, right, scanned(trades));
     let after: Fr;
     try {
@@ -705,14 +749,19 @@ export function drawCase(next: () => number): Case {
     }
     steps.push(step);
     if (!("model" in want)) break;
+    const known = model.claims.find((claim) => claim.role === "knownAt")?.names[0];
+    pending = step.verb === "filter" && step.on === known ? 2 : pending - 1;
     frame = after;
     model = want.model;
   }
   return { trades, quotes, steps };
 }
 
-/** Why a case does not hold, or nothing: after each step, what the frame says of its roles is what the oracle says, and `E-ROLE` falls where it says. */
-export function violates(c: Case): string | undefined {
+/**
+ * Why a case does not hold, or nothing: after each step, what the frame says of its roles is what the oracle says, and
+ * `E-ROLE` falls where it says. `observe` is told of each step that held: the roles before it, and after it where it built.
+ */
+export function violates(c: Case, observe?: (step: Step, before: FrameRoles, after: FrameRoles | undefined) => void): string | undefined {
   const tables = tablesOf(c);
   const right = scanned(c.quotes);
   const base = scanned(c.trades);
@@ -731,11 +780,16 @@ export function violates(c: Case): string | undefined {
       code = error.code;
     }
     const what = `step ${i + 1}, ${step.verb}`;
-    if (!("model" in want)) return code === want.error ? undefined : `${what}: ${code ?? "no error"}, where ${want.error} belongs`;
+    if (!("model" in want)) {
+      if (code !== want.error) return `${what}: ${code ?? "no error"}, where ${want.error} belongs`;
+      observe?.(step, frame.roles(), undefined);
+      return undefined;
+    }
     // A step the builders refuse for a reason of their own is not a case: a shrunk case may name a column that is gone.
     if (!after) return code === "E-ROLE" ? `${what}: E-ROLE, and no measure is aggregated against its kind` : undefined;
     const wrong = differs(after.roles(), want.model);
     if (wrong) return `${what}: ${wrong}`;
+    observe?.(step, frame.roles(), after.roles());
     frame = after;
     model = want.model;
   }

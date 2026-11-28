@@ -1,7 +1,7 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-11-28T19:35:09Z",
+  "pulledAt": "2026-11-28T20:46:07Z",
   "catalogVersion": "1f1784f4d0f378cfdc55f13776453458",
   "tables": [
     {
@@ -134,7 +134,12 @@
       "constraints": [],
       "roles": {
         "inferred": {"dimensions":[["state",{}],["kind",{}],["milestone",{}],["status",{}],["assignee",{}],["owner",{}]]},
-        "annotated": {"dimensions":[["kind",{"values":["package","experiment","decision","friction","bug"]}]]}
+        "annotated": {
+          "dimensions": [["kind",{"values":["package","experiment","decision","friction","bug"]}]],
+          "uniqueOrder": true,
+          "eventTime": "created_at",
+          "entityKeys": ["number"]
+        }
       }
     },
     {
@@ -364,7 +369,10 @@
         }
       ],
       "constraints": [],
-      "roles": {"inferred":{"dimensions":[["state",{}],["ci",{}]]},"annotated":{}}
+      "roles": {
+        "inferred": {"dimensions":[["state",{}],["ci",{}]]},
+        "annotated": {"measures":[["hours_open",{"unit":"h","kind":"additive"}]],"uniqueOrder":true,"eventTime":"created_at","entityKeys":["number"]}
+      }
     },
     {
       "database": "chdf",
@@ -425,7 +433,13 @@
       "constraints": [],
       "roles": {
         "inferred": {"dimensions":[["workflow",{}],["event",{}],["conclusion",{}]]},
-        "annotated": {"dimensions":[["conclusion",{"values":["success","failure","cancelled","skipped"]}]]}
+        "annotated": {
+          "dimensions": [["conclusion",{"values":["success","failure","cancelled","skipped"]}]],
+          "measures": [["duration_s",{"unit":"s","kind":"additive"}]],
+          "tieBreakSeq": "id",
+          "eventTime": "created_at",
+          "entityKeys": ["workflow"]
+        }
       }
     }
   ],

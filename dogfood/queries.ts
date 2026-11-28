@@ -238,7 +238,9 @@ export const questions: readonly Question[] = [
   {
     id: "ci-week",
     asks: "How has CI behaved over the last seven days?",
-    frame: () => runs.last("7d", { on: "created_at" }).groupBy("conclusion").agg(() => ({ runs: count() })),
+    // The seven days are of the time a run happened at, which the model says is `created_at` (dogfood/tables.ts): the
+    // verb takes the event-time role and writes the column into the plan (spec §8.5).
+    frame: () => runs.last("7d").groupBy("conclusion").agg(() => ({ runs: count() })),
   },
   {
     id: "ci-hours",

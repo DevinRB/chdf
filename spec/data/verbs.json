@@ -88,7 +88,7 @@
       "schema": "`value`",
       "order": "total by `value`",
       "notes": "One row per distinct value of a column, without counts. NULL is a value unless `dropNull` (S5). §4.4, §12.2",
-      "clocks": "Dropped.",
+      "clocks": "What names the column alone is kept on `value`, as the `select` and the `distinct` or the aggregation they expand to keep it (§3.1). The rest is dropped.",
       "measures": "`value` keeps a dimension role; `count` has none.",
       "staging": null
     },
@@ -97,7 +97,7 @@
       "schema": "`value`, `count`",
       "order": "total: count, then value",
       "notes": "pandas' `value_counts`: one row per value of a column with its row count. Expands to `groupBy`, `count` and `sortBy`. NULL is a value (S5). §4.4",
-      "clocks": "Dropped.",
+      "clocks": "What names the column alone is kept on `value`, as the `select` and the `distinct` or the aggregation they expand to keep it (§3.1). The rest is dropped.",
       "measures": "`value` keeps a dimension role; `count` has none.",
       "staging": null
     },
@@ -115,7 +115,7 @@
       "schema": "keys + reductions",
       "order": "none",
       "notes": "S4, S5",
-      "clocks": "Dropped unless aggregated explicitly.",
+      "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. Otherwise dropped.",
       "measures": "As above.",
       "staging": null
     },
@@ -124,7 +124,7 @@
       "schema": "reductions",
       "order": "one row",
       "notes": "The whole frame as one group: `groupBy` with no keys (S4).",
-      "clocks": "Dropped unless aggregated explicitly.",
+      "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. Otherwise dropped.",
       "measures": "As above.",
       "staging": null
     },
@@ -134,7 +134,7 @@
       "order": "none",
       "notes": "S16",
       "clocks": "`eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if there is none.**",
-      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean` but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately.",
+      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -142,7 +142,7 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "The left side's. With `knownAt` on both sides the output is the row-wise maximum.",
+      "clocks": "The left side's. With `knownAt` on both sides the row is known at the later of the two, which is a column of neither: the role is dropped.",
       "measures": "Each side's.",
       "staging": null
     },
@@ -160,8 +160,8 @@
       "schema": "same",
       "order": "none",
       "notes": "Schemas must match by name and type.",
-      "clocks": "Kept where both inputs agree.",
-      "measures": "Kept where both agree.",
+      "clocks": "Kept where every input agrees.",
+      "measures": "Kept where every input agrees.",
       "staging": null
     },
     {
@@ -169,7 +169,7 @@
       "schema": "same",
       "order": "none",
       "notes": "S10",
-      "clocks": "Kept only if preceded by a filter $\\text{knownAt} \\le \\text{asOf}$. Otherwise `knownAt` is marked `collapsed`.",
+      "clocks": "Kept. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
       "measures": "Kept.",
       "staging": null
     },
@@ -204,7 +204,7 @@
   "propagation": [
     {
       "name": "FINAL",
-      "clocks": "Kept only if preceded by a filter $\\text{knownAt} \\le \\text{asOf}$. Otherwise `knownAt` is marked `collapsed`.",
+      "clocks": "Kept. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
       "measures": "Kept."
     },
     {

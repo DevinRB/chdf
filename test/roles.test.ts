@@ -14,12 +14,12 @@ import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
 import { ChdfError, canonicalize, catalog, count, fn, loadPlan, rolesOf, sql as rawSql, t, tableRef } from "../src/index.ts";
-import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
 import { applySteps, generateCase, rng, tableOf } from "./generate.ts";
-import { ROW_OF, QUOTES, TRADES, apply, drawCase, shrink, snapshot, tablesOf, violates } from "./roles.ts";
+import { ROW_OF, QUOTES, TRADES, drawCase, shrink, snapshot, tablesOf, violates } from "./roles.ts";
 
-const CASES = Number(process.env["CHDF_ROLES_CASES"] ?? 1500);
+/** Every mutant of experiments/A7 is found within 1 600 of these cases. */
+const CASES = Number(process.env["CHDF_ROLES_CASES"] ?? 2500);
 const NONE: TableRoles = { inferred: {}, annotated: {} };
 const hour = { kind: "fixed", ns: "3600000000000" } as const;
 
@@ -54,37 +54,28 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
 test("L12 [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, read the oracle against it, and then pin the new hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "PINNED", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "0864ef799272f3bc90081c647a305a5a", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
 
   const reached: Record<string, number> = {};
+  // What the cases held: a refusal, a role lost, roles all kept, an inferred role carried, and a pick of the latest row that folded or was held.
   const seen = { refused: 0, lost: 0, kept: 0, inferred: 0, folded: 0, held: 0, steps: 0 };
   const lostRoles = new Set<string>();
   for (let seed = 1; seed <= CASES; seed++) {
     const c = drawCase(rng(seed));
-    const wrong = violates(c);
-    if (wrong !== undefined) {
-      const least = shrink(c, (candidate) => violates(candidate) !== undefined);
-      assert.fail(`seed ${seed}: ${wrong}\n  the least case that fails: ${violates(least)}\n  ${JSON.stringify(least)}`);
-    }
-    // What the cases held, for the counts below.
-    const tables = tablesOf(c);
-    let frame: Fr = tables.trades;
-    for (const step of c.steps) {
+    const wrong = violates(c, (step, before, after) => {
       reached[ROW_OF[step.verb]] = (reached[ROW_OF[step.verb]] ?? 0) + 1;
       seen.steps++;
-      const before = frame.roles();
-      try {
-        frame = apply(frame, step, tables.quotes, tables.trades);
-      } catch {
-        seen.refused++;
-        break;
-      }
-      const after = frame.roles();
+      if (!after) return void seen.refused++;
       if (after.dropped.length > before.dropped.length) seen.lost++;
       else if (Object.keys(after.roles).length) seen.kept++;
       for (const drop of after.dropped.slice(before.dropped.length)) lostRoles.add(drop.role);
       if (after.inferred.length) seen.inferred++;
-      if (step.verb === "latestBy" && after.roles.knownAt) seen[after.roles.knownAt.collapsed && !before.roles.knownAt?.collapsed ? "folded" : "held"]++;
+      // A `knownAt` that was not folded before the pick: folded by it, or held by a filter.
+      if (step.verb === "latestBy" && before.roles.knownAt && !before.roles.knownAt.collapsed) seen[after.roles.knownAt?.collapsed ? "folded" : "held"]++;
+    });
+    if (wrong !== undefined) {
+      const least = shrink(c, (candidate) => violates(candidate) !== undefined);
+      assert.fail(`seed ${seed}: ${wrong}\n  the least case that fails: ${violates(least)}\n  ${JSON.stringify(least)}`);
     }
   }
 
@@ -101,7 +92,8 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
   assert.deepEqual([...lostRoles].sort(), ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"]);
 
   // The shrinker finds the part that matters: a property that fails on any union shrinks to a union alone, over tables with no role.
-  const united = Array.from({ length: CASES }, (_, i) => drawCase(rng(i + 1))).find((c) => c.steps.length > 1 && c.steps.some((step) => step.verb === "union"))!;
+  let united = drawCase(rng(1));
+  for (let seed = 2; !(united.steps.length > 1 && united.steps.some((step) => step.verb === "union")); seed++) united = drawCase(rng(seed));
   const least = shrink(united, (c) => c.steps.some((step) => step.verb === "union"));
   assert.deepEqual([least.steps.map((step) => step.verb), least.trades, least.quotes], [["union"], NONE, NONE]);
 });
