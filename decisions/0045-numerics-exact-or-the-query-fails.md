@@ -6,7 +6,7 @@
 
 Experiment E20 measured it. For every pair of six decimal and eight integer types, over every pair of the ends, the ordinary values, the ties and the zeros of each, as the columns are and as `Nullable`, on a Memory and a MergeTree table, it asked the forms below and, beside them, the operators as the server takes them, and compared every row with an exact answer in `bigint`: 538 001 statements and 30 034 593 rows over the three engines, 14 353 653 of the rows by a proposed form. Each proposed form was right in every row, on all three engines, under every profile. The server's own operators were not:
 
-- a product of two decimals of 38 digits wraps with no error, whatever `decimal_check_overflow` says, and a sum of two of different places wraps where one is rescaled;
+- a product of two decimals of 38 digits wraps with no error, whatever `decimal_check_overflow` says, and a sum of two of different places wraps where one is rescaled. The server's documentation says as much: the overflow check is not implemented for `Decimal128` and `Decimal256`, and an overflow returns an incorrect result with no exception;
 - an integer beside a decimal is taken at the decimal's width, whatever its own;
 - the quotient has the places of its dividend, truncates, refuses a dividend of fewer places than its divisor (error 69), and fails on a zero divisor;
 - `divideDecimal` fails on a zero divisor and on a NULL one, is wrong for a divisor of 76 digits and for the dividend −2^255, and on 26.8 gives 0 for a dividend of one digit;
