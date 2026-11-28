@@ -8,7 +8,9 @@
 //              contracts, must return a frame whose plan loads back from its
 //              canonical bytes as the same plan
 //   specified  it exists and refuses with E-CAPABILITY (or needs a transport
-//              that does not exist yet)
+//              that does not exist yet). Each one names the issue of the
+//              package that builds it (WAITS, below), so that nothing the
+//              contracts specify is left with nobody to build it
 //   missing    the contracts name it and nothing is there: a gate failure,
 //              because code that type-checks would fail as "not a function"
 //
@@ -30,6 +32,8 @@ export interface Member {
   readonly group: string;
   readonly name: string;
   readonly status: Status;
+  /** For a member that is not built: the issue of the package that builds it, and what the plan calls that package. */
+  readonly waits?: { readonly issue: number; readonly package: string };
 }
 export interface Coverage {
   readonly members: readonly Member[];
@@ -113,6 +117,58 @@ function status(receiver: unknown, path: string): Status {
   }
 }
 
+/**
+ * For every member that is not built, the issue of the package that builds it (decision 0046). Read from the
+ * plan, from decisions 0025 and 0028, and from the issues themselves. `Interface.*` is every member of an
+ * interface none of whose members is built.
+ *
+ * The probe holds this table both ways. A member that is not built and has no row fails it: whoever specifies
+ * a member says who builds it. A row whose member is built, or is nothing the contracts name, fails it too: the
+ * pull request that builds a member takes its row out. Whether the issue is still open is the status report's
+ * to say, from the repository: a member that waits for a closed issue was left behind.
+ */
+const WAITS: readonly (readonly [issue: number, name: string, members: readonly string[]])[] = [
+  [29, "A7", ["rolesOf", "Frame.roles", "Frame.ledger", "Catalog.annotate"]],
+  [36, "A14", ["Frame.info", "Catalog.info"]],
+  [38, "S1", ["expr"]],
+  [39, "S2", ["toSource", "parseSource"]],
+  // A frame built offline runs once it is attached. So does a dynamic one, `tableRef` with no columns, whose every
+  // column is of no known type until a server says: it compiles next to nothing before that.
+  [41, "W1", ["connect", "Connection.capabilities", "Connection.attach", "Connection.view", "Connection.inline", "Connection.doctor", "Connection.disconnect", "DynamicAccessors.*"]],
+  [42, "W2", ["Table.numRows", "Table.columns", "Table.meta", "Table.col", "Table.rows", "Table.detach", "Column.*", "DecimalValue.*", "InstantValue.*", "DateValue.*"]],
+  [43, "W3", ["Table.toArrow", "Frame.toArrow"]],
+  [44, "W4", ["Frame.collect", "Frame.head", "Frame.show", "Frame.scalar", "Frame.stream", "Frame.schema", "Frame.estimate", "Frame.explain"]],
+  // A date's `dt.floor` waits for the rule that says at which instant a date begins, as `resample` and `last` on a date do
+  // (spec §5.2). The constructors packs build on arrive with the first pack that needs them.
+  [46, "M2", ["DateAccessors.dt.floor", "Frame.checkCausal", "Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
+  [47, "M3", ["Frame.values", "Frame.describe", "Connection.observe"]],
+  [49, "M5", ["toLocal", "LocalFrame.*"]],
+  // No package builds these, and no milestone of the spec names them. Where they go is the owner's to say.
+  [185, "owner", ["fn", "aggFn", "sql", "Connection.query", "Catalog.guide"]],
+];
+
+/** Each member with what it waits for, where it is not built. Throws where the table and the library disagree. */
+function waiting(members: readonly Member[]): Member[] {
+  const unbuilt = new Map(members.filter((m) => m.status !== "built").map((m) => [m.name, m]));
+  const waits = new Map<string, { issue: number; package: string }>();
+  const wrong: string[] = [];
+  for (const [issue, name, listed] of WAITS) {
+    for (const entry of listed) {
+      const all = entry.endsWith(".*");
+      const own = all ? members.filter((m) => m.name.startsWith(entry.slice(0, -1))) : members.filter((m) => m.name === entry);
+      if (!own.length) wrong.push(`${entry} is listed as waiting for #${issue}, and the contracts name no such member`);
+      for (const member of own) {
+        if (member.status === "built") wrong.push(`${member.name} is built, and is still listed as waiting for #${issue}${all ? `: name the members of ${entry.slice(0, -2)} that wait one by one` : ""}`);
+        else if (waits.has(member.name)) wrong.push(`${member.name} is listed as waiting for #${waits.get(member.name)!.issue} and for #${issue}`);
+        else waits.set(member.name, { issue, package: name });
+      }
+    }
+  }
+  for (const name of unbuilt.keys()) if (!waits.has(name)) wrong.push(`${name} is not built, and nothing says which package builds it`);
+  if (wrong.length) throw new Error(`dogfood/coverage.ts, WAITS:\n  ${wrong.join("\n  ")}`);
+  return members.map((member) => (waits.has(member.name) ? { ...member, waits: waits.get(member.name)! } : member));
+}
+
 /** The groups whose members make a part of a plan: for these, not refusing is not yet being built. */
 const BUILDERS = new Set(["Frame verbs", "Expressions", "Reductions"]);
 
@@ -133,6 +189,9 @@ function proven(group: string, name: string): Status {
   if (canonicalize(back) !== bytes || planHash(back) !== planHash(plan)) throw new Error(`${name}: the plan its use builds does not load back as itself.`);
   return "built";
 }
+
+/** One member as a line of `dogfood/golden/surface.txt`: what it is, and for one that is not built, who builds it. */
+export const line = (m: Member): string => (m.waits ? `${m.status.padEnd(9)} ${m.name.padEnd(28)} ${m.waits.package} #${m.waits.issue}` : `${m.status.padEnd(9)} ${m.name}`);
 
 export function coverage(): Coverage {
   const specified = surface();
@@ -178,8 +237,10 @@ export function coverage(): Coverage {
     const own = members.filter((m) => m.group === group);
     return { group, built: own.filter((m) => m.status === "built").length, total: own.length };
   });
+  // A member the contracts name and nothing implements is a gate failure of its own, reported by `missing` below.
+  const present = members.some((m) => m.status === "missing") ? members : waiting(members);
   return {
-    members,
+    members: present,
     built: members.filter((m) => m.status === "built").length,
     total: members.length,
     missing: members.filter((m) => m.status === "missing").map((m) => m.name),
@@ -191,7 +252,7 @@ if (import.meta.main) {
   const found = coverage();
   for (const { group, built, total } of found.groups) console.log(`${String(built).padStart(4)} / ${String(total).padEnd(4)} ${group}`);
   console.log(`${String(found.built).padStart(4)} / ${String(found.total).padEnd(4)} built`);
-  if (process.argv.includes("--list")) for (const m of found.members) console.log(`${m.status.padEnd(10)} ${m.name}`);
+  if (process.argv.includes("--list")) for (const m of found.members) console.log(line(m));
   if (found.missing.length) {
     console.error(`missing at run time: ${found.missing.join(", ")}`);
     process.exit(1);

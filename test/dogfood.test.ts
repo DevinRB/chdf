@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { canonicalize, loadPlan, planHash } from "../src/index.ts";
-import { coverage } from "../dogfood/coverage.ts";
+import { coverage, line } from "../dogfood/coverage.ts";
 import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { model } from "../dogfood/model.ts";
@@ -94,7 +94,9 @@ test("the built surface: everything the contracts specify exists at run time", (
   const found = coverage();
   assert.deepEqual(found.missing, [], "the contracts name these and nothing is there; add them, or a stub that refuses with E-CAPABILITY");
   // One line per member. A pull request that builds something shows it here.
-  pinned("surface.txt", `${found.members.map((m) => `${m.status.padEnd(9)} ${m.name}`).join("\n")}\n`);
+  // A member that is not built says which package builds it, by its issue: nothing the contracts specify is nobody's.
+  pinned("surface.txt", `${found.members.map(line).join("\n")}\n`);
+  for (const member of found.members) assert.equal(member.waits === undefined, member.status === "built", member.name);
 });
 
 test("the report renders from the answers", () => {
