@@ -3,7 +3,7 @@
 // question returns shows up as a diff in dogfood/golden/.
 
 import { suite } from "../tools/laws.ts";
-import { lawRows, shape, type Rows } from "./export.ts";
+import { lawRows, memberRows, shape, type Rows } from "./export.ts";
 
 const at = (day: number, hour = 12): string => `2026-11-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00Z`;
 
@@ -115,4 +115,17 @@ const repository = shape(
   Math.floor(Date.parse(NOW) / 1000),
 );
 
-export const fixture: Rows = { ...repository, laws: lawRows(suite(LAWS, RAN).verdicts) };
+// Eight members in the form of the probe's answer. Three are built. Two wait for #8 and one for #19, which are open. One
+// waits for #2, which is closed: it was left behind. And one waits for #99, which the export did not read.
+const MEMBERS = [
+  { group: "Frame verbs", name: "Frame.filter", status: "built" },
+  { group: "Frame verbs", name: "Frame.select", status: "built" },
+  { group: "Expressions", name: "CoreOps.eq", status: "built" },
+  { group: "Frame verbs", name: "Frame.roles", status: "specified", waits: { issue: 8, package: "A6" } },
+  { group: "Frame verbs", name: "Frame.ledger", status: "specified", waits: { issue: 8, package: "A6" } },
+  { group: "Results", name: "Table.rows", status: "specified", waits: { issue: 19, package: "E4" } },
+  { group: "Results", name: "Table.detach", status: "specified", waits: { issue: 2, package: "B3" } },
+  { group: "Local frames", name: "toLocal", status: "specified", waits: { issue: 99, package: "M5" } },
+];
+
+export const fixture: Rows = { ...repository, laws: lawRows(suite(LAWS, RAN).verdicts), members: memberRows(MEMBERS, repository.issues) };

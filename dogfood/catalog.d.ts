@@ -1,4 +1,4 @@
-// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 9bf8cc246620da09590911415d46e985). Do not edit: pull again.
+// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 1f1784f4d0f378cfdc55f13776453458). Do not edit: pull again.
 
 import type { ColType, TBool, TEnum, TFloat, TInt, TStr, TTime } from "../src/index.ts";
 
@@ -28,6 +28,14 @@ export type Chdf = {
       readonly check: ColType<TStr, false>;
       readonly due: ColType<TEnum<"M0" | "M1A" | "M1B" | "M1C" | "M2" | "M3" | "M4" | "M5">, false>;
       readonly checked: ColType<TBool, false>;
+    };
+    members: {
+      readonly name: ColType<TStr, false>;
+      readonly area: ColType<TStr, false>;
+      readonly built: ColType<TBool, false>;
+      readonly package: ColType<TStr, false>;
+      readonly issue: ColType<TInt<32, false>, true>;
+      readonly issue_state: ColType<TEnum<"open" | "closed" | "unknown">, true>;
     };
     pulls: {
       readonly number: ColType<TInt<32, false>, false>;

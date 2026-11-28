@@ -106,6 +106,17 @@ test("the report renders from the answers", () => {
   assert.match(text, /### Rows of LAWS\.md checked at their recorded evidence[^\n]*\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|/);
 });
 
+test("export: a member that is not built carries the package that builds it and the state of that package's issue", () => {
+  const rows = Object.fromEntries((fixture.members as { name: string; built: boolean; package: string; issue: number | null; issue_state: string | null }[]).map((m) => [m.name, m]));
+  assert.deepEqual(rows["Frame.filter"], { name: "Frame.filter", area: "Frame verbs", built: true, package: "", issue: null, issue_state: null });
+  assert.deepEqual([rows["Frame.roles"]!.package, rows["Frame.roles"]!.issue, rows["Frame.roles"]!.issue_state], ["A6", 8, "open"]);
+  assert.equal(rows["Table.detach"]!.issue_state, "closed", "#2 is closed: the member was left behind");
+  assert.equal(rows["toLocal"]!.issue_state, "unknown", "#99 is not among the issues the export read");
+  // The report says so, in a table that is a question like the others, with the issue as a reference the host links.
+  const text = render(answers, coverage(), "Fixture.");
+  assert.match(text, /### Members not built, by the package that builds them\n\n\| package \| issue \| issue_state \| members \|\n[^\n]*\n\| B3 \| #2 \| closed \| 1 \|\n\| A6 \| #8 \| open \| 2 \|\n\| E4 \| #19 \| open \| 1 \|\n\| M5 \| #99 \| unknown \| 1 \|/);
+});
+
 test("export: status comes from state, the doing label and open needs", () => {
   const status = Object.fromEntries((fixture.issues as { number: number; status: string; blocked_by: number }[]).map((i) => [i.number, i.status]));
   assert.equal(status[1], "done");

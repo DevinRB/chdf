@@ -1,5 +1,6 @@
 // The project's exhaust, as rows: issues, pull requests and workflow runs from
-// the GitHub REST API, and the laws from LAWS.md with what the law suite found.
+// the GitHub REST API, the laws from LAWS.md with what the law suite found, and
+// the members of the contracts with what the probe found.
 // Who holds a claim, why an issue closed, the pull request that closes it, what
 // CI says about a pull request and what blocks an issue are read here too.
 // Read-only: every request is a GET. In CI the workflow's own token is enough.
@@ -64,6 +65,15 @@ export function workflowOf(run: Pick<RawRun, "name" | "path">): string {
   return run.name ?? "";
 }
 
+/**
+ * The probe's members (`dogfood/coverage.ts`) as rows of the `members` table. Each one that is not built names the
+ * issue of the package that builds it, and `issues`, the rows of the `issues` table, say whether that issue is open.
+ */
+export function memberRows(members: readonly { readonly group: string; readonly name: string; readonly status: string; readonly waits?: { readonly issue: number; readonly package: string } }[], issues: readonly object[]): object[] {
+  const state = new Map((issues as { number: number; state: string }[]).map((issue) => [issue.number, issue.state]));
+  return members.map((m) => ({ name: m.name, area: m.group, built: m.status === "built", package: m.waits?.package ?? "", issue: m.waits?.issue ?? null, issue_state: m.waits ? state.get(m.waits.issue) ?? "unknown" : null }));
+}
+
 /** The law suite's verdicts as rows of the `laws` table. */
 export function lawRows(verdicts: readonly Verdict[]): object[] {
   return verdicts.map((v) => ({ id: v.id, law: v.law, part: v.part, kind: v.kind, evidence: v.evidence.join(", "), check: v.check, due: v.due, checked: v.checked }));
@@ -95,7 +105,7 @@ export function ciOf(sha: string | null | undefined, runs: readonly RawRun[]): "
 const DROPPED = new Set(["not_planned", "duplicate"]);
 
 /** Turns API responses into table rows. Pure, so the same function serves CI and the fixture. */
-export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[]; blockedBy?: Blockers }, now: number): Omit<Rows, "laws"> {
+export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[]; blockedBy?: Blockers }, now: number): Omit<Rows, "laws" | "members"> {
   const labelsOf = (issue: RawIssue): string[] => issue.labels.map((label) => (typeof label === "string" ? label : label.name ?? ""));
   // A pull request is not an issue, and the status issue is the report itself.
   const real = raw.issues.filter((issue) => !issue.pull_request && !labelsOf(issue).includes("status"));
@@ -197,7 +207,7 @@ const BLOCKED_BY_REQUESTS = 60;
  * a page over three lists, and at most 60 requests for the "blocked by"
  * relation. The closing pull request and what CI says come from those lists.
  */
-export async function fetchRows(repository: string, token: string, now: number, pages = 5): Promise<Omit<Rows, "laws">> {
+export async function fetchRows(repository: string, token: string, now: number, pages = 5): Promise<Omit<Rows, "laws" | "members">> {
   const api: Api = async (path) => {
     const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" },

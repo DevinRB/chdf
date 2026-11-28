@@ -68,6 +68,15 @@ export const spec = {
     due: column(labels(...MILESTONES), "The milestone that cannot be closed until this row is checked. An enum, so it sorts in roadmap order."),
     checked: column("Bool", "A test that names it ran and passed, at no lower an evidence level than recorded."),
   },
+  /** One member the contracts specify, and what the probe (`dogfood/coverage.ts`) found for it. */
+  members: {
+    name: column("String", "As the contracts name it: Frame.collect, or a function of the entry point."),
+    area: column("LowCardinality(String)", "The group the probe counts it in: Frame verbs, Expressions, Results."),
+    built: column("Bool", "A real call of it does what it is for. One that refuses by name is specified, and not built."),
+    package: column("LowCardinality(String)", "For a member that is not built, what the plan calls the package that builds it: A7, W2. Empty for one that is built."),
+    issue: column("Nullable(UInt32)", "The issue of that package. NULL for a member that is built."),
+    issue_state: column(`Nullable(${labels("open", "closed", "unknown")})`, "Whether that issue is open. A member that waits for a closed issue was left behind; unknown is an issue the export did not read."),
+  },
 } as const;
 
 export type TableName = keyof typeof spec;
@@ -89,7 +98,7 @@ export function ddl(table: TableName): string {
   return `CREATE TABLE ${DATABASE}.\`${table}\` (${columns.join(", ")}) ENGINE = Memory`;
 }
 
-/** The database and its four tables, empty, on `engine`. */
+/** The database and its tables, empty, on `engine`. */
 export function create(engine: { create(database: string): void; exec(statement: string): void }): void {
   engine.create(DATABASE);
   for (const table of Object.keys(spec) as TableName[]) engine.exec(ddl(table));

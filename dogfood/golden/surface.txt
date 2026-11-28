@@ -1,32 +1,32 @@
 built     loadPlan
 built     canonicalize
 built     planHash
-specified rolesOf
+specified rolesOf                      A7 #29
 built     count
 built     lit
 built     param
 built     ago
 built     when
-specified expr
-specified fn
-specified aggFn
-specified sql
+specified expr                         S1 #38
+specified fn                           owner #185
+specified aggFn                        owner #185
+specified sql                          owner #185
 built     catalog
-specified connect
+specified connect                      W1 #41
 built     tableRef
-specified toLocal
-specified toSource
-specified parseSource
+specified toLocal                      M5 #49
+specified toSource                     S2 #39
+specified parseSource                  S2 #39
 built     guide (chdf/guide)
-specified DecimalValue.unscaled
-specified DecimalValue.scale
-specified DecimalValue.toString
-specified InstantValue.ticks
-specified InstantValue.precision
-specified InstantValue.tz
-specified InstantValue.toISOString
-specified DateValue.days
-specified DateValue.toISOString
+specified DecimalValue.unscaled        W2 #42
+specified DecimalValue.scale           W2 #42
+specified DecimalValue.toString        W2 #42
+specified InstantValue.ticks           W2 #42
+specified InstantValue.precision       W2 #42
+specified InstantValue.tz              W2 #42
+specified InstantValue.toISOString     W2 #42
+specified DateValue.days               W2 #42
+specified DateValue.toISOString        W2 #42
 built     TypeSpecs.Bool
 built     TypeSpecs.Int8
 built     TypeSpecs.Int16
@@ -136,7 +136,7 @@ built     TimeAccessors.dt.minute
 built     TimeAccessors.dt.second
 built     DateAccessors.plus
 built     DateAccessors.minus
-specified DateAccessors.dt.floor
+specified DateAccessors.dt.floor       M2 #46
 built     DateAccessors.dt.year
 built     DateAccessors.dt.month
 built     DateAccessors.dt.day
@@ -147,10 +147,10 @@ built     ArrayAccessors.arr.at
 built     ArrayAccessors.arr.contains
 built     ArrayAccessors.arr.map
 built     ArrayAccessors.arr.filter
-specified DynamicAccessors.is
-specified DynamicAccessors.inRange
-specified DynamicAccessors.at
-specified DynamicAccessors.dt
+specified DynamicAccessors.is          W1 #41
+specified DynamicAccessors.inRange     W1 #41
+specified DynamicAccessors.at          W1 #41
+specified DynamicAccessors.dt          W1 #41
 built     law.unique
 built     law.notNull
 built     law.causal
@@ -188,35 +188,35 @@ built     Frame.withRoles
 built     Frame.sql
 built     Frame.toIR
 built     Frame.advise
-specified Frame.checkCausal
-specified Frame.roles
-specified Frame.ledger
-specified Frame.info
-specified Frame.schema
-specified Frame.estimate
-specified Frame.explain
-specified Frame.values
-specified Frame.describe
-specified Frame.collect
-specified Frame.head
-specified Frame.show
-specified Frame.scalar
-specified Frame.stream
-specified Frame.toArrow
-specified Column.info
-specified Column.length
-specified Column.nullCount
-specified Column.storage
-specified Column.validity
-specified Column.get
-specified Column.toFloat64Array
-specified Table.numRows
-specified Table.columns
-specified Table.meta
-specified Table.col
-specified Table.rows
-specified Table.toArrow
-specified Table.detach
+specified Frame.checkCausal            M2 #46
+specified Frame.roles                  A7 #29
+specified Frame.ledger                 A7 #29
+specified Frame.info                   A14 #36
+specified Frame.schema                 W4 #44
+specified Frame.estimate               W4 #44
+specified Frame.explain                W4 #44
+specified Frame.values                 M3 #47
+specified Frame.describe               M3 #47
+specified Frame.collect                W4 #44
+specified Frame.head                   W4 #44
+specified Frame.show                   W4 #44
+specified Frame.scalar                 W4 #44
+specified Frame.stream                 W4 #44
+specified Frame.toArrow                W3 #43
+specified Column.info                  W2 #42
+specified Column.length                W2 #42
+specified Column.nullCount             W2 #42
+specified Column.storage               W2 #42
+specified Column.validity              W2 #42
+specified Column.get                   W2 #42
+specified Column.toFloat64Array        W2 #42
+specified Table.numRows                W2 #42
+specified Table.columns                W2 #42
+specified Table.meta                   W2 #42
+specified Table.col                    W2 #42
+specified Table.rows                   W2 #42
+specified Table.toArrow                W3 #43
+specified Table.detach                 W2 #42
 built     TableHandle.database
 built     TableHandle.table
 built     TableHandle.opened
@@ -225,27 +225,27 @@ built     Catalog.db
 built     Catalog.catalogVersion
 built     Catalog.table
 built     Catalog.frame
-specified Catalog.annotate
-specified Catalog.info
-specified Catalog.guide
-specified Connection.capabilities
-specified Connection.attach
-specified Connection.view
-specified Connection.query
-specified Connection.inline
-specified Connection.observe
-specified Connection.doctor
-specified Connection.disconnect
-specified Builders.planOf
-specified Builders.exprOf
-specified Builders.frame
-specified Builders.row
-specified Builders.agg
+specified Catalog.annotate             A7 #29
+specified Catalog.info                 A14 #36
+specified Catalog.guide                owner #185
+specified Connection.capabilities      W1 #41
+specified Connection.attach            W1 #41
+specified Connection.view              W1 #41
+specified Connection.query             owner #185
+specified Connection.inline            W1 #41
+specified Connection.observe           M3 #47
+specified Connection.doctor            W1 #41
+specified Connection.disconnect        W1 #41
+specified Builders.planOf              M2 #46
+specified Builders.exprOf              M2 #46
+specified Builders.frame               M2 #46
+specified Builders.row                 M2 #46
+specified Builders.agg                 M2 #46
 built     Builders.ident
 built     Builders.fnName
-specified LocalFrame.filter
-specified LocalFrame.select
-specified LocalFrame.sortBy
-specified LocalFrame.head
-specified LocalFrame.groupBy
-specified LocalFrame.collect
+specified LocalFrame.filter            M5 #49
+specified LocalFrame.select            M5 #49
+specified LocalFrame.sortBy            M5 #49
+specified LocalFrame.head              M5 #49
+specified LocalFrame.groupBy           M5 #49
+specified LocalFrame.collect           M5 #49

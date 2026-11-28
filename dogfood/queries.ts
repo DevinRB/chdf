@@ -11,7 +11,7 @@
 import { count, param, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
-const { issues, laws, pulls, runs } = db.chdf;
+const { issues, laws, members, pulls, runs } = db.chdf;
 
 /** Any frame, whatever its schema. `AnyFrame` has no `sql()`, so the questions say what they need (friction: see dogfood/README.md). */
 export interface Compilable {
@@ -212,6 +212,17 @@ export const questions: readonly Question[] = [
         .groupBy("due")
         .agg((r) => ({ checked: count().where(r.checked), rows: count() }))
         .sortBy("due"),
+  },
+
+  {
+    id: "owed",
+    asks: "Which package builds each member of the contracts that is not built yet, and has an issue that is closed left any behind?",
+    frame: () =>
+      members
+        .filter((r) => r.built.not())
+        .groupBy(["package", "issue", "issue_state"])
+        .agg(() => ({ members: count() }))
+        .sortBy("issue"),
   },
 
   // ---- Not compiled yet. The report says what each waits for. ------------------
