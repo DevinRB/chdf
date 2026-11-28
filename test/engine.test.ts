@@ -1250,6 +1250,63 @@ test("S13 [fixture]: a NULL operand is NULL whatever is stored under it: beside 
   }
 });
 
+test("S13, S27 [fixture]: a constant the lowering writes is not taken for a parameter's: behind a filter by parameters of a signed type, sent as every scale and as 0 and 1, the reductions and the grouping keys over decimals are right under both analyzers, whatever the session says", () => {
+  db.exec("CREATE TABLE market.behind32 (k Int16, p Decimal(18, 4), q Decimal(38, 10), n Nullable(Decimal(9, 2)), w Decimal(76, 4), i Int32, u UInt64, nu Nullable(UInt256)) ENGINE = Memory");
+  db.exec("INSERT INTO market.behind32 VALUES (100, 1.5, 2.25, 3.5, 4.5, 3, 7, 9), (101, 2.5, 1.25, NULL, 0.5, -2, 2, NULL), (102, -3.5, 0.5, 1.25, 1.5, 5, 3, 4)");
+  // The controls: what the server does with a bare constant. A parameter is substituted as a conversion of a literal, and for a
+  // signed type that literal is a signed one. On a server that has the old analyzer, with it, a literal of the same text in an
+  // aggregate's argument is bound to that constant: a scale is then refused, and a 0 beside an unsigned integer makes a Variant,
+  // which sum reads as another number. With the analyzer, and on a server that has no other, the literal is its own.
+  const hasOld = db.query("SELECT is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0]?.["is_obsolete"] === "0";
+  const scale = "SELECT toString(sum(toDecimal128(p, 4))) AS v FROM market.behind32 WHERE k > {h:Int16} SETTINGS enable_analyzer = 0";
+  const places = "SELECT toString(max(divideDecimal(p, p, 5))) AS v FROM market.behind32 WHERE k > {h:Int16} SETTINGS enable_analyzer = 0";
+  const zero = (what: string): string => `SELECT ${what} AS v FROM market.behind32 WHERE k > {h:Int16} SETTINGS enable_analyzer = 0`;
+  if (hasOld) {
+    assert.throws(() => db.query(scale, { h: "4" }), /Code: 43\b.*scale Int8/s);
+    assert.throws(() => db.query(places, { h: "5" }), /Code: 43\b.*Int8/s);
+    assert.deepEqual(db.query(zero("any(toTypeName(if(k = 101, 0, u)))"), { h: "0" }), [{ v: "Variant(Int8, UInt64)" }]);
+    assert.notDeepEqual(db.query(zero("toString(sum(if(k = 101, 0, u)))"), { h: "0" }), [{ v: "10" }]);
+  } else {
+    assert.deepEqual(db.query(scale, { h: "4" }), [{ v: "0.5" }]);
+    assert.deepEqual(db.query(places, { h: "5" }), [{ v: "1" }]);
+    assert.deepEqual(db.query(zero("any(toTypeName(if(k = 101, 0, u)))"), { h: "0" }), [{ v: "UInt64" }]);
+  }
+  // Another value of the parameter, an unsigned type, the analyzer, and the constant as chdf writes it: each is right everywhere.
+  assert.deepEqual(db.query(scale, { h: "5" }), [{ v: "0.5" }]);
+  assert.deepEqual(db.query(scale.replace("Int16", "UInt16"), { h: "4" }), [{ v: "0.5" }]);
+  assert.deepEqual(db.query(scale.replace("enable_analyzer = 0", "enable_analyzer = 1"), { h: "4" }), [{ v: "0.5" }]);
+  assert.deepEqual(db.query(scale.replace("(p, 4)", "(p, toUInt8(4))"), { h: "4" }), [{ v: "0.5" }]);
+  assert.deepEqual(db.query(zero("toString(sum(if(k = 101, toUInt8(0), u)))"), { h: "0" }), [{ v: "10" }]);
+
+  const table = tableRef("market", "behind32", { k: t.Int16, p: t.Decimal(18, 4), q: t.Decimal(38, 10), n: t.Nullable(t.Decimal(9, 2)), w: t.Decimal(76, 4), i: t.Int32, u: t.UInt64, nu: t.Nullable(t.UInt256) });
+  // Every row passes the filter, and it leaves behind a signed constant of every text from 0 to 40: each scale, each guard digit,
+  // and the 0 and the 1 that stand in for an operand.
+  const sent = Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`h${i}`, i]));
+  const behind = table.filter((r) => Array.from({ length: 41 }, (_, i) => r.k.gt(param(`h${i}`)))).bind(sent);
+  assert.match(behind.sql().sql, /\{h40:Int16\}/);
+  // Each way a lowering writes a constant: the scale of an operand (128 bits, 256 and back, with a NULL under it, past 128 bits
+  // with 0 for an operand), a quotient by the server's own and by divideDecimal with 0 over 1 for an unsigned operand, the sum,
+  // the mean and the wavg with a weight of 0, a comparison, and a widening.
+  const reduced = behind.agg((r) => ({
+    pi: r.p.mul(r.i).sum(), qp: r.q.mul(r.p).sum(), np: r.n.add(r.u).max(), wn: r.w.add(r.nu).max(),
+    pdi: r.p.div(r.i).max(), qdp: r.q.div(r.p).max(), wdp: r.w.div(r.p).max(), ndn: r.n.div(r.nu).max(),
+    qm: r.q.mean(), pw: r.p.wavg(r.u), nw: r.n.wavg(r.nu), lt: count().where(r.p.lt(r.i)), ge: count().where(r.p.ge(r.q)), qs: r.q.sum(), wide: r.p.widen().max(),
+  }));
+  const due = [{ pi: "-18", qp: "4.75", np: "10.5", wn: "13.5", pdi: "0.5", qdp: "1.5", wdp: "3", ndn: "0.39", qm: "1.3333333333", pw: "0.4167", nw: "2.81", lt: "2", ge: "1", qs: "4", wide: "2.5" }];
+  const keyed = behind.assign((r) => ({ g: r.p.mul(r.i) })).groupBy("g").agg(() => ({ n: count() })).sortBy("g");
+  // The filter and the reduction are one SELECT, which is where the server binds: a stage between them would hide the defect.
+  assert.match(reduced.sql().sql, /^SELECT (?:(?!SELECT).)*WHERE \(_chdf_0\.`k` > \{h0:Int16\}\)/s);
+  for (const settings of [...NUMERIC, { enable_analyzer: 0, min_count_to_compile_expression: 0 }, { enable_analyzer: 0, short_circuit_function_evaluation: "disable" }] as Record<string, string | number>[]) {
+    assert.deepEqual(db.run(reduced, settings), due, JSON.stringify(settings));
+    assert.deepEqual(db.run(keyed, settings), [{ g: "-17.5", n: "1" }, { g: "-5", n: "1" }, { g: "4.5", n: "1" }], JSON.stringify(settings));
+  }
+  // As first written, every constant bare: the same statement is refused where the old analyzer is.
+  const compiled = reduced.sql();
+  const first = `${compiled.sql.replace(/toUInt8\((\d+)\)/g, "$1")} SETTINGS enable_analyzer = 0`;
+  if (hasOld) assert.throws(() => db.query(first, wireParams(compiled as never)), /Code: 43\b/);
+  else assert.deepEqual(db.query(first, wireParams(compiled as never)), due);
+});
+
 test("S14 [fixture]: floordiv rounds toward minus infinity and mod has the divisor's sign; both are NULL on a zero divisor and for the least value of a signed type by -1, whatever the session says", () => {
   db.exec("CREATE TABLE market.whole32 (k UInt8, a Int32, b Int32, u UInt8, v UInt8, x Float64, y Float64, f Float32, i Int8, j Int8, n Nullable(Int64), m Int64, w Int256, z Int256) ENGINE = Memory");
   db.exec(`INSERT INTO market.whole32 VALUES
