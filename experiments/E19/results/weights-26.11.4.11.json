@@ -1,0 +1,347 @@
+{
+  "experiment": "E19, integers inside avgWeighted",
+  "version": "26.11.4.11",
+  "engine": "server",
+  "inputs": [
+    {
+      "id": "inside 2^53",
+      "why": "every reading agrees",
+      "types": [
+        "Int64",
+        "Int64"
+      ],
+      "rows": [
+        [
+          "3",
+          "2"
+        ],
+        [
+          "5",
+          "6"
+        ]
+      ],
+      "exact": "4.5",
+      "exactDistinct": "4.5",
+      "answers": {
+        "in 256 bits": [
+          "4.5"
+        ],
+        "as the printer writes it": [
+          "4.5"
+        ],
+        "Float64 by hand": [
+          "4.5"
+        ],
+        "sums exact in 256 bits": [
+          "4.5"
+        ],
+        "as the column stands": [
+          "4.5"
+        ],
+        "distinct, as the printer writes it": [
+          "4.5"
+        ],
+        "distinct, of Float64": [
+          "4.5"
+        ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toInt128(x) * toInt128(w))), 0)) / toFloat64(ifNull(sum(toInt128(w)), 0)))",
+          "answers": [
+            "4.5"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toInt256(toInt128(x)) * toInt256(toInt128(w)))), 0)) / toFloat64(ifNull(sum(toInt256(toInt128(w))), 0)))",
+          "answers": [
+            "4.5"
+          ]
+        }
+      }
+    },
+    {
+      "id": "weights that cancel",
+      "why": "the weights sum to -1; as Float64 each is 2^63 and they sum to 0",
+      "types": [
+        "Int64",
+        "Int64"
+      ],
+      "rows": [
+        [
+          "7",
+          "-9223372036854775807"
+        ],
+        [
+          "3",
+          "9223372036854775806"
+        ]
+      ],
+      "exact": "36893488147419103000",
+      "exactDistinct": "36893488147419103000",
+      "answers": {
+        "in 256 bits": [
+          "-inf"
+        ],
+        "as the printer writes it": [
+          "-inf"
+        ],
+        "Float64 by hand": [
+          "-inf"
+        ],
+        "sums exact in 256 bits": [
+          "36893488147419103000"
+        ],
+        "as the column stands": [
+          "-1"
+        ],
+        "distinct, as the printer writes it": [
+          "-inf"
+        ],
+        "distinct, of Float64": [
+          "-inf"
+        ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toInt128(x) * toInt128(w))), 0)) / toFloat64(ifNull(sum(toInt128(w)), 0)))",
+          "answers": [
+            "36893488147419103000"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toInt256(toInt128(x)) * toInt256(toInt128(w)))), 0)) / toFloat64(ifNull(sum(toInt256(toInt128(w))), 0)))",
+          "answers": [
+            "36893488147419103000"
+          ]
+        }
+      }
+    },
+    {
+      "id": "a weight past 2^53",
+      "why": "the weights sum to 2^53 + 2; as Float64 the first is 2^53 and one more does not move it",
+      "types": [
+        "UInt64",
+        "UInt64"
+      ],
+      "rows": [
+        [
+          "1",
+          "9007199254740993"
+        ],
+        [
+          "0",
+          "1"
+        ]
+      ],
+      "exact": "0.9999999999999999",
+      "exactDistinct": "0.9999999999999999",
+      "answers": {
+        "in 256 bits": [
+          "1"
+        ],
+        "as the printer writes it": [
+          "1"
+        ],
+        "Float64 by hand": [
+          "1"
+        ],
+        "sums exact in 256 bits": [
+          "0.9999999999999998"
+        ],
+        "as the column stands": [
+          "0.9999999999999998"
+        ],
+        "distinct, as the printer writes it": [
+          "1"
+        ],
+        "distinct, of Float64": [
+          "1"
+        ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toUInt128(x) * toUInt128(w))), 0)) / toFloat64(ifNull(sum(toUInt128(w)), 0)))",
+          "answers": [
+            "0.9999999999999998"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toUInt256(toUInt128(x)) * toUInt256(toUInt128(w)))), 0)) / toFloat64(ifNull(sum(toUInt256(toUInt128(w))), 0)))",
+          "answers": [
+            "0.9999999999999998"
+          ]
+        }
+      }
+    },
+    {
+      "id": "values past 2^64",
+      "why": "the numerator is -2147483647 and the weights sum to 0; as Float64 both values are 2^128 and the numerator is 0",
+      "types": [
+        "UInt128",
+        "Int32"
+      ],
+      "rows": [
+        [
+          "340282366920938463463374607431768211455",
+          "-2147483647"
+        ],
+        [
+          "340282366920938463463374607431768211454",
+          "2147483647"
+        ]
+      ],
+      "exact": "-inf",
+      "exactDistinct": "-inf",
+      "answers": {
+        "in 256 bits": [
+          "nan"
+        ],
+        "as the printer writes it": [
+          "nan"
+        ],
+        "Float64 by hand": [
+          "nan"
+        ],
+        "sums exact in 256 bits": [
+          "-inf"
+        ],
+        "as the column stands": [
+          "-inf"
+        ],
+        "distinct, as the printer writes it": [
+          "nan"
+        ],
+        "distinct, of Float64": [
+          "nan"
+        ]
+      },
+      "byHand": {
+        "widened once": {
+          "refused": "E-TYPE"
+        },
+        "widened twice": {
+          "refused": "E-TYPE"
+        }
+      }
+    },
+    {
+      "id": "distinct past 2^53",
+      "why": "three distinct pairs as integers; as Float64 the first two are one",
+      "types": [
+        "Int64",
+        "Int64"
+      ],
+      "rows": [
+        [
+          "9007199254740992",
+          "1"
+        ],
+        [
+          "9007199254740993",
+          "1"
+        ],
+        [
+          "0",
+          "2"
+        ],
+        [
+          "0",
+          "2"
+        ]
+      ],
+      "exact": "3002399751580331",
+      "exactDistinct": "4503599627370496",
+      "answers": {
+        "in 256 bits": [
+          "3002399751580330.5"
+        ],
+        "as the printer writes it": [
+          "3002399751580330.5"
+        ],
+        "Float64 by hand": [
+          "3002399751580330.5"
+        ],
+        "sums exact in 256 bits": [
+          "3002399751580330.5"
+        ],
+        "as the column stands": [
+          "3002399751580330.5"
+        ],
+        "distinct, as the printer writes it": [
+          "4503599627370496"
+        ],
+        "distinct, of Float64": [
+          "3002399751580330.5"
+        ]
+      },
+      "byHand": {
+        "widened once": {
+          "measure": "(toFloat64(ifNull(sum((toInt128(x) * toInt128(w))), 0)) / toFloat64(ifNull(sum(toInt128(w)), 0)))",
+          "answers": [
+            "3002399751580330.5"
+          ]
+        },
+        "widened twice": {
+          "measure": "(toFloat64(ifNull(sum((toInt256(toInt128(x)) * toInt256(toInt128(w)))), 0)) / toFloat64(ifNull(sum(toInt256(toInt128(w))), 0)))",
+          "answers": [
+            "3002399751580330.5"
+          ]
+        }
+      }
+    }
+  ],
+  "rounding": {
+    "integer": "18446744073709553665",
+    "nearest": "18446744073709555712",
+    "asFloat64": "18446744073709551616",
+    "mean": {
+      "of": [
+        "18446744073709551615",
+        "2050"
+      ],
+      "roundedOnce": "9223372036854777856",
+      "given": "9223372036854775808"
+    }
+  },
+  "timing": {
+    "rows": 50000000,
+    "forms": [
+      {
+        "form": "in 256 bits",
+        "answer": "499985.9586013691",
+        "seconds": 1.170068108
+      },
+      {
+        "form": "as the printer writes it",
+        "answer": "499985.9586013691",
+        "seconds": 0.176109789
+      },
+      {
+        "form": "Float64 by hand",
+        "answer": "499985.95860136993",
+        "seconds": 0.194615396
+      },
+      {
+        "form": "sums exact in 256 bits",
+        "answer": "499985.9586013697",
+        "seconds": 0.724652497
+      },
+      {
+        "form": "as the column stands",
+        "answer": "499985.9586013697",
+        "seconds": 0.137064344
+      },
+      {
+        "form": "exact sums written in chdf, widened once",
+        "answer": "499985.9586013697",
+        "seconds": 0.348455667
+      },
+      {
+        "form": "exact sums written in chdf, widened twice",
+        "answer": "499985.9586013697",
+        "seconds": 0.910856794
+      }
+    ]
+  }
+}

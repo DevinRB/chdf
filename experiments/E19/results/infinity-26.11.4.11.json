@@ -1,0 +1,352 @@
+{
+  "experiment": "E19, an infinity among the values",
+  "version": "26.11.4.11",
+  "engine": "server",
+  "answers": {
+    "varSampStable(y)": [
+      "nan"
+    ],
+    "varPopStable(y)": [
+      "nan"
+    ],
+    "stddevSampStable(y)": [
+      "nan"
+    ],
+    "stddevPopStable(y)": [
+      "nan"
+    ],
+    "varSampStableDistinct(y)": [
+      "nan"
+    ],
+    "covarSampStable(x, y)": [
+      "-inf",
+      "nan"
+    ],
+    "covarPopStable(x, y)": [
+      "-inf",
+      "nan"
+    ],
+    "covarSampStableDistinct(x, y)": [
+      "-inf",
+      "nan"
+    ],
+    "corrStable(x, y)": [
+      "nan"
+    ],
+    "corrStableDistinct(x, y)": [
+      "nan"
+    ],
+    "avgWeightedOrNull(x, y)": [
+      "nan"
+    ],
+    "avgWeightedOrNull(y, x)": [
+      "inf"
+    ]
+  },
+  "runs": [
+    {
+      "engine": "Memory",
+      "arrangement": "one insert, the infinity second",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "Memory",
+      "arrangement": "one insert, the infinity second",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "Memory",
+      "arrangement": "one insert, the infinity last",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "-inf",
+        "covarPopStable(x, y)": "-inf",
+        "covarSampStableDistinct(x, y)": "-inf",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "Memory",
+      "arrangement": "one insert, the infinity last",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "-inf",
+        "covarPopStable(x, y)": "-inf",
+        "covarSampStableDistinct(x, y)": "-inf",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "Memory",
+      "arrangement": "one insert, the infinity first",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "Memory",
+      "arrangement": "one insert, the infinity first",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "Memory",
+      "arrangement": "a part for each row",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "Memory",
+      "arrangement": "a part for each row",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "one insert, the infinity second",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "one insert, the infinity second",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "one insert, the infinity last",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "-inf",
+        "covarPopStable(x, y)": "-inf",
+        "covarSampStableDistinct(x, y)": "-inf",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "one insert, the infinity last",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "-inf",
+        "covarPopStable(x, y)": "-inf",
+        "covarSampStableDistinct(x, y)": "-inf",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "one insert, the infinity first",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "one insert, the infinity first",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "a part for each row",
+      "max_threads": 1,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "nan",
+        "covarSampStableDistinct(x, y)": "nan",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    },
+    {
+      "engine": "MergeTree",
+      "arrangement": "a part for each row",
+      "max_threads": 4,
+      "answers": {
+        "varSampStable(y)": "nan",
+        "varPopStable(y)": "nan",
+        "stddevSampStable(y)": "nan",
+        "stddevPopStable(y)": "nan",
+        "varSampStableDistinct(y)": "nan",
+        "covarSampStable(x, y)": "nan",
+        "covarPopStable(x, y)": "-inf",
+        "covarSampStableDistinct(x, y)": "-inf",
+        "corrStable(x, y)": "nan",
+        "corrStableDistinct(x, y)": "nan",
+        "avgWeightedOrNull(x, y)": "nan",
+        "avgWeightedOrNull(y, x)": "inf"
+      }
+    }
+  ]
+}

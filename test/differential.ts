@@ -8,7 +8,7 @@ import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, reached, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -48,7 +48,7 @@ function instantText(ticks: bigint, digits: number): string {
 }
 
 /** One cell as an expression of an INSERT. Nothing the generator drew is spliced: text travels as hex and floats as their bytes. */
-function cellSql(text: string | null, ty: Ty): string {
+export function cellSql(text: string | null, ty: Ty): string {
   if (text === null) return "NULL";
   switch (ty.kind) {
     case "float": {
@@ -99,12 +99,41 @@ export function serverText(v: Exclude<Value, null>, ty: Ty): string {
  */
 export const allowances = { boolAsUInt8: true };
 
-function sameCell(text: string | null, v: Value, ty: Ty, reduced = false): boolean {
+/**
+ * The results of var, std, cov and corr, which a server computes by its own algorithm in Float64 and the reference exactly and
+ * rounded once (decision 0041). One the algorithm gives exactly (0 where a side does not vary) is compared exactly; any other is
+ * compared within this tolerance of the size the reference holds it to (`#statistic` in test/reference.ts). That size is the size
+ * of its deviations (the value itself for var and std, the product of the two spreads for cov, 1 for corr) and, beside it, n
+ * times the size of the values times the other side's spread: the server takes each deviation from a mean that is a Float64, so
+ * values far from zero and close to each other lose that many digits (spec §17). The bound is set a margin above the largest
+ * difference measured over the long run (`statistics`), which the differential test prints: over the reductions of 20 000 seeds,
+ * on the embedded engine, 26.8.49.6 and 26.11.4.11 alike, 12 070 statistics, 5 704 of them compared exactly, and the largest
+ * difference of the rest 7.4e-17 of their size. The bound is about thirty times that.
+ */
+export const STATISTIC_TOLERANCE = 2e-15;
+/** The largest difference seen between a server's statistic and the reference's, relative to its size, over this process. */
+export const statistics = { compared: 0, exact: 0, largest: 0 };
+
+function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats?: Answer["floats"], record = false): boolean {
   if (text === null || v === null) return text === null && v === null;
   if (ty.kind === "bool" && allowances.boolAsUInt8 && (text === "1" || text === "0")) return (text === "1") === v;
   if (ty.kind !== "float") return text === serverText(v, ty);
   const parsed = text === "nan" ? NaN : text === "inf" ? Infinity : text === "-inf" ? -Infinity : Number(text);
-  return sameFloat(ty.bits === 32 ? Math.fround(parsed) : parsed, v as number, reduced);
+  const got = ty.bits === 32 ? Math.fround(parsed) : parsed;
+  const want = v as number;
+  const size = floats?.rounded.get(want);
+  if (floats && Number.isFinite(want) && (size !== undefined || floats.exact.has(want))) {
+    if (record) statistics.compared++;
+    if (size === undefined) {
+      if (record) statistics.exact++;
+      return got === want && (reduced || Object.is(got, want));
+    }
+    if (!Number.isFinite(got)) return false;
+    const difference = got === want ? 0 : size === 0 ? Infinity : Math.abs(got - want) / size;
+    if (record) statistics.largest = Math.max(statistics.largest, difference);
+    return difference <= STATISTIC_TOLERANCE;
+  }
+  return sameFloat(got, want, reduced);
 }
 
 const printed = (row: readonly Value[], answer: Answer): string => answer.columns.map(({ type }, i) => (row[i] === null ? "NULL" : type.kind === "float" ? show(row[i]) : JSON.stringify(serverText(row[i]!, type)))).join(", ");
@@ -126,7 +155,8 @@ export function compare(server: readonly Row[], answer: Answer): string | undefi
     while (to < server.length && (answer.ranks === null || answer.ranks[to] === answer.ranks[from])) to++;
     const left = server.slice(from, to);
     for (const row of answer.rows.slice(from, to)) {
-      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced)));
+      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats)));
+      if (at >= 0) answer.columns.forEach((col, i) => sameCell(left[at]![col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, true));
       if (at < 0) return `the reference has the row (${printed(row, answer)})${answer.ranks ? ` at ${from === to - 1 ? `position ${from}` : `positions ${from} to ${to - 1}`}` : ""}, and the server does not${both()}`;
       left.splice(at, 1);
     }
@@ -440,6 +470,14 @@ export const refusals = new Map<string, number>();
 
 const drawn = new Map<string, Case>();
 /** The case of a seed, as the differential tests draw it. Drawn once: the tests share them. */
+/** The reduction case of a seed (`reductionCase`), as the comparison accepts it, or none. */
+export function reductionSample(seed: number): Case | undefined {
+  const id = `reductions:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = reductionCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
 export function sample(seed: number, options: Omit<Options, "accept"> = {}, key = ""): Case {
   const id = `${key}:${seed}`;
   let found = drawn.get(id);
@@ -500,14 +538,71 @@ export interface Mutant {
    * found it would be finding something that is not there. Under them the search is held to not finding it; elsewhere, to finding it.
    */
   readonly harmlessUnder?: Readonly<Record<string, string>>;
+  /** The server version from which the bug changes no answer: from it on the search is held to not finding it, as under `harmlessUnder`. */
+  readonly harmlessFrom?: readonly number[];
+  /** The fewest rows any case that shows the bug can have, where that is more than the search's bound, and why. */
+  readonly rows?: { readonly least: number; readonly why: string };
 }
 
+/** The S5 key of a float, as the printer writes it, taken back to its argument. */
+const unkeyed = (args: string): string => args.replace(/toFloat32\(if\(isNaN\((.+?)\), nan, \1 \+ 0\)\)|if\(isNaN\((.+?)\), nan, \2 \+ 0\)/g, (_, a: string | undefined, b: string | undefined) => (a ?? b)!);
+/** Each call of a function named `name`, with the S5 key taken out of its arguments: those after its parameters, where it has any. */
+function unkeyedIn(sql: string, name: string, pairs = false): string {
+  let out = "";
+  let at = 0;
+  for (let found = sql.indexOf(`${name}(`); found >= 0; found = sql.indexOf(`${name}(`, at)) {
+    let open = found + name.length + 1;
+    let end = closing(sql, open);
+    if (sql[end + 1] === "(") [open, end] = [end + 2, closing(sql, end + 2)];
+    const args = sql.slice(open, end);
+    // Of a function of one or two arguments, a pair alone: the count of distinct pairs, not nunique's of values.
+    const two = (() => { try { return firstComma(args) >= 0; } catch { return false; } })();
+    out += sql.slice(at, open) + (!pairs || two ? unkeyed(args) : args);
+    at = end;
+  }
+  return out + sql.slice(at);
+}
+/**
+ * Each weighted average with what the printer writes round an integer taken off its two arguments: `toFloat64`, or the 256 bits it
+ * is given under distinct. The function then takes each integer as its column has it.
+ */
+function narrowed(sql: string, name: string): string {
+  const bare = (arg: string): string => {
+    const open = /^to(?:Float64|U?Int256)\(/.exec(arg)?.[0].length;
+    return open !== undefined && closing(arg, open) === arg.length - 1 ? arg.slice(open, -1) : arg;
+  };
+  return rewriteCalls(sql, name, (args) => {
+    const comma = firstComma(args);
+    return `${name}(${bare(args.slice(0, comma))}, ${bare(args.slice(comma + 2))})`;
+  });
+}
+const DISTINCT_PAIRS = ["covarSampStableDistinct", "covarPopStableDistinct", "corrStableDistinct", "avgWeightedDistinctOrNull"] as const;
+const DISTINCT_ONE = ["sumDistinct", "avgDistinctOrNull", "quantileExactInclusiveDistinctOrNull", "varSampStableDistinct", "varPopStableDistinct", "stddevSampStableDistinct", "stddevPopStableDistinct"] as const;
+
 export const MUTANTS: readonly Mutant[] = [
+  // Decision 0041's lowerings.
+  {
+    id: "statistic-guard-dropped", rule: "S12", bug: "var, std, cov or corr without the count that makes fewer than ddof + 1 values NULL",
+    mutate: (sql) => rewriteCalls(sql, "if", (args) => {
+      const end = firstComma(args);
+      return /^(count|countIf|uniqExact|uniqExactIf)\(/.test(args) && / >= [12]$/.test(args.slice(0, end)) && args.endsWith(", NULL") ? args.slice(end + 2, -6) : undefined;
+    }),
+  },
+  { id: "ddof-exchanged", rule: "S12", bug: "the sample and the population variance exchanged", mutate: (sql) => sql.replace(/\b(var|stddev|covar)(Samp|Pop)Stable/g, (_, f: string, which: string) => `${f}${which === "Samp" ? "Pop" : "Samp"}Stable`) },
+  { id: "joint-per-leaf", rule: "S21", bug: "the sample of cov or corr counted over one argument, not where both are present", mutate: (sql) => rewriteCalls(sql, "countIf", (args) => {
+    const first = /^\(\((.+?)\) IS NOT NULL\) AND \(\(/s.exec(args)?.[1];
+    return first === undefined ? undefined : `count(${first})`;
+  }) },
+  { id: "single-value-term-dropped", rule: "S3, S12", bug: "the population variance of one NaN or infinity as the server's own, which 26.8 gives as 0", mutate: (sql) => rewriteCalls(sql, "any", (args) => (/ \* 0$/.test(args) ? "0" : undefined)), harmlessFrom: [26, 11] },
+  { id: "min-count-strict", rule: "S4", bug: "sum({ minCount: k }) NULL at k values, not below them", mutate: (sql) => sql.replace(/ >= (\{_chdf_p\d+:UInt64\})/g, " > $1") },
+  { id: "distinct-key-dropped", rule: "S5", bug: "a reduction under distinct over the bits of a float: -0 and 0, or two NaNs, are two values", rows: { least: 3, why: "both zeros and a value besides: over 0 and -0 alone every kernel under distinct gives one answer by the key and by the bits" }, mutate: (sql) => DISTINCT_ONE.reduce((text, name) => unkeyedIn(text, name), sql) },
+  { id: "pair-key-dropped", rule: "S5", bug: "a reduction of two arguments under distinct over the bits of their floats", mutate: (sql) => unkeyedIn(DISTINCT_PAIRS.reduce((text, name) => unkeyedIn(text, name), sql), "uniqExact", true) },
+  { id: "wavg-narrow", rule: "S14", bug: "wavg of integers multiplied in their own width, which wraps", mutate: (sql) => narrowed(narrowed(sql, "avgWeightedOrNull"), "avgWeightedDistinctOrNull") },
   { id: "lt-for-le", rule: "§5.4 comparisons", bug: "<= lowered as <", mutate: (sql) => sql.replaceAll(" <= ", " < ") },
   { id: "flag-unread", rule: "S26, §10", bug: "a presence flag beside an and that is not read: an omitted parameter restricts, by the value sent in its place", mutate: (sql) => sql.replace(/\{_chdf_set_\w+:UInt8\} = 0 OR /g, "1 = 0 OR ") },
   { id: "flag-forms-exchanged", rule: "S26, §10", bug: "beside an or, the form that belongs beside an and: an omitted parameter lets every row through", mutate: (sql) => sql.replace(/\{(_chdf_set_\w+):UInt8\} = 1 AND /g, "{$1:UInt8} = 0 OR ") },
   { id: "sum-null-guard", rule: "S4", bug: "sum without its NULL guard: NULL, not 0, over no values", mutate: (sql) => rewriteCalls(sql, "ifNull", (args) => (args.startsWith("sum(") && args.endsWith(", 0") ? args.slice(0, -3) : undefined)) },
-  { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg("), harmlessUnder: { aggregate_functions_null_for_empty: "1" } },
+  { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values, under distinct too", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg(").replaceAll("avgDistinctOrNull(", "avgDistinct("), harmlessUnder: { aggregate_functions_null_for_empty: "1" } },
   { id: "floor-division", rule: "S14", bug: "/ lowered as integer division", mutate: (sql) => rewriteCalls(sql, "", (args) => (/^toFloat64\(.*\) \/ toFloat64\(.*\)$/s.test(args) ? `floor(${args})` : undefined)) },
   { id: "nulls-first", rule: "S2", bug: "NULLS LAST and NULLS FIRST exchanged", mutate: (sql) => sql.replace(/ NULLS (LAST|FIRST)/g, (_, where: string) => ` NULLS ${where === "LAST" ? "FIRST" : "LAST"}`) },
   { id: "limit-plus-one", rule: "§5.2 limit", bug: "LIMIT n + 1", mutate: (sql) => sql.replace(/ LIMIT (\d+)/g, (_, n: string) => ` LIMIT ${Number(n) + 1}`) },

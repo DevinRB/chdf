@@ -1285,3 +1285,175 @@ test("L8 [fixture]: every name in the injection corpus that is a name reaches th
   assert.deepEqual(db.run(hostile.filter((r) => r[names[0]!]!.eq(0))), [Object.fromEntries(names.map((name, i) => [name, String(i % 200)]))]);
   assert.deepEqual(db.query("SELECT n FROM market.canary"), [{ n: "1" }]);
 });
+
+// ---- reductions of scope none (decision 0041, experiment E19) -----------------------------------------------------------
+
+/** Every value each lowering must not depend on: both analyzers, both values of aggregate_functions_null_for_empty, and every expression and aggregate compiled at first sight (E18, E19). */
+const REDUCTION_SETTINGS: readonly Record<string, number>[] = both.flatMap((enable_analyzer) => both.flatMap((aggregate_functions_null_for_empty) =>
+  ([{}, { min_count_to_compile_expression: 0, min_count_to_compile_aggregate_expression: 0 }] as Record<string, number>[]).map((compiled) => ({ enable_analyzer, aggregate_functions_null_for_empty, ...compiled }))));
+/** What a statistic is, written as a number, "nan", an infinity, or null: a float within twelve places of it (S11, decision 0041). */
+type Due = number | string | null;
+function near(rows: readonly Record<string, string | null>[], due: readonly Record<string, Due>[], what: string): void {
+  assert.equal(rows.length, due.length, `${what}: ${JSON.stringify(rows)}`);
+  rows.forEach((row, i) => {
+    for (const [name, want] of Object.entries(due[i]!)) {
+      const got = row[name] ?? null;
+      const ok = want === null || got === null ? got === want
+        : typeof want === "string" ? (want === "nan" ? /^-?nan$/.test(got) : got === want)
+        : Number(got) === want || Math.abs(Number(got) - want) <= 1e-12 * Math.max(Math.abs(want), Math.abs(Number(got)));
+      assert.ok(ok, `${what}, row ${i}, ${name}: ${JSON.stringify(got)} where ${JSON.stringify(want)} is due`);
+    }
+  });
+}
+
+const stats = (() => {
+  let made = false;
+  return () => {
+    if (!made) {
+      db.exec("CREATE TABLE market.stats (g String, x Nullable(Float64), y Nullable(Float64), i Int64, w Nullable(Int32)) ENGINE = Memory");
+      db.exec(`INSERT INTO market.stats VALUES ('one', 3, 5, 7, 2), ('two', 1, 2, 1, 1), ('two', 3, NULL, 3, NULL),
+        ('four', 1, 2, 1, 1), ('four', 2, 4, 2, 1), ('four', 3, 5, 3, 1), ('four', 4, 9, 4, 2), ('nan', nan, 1, 0, 1), ('nan', 2, 2, 0, 1), ('inf', inf, 1, 0, 1)`);
+      db.exec("CREATE TABLE market.stats_none AS market.stats");
+      made = true;
+    }
+    const columns = { g: t.String, x: t.Nullable(t.Float64), y: t.Nullable(t.Float64), i: t.Int64, w: t.Nullable(t.Int32) };
+    return { stats: tableRef("market", "stats", columns), none: tableRef("market", "stats_none", columns) };
+  };
+})();
+const measured = (r: any) => ({
+  v1: r.x.var(), v0: r.x.var({ ddof: 0 }), vi: r.i.var(), s1: r.x.std(), s0: r.x.std({ ddof: 0 }),
+  c1: r.x.cov(r.y), c0: r.x.cov(r.y, { ddof: 0 }), r: r.x.corr(r.y), wx: r.x.wavg(r.w), wi: r.i.wavg(r.w), m2: r.x.sum({ minCount: 2 }), sn: r.w.sumOrNull(),
+});
+
+test("S12, S3, S4, S21 [fixture]: var, std and cov are NULL below ddof + 1 values and corr below two pairs, NaN where a value is NaN or the one value is infinite, over the pairs where both are present; wavg is Σ(x·w)/Σw over them; sum({ minCount }) and sumOrNull() are NULL below their count, whatever the settings (decision 0041)", () => {
+  const { stats: table, none } = stats();
+  const frame = table.groupBy("g").agg(measured as never).sortBy("g");
+  // By hand, group by group (x; the pairs of x and y; the pairs of x and w):
+  //   four: x 1..4, mean 2.5, squared deviations 5: 5/3, 5/4; with y 2, 4, 5, 9 the co-moment is 11: 11/3, 11/4, corr 11/√130;
+  //         wavg (1 + 2 + 3 + 8) / 5; i is x; m2 10; w sums to 5.
+  //   inf:  one value, inf: the sample statistics have no divisor; under ddof 0 it is (x - x)² = NaN; wavg inf·1/1.
+  //   nan:  x NaN and 2: every statistic NaN; i is 0 and 0, so its variance is 0 and its wavg 0; m2 counts 2 values, and is NaN.
+  //   one:  3, with y 5 and w 2: the sample statistics NULL, the population ones 0; wavg 3, and 7 over i.
+  //   two:  x 1 and 3: 2 and 1, √2 and 1; the only pair with y is (1, 2), so cov and corr have one pair: NULL, and 0 under ddof 0;
+  //         the only pair with w is (1, 1): wavg 1; i 1 and 3, variance 2; m2 4; w sums to 1.
+  const due: Record<string, Due>[] = [
+    { g: "four", v1: 5 / 3, v0: 1.25, vi: 5 / 3, s1: Math.sqrt(5 / 3), s0: Math.sqrt(1.25), c1: 11 / 3, c0: 2.75, r: 11 / Math.sqrt(130), wx: 2.8, wi: 2.8, m2: 10, sn: "5" },
+    { g: "inf", v1: null, v0: "nan", vi: null, s1: null, s0: "nan", c1: null, c0: "nan", r: null, wx: "inf", wi: 0, m2: null, sn: "1" },
+    { g: "nan", v1: "nan", v0: "nan", vi: 0, s1: "nan", s0: "nan", c1: "nan", c0: "nan", r: "nan", wx: "nan", wi: 0, m2: "nan", sn: "2" },
+    { g: "one", v1: null, v0: 0, vi: null, s1: null, s0: 0, c1: null, c0: 0, r: null, wx: 3, wi: 7, m2: null, sn: "2" },
+    { g: "two", v1: 2, v0: 1, vi: 2, s1: Math.SQRT2, s0: 1, c1: null, c0: 0, r: null, wx: 1, wi: 1, m2: 4, sn: "1" },
+  ];
+  // Over no rows a reduction of every row still makes its row (S4): every one of these is NULL in it.
+  const empty: Record<string, Due>[] = [{ v1: null, v0: null, vi: null, s1: null, s0: null, c1: null, c0: null, r: null, wx: null, wi: null, m2: null, sn: null }];
+  for (const settings of REDUCTION_SETTINGS) {
+    near(db.run(frame, settings), due, `grouped, ${JSON.stringify(settings)}`);
+    near(db.run(none.agg(measured as never), settings), empty, `over no rows, ${JSON.stringify(settings)}`);
+    near(db.run(table.groupBy("g").agg(measured as never).filter((r: any) => r.g.eq("none")), settings), [], `no group, ${JSON.stringify(settings)}`);
+  }
+  // The types are what pass 1 says (spec/data/types.json, the contracts' FloatOf and SumOf): read from the answer itself.
+  const compiled = frame.sql();
+  const types = db.typed(compiled.sql, wireParams(compiled)).types;
+  assert.deepEqual(types, Object.fromEntries((frame as unknown as { cols: readonly { name: string; rt: { text: string; nullable: boolean } }[] }).cols.map((c) => [c.name, c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text])));
+  assert.equal(types["v1"], "Nullable(Float64)");
+  assert.equal(types["sn"], "Nullable(Int64)");
+});
+
+test("S21 [fixture]: the sample of cov, corr and wavg is the rows where both arguments are present, not each argument's own values (decision 0041)", () => {
+  db.exec("CREATE TABLE market.joint (x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
+  db.exec("INSERT INTO market.joint VALUES (1, NULL), (NULL, 2), (2, 3), (4, 7)");
+  const joint = tableRef("market", "joint", { x: t.Nullable(t.Float64), y: t.Nullable(t.Float64) });
+  // The pairs (2, 3) and (4, 7): deviations (-1, -2) and (1, 2), so a co-moment of 4: 4/1 and 4/2; variances 2 and 8, corr 1; wavg
+  // (2·3 + 4·7) / (3 + 7). Over each argument's own values x would count 3 and the weights sum to 12.
+  const frame = joint.agg((r) => ({ c1: r.x.cov(r.y), c0: r.x.cov(r.y, { ddof: 0 }), r: r.x.corr(r.y), w: r.x.wavg(r.y) }));
+  for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), [{ c1: 4, c0: 2, r: 1, w: 3.4 }], JSON.stringify(settings));
+});
+
+test("S5 [fixture]: a reduction under distinct is over the distinct values of its argument, or pairs of its arguments, where every NaN is one value and -0 is 0, after its where (decision 0041)", () => {
+  db.exec("CREATE TABLE market.distincts (g String, x Nullable(Float64), y Float64, k UInt8) ENGINE = Memory");
+  db.exec(`INSERT INTO market.distincts VALUES ('z', 1, 2, 1), ('z', 1, 2, 1), ('z', 2, 3, 1), ('z', 0, 1, 1), ('z', -0., 1, 1), ('z', 1000, 1000, 0),
+    ('n', nan, 5, 1), ('n', reinterpretAsFloat64(bitOr(reinterpretAsUInt64(nan), 9223372036854775808)), 5, 1), ('n', 1, 1, 1)`);
+  const table = tableRef("market", "distincts", { g: t.String, x: t.Nullable(t.Float64), y: t.Float64, k: t.UInt8 });
+  const frame = table.groupBy("g").agg((r) => {
+    const kept = (m: any) => m.where(r.k.eq(1)).distinct();
+    return {
+      n: kept(r.x.count()), s: kept(r.x.sum()), m: kept(r.x.mean()), v1: kept(r.x.var()), v0: kept(r.x.var({ ddof: 0 })), q: kept(r.x.median()),
+      m3: kept(r.x.sum({ minCount: 3 })), m4: kept(r.x.sum({ minCount: 4 })), c1: kept(r.x.cov(r.y)), r: kept(r.x.corr(r.y)), w: kept(r.x.wavg(r.y)), u: kept(r.x.nunique()), lo: kept(r.x.min()),
+    };
+  }).sortBy("g");
+  // n: {NaN, 1} once NaN is one value: two values; their sum, mean and variances NaN; the median and the least skip NaN: 1; three are
+  //    fewer than three values; the pairs (NaN, 5) and (1, 1): NaN everywhere.
+  // z: the kept rows' x are {0, 1, 2} once -0 is 0 (by their bits four values, mean 0.75): 3, 3, 1, variances 1 and 2/3, median 1;
+  //    the pairs {(1, 2), (2, 3), (0, 1)}: deviations (0, 0), (1, 1), (-1, -1), so cov 2/2 and corr 1; wavg (2 + 6 + 0) / (2 + 3 + 1).
+  const due: Record<string, Due>[] = [
+    { g: "n", n: "2", s: "nan", m: "nan", v1: "nan", v0: "nan", q: 1, m3: null, m4: null, c1: "nan", r: "nan", w: "nan", u: "2", lo: 1 },
+    { g: "z", n: "3", s: 3, m: 1, v1: 1, v0: 2 / 3, q: 1, m3: 3, m4: null, c1: 1, r: 1, w: 8 / 6, u: "3", lo: 0 },
+  ];
+  for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
+});
+
+test("S14 [fixture]: wavg of integers does not wrap: at the ends of Int64 and UInt64 it is what the values give as Float64 (decision 0041)", () => {
+  db.exec("CREATE TABLE market.weights (x Int64, w Int64, u UInt64, v UInt64) ENGINE = Memory");
+  db.exec("INSERT INTO market.weights VALUES (9223372036854775807, 9223372036854775807, 18446744073709551615, 18446744073709551615), (9223372036854775807, 9223372036854775807, 0, 1)");
+  const table = tableRef("market", "weights", { x: t.Int64, w: t.Int64, u: t.UInt64, v: t.UInt64 });
+  // 2^63 - 1 weighted by itself twice is 2^63 - 1; (2^64 - 1)² + 0 over 2^64 weights. In 64 bits the first product wraps to 1.
+  for (const settings of REDUCTION_SETTINGS) near(db.run(table.agg((r) => ({ a: r.x.wavg(r.w), b: r.u.wavg(r.v) })), settings), [{ a: 2 ** 63 - 1, b: (2 ** 64 - 1) ** 2 / 2 ** 64 }], JSON.stringify(settings));
+});
+
+test("S11, S14 [fixture]: wavg computes in Float64 from its values as Float64, an integer too: past 2^53 it is not the quotient of the exact sums, a float weighted by integers keeps its fraction, and under distinct two integers one Float64 stands for are two pairs (decision 0041, E19)", () => {
+  db.exec("CREATE TABLE market.rounding (g String, x Int64, w Int64, f Float64) ENGINE = Memory");
+  db.exec(`INSERT INTO market.rounding VALUES ('cancel', 7, -9223372036854775807, 0.5), ('cancel', 3, 9223372036854775806, 1.5),
+    ('past', 1, 9007199254740993, 0.5), ('past', 0, 1, 1.5),
+    ('pairs', 9007199254740992, 1, 0.5), ('pairs', 9007199254740993, 1, 0.5), ('pairs', 0, 2, 0.5), ('pairs', 0, 2, 0.5)`);
+  const table = tableRef("market", "rounding", { g: t.String, x: t.Int64, w: t.Int64, f: t.Float64 });
+  const frame = table.groupBy("g").agg((r) => ({ a: r.x.wavg(r.w), d: r.x.wavg(r.w).distinct(), m: r.f.wavg(r.x) })).sortBy("g");
+  // An integer is written as a Float64, and under distinct in 256 bits, which the function takes as one (E19, weights.ts).
+  assert.match(frame.sql().sql, /avgWeightedOrNull\(toFloat64\(_chdf_0\.`x`\), toFloat64\(_chdf_0\.`w`\)\) AS `a`, avgWeightedDistinctOrNull\(toInt256\(_chdf_0\.`x`\), toInt256\(_chdf_0\.`w`\)\) AS `d`, avgWeightedOrNull\(_chdf_0\.`f`, toFloat64\(_chdf_0\.`x`\)\) AS `m`/);
+  // By hand, group by group:
+  //   cancel: the weights -(2^63 - 1) and 2^63 - 2 sum to -1 and Σ(x·w) is 1 - 2^65, so the exact sums give 2^65 - 1. As Float64 each
+  //           weight is 2^63: Σ(x·w) is -7·2^63 + 3·2^63 and the weights sum to 0, which is -inf. f weighted by x: (3.5 + 4.5) / 10.
+  //   past:   the weights 2^53 + 1 and 1 sum to 2^53 + 2, and (2^53 + 1) / (2^53 + 2) is 0.9999999999999999. As Float64 the first
+  //           weight is 2^53 and one more does not move it: 2^53 / 2^53 is 1. f weighted by x: 0.5 / 1.
+  //   pairs:  x 2^53 and 2^53 + 1 are one Float64. Every row: (2^53 + 2^53) / 6. The distinct pairs are three as integers, (2^53, 1),
+  //           (2^53 + 1, 1) and (0, 2): (2^53 + 2^53) / 4, which is 2^52; taken apart as Float64 they would be two, and 2^53 / 3.
+  //           f weighted by x: every f is 0.5.
+  const due: Record<string, Due>[] = [
+    { g: "cancel", a: "-inf", d: "-inf", m: 0.8 },
+    { g: "pairs", a: 2 ** 54 / 6, d: "4503599627370496", m: 0.5 },
+    { g: "past", a: "1", d: "1", m: 0.5 },
+  ];
+  for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
+});
+
+test("S12, S11 [fixture]: var, std, cov and corr of a Decimal take its values as Float64, at 18 digits and at 38 (decision 0041)", () => {
+  db.exec("CREATE TABLE market.decimals (x Decimal(18, 4), y Nullable(Decimal(38, 10))) ENGINE = Memory");
+  db.exec("INSERT INTO market.decimals VALUES (1.5, 2), (2.5, 3), (4, 7), (100, NULL)");
+  const table = tableRef("market", "decimals", { x: t.Decimal(18, 4), y: t.Nullable(t.Decimal(38, 10)) });
+  const frame = table.agg((r) => ({
+    v1: r.y.var(), v0: r.y.var({ ddof: 0 }), s1: r.y.std(), c1: r.x.cov(r.y), c0: r.x.cov(r.y, { ddof: 0 }), r: r.x.corr(r.y), d: r.x.cov(r.y).distinct(),
+  }));
+  // y is 2, 3 and 7: mean 4, squared deviations 4 + 1 + 9: 14/2 and 14/3. The pairs are the three rows where y is present (S21): x
+  // 1.5, 2.5 and 4 has mean 8/3 and deviations -7/6, -1/6 and 4/3, so a co-moment of 7/3 + 1/6 + 4 = 6.5: 6.5/2 and 6.5/3; the
+  // squared deviations of x sum to 19/6, so corr is 6.5 / √(19/6 · 14). Every pair is distinct.
+  const due: Record<string, Due>[] = [{ v1: 7, v0: 14 / 3, s1: Math.sqrt(7), c1: 3.25, c0: 6.5 / 3, r: 6.5 / Math.sqrt((19 / 6) * 14), d: 3.25 }];
+  for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
+});
+
+test("§10 staging [fixture]: a measure decision 0041 lowered stands in HAVING, as a sort key, and as the only measure of a reduction of every row a projection follows, as it is written (decision 0039)", () => {
+  // trades: SPY at 10 and 20, QQQ at 30 and 40: each a sample variance of 50; all four prices 166 2/3.
+  const grouped = trades.groupBy("symbol").agg((r) => ({ v: r.price.var(), s: r.price.std({ ddof: 0 }) }));
+  const having = grouped.filter((r) => r.v.gt(40)).sortBy("symbol");
+  const sorted = grouped.sortBy({ by: "v", dir: "desc" }, "symbol");
+  const every = trades.agg((r) => ({ v: r.price.var() }));
+  // A projection that keeps the measure joins its stage; one that keeps only an expression over it opens one (decision 0039, point 6).
+  const kept = every.assign((r) => ({ twice: r.v.mul(2) }));
+  const moved = every.select((r) => ({ twice: r.v.mul(2) }));
+  const stagesOf = (frame: { sql(): { sql: string } }) => frame.sql().sql.split("SELECT ").length - 1;
+  assert.deepEqual([having, sorted, kept, moved].map(stagesOf), [1, 1, 1, 2]);
+  assert.match(having.sql().sql, / HAVING \(if\(count\(_chdf_0\.`price`\) >= 2, varSampStable\(_chdf_0\.`price`\), NULL\) > /);
+  for (const settings of REDUCTION_SETTINGS) {
+    near(db.run(having, settings), [{ symbol: "QQQ", v: 50, s: 5 }, { symbol: "SPY", v: 50, s: 5 }], `HAVING, ${JSON.stringify(settings)}`);
+    near(db.run(sorted, settings), [{ symbol: "QQQ", v: 50 }, { symbol: "SPY", v: 50 }], `ORDER BY, ${JSON.stringify(settings)}`);
+    near(db.run(kept, settings), [{ v: 500 / 3, twice: 1000 / 3 }], `a projection that keeps the measure, ${JSON.stringify(settings)}`);
+    near(db.run(moved, settings), [{ twice: 1000 / 3 }], `a projection that does not, ${JSON.stringify(settings)}`);
+  }
+});

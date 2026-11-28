@@ -19,7 +19,7 @@ import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, stands, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, accepts, allowances, compare, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -118,10 +118,9 @@ const NOT_COMPILED: readonly string[] = [
   "ago", "when", "law.unique", "law.notNull", "law.causal",
   // Operators: numerics (A10) and the rest of pass 1 (A6).
   "CoreOps.fillNull", "CoreOps.cast", "CoreOps.as", "NumericOps.floordiv", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
-  // Reductions, combinators and scopes (A9), and what needs an order (M2).
-  "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift",
-  "NumericKernels.sumOrNull", "NumericKernels.std", "NumericKernels.var", "NumericKernels.cov", "NumericKernels.corr", "NumericKernels.wavg", "NumericKernels.ewm", "NumericKernels.diff",
-  "AggOps.distinct", "AggOps.cum", "AggOps.over",
+  // What needs a total order within the group (A7) or a window (M2): the scopes of decision 0041 that wait.
+  "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift", "NumericKernels.ewm", "NumericKernels.diff",
+  "AggOps.cum", "AggOps.over",
   // What issue #114 ruled (decisions/0037): numerics (A10), windows and relative times (M2), and the built-ins, whose
   // printer table is A8's. `cached` writes a grid that only a relative time reads, and its use resamples.
   "Frame.last", "Frame.cached", "NumericOps.mod", "NumericKernels.pctChange", "AggOps.roll",
@@ -238,7 +237,30 @@ test("the generator reaches every built verb, expression, reduction, constructor
     }
     return false;
   };
+  // The reductions decision 0041 lowered, counted by the calls of each in the measures.
+  const callsIn = (c: Case): X[] => {
+    const out: X[] = [];
+    const walk = (x: X): void => {
+      if (x.x === "call") {
+        out.push(x);
+        walk(x.on);
+        for (const arg of x.args) if ("x" in arg) walk(arg);
+      } else if (x.x === "is") walk(x.on);
+    };
+    for (const step of c.steps) if (step.verb === "agg") for (const [, x] of step.measures) walk(x);
+    return out;
+  };
+  const holding = (test: (x: X & { x: "call" }) => boolean) => cases.filter((c) => callsIn(c).some((x) => x.x === "call" && test(x))).length;
+  const ddofOf = (x: X & { x: "call" }) => x.args.flatMap((arg) => ("o" in arg ? [arg.o["ddof"]] : []))[0];
   const drawn = {
+    "var or std, ddof 1": holding((x) => (x.method === "var" || x.method === "std") && ddofOf(x) === 1),
+    "var or std, ddof 0": holding((x) => (x.method === "var" || x.method === "std") && ddofOf(x) === 0),
+    "cov": holding((x) => x.method === "cov"),
+    "corr": holding((x) => x.method === "corr"),
+    "wavg": holding((x) => x.method === "wavg"),
+    "sum with minCount, or sumOrNull": holding((x) => x.method === "sumOrNull" || (x.method === "sum" && x.args.some((arg) => "o" in arg))),
+    "a reduction under distinct": holding((x) => x.method === "distinct"),
+    "a reduction of two arguments under distinct": holding((x) => x.method === "distinct" && x.on.x === "call" && /^(cov|corr|wavg)$/.test(x.on.method)),
     "a filter after a grouping, in its HAVING": sharing(/^aggregate$/, /^filter$/, true),
     "a sort after a grouping, in its stage": sharing(/^aggregate$/, /^sort$/, true),
     "a projection after a projection, in its stage": sharing(projection, projection),
@@ -294,7 +316,7 @@ test("a generated table arrives on the server as the interpreter reads it", () =
   }
 });
 
-test("S2, S3, S4, S5, S11, S14, S15, S19, S24, S25, S26 [property]: on generated plans and tables the compiler's SQL on the server gives the rows the reference interpreter gives", () => {
+test("S2, S3, S4, S5, S11, S12, S14, S15, S19, S21, S24, S25, S26 [property]: on generated plans and tables the compiler's SQL on the server gives the rows the reference interpreter gives", () => {
   const verdicts = { agree: 0, open: 0, disagree: 0 };
   for (const [i, c] of cases.entries()) {
     const verdict = lab.check(c);
@@ -305,7 +327,29 @@ test("S2, S3, S4, S5, S11, S14, S15, S19, S24, S25, S26 [property]: on generated
   // What a known limit of this server let through (spec §17), counted: none on the embedded engine or under the defaults.
   for (const issue of lab.limited.keys()) assert.ok(LIMITS.some((limit) => limit.issue === issue), issue);
   if (!lab.oldAnalyzerOff) assert.equal(lab.limited.size, 0);
+  // The statistical kernels, held to their tolerance (decision 0041): what was compared, and the largest difference seen.
+  console.log(`statistics compared: ${statistics.compared}, ${statistics.exact} of them exactly; largest difference ${statistics.largest} of their size, against a tolerance of ${STATISTIC_TOLERANCE}`);
   console.log(`known limits let through: ${JSON.stringify(Object.fromEntries(lab.limited))} over ${CASES} cases, ${lab.oldAnalyzerOff ? "on a server with the old analyzer, run with it off" : "where no limit applies"}`);
+});
+
+test("S3, S4, S5, S11, S12, S14, S21 [property]: on generated tables, one reduction of every row or of each group by what decision 0041 lowered, under distinct too, gives on the server the rows the reference interpreter gives", () => {
+  // The cases above reach these kernels among everything else a chain holds. These are nothing else: var, std, cov, corr, wavg, sum
+  // with minCount, mean, quantile and count, over the columns of numbers of each seed's table, where the ends of the types are.
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  let compared = 0;
+  for (let seed = 1; seed <= CASES; seed++) {
+    const c = reductionSample(seed);
+    if (!c) continue;
+    compared++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the reductions`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: compared, open: 0, disagree: 0 });
+  // A seed gives no case where its table has no number, or where the answer is one the spec leaves open or the order of the rows
+  // decides (float-sum-order, float-statistic-range): two in three are compared.
+  assert.ok(compared * 3 >= CASES * 2, `${compared} of ${CASES} reduction cases were compared`);
+  console.log(`reductions compared: ${compared} of ${CASES}`);
 });
 
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
@@ -391,6 +435,7 @@ const measured = (method: string, column: string): Case["steps"] => [{ verb: "ag
 const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINATE, Omit<Case, "table">>> = {
   "limit-arbitrary": { columns: [["a", "Int32"]], rows: [[1], [2]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
   "float-sum-order": { columns: [["a", "Float64"]], rows: [[0.1], [0.2], [0.3]], steps: measured("sum", "a") },
+  "float-statistic-range": { columns: [["a", "Float64"]], rows: [[1e308], [-1e308]], steps: measured("var", "a") },
 };
 
 test("what the spec leaves open is named, case by case, and nothing else is: every entry of the lists has a smallest case, and each plain neighbour of one is decided", () => {
@@ -406,8 +451,44 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
     { table: "open", columns: [["a", "Float64"]], rows: [[0.5], [0.25], [3]], steps: measured("sum", "a") },
     { table: "open", columns: [["a", "Int64"]], rows: [[9223372036854775807n], [-1n]], steps: measured("mean", "a") },
     { table: "open", columns: [["a", "Int32"]], rows: [[1], [1]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
+    { table: "open", columns: [["a", "Float64"]], rows: [[1e150], [-1e150]], steps: measured("var", "a") },
   ];
   for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
+});
+
+test("a statistic the range of a Float64 decides is named for each way that happens, and its neighbours are decided (decision 0041): a spread too small to square, an infinity among the pairs of a covariance, and co-moments whose product alone passes the largest double", () => {
+  const paired = (method: string, a: string, b: string, options?: Record<string, number>): Case["steps"] => [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method, on: on(a), args: [on(b), ...(options ? [{ o: options }] : [])] }]] }];
+  const pairs = (rows: Case["rows"], steps: Case["steps"]): Case => ({ table: "open", columns: [["a", "Float64"], ["b", "Float64"]], rows, steps });
+  const named: Case[] = [
+    // The deviation of a, 2.5e-324, has no square a Float64 holds: a server's variance of it is 0 and its covariance is not.
+    pairs([[0, -2.25], [5e-324, -7.75]], paired("corr", "a", "b")),
+    // A square of 2.5e-301 is among the subnormal doubles, which keep fewer digits the smaller they are.
+    pairs([[0, 1], [1e-150, 2]], measured("var", "a")),
+    // An infinity among several pairs of a covariance: NaN or an infinity by the order of the rows (experiment E19, infinity.ts).
+    pairs([[3, 3], [1.5, Infinity], [2, 7]], paired("cov", "a", "b", { ddof: 1 })),
+    pairs([[3, 3], [1.5, Infinity]], paired("cov", "a", "b", { ddof: 0 })),
+  ];
+  for (const c of named) {
+    assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], ["float-statistic-range"], show(c));
+    assert.ok(!accepts(c), `the generator would draw ${show(c)}`);
+  }
+  const decided: (readonly [Case, number])[] = [
+    // One pair is (x − x)(y − y), which is NaN for an infinity in any order; corr and var are NaN wherever an infinity is.
+    [pairs([[1.5, Infinity]], paired("cov", "a", "b", { ddof: 0 })), NaN],
+    [pairs([[3, 3], [1.5, Infinity]], paired("corr", "a", "b")), NaN],
+    [pairs([[3, 3], [1.5, Infinity]], measured("var", "b")), NaN],
+    // A NaN among the values is NaN whatever else is there (S3).
+    [pairs([[3, NaN], [1.5, Infinity]], paired("cov", "a", "b", { ddof: 1 })), NaN],
+    // A spread a Float64 does square: two points, the one falling as the other rises.
+    [pairs([[0, -2.25], [1e-140, -7.75]], paired("corr", "a", "b")), -1],
+    // Each co-moment is 2^512 and their product 2^1024, past the largest double, where the correlation of a column with itself is 1.
+    [{ table: "open", columns: [["a", "Int256"]], rows: [[0n], [0n], [-(2n ** 255n)], [-(2n ** 255n)]], steps: paired("corr", "a", "a") }, 1],
+  ];
+  for (const [c, m] of decided) {
+    const answer = reference(c);
+    assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [], show(c));
+    assert.ok(Object.is(answer.rows[0]![0], m), `${show(c)}: the reference gives ${String(answer.rows[0]![0])}`);
+  }
 });
 
 const listed = (column: string, list: readonly number[]): Case["steps"] => [{ verb: "selectAs", exprs: [["b", { x: "call", method: "isIn", on: on(column), args: [{ v: list }] }]] }];
@@ -641,7 +722,11 @@ const ROWS_AT_MOST = 2;
  * Mutants the search does not find within the per-commit bound, with the case that first shows each. Reported, not
  * removed: a run of that many cases must find it, and a run that finds it sooner fails until this says so.
  */
-const FOUND_LATER: Readonly<Record<string, number>> = {};
+const FOUND_LATER: Readonly<Record<string, number>> = {
+  // The guard of cov and corr counted over one argument shows only where a group has two values of it and fewer than two pairs:
+  // the long run finds it (decision 0041).
+  "joint-per-leaf": 869,
+};
 
 test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
   const found: string[] = [];
@@ -652,19 +737,34 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
   const holds = (settings: Readonly<Record<string, string>>): boolean =>
     Object.entries(settings).every(([name, value]) => lab.engine.query("SELECT value FROM system.settings WHERE name = {name:String}", { name })[0]?.["value"] === value);
   const harmless: string[] = [];
+  // Whether the server is that version or later.
+  const version = lab.engine.version().split(".").map(Number);
+  const from = (least: readonly number[]): boolean => {
+    for (let i = 0; i < least.length; i++) if ((version[i] ?? 0) !== least[i]) return (version[i] ?? 0) > least[i]!;
+    return true;
+  };
   for (const mutant of MUTANTS) {
-    const silent = mutant.harmlessUnder !== undefined && holds(mutant.harmlessUnder);
+    const silent = (mutant.harmlessUnder !== undefined && holds(mutant.harmlessUnder)) || (mutant.harmlessFrom !== undefined && from(mutant.harmlessFrom));
     let hit: { seed: number; c: Case } | undefined;
     for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
       // The cases without their tails, which are the cases this search ran over before tails were drawn: a tail exists for staging
       // (decision 0039), and one that reduces every row can hide what the chain before it shows, which is not what this measures.
-      const c = sample(seed, { tails: false }, "base");
-      // A case the mutation does not touch cannot show it, and is not sent.
-      if (mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
+      // Each seed three times: as the generator drew it before decision 0041 added its reductions, where every earlier mutant was
+      // found; as it draws now; and as one reduction of its table by what that decision lowered (`reductionCase`).
+      for (const c of [sample(seed, { tails: false, reductions: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed)]) {
+        if (!c) continue;
+        // A case the mutation does not touch cannot show it, and is not sent.
+        if (!hit && mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") {
+          // A disagreement the compiler as it is shares is not the mutant: it is a defect, or a case the reference decides wrongly.
+          const itself = lab.check(c);
+          assert.notEqual(itself.kind, "disagree", `the compiler as it is disagrees at case ${seed}, which the search for ${mutant.id} met: ${itself.kind === "disagree" ? itself.what : ""}\n${show(c)}`);
+          hit = { seed, c };
+        }
+      }
     }
     if (silent) {
       // Under these settings the mutated SQL means what the compiler's does: a disagreement found is not the bug.
-      assert.equal(hit, undefined, `${mutant.id} is harmless under ${JSON.stringify(mutant.harmlessUnder)}, and the search found it at case ${hit?.seed}`);
+      assert.equal(hit, undefined, `${mutant.id} is harmless ${mutant.harmlessFrom ? `from ${mutant.harmlessFrom.join(".")}` : `under ${JSON.stringify(mutant.harmlessUnder)}`}, and the search found it at case ${hit?.seed}`);
       harmless.push(mutant.id);
       continue;
     }
@@ -677,7 +777,7 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
     if (lab.check(least).kind !== "agree") least = shrink(hit.c, fails((x) => (lab.check(x).kind === "agree" ? lab.check(x, mutant.mutate) : { kind: "agree" })), 200);
     const { verbs, rows } = sizeOf(least);
     found.push(`${mutant.id} (${mutant.rule}): case ${hit.seed}, ${verbs} verbs, ${rows} rows`);
-    assert.ok(verbs <= VERBS_AT_MOST && rows <= ROWS_AT_MOST, `${mutant.id} (${mutant.bug}) was found at case ${hit.seed} and shrunk only to ${verbs} verbs over ${rows} rows:\n${show(least)}`);
+    assert.ok(verbs <= VERBS_AT_MOST && rows <= Math.max(ROWS_AT_MOST, mutant.rows?.least ?? 0), `${mutant.id} (${mutant.bug}) was found at case ${hit.seed} and shrunk only to ${verbs} verbs over ${rows} rows:\n${show(least)}`);
     assert.equal(lab.check(least, mutant.mutate).kind, "disagree", mutant.id);
     assert.equal(lab.check(least).kind, "agree", mutant.id);
   }

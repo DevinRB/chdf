@@ -792,14 +792,21 @@ export class Ex {
     return this.#reduce("quantile", nullable(FLOAT), { p: String(p), ...approx(options) });
   }
   median(options?: { approx?: unknown }): Ex { return this.quantile(0.5, options); }
-  /** Sample statistics unless `ddof: 0`; NULL for fewer than two values (S12). */
+  /** Sample statistics unless `ddof: 0`; NULL for fewer than ddof + 1 values (S12). */
   std(options?: { ddof?: unknown }): Ex { return this.#stat("std", ddof(options)); }
   var(options?: { ddof?: unknown }): Ex { return this.#stat("var", ddof(options)); }
   cov(other: unknown, options?: { ddof?: unknown }): Ex { return this.#stat("cov", ddof(options), other); }
   corr(other: unknown): Ex { return this.#stat("corr", {}, other); }
+  /**
+   * Σ(x·w) / Σw in `Float64` from the values as `Float64` (S11, §17): the owner's ruling, decision 0041. Exact sums of integers
+   * are written out, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`. A decimal value or weight waits for S13: the server
+   * would take it as a `Float64`, which is not decimal arithmetic.
+   */
   wavg(weight: unknown): Ex {
     if (this.rt.kind === "decimal") notYet("wavg of a Decimal (S13)");
-    return this.#stat("wavg", {}, weight);
+    const by = row(weight, "The second argument of wavg");
+    if (by.rt.kind === "decimal") notYet("wavg by a Decimal weight (S13)");
+    return this.#stat("wavg", {}, by);
   }
   ewm(options: { halflife?: unknown; orderBy?: unknown }): Ex {
     const half = options?.halflife as { rows?: unknown } | undefined;
@@ -818,6 +825,8 @@ export class Ex {
   }
   distinct(): Ex {
     if (this.node.kind !== "agg") return fail("E-COMBO", "distinct applies to a single reduction.");
+    // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
+    if (this.node.args.length === 0) return fail("E-COMBO", "count() has no argument, so it has no distinct values.", { suggestion: "Count the distinct values of a column: r.x.count().distinct(), which is r.x.nunique()." });
     return this.#derive(freeze({ ...this.node, distinct: true }), this.rt);
   }
 

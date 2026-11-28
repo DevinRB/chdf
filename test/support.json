@@ -22,35 +22,35 @@
       ],
       "ran": "nightly",
       "date": "2026-11-28",
-      "run": "https://github.com/DevinRB/chdf/actions/runs/46090468651",
+      "run": "https://github.com/DevinRB/chdf/actions/runs/46125513312",
       "cells": {
         "default": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=1": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
@@ -68,13 +68,19 @@
         },
         "enable_analyzer=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "min_count_to_compile_expression=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
+          "failed": 0,
+          "failing": []
+        },
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0": {
+          "status": "pass",
+          "passed": 138,
           "failed": 0,
           "failing": []
         }
@@ -87,59 +93,65 @@
       ],
       "ran": "nightly",
       "date": "2026-11-28",
-      "run": "https://github.com/DevinRB/chdf/actions/runs/46090468651",
+      "run": "https://github.com/DevinRB/chdf/actions/runs/46125513312",
       "cells": {
         "default": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=1": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=1": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "enable_analyzer=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
           "failed": 0,
           "failing": []
         },
         "min_count_to_compile_expression=0": {
           "status": "pass",
-          "passed": 126,
+          "passed": 138,
+          "failed": 0,
+          "failing": []
+        },
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0": {
+          "status": "pass",
+          "passed": 138,
           "failed": 0,
           "failing": []
         }

@@ -41,8 +41,8 @@ export type X =
   | { readonly x: "is"; readonly on: X; readonly label: string }
   | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
 
-/** An argument: an expression, a plain value or list of values, or `param(name)` with no type. */
-export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean };
+/** An argument: an expression, a plain value or list of values, `param(name)` with no type, or an options object (`{ ddof: 0 }`). */
+export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, V>> };
 
 export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
 type NamedX = readonly [name: string, value: X];
@@ -175,6 +175,7 @@ function build(x: X, row: Row): any {
       const args = x.args.map((arg) => {
         if ("x" in arg) return build(arg, row);
         if ("v" in arg) return arg.v;
+        if ("o" in arg) return arg.o;
         reached.add(arg.optional ? "param.optional" : "param");
         return (arg.optional ? param.optional : param)(arg.p);
       });
@@ -263,6 +264,11 @@ export interface Options {
   readonly late?: boolean;
   /** Whether to draw a tail after the chain (`tailSteps`). Default true. The chain before it is what the generator draws without one. */
   readonly tails?: boolean;
+  /**
+   * Whether to draw what decision 0041 added: the reductions it lowered, distinct, and copies of rows with the other zero. Default
+   * true. Without them a seed draws what it drew before, from the same streams.
+   */
+  readonly reductions?: boolean;
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
   readonly accept?: (steps: readonly Step[]) => boolean;
 }
@@ -288,6 +294,14 @@ export function generateData(seed: number, table: string, options: Options = {})
     }
     rows.push(drawn.map(({ rt, values, wild }) => (rt.nullable && next() < 0.25 ? null : wild && values.edge.length && next() < 0.35 ? pick(values.edge) : pick(values.common))));
   }
+  // From a stream of its own, so that a seed still draws the rows it drew before: now and then a copy of a row with a zero of a float
+  // column, with the other zero there. -0 and 0 are one value under distinct and two by their bits (S5, decision 0041).
+  const side = rng(seed ^ 0x3c6ef372);
+  if (options.reductions !== false) drawn.forEach(({ rt }, j) => {
+    if (rt.kind !== "float" || side() >= 0.8) return;
+    const zero = rows.find((row) => row[j] === 0);
+    if (zero) rows.push(zero.map((v, i) => (i === j ? -0 : v)));
+  });
   return { table, columns, rows };
 }
 
@@ -302,6 +316,8 @@ class Drawing {
   next: () => number;
   /** A stream of its own for what was added to the draw later, so that a seed still draws what it drew before. */
   readonly side: () => number;
+  /** A stream of its own for the reductions decision 0041 lowered, so that they move nothing the other streams draw. */
+  readonly reductions: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -310,9 +326,10 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side) {
     this.next = next;
     this.side = side;
+    this.reductions = reductions;
     this.frame = frame;
     this.options = options;
   }
@@ -454,11 +471,45 @@ class Drawing {
       const numbers = this.frame.cols.some((c) => numericKind(c.rt));
       const on = numbers && this.chance(0.25) ? this.number(1) : kernel === "count" || kernel === "nunique" ? this.col() : kernel === "min" || kernel === "max" ? this.col(ranked) : this.col((rt) => numericKind(rt) || rt.kind === "bool");
       x = kernel === "quantile" ? call(kernel, on, { v: this.pick([0, 0.25, 0.5, 0.95, 1]) }) : call(kernel, on);
+      if (this.options.reductions !== false) x = this.reduction(x, kernel, on);
     }
     if (this.chance(0.3)) x = call("where", x, this.predicate(1));
+    // Under distinct (decision 0041), from the stream of the reductions: count() has no argument, and is not given it.
+    const pair = x.x === "call" && /^(cov|corr|wavg)$/.test(x.method);
+    if (x.x === "call" && this.options.reductions !== false && this.reductions() < (pair ? 0.45 : x.on.x === "col" && this.ex(x.on).rt.kind === "float" ? 0.35 : 0.15)) x = call("distinct", x);
     if (depth > 0 && this.chance(0.15)) x = call(this.pick(["add", "sub", "mul", "div"]), x, this.chance(0.6) ? this.measure(0) : { v: this.value(this.ex(x).rt) });
     this.ex(x);
     return x;
+  }
+
+  /**
+   * The kernels and options decision 0041 lowers, drawn from a stream of their own in place of a kernel the main stream drew, so that a
+   * seed still draws what it drew before up to here: a sum with minCount or sumOrNull; var and std with each ddof; cov with each
+   * ddof, corr and wavg, over a second column of numbers.
+   */
+  reduction(x: X, kernel: string, on: X): X {
+    const roll = this.reductions();
+    const pick = <T>(from: readonly T[]): T => from[Math.floor(this.reductions() * from.length)]!;
+    const rt = this.ex(on).rt;
+    // A mean is never replaced, so that a mean over no rows is met as often as before.
+    if (kernel === "mean" || roll >= 0.7 || !numericKind(rt) || rt.kind === "bool") return x;
+    if (kernel === "sum") return roll < 0.25 ? call("sum", on, { o: { minCount: pick([0, 1, 2, 3]) } }) : call("sumOrNull", on);
+    // A second column of numbers, another than the first where there is one, and one that can be NULL where there is one: the
+    // sample of two arguments is joint (S21).
+    const numeric = this.frame.cols.filter((c) => (c.rt.kind === "int" || c.rt.kind === "float") && !(on.x === "col" && on.name === c.name));
+    const others = numeric.some((c) => c.rt.nullable) && this.reductions() < 0.7 ? numeric.filter((c) => c.rt.nullable) : numeric;
+    const ddof = (): Arg => ({ o: { ddof: pick([0, 1]) } });
+    const choice = pick(kernel === "median" || kernel === "quantile" ? (["var", "std", "var", "std", "cov", "corr", "wavg", "wavg"] as const) : (["var", "std", "cov", "corr", "wavg", "wavg"] as const));
+    if (choice === "var" || choice === "std") return call(choice, on, ddof());
+    // Where both can be NULL the joint sample differs from either argument's: a column that can be NULL first, where there is one.
+    const nullable = this.frame.cols.filter((c) => (c.rt.kind === "int" || c.rt.kind === "float") && c.rt.nullable);
+    // And a float column half the time, where one is: its rows may hold both zeros, which distinct takes as one (S5).
+    const floats = this.frame.cols.filter((c) => c.rt.kind === "float");
+    const first: X = floats.length && this.reductions() < 0.5 ? { x: "col", name: pick(floats).name } : !rt.nullable && nullable.length > 1 && this.reductions() < 0.5 ? { x: "col", name: pick(nullable).name } : on;
+    const second = others.filter((c) => !(first.x === "col" && first.name === c.name));
+    if (!second.length || (choice === "wavg" && this.ex(first).rt.kind === "decimal")) return x;
+    const other: X = { x: "col", name: pick(second).name };
+    return choice === "cov" ? call("cov", first, other, ddof()) : call(choice, first, other);
   }
 
   named(make: () => X, replace: boolean): NamedX[] {
@@ -513,7 +564,7 @@ class Drawing {
  * every step is applied through the builders and compiled, and one that is refused is drawn again.
  */
 export function generateSteps(seed: number, start: Fr, length: number, options: Options = {}): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options);
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];
@@ -539,6 +590,50 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
 }
 
 /** A whole case: a table from the seed, and a chain of 1 to 6 verbs over it. `accept` is asked of the case after each step. */
+/**
+ * A case whose one step is a reduction of the generated table, measured by what decision 0041 lowered: var and std, cov, corr and
+ * wavg over two columns of numbers (a float first where there is one, one that can be NULL second where there is one), sum with
+ * minCount, and the others under distinct. From a stream of its own. What a property compares, seed by seed, as the compiler writes
+ * it, and what the mutant search asks of each seed besides the cases the generator draws (test/reference.test.ts), where these meet
+ * what shows a bug in their lowering too rarely.
+ */
+export function reductionCase(seed: number, options: Omit<Options, "accept"> = {}): Case {
+  const data = generateData(seed, `t${seed}`, options);
+  const next = rng(seed ^ 0x85ebca6b);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const frame = tableOf(data);
+  const numbers = frame.cols.filter((c) => c.rt.kind === "int" || c.rt.kind === "float");
+  if (!numbers.length) return { ...data, steps: [] };
+  const floats = numbers.filter((c) => c.rt.kind === "float");
+  const col = (from: readonly { readonly name: string }[]): X => ({ x: "col", name: pick(from).name });
+  const measure = (): X => {
+    const nullable = numbers.filter((c) => c.rt.nullable);
+    const first = nullable.length > 1 && next() < 0.5 ? col(nullable) : floats.length && next() < 0.7 ? col(floats) : col(numbers);
+    const rest = numbers.filter((c) => !(first.x === "col" && c.name === first.name));
+    const second = rest.length ? col(rest.some((c) => c.rt.nullable) && next() < 0.7 ? rest.filter((c) => c.rt.nullable) : rest) : first;
+    const ddof: Arg = { o: { ddof: pick([0, 1]) } };
+    const kernel = pick(["var", "std", "cov", "corr", "wavg", "wavg", "mean", "quantile", "sum", "count"] as const);
+    const made =
+      kernel === "var" || kernel === "std" ? call(kernel, first, ddof)
+      : kernel === "cov" ? call("cov", first, second, ddof)
+      : kernel === "corr" || kernel === "wavg" ? call(kernel, first, second)
+      : kernel === "quantile" ? call("quantile", first, { v: pick([0.25, 0.5]) })
+      : kernel === "sum" ? call("sum", first, { o: { minCount: pick([1, 2, 3]) } })
+      : call(kernel, first);
+    return next() < 0.6 ? call("distinct", made) : made;
+  };
+  const keys = next() < 0.4 ? [pick(frame.cols).name] : null;
+  const measures: [string, X][] = Array.from({ length: 1 + Math.floor(next() * 3) }, (_, i) => [`zz${i}`, measure()]);
+  const c: Case = { ...data, steps: [{ verb: "agg", keys, dropNull: false, measures }] };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps: [] };
+  }
+}
+
 export function generateCase(seed: number, options: Omit<Options, "accept"> = {}, accept?: (candidate: Case) => boolean): Case {
   const data = generateData(seed, `t${seed}`, options);
   const steps = generateSteps(seed, tableOf(data), 1 + (seed % 6), { ...options, ...(accept ? { accept: (steps) => accept({ ...data, steps }) } : {}) });

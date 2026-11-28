@@ -109,20 +109,24 @@ test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8
   assert.match(verbsProblems(spec, edit("filter", { staging: "none" })).join("\n"), /filter has a staging effect, and no table of the spec states one yet/);
 });
 
-test("§5.3: reductions.json holds every cell of the contracts once, and none is established yet", () => {
+test("§5.3: reductions.json holds every cell of the contracts once: those of scope none that a kernel with a lowering has established, every other one unknown with what it waits for", () => {
   assert.deepEqual(reductionsProblems(spec, contracts, reductions), []);
   assert.equal(reductionCells(contracts).length, 15 * 4 * 5);
-  assert.equal(reductions.unknown.length, 300);
-  assert.deepEqual(reductions.cells, [], "a cell is established by a run on the reference servers (issue A9), not by hand");
+  // Established by tools/reductions.ts on the reference servers (decision 0041), not by hand: test/reductions.test.ts derives them again.
+  assert.equal(reductions.cells.length, 48);
+  assert.equal(reductions.unknown.length, 252);
+  assert.ok(reductions.cells.every((cell) => cell.scope === "none" && cell.result === "ok"));
+  assert.deepEqual([...new Set(reductions.unknown.filter((cell) => cell.scope === "none").map((cell) => cell.kernel))], ["first", "last", "ewm"]);
 
   const [first, ...rest] = reductions.unknown;
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: rest }).join("\n"), /no cell for count \[\] none/);
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [first!, ...reductions.unknown] }).join("\n"), /count \[\] none appears 2 times/);
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [...rest, { ...first!, kernel: "mode" }] }).join("\n"), /mode \[\] none is not a cell of the contracts/);
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, cells: [{ ...first!, result: "ok" }], unknown: rest }).join("\n"), /no server is named/);
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: rest }).join("\n"), new RegExp(`no cell for ${first!.kernel} \\[\\] ${first!.scope.replace(".", "\\.")}`));
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [first!, ...reductions.unknown] }).join("\n"), /appears 2 times/);
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [...rest, { ...first!, kernel: "mode" }] }).join("\n"), /mode \[\] \S+ is not a cell of the contracts/);
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, servers: [] }).join("\n"), /no server is named/);
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [{ ...first!, waits: undefined }, ...rest] }).join("\n"), /does not say what it waits for/);
   assert.match(reductionsProblems(spec.replace("`wavg`, ", ""), contracts, reductions).join("\n"), /spec §5\.3 lists the kernels/);
   // The scopes are the contracts' five, with `roll` split by its frame (decision 0027).
-  assert.deepEqual([...new Set(reductions.unknown.map((cell) => cell.scope))], ["none", "roll.time", "roll.rows", "cum", "over"]);
+  assert.deepEqual([...new Set([...reductions.cells, ...reductions.unknown].map((cell) => cell.scope))], ["none", "roll.time", "roll.rows", "cum", "over"]);
   assert.match(reductionsProblems(spec.replace("`roll.time` and `roll.rows`", "`roll`"), contracts, reductions).join("\n"), /spec §5\.3 lists the scopes none, roll, cum, over, and the contracts none, roll\.time, roll\.rows, cum, over/);
 });
 

@@ -39,6 +39,7 @@ export type Unspecified = keyof typeof UNSPECIFIED;
 export const INDETERMINATE = {
   "limit-arbitrary": "A limit that cuts through rows the order does not separate (§5.2: on an unordered frame the result is arbitrary).",
   "float-sum-order": "A float sum or mean whose value depends on the order of addition (§17: no law promises bit-identical floats).",
+  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64, at its top or at its bottom, or a cov of two pairs or more with an infinity among them: the server's algorithm gives 0, NaN or an infinity by what it loses on the way and by the order it meets the values (§17, decision 0041).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -242,6 +243,12 @@ export interface Answer {
   readonly ranks: readonly number[] | null;
   readonly unspecified: readonly Unspecified[];
   readonly indeterminate: readonly Indeterminate[];
+  /**
+   * The results of statistical kernels, which a server computes by its own algorithm: `exact` holds those it gives exactly (0,
+   * where a side does not vary), compared exactly, and `rounded` the others, each with the size of the deviations it is compared
+   * against, within the statistical tolerance (`compare`). A value in both is compared within the tolerance.
+   */
+  readonly floats?: { readonly exact: ReadonlySet<number>; readonly rounded: ReadonlyMap<number, number> };
   /** Where the spec says the query fails: the server's error code, and why. No rows then. */
   readonly failure?: { readonly code: number; readonly why: string };
 }
@@ -264,6 +271,8 @@ export type Watch = (what: "pow" | "decimal-int", x: number, y: number) => void;
 class Machine {
   readonly unspecified = new Set<Unspecified>();
   readonly indeterminate = new Set<Indeterminate>();
+  /** The results of statistical kernels: those that are exactly the double given, and those that are its nearest (`compare`). */
+  readonly floats = { exact: new Set<number>(), rounded: new Map<number, number>() };
   readonly #tables: ReadonlyMap<string, Table>;
   readonly #bindings: ReadonlyMap<string, unknown>;
 
@@ -526,7 +535,6 @@ class Machine {
   // ---- reductions (S3, S4, S11) -----------------------------------------------------
 
   #reduction(node: Extract<Node, { kind: "agg" }>, cols: readonly Col[]): Prepared {
-    if (node.distinct) return refuse("the reference interpreter does not know distinct reductions");
     const kept = node.where ? this.#criteria(node.where) : null;
     const where = kept ? this.prepare(kept, cols) : null;
     const matching = (group: readonly Row[] | null): readonly Row[] => {
@@ -544,9 +552,24 @@ class Machine {
       return { ty: UINT64, at: (_, group) => BigInt(matching(group).length) };
     }
     const arg = this.prepare(first, cols);
+    const other = node.args[1] ? this.prepare(node.args[1], cols) : null;
     const ty = arg.ty;
+    /**
+     * The tuples the reduction sees: a row where any argument is NULL is skipped (S3; the joint sample of S21), and NaN is not.
+     * Under distinct, one tuple of each that S5's equality makes one: every NaN one value, and -0 the value 0 (decision 0041).
+     */
+    const tuples = (group: readonly Row[] | null): Exclude<Value, null>[][] => {
+      const seen = matching(group).map((row) => [arg.at(row, null), ...(other ? [other.at(row, null)] : [])]).filter((t): t is Exclude<Value, null>[] => t.every((v) => v !== null));
+      if (!node.distinct) return seen;
+      const kept = new Map<string, Exclude<Value, null>[]>();
+      for (const t of seen) {
+        const id = t.map((v) => this.#identity(v)).join("\u0000");
+        if (!kept.has(id)) kept.set(id, t);
+      }
+      return [...kept.values()];
+    };
     /** The values the reduction sees: NULL is skipped, and NaN is not (S3). */
-    const values = (group: readonly Row[] | null): Exclude<Value, null>[] => matching(group).map((row) => arg.at(row, null)).filter((v) => v !== null);
+    const values = (group: readonly Row[] | null): Exclude<Value, null>[] => tuples(group).map((t) => t[0]!);
     /** What min, max and quantile see: the values that are not NaN, or NaN alone when there is nothing else (S3). */
     const ranked = (group: readonly Row[] | null): Exclude<Value, null>[] => {
       const seen = values(group);
@@ -555,6 +578,35 @@ class Machine {
     };
     switch (node.kernel) {
       case "count": return { ty: UINT64, at: (_, group) => BigInt(values(group).length) };
+      case "var": case "std": case "cov": case "corr": {
+        if (!numeric(ty) || (other && !numeric(other.ty))) return refuse(`${node.kernel} of ${ty.text}`);
+        const ddof = node.kernel === "corr" ? 1 : Number(node.options.ddof ?? 1);
+        return {
+          ty: orNull(FLOAT64),
+          at: (_, group) => {
+            const seen = tuples(group).map((t) => t.map((v, i) => toFloat(v, i ? other!.ty : ty)!));
+            return this.#statistic(node.kernel as "var" | "std" | "cov" | "corr", ddof, seen);
+          },
+        };
+      }
+      case "wavg": {
+        // A decimal value or weight waits for S13.
+        if (!numeric(ty) || !other || !numeric(other.ty) || ty.kind === "decimal" || other.ty.kind === "decimal") return refuse(`wavg of ${ty.text}${other ? ` by ${other.ty.text}` : ""}`);
+        const wt = other.ty;
+        return {
+          ty: orNull(FLOAT64),
+          at: (_, group) => {
+            const seen = tuples(group);
+            if (seen.length === 0) return null;
+            // Σ(x·w) / Σw as a true division (S14), in Float64 from the values as Float64 (S11): each value and each weight is a
+            // Float64 first, an integer too, the products are Float64, and so are the two sums. Nothing wraps, and past 2^53 it
+            // is not the quotient of the exact sums (§17, decision 0041). Under distinct the pairs are told apart as they are.
+            const top = this.#floatSum(seen.map((t) => toFloat(t[0]!, ty)! * toFloat(t[1]!, wt)!));
+            const bottom = this.#floatSum(seen.map((t) => toFloat(t[1]!, wt)!));
+            return top / bottom;
+          },
+        };
+      }
       case "nunique": return { ty: UINT64, at: (_, group) => BigInt(new Set(values(group).map((v) => this.#identity(v))).size) };
       case "min": case "max": {
         if (!/^(int|float|decimal|string|date|time)$/.test(ty.kind)) return refuse(`${node.kernel} of ${ty.text}, which does not compile (S2)`);
@@ -565,6 +617,12 @@ class Machine {
         };
       }
       case "sum": {
+        // sum({ minCount: k }), and sumOrNull(), which is k = 1: NULL below k values (S4).
+        const least = node.options.minCount;
+        if (least !== undefined) {
+          const plain = this.#reductionOf({ ...node, options: {} }, cols, matching);
+          return { ty: orNull(plain.ty), at: (row, group) => (values(group).length < Number(least) ? null : plain.at(row, group)) };
+        }
         if (ty.kind === "bool") return { ty: UINT64, at: (_, group) => BigInt(values(group).filter((v) => v === true).length) };
         if (ty.kind === "decimal") {
           const wide = { ...parseType(`Decimal(${ty.bits > 38 ? 76 : 38}, ${ty.scale})`) };
@@ -626,6 +684,82 @@ class Machine {
    * 2^53 of it. Otherwise the order shows, and the case is named. NaN and the infinities do not depend
    * on the order once the finite part cannot overflow.
    */
+  /**
+   * var, std, cov and corr over values taken as Float64 (S11, decision 0041), in exact arithmetic on those doubles and then
+   * rounded once: NULL below ddof + 1 values, or below two pairs for corr (S12); NaN where a value is NaN (S3), or infinite for var,
+   * std and corr and for a cov of one pair (a deviation from an infinite mean is inf - inf), while a cov of more pairs with an
+   * infinity is not one answer and is named indeterminate; otherwise the formula, where 0/0 is NaN (corr of a side that does not vary). A server computes these by its own algorithm in Float64, and is exact only where a side does not vary, where every
+   * deviation is 0: there the result is recorded as exact, and anywhere else with the size of the deviations it is measured
+   * against (`floats`), so that a covariance that cancels to nearly 0 is held to that size and not to its own.
+   */
+  #statistic(kernel: "var" | "std" | "cov" | "corr", ddof: number, seen: readonly number[][]): Value {
+    const n = seen.length;
+    if (n < (kernel === "corr" ? 2 : ddof + 1)) return null;
+    if (seen.some((t) => t.some((v) => !Number.isFinite(v)))) {
+      // A NaN among the values is NaN (S3), and an infinity makes var, std and corr NaN, and a covariance of one pair too: it is
+      // (x − x)(y − y). A covariance of more pairs with an infinity among them, and no NaN, is NaN or an infinity by the order
+      // in which the server meets the rows (experiment E19, infinity.ts).
+      if (kernel === "cov" && n >= 2 && !seen.some((t) => t.some((v) => Number.isNaN(v)))) this.indeterminate.add("float-statistic-range");
+      return NaN;
+    }
+    // Where a deviation, a sum of n values or a product of two deviations can pass the largest double, the server's Float64
+    // algorithm overflows on the way, to NaN or an infinity by the order it meets the values, and the exact answer is not its.
+    const largest = (i: number): number => Math.max(...seen.map((t) => Math.abs(t[i] ?? t[0]!)));
+    const [mx, my] = [largest(0), kernel === "cov" || kernel === "corr" ? largest(1) : largest(0)];
+    if (n * mx >= Number.MAX_VALUE / 2 || n * my >= Number.MAX_VALUE / 2 || 4 * n * mx * my >= Number.MAX_VALUE) this.indeterminate.add("float-statistic-range");
+    const xs = seen.map((t) => rational(t[0]!));
+    const ys = kernel === "cov" || kernel === "corr" ? seen.map((t) => rational(t[1]!)) : xs;
+    const N = BigInt(n);
+    const constant = (values: readonly Rational[]) => values.every((v) => v[0] * values[0]![1] === values[0]![0] * v[1]);
+    const still = constant(xs) || constant(ys);
+    // n·Σxy − Σx·Σy over a common denominator: the co-moment times n.
+    const comoment = (a: readonly Rational[], b: readonly Rational[]): Rational => sub(mul([N, 1n], sumOf(a.map((v, i) => mul(v, b[i]!)))), mul(sumOf(a), sumOf(b)));
+    const [xx, yy] = [comoment(xs, xs), comoment(ys, ys)];
+    /**
+     * The spread of one side, its population standard deviation, as a double: the largest value times √(co-moment / (n·largest)²),
+     * a ratio of at most 2, so that nothing passes the range of a double on the way. Asked only of a side that varies.
+     */
+    const spread = (m: Rational, most: number): number => most * Math.sqrt(toNumber(div(m, mul([N * N, 1n], mul(rational(most), rational(most))))));
+    // At the other end of the range: where the square of a side's spread is too small for a Float64 to hold with its digits, the
+    // products of deviations the server sums are lost, wholly or in part, and the result is 0, NaN or an infinity by what is left.
+    const lost = (m: Rational, most: number): boolean => m[0] !== 0n && spread(m, most) ** 2 < SMALLEST_SQUARE;
+    if (lost(xx, mx) || lost(yy, my)) this.indeterminate.add("float-statistic-range");
+    if (kernel === "corr") {
+      const top = comoment(xs, ys);
+      const bottom = mul(xx, yy);
+      if (bottom[0] === 0n) return NaN;
+      // The square, top² over the product of the two co-moments, is at most 1 and is taken as a rational before it is a double. The
+      // product itself can pass the largest double where the answer is plain: of values near 2^255 each co-moment is near 2^512.
+      const r = Math.sqrt(toNumber(div(mul(top, top), bottom)));
+      return this.#rounded(top[0] < 0n ? -r : r, 1 + n * (mx / spread(xx, mx) + my / spread(yy, my)));
+    }
+    // The (co)variance: the co-moment over n(n − ddof).
+    const over = (m: Rational): Rational => div(m, [N * (N - BigInt(ddof)), 1n]);
+    const moment = over(comoment(xs, ys));
+    if (still) return this.#exactly(0);
+    // The size a statistic is held to (`#rounded`). The server takes each deviation from a mean that is a Float64, so a deviation
+    // carries an error of about the last place of the mean, and what is summed from n of them an error of about n times that times
+    // the other side's spread. For values near zero that is the size of the deviations; for values far from zero and close to each
+    // other it is far more, and the statistic has that many fewer digits (§17, decision 0041).
+    const [dx, dy] = [spread(xx, mx), spread(yy, my)];
+    if (kernel === "var") return this.#rounded(toNumber(moment), Math.abs(toNumber(moment)) + n * mx * dx);
+    if (kernel === "std") {
+      const root = Math.sqrt(toNumber(moment));
+      return this.#rounded(root, root + n * mx);
+    }
+    return this.#rounded(toNumber(moment), dx * dy + n * (mx * dy + my * dx));
+  }
+
+  #exactly(v: number): number {
+    this.floats.exact.add(v);
+    return v;
+  }
+  /** A statistic that is the nearest double to the exact one, and the size it is held to. */
+  #rounded(v: number, size: number): number {
+    this.floats.rounded.set(v, Math.max(this.floats.rounded.get(v) ?? 0, Math.abs(v), size));
+    return v;
+  }
+
   #floatSum(seen: readonly number[]): number {
     // Each value as an odd whole number times a power of two.
     const finite = seen.filter((v) => Number.isFinite(v) && v !== 0).map((v): [bigint, number] => {
@@ -777,7 +911,41 @@ export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindin
     ranks: out.ranks,
     unspecified: [...machine.unspecified].sort(),
     indeterminate: [...machine.indeterminate].sort(),
+    floats: machine.floats,
   };
+}
+
+// ---- exact arithmetic on doubles, for the statistical kernels ------------------------------------
+
+/**
+ * The least square of a spread the server's statistics are held to: below it a product of two deviations is among the subnormal
+ * doubles, which have fewer digits the smaller they are, or is 0. The smallest double with all its digits is 2.2e-308.
+ */
+const SMALLEST_SQUARE = 1e-290;
+
+/** A rational number, numerator over a positive denominator. Every finite double is one, with a power of two below. */
+type Rational = readonly [bigint, bigint];
+function rational(v: number): Rational {
+  const [m, e] = parts(v);
+  return e >= 0 ? [m << BigInt(e), 1n] : [m, 1n << BigInt(-e)];
+}
+const mul = (a: Rational, b: Rational): Rational => [a[0] * b[0], a[1] * b[1]];
+const div = (a: Rational, b: Rational): Rational => (b[0] < 0n ? [-a[0] * b[1], a[1] * -b[0]] : [a[0] * b[1], a[1] * b[0]]);
+const sub = (a: Rational, b: Rational): Rational => [a[0] * b[1] - b[0] * a[1], a[1] * b[1]];
+/** A sum of dyadic rationals over the largest denominator, which every other divides. */
+function sumOf(values: readonly Rational[]): Rational {
+  const den = values.reduce((most, [, d]) => (d > most ? d : most), 1n);
+  return [values.reduce((sum, [n, d]) => sum + n * (den / d), 0n), den];
+}
+/** The nearest double: forty significant digits, which JavaScript's parsing rounds correctly. */
+function toNumber([n, d]: Rational): number {
+  if (n === 0n) return 0;
+  const negative = n < 0n;
+  const num = negative ? -n : n;
+  const e = num.toString().length - d.toString().length;
+  const scaled = e > 40 ? num / (d * 10n ** BigInt(e - 40)) : (num * 10n ** BigInt(40 - e)) / d;
+  const v = Number(`${scaled}e${e - 40}`);
+  return negative ? -v : v;
 }
 
 /** A float as a key: every NaN one value, and -0 the value 0 (S5). Any other value as it is. */

@@ -70,7 +70,7 @@ Each has fixtures, run across the settings matrix (L9): the Evidence column says
 | S9 | Join keys merge. Another duplicate name takes the suffix on the right side. A collision that survives is `E-DUPCOL`. | fixture | `semantics/S09` | M1A |
 | S10 | A row pick takes every attribute from one row. Without uniqueness evidence it is still deterministic, and raises `A-NONUNIQUE-ORDER`. | fixture | `semantics/S10` | M2 |
 | S11 | Distinct counts and quantiles are exact unless `approx` is set. An approximate result marks its column. | fixture | `semantics/S11` | M1A |
-| S12 | Variance, standard deviation and covariance are sample statistics by default. Fewer than two values give NULL. | fixture | `semantics/S12` | M1A |
+| S12 | Variance, standard deviation and covariance are sample statistics by default. Fewer than ddof + 1 values give NULL, and a correlation of fewer than two pairs. | fixture | `semantics/S12` | M1A |
 | S13 | Decimal addition, subtraction and multiplication are exact. The `sum` of a decimal column of up to 38 digits is exact or the query fails; of a wider column it can wrap. A decimal quotient is rounded half away from zero, or truncated, at the declared scale. A zero divisor gives NULL. | fixture | `semantics/S13` | M1A |
 | S14 | `/` is true division whatever the session says. `floordiv` and `mod` give NULL on a zero divisor, and where the quotient leaves the type. `mean` of integers does not wrap. A signed operand beside an unsigned one of 64 bits or more is `E-TYPE`. | fixture | `semantics/S14` | M1A |
 | S15 | A literal binds as a typed UTC parameter. A timestamp string with no zone designator is `E-TYPE`. `inRange(from, to)` covers from ≤ t < to. Server-local time is never used. | fixture | `semantics/S15` | M1A for ranges |

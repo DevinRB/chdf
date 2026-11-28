@@ -163,6 +163,8 @@ test("L11 [fixture]: what left the malicious list because a builder now writes i
     assert.notEqual(canonicalize(loaded), canonicalize(honest), what);
     // A grid is beside the root, not in it (decision 0037): the honest plan's root, which compiles.
     if (what === "a quantize") assert.equal(canonicalize(loaded.root as never), canonicalize(honest["root"] as never), what);
+    // A distinct reduction has a lowering since decision 0041, and compiles.
+    else if (what === "a distinct reduction") assert.doesNotThrow(() => compile(loaded.root as never, tradeSources, new Map()), what);
     else assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
   }
 });

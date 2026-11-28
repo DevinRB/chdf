@@ -47,10 +47,14 @@ export const PROFILES = [
   // (`compile_expressions`), and experiment E18's compiled.ts is what that changed: a statement right three times failed from the
   // fourth. A test asks each statement once, so this profile is what a server that keeps running does.
   "min_count_to_compile_expression=0",
+  // Everything compiled at first sight: aggregate functions are compiled on their own threshold (`compile_aggregate_expressions`,
+  // `min_count_to_compile_aggregate_expression`), which the profile above leaves at 3 (decision 0041, experiment E19). A second
+  // profile and not a new name for the first, so that the cells a nightly run recorded under that name keep it.
+  "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
 ] as const;
 
 /** What a cell runs: the engine tests, and the differential test of the compiler against the reference interpreter. */
-export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts"] as const;
+export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts", "test/reductions.test.ts"] as const;
 
 /** `absent`: the server has no such setting, so the profile does not exist there (§14: "where they exist"). */
 export type Status = "pass" | "fail" | "absent";

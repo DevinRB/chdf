@@ -108,10 +108,11 @@ The engine tests, the dogfood tests, the type table and the differential test of
 | `sql_compatible_division_for_integers=1` | not run | no such setting | pass |
 | `enable_analyzer=0` | not run | pass | pass |
 | `min_count_to_compile_expression=0` | not run | pass | pass |
+| `min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0` | not run | pass | pass |
 
 - **Embedded (chdb)**: run on every commit, by `npm run gates`.
-- **26.8 LTS (baseline)**: run on 2026-11-28 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/46090468651).
-- **Newest release**: run on 2026-11-28 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/46090468651).
+- **26.8 LTS (baseline)**: run on 2026-11-28 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/46125513312).
+- **Newest release**: run on 2026-11-28 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/46125513312).
 <!-- /support -->
 
 ## Licence
