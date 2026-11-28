@@ -1,6 +1,6 @@
 # Fixtures
 
-The databases every semantic rule is checked against (spec §14): tables, rows and expected rows, as text in this directory. People own the expected values. **The owner has not reviewed them yet**: `REVIEW.md` is the sheet to do it from.
+The databases every semantic rule is checked against (spec §14): tables, rows and expected rows, as text in this directory. People own the expected values. **The owner read them on 2026-11-28 and approved them** (decision 0044): `REVIEW.md` is the sheet they were read from, and `reviewed.json` holds every table and case as it was read.
 
 | File | Is |
 | :-- | :-- |
@@ -10,6 +10,7 @@ The databases every semantic rule is checked against (spec §14): tables, rows a
 | `shape.ts` | What a fixture is made of, the DDL from a declaration, and `check`, which compares a source with the pinned rows |
 | `sources.json` | Which engine agreed with which case, at which version. Written by `node tools/fixtures.ts record` |
 | `REVIEW.md` | Every table and every case, for a person to read. Written by `node tools/fixtures.ts review` |
+| `reviewed.json` | The owner's review: who read the fixtures, on which day, the decision record that quotes them, and a digest of each table and case as it was read. Written by `node tools/fixtures.ts reviewed`, on the owner's word |
 
 A fixture is a `Fixture<Inputs, Query>` of the contracts. `inputs` is a database, declared once: the frames the cases are written against and the DDL the engine is loaded with both come from it. A case's `params` is the question (its chain, the rules it is here for, the settings it must not depend on) and its `expected` is literal text. Nothing computes an expected row at run time.
 
@@ -54,12 +55,13 @@ The interpreter is the second caller of `check`. It is given `inputs.tables` (co
 2. `node tools/fixtures.ts record --server interpreter`, `--server embedded`, and the same with `CHDF_ENGINE_URL` set for `baseline` and `newest`. A record is dropped when its case changes.
 3. `node tools/fixtures.ts review`, and read the diff of `REVIEW.md`.
 4. `fixtures/` is a code-owner path: the pull request waits for the owner.
+5. A table or a case the owner has read fails `test/fixtures.test.ts` once it is no longer as it was read: its columns, rows or constraints, or its chain as written, who asks it, its settings or its expected rows. When the owner has read it again, `node tools/fixtures.ts reviewed --by @DevinRB --on <date> --decision <number>` records that, with the decision record that quotes the owner. A table or a case added since the review does not fail: the sheet shows it as not read, and it is not fixture evidence until it is.
 
 When a check fails, the code changes, never the fixture (spec §14).
 
 ## What was chosen
 
-The spec names the trade and quote fixture ("12 named trades plus 2 boundary exclusions", "v0.2's lab") and lists what the discovery database contains. It gives no row of either, and the lab it refers to is not in this repository. So every row here was chosen. The owner decides each of these:
+The spec names the trade and quote fixture ("12 named trades plus 2 boundary exclusions", "v0.2's lab") and lists what the discovery database contains. It gives no row of either, and the lab it refers to is not in this repository. So every row here was chosen. The owner approved each of these with the review of 2026-11-28 (decision 0044):
 
 1. **The rows.** Symbols, times, prices, quantities, fees, venues and the trades' names. Each trade is named for the as-of case it shows.
 2. **What a boundary exclusion is.** A trade no quote may be matched to, one tick outside: `before_first_quote` is a nanosecond before the first quote of its symbol, and `stale` is a nanosecond past the tolerance. Under `allowExact: false` a third trade, `exact_first`, is unmatched as well.
