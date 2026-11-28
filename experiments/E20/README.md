@@ -58,7 +58,7 @@ No profile changed what a proposed form answered, so the forms rest on no settin
 
 ## What the server's own operators do
 
-- **`+`, `−`, `×` as they stand.** The server takes the two at the wider of their decimal widths, and an integer at the decimal's width whatever its own. A product of two `Decimal(38, S)` wraps with no error under both values of `decimal_check_overflow`, and so does a sum of two of 38 digits and different places, where one is rescaled. In 32 and in 64 bits the same is refused (error 407), or wraps with the check off: `Decimal(9, 2)` times `Decimal(9, 2)` past nine digits, a `Decimal(18, 4)` and a `Decimal(18, 18)` added. A product whose scales together pass the digits is refused (error 69). Over these values, which are mostly ends, between four and seven rows of ten are wrong or fail.
+- **`+`, `−`, `×` as they stand.** The server takes the two at the wider of their decimal widths, and an integer at the decimal's width whatever its own. A product of two `Decimal(38, S)` wraps with no error under both values of `decimal_check_overflow`, and so does a sum of two of 38 digits and different places, where one is rescaled. In 32 and in 64 bits the same is refused (error 407), or wraps with the check off: `Decimal(9, 2)` times `Decimal(9, 2)` past nine digits, a `Decimal(18, 4)` and a `Decimal(18, 18)` added. A product whose scales together pass the digits is refused (error 69).
 - **`/` as it stands** has the places of its dividend, truncated; refuses a dividend of fewer places than its divisor (error 69); and fails on a zero divisor (error 153). Over `nullIf(b, 0)` it gives NULL and divides nothing: this is what S13's **[HYP M1]** asked.
 - **`divideDecimal` as it stands** fails on a zero divisor, and on a NULL one on 26.8 and the embedded engine, where a NULL is a zero underneath. On 26.8 it gives 0 for a dividend of one digit over a divisor of no places, where it has no zero to append: 0.01 over the integer 1, at two places. That is why the proposed form asks it for one place more than the scale and lets the conversion truncate. With a divisor of 76 digits, and with the dividend −2^255, it is wrong on every engine: nothing mends that, and §17 says so. For the same quotient it takes ten to twenty times as long as the server's division with a guard digit (below), which is why the proposed form uses it only where the dividend with its places added does not fit 256 bits.
 - **`intDiv` and `modulo`** round toward zero and fail on a zero divisor; `intDivOrNull` and `moduloOrNull` round toward zero and are NULL there and for the least value by −1; `positiveModulo` has the sign of nothing S14 names.
@@ -138,41 +138,42 @@ Seconds over 10 000 000 rows, the best of three.
 
 | | Form | embedded 26.11.1.1 | ClickHouse 26.8.49.6 | ClickHouse 26.11.4.11 |
 | :-- | :-- | --: | --: | --: |
-| control | a column read and hashed | 0.19 | 0.17 | 0.23 |
-| control | a Float64 quotient, as `/` of two integers is written | 0.28 | 0.19 | 0.21 |
-| product | the server's own: Decimal(18, 4) * Int32 | 0.14 | 0.20 | 0.19 |
-| product | chdf, in 128 bits: Decimal(18, 4) * Int32 | 0.20 | 0.26 | 0.24 |
-| product | the server's own: Decimal(38, 10) * Decimal(18, 4), which wraps | 0.27 | 0.32 | 0.40 |
-| product | chdf, in 256 bits and back: Decimal(38, 10) * Decimal(18, 4) | 0.34 | 0.38 | 0.42 |
-| product | chdf, the same with an operand that can be NULL: 0 under the NULL | 0.38 | 0.46 | 0.48 |
-| sum | the server's own: Decimal(38, 10) + Decimal(18, 4) | 0.25 | 0.29 | 0.30 |
-| sum | chdf, in 256 bits and back: Decimal(38, 10) + Decimal(18, 4) | 0.30 | 0.36 | 0.38 |
-| quotient | the server's own, truncated, over nullIf: Decimal(18, 4) / Int32 | 0.17 | 0.20 | 0.20 |
-| quotient | chdf, in 128 bits: Decimal(18, 4) / Int32 | 0.27 | 0.32 | 0.30 |
-| quotient | chdf, in 128 bits, a dividend and a divisor that can be NULL | 0.26 | 0.32 | 0.47 |
-| quotient | divideDecimal for the same, in a function of its own | 5.83 | 5.02 | 3.15 |
-| quotient | the server's own, truncated, over nullIf: Decimal(38, 10) / Decimal(18, 4) | 0.26 | 0.30 | 0.41 |
-| quotient | chdf, in 256 bits: Decimal(38, 10) / Decimal(18, 4) | 0.66 | 0.78 | 0.55 |
-| quotient | chdf, the same with a dividend that can be NULL: 0 under the NULL | 0.72 | 0.84 | 0.64 |
-| quotient | chdf, by divideDecimal: Decimal(76, 20) / Decimal(18, 4) | 15.49 | 15.09 | 7.34 |
-| whole division | the server's own, toward zero: intDivOrNull(Int32, Int32) | 0.10 | 0.07 | 0.06 |
-| whole division | chdf: floordiv of Int32 | 0.09 | 0.12 | 0.10 |
-| whole division | chdf: mod of Int32 | 0.10 | 0.12 | 0.11 |
-| comparison | the server's own: Decimal(18, 4) < Int32 | 0.10 | 0.09 | 0.09 |
-| comparison | chdf: Decimal(18, 4) < Int32 | 0.34 | 0.34 | 0.21 |
-| comparison | chdf: Decimal(18, 4) = Int32 | 0.49 | 0.48 | 0.31 |
+| control | a column read and hashed | 0.23 | 0.20 | 0.24 |
+| control | a Float64 quotient, as `/` of two integers is written | 0.19 | 0.21 | 0.29 |
+| product | the server's own: Decimal(18, 4) * Int32 | 0.15 | 0.22 | 0.19 |
+| product | chdf, in 128 bits: Decimal(18, 4) * Int32 | 0.21 | 0.28 | 0.26 |
+| product | the server's own: Decimal(38, 10) * Decimal(18, 4), which wraps | 0.28 | 0.34 | 0.39 |
+| product | chdf, in 256 bits and back: Decimal(38, 10) * Decimal(18, 4) | 0.32 | 0.42 | 0.43 |
+| product | chdf, the same with an operand that can be NULL: 0 under the NULL | 0.40 | 0.53 | 0.50 |
+| sum | the server's own: Decimal(38, 10) + Decimal(18, 4) | 0.24 | 0.30 | 0.31 |
+| sum | chdf, in 256 bits and back: Decimal(38, 10) + Decimal(18, 4) | 0.31 | 0.39 | 0.41 |
+| quotient | the server's own, truncated, over nullIf: Decimal(18, 4) / Int32 | 0.18 | 0.20 | 0.22 |
+| quotient | chdf, in 128 bits: Decimal(18, 4) / Int32 | 0.27 | 0.33 | 0.29 |
+| quotient | chdf, in 128 bits, a dividend and a divisor that can be NULL | 0.27 | 0.34 | 0.29 |
+| quotient | divideDecimal for the same, in a function of its own | 5.81 | 5.05 | 2.66 |
+| quotient | the server's own, truncated, over nullIf: Decimal(38, 10) / Decimal(18, 4) | 0.26 | 0.32 | 0.31 |
+| quotient | chdf, in 256 bits: Decimal(38, 10) / Decimal(18, 4) | 0.66 | 0.82 | 0.51 |
+| quotient | chdf, the same with a dividend that can be NULL: 0 under the NULL | 0.73 | 0.92 | 0.57 |
+| quotient | chdf, by divideDecimal: Decimal(76, 20) / Decimal(18, 4) | 15.48 | 14.48 | 7.35 |
+| whole division | the server's own, toward zero: intDivOrNull(Int32, Int32) | 0.06 | 0.05 | 0.05 |
+| whole division | the same arithmetic with each operand written where it is read, and no function | 0.08 | 0.10 | 0.07 |
+| whole division | chdf: floordiv of Int32 | 0.10 | 0.09 | 0.09 |
+| whole division | chdf: mod of Int32 | 0.11 | 0.10 | 0.10 |
+| comparison | the server's own: Decimal(18, 4) < Int32 | 0.14 | 0.07 | 0.09 |
+| comparison | chdf: Decimal(18, 4) < Int32 | 0.35 | 0.31 | 0.21 |
+| comparison | chdf: Decimal(18, 4) = Int32 | 0.50 | 0.43 | 0.31 |
 
-- A sum or a product costs a quarter to a half more than the operator as it stands in 128 bits, and up to a third more through 256 bits and back. A value under a NULL costs a tenth to a fifth on top.
+- A sum or a product costs a quarter to a half more than the operator as it stands in 128 bits, and up to a third more through 256 bits and back. A value under a NULL costs a tenth to a quarter on top.
 - A quotient with its guard digit and its rounding takes half as long again as the server's truncated one in 128 bits, and up to two and a half times as long in 256.
 - `divideDecimal` is the one form that is slow: ten to twenty times the quotient above for the same operands, and 0.7 to 1.5 microseconds a row for a `Decimal(76, 20)` over a `Decimal(18, 4)`. Nothing else reaches those operands.
-- `floordiv` and `mod` of an integer take up to twice the server's `intDivOrNull`.
-- A decimal beside an integer is compared in two to five times the time of the server's comparison, which fails where the integer does not fit the decimal.
+- `floordiv` and `mod` of an integer take up to twice the server's `intDivOrNull`. The function that writes each operand once is not what costs: the same arithmetic with each operand written where it is read takes the same time, within two hundredths of a second either way.
+- A decimal beside an integer is compared in two to six times the time of the server's comparison, which fails where the integer does not fit the decimal.
 
 A cell is the best of three runs on a machine of two cores, so a tenth of a second either way is noise.
 
 ## The full table
 
-Each row is one form, summed over its profiles and its tables. A row counted "past 256 bits" is one whose answer 256 bits cannot hold, which is held to nothing.
+Each row is one form, summed over its profiles and its tables. A row counted "past 256 bits" is one whose answer 256 bits cannot hold, which is held to nothing. The server's own operators are asked row by row on the first table and many rows to a statement on the others, where one row's error fails the statement and is counted for every row in it: their counts say that an operator is wrong, and in what way, more than how often.
 
 | Operator | Form | embedded 26.11.1.1 | ClickHouse 26.8.49.6 | ClickHouse 26.11.4.11 | What was not right |
 | :-- | :-- | --: | --: | --: | :-- |
