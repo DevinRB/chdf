@@ -167,6 +167,15 @@ export const questions: readonly Question[] = [
         .sortBy("workflow"),
   },
   {
+    id: "ci-spread",
+    asks: "How steady is each workflow's run time: the spread of its durations, and how many different durations it has had?",
+    frame: () =>
+      runs
+        .groupBy("workflow")
+        .agg((r) => ({ runs: count(), sd_s: r.duration_s.std(), durations: r.duration_s.count().distinct() }))
+        .sortBy("workflow"),
+  },
+  {
     id: "review",
     asks: "How long does a pull request stay open?",
     frame: () =>
