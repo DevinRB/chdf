@@ -106,5 +106,5 @@ So S13's hypothesis did not stand as written, and its plan for `+`, `âˆ’` and `Ã
 - `spec/contracts.ts`: the comments on `div`, `widen`, `wavg` and `MeanOf` say what a decimal gives. No type changes.
 - `LAWS.md`: the rows S13 and S27, as point 11 says, when the owner has said so.
 - `spec/data/types.json` cites the run: 786 cells agree, 108 are refused, none disagrees, 2 are not built.
-- `BUDGETS.md`: the core grows by what the lowerings are, from 36 792 B to 40 966 B gzipped under a ceiling of 60 000 B, and the guide by the text of the three rules, from 9 827 B to 9 985 B. The type cost does not move.
+- `BUDGETS.md`: the core grows by what the lowerings are, from 36 792 B to 40 941 B gzipped under a ceiling of 60 000 B, and the guide by the text of the three rules, from 9 827 B to 9 985 B. The type cost does not move.
 - Issue #160 closes with this record.
