@@ -1,11 +1,12 @@
 // The fixtures of spec §14 (fixtures/): each loads on the engine from its own
 // declaration, and every answer the build can compute is the pinned one.
 //
-// The names of these tests do not begin with a law or rule id, on purpose. A
-// test named `S5 [fixture]: …` claims fixture evidence, which LAWS.md defines as
-// pinned cases whose expected values a person reviewed, and the owner has not
-// reviewed these yet (fixtures/REVIEW.md). Each case names its rules in the
-// fixture; when the review is done the cases can be claimed by name.
+// The owner read every table and every case on 2026-11-28 and approved them
+// (decision 0044; fixtures/reviewed.json holds each as it was read). The names of
+// these tests still do not begin with a law or rule id. A test named
+// `S5 [fixture]: …` claims fixture evidence for a rule, and which test claims
+// which rule from these cases is the move decision 0024 describes, with the end
+// of LAWS.md's temporary reading of `fixture`: issue #178.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -13,7 +14,7 @@ import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
 import { alone, asked, built, check, discovery, fixtures, market, report, type Source } from "../fixtures/index.ts";
 import { ChdfError, canonicalize, loadPlan } from "../src/index.ts";
-import { keyOf, pinOf, readSources, render, REVIEW } from "../tools/fixtures.ts";
+import { asRead, keyOf, pinOf, readReviewed, readSources, render, REVIEW, sinceReview } from "../tools/fixtures.ts";
 import { COMMITTED, committed, pull } from "../tools/pull.ts";
 import { canonicalRows, engineSource, fromReference, hasAccess, load, referenceSource, toCanonical, toEngine } from "./fixtures.ts";
 import { fromCanonical, parseType } from "./reference.ts";
@@ -246,5 +247,23 @@ test("fixtures: the review sheet is the fixtures, and a recorded agreement is of
     assert.ok(one, `fixtures/sources.json records "${key}", which is not a computed case`);
     assert.equal(record.pin, pinOf(one), `"${key}" has changed since its sources agreed. Run: node tools/fixtures.ts record --server <id>, on each`);
   }
-  assert.match(readFileSync(REVIEW, "utf8"), /\*\*Not reviewed\.\*\*/);
+  // The owner's review is of each table and each case as it was read (decision 0044). People own the expected values (spec §14):
+  // one that is no longer as the owner read it waits for the owner again, and this fails until the review is renewed.
+  const reviewed = readReviewed();
+  assert.ok(reviewed, "fixtures/reviewed.json records the owner's review");
+  assert.deepEqual(sinceReview(reviewed), [], `since ${reviewed.by} read the fixtures on ${reviewed.on}. A change to what was reviewed waits for the owner (AGENTS.md). When the owner has read it again: node tools/fixtures.ts reviewed`);
+  assert.match(readFileSync(REVIEW, "utf8"), new RegExp(`\\*\\*Reviewed(?: in part)?\\.\\*\\* The owner \\(${reviewed.by}\\) read these tables and expected values and approved them on ${reviewed.on} \\(decision ${reviewed.decision}\\)`));
+  // A change is seen, and so is a case that goes: of a table's row, of an expected cell, of the chain as written.
+  const now = asRead();
+  const [table] = Object.keys(now.tables);
+  const [one] = Object.keys(now.cases);
+  assert.deepEqual(sinceReview(reviewed, { tables: { ...now.tables, [table!]: "0" }, cases: now.cases }), [`the table "${table}" has changed`]);
+  assert.deepEqual(sinceReview(reviewed, { tables: now.tables, cases: Object.fromEntries(Object.entries(now.cases).slice(1)) }), [`the case "${one}" is gone`]);
+  // One added since is not a failure: the sheet shows it as not read, and the box of every other case stays ticked.
+  assert.deepEqual(sinceReview(reviewed, { tables: now.tables, cases: { ...now.cases, "trades and quotes / a new case": "0" } }), []);
+  const partly = render(sources, { ...reviewed, cases: Object.fromEntries(Object.entries(reviewed.cases).slice(1)) });
+  assert.match(partly, /\*\*Reviewed in part\.\*\*/);
+  assert.match(partly, new RegExp(`- \\[ \\] reviewed: added since the owner's review of ${reviewed.on}`));
+  assert.equal(partly.split("- [x] reviewed").length - 1, Object.keys(now.cases).length - 1);
+  assert.match(render(sources, null), /\*\*Not reviewed\.\*\*/);
 });

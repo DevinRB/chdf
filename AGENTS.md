@@ -4,12 +4,12 @@ This file is the whole process. It is short on purpose: if something here is unc
 
 ## The loop
 
-1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). Take the first row of "Ready to pick up" unless the owner said otherwise. Add the `doing` label.
+1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). Take the first row of "Ready to pick up" unless the owner said otherwise. Add the `doing` label: to a package, and to anything else that takes a branch, such as an owner's ruling to record.
 2. **Read.** The issue's "Done when" list is the acceptance. The sections of `spec/spec.md` it names are the meaning. `spec/contracts.ts` is the shape. `LAWS.md` is what must stay true. `npm run guide` is the DSL itself in one reading: read it before writing a chain or a test of one.
 3. **Build** on a branch, in the smallest change that makes "Done when" true. Tests go beside the change, and each test names the law or rule it covers and the evidence it gives: `L8 [property]: …`, `S3, S11 [fixture]: …`, and `L8/wire [property]: …` for the later part of a law that has two rows. The `laws` gate reads those names. When a law becomes checked, `npm run laws -- --pin` and commit the line it adds.
 4. **Use it.** If you built a capability, a question in `dogfood/queries.ts` must use it: one that was waiting climbs on its own, or you add one. Whatever was awkward becomes a `kind:friction` issue now, not later.
 5. **Check.** `npm run gates`. If `dogfood/golden/` or `spec/rejections.txt` changed and you meant it, `npm run golden` and read the diff. If `size` or `type cost` fails on growth the change is for, `npm run budgets -- --pin`, read the diff, and say in the pull request why the number moved. If the SQL the printer writes changed, the embedded engine is not enough: run the tests on the baseline server under each profile it has (Commands), and dispatch the conformance matrix on the branch before you merge.
-6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue and the board update themselves. On the host, `main` requires one check, named `gates`.
+6. **Ship.** One pull request, `Closes #n`, squash-merge when CI is green. The status issue rewrites itself on a push to `main` and once a day. When you change what it shows without a push (a label, a new issue, a ruling recorded on one), run it: `gh workflow run status.yml`. Read it again after a merge. On the host, `main` requires one check, named `gates`.
 
 ## Rules
 
@@ -43,7 +43,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `BUDGETS.md` | What chdf may cost, as measured. The gates read their numbers from it. A ceiling there moves only by a decision record |
 | `decisions/` | Why things are the way they are |
 | `src/` | The library. `index.ts` is the entry point |
-| `fixtures/` | The databases the semantic rules are checked against: tables, rows and pinned expected rows, and the sheet the owner reviews them from. See `fixtures/README.md` |
+| `fixtures/` | The databases the semantic rules are checked against: tables, rows and pinned expected rows, the sheet the owner reviewed them from, and the record of that review. See `fixtures/README.md` |
 | `test/` | Unit, golden and engine tests. `fixture.ts` is the small table the engine tests read, and `fixtures.test.ts` holds every source to `fixtures/`. `reference.ts` is the reference interpreter, `generate.ts` the plan generator, and `differential.ts` holds the two to each other and lists what is known to disagree |
 | `dogfood/` | The project's own data as chdf tables, the catalog snapshot pulled of them, the questions asked of it, and the report. See `dogfood/README.md` |
 | `tools/` | The gates and what they call |
@@ -68,3 +68,4 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 | `npm run support` | Rewrite the README's support table from `test/support.json`, after putting a nightly run's `support` artifact there. `tools/conformance.ts` says how a cell is run on a server |
 | `docker run -d --name ch268 -e CLICKHOUSE_SKIP_USER_SETUP=1 -p 28123:8123 clickhouse/clickhouse-server:26.8` | The baseline server, on this machine. `CHDF_ENGINE_URL=http://127.0.0.1:28123 CHDF_ENGINE_RESET=1 node tools/conformance.ts run --server baseline` runs a cell of the matrix on it, and `CHDF_ENGINE_PROFILE=<profile>` in front runs the cell of that profile: `enable_analyzer=0` is the old analyzer, which only the baseline still has, and `min_count_to_compile_expression=0` is what a server does with an expression it has met before. The same variables in front of `node --test test/reference.test.ts` run the generated plans there; `CHDF_REFERENCE_CASES=5000` is the long run. Where a proxy is set, `NO_PROXY=127.0.0.1` |
 | `gh workflow run nightly.yml --ref <branch>` | The conformance matrix on a branch: both servers under every profile |
+| `gh workflow run status.yml` | Rewrite the issue labelled `status` now. It runs by itself on a push to `main` and once a day, and on nothing else: a label, a new issue or a comment does not start it |

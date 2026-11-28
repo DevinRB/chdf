@@ -10,19 +10,26 @@
 //       records in fixtures/sources.json each case on which it agreed. Exits 1,
 //       recording nothing, if it disagreed on any.
 //   node tools/fixtures.ts review
-//       rewrites fixtures/REVIEW.md from the fixtures and fixtures/sources.json.
+//       rewrites fixtures/REVIEW.md from the fixtures, fixtures/sources.json and
+//       fixtures/reviewed.json.
+//   node tools/fixtures.ts reviewed --by @DevinRB --on 2026-11-28 --decision 0044
+//       records in fixtures/reviewed.json that the owner has read every table and
+//       every case as they are now, and rewrites the sheet. Run on the owner's word
+//       and on no one else's: the decision record it names quotes that word.
 //
-// test/fixtures.test.ts fails when REVIEW.md is not what `review` writes, and
-// when a record in sources.json is of a case that has changed since.
+// test/fixtures.test.ts fails when REVIEW.md is not what `review` writes, when a
+// record in sources.json is of a case that has changed since, and when a table or
+// a case the owner reviewed is no longer as the owner read it.
 
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { alone, asked, built, check, fixtures, report, waitsFor, type Case, type DatabaseFixture } from "../fixtures/index.ts";
 import type { FixtureRow } from "../spec/contracts.ts";
 
 const root = new URL("../", import.meta.url);
 export const SOURCES = new URL("fixtures/sources.json", root);
 export const REVIEW = new URL("fixtures/REVIEW.md", root);
+export const REVIEWED = new URL("fixtures/reviewed.json", root);
 
 /** The sources a record may name: the servers as tools/conformance.ts names them, and the reference interpreter (test/reference.ts). */
 export const RECORDED = ["embedded", "baseline", "newest", "interpreter"] as const;
@@ -76,6 +83,52 @@ export function pinOf(one: Case): string {
 }
 
 export const readSources = (): Sources => JSON.parse(readFileSync(SOURCES, "utf8")) as Sources;
+
+// ---- the owner's review --------------------------------------------------------
+
+/**
+ * The owner's review: who read the fixtures, on which day, the decision record that quotes them, and every table and case as it
+ * was read. People own the expected values (spec §14), so a table or a case that is no longer as the owner read it waits for the
+ * owner again (AGENTS.md), and `test/fixtures.test.ts` fails on it. One added since is shown on the sheet as not reviewed.
+ */
+export interface Reviewed {
+  readonly by: string;
+  readonly on: string;
+  readonly decision: string;
+  /** By `fixture / table`, and `fixture / database` for what a database has besides tables. */
+  readonly tables: Readonly<Record<string, string>>;
+  /** By `fixture / case`. */
+  readonly cases: Readonly<Record<string, string>>;
+}
+
+const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
+
+/** A case as a person reads it on the sheet: the chain as written, who asks it, under what, and the pinned rows. */
+export const readPin = (one: Case): string => digest([chainOf(one), one.params.as ?? null, one.params.under ?? null, one.expected]);
+
+/** Every table and every case as it is now, each as a person reads it on the sheet. */
+export function asRead(): Pick<Reviewed, "tables" | "cases"> {
+  const tables: Record<string, string> = {};
+  const cases: Record<string, string> = {};
+  for (const fixture of fixtures) {
+    const { database, dictionaries, policies, facts } = fixture.inputs;
+    tables[`${fixture.name} / database`] = digest([database, dictionaries ?? {}, policies ?? [], facts ?? {}]);
+    for (const [name, table] of Object.entries(fixture.inputs.tables)) {
+      tables[`${fixture.name} / ${name}`] = digest([Object.entries(table.columns).map(([column, type]) => [column, type.text]), table.rows, table.constraints ?? []]);
+    }
+    for (const one of fixture.cases) cases[keyOf(fixture, one)] = readPin(one);
+  }
+  return { tables, cases };
+}
+
+export const readReviewed = (): Reviewed | null => (existsSync(REVIEWED) ? (JSON.parse(readFileSync(REVIEWED, "utf8")) as Reviewed) : null);
+
+/** What of a review no longer holds: a table or a case that changed since the owner read it, or that is gone. */
+export function sinceReview(reviewed: Reviewed, now = asRead()): string[] {
+  const moved = (what: string, was: Readonly<Record<string, string>>, is: Readonly<Record<string, string>>): string[] =>
+    Object.entries(was).flatMap(([key, pin]) => (is[key] === undefined ? [`the ${what} "${key}" is gone`] : is[key] === pin ? [] : [`the ${what} "${key}" has changed`]));
+  return [...moved("table", reviewed.tables, now.tables), ...moved("case", reviewed.cases, now.cases)];
+}
 
 // ---- the review sheet ----------------------------------------------------------
 
@@ -160,22 +213,36 @@ function summary(sources: Sources): string[] {
   ];
 }
 
-/** The review sheet. A function of the fixtures and of sources.json, and of nothing else. */
-export function render(sources: Sources): string {
+/** The review sheet. A function of the fixtures, of sources.json and of reviewed.json, and of nothing else. */
+export function render(sources: Sources, reviewed: Reviewed | null = readReviewed()): string {
+  const now = asRead();
+  /** Whether a table or a case is as the owner read it. */
+  const read = (kind: "tables" | "cases", key: string): boolean => reviewed !== null && reviewed[kind][key] === now[kind][key];
+  const unread = reviewed ? [...Object.keys(now.tables).filter((key) => !read("tables", key)).map((key) => `the table ${key}`), ...Object.keys(now.cases).filter((key) => !read("cases", key)).map((key) => `the case ${key}`)] : [];
+  const banner = !reviewed
+    ? [
+        "> **Not reviewed.** The owner (@DevinRB) has not yet read these expected values. They were typed in by an agent,",
+        "> worked out by hand from the rows, and are held to what the engines answer where an engine can answer.",
+        "> Until the box of a case is ticked, in a pull request the owner approves, its rows are a draft and not fixture evidence in the sense of LAWS.md.",
+      ]
+    : [
+        `> **Reviewed${unread.length ? " in part" : ""}.** The owner (${reviewed.by}) read these tables and expected values and approved them on ${reviewed.on} (decision ${reviewed.decision}).`,
+        "> They were typed in by an agent, worked out by hand from the rows, and are held to what the engines answer where an engine can answer.",
+        "> A ticked box is a case as the owner read it. A table or a case that changes after that waits for the owner again, and the tests fail until the review is renewed.",
+        ...(unread.length ? [`> **Not yet read by the owner, ${unread.length}:** ${unread.join("; ")}.`] : []),
+      ];
   const out: string[] = [
     "# The fixtures, for review",
     "",
-    "<!-- Generated by `node tools/fixtures.ts review` from fixtures/*.ts and fixtures/sources.json. Do not edit by hand: change the fixture. -->",
+    "<!-- Generated by `node tools/fixtures.ts review` from fixtures/*.ts, fixtures/sources.json and fixtures/reviewed.json. Do not edit by hand: change the fixture. -->",
     "",
-    "> **Not reviewed.** The owner (@DevinRB) has not yet read these expected values. They were typed in by an agent,",
-    "> worked out by hand from the rows, and are held to what the engines answer where an engine can answer.",
-    "> Until the box of a case is ticked, in a pull request the owner approves, its rows are a draft and not fixture evidence in the sense of LAWS.md.",
+    ...banner,
     "",
     "How to read a case. *Asks* is the question in plain words and the chain below it is the question in chdf, as the fixture has it.",
     "The table is the pinned answer, in order, as canonical text (contracts: `CanonicalText`): a time is its ticks, with the time of day beside it here; a decimal has all its places; NULL is NULL.",
     "*Computed* names the sources that answered the chain and agreed with every cell. *Stated* means no source can answer yet, and the rows are what the spec's rule gives when worked by hand.",
     "*Computed by the build alone* is a case whose answer is not a table, such as an error: the library gives it with no engine, and the test holds it to the rows.",
-    "*Chosen* lists what the spec does not pin: each is a decision this sheet asks for.",
+    reviewed ? "*Chosen* lists what the spec does not pin: each was a decision this sheet asked for, and the owner's review is the answer." : "*Chosen* lists what the spec does not pin: each is a decision this sheet asks for.",
     "",
     ...summary(sources),
   ];
@@ -185,7 +252,7 @@ export function render(sources: Sources): string {
     out.push(`## ${fixture.name}`, "", `Database \`${fixture.inputs.database}\`.`, "");
     for (const [name, table] of Object.entries(fixture.inputs.tables)) {
       const columns = Object.keys(table.columns);
-      out.push(`### Table \`${name}\`: ${table.rows.length} rows`, "", `| ${columns.join(" | ")} |`, `| ${columns.map(() => ":--").join(" | ")} |`, `| ${Object.values(table.columns).map((type) => `*${type.text}*`).join(" | ")} |`);
+      out.push(`### Table \`${name}\`: ${table.rows.length} rows`, "", ...(reviewed && !read("tables", `${fixture.name} / ${name}`) ? [`**${reviewed.tables[`${fixture.name} / ${name}`] === undefined ? "Added" : "Changed"} since the owner's review of ${reviewed.on}.**`, ""] : []), `| ${columns.join(" | ")} |`, `| ${columns.map(() => ":--").join(" | ")} |`, `| ${Object.values(table.columns).map((type) => `*${type.text}*`).join(" | ")} |`);
       out.push(...grid(columns, table.rows, (_, value) => timed(value)).slice(2), "");
       for (const c of table.constraints ?? []) out.push(`- Constraint \`${c.name}\`: ${c.kind === "check" ? "CHECK" : "ASSUME"} \`${c.expression}\``);
       if (table.constraints?.length) out.push("");
@@ -208,12 +275,14 @@ export function render(sources: Sources): string {
     for (const one of fixture.cases) {
       const q = one.params;
       const columns = [...new Set(one.expected.flatMap((row) => Object.keys(row)))];
-      out.push(`#### ${one.name}`, "", `- [ ] reviewed`, "", `*Asks:* ${q.asks}${q.as ? ` Asked as \`${q.as}\`.` : ""} *Rules:* ${q.rules.join(", ")}.`, "", "```ts", chainOf(one), "```", "");
+      const key = keyOf(fixture, one);
+      const box = !reviewed ? "- [ ] reviewed" : read("cases", key) ? "- [x] reviewed" : `- [ ] reviewed: ${reviewed.cases[key] === undefined ? "added" : "changed"} since the owner's review of ${reviewed.on}`;
+      out.push(`#### ${one.name}`, "", box, "", `*Asks:* ${q.asks}${q.as ? ` Asked as \`${q.as}\`.` : ""} *Rules:* ${q.rules.join(", ")}.`, "", "```ts", chainOf(one), "```", "");
       out.push(sourcesLine(fixture, one, sources));
       const under = (q.under ?? []).map((settings) => Object.entries(settings).map(([setting, value]) => `\`${setting} = ${value}\``).join(", ") || "the session as it is");
       if (under.length) out.push(`The same rows under each of: ${under.join("; ")}.`);
       out.push("", ...grid(columns, one.expected, (_, value) => timed(value)), "", `*Why:* ${q.why}`, "");
-      if (q.chose?.length) out.push("*Chosen, for the owner to decide:*", "", ...q.chose.map((choice) => `- ${choice}`), "");
+      if (q.chose?.length) out.push(read("cases", key) ? "*Chosen, and approved with the review:*" : "*Chosen, for the owner to decide:*", "", ...q.chose.map((choice) => `- ${choice}`), "");
     }
   }
   return `${out.join("\n").trimEnd()}\n`;
@@ -224,6 +293,17 @@ if (import.meta.main) {
   if (command === "review") {
     writeFileSync(REVIEW, render(readSources()));
     console.log("fixtures/REVIEW.md rewritten.");
+  } else if (command === "reviewed") {
+    const said = (flag: string): string => {
+      const value = rest.includes(flag) ? rest[rest.indexOf(flag) + 1] : undefined;
+      if (!value) throw new Error("usage: node tools/fixtures.ts reviewed --by <who> --on <date> --decision <number>");
+      return value;
+    };
+    const record: Reviewed = { by: said("--by"), on: said("--on"), decision: said("--decision"), ...asRead() };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(record.on) || !existsSync(new URL("decisions/", root)) || !/^\d{4}$/.test(record.decision)) throw new Error("--on takes a date, 2026-11-28, and --decision the number of the record that quotes the owner, 0044");
+    writeFileSync(REVIEWED, `${JSON.stringify(record, null, 2)}\n`);
+    writeFileSync(REVIEW, render(readSources(), record));
+    console.log(`fixtures/reviewed.json: ${Object.keys(record.tables).length} tables and ${Object.keys(record.cases).length} cases, as ${record.by} read them on ${record.on}. fixtures/REVIEW.md rewritten.`);
   } else if (command === "draft" || command === "record") {
     // The engine is loaded only here: the sheet and the pins need none.
     const { Engine, profileName } = await import("../dogfood/engine.ts");
@@ -282,6 +362,6 @@ if (import.meta.main) {
       console.log(`${source.name}${profile ? ` [${profile}]` : ""} agreed on ${verdict.agreed.length}, declined ${verdict.declined.length}; ${verdict.waiting.length} cases wait. fixtures/sources.json updated.`);
     }
   } else {
-    throw new Error("usage: node tools/fixtures.ts draft | record --server <id> | review");
+    throw new Error("usage: node tools/fixtures.ts draft | record --server <id> | review | reviewed --by <who> --on <date> --decision <number>");
   }
 }
