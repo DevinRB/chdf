@@ -78,7 +78,8 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
   assert.deepEqual(verdict.declined, [
     { what: "discovery / region, counted by the restricted identity", why: "no identities" },
   ]);
-  assert.equal(verdict.agreed.length, 29);
+  // 29 until decision 0045 lowered the numerics: the decimal quotients, with the one just below a tie, and the whole division by zero.
+  assert.equal(verdict.agreed.length, 31);
   // What is recorded of it is what it does now.
   const sources = readSources();
   for (const fixture of fixtures) {
@@ -154,8 +155,10 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
     }
     assert.equal(new Set(fixture.cases.map((one) => one.name)).size, fixture.cases.length, `${fixture.name}: case names are distinct`);
   }
-  // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037).
-  assert.deepEqual(kinds, { member: 6, lowering: 8, alone: 1 });
+  // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037),
+  // and two are computed since decision 0045: the decimal quotients, which waited for a member, and the whole division by zero,
+  // which waited for a lowering.
+  assert.deepEqual(kinds, { member: 5, lowering: 7, alone: 1 });
   assert.deepEqual(check(engine, fixtures).alone, ["discovery / a stale snapshot"]);
 });
 

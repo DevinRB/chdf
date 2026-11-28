@@ -16,7 +16,7 @@ The table is the pinned answer, in order, as canonical text (contracts: `Canonic
 
 The sources are the embedded engine, ClickHouse 26.8 and the newest release over HTTP, and the reference interpreter (`test/reference.ts`). A source that declines a case has not agreed with it.
 
-**Every source agrees: 23 of 24 computed cases.**
+**Every source agrees: 25 of 26 computed cases.**
 
 - trades and quotes / group by venue
 - trades and quotes / group by venue, dropping NULL
@@ -33,6 +33,8 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - trades and quotes / decimal sums
 - trades and quotes / the sides, counted
 - trades and quotes / the venues, listed
+- trades and quotes / decimal quotients
+- trades and quotes / whole division by zero
 - discovery / status, counted
 - discovery / status, listed
 - discovery / tier, listed
@@ -50,15 +52,13 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 
 - discovery / a stale snapshot
 
-**Stated by the spec, computed by no source: 14.**
+**Stated by the spec, computed by no source: 12.**
 
 - trades and quotes / as-of join, exact matches allowed: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / as-of join, strictly before: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / as-of join, matched trades only: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / the latest quote of each symbol: the chain builds a plan; compiling `latestBy()` is not built
 - trades and quotes / left join to venues: the chain builds a plan; compiling `join()` is not built
-- trades and quotes / decimal quotients: `Decimal division (S13)` refuses when called, so the chain builds no plan
-- trades and quotes / whole division by zero: the chain builds a plan; compiling `mod()` is not built
 - trades and quotes / one-second buckets: the chain builds a plan; compiling `resample()` is not built
 - trades and quotes / a rolling quantity: the chain builds a plan; compiling `roll()` is not built
 - discovery / values(): a complete list: `values()` refuses when called, so the chain builds no plan
@@ -136,7 +136,7 @@ Why each row is here:
 | `IEX` | `US` | `0` |
 | NULL | `ZZ` | `9` |
 
-### Cases: 15 computed, 9 stated
+### Cases: 17 computed, 7 stated
 
 #### group by venue
 
@@ -148,7 +148,7 @@ Why each row is here:
 trades.groupBy("venue").agg((r) => ({ n: count(), qty: r.qty.sum() })).sortBy("venue")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | venue | n | qty |
 | :-- | :-- | :-- |
@@ -169,7 +169,7 @@ trades.groupBy("venue").agg((r) => ({ n: count(), qty: r.qty.sum() })).sortBy("v
 trades.groupBy("venue", { dropNull: true }).agg((r) => ({ n: count(), qty: r.qty.sum() })).sortBy("venue")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | venue | n | qty |
 | :-- | :-- | :-- |
@@ -192,7 +192,7 @@ trades
   .sortBy("symbol")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | symbol | rows | fees | fee_sum | fee_mean | venues |
 | :-- | :-- | :-- | :-- | :-- | :-- |
@@ -213,7 +213,7 @@ trades
   .agg((r) => ({ n: count(), fees: r.fee.count(), venues: r.venue.nunique(), qty: r.qty.sum(), notional: r.price.sum(), fee_mean: r.fee.mean(), lo: r.price.min(), hi: r.qty.max(), mid: r.qty.median() }))
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 The same rows under each of: `aggregate_functions_null_for_empty = 0`; `aggregate_functions_null_for_empty = 1`.
 
 | n | fees | venues | qty | notional | fee_mean | lo | hi | mid |
@@ -235,7 +235,7 @@ trades
   .sortBy("symbol")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 The same rows under each of: `aggregate_functions_null_for_empty = 0`; `aggregate_functions_null_for_empty = 1`.
 
 | symbol | dark | dark_qty | dark_top |
@@ -255,7 +255,7 @@ The same rows under each of: `aggregate_functions_null_for_empty = 0`; `aggregat
 trades.select("name", "venue").sortBy({ by: "venue", dir: "desc" }, "name")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | name | venue |
 | :-- | :-- |
@@ -289,7 +289,7 @@ trades
   .sortBy("side")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | side | n | median_qty | q25 | venues |
 | :-- | :-- | :-- | :-- | :-- |
@@ -311,7 +311,7 @@ trades
   .sortBy("name")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | name |
 | :-- |
@@ -331,7 +331,7 @@ trades
 trades.filter((r) => r.symbol.eq("SPY")).select("name", "ts", "seq").sortBy("ts", "seq")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | name | ts | seq |
 | :-- | :-- | :-- |
@@ -360,7 +360,7 @@ trades
   .sortBy("name")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 The same rows under each of: the session as it is; `sql_compatible_division_for_integers = 0`; `sql_compatible_division_for_integers = 1`.
 
 | name | qty | twice | negated | size | half |
@@ -387,7 +387,7 @@ The same rows under each of: the session as it is; `sql_compatible_division_for_
 quotes.filter((r) => r.seq.eq(9007199254740993n)).select("symbol", "seq", "bid")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | symbol | seq | bid |
 | :-- | :-- | :-- |
@@ -405,7 +405,7 @@ quotes.filter((r) => r.seq.eq(9007199254740993n)).select("symbol", "seq", "bid")
 quotes.agg((r) => ({ top: r.seq.max(), distinct: r.seq.nunique(), rows: count() }))
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | top | distinct | rows |
 | :-- | :-- | :-- |
@@ -423,7 +423,7 @@ quotes.agg((r) => ({ top: r.seq.max(), distinct: r.seq.nunique(), rows: count() 
 trades.groupBy("symbol").agg((r) => ({ total: r.price.sum(), lo: r.price.min(), hi: r.price.max() })).sortBy("symbol")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | symbol | total | lo | hi |
 | :-- | :-- | :-- | :-- |
@@ -442,7 +442,7 @@ trades.groupBy("symbol").agg((r) => ({ total: r.price.sum(), lo: r.price.min(), 
 trades.valueCounts("side")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value | count |
 | :-- | :-- |
@@ -461,7 +461,7 @@ trades.valueCounts("side")
 trades.distinctValues("venue")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value |
 | :-- |
@@ -646,7 +646,7 @@ The same rows under each of: `join_use_nulls = 0`; `join_use_nulls = 1`.
 trades.select((r) => ({ name: r.name, per_unit: r.price.div(r.qty) })).sortBy("name")
 ```
 
-**Stated by the spec, not computed by any source.** Waits: `Decimal division (S13)` refuses when called, so the chain builds no plan.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | name | per_unit |
 | :-- | :-- |
@@ -683,13 +683,13 @@ trades
   .select((r) => ({ name: r.name, whole: r.qty.add(7).floordiv(r.qty.widen()), rest: r.qty.add(7).mod(r.qty.widen()) }))
 ```
 
-**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `mod()` is not built.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | name | whole | rest |
 | :-- | :-- | :-- |
 | `sub_ms_before` | NULL | NULL |
 
-*Why:* A zero divisor gives NULL, never an exception (S14). An integer's `floordiv` and `mod` take a divisor of the dividend's own type, so the `Int32` quantity is widened beside the `Int64` it divides (decision 0037, row 4). Both build their nodes, and the case waits for the lowering of both.
+*Why:* A zero divisor gives NULL, never an exception (S14). An integer's `floordiv` and `mod` take a divisor of the dividend's own type, so the `Int32` quantity is widened beside the `Int64` it divides (decision 0037, row 4).
 
 #### one-second buckets
 
@@ -813,7 +813,7 @@ Fact `staleSnapshot`: `{"pulledAt":"2026-09-01T00:00:00Z","table":"orders","colu
 orders.valueCounts("status")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value | count |
 | :-- | :-- |
@@ -832,7 +832,7 @@ orders.valueCounts("status")
 orders.distinctValues("status")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value |
 | :-- |
@@ -855,7 +855,7 @@ orders.distinctValues("status")
 orders.distinctValues("tier")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value |
 | :-- |
@@ -874,7 +874,7 @@ orders.distinctValues("tier")
 orders.valueCounts("tier")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value | count |
 | :-- | :-- |
@@ -893,7 +893,7 @@ orders.valueCounts("tier")
 orders.valueCounts("region")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value | count |
 | :-- | :-- |
@@ -913,7 +913,7 @@ orders.valueCounts("region")
 orders.valueCounts("region")
 ```
 
-**Computed, and not by every source.** embedded: **declined** (no identities); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: **declined** (no identities).
+**Computed, and not by every source.** embedded: **declined** (no identities); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: **declined** (no identities).
 
 | value | count |
 | :-- | :-- |
@@ -931,7 +931,7 @@ orders.valueCounts("region")
 orders.valueCounts("venue_id")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value | count |
 | :-- | :-- |
@@ -952,7 +952,7 @@ orders.valueCounts("venue_id")
 orders.filter((r) => r.status.is.filled).distinctValues("region")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 
 | value |
 | :-- |
@@ -971,7 +971,7 @@ orders.filter((r) => r.status.is.filled).distinctValues("region")
 orders.filter((r) => r.qty.le(0)).select("id", "qty").sortBy("id")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.47.5, 7 session profiles); newest: agreed (26.11.2.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6, 8 session profiles); newest: agreed (26.11.4.11, 10 session profiles); reference interpreter: agreed.
 The same rows under each of: the session as it is; `optimize_using_constraints = 0`; `optimize_using_constraints = 1`.
 
 | id | qty |

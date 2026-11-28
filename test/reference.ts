@@ -40,6 +40,9 @@ export const INDETERMINATE = {
   "limit-arbitrary": "A limit that cuts through rows the order does not separate (§5.2: on an unordered frame the result is arbitrary).",
   "float-sum-order": "A float sum or mean whose value depends on the order of addition (§17: no law promises bit-identical floats).",
   "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64, at its top or at its bottom, or a cov of two pairs or more with an infinity among them: the server's algorithm gives 0, NaN or an infinity by what it loses on the way and by the order it meets the values (§17, decision 0041).",
+  "decimal-past-256": "Decimal arithmetic with an operand of more than 128 bits, a decimal of more than 38 digits or an integer of 256 bits, at the end of what 256 bits or 76 digits hold: a sum, a difference or a product that leaves 256 bits wraps or fails, a quotient whose guard digit passes 76 digits fails, one by a divisor of 76 digits can be wrong, and a comparison rescales past the width (§17, decision 0045).",
+  "float-mod-range": "A float's mod where the whole quotient is past 2^53: the product it is taken from is not exact, and what the multiplication loses decides the result (S14, decision 0045).",
+  "float-statistic-step": "A floordiv or a mod of a float made of a var, std, cov or corr: the statistic is the server's own to its last digits (§17, decision 0041), and the whole part of a quotient steps where those digits decide it (S14, decision 0045).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -207,6 +210,29 @@ function bytewise(a: string, b: string): number {
 }
 
 const numeric = (ty: Ty): boolean => ty.kind === "int" || ty.kind === "float" || ty.kind === "decimal";
+
+// ---- decimals (S13, decision 0045) ----------------------------------------------------------------
+
+/** How much a number's storage holds, in bits of its largest magnitude: 31, 63, 127 or 255 for a decimal, and an integer's width, less one where it is signed. */
+const magnitude = (ty: Ty): number => (ty.kind === "decimal" ? (ty.bits <= 9 ? 31 : ty.bits <= 18 ? 63 : ty.bits <= 38 ? 127 : 255) : ty.bits - (ty.signed ? 1 : 0));
+/** Whether an operand has more than 128 bits: a decimal of more than 38 digits or an integer of 256 bits. Nothing is above it. */
+const past128 = (...operands: readonly Ty[]): boolean => operands.some((ty) => magnitude(ty) > 128);
+const fitsBits = (units: bigint, bits: number): boolean => units >= -(1n << BigInt(bits - 1)) && units < 1n << BigInt(bits - 1);
+const TEN75 = 10n ** 75n;
+const TEN76 = 10n ** 76n;
+/** Past what 76 digits name: where the server's arithmetic on 256 bits is not held to anything (§17). */
+const past76 = (units: bigint): boolean => units >= TEN76 || units <= -TEN76;
+/** A decimal at the widest precision of its size: 38 digits, or 76 where an operand has more than 128 bits. Null where the places do not fit. */
+function decimalOf(scale: number, ...operands: readonly Ty[]): Ty | null {
+  const digits = past128(...operands) ? 76 : 38;
+  return scale > digits ? null : parseType(`Decimal(${digits}, ${scale})`);
+}
+/** n / d at `scale` places, rounded half away from zero or truncated toward it: both are whole numbers of units, and d is not 0. */
+function quotientUnits(n: bigint, d: bigint, truncate: boolean): bigint {
+  const [an, ad] = [n < 0n ? -n : n, d < 0n ? -d : d];
+  const q = truncate ? an / ad : (2n * an + ad) / (2n * ad);
+  return (n < 0n) !== (d < 0n) ? -q : q;
+}
 const typeKey = (ty: Ty): string => (ty.kind === "int" ? `${ty.signed ? "" : "u"}int${ty.bits}` : ty.kind);
 
 /** A cell of spec/data/types.json as a type. `like` gives a float result its width where there is one operand. */
@@ -221,8 +247,11 @@ function resultType(key: string | undefined, what: string, like?: Ty): Ty {
 // ---- expressions -----------------------------------------------------------------------
 
 type Row = readonly Value[];
-/** `reduced`: what a reduction produced, or what is made of it, where either zero may stand (S3). */
-interface Col { readonly name: string; readonly ty: Ty; readonly reduced?: boolean }
+/**
+ * `reduced`: what a reduction produced, or what is made of it, where either zero may stand (S3). `loose`: what a var, std, cov or
+ * corr produced, or what is made of it: a float the server computes by its own algorithm, held to a tolerance (decision 0041).
+ */
+interface Col { readonly name: string; readonly ty: Ty; readonly reduced?: boolean; readonly loose?: boolean }
 /** An expression, ready to run: on one row, or, when it holds a reduction, on the rows of one group. */
 interface Prepared { readonly ty: Ty; readonly reduced?: boolean; at(row: Row | null, group: readonly Row[] | null): Value }
 
@@ -262,11 +291,8 @@ export class Failure extends Error {
   }
 }
 
-/**
- * Told, as each is evaluated, the operands of a pow, and the integer and the decimal's scale where an integer is
- * compared with a decimal. A test uses it to stay clear of what a server is known to get wrong or to refuse.
- */
-export type Watch = (what: "pow" | "decimal-int", x: number, y: number) => void;
+/** Told, as each is evaluated, the operands of a pow. A test uses it to stay clear of what a server is known to get wrong. */
+export type Watch = (what: "pow", x: number, y: number) => void;
 
 class Machine {
   readonly unspecified = new Set<Unspecified>();
@@ -298,8 +324,22 @@ class Machine {
       case "param": return this.#omitted(node);
       case "unary": case "cast": return this.#mentionsOmitted(node.arg);
       case "bin": return this.#mentionsOmitted(node.lhs) || this.#mentionsOmitted(node.rhs);
+      case "decimalDiv": return this.#mentionsOmitted(node.num) || this.#mentionsOmitted(node.den);
       case "in": return this.#mentionsOmitted(node.arg) || node.values.some((value) => this.#mentionsOmitted(value));
       case "agg": return node.args.some((arg) => this.#mentionsOmitted(arg)) || (node.where !== null && this.#mentionsOmitted(node.where));
+      default: return false;
+    }
+  }
+
+  /** Whether an expression is made of a var, std, cov or corr, here or in a column a stage before made (`Col.loose`). */
+  #loose(node: Node, cols: readonly Col[]): boolean {
+    switch (node.kind) {
+      case "col": return cols.find((col) => col.name === node.name)?.loose === true;
+      case "unary": case "cast": return this.#loose(node.arg, cols);
+      case "bin": return this.#loose(node.lhs, cols) || this.#loose(node.rhs, cols);
+      case "decimalDiv": return this.#loose(node.num, cols) || this.#loose(node.den, cols);
+      case "in": return this.#loose(node.arg, cols);
+      case "agg": return /^(var|std|cov|corr)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));
       default: return false;
     }
   }
@@ -333,8 +373,6 @@ class Machine {
   #compare(a: Exclude<Value, null>, ta: Ty, b: Exclude<Value, null>, tb: Ty, ordered: boolean): number {
     if (numeric(ta) && numeric(tb)) {
       if ((ta.kind === "decimal") !== (tb.kind === "decimal") && (ta.kind === "float" || tb.kind === "float")) refuse("a decimal compared with a float, which does not compile (S27)");
-      if (ta.kind === "decimal" && tb.kind === "int") this.#watch?.("decimal-int", Number(b), ta.scale);
-      if (tb.kind === "decimal" && ta.kind === "int") this.#watch?.("decimal-int", Number(a), tb.scale);
       if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
       const infinite = (x: unknown): number => (x === Infinity ? 1 : x === -Infinity ? -1 : 0);
       if (infinite(a) || infinite(b)) return Math.sign(infinite(a) - infinite(b));
@@ -395,13 +433,34 @@ class Machine {
       case "cast": {
         const arg = this.prepare(node.arg, cols);
         const ty = orNull(parseType(node.to), arg.ty.nullable);
+        // A decimal widened keeps its places, so its units stand (S13).
+        if (ty.kind === "decimal" && (arg.ty.kind !== "decimal" || arg.ty.scale !== ty.scale || ty.bits < arg.ty.bits)) return refuse(`a cast of ${arg.ty.text} to ${node.to}`);
         const convert = (v: Value): Value => {
           if (v === null) return null;
           if (ty.kind === "float") return toFloat(v, arg.ty);
           if (ty.kind === "int" && typeof v === "bigint" && arg.ty.kind === "int") return wrap(v, ty);
+          if (ty.kind === "decimal") return v;
           return refuse(`a cast of ${arg.ty.text} to ${node.to}`);
         };
         return { ty, reduced: arg.reduced === true, at: (row, group) => convert(arg.at(row, group)) };
+      }
+      case "decimalDiv": {
+        const num = this.prepare(node.num, cols);
+        const den = this.prepare(node.den, cols);
+        const [ta, tb] = [num.ty, den.ty];
+        if (!numeric(ta) || !numeric(tb) || ta.kind === "float" || tb.kind === "float" || (ta.kind !== "decimal" && tb.kind !== "decimal")) return refuse(`a decimal quotient of ${ta.text} and ${tb.text}, which does not compile (S13)`);
+        // The places of the dividend, or of the divisor where the dividend is an integer: what `div` writes, and no other scale compiles.
+        if (node.scale !== (ta.kind === "decimal" ? ta : tb).scale) return refuse(`a decimal quotient at ${node.scale} places, which its operands do not give`);
+        const ty = orNull(decimalOf(node.scale, ta, tb) ?? refuse("a quotient whose places do not fit its digits"));
+        const wide = past128(ta, tb);
+        return {
+          ty,
+          reduced: num.reduced === true || den.reduced === true,
+          at: (row, group) => {
+            const [a, b] = [num.at(row, group), den.at(row, group)];
+            return a === null || b === null ? null : this.#quotient(a as bigint, ta.scale, b as bigint, tb.scale, node.scale, node.rounding === "truncate", wide);
+          },
+        };
       }
       case "in": return this.#in(node, cols);
       case "agg": return this.#reduction(node, cols);
@@ -441,7 +500,10 @@ class Machine {
     const first = untyped(node.lhs) ? null : this.prepare(node.lhs, cols);
     const rhs = this.prepare(node.rhs, cols, first?.ty);
     const lhs = first ?? this.prepare(node.lhs, cols, rhs.ty);
-    return { ...this.#binaryOf(node, lhs, rhs), reduced: lhs.reduced === true || rhs.reduced === true };
+    const made = { ...this.#binaryOf(node, lhs, rhs), reduced: lhs.reduced === true || rhs.reduced === true };
+    // The whole part of a float's quotient is not continuous: of a statistic, which is held to a tolerance, it is not decided.
+    if ((node.op !== "INT_DIV_OR_NULL" && node.op !== "MOD_OR_NULL") || lhs.ty.kind !== "float" || !(this.#loose(node.lhs, cols) || this.#loose(node.rhs, cols))) return made;
+    return { ...made, at: (row, group) => ((v) => (v === null ? v : (this.indeterminate.add("float-statistic-step"), v)))(made.at(row, group)) };
   }
 
   #binaryOf(node: Extract<Node, { kind: "bin" }>, lhs: Prepared, rhs: Prepared): Prepared {
@@ -471,6 +533,7 @@ class Machine {
       case "ADD": case "SUB": case "MUL": {
         const op = node.op.toLowerCase() as "add" | "sub" | "mul";
         const cell = (table.binary[op] as Record<string, Record<string, string>>)[typeKey(lhs.ty)]?.[typeKey(rhs.ty)];
+        if (cell === "decimal") return this.#decimalArithmetic(op, lhs, rhs, both);
         const ty = orNull(resultType(cell, `${lhs.ty.text} ${op} ${rhs.ty.text}`), nullable);
         if (ty.kind === "float") {
           return both(ty, (a, b) => {
@@ -495,13 +558,51 @@ class Machine {
           return power(x, y);
         });
       }
+      case "INT_DIV_OR_NULL": case "MOD_OR_NULL": {
+        // floordiv and mod (S14): the largest whole number not above the quotient, and what it leaves, with the divisor's sign.
+        // NULL on a zero divisor, and where the quotient leaves the type: the least value of a signed type by -1.
+        const mod = node.op === "MOD_OR_NULL";
+        const [ta, tb] = [lhs.ty, rhs.ty];
+        if (!numeric(ta) || !numeric(tb)) return refuse(`${mod ? "mod" : "floordiv"} of ${ta.text} by ${tb.text}, which does not compile (S14)`);
+        if (ta.kind === "decimal") return refuse(`${mod ? "mod" : "floordiv"} of a Decimal, which has no lowering`);
+        if (ta.kind === "int") {
+          if (tb.text !== ta.text) return refuse(`${mod ? "mod" : "floordiv"} of ${ta.text} by ${tb.text}, which does not compile (S14)`);
+          const least = ta.signed ? -(1n << BigInt(ta.bits - 1)) : 0n;
+          return both(orNull(ta), (x, y) => {
+            const [a, b] = [x as bigint, y as bigint];
+            if (b === 0n || (ta.signed && a === least && b === -1n)) return null;
+            let q = a / b;
+            if (a % b !== 0n && (a < 0n) !== (b < 0n)) q -= 1n;
+            return mod ? a - b * q : q;
+          });
+        }
+        // Of a float, by any number: floor(a / b), and a - b · floor(a / b), in Float64, given back in the dividend's width.
+        const back = (v: number): number => (ta.bits === 32 ? Math.fround(v) : v);
+        return both(orNull(ta), (x, y) => {
+          const [a, b] = [x as number, toFloat(y, tb)!];
+          if (b === 0) return null;
+          const q = Math.floor(a / b);
+          if (!mod) return back(q);
+          // Past 2^53 the product b · q is not exact, and the remainder is what the multiplication lost.
+          if (Math.abs(q) >= 2 ** 53 && Number.isFinite(q)) this.indeterminate.add("float-mod-range");
+          return back(a - b * q);
+        });
+      }
       case "EQ": case "NEQ": case "LT": case "LTE": case "GT": case "GTE": {
         const op = node.op;
         const ordered = op !== "EQ" && op !== "NEQ";
         if (ordered && (/^(enum|uuid|ip|bool)$/.test(lhs.ty.kind) || rhs.ty.kind === "enum")) refuse(`${lhs.ty.text} ordered against ${rhs.ty.text}, which does not compile (S2)`);
         // Only a float is NaN: the text "NaN" beside a string, or as an Enum's label, is a value like any other.
         for (const side of [node.lhs, node.rhs]) if (side.kind === "lit" && side.value === "NaN" && parseType(side.type).kind === "float") refuse("NaN written in a comparison, which does not compile (S27)");
+        // What a comparison with a decimal of more than 38 digits is not held to (§17, decision 0045). Beside an integer the decimal
+        // is compared by its floor and its ceiling, which wrap past 76 digits. Beside a decimal of other places the two are left to
+        // the server, which rescales the side of fewer places in 256 bits: where that leaves them, 26.8 answers wrongly.
+        const [ta, tb] = [lhs.ty, rhs.ty];
+        const wide = (ta.kind === "decimal" || tb.kind === "decimal") && past128(...[ta, tb].filter((ty) => ty.kind === "decimal"));
+        const places = ta.kind === "decimal" && tb.kind === "decimal" ? tb.scale - ta.scale : 0;
         return both(orNull(BOOL, nullable), (a, b) => {
+          if (wide && ta.kind === "decimal" && tb.kind === "decimal" && places !== 0 && !fitsBits((places > 0 ? (a as bigint) : (b as bigint)) * 10n ** BigInt(Math.abs(places)), 256)) this.indeterminate.add("decimal-past-256");
+          if (wide && (ta.kind === "int" || tb.kind === "int") && past76((ta.kind === "decimal" ? a : b) as bigint)) this.indeterminate.add("decimal-past-256");
           // IEEE 754: NaN equals nothing, itself included, and is less and greater than nothing (S27).
           if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) return op === "NEQ";
           const c = this.#compare(a, lhs.ty, b, rhs.ty, ordered);
@@ -510,6 +611,50 @@ class Machine {
       }
       default: return refuse(`the reference interpreter does not know the operator ${String((node as { op: string }).op)}`);
     }
+  }
+
+  /**
+   * `+`, `-` and `*` with a decimal on either side and no float (S13): exact. An integer is a decimal of no places. The result is a
+   * decimal at the widest precision of its size, and where every operand has at most 128 bits it is exact or the query fails with
+   * the server's overflow error: the result is past the 128 bits of its 38 digits. With an operand of more than 128 bits there
+   * is nothing above, and a result past 256 bits wraps or fails (§17).
+   */
+  #decimalArithmetic(op: "add" | "sub" | "mul", lhs: Prepared, rhs: Prepared, both: (ty: Ty, f: (a: Exclude<Value, null>, b: Exclude<Value, null>) => Value) => Prepared): Prepared {
+    const [ta, tb] = [lhs.ty, rhs.ty];
+    const scale = op === "mul" ? ta.scale + tb.scale : Math.max(ta.scale, tb.scale);
+    const ty = decimalOf(scale, ta, tb) ?? refuse(`${ta.text} ${op} ${tb.text} has more places than digits, which does not compile (S13)`);
+    const wide = past128(ta, tb);
+    const [up, down] = [10n ** BigInt(scale - ta.scale), 10n ** BigInt(scale - tb.scale)];
+    return both(orNull(ty, ta.nullable || tb.nullable), (x, y) => {
+      const [a, b] = [x as bigint, y as bigint];
+      const units = op === "mul" ? a * b : a * up + (op === "add" ? b : -b) * down;
+      if (!wide) {
+        if (!this.#exact && !fitsBits(units, 128)) throw new Failure(407, `${ta.text} ${op} ${tb.text} leaves the 128 bits of ${ty.text} (S13)`);
+        return units;
+      }
+      // A UInt256 of 2^255 or more has no decimal of 256 bits: 26.8 wraps it, and the newer engines fail.
+      if (!fitsBits(units, 256) || [[a, ta] as const, [b, tb] as const].some(([v, t]) => t.kind === "int" && !fitsBits(v, 256))) this.indeterminate.add("decimal-past-256");
+      return units;
+    });
+  }
+
+  /**
+   * A decimal quotient at `scale` places (S13): `a` units of 10^-sa over `b` units of 10^-sb, rounded half away from zero, or
+   * truncated. NULL on a zero divisor. Where every operand has at most 128 bits it is exact, or the query fails with the server's
+   * overflow error: the quotient is past the 128 bits of its 38 digits. With a wider operand (`wide`) it is exact where the
+   * quotient with its guard digit has at most 76 digits, the divisor at most 75 and neither operand more than 76 (§17).
+   */
+  #quotient(a: bigint, sa: number, b: bigint, sb: number, scale: number, truncate: boolean, wide: boolean): Value {
+    if (wide && (past76(a) || past76(b) || b >= TEN75 || b <= -TEN75)) {
+      this.indeterminate.add("decimal-past-256");
+      return 0n;
+    }
+    if (b === 0n) return null;
+    const q = quotientUnits(a * 10n ** BigInt(scale + sb), b * 10n ** BigInt(sa), truncate);
+    if (wide) {
+      if (past76(q * 10n)) this.indeterminate.add("decimal-past-256");
+    } else if (!this.#exact && !fitsBits(q, 128)) throw new Failure(407, `a quotient leaves the 128 bits of its Decimal(38, ${scale}) (S13)`);
+    return q;
   }
 
   #in(node: Extract<Node, { kind: "in" }>, cols: readonly Col[]): Prepared {
@@ -590,9 +735,32 @@ class Machine {
         };
       }
       case "wavg": {
-        // A decimal value or weight waits for S13.
-        if (!numeric(ty) || !other || !numeric(other.ty) || ty.kind === "decimal" || other.ty.kind === "decimal") return refuse(`wavg of ${ty.text}${other ? ` by ${other.ty.text}` : ""}`);
+        if (!numeric(ty) || !other || !numeric(other.ty)) return refuse(`wavg of ${ty.text}${other ? ` by ${other.ty.text}` : ""}`);
         const wt = other.ty;
+        if (ty.kind === "decimal") {
+          // Of a decimal it stays one (S13): the exact sum of the exact products over the exact sum of the weights, as a decimal
+          // quotient with the value's places. NULL over no pair, and where the weights sum to zero, which is a zero divisor.
+          if (wt.kind === "float") return refuse(`wavg of ${ty.text} by ${wt.text}, which does not compile (S13)`);
+          if (node.distinct) return refuse("wavg of a Decimal under distinct, which has no lowering");
+          const product = decimalOf(ty.scale + wt.scale, ty, wt) ?? refuse(`wavg of ${ty.text} by ${wt.text} has more places than digits`);
+          const wide = past128(ty, wt);
+          return {
+            ty: orNull(decimalOf(ty.scale, ty, wt)!),
+            at: (_, group) => {
+              const seen = tuples(group) as bigint[][];
+              let [top, bottom] = [0n, 0n];
+              for (const [x, w] of seen as [bigint, bigint][]) {
+                const units = x * w;
+                // Each product is exact or the query fails, as a product is (S13).
+                if (!wide && !this.#exact && !fitsBits(units, 128)) throw new Failure(407, `a product of wavg leaves the 128 bits of ${product.text} (S13)`);
+                top += units;
+                bottom += w;
+              }
+              if (wide && (!fitsBits(top, 256) || !fitsBits(bottom, 256) || (seen as [bigint, bigint][]).some(([x, w]) => !fitsBits(x * w, 256) || (wt.kind === "int" && !fitsBits(w, 256))))) this.indeterminate.add("decimal-past-256");
+              return this.#quotient(top, ty.scale + wt.scale, bottom, wt.scale, ty.scale, false, wide);
+            },
+          };
+        }
         return {
           ty: orNull(FLOAT64),
           at: (_, group) => {
@@ -644,6 +812,20 @@ class Machine {
         return { ty: out, at: (_, group) => wrap(values(group).reduce<bigint>((sum, v) => sum + (v as bigint), 0n), out) };
       }
       case "mean": {
+        if (ty.kind === "decimal") {
+          // Of a decimal it stays one (S13): the exact sum over the count of the values, as a decimal quotient at its places.
+          // Of up to 38 digits the sum is carried in 76, which no table fills, and the mean is within the values, so nothing fails.
+          const wide = ty.bits > 38;
+          return {
+            ty: orNull(parseType(`Decimal(${wide ? 76 : 38}, ${ty.scale})`)),
+            at: (_, group) => {
+              const seen = values(group) as bigint[];
+              const total = seen.reduce((sum, v) => sum + v, 0n);
+              if (wide && !fitsBits(total, 256)) this.indeterminate.add("decimal-past-256");
+              return this.#quotient(total, ty.scale, BigInt(seen.length), 0, ty.scale, false, wide);
+            },
+          };
+        }
         if (ty.kind !== "bool" && ty.kind !== "int" && ty.kind !== "float") return refuse(`mean of ${ty.text}`);
         return {
           ty: orNull(FLOAT64),
@@ -795,14 +977,14 @@ class Machine {
       case "project": {
         const source = this.run(node.source);
         // Every expression reads the input: one assign cannot see what it is itself assigning.
-        const made = node.exprs.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols) }));
-        const out: { name: string; ty: Ty; reduced?: boolean; at: Prepared["at"] }[] = [];
+        const made = node.exprs.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
+        const out: { name: string; ty: Ty; reduced?: boolean; loose?: boolean; at: Prepared["at"] }[] = [];
         if (node.mode === "select") out.push(...made);
         else {
-          source.cols.forEach((col, i) => out.push(made.find((m) => m.name === col.name) ?? { name: col.name, ty: col.ty, reduced: col.reduced === true, at: (row) => row![i]! }));
+          source.cols.forEach((col, i) => out.push(made.find((m) => m.name === col.name) ?? { name: col.name, ty: col.ty, reduced: col.reduced === true, loose: col.loose === true, at: (row) => row![i]! }));
           out.push(...made.filter((m) => !source.cols.some((col) => col.name === m.name)));
         }
-        return { cols: out.map(({ name, ty, reduced }) => ({ name, ty, reduced: reduced === true })), rows: source.rows.map((row) => out.map((col) => col.at(row, null))), ranks: source.ranks };
+        return { cols: out.map(({ name, ty, reduced, loose }) => ({ name, ty, reduced: reduced === true, loose: loose === true })), rows: source.rows.map((row) => out.map((col) => col.at(row, null))), ranks: source.ranks };
       }
       case "drop": case "rename": {
         const source = this.run(node.source);
@@ -814,8 +996,8 @@ class Machine {
       case "aggregate": {
         const source = this.run(node.source);
         if (node.bucket !== null) return refuse("the reference interpreter does not know buckets");
-        const keys = node.keys.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols) }));
-        const measures = node.measures.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols) }));
+        const keys = node.keys.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
+        const measures = node.measures.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
         // NULL is a key value and forms a group (S5). With no keys the whole frame is one group, rows or no rows (S4).
         const groups = new Map<string, { key: Value[]; rows: Row[] }>();
         if (keys.length === 0) groups.set("", { key: [], rows: [] });
@@ -829,7 +1011,7 @@ class Machine {
           groups.set(id, group);
         }
         return {
-          cols: [...keys.map(({ name, ty }) => ({ name, ty })), ...measures.map(({ name, ty, reduced }) => ({ name, ty, reduced: reduced === true }))],
+          cols: [...keys.map(({ name, ty, loose }) => ({ name, ty, loose })), ...measures.map(({ name, ty, reduced, loose }) => ({ name, ty, reduced: reduced === true, loose }))],
           rows: [...groups.values()].map((group) => [...group.key, ...measures.map((m) => m.at(null, group.rows))]),
           ranks: null,
         };

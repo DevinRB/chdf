@@ -1,0 +1,95 @@
+{
+ "engine": "embedded 26.11.1.1",
+ "date": "2026-11-28",
+ "printer": "src/sql.ts at commit fc691ba: the forms as first written, before any of them stood in for what is under a NULL",
+ "script": "experiments/E20/under.ts as it is now",
+ "types": [
+  "Decimal(9, 2)",
+  "Decimal(18, 4)",
+  "Decimal(38, 10)",
+  "Decimal(38, 38)",
+  "Decimal(38, 0)",
+  "Decimal(76, 4)",
+  "Int32",
+  "Int64",
+  "UInt64",
+  "Int128",
+  "UInt128",
+  "Int256",
+  "UInt256"
+ ],
+ "results": [
+  {
+   "table": "Memory",
+   "statements": 13560,
+   "refused": 42,
+   "notNull": 3359,
+   "error407": 3359,
+   "byOperator": {
+    "mul": 960,
+    "add": 849,
+    "sub": 750,
+    "div": 215,
+    "wavg": 585
+   },
+   "first": [
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 9999999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899"
+   ]
+  },
+  {
+   "table": "MergeTree",
+   "statements": 13560,
+   "refused": 42,
+   "notNull": 3359,
+   "error407": 3359,
+   "byOperator": {
+    "mul": 960,
+    "add": 849,
+    "sub": 750,
+    "div": 215,
+    "wavg": 585
+   },
+   "first": [
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), Decimal(38, 10)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(Decimal(9, 2), NULL Decimal(38, 10)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 9999999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "mul(NULL Decimal(9, 2), NULL Decimal(38, 10)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 999999998999",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"short_circuit_function_evaluation\":\"disable\"}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"decimal_check_overflow\":0}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"min_count_to_compile_expression\":0}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899",
+    "add(NULL Decimal(9, 2), Decimal(38, 38)) under {\"enable_analyzer\":0}: Code: 407. DB::Exception: Decimal convert overflow: 100000009899"
+   ]
+  }
+ ]
+}

@@ -32,7 +32,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|col|param|lit|unary|bin|cast|in|agg)$/;
+const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
 const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg)$/;
 /** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
@@ -72,7 +72,7 @@ function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean;
   return option && `${node.kernel}({ ${option} })`;
 }
 /** The verb or operator a user wrote, where the node does not carry its name. */
-const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago() and last", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod" };
+const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago() and last", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
 const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
 
 /** A loop over an explicit stack, so a deep plan costs no stack (L13). */
@@ -99,7 +99,7 @@ function compiles(root: PlanNode): void {
 // ---- the plan, given again to the builders ------------------------------------------
 
 /** The method of an expression that makes each operator. */
-const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
+const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
 /** A comparison with its sides exchanged, where that is another operator. */
 const TURNED: Readonly<Record<string, string>> = { LT: "GT", LTE: "GTE", GT: "LT", GTE: "LTE" };
 type Call = Record<string, (...args: unknown[]) => Ex>;
@@ -183,8 +183,17 @@ class Binder {
       case "cast": {
         // What is pinned on the engine is what `widen()` writes: the next size up. Any other cast waits for its own lowering.
         const arg = ex(node.arg);
-        if (!/^(U?Int\d+|Float64)$/.test(node.to) || !/int|float/.test(arg.rt.kind) || widenedType(arg.rt).text !== node.to) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`);
+        if (!/int|float|decimal/.test(arg.rt.kind) || widenedType(arg.rt).text !== node.to) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`);
         return arg.widen();
+      }
+      case "decimalDiv": {
+        // The node states what `div` works out from the types: a quotient the builders did not write, at another scale or
+        // of no decimal at all, is not one this version compiles. Either rounding is: the contracts name two (S13).
+        const num = ex(node.num);
+        const made = num.div(ex(node.den, num));
+        if (made.node.kind !== "decimalDiv") return fail("E-TYPE", `A decimal quotient of ${num.rt.text || num.rt.kind} and its divisor: neither is a decimal, or one is a float, and that quotient is a Float64 (S13, S14).`);
+        if (made.node.scale !== node.scale) return notYet(`Compiling a decimal quotient at ${node.scale} places, where its operands give ${made.node.scale}`);
+        return made;
       }
       case "bin": {
         // An untyped parameter takes the type of what it is compared with (S25). Only a plan that arrived as data has one on the left.
@@ -195,7 +204,13 @@ class Binder {
           return (rhs as unknown as Call)[METHOD[TURNED[node.op] ?? node.op]!]!(this.#use(node.lhs, rhs.rt, criterion));
         }
         const lhs = ex(node.lhs);
-        return (lhs as unknown as Call)[METHOD[node.op]!]!(compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion) : ex(node.rhs, lhs));
+        const made = (lhs as unknown as Call)[METHOD[node.op]!]!(compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion) : ex(node.rhs, lhs));
+        // `div` writes a decimal quotient as a node of its own. A plain division that turns out to have a decimal on either side
+        // was written where the types were not known, or by hand: the compiler does not guess its scale (spec §6.2).
+        if (made.node.kind === "decimalDiv") fail("E-TYPE", "A division with a decimal on either side is a decimal quotient, which states its scale and its rounding (S13): this one was written without the types.", { suggestion: "Write the division on a frame whose columns are typed." });
+        // The whole part of a decimal's quotient and what it leaves are specified (S14) and have no lowering.
+        if ((node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") && lhs.rt.kind === "decimal") notYet(`Compiling ${METHOD[node.op]}() of a Decimal`);
+        return made;
       }
       case "in": {
         for (const value of node.values) if (value.kind === "param") this.compared.add(value.name);

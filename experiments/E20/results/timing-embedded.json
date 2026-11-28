@@ -1,0 +1,151 @@
+{
+ "engine": "embedded 26.11.1.1",
+ "date": "2026-11-28",
+ "rows": 10000000,
+ "forms": [
+  {
+   "group": "control",
+   "form": "a column read and hashed",
+   "seconds": 0.234,
+   "said": "0 NULL"
+  },
+  {
+   "group": "control",
+   "form": "a Float64 quotient, as `/` of two integers is written",
+   "seconds": 0.191,
+   "said": "0 NULL"
+  },
+  {
+   "group": "product",
+   "form": "the server's own: Decimal(18, 4) * Int32",
+   "seconds": 0.153,
+   "said": "0 NULL"
+  },
+  {
+   "group": "product",
+   "form": "chdf, in 128 bits: Decimal(18, 4) * Int32",
+   "seconds": 0.21,
+   "said": "0 NULL"
+  },
+  {
+   "group": "product",
+   "form": "the server's own: Decimal(38, 10) * Decimal(18, 4), which wraps",
+   "seconds": 0.283,
+   "said": "0 NULL"
+  },
+  {
+   "group": "product",
+   "form": "chdf, in 256 bits and back: Decimal(38, 10) * Decimal(18, 4)",
+   "seconds": 0.324,
+   "said": "0 NULL"
+  },
+  {
+   "group": "product",
+   "form": "chdf, the same with an operand that can be NULL: 0 under the NULL",
+   "seconds": 0.401,
+   "said": "2000000 NULL"
+  },
+  {
+   "group": "sum",
+   "form": "the server's own: Decimal(38, 10) + Decimal(18, 4)",
+   "seconds": 0.238,
+   "said": "0 NULL"
+  },
+  {
+   "group": "sum",
+   "form": "chdf, in 256 bits and back: Decimal(38, 10) + Decimal(18, 4)",
+   "seconds": 0.306,
+   "said": "0 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "the server's own, truncated, over nullIf: Decimal(18, 4) / Int32",
+   "seconds": 0.177,
+   "said": "103093 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "chdf, in 128 bits: Decimal(18, 4) / Int32",
+   "seconds": 0.265,
+   "said": "103093 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "chdf, in 128 bits, a dividend and a divisor that can be NULL",
+   "seconds": 0.265,
+   "said": "2082474 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "divideDecimal for the same, in a function of its own",
+   "seconds": 5.812,
+   "said": "103093 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "the server's own, truncated, over nullIf: Decimal(38, 10) / Decimal(18, 4)",
+   "seconds": 0.263,
+   "said": "0 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "chdf, in 256 bits: Decimal(38, 10) / Decimal(18, 4)",
+   "seconds": 0.656,
+   "said": "0 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "chdf, the same with a dividend that can be NULL: 0 under the NULL",
+   "seconds": 0.726,
+   "said": "2000000 NULL"
+  },
+  {
+   "group": "quotient",
+   "form": "chdf, by divideDecimal: Decimal(76, 20) / Decimal(18, 4)",
+   "seconds": 15.481,
+   "said": "0 NULL"
+  },
+  {
+   "group": "whole division",
+   "form": "the server's own, toward zero: intDivOrNull(Int32, Int32)",
+   "seconds": 0.055,
+   "said": "9911 NULL"
+  },
+  {
+   "group": "whole division",
+   "form": "the same arithmetic with each operand written where it is read, and no function",
+   "seconds": 0.078,
+   "said": "9911 NULL"
+  },
+  {
+   "group": "whole division",
+   "form": "chdf: floordiv of Int32",
+   "seconds": 0.099,
+   "said": "9911 NULL"
+  },
+  {
+   "group": "whole division",
+   "form": "chdf: mod of Int32",
+   "seconds": 0.108,
+   "said": "9911 NULL"
+  },
+  {
+   "group": "comparison",
+   "form": "the server's own: Decimal(18, 4) < Int32",
+   "seconds": 0.14,
+   "said": "0 NULL"
+  },
+  {
+   "group": "comparison",
+   "form": "chdf: Decimal(18, 4) < Int32",
+   "seconds": 0.354,
+   "said": "0 NULL"
+  },
+  {
+   "group": "comparison",
+   "form": "chdf: Decimal(18, 4) = Int32",
+   "seconds": 0.504,
+   "said": "0 NULL"
+  }
+ ]
+}

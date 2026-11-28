@@ -165,6 +165,8 @@ test("L11 [fixture]: what left the malicious list because a builder now writes i
     if (what === "a quantize") assert.equal(canonicalize(loaded.root as never), canonicalize(honest["root"] as never), what);
     // A distinct reduction has a lowering since decision 0041, and compiles.
     else if (what === "a distinct reduction") assert.doesNotThrow(() => compile(loaded.root as never, tradeSources, new Map()), what);
+    // The whole quotient and what it leaves have one since decision 0045. Here they stand where a comparison of text stood: a type error.
+    else if (/_OR_NULL$/.test(what)) assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: (floordiv|mod) needs numbers, not String/, what);
     else assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
   }
 });
@@ -475,9 +477,14 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   neg: [{ from: "f", nest: (e) => e.neg() }],
   add: [{ from: "f", nest: (e, r) => e.add(r.f) }, { from: "d", nest: (e, r) => e.add(r.d) }, argument("f", (e, r) => r.f.add(e)), argument("d", (e, r) => r.d.add(e))],
   sub: [{ from: "f", nest: (e, r) => e.sub(r.f) }, { from: "d", nest: (e, r) => e.sub(r.d) }, argument("f", (e, r) => r.f.sub(e)), argument("d", (e, r) => r.d.sub(e))],
-  mul: [{ from: "f", nest: (e, r) => e.mul(r.f) }, { from: "d", nest: (e, r) => e.mul(r.d) }, argument("f", (e, r) => r.f.mul(e)), argument("d", (e, r) => r.d.mul(e))],
-  // S13 masks a divisor that is zero: a doubling there shows only on the argument side.
-  div: [{ from: "f", nest: (e, r) => e.div(r.f) }, { from: "d", nest: (e, r) => e.div(r.d) }, argument("f", (e, r) => r.f.div(e)), argument("d", (e, r) => r.d.div(e))],
+  // A product has the places of both operands (S13): by a decimal of none, and by an integer, it keeps its own at any depth.
+  mul: [{ from: "f", nest: (e, r) => e.mul(r.f) }, { from: "d", nest: (e, r) => e.mul(r.z) }, { from: "d", nest: (e, r) => e.mul(r.i) }, argument("f", (e, r) => r.f.mul(e)), argument("d", (e, r) => r.z.mul(e)), argument("d", (e, r) => r.i.mul(e))],
+  // S13 masks a divisor that is zero: a doubling there shows only on the argument side. A decimal quotient is written one of three
+  // ways (decision 0045): in 128 bits (a Decimal(9, 2) by an integer), in 256 (d), and by divideDecimal (w, of 76 digits).
+  div: [
+    { from: "f", nest: (e, r) => e.div(r.f) }, { from: "d", nest: (e, r) => e.div(r.d) }, { from: "d", nest: (e, r) => e.div(r.i) }, { from: "w", nest: (e, r) => e.div(r.w) },
+    argument("f", (e, r) => r.f.div(e)), argument("d", (e, r) => r.d.div(e)), argument("d", (e, r) => r.i.div(e)), argument("w", (e, r) => r.w.div(e)),
+  ],
   mod: [{ from: "f", nest: (e, r) => e.mod(r.f) }, { from: "n", nest: (e, r) => e.mod(r.i) }, argument("f", (e, r) => r.f.mod(e)), argument("n", (e, r) => r.i.mod(e))],
   floordiv: [{ from: "f", nest: (e, r) => e.floordiv(r.f) }, { from: "n", nest: (e, r) => e.floordiv(r.i) }, argument("f", (e, r) => r.f.floordiv(e)), argument("n", (e, r) => r.i.floordiv(e))],
   pow: [{ from: "f", nest: (e, r) => e.pow(r.f) }, argument("f", (e, r) => r.f.pow(e))],
@@ -548,8 +555,8 @@ test("L13 [fixture]: an operator nested inside itself grows the SQL linearly in 
   for (const name of [...Object.keys(NESTED), ...Object.keys(NOT_NESTED), ...TAKES_EXPRESSION]) assert.ok(listed.has(name), `${name} is not an operator the guide lists`);
   for (const name of TAKES_EXPRESSION) assert.ok((NESTED[name] ?? []).some((recipe) => recipe.side === "argument") || name in ARGUMENT_NOT_NESTED, `${name}() takes an expression as an argument: nest it on that side too, or say why it cannot be`);
   for (const name of Object.keys(ARGUMENT_NOT_NESTED)) assert.ok((TAKES_EXPRESSION as readonly string[]).includes(name), `${name} is not listed as taking an expression`);
-  const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) });
-  const model = chdf.catalog(snapshotOf([snapshotTable("x", "y", [["n", "Nullable(Int32)"], ["i", "Int32"], ["f", "Float64"], ["nf", "Nullable(Float64)"], ["d", "Decimal(18, 4)"], ["b", "Bool"], ["nb", "Nullable(Bool)"], ["s", "String"], ["day", "Date"], ["at", "DateTime('UTC')"], ["a", "Array(Int32)"]])]));
+  const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), z: t.Decimal(18, 0), w: t.Decimal(76, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) });
+  const model = chdf.catalog(snapshotOf([snapshotTable("x", "y", [["n", "Nullable(Int32)"], ["i", "Int32"], ["f", "Float64"], ["nf", "Nullable(Float64)"], ["d", "Decimal(18, 4)"], ["z", "Decimal(18, 0)"], ["w", "Decimal(76, 4)"], ["b", "Bool"], ["nb", "Nullable(Bool)"], ["s", "String"], ["day", "Date"], ["at", "DateTime('UTC')"], ["a", "Array(Int32)"]])]));
   const nested = (recipe: Nest, depth: number): { sql(): { sql: string } } => {
     if (recipe.asData) {
       let node: object = { kind: "col", name: recipe.from };

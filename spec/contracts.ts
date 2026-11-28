@@ -1078,7 +1078,7 @@ export type SumOf<T extends ValidType> =
 /** Statistical kernels return `Float64`. */
 export type FloatOf<T extends ValidType> = [T] extends [TAny] ? TAny : TFloat;
 
-/** `mean` and `wavg` stay decimal for decimals (S13). */
+/** `mean` and `wavg` stay decimal for decimals (S13): a quotient of exact sums, at the value's places. */
 export type MeanOf<T extends ValidType> =
   [T] extends [TAny] ? TAny :
   T extends TDecimal ? TDecimal : TFloat;
@@ -1374,7 +1374,11 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
   sub<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"sub", T, T2>, Or<N, N2>>;
   mul(other: Lit<T>): Val<K, Arith<"mul", T, T>, N>;
   mul<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"mul", T, T2>, Or<N, N2>>;
-  /** True division. `Float64` whatever `sql_compatible_division_for_integers` says; decimal for decimals (S13, S14). */
+  /**
+   * True division. `Float64` whatever `sql_compatible_division_for_integers` says (S14). With a decimal on either side and no
+   * float it is a decimal, rounded half away from zero at the places of the dividend, or of the divisor where the dividend is
+   * an integer, and NULL on a zero divisor (S13).
+   */
   div(other: Lit<T>): Val<K, Quotient<T, T>, QuotientNull<Quotient<T, T>, N>>;
   div<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
   /**
@@ -1390,7 +1394,10 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
   pow<N2 extends boolean>(exponent: Typed<K, NumLike, N2>): Val<K, FloatOf<T>, Or<N, N2>>;
   neg(): Val<K, Negated<T>, N>;
   abs(): Val<K, Absolute<T>, N>;
-  /** Promotes to the next wider type, for arithmetic that could wrap (`A-INT-WRAP`). */
+  /**
+   * Promotes to the next wider type, for arithmetic that could wrap (`A-INT-WRAP`). A decimal becomes the next size at its
+   * widest precision, 18, 38 or 76 digits, with the same places (S13).
+   */
   widen(): Val<K, Widened<T>, N>;
 }
 
@@ -1443,7 +1450,9 @@ export interface NumericKernels<T extends NumLike> {
   /**
    * Σ(x·w) / Σw over the rows where both are present, computed in `Float64` from the values as `Float64` (S11, §17). For two
    * integer columns the quotient of the exact sums is written out, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`, at
-   * about twice the time.
+   * about twice the time. Of a decimal by a decimal or an integer it stays a decimal: the exact sum of the exact products
+   * over the exact sum of the weights, with the value's places, NULL where the weights sum to zero; a float weight beside a
+   * decimal value is `E-TYPE` at plan compile (S13).
    */
   wavg(weight: Typed<"row", NumLike, boolean>): Agg<MeanOf<T>, true>;
   ewm(options: { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly orderBy?: OrderSpec }): Agg<FloatOf<T>, true>;

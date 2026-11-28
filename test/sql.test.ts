@@ -522,6 +522,17 @@ test("golden: a reduction decision 0041 lowered writes its argument as often as 
   assert.equal(stages(large.agg((r) => ({ v: r["price"].var().distinct() }))), 2);
   assert.equal(stages(large.agg((r) => ({ c: r["price"].cov(r["qty"]) }))), 2);
   assert.equal(stages(large.agg((r) => ({ w: r["price"].wavg(r["qty"]) }))), 1);
+  assert.equal(stages(large.agg((r) => ({ m: r["price"].mean() }))), 1);
+  // Of a decimal the mean is the sum over the count, and the wavg the sum of the products over the sum of the weights where the value
+  // is present (S13, decision 0045): each argument twice, so from the stage before. Its sum is written once, in place.
+  let exact = tableRef("market", "ledger", { amount: t.Nullable(t.Decimal(18, 4)), n: t.Int32 }) as unknown as Large;
+  for (let i = 0; i < 4; i++) exact = exact.assign((r) => ({ amount: r["amount"]!.add(r["amount"]), n: r["n"]!.add(r["n"]) }));
+  assert.equal(stages(exact.agg((r) => ({ s: r["amount"].sum() }))), 1);
+  assert.equal(stages(exact.agg((r) => ({ m: r["amount"].mean() }))), 2);
+  assert.equal(stages(exact.agg((r) => ({ w: r["amount"].wavg(r["n"]) }))), 2);
+  // An integer by a decimal weight is a Float64 (S11), written once, and counted as a decimal's is: a decimal is among its arguments.
+  assert.equal(stages(exact.agg((r) => ({ w: r["n"].wavg(r["amount"]) }))), 2);
+  assert.equal(stages(exact.agg((r) => ({ m: r["n"].mean() }))), 1);
   // The joint count tests NULL only of what can be NULL (E18): of two columns that cannot be, it is count().
   assert.equal(trades.agg((r) => ({ c: r.price.cov(r.qty) })).sql().sql, "SELECT if(count() >= 2, covarSampStable(_chdf_0.`price`, _chdf_0.`qty`), NULL) AS `c` FROM `market`.`trades` AS _chdf_0");
   assert.equal(trades.agg((r) => ({ c: r.fee.corr(r.price) })).sql().sql, "SELECT if(count(_chdf_0.`fee`) >= 2, corrStable(_chdf_0.`fee`, _chdf_0.`price`), NULL) AS `c` FROM `market`.`trades` AS _chdf_0");

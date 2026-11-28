@@ -193,6 +193,18 @@ export const questions: readonly Question[] = [
         .limit(3),
   },
   {
+    id: "slowest",
+    asks: "How long was each workflow's slowest run, in whole minutes and the seconds left over?",
+    // floordiv and mod of an integer (S14): the UInt32 seconds by 60, which takes their type. Both refused until decision 0045
+    // lowered them (issue #32).
+    frame: () =>
+      runs
+        .groupBy("workflow")
+        .agg((r) => ({ slowest_s: r.duration_s.max() }))
+        .select((r) => ({ workflow: r.workflow, minutes: r.slowest_s.floordiv(60), seconds: r.slowest_s.mod(60) }))
+        .sortBy("workflow"),
+  },
+  {
     id: "laws",
     asks: "How many rows of LAWS.md are checked at their recorded evidence, by the milestone that needs them?",
     frame: () =>

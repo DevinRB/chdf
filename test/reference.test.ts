@@ -19,7 +19,7 @@ import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, accepts, allowances, compare, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, accepts, allowances, compare, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -116,14 +116,14 @@ const NOT_COMPILED: readonly string[] = [
   "Frame.join", "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull", "Frame.expect", "Frame.withRoles",
   // Constructors whose nodes wait with them.
   "ago", "when", "law.unique", "law.notNull", "law.causal",
-  // Operators: numerics (A10) and the rest of pass 1 (A6).
-  "CoreOps.fillNull", "CoreOps.cast", "CoreOps.as", "NumericOps.floordiv", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
+  // Operators: the rest of pass 1 (A6).
+  "CoreOps.fillNull", "CoreOps.cast", "CoreOps.as", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
   // What needs a total order within the group (A7) or a window (M2): the scopes of decision 0041 that wait.
   "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift", "NumericKernels.ewm", "NumericKernels.diff",
   "AggOps.cum", "AggOps.over",
-  // What issue #114 ruled (decisions/0037): numerics (A10), windows and relative times (M2), and the built-ins, whose
-  // printer table is A8's. `cached` writes a grid that only a relative time reads, and its use resamples.
-  "Frame.last", "Frame.cached", "NumericOps.mod", "NumericKernels.pctChange", "AggOps.roll",
+  // What issue #114 ruled (decisions/0037): windows and relative times (M2), and the built-ins, whose printer table is
+  // A8's. `cached` writes a grid that only a relative time reads, and its use resamples.
+  "Frame.last", "Frame.cached", "NumericKernels.pctChange", "AggOps.roll",
   "StringAccessors.str.len", "StringAccessors.str.lower", "StringAccessors.str.upper", "StringAccessors.str.slice",
   "StringAccessors.str.contains", "StringAccessors.str.startsWith", "StringAccessors.str.endsWith", "StringAccessors.str.like",
   "StringAccessors.bytes.len", "StringAccessors.bytes.slice",
@@ -352,6 +352,49 @@ test("S3, S4, S5, S11, S12, S14, S21 [property]: on generated tables, one reduct
   console.log(`reductions compared: ${compared} of ${CASES}`);
 });
 
+test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic and the quotient of decimals, floordiv and mod, a decimal compared with an integer or with a decimal of other places, and the mean and the wavg of a decimal give on the server the rows the reference interpreter gives, or fail as it says they fail", () => {
+  // The cases above meet a decimal in one column of twenty. These are nothing else (`numericCase`): decimals of each size, integers
+  // of each width and sign and floats, the ends of each type among their values, under what decision 0045 lowered.
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "exact arithmetic in 128 bits": /\(toDecimal128\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal128\(/,
+    "exact arithmetic in 256 bits, brought back as it is": /toDecimal128\(\(toDecimal256\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal256\(/,
+    "exact arithmetic in 256 bits, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, toUInt8\(\d+\)\)\), toUInt8\(\d+\)\)\), \[\(toDecimal256\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal256\(/,
+    "arithmetic with an operand of more than 128 bits, 0 under a NULL": /if\((or\()?isNull\(_chdf_[xy]\).*, NULL, \((toDecimal256\()?if\(/,
+    "a quotient by the server's own": /\(toDecimal(128|256)\((?:[^()]|\([^()]*\))*\) \/ nullIf\(/,
+    "a quotient by the server's own, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, toUInt8\(\d+\)\)\), toUInt8\(\d+\)\)\), \[round\(\(toDecimal256\(/,
+    "a quotient by divideDecimal": /round\(divideDecimal\(/,
+    "floordiv or mod of a signed integer": /(intDivOrNull|moduloOrNull)\(_chdf_x, _chdf_y\)/,
+    "floordiv or mod of an unsigned integer": /(intDivOrNull|moduloOrNull)\(_chdf_\d+\./,
+    "floordiv or mod of a float": /floor\((_chdf_x \/ _chdf_y|.* \/ nullIf\()/,
+    "a decimal beside an integer": /toInt256\((floor|ceil)\(/,
+    "two decimals of different places": /\(toDecimal256\((?:[^()]|\([^()]*\))*\) (=|!=|<|<=|>|>=) toDecimal256\(/,
+    "the mean of a decimal": /sum(Distinct)?\(.*(count|uniqExact)\(/s,
+    "the wavg of a decimal": /sum\(.* \* .*sum\(/s,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  let [compared, failing] = [0, 0];
+  for (let seed = 1; seed <= CASES; seed++) {
+    const c = numericSample(seed);
+    if (!c) continue;
+    compared++;
+    const sql = frameOf(c).sql().sql;
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(sql)) held[what]!++;
+    if (reference(c).failure) failing++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the numerics`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: compared, open: 0, disagree: 0 });
+  // A seed gives no case where its table has no column the draw needs, or where the answer is one the spec leaves open
+  // (decimal-past-256, float-mod-range, float-sum-order): half and more are compared.
+  assert.ok(compared * 2 >= CASES, `${compared} of ${CASES} numeric cases were compared`);
+  // Not vacuous: each way a lowering is written is among them, and so are cases the reference says fail (error 407).
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= CASES / 100, `${n} numeric cases hold ${what}: ${JSON.stringify(held)}`);
+  assert.ok(failing >= CASES / 100, `${failing} numeric cases fail with the overflow error`);
+  console.log(`numerics compared: ${compared} of ${CASES}, ${failing} of them failing with the overflow error; ${JSON.stringify(held)}`);
+});
+
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
   for (const limit of LIMITS) {
     const frame = frameOf(limit.case);
@@ -436,6 +479,12 @@ const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINAT
   "limit-arbitrary": { columns: [["a", "Int32"]], rows: [[1], [2]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
   "float-sum-order": { columns: [["a", "Float64"]], rows: [[0.1], [0.2], [0.3]], steps: measured("sum", "a") },
   "float-statistic-range": { columns: [["a", "Float64"]], rows: [[1e308], [-1e308]], steps: measured("var", "a") },
+  // The largest Int256 times 1.5 is past 256 bits, and an operand of 256 bits has nothing above it.
+  "decimal-past-256": { columns: [["a", "Int256"], ["d", "Decimal(9, 2)"]], rows: [[2n ** 255n - 1n, "1.5"]], steps: [{ verb: "selectAs", exprs: [["m", { x: "call", method: "mul", on: on("a"), args: [on("d")] }]] }] },
+  // 1e300 over 1001 is a whole number of 297 digits: its product with 1001 is not exact, and the remainder is what that lost.
+  "float-mod-range": { columns: [["a", "Float64"]], rows: [[1e300]], steps: [{ verb: "selectAs", exprs: [["m", one("mod", "a", 1001)]] }] },
+  // The variance of 1 and 2 is 0.5 as far as a server's last digits go, and how many halves are in it is a step exactly there.
+  "float-statistic-step": { columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("var", "a"), { verb: "assign", exprs: [["w", one("floordiv", "m", 0.5)]] }] },
 };
 
 test("what the spec leaves open is named, case by case, and nothing else is: every entry of the lists has a smallest case, and each plain neighbour of one is decided", () => {
@@ -452,6 +501,11 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
     { table: "open", columns: [["a", "Int64"]], rows: [[9223372036854775807n], [-1n]], steps: measured("mean", "a") },
     { table: "open", columns: [["a", "Int32"]], rows: [[1], [1]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
     { table: "open", columns: [["a", "Float64"]], rows: [[1e150], [-1e150]], steps: measured("var", "a") },
+    { table: "open", columns: [["a", "Int256"], ["d", "Decimal(9, 2)"]], rows: [[10n ** 70n, "1.5"]], steps: [{ verb: "selectAs", exprs: [["m", { x: "call", method: "mul", on: on("a"), args: [on("d")] }]] }] },
+    { table: "open", columns: [["a", "Float64"]], rows: [[1e15]], steps: [{ verb: "selectAs", exprs: [["m", one("mod", "a", 1001)]] }] },
+    // The whole part of a mean, which is no statistic of decision 0041, and a statistic compared, which is no step of its quotient.
+    { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("mean", "a"), { verb: "assign", exprs: [["w", one("floordiv", "m", 0.5)]] }] },
+    { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("var", "a"), { verb: "assign", exprs: [["w", one("add", "m", 0.5)]] }] },
   ];
   for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
 });
@@ -749,9 +803,10 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
     for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
       // The cases without their tails, which are the cases this search ran over before tails were drawn: a tail exists for staging
       // (decision 0039), and one that reduces every row can hide what the chain before it shows, which is not what this measures.
-      // Each seed three times: as the generator drew it before decision 0041 added its reductions, where every earlier mutant was
-      // found; as it draws now; and as one reduction of its table by what that decision lowered (`reductionCase`).
-      for (const c of [sample(seed, { tails: false, reductions: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed)]) {
+      // Each seed four times: as the generator drew it before decision 0041 added its reductions and decision 0045 its numerics,
+      // where every earlier mutant was found; as it draws now; as one reduction of its table by what decision 0041 lowered
+      // (`reductionCase`); and as one step over a table of numbers by what decision 0045 lowered (`numericCase`).
+      for (const c of [sample(seed, { tails: false, reductions: false, numerics: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed), numericSample(seed)]) {
         if (!c) continue;
         // A case the mutation does not touch cannot show it, and is not sent.
         if (!hit && mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") {
@@ -836,7 +891,9 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
     const names = [...text.matchAll(/`((?:[^`\\]|\\.)*)`/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1"));
     const ours = names.find((name) => name.startsWith("_chdf_") && !(/^_chdf_[ab]\d+$/.test(name) && text.includes(` AS \`${name}\``)));
     if (ours !== undefined) return `a quoted name the compiler did not make as an internal alias: ${JSON.stringify(ours)}`;
-    const stray = /[^A-Za-z0-9_ .,()=<>!*+\-/]/.exec(left);
+    // Its own text is names of functions and aliases, numbers and operators, and the brackets of the function a lowering hands an
+    // operand it reads more than once (`arrayMap((x, y) -> …, [a], [b])[1]`, decision 0045).
+    const stray = /[^A-Za-z0-9_ .,()[\]=<>!*+\-/]/.exec(left);
     if (stray) return `outside its quoted names and parameter slots the SQL holds ${JSON.stringify(stray[0])}`;
     const verdict = lab.check(c);
     return verdict.kind === "disagree" ? verdict.what : undefined;

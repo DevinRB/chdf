@@ -16,7 +16,7 @@
 import type { LoadOptions, Roles } from "../spec/contracts.ts";
 import { ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, BUILTINS, KERNELS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, ROUNDINGS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -221,6 +221,8 @@ export const TABLES: readonly Record<string, Shape>[] = [
     }),
     unary: shape({ op: among(...UNARY), arg: 1 }),
     bin: shape({ op: among(...BINARY), lhs: 1, rhs: 1 }),
+    // A decimal quotient (S13): its scale is one a decimal can have, and what its operands make of it is settled where they are typed.
+    decimalDiv: shape({ num: 1, den: 1, scale: (value) => ((natural(value) as number) <= 76 ? value : wrong(value, "a scale of at most 76")), rounding: among(...ROUNDINGS) }),
     // What `cast()` and `widen()` write: a type, which is read as every other type text is. `as` states one.
     cast: shape({ arg: 1, to: string }, undefined, (made: { to: string }) => void typeOf(made.to)),
     as: shape({ arg: 1, type: string }, undefined, (made: { type: string }) => void typeOf(made.type)),
