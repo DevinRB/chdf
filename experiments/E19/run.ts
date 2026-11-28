@@ -1,0 +1,327 @@
+// E19: which SQL gives each reduction of scope `none` what spec §5.3 and S3, S4, S5, S11, S12 say, on every reference server.
+//
+//   node --no-warnings experiments/E19/run.ts                                            the embedded engine
+//   CHDF_ENGINE_URL=http://127.0.0.1:28123 node --no-warnings experiments/E19/run.ts     a server
+//
+// Each candidate is written as the printer writes a measure: over the stage's alias `_chdf_0`, a `.where` as the kernel over
+// `if(c, x, NULL)` with the condition's value a parameter, `.distinct()` over the S5 key of a float. Each is asked over the
+// inputs below, on a Memory and a MergeTree table, with no group key (one row, even over no rows: S4) and grouped by `g`, under
+// every profile the server has. What comes back is compared with values worked out by hand from the rules, written below with
+// how each was had. The database `e19` is created, and dropped first if it is there. Results go to results/<version>.json.
+
+import { mkdirSync, writeFileSync } from "node:fs";
+import { Engine } from "../../dogfood/engine.ts";
+
+// ---- inputs ------------------------------------------------------------------------------------------------------------
+
+/** A value as written into a VALUES list. */
+type Lit = string;
+/** NaN with other bits than the server's `nan`: its sign bit set. */
+const OTHER_NAN = "reinterpretAsFloat64(bitOr(reinterpretAsUInt64(nan), 9223372036854775808))";
+const I64_MAX = "9223372036854775807";
+const I64_MIN = "-9223372036854775808";
+const U64_MAX = "18446744073709551615";
+
+/** What a kernel gives, by the rule: NULL, a number (compared to 12 places), an exact value as text (compared exactly, for a value
+ * the result type holds exactly), or NaN and the infinities. */
+type Want = null | number | `=${string}` | "nan" | "inf" | "-inf";
+
+interface Case {
+  readonly id: string;
+  /** Column types of x, and of y where the kernel takes two. */
+  readonly x: string;
+  readonly y?: string;
+  readonly rows: readonly (readonly [Lit] | readonly [Lit, Lit])[];
+  /** Kept rows under `.where` are `rows`; these are added with the condition false, and would change every answer. */
+  readonly junk: readonly (readonly [Lit] | readonly [Lit, Lit])[];
+  readonly want: Readonly<Record<string, Want>>;
+}
+
+const SQRT = Math.sqrt;
+// One argument. sumMin2 is sum({ minCount: 2 }); var1 and std1 are ddof 1, var0 and std0 ddof 0, with "fewer than ddof + 1
+// values is NULL" (the recommendation; the reading "fewer than two, whatever ddof" differs only where one value is given).
+const F = "Nullable(Float64)";
+const empty = { count: "=0", sum: "=0", sumOrNull: null, sumMin2: null, mean: null, min: null, max: null, nunique: "=0", median: null, var1: null, var0: null, std1: null, std0: null } as const;
+const ONE: readonly Case[] = [
+  { id: "no rows", x: F, rows: [], junk: [["1000"], ["nan"]], want: empty },
+  { id: "only NULL", x: F, rows: [["NULL"], ["NULL"]], junk: [["1000"], ["nan"]], want: empty },
+  // [3]: the mean, min, max and median are 3; the deviation is 0, so the population variance is 0, and the sample one has no divisor.
+  { id: "one value", x: F, rows: [["3"]], junk: [["1000"], ["nan"]], want: { count: "=1", sum: 3, sumOrNull: 3, sumMin2: null, mean: 3, min: 3, max: 3, nunique: "=1", median: 3, var1: null, var0: 0, std1: null, std0: 0 } },
+  { id: "two equal values", x: F, rows: [["2"], ["2"]], junk: [["1000"], ["nan"]], want: { count: "=2", sum: 4, sumOrNull: 4, sumMin2: 4, mean: 2, min: 2, max: 2, nunique: "=1", median: 2, var1: 0, var0: 0, std1: 0, std0: 0 } },
+  // [1, 2, 3, 4] and a NULL: mean 2.5, squared deviations 2.25 + 0.25 + 0.25 + 2.25 = 5, so 5/3 and 5/4; R-7 median 2.5.
+  { id: "ordinary values and a NULL", x: F, rows: [["1"], ["NULL"], ["2"], ["3"], ["4"]], junk: [["1000"], ["nan"]], want: { count: "=4", sum: 10, sumOrNull: 10, sumMin2: 10, mean: 2.5, min: 1, max: 4, nunique: "=4", median: 2.5, var1: 5 / 3, var0: 1.25, std1: SQRT(5 / 3), std0: SQRT(1.25) } },
+  { id: "ordinary values, not Nullable", x: "Float64", rows: [["1"], ["2"], ["3"], ["4"]], junk: [["1000"], ["nan"]], want: { count: "=4", sum: 10, sumOrNull: 10, sumMin2: 10, mean: 2.5, min: 1, max: 4, nunique: "=4", median: 2.5, var1: 5 / 3, var0: 1.25, std1: SQRT(5 / 3), std0: SQRT(1.25) } },
+  { id: "ordinary values, Float32", x: "Float32", rows: [["1"], ["2"], ["3"], ["4"]], junk: [["1000"], ["nan"]], want: { count: "=4", sum: 10, sumOrNull: 10, sumMin2: 10, mean: 2.5, min: 1, max: 4, nunique: "=4", median: 2.5, var1: 5 / 3, var0: 1.25, std1: SQRT(5 / 3), std0: SQRT(1.25) } },
+  { id: "ordinary values, Decimal(18, 4)", x: "Decimal(18, 4)", rows: [["1"], ["2"], ["3"], ["4"]], junk: [["1000"]], want: { count: "=4", sum: 10, sumOrNull: 10, sumMin2: 10, min: 1, max: 4, nunique: "=4", var1: 5 / 3, var0: 1.25, std1: SQRT(5 / 3), std0: SQRT(1.25) } },
+  // S3: NaN is a value. sum, mean and the statistical kernels are NaN; min, max and the median skip it (median of [1, 3] is 2).
+  { id: "a NaN among values", x: F, rows: [["1"], ["nan"], ["3"]], junk: [["1000"]], want: { count: "=3", sum: "nan", sumOrNull: "nan", sumMin2: "nan", mean: "nan", min: 1, max: 3, nunique: "=3", median: 2, var1: "nan", var0: "nan", std1: "nan", std0: "nan" } },
+  // Only NaN: min, max and the median are NaN, "when there is nothing else"; nunique counts one NaN (S5).
+  { id: "only NaN", x: F, rows: [["nan"], [OTHER_NAN]], junk: [["1000"]], want: { count: "=2", sum: "nan", sumOrNull: "nan", sumMin2: "nan", mean: "nan", min: "nan", max: "nan", nunique: "=1", median: "nan", var1: "nan", var0: "nan", std1: "nan", std0: "nan" } },
+  { id: "both zeros", x: F, rows: [["0"], ["-0."]], junk: [["1000"], ["nan"]], want: { count: "=2", sum: 0, sumOrNull: 0, sumMin2: 0, mean: 0, min: 0, max: 0, nunique: "=1", median: 0, var1: 0, var0: 0, std1: 0, std0: 0 } },
+  // [1, inf]: sums and the mean are inf, as is the R-7 median 1 + 0.5 (inf - 1). A deviation from an infinite mean is inf - inf,
+  // so every variance is NaN: the rules are silent on infinities, and this is IEEE arithmetic.
+  { id: "an infinity", x: F, rows: [["1"], ["inf"]], junk: [["1000"], ["nan"]], want: { count: "=2", sum: "inf", sumOrNull: "inf", sumMin2: "inf", mean: "inf", min: 1, max: "inf", nunique: "=2", median: "inf", var1: "nan", var0: "nan", std1: "nan", std0: "nan" } },
+  // The ends of Int64: the sum is -1 (SumOf keeps 64 bits); the mean -0.5; both deviations are (2^64 - 1)/2, so the sample variance
+  // is (2^64 - 1)^2 / 2 and the population one a half of that. The R-7 median is the mean of the two.
+  { id: "Int64 at its ends", x: "Int64", rows: [[I64_MAX], [I64_MIN]], junk: [["100"]], want: { count: "=2", sum: "=-1", sumOrNull: "=-1", sumMin2: "=-1", mean: -0.5, min: `=${I64_MIN}`, max: `=${I64_MAX}`, nunique: "=2", median: -0.5, var1: (2 ** 64 - 1) ** 2 / 2, var0: (2 ** 64 - 1) ** 2 / 4, std1: (2 ** 64 - 1) / SQRT(2), std0: (2 ** 64 - 1) / 2 } },
+  { id: "UInt64 at its ends", x: "UInt64", rows: [[U64_MAX], ["0"]], junk: [["100"]], want: { count: "=2", sum: `=${U64_MAX}`, sumOrNull: `=${U64_MAX}`, sumMin2: `=${U64_MAX}`, mean: (2 ** 64 - 1) / 2, min: "=0", max: `=${U64_MAX}`, nunique: "=2", median: (2 ** 64 - 1) / 2, var1: (2 ** 64 - 1) ** 2 / 2, var0: (2 ** 64 - 1) ** 2 / 4, std1: (2 ** 64 - 1) / SQRT(2), std0: (2 ** 64 - 1) / 2 } },
+  // 2^53 + 1 and 2^53 + 3, which Float64 cannot hold: the sum 2^54 + 4, mean and R-7 median 2^53 + 2 (which it can), deviations
+  // ±1, so 2 and 1. Taken as Float64 the values are 2^53 and 2^53 + 4, and the variance would be 8.
+  { id: "Int64 past 2^53", x: "Int64", rows: [["9007199254740993"], ["9007199254740995"]], junk: [["100"]], want: { count: "=2", sum: "=18014398509481988", sumOrNull: "=18014398509481988", sumMin2: "=18014398509481988", mean: "=9007199254740994", min: "=9007199254740993", max: "=9007199254740995", nunique: "=2", median: "=9007199254740994", var1: 2, var0: 1, std1: SQRT(2), std0: 1 } },
+  // 10^27 + 0.1 and 10^27 + 0.3: deviations ±0.1, so 0.02 and 0.01. As Float64 both are 10^27, and the variance would be 0.
+  { id: "Decimal(38, 10) past Float64", x: "Decimal(38, 10)", rows: [["toDecimal128('1000000000000000000000000000.1', 10)"], ["toDecimal128('1000000000000000000000000000.3', 10)"]], junk: [["1000"]], want: { count: "=2", nunique: "=2", var1: 0.02, var0: 0.01, std1: SQRT(0.02), std0: 0.1 } },
+  // [127, -128]: sum -1, mean -0.5, deviations 127.5: 2 * 127.5^2 = 32512.5, and 16256.25.
+  { id: "Int8 at its ends", x: "Int8", rows: [["127"], ["-128"]], junk: [["100"]], want: { count: "=2", sum: "=-1", sumOrNull: "=-1", sumMin2: "=-1", mean: -0.5, min: "=-128", max: "=127", nunique: "=2", median: -0.5, var1: 32512.5, var0: 16256.25, std1: SQRT(32512.5), std0: 127.5 } },
+];
+
+// Under `.distinct()`, over the S5 keys: every NaN one value, -0 the value 0. Cases where that changes an answer.
+const DISTINCT_ONE: readonly Case[] = [
+  ONE[0]!, ONE[1]!, ONE[2]!,
+  // [2, 2] is {2}: one value.
+  { id: "two equal values", x: F, rows: [["2"], ["2"]], junk: [["1000"], ["nan"]], want: { count: "=1", sum: 2, sumOrNull: 2, sumMin2: null, mean: 2, min: 2, max: 2, nunique: "=1", median: 2, var1: null, var0: 0, std1: null, std0: 0 } },
+  ONE[4]!,
+  // [1, 1, 2, 0, -0] is {0, 1, 2}: mean 1, squared deviations 1 + 0 + 1 = 2, so 1 and 2/3. By bits it would be four values, mean 0.75.
+  { id: "repeats and both zeros", x: F, rows: [["1"], ["1"], ["2"], ["0"], ["-0."]], junk: [["1000"], ["nan"]], want: { count: "=3", sum: 3, sumOrNull: 3, sumMin2: 3, mean: 1, min: 0, max: 2, nunique: "=3", median: 1, var1: 1, var0: 2 / 3, std1: 1, std0: SQRT(2 / 3) } },
+  // [NaN, NaN with other bits, 1] is {NaN, 1}: two values.
+  { id: "two NaNs of other bits and a value", x: F, rows: [["nan"], [OTHER_NAN], ["1"]], junk: [["1000"]], want: { count: "=2", sum: "nan", sumOrNull: "nan", sumMin2: "nan", mean: "nan", min: 1, max: 1, nunique: "=2", median: 1, var1: "nan", var0: "nan", std1: "nan", std0: "nan" } },
+];
+
+// Two arguments: cov1 and cov0 are cov with ddof 1 and 0, corr, and wavg(x, weight y). The sample is joint: a row counts where
+// both are not NULL (S21, inside one kernel). Zero total weight in wavg is NULL (the recommendation; the server gives NaN or an
+// infinity). corr of a sample in which one side does not vary is 0/0: NaN, as the server gives it (the recommendation).
+const pairEmpty = { cov1: null, cov0: null, corr: null, wavg: null } as const;
+const PAIRS: readonly Case[] = [
+  { id: "no rows", x: F, y: F, rows: [], junk: [["1000", "1"], ["nan", "1"]], want: pairEmpty },
+  { id: "only NULL pairs", x: F, y: F, rows: [["1", "NULL"], ["NULL", "2"]], junk: [["1000", "1"], ["nan", "1"]], want: pairEmpty },
+  // Joint: (2, 3) and (4, 7). Deviations (-1, -2) and (1, 2): products 2 + 2 = 4, so 4/1 and 4/2; variances 2 and 8, corr 4/4;
+  // wavg (2*3 + 4*7) / (3 + 7). Taken per leaf, the weights would sum to 12.
+  { id: "a NULL in one argument and not the other", x: F, y: F, rows: [["1", "NULL"], ["NULL", "2"], ["2", "3"], ["4", "7"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 4, cov0: 2, corr: 1, wavg: 3.4 } },
+  { id: "one pair", x: F, y: F, rows: [["3", "5"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: null, cov0: 0, corr: null, wavg: 3 } },
+  // x 1..4 (mean 2.5), y 2, 4, 5, 9 (mean 5): products 4.5 + 0.5 + 0 + 6 = 11; squared deviations 5 and 26; corr 11 / sqrt(130);
+  // wavg (2 + 8 + 15 + 36) / 20.
+  { id: "ordinary pairs", x: F, y: F, rows: [["1", "2"], ["2", "4"], ["3", "5"], ["4", "9"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 11 / 3, cov0: 11 / 4, corr: 11 / SQRT(130), wavg: 61 / 20 } },
+  { id: "ordinary pairs, not Nullable", x: "Float64", y: "Float64", rows: [["1", "2"], ["2", "4"], ["3", "5"], ["4", "9"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 11 / 3, cov0: 11 / 4, corr: 11 / SQRT(130), wavg: 61 / 20 } },
+  { id: "ordinary pairs, Int32", x: "Int32", y: "Int32", rows: [["1", "2"], ["2", "4"], ["3", "5"], ["4", "9"]], junk: [["100", "1"]], want: { cov1: 11 / 3, cov0: 11 / 4, corr: 11 / SQRT(130), wavg: 61 / 20 } },
+  // x does not vary: cov 0, corr 0/0, wavg 2.
+  { id: "one side does not vary", x: F, y: F, rows: [["2", "1"], ["2", "2"], ["2", "3"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 0, cov0: 0, corr: "nan", wavg: 2 } },
+  { id: "a NaN among values", x: F, y: F, rows: [["1", "1"], ["nan", "2"], ["3", "3"]], junk: [["1000", "1"]], want: { cov1: "nan", cov0: "nan", corr: "nan", wavg: "nan" } },
+  // Weights 1 and -1 sum to 0. x 1, 2 and y 1, -1: deviations (-0.5, 1) and (0.5, -1): products -1, so -1 and -0.5; variances 0.5
+  // and 2, corr -1.
+  { id: "weights that sum to zero", x: F, y: F, rows: [["1", "1"], ["2", "-1"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: -1, cov0: -0.5, corr: -1, wavg: null } },
+  { id: "zero weights", x: F, y: F, rows: [["1", "0"], ["2", "0"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 0, cov0: 0, corr: "nan", wavg: null } },
+  // Int64 at its top, twice, weighted by itself: wavg is the value; products 2^126 wrap in 64 bits.
+  { id: "Int64 at its top, as weight too", x: "Int64", y: "Int64", rows: [[I64_MAX, I64_MAX], [I64_MAX, I64_MAX]], junk: [["100", "1"]], want: { cov1: 0, cov0: 0, corr: "nan", wavg: 2 ** 63 - 1 } },
+  // x and y both 2^53 + 1, 2^53 + 3: cov 2 and 1, corr 1; wavg (a² + 4a + 5)/(a + 2) for a = 2^53, which is a + 2 + 1/(a + 2).
+  { id: "Int64 past 2^53", x: "Int64", y: "Int64", rows: [["9007199254740993", "9007199254740993"], ["9007199254740995", "9007199254740995"]], junk: [["100", "1"]], want: { cov1: 2, cov0: 1, corr: 1, wavg: "=9007199254740994" } },
+  // x (2^64 - 1, 0), weights (2^64 - 1, 1): wavg (2^64 - 1)^2 / 2^64; deviations (2^64 - 1)/2 and (2^64 - 2)/2, products summing to
+  // (2^64 - 1)(2^64 - 2)/2; corr 1.
+  { id: "UInt64 at its ends", x: "UInt64", y: "UInt64", rows: [[U64_MAX, U64_MAX], ["0", "1"]], junk: [["100", "1"]], want: { cov1: (2 ** 64 - 1) * (2 ** 64 - 2) / 2, cov0: (2 ** 64 - 1) * (2 ** 64 - 2) / 4, corr: 1, wavg: (2 ** 64 - 1) ** 2 / 2 ** 64 } },
+];
+
+// Under `.distinct()`, over distinct pairs of S5 keys.
+const DISTINCT_PAIRS: readonly Case[] = [
+  PAIRS[0]!, PAIRS[1]!, PAIRS[2]!,
+  // {(1, 2), (2, 3), (3, 5)}: x mean 2, y mean 10/3; products 4/3 + 0 + 5/3 = 3, so 1.5 and 1; variances 1 and 7/3; wavg 23/10.
+  { id: "a repeated pair", x: F, y: F, rows: [["1", "2"], ["1", "2"], ["2", "3"], ["3", "5"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 1.5, cov0: 1, corr: 1.5 / SQRT(7 / 3), wavg: 2.3 } },
+  // {(0, 1), (1, 2)} once -0 is 0: x and y deviations ±0.5, products 0.5, so 0.5 and 0.25; corr 1; wavg 2/3. By bits, three pairs.
+  // Every pair distinct, so the answers are the plain ones: wavg's weights sum to zero.
+  PAIRS.find((c) => c.id === "weights that sum to zero")!,
+  { id: "pairs equal but for the sign of a zero", x: F, y: F, rows: [["0", "1"], ["-0.", "1"], ["1", "2"]], junk: [["1000", "1"], ["nan", "1"]], want: { cov1: 0.5, cov0: 0.25, corr: 1, wavg: 2 / 3 } },
+];
+
+// ---- candidates --------------------------------------------------------------------------------------------------------
+
+/** What a candidate is given: the argument SQL, its type, and whether it can be NULL. */
+interface Arg { readonly sql: string; readonly type: string; readonly nullable: boolean }
+const isFloat = (type: string) => /Float/.test(type);
+const isInt = (type: string) => /^(Nullable\()?U?Int/.test(type);
+const unsigned = (type: string) => /^(Nullable\()?UInt/.test(type);
+/** The S5 key of a float (spec S5); anything else is its own key. */
+const key = (a: Arg): string => (!isFloat(a.type) ? a.sql : /Float32/.test(a.type) ? `toFloat32(if(isNaN(${a.sql}), nan, ${a.sql} + 0))` : `if(isNaN(${a.sql}), nan, ${a.sql} + 0)`);
+/** The exact mean of integers, as the printer writes it (S14). */
+const meanArg = (a: Arg): string => (isInt(a.type) && /(32|64)/.test(a.type) ? `to${unsigned(a.type) ? "U" : ""}Int128(${a.sql})` : a.sql);
+/** Integers multiplied: in 256 bits, which holds a product of two 64-bit values and a sum of 2^63 of them. */
+const wide = (a: Arg): string => (isInt(a.type) ? `to${unsigned(a.type) ? "U" : ""}Int256(${a.sql})` : a.sql);
+/** How many rows the sample of two arguments has: those where neither is NULL, written over what can be NULL only. */
+const joint = (x: Arg, y: Arg): string => (x.nullable && y.nullable ? `countIf((${x.sql} IS NOT NULL) AND (${y.sql} IS NOT NULL))` : x.nullable ? `count(${x.sql})` : y.nullable ? `count(${y.sql})` : "count()");
+/** The weights of the joint sample. */
+const weights = (x: Arg, w: Arg): string => (x.nullable ? `sumIf(${wide(w)}, ${x.sql} IS NOT NULL)` : `sum(${wide(w)})`);
+
+interface Candidate {
+  readonly kernel: string;
+  readonly id: string;
+  /** The form proposed for the kernel, against the alternatives that show why it is that one. */
+  readonly proposed: boolean;
+  readonly one?: (x: Arg) => string;
+  readonly two?: (x: Arg, y: Arg) => string;
+  /** Under `.distinct()`. */
+  readonly distinct?: boolean;
+}
+const P = "{p:Float64}";
+const K = "{k:UInt64}";
+const CANDIDATES: readonly Candidate[] = [
+  { kernel: "count", id: "count(x)", proposed: true, one: (x) => `count(${x.sql})` },
+  { kernel: "sum", id: "ifNull(sum(x), 0)", proposed: true, one: (x) => `ifNull(sum(${x.sql}), 0)` },
+  { kernel: "sumOrNull", id: "sumOrNull(x)", proposed: true, one: (x) => `sumOrNull(${x.sql})` },
+  { kernel: "sumMin2", id: "if(count(x) >= k, ifNull(sum(x), 0), NULL)", proposed: true, one: (x) => `if(count(${x.sql}) >= ${K}, ifNull(sum(${x.sql}), 0), NULL)` },
+  { kernel: "mean", id: "avgOrNull(x)", proposed: true, one: (x) => `avgOrNull(${meanArg(x)})` },
+  { kernel: "min", id: "minOrNull(x)", proposed: true, one: (x) => `minOrNull(${x.sql})` },
+  { kernel: "max", id: "maxOrNull(x)", proposed: true, one: (x) => `maxOrNull(${x.sql})` },
+  { kernel: "nunique", id: "uniqExact(key(x))", proposed: true, one: (x) => `uniqExact(${key(x)})` },
+  { kernel: "median", id: "quantileExactInclusiveOrNull(p)(x)", proposed: true, one: (x) => `quantileExactInclusiveOrNull(${P})(${x.sql})` },
+  { kernel: "var1", id: "varSampStable(x)", proposed: false, one: (x) => `varSampStable(${x.sql})` },
+  { kernel: "var1", id: "if(count(x) >= 2, varSampStable(x), NULL)", proposed: true, one: (x) => `if(count(${x.sql}) >= 2, varSampStable(${x.sql}), NULL)` },
+  // Integers summed exactly in 256 bits, n·Σx² − (Σx)² over n(n − 1), rounded once each side: the stable variant for anything else.
+  { kernel: "var1", id: "exact over Int256 for an integer, else if(count(x) >= 2, varSampStable(x), NULL)", proposed: false, one: (x) => (isInt(x.type) ? `if(count(${x.sql}) >= 2, toFloat64(toInt256(count(${x.sql})) * sum(${wide(x)} * ${wide(x)}) - sum(${wide(x)}) * sum(${wide(x)})) / toFloat64(count(${x.sql}) * (count(${x.sql}) - 1)), NULL)` : `if(count(${x.sql}) >= 2, varSampStable(${x.sql}), NULL)`) },
+  { kernel: "var0", id: "varPopStable(x)", proposed: false, one: (x) => `varPopStable(${x.sql})` },
+  { kernel: "var0", id: "if(count(x) >= 1, varPopStable(x), NULL)", proposed: true, one: (x) => `if(count(${x.sql}) >= 1, varPopStable(${x.sql}), NULL)` },
+  { kernel: "std1", id: "if(count(x) >= 2, stddevSampStable(x), NULL)", proposed: true, one: (x) => `if(count(${x.sql}) >= 2, stddevSampStable(${x.sql}), NULL)` },
+  { kernel: "std0", id: "if(count(x) >= 1, stddevPopStable(x), NULL)", proposed: true, one: (x) => `if(count(${x.sql}) >= 1, stddevPopStable(${x.sql}), NULL)` },
+  { kernel: "cov1", id: "covarSampStable(x, y)", proposed: false, two: (x, y) => `covarSampStable(${x.sql}, ${y.sql})` },
+  { kernel: "cov1", id: "if(joint >= 2, covarSampStable(x, y), NULL)", proposed: true, two: (x, y) => `if(${joint(x, y)} >= 2, covarSampStable(${x.sql}, ${y.sql}), NULL)` },
+  { kernel: "cov0", id: "if(joint >= 1, covarPopStable(x, y), NULL)", proposed: true, two: (x, y) => `if(${joint(x, y)} >= 1, covarPopStable(${x.sql}, ${y.sql}), NULL)` },
+  { kernel: "corr", id: "corrStable(x, y)", proposed: false, two: (x, y) => `corrStable(${x.sql}, ${y.sql})` },
+  { kernel: "corr", id: "if(joint >= 2, corrStable(x, y), NULL)", proposed: true, two: (x, y) => `if(${joint(x, y)} >= 2, corrStable(${x.sql}, ${y.sql}), NULL)` },
+  { kernel: "wavg", id: "avgWeightedOrNull(x, w)", proposed: false, two: (x, w) => `avgWeightedOrNull(${x.sql}, ${w.sql})` },
+  { kernel: "wavg", id: "avgWeightedOrNull(wide x, wide w)", proposed: false, two: (x, w) => `avgWeightedOrNull(${wide(x)}, ${wide(w)})` },
+  { kernel: "wavg", id: "if(joint weights = 0, NULL, avgWeighted(wide x, wide w))", proposed: true, two: (x, w) => `if(${weights(x, w)} = 0, NULL, avgWeighted(${wide(x)}, ${wide(w)}))` },
+  // Under .distinct(), over S5 keys.
+  { kernel: "count", id: "uniqExact(key(x))", proposed: true, distinct: true, one: (x) => `uniqExact(${key(x)})` },
+  { kernel: "sum", id: "ifNull(sumDistinct(key(x)), 0)", proposed: true, distinct: true, one: (x) => `ifNull(sumDistinct(${key(x)}), 0)` },
+  { kernel: "sum", id: "ifNull(sumDistinct(x), 0)", proposed: false, distinct: true, one: (x) => `ifNull(sumDistinct(${x.sql}), 0)` },
+  { kernel: "sumOrNull", id: "sumDistinctOrNull(key(x))", proposed: true, distinct: true, one: (x) => `sumDistinctOrNull(${key(x)})` },
+  { kernel: "sumOrNull", id: "sumOrNullDistinct(key(x))", proposed: false, distinct: true, one: (x) => `sumOrNullDistinct(${key(x)})` },
+  { kernel: "sumMin2", id: "if(uniqExact(key(x)) >= k, ifNull(sumDistinct(key(x)), 0), NULL)", proposed: true, distinct: true, one: (x) => `if(uniqExact(${key(x)}) >= ${K}, ifNull(sumDistinct(${key(x)}), 0), NULL)` },
+  { kernel: "mean", id: "avgDistinctOrNull(key(x))", proposed: true, distinct: true, one: (x) => `avgDistinctOrNull(${meanArg({ ...x, sql: key(x) })})` },
+  { kernel: "mean", id: "avgOrNullDistinct(key(x))", proposed: false, distinct: true, one: (x) => `avgOrNullDistinct(${meanArg({ ...x, sql: key(x) })})` },
+  { kernel: "mean", id: "avgDistinctOrNull(x)", proposed: false, distinct: true, one: (x) => `avgDistinctOrNull(${meanArg(x)})` },
+  { kernel: "min", id: "minOrNull(x)", proposed: true, distinct: true, one: (x) => `minOrNull(${x.sql})` },
+  { kernel: "max", id: "maxOrNull(x)", proposed: true, distinct: true, one: (x) => `maxOrNull(${x.sql})` },
+  { kernel: "nunique", id: "uniqExact(key(x))", proposed: true, distinct: true, one: (x) => `uniqExact(${key(x)})` },
+  { kernel: "median", id: "quantileExactInclusiveDistinctOrNull(p)(key(x))", proposed: true, distinct: true, one: (x) => `quantileExactInclusiveDistinctOrNull(${P})(${key(x)})` },
+  { kernel: "var1", id: "if(uniqExact(key(x)) >= 2, varSampStableDistinct(key(x)), NULL)", proposed: true, distinct: true, one: (x) => `if(uniqExact(${key(x)}) >= 2, varSampStableDistinct(${key(x)}), NULL)` },
+  { kernel: "var0", id: "if(uniqExact(key(x)) >= 1, varPopStableDistinct(key(x)), NULL)", proposed: true, distinct: true, one: (x) => `if(uniqExact(${key(x)}) >= 1, varPopStableDistinct(${key(x)}), NULL)` },
+  { kernel: "std1", id: "if(uniqExact(key(x)) >= 2, stddevSampStableDistinct(key(x)), NULL)", proposed: true, distinct: true, one: (x) => `if(uniqExact(${key(x)}) >= 2, stddevSampStableDistinct(${key(x)}), NULL)` },
+  { kernel: "std0", id: "if(uniqExact(key(x)) >= 1, stddevPopStableDistinct(key(x)), NULL)", proposed: true, distinct: true, one: (x) => `if(uniqExact(${key(x)}) >= 1, stddevPopStableDistinct(${key(x)}), NULL)` },
+  { kernel: "cov1", id: "if(uniqExact(kx, ky) >= 2, covarSampStableDistinct(kx, ky), NULL)", proposed: true, distinct: true, two: (x, y) => `if(uniqExact(${key(x)}, ${key(y)}) >= 2, covarSampStableDistinct(${key(x)}, ${key(y)}), NULL)` },
+  { kernel: "cov0", id: "if(uniqExact(kx, ky) >= 1, covarPopStableDistinct(kx, ky), NULL)", proposed: true, distinct: true, two: (x, y) => `if(uniqExact(${key(x)}, ${key(y)}) >= 1, covarPopStableDistinct(${key(x)}, ${key(y)}), NULL)` },
+  { kernel: "corr", id: "if(uniqExact(kx, ky) >= 2, corrStableDistinct(kx, ky), NULL)", proposed: true, distinct: true, two: (x, y) => `if(uniqExact(${key(x)}, ${key(y)}) >= 2, corrStableDistinct(${key(x)}, ${key(y)}), NULL)` },
+  { kernel: "corr", id: "if(uniqExact(x, y) >= 2, corrStableDistinct(x, y), NULL)", proposed: false, distinct: true, two: (x, y) => `if(uniqExact(${x.sql}, ${y.sql}) >= 2, corrStableDistinct(${x.sql}, ${y.sql}), NULL)` },
+  { kernel: "wavg", id: "avgWeightedDistinctOrNull(kx, kw)", proposed: false, distinct: true, two: (x, w) => `avgWeightedDistinctOrNull(${key(x)}, ${key(w)})` },
+];
+
+// ---- the run ------------------------------------------------------------------------------------------------------------
+
+const db = new Engine();
+const version = db.version();
+const embedded = !process.env["CHDF_ENGINE_URL"];
+const has = (name: string) => db.query("SELECT count() AS n FROM system.settings WHERE name = {n:String}", { n: name })[0]?.["n"] === "1";
+const oldAnalyzer = db.query("SELECT is_obsolete AS o FROM system.settings WHERE name = 'enable_analyzer'")[0]?.["o"] === "0";
+/**
+ * The profiles: the server's own settings; aggregate_functions_null_for_empty both ways (S4); every expression and aggregate compiled
+ * at first sight (E18); the old analyzer where the server has it; and the fusing of sum, count and avg of one argument into one
+ * function (`optimize_syntax_fuse_functions`), which is on by default on 26.8 and 26.11, turned off.
+ */
+const COMPILED = { min_count_to_compile_expression: "0", ...(has("min_count_to_compile_aggregate_expression") ? { min_count_to_compile_aggregate_expression: "0" } : {}) };
+const PROFILES: readonly Record<string, string>[] = [
+  ...(oldAnalyzer ? ["1", "0"] : [undefined]).flatMap((analyzer) => [{}, COMPILED].flatMap((compiled) => ["0", "1"].map((nfe) => ({ ...(analyzer ? { enable_analyzer: analyzer } : {}), ...compiled, aggregate_functions_null_for_empty: nfe })))),
+  ...(oldAnalyzer ? ["1", "0"] : [undefined]).map((analyzer) => ({ ...(analyzer ? { enable_analyzer: analyzer } : {}), optimize_syntax_fuse_functions: "0" })),
+];
+
+db.exec("DROP DATABASE IF EXISTS `e19`");
+db.exec("CREATE DATABASE `e19`");
+const ENGINES = [{ id: "Memory", sql: "Memory" }, { id: "MergeTree", sql: "MergeTree ORDER BY tuple()" }] as const;
+let tables = 0;
+interface Table { readonly name: string; readonly where: boolean }
+/** Two tables for a case on each engine: its rows, and its rows beside the junk the condition removes. */
+function load(c: Case): { plain: Table; where: Table }[] {
+  return ENGINES.map((engine) => {
+    const make = (where: boolean): Table => {
+      const name = `t${tables++}`;
+      const cols = c.y ? `\`x\` ${c.x}, \`y\` ${c.y}` : `\`x\` ${c.x}`;
+      db.exec(`CREATE TABLE \`e19\`.\`${name}\` (\`g\` UInt8, \`k\` UInt8, ${cols}) ENGINE = ${engine.sql}`);
+      const rows = [...c.rows.map((r) => [1, ...r]), ...(where ? c.junk.map((r) => [0, ...r]) : [])];
+      if (rows.length) db.exec(`INSERT INTO \`e19\`.\`${name}\` VALUES ${rows.map((r) => `(1, ${r.join(", ")})`).join(", ")}`);
+      return { name, where };
+    };
+    return { plain: make(false), where: make(true) };
+  });
+}
+
+const parse = (v: string | null): Want => {
+  if (v === null) return null;
+  if (/^-?nan$/.test(v)) return "nan";
+  if (v === "inf" || v === "-inf") return v;
+  return /^-?\d+$/.test(v) ? `=${v}` : Number(v);
+};
+function agrees(got: string | null, want: Want): boolean {
+  const g = parse(got);
+  if (want === null || want === "nan" || want === "inf" || want === "-inf") return g === want;
+  if (g === null || g === "nan" || g === "inf" || g === "-inf") return false;
+  if (typeof want === "string") return typeof g === "string" ? BigInt(g.slice(1)) === BigInt(want.slice(1)) : Number(want.slice(1)) === g;
+  const n = typeof g === "string" ? Number(g.slice(1)) : g;
+  return n === want || Math.abs(n - want) <= 1e-12 * Math.max(Math.abs(n), Math.abs(want));
+}
+
+interface Cell { readonly kernel: string; readonly form: string; readonly proposed: boolean; readonly combinators: string; readonly profile: string; asked: number; right: number; readonly wrong: string[]; readonly types: Set<string> }
+const cells = new Map<string, Cell>();
+const started = Date.now();
+const groups = [
+  { cases: ONE, distinct: false }, { cases: DISTINCT_ONE, distinct: true }, { cases: PAIRS, distinct: false }, { cases: DISTINCT_PAIRS, distinct: true },
+] as const;
+const loaded = new Map<Case, { plain: Table; where: Table }[]>();
+for (const group of groups) for (const c of group.cases) if (!loaded.has(c)) loaded.set(c, load(c));
+
+for (const profile of PROFILES) {
+  const label = Object.entries(profile).map(([k, v]) => `${k}=${v}`).join(",") || "defaults";
+  for (const group of groups) {
+    for (const candidate of CANDIDATES.filter((x) => !!x.distinct === group.distinct && !!x.two === group.cases.some((c) => c.y))) {
+      for (const where of [false, true]) {
+        const combinators = [where ? "where" : "", group.distinct ? "distinct" : ""].filter(Boolean).join("+") || "none";
+        const id = `${candidate.kernel}|${candidate.id}|${combinators}|${label}`;
+        const cell = cells.get(id) ?? (cells.set(id, { kernel: candidate.kernel, form: candidate.id, proposed: candidate.proposed, combinators, profile: label, asked: 0, right: 0, wrong: [], types: new Set() }), cells.get(id)!);
+        for (const c of group.cases) {
+          const want = c.want[candidate.kernel];
+          if (want === undefined) continue;
+          for (const [e, pair] of (loaded.get(c) ?? []).entries()) {
+            const table = where ? pair.where : pair.plain;
+            const cond = "(_chdf_0.`k` = {c:UInt8})";
+            const arg = (col: "x" | "y", type: string): Arg => (where ? { sql: `if(${cond}, _chdf_0.\`${col}\`, NULL)`, type, nullable: true } : { sql: `_chdf_0.\`${col}\``, type, nullable: /^Nullable/.test(type) });
+            const x = arg("x", c.x);
+            const measure = candidate.two ? candidate.two(x, arg("y", c.y!)) : candidate.one!(x);
+            for (const keyed of [false, true]) {
+              const sql = keyed ? `SELECT _chdf_0.\`g\` AS \`g\`, ${measure} AS \`z\` FROM \`e19\`.\`${table.name}\` AS _chdf_0 GROUP BY _chdf_0.\`g\`` : `SELECT ${measure} AS \`z\` FROM \`e19\`.\`${table.name}\` AS _chdf_0`;
+              const rowsDue = keyed ? (c.rows.length || where ? 1 : 0) : 1;
+              cell.asked++;
+              let verdict: string;
+              try {
+                const { rows, types } = db.typed(sql, { p: "0.5", k: "2", c: "1" }, profile);
+                cell.types.add(`${c.x}${c.y ? `, ${c.y}` : ""} -> ${types["z"]}`);
+                verdict = rows.length !== rowsDue ? `${rows.length} rows where ${rowsDue} is due` : rowsDue === 0 || agrees(rows[0]!["z"] ?? null, want) ? "right" : `${JSON.stringify(rows[0]!["z"] ?? null)} where ${JSON.stringify(want)} is due`;
+              } catch (error) {
+                verdict = /Code: \d+\. DB::Exception: .{0,140}/.exec(String((error as Error).message))?.[0] ?? String(error).slice(0, 200);
+              }
+              if (verdict === "right") cell.right++;
+              else if (cell.wrong.length < 12) cell.wrong.push(`${c.id}, ${ENGINES[e]!.id}, ${keyed ? "grouped" : "no key"}: ${verdict}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  process.stderr.write(`${label}: done at ${((Date.now() - started) / 1000).toFixed(0)} s\n`);
+}
+db.exec("DROP DATABASE `e19`");
+
+const out = {
+  engine: embedded ? `embedded ${version}` : `ClickHouse ${version}`,
+  date: new Date().toISOString().slice(0, 10),
+  profiles: PROFILES.map((p) => Object.entries(p).map(([k, v]) => `${k}=${v}`).join(",") || "defaults"),
+  cells: [...cells.values()].map((c) => ({ ...c, types: [...c.types].sort() })),
+};
+mkdirSync(new URL("results/", import.meta.url), { recursive: true });
+writeFileSync(new URL(`results/${embedded ? "embedded" : version}.json`, import.meta.url), JSON.stringify(out, null, 1) + "\n");
+const asked = out.cells.reduce((n, c) => n + c.asked, 0);
+const right = out.cells.reduce((n, c) => n + c.right, 0);
+console.log(`${out.engine}: ${asked} statements over ${out.profiles.length} profiles, ${right} right, in ${((Date.now() - started) / 1000).toFixed(0)} s`);
+for (const c of out.cells.filter((c) => c.right < c.asked)) console.log(`${c.proposed ? "PROPOSED " : "         "}${c.kernel} ${c.combinators} [${c.profile}] ${c.form}: ${c.right}/${c.asked}; ${c.wrong.slice(0, 3).join(" | ")}`);
