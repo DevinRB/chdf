@@ -1,6 +1,6 @@
 {
   "source": "spec/contracts.ts, by tools/data.ts",
-  "established": {"by": "test/typetable.ts", "server": "ClickHouse 26.11.1.1", "cells": 896, "instances": 7872, "agree": 658, "refused": 108, "disagree": 0, "notBuilt": 130},
+  "established": {"by": "test/typetable.ts", "server": "ClickHouse 26.11.1.1", "cells": 896, "instances": 7872, "agree": 786, "refused": 108, "disagree": 0, "notBuilt": 2},
   "types": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "opaque", "any"],
   "operators": {
     "row": {

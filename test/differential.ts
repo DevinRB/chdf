@@ -8,7 +8,7 @@ import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -415,23 +415,7 @@ function hugePower(c: Case): boolean {
   return huge;
 }
 
-/** Whether a case compares a decimal with an integer that, at the decimal's scale, does not fit in 64 bits. */
-function unscalable(c: Case): boolean {
-  let over = false;
-  reference(c, (what, n, scale) => (over ||= what === "decimal-int" && Math.abs(n) * 10 ** scale >= 2 ** 63));
-  return over;
-}
-
 export const KNOWN: readonly Known[] = [
-  {
-    id: "decimal-beside-large-int",
-    rule: "§6.1 (numbers compare with numbers), S13",
-    title: "a Decimal compared with an integer too large to bring to its scale is refused by the server",
-    read: "Verified on ClickHouse 26.11.1.1 (embedded): CAST('1.5' AS Decimal(9, 2)) <= toInt64(9223372036854775807) is error 407, DECIMAL_OVERFLOW, also when the decimal is NULL; Decimal(18, 4) = toUInt64(18446744073709551615) likewise. The builders accept the pair and the compiler emits a plain comparison, so the compiler is wrong: the answer is decided (the integer is larger than any value of the type). Inferred: the server scales the integer by 10^scale in a fixed width before it compares. The generator stays below |n| 10^scale = 2^63, which is stricter than the server needs.",
-    avoid: unscalable,
-    case: { table: "known_decimal", columns: [["c", "Decimal(9, 2)"], ["n", "Int64"]], rows: [["1.5", 9223372036854775807n]], steps: [{ verb: "selectAs", exprs: [["le", { x: "call", method: "le", on: { x: "col", name: "c" }, args: [{ x: "col", name: "n" }] }]] }] },
-    what: /^the server refuses it: .*Code: 407\b.*Can't compare decimal number due to overflow/,
-  },
   {
     id: "pow-out-of-range",
     rule: "S14 (pow gives Float64)",
@@ -475,6 +459,14 @@ export function reductionSample(seed: number): Case | undefined {
   const id = `reductions:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = reductionCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The numeric case of a seed (`numericCase`), as the comparison accepts it, or none. */
+export function numericSample(seed: number): Case | undefined {
+  const id = `numerics:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = numericCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 
@@ -615,6 +607,28 @@ export const MUTANTS: readonly Mutant[] = [
   { id: "not-dropped", rule: "§5.4 booleans", bug: "not() not emitted", mutate: (sql) => sql.replaceAll("(NOT ", "(") },
   { id: "where-dropped", rule: "§5.3 where", bug: "a reduction's where not applied", mutate: (sql) => rewriteCalls(sql, "if", (args) => (args.endsWith(", NULL") ? args.slice(firstComma(args) + 2, -6) : undefined)) },
   { id: "drop-null-guard", rule: "S5", bug: "dropNull does not drop the NULL key", mutate: (sql) => sql.replace(/\((_chdf_\d+\.`(?:[^`\\]|\\.)*`) IS NOT NULL\)/g, "1") },
+  // Decision 0045's lowerings.
+  { id: "quotient-not-rounded", rule: "S13", bug: "a decimal quotient, or the mean or the wavg of a decimal, cut at its scale as the server's own quotient is, not rounded half away from zero", mutate: (sql) => rewriteCalls(sql, "round", (args) => (/^(\(toDecimal(128|256)\(|divideDecimal\()/.test(args) ? args.replace(/, \d+$/, "") : undefined)) },
+  { id: "zero-divisor-unmasked", rule: "S13, S14", bug: "a decimal quotient, a decimal's mean, or the floordiv or mod of a float over the divisor as it stands: a zero is the server's error or an infinity, not NULL", mutate: (sql) => rewriteCalls(sql, "nullIf", (args) => (args.endsWith(", 0") ? args.slice(0, -3) : undefined)) },
+  { id: "floordiv-toward-zero", rule: "S14", bug: "floordiv of a signed integer as the server's quotient, which rounds toward zero", mutate: (sql) => sql.replaceAll(" - (sign(moduloOrZero(_chdf_x, _chdf_y)) * sign(_chdf_y) < 0)", "") },
+  { id: "mod-sign-of-dividend", rule: "S14", bug: "mod of a signed integer as the server's remainder, which has the dividend's sign", mutate: (sql) => sql.replaceAll(" + _chdf_y * (sign(moduloOrZero(_chdf_x, _chdf_y)) * sign(_chdf_y) < 0)", "") },
+  { id: "float-whole-toward-zero", rule: "S14", bug: "floordiv and mod of a float by the quotient rounded toward zero", mutate: (sql) => sql.replace(/(?<!toInt256\()\bfloor\(/g, "trunc(") },
+  {
+    id: "decimal-int-rescaled", rule: "S27", bug: "a decimal compared with an integer as the server compares them: the integer brought to the decimal's scale in the decimal's width, which it can leave (#160)",
+    mutate: (sql) => rewriteCalls(sql, "toInt256", (args) => {
+      const part = /^(?:floor|ceil)\((.*)\)$/s.exec(args)?.[1];
+      return part === undefined ? undefined : (/^toDecimal256\((.*), \d+\)$/s.exec(part)?.[1] ?? part);
+    }),
+  },
+  { id: "decimal-int-part-exchanged", rule: "S27", bug: "a decimal compared with an integer by the wrong whole part: its ceiling where its floor decides, and its floor for its ceiling", mutate: (sql) => sql.replace(/toInt256\((floor|ceil)\(/g, (_, part: string) => `toInt256(${part === "floor" ? "ceil" : "floor"}(`) },
+  { id: "decimal-detour-dropped", rule: "S13, S27", bug: "the arithmetic, the comparison and the sum of decimals of 128 bits in their own width, where the server wraps or refuses: not in 256 bits", mutate: (sql) => sql.replaceAll("toDecimal256(", "toDecimal128(") },
+  {
+    id: "wavg-weights-of-every-row", rule: "S13, S21", bug: "wavg of a decimal over the sum of every weight, not of the weights whose value is present",
+    mutate: (sql) => rewriteCalls(sql, "if", (args) => {
+      const rest = args.startsWith("isNull(") && !args.startsWith("isNull(_chdf_y)") ? args.slice(firstComma(args) + 2) : "";
+      return rest.startsWith("NULL, ") ? rest.slice(6) : undefined;
+    }),
+  },
   // One mutant for every conversion, because the SQL does not say which is which: `x.widen().neg()` and `neg` of a UInt64 are both negate(toInt128(x)).
   { id: "conversion-dropped", rule: "S14", bug: "a conversion not emitted: widen(), so the arithmetic wraps, and the one before a float, under pow and before neg (decisions/0026), so the server refuses or wraps", mutate: (sql) => sql.replace(/\bto(U?Int(16|32|64|128|256)|Float64)\(/g, "(") },
 ];

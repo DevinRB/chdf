@@ -1,0 +1,214 @@
+// E20: the SQL each numeric operator is proposed to compile to, as text over two operands, and an oracle for what each is due.
+//
+// Nothing here talks to an engine. `run.ts` asks every form over every input and compares; `timing.ts` times the quotient.
+// The forms are written from the operand's type alone, as the printer has it at plan compile: a decimal's digits and scale, an
+// integer's width and sign. The oracle is exact: every value is an integer of units at a scale, as a `bigint`.
+
+/** A numeric type as the forms see it. */
+export interface Ty {
+  readonly text: string;
+  readonly kind: "decimal" | "int";
+  /** A decimal's digits after the point. An integer has none. */
+  readonly scale: number;
+  /** The bits of the largest magnitude the type's storage holds: 31, 63, 127 or 255 for a decimal, and an integer's width, less one when it is signed. */
+  readonly mag: number;
+  readonly signed: boolean;
+  /** The storage in bits. */
+  readonly width: number;
+}
+
+export function ty(text: string): Ty {
+  let m: RegExpExecArray | null;
+  if ((m = /^Decimal\((\d+), (\d+)\)$/.exec(text))) {
+    const digits = Number(m[1]);
+    const width = digits <= 9 ? 32 : digits <= 18 ? 64 : digits <= 38 ? 128 : 256;
+    return { text, kind: "decimal", scale: Number(m[2]), mag: width - 1, signed: true, width };
+  }
+  if ((m = /^(U?)Int(\d+)$/.exec(text))) {
+    const width = Number(m[2]);
+    return { text, kind: "int", scale: 0, mag: m[1] ? width : width - 1, signed: !m[1], width };
+  }
+  throw new Error(`not a type of E20: ${text}`);
+}
+
+/** An operand: its SQL and its type. */
+export interface Arg { readonly sql: string; readonly ty: Ty }
+
+/**
+ * 0: at most 64 bits of magnitude, a decimal of up to 18 digits or an integer of up to 64 bits. Two of them added, subtracted or
+ * multiplied fit 128 bits whatever they hold. 1: at most 128 bits, where two fit 256. 2: more, with nothing above.
+ */
+export const level = (t: Ty): 0 | 1 | 2 => (t.mag <= 64 ? 0 : t.mag <= 128 ? 1 : 2);
+
+/** The operand as a decimal of `width` bits at its own scale. A conversion at one scale multiplies nothing. */
+function dec(x: Arg, width: 128 | 256): string {
+  if (x.ty.kind === "decimal" && x.ty.width === width) return x.sql;
+  return `toDecimal${width}(${x.sql}, ${x.ty.scale})`;
+}
+
+/** The digits and the scale of what `+`, `-` and `*` give, or null where the scale is past the digits. */
+export function arithType(op: "+" | "-" | "*", a: Ty, b: Ty): { digits: 38 | 76; scale: number } | null {
+  const digits = Math.max(level(a), level(b)) === 2 ? 76 : 38;
+  const scale = op === "*" ? a.scale + b.scale : Math.max(a.scale, b.scale);
+  return scale > digits ? null : { digits, scale };
+}
+
+/** `+`, `-` and `*` with a decimal on either side (S13). */
+export function arith(op: "+" | "-" | "*", a: Arg, b: Arg): string | null {
+  const type = arithType(op, a.ty, b.ty);
+  if (!type) return null;
+  const top = Math.max(level(a.ty), level(b.ty));
+  if (top === 0) return `(${dec(a, 128)} ${op} ${dec(b, 128)})`;
+  const wide = `(${dec(a, 256)} ${op} ${dec(b, 256)})`;
+  return top === 1 ? `toDecimal128(${wide}, ${type.scale})` : wide;
+}
+
+/** The scale of a quotient: the dividend's, or the divisor's where the dividend is an integer. */
+export const quotientScale = (a: Ty, b: Ty): number => (a.kind === "decimal" ? a.scale : b.scale);
+
+export type Rounding = "half" | "truncate";
+
+/**
+ * The scale the dividend is given before the server divides. The server's quotient has the scale of its dividend, truncated, and it
+ * refuses a dividend of fewer places than the divisor (error 69). So the dividend gets the places of the result and one more, the
+ * guard digit, or the divisor's places where those are more: rounding half away from zero reads the first place past the scale, and
+ * places past that one change nothing.
+ */
+export const dividendScale = (b: Ty, scale: number, rounding: Rounding): number => Math.max(rounding === "half" ? scale + 1 : scale, b.scale);
+
+/** Which way a quotient is computed: in 128 bits, in 256, or by `divideDecimal`, which carries any size and fails past 76 digits. */
+export function quotientPath(a: Ty, b: Ty, scale: number, rounding: Rounding): 128 | 256 | "divideDecimal" {
+  // The dividend's units times 10^k is what the server divides, and the largest it has to hold. A bit to spare, for the rounding.
+  const need = a.mag + Math.ceil((dividendScale(b, scale, rounding) - a.scale + b.scale) * Math.log2(10));
+  return need <= 126 && b.mag <= 127 ? 128 : need <= 254 && b.mag <= 255 ? 256 : "divideDecimal";
+}
+
+/**
+ * `/` with a decimal on either side and no float (S13): rounded half away from zero, or truncated, at `scale`; NULL on a zero divisor.
+ * `out` is the width of the result: 128 bits, or 256 where an operand has more than 128.
+ */
+export function quotient(a: Arg, b: Arg, scale: number, rounding: Rounding, out: 128 | 256 = Math.max(level(a.ty), level(b.ty)) === 2 ? 256 : 128): string {
+  const rounded = (q: string): string => `toDecimal${out}(${rounding === "half" ? `round(${q}, ${scale})` : q}, ${scale})`;
+  const path = quotientPath(a.ty, b.ty, scale, rounding);
+  if (path !== "divideDecimal") return rounded(`(toDecimal${path}(${a.sql}, ${dividendScale(b.ty, scale, rounding)}) / nullIf(${dec(b, path)}, 0))`);
+  const own = (x: Arg): string => (x.ty.kind === "decimal" ? x.sql : `toDecimal${x.ty.mag <= 127 ? 128 : 256}(${x.sql}, 0)`);
+  // `divideDecimal` fails on a zero divisor, and on a NULL one too, which is a zero underneath (26.8 and the embedded engine). So the
+  // divisor is 1 where it was zero or NULL, and the dividend 0 there: the server may compute the branch it does not take
+  // (`short_circuit_function_evaluation`), and a dividend over 1 with a guard digit can pass 76 digits where the row is NULL anyway.
+  // It is asked for one place more than the scale whichever the rounding, and a conversion truncates that place away: on 26.8 it
+  // gives 0 for a dividend of one digit that it has no zero to append to, 0.01 over 1 at two places.
+  return `arrayMap((x, z) -> if(isNull(z), NULL, ${rounded(`divideDecimal(if(isNull(z), 0, x), ifNull(z, 1), ${scale + 1})`)}), [${own(a)}], [nullIf(${own(b)}, 0)])[1]`;
+}
+
+/** The floor of the quotient of two integers of one type, and what it leaves (S14): NULL on a zero divisor and for the least value by -1. */
+export function whole(op: "floordiv" | "mod", a: Arg, b: Arg): string {
+  const t = a.ty.text;
+  if (!a.ty.signed) return op === "floordiv" ? `intDivOrNull(${a.sql}, ${b.sql})` : `to${t}(moduloOrNull(${a.sql}, ${b.sql}))`;
+  // The server's quotient rounds toward zero. It is one too many where the remainder is not zero and has not the divisor's sign.
+  const down = "(sign(moduloOrZero(x, y)) * sign(y) < 0)";
+  const body = op === "floordiv" ? `intDivOrNull(x, y) - ${down}` : `moduloOrNull(x, y) + y * ${down}`;
+  return `arrayMap((x, y) -> to${t}(${body}), [${a.sql}], [${b.sql}])[1]`;
+}
+
+/**
+ * A decimal compared with an integer, by the decimal's whole parts (S27, issue #160). `d` is the decimal, whichever side it stood
+ * on. The floor and the ceiling are taken in 76 digits: in its own width the floor of a decimal's least value wraps.
+ */
+export function decimalInt(op: "=" | "!=" | "<" | "<=" | ">" | ">=", d: Arg, i: Arg): string {
+  const wide = (x: string): string => (d.ty.width === 256 ? x : `toDecimal256(${x}, ${d.ty.scale})`);
+  const low = (x: string): string => `toInt256(floor(${wide(x)}))`;
+  const high = (x: string): string => `toInt256(ceil(${wide(x)}))`;
+  switch (op) {
+    case "<": return `(${low(d.sql)} < ${i.sql})`;
+    case ">=": return `(${low(d.sql)} >= ${i.sql})`;
+    case "<=": return `(${high(d.sql)} <= ${i.sql})`;
+    case ">": return `(${high(d.sql)} > ${i.sql})`;
+    case "=": return `arrayMap((x, y) -> ((${low("x")} = y) AND (${high("x")} = y)), [${d.sql}], [${i.sql}])[1]`;
+    case "!=": return `arrayMap((x, y) -> ((${low("x")} != y) OR (${high("x")} != y)), [${d.sql}], [${i.sql}])[1]`;
+  }
+}
+
+/** Two decimals compared: in 76 digits where their scales differ and both have at most 38, and otherwise as they stand. */
+export function decimalDecimal(op: string, a: Arg, b: Arg): string {
+  const through = a.ty.scale !== b.ty.scale && level(a.ty) < 2 && level(b.ty) < 2;
+  return through ? `(${dec(a, 256)} ${op} ${dec(b, 256)})` : `(${a.sql} ${op} ${b.sql})`;
+}
+
+// ---- the oracle -----------------------------------------------------------------------------------------------------------
+
+/** An exact number: `units` of 10^-scale. */
+export interface Num { readonly units: bigint; readonly scale: number }
+
+const ten = (n: number): bigint => 10n ** BigInt(n);
+export const fits = (units: bigint, bits: number): boolean => units >= -(1n << BigInt(bits - 1)) && units < 1n << BigInt(bits - 1);
+
+/**
+ * What a form is due: a value, NULL, a failed query, or, where 256 bits have nothing above them, anything at all. `orFails` is a
+ * value the query may fail instead of giving, and never give another: a quotient of more than 38 digits, which `divideDecimal`
+ * refuses where the quotient with its guard digit passes 76 digits.
+ */
+export type Due = { readonly value: Num; readonly orFails?: true } | { readonly null: true } | { readonly fails: true } | { readonly any: true };
+
+/** A value past what a decimal of 76 digits is for: more than 76 digits, in a decimal's 256 bits or in an integer's. */
+export const pastDigits = (n: Num, t: Ty): boolean => t.width === 256 && (n.units >= ten(76) || n.units <= -ten(76));
+
+export function arithDue(op: "+" | "-" | "*", a: Num, ta: Ty, b: Num, tb: Ty): Due | null {
+  const type = arithType(op, ta, tb);
+  if (!type) return null;
+  const units = op === "*" ? a.units * b.units : a.units * ten(type.scale - a.scale) + (op === "+" ? 1n : -1n) * b.units * ten(type.scale - b.scale);
+  if (type.digits === 38) return fits(units, 128) ? { value: { units, scale: type.scale } } : { fails: true };
+  // A UInt256 of 2^255 or more has no decimal: 26.8 wraps it and the newer engines fail (README).
+  if ([[a, ta] as const, [b, tb] as const].some(([n, t]) => t.kind === "int" && !t.signed && t.width === 256 && n.units >= 1n << 255n)) return { any: true };
+  return fits(units, 256) ? { value: { units, scale: type.scale } } : { any: true };
+}
+
+/** a / b at `scale`: rounded half away from zero, or truncated. */
+export function divide(a: Num, b: Num, scale: number, rounding: Rounding): bigint {
+  const [n, d] = [a.units * ten(scale + b.scale), b.units * ten(a.scale)];
+  const [an, ad] = [n < 0n ? -n : n, d < 0n ? -d : d];
+  const q = rounding === "half" ? (2n * an + ad) / (2n * ad) : an / ad;
+  return (n < 0n) !== (d < 0n) ? -q : q;
+}
+
+export function quotientDue(a: Num, ta: Ty, b: Num, tb: Ty, scale: number, rounding: Rounding): Due {
+  // With an operand of more than 128 bits the quotient is `divideDecimal`'s, and that function is wrong at the top of 76 digits: for
+  // a divisor of 76 digits, whose multiples it carries in 256 bits, and for the least value 256 bits hold (README). An operand past
+  // 76 digits has no decimal to begin with.
+  const top = Math.max(level(ta), level(tb)) === 2;
+  if (top && (pastDigits(a, ta) || pastDigits(b, tb) || b.units >= ten(75) || b.units <= -ten(75))) return { any: true };
+  if (b.units === 0n) return { null: true };
+  const units = divide(a, b, scale, rounding);
+  if (!top) return fits(units, 128) ? { value: { units, scale } } : { fails: true };
+  return fits(units, 256) ? { value: { units, scale }, orFails: true } : { fails: true };
+}
+
+export function wholeDue(op: "floordiv" | "mod", a: bigint, b: bigint, t: Ty): Due {
+  const least = t.signed ? -(1n << BigInt(t.width - 1)) : 0n;
+  if (b === 0n || (t.signed && a === least && b === -1n)) return { null: true };
+  let q = a / b;
+  if (a % b !== 0n && (a < 0n) !== (b < 0n)) q -= 1n;
+  return { value: { units: op === "floordiv" ? q : a - b * q, scale: 0 } };
+}
+
+export function compare(a: Num, b: Num): -1 | 0 | 1 {
+  const d = a.units * ten(b.scale) - b.units * ten(a.scale);
+  return d < 0n ? -1 : d > 0n ? 1 : 0;
+}
+
+/** The text of an exact number, as an engine prints a decimal: no zeros after its last digit. */
+export function show(n: Num): string {
+  const neg = n.units < 0n;
+  const digits = (neg ? -n.units : n.units).toString().padStart(n.scale + 1, "0");
+  const whole = digits.slice(0, digits.length - n.scale);
+  const fraction = digits.slice(digits.length - n.scale).replace(/0+$/, "");
+  return `${neg ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
+}
+
+/** What an engine printed, as units at `scale`. */
+export function read(text: string, scale: number): bigint {
+  const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(text);
+  if (!m) throw new Error(`not a number: ${text}`);
+  const fraction = (m[3] ?? "").padEnd(scale, "0");
+  if (fraction.length > scale) throw new Error(`${text} has more than ${scale} places`);
+  return (m[1] ? -1n : 1n) * BigInt(m[2]! + fraction);
+}

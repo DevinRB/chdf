@@ -19,7 +19,7 @@
 import type { FixedDuration, SourceMapEntry } from "../spec/contracts.ts";
 import { ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
-import { absoluteType, arithmeticType, negatedType, nodeType, powerType, quotientType, sumType, type Node } from "./expr.ts";
+import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
@@ -107,6 +107,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "param": if (among.has(node.name)) found.add(node.name); break;
     case "unary": case "cast": mentions(node.arg, among, found); break;
     case "bin": mentions(node.lhs, among, found); mentions(node.rhs, among, found); break;
+    case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
     case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) mentions(part, among, found); break;
     default: break;
@@ -331,16 +332,36 @@ export function apart<T>(run: () => T): T {
 }
 
 /**
+ * Whether an expression could be a decimal. One is a decimal only where a decimal column, value, parameter or conversion is inside
+ * it (S13), so this says yes wherever it is one, and of a node it does not know.
+ */
+function decimalIn(node: Node, decimal: (column: string) => boolean): boolean {
+  switch (node.kind) {
+    case "col": return decimal(node.name);
+    case "lit": return node.type.includes("Decimal");
+    case "param": return node.type?.includes("Decimal") ?? false;
+    case "cast": return node.to.includes("Decimal") || decimalIn(node.arg, decimal);
+    case "unary": return decimalIn(node.arg, decimal);
+    case "bin": return decimalIn(node.lhs, decimal) || decimalIn(node.rhs, decimal);
+    case "in": case "agg": return false;
+    default: return true;
+  }
+}
+
+/**
  * How many times an expression names each column, `times` over. An `in` beside a float writes its argument once more for each
  * value that is not a literal, an `in` of a bound or empty list writes it once (its guard, `guarded`, does not write it again),
- * and a reduction writes each argument, and its where, as often as `writes` says.
+ * and a reduction writes each argument, and its where, as often as `writes` says. `decimal` says which columns are decimals,
+ * whose mean and wavg are written another way (S13): left out, any could be.
  */
-function uses(nodes: readonly Node[], times: number, into = new Map<string, number>()): Map<string, number> {
+function uses(nodes: readonly Node[], times: number, into = new Map<string, number>(), decimal: (column: string) => boolean = () => true): Map<string, number> {
   const visit = (node: Node, n: number): void => {
     switch (node.kind) {
       case "col": into.set(node.name, (into.get(node.name) ?? 0) + n); break;
       case "unary": case "cast": visit(node.arg, n); break;
+      // Each operand once: where a lowering reads one more than once it is handed to a function of its own (`let`).
       case "bin": visit(node.lhs, n); visit(node.rhs, n); break;
+      case "decimalDiv": visit(node.num, n); visit(node.den, n); break;
       case "in": {
         const listed = node.values.length === 0 || (node.values[0]!.kind === "param" && node.values[0]!.many === true);
         visit(node.arg, listed ? n : n * (1 + node.values.filter((v) => v.kind !== "lit").length));
@@ -349,7 +370,7 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
       }
       // A reduction writes each argument as many times as its lowering does (`writes`), and the condition of its where inside each.
       case "agg": {
-        const times = writes(node);
+        const times = writes(node, node.args.some((part) => decimalIn(part, decimal)));
         for (const part of node.args) visit(part, n * times);
         if (node.where) visit(node.where, n * times);
         break;
@@ -365,15 +386,18 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
  * How many times a reduction's lowering writes each of its arguments (`#agg`), at most: what `uses` counts, so that a column past the
  * bound is read from the stage before rather than written again that often (decision 0039, point 3). The S5 key writes a float twice,
  * and is counted so whatever the type. nunique, and count under distinct, write the key at most twice and are counted three times,
- * as before. Under distinct the guards count distinct keys.
+ * as before. Under distinct the guards count distinct keys. `decimal` says an argument could be a decimal (`decimalIn`).
  */
-function writes(node: Extract<Node, { kind: "agg" }>): number {
+function writes(node: Extract<Node, { kind: "agg" }>, decimal: boolean): number {
   const keyed = node.distinct ? 2 : 1;
   switch (node.kernel) {
     case "nunique": return 3;
     case "count": return node.distinct ? 3 : 1;
     case "min": case "max": return 1;
     case "sum": return keyed * (node.options.minCount === undefined ? 1 : 2);
+    // Of a decimal the mean is its sum over its count, and the weighted average the sum of the products over the sum of the weights
+    // where the value is present (S13): each argument once more.
+    case "mean": case "wavg": return decimal ? keyed + 1 : keyed;
     case "var": case "std": case "cov": return keyed * (node.options.ddof === 0 ? 3 : 2);
     case "corr": return keyed * 2;
     default: return keyed;
@@ -550,7 +574,7 @@ class Printer {
         const s1 = stage;
         const used = new Map<string, number>();
         for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
-        uses(node.measures.map(([, expr]) => expr), 1, used);
+        uses(node.measures.map(([, expr]) => expr), 1, used, (name) => this.#col(s1, name).rt.kind === "decimal");
         const mark = { verbs: stage.verbs, last: stage.last };
         const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
         return this.#naming(joined, s1, mark, at, (s) => {
@@ -627,6 +651,7 @@ class Printer {
       case "col": return this.#col(stage, node.name).flagged === true;
       case "unary": case "cast": return this.#flags(node.arg, stage);
       case "bin": return this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
+      case "decimalDiv": return this.#flags(node.num, stage) || this.#flags(node.den, stage);
       case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
       case "agg": return (node.where ? [...node.args, node.where] : node.args).some((part) => this.#flags(part, stage));
       default: return false;
@@ -662,6 +687,7 @@ class Printer {
       case "param": return 1;
       case "unary": case "cast": return 1 + this.#size(node.arg, stage);
       case "bin": return 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
+      case "decimalDiv": return 1 + this.#size(node.num, stage) + this.#size(node.den, stage);
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
       case "agg": return (node.where ? [...node.args, node.where] : node.args).reduce((n, part) => n + this.#size(part, stage), 1);
       default: return 1;
@@ -837,7 +863,18 @@ class Printer {
         // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
         // What is pinned on the engine is what `widen()` writes: the next size up, and pass 1 lets no other cast through.
         const arg = this.expr(node.arg, below(at, "arg"), stage);
+        if (arg.rt.kind === "decimal") {
+          // The next size at the same scale: a conversion that multiplies nothing, so it cannot leave the wider type.
+          const rt = widenedType(arg.rt);
+          return { sql: [`toDecimal${magnitude(rt) + 1}(`, arg.sql, `, ${rt.scale ?? 0})`], rt };
+        }
         return { sql: [`to${node.to}(`, arg.sql, ")"], rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
+      }
+      case "decimalDiv": {
+        const num = this.expr(node.num, this.#child(node, at, "num"), stage);
+        const den = this.expr(node.den, this.#child(node, at, "den"), stage);
+        const rt = quotientType(num.rt, den.rt);
+        return { sql: quotient(num, den, node.scale, node.rounding === "truncate", magnitude(rt) > 127 ? 256 : 128), rt };
       }
       case "bin":
         return this.#bin(node, at, stage);
@@ -893,11 +930,16 @@ class Printer {
     const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "", MOD_OR_NULL: "" } as const;
     if (node.op === "DIV") return { sql: ["(toFloat64(", left.sql, ") / toFloat64(", rhs.sql, "))"], rt: quotientType(left.rt, rhs.rt) };
     if (node.op === "POW") return { sql: ["pow(", asFloat(left), ", ", asFloat(rhs), ")"], rt: powerType(left.rt, rhs.rt) };
+    if (node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") return { sql: whole(node.op === "MOD_OR_NULL", left, rhs), rt: nullable(left.rt) };
     if (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") {
       const float = left.rt.kind === "float" || rhs.rt.kind === "float";
-      return { sql: ["(", float ? asFloat(left) : left.sql, ` ${symbol[node.op]} `, float ? asFloat(rhs) : rhs.sql, ")"], rt: arithmeticType(node.op, left.rt, rhs.rt) };
+      const rt = arithmeticType(node.op, left.rt, rhs.rt);
+      if (rt.kind === "decimal") return { sql: exact(symbol[node.op], left, rhs, rt), rt };
+      return { sql: ["(", float ? asFloat(left) : left.sql, ` ${symbol[node.op]} `, float ? asFloat(rhs) : rhs.sql, ")"], rt };
     }
-    return { sql: ["(", left.sql, ` ${symbol[node.op]} `, rhs.sql, ")"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
+    // A decimal beside an integer, or beside a decimal of other places, is compared so that nothing is rescaled past its width (S27).
+    const beside = compared ? decimalCompared(node.op as Comparison, left, rhs) : undefined;
+    return { sql: beside ?? ["(", left.sql, ` ${symbol[node.op]} `, rhs.sql, ")"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
   }
 
   #agg(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage): { sql: Frag; rt: RType } {
@@ -940,7 +982,12 @@ class Printer {
         this.params.push({ name, type: "UInt64", value: String(node.options.minCount) as Canonical });
         return { sql: ["if(", counted(), ` >= ${slot(name, "UInt64")}, `, total, ", NULL)"], rt: nullable(sumType(input.rt)) };
       }
-      case "mean": return { sql: [`${fn("avg")}OrNull(`, exactMean(keyed[0]!, input.rt), ")"], rt: nullable(FLOAT) };
+      case "mean": {
+        if (input.rt.kind !== "decimal") return { sql: [`${fn("avg")}OrNull(`, exactMean(keyed[0]!, input.rt), ")"], rt: nullable(FLOAT) };
+        // Of a decimal: its exact sum over the count of its values, as a decimal quotient at its scale (S13). No value, no divisor: NULL (S4).
+        const rt = sumType(input.rt);
+        return { sql: quotient(total(keyed[0]!, input.rt, fn("sum")), { sql: counted(), rt: UINT64 }, rt.scale ?? 0, false, magnitude(rt) > 127 ? 256 : 128), rt: nullable(rt) };
+      }
       // The least and the greatest of the distinct values are those of the values.
       case "min": return { sql: ["minOrNull(", arg, ")"], rt: nullable(input.rt) };
       case "max": return { sql: ["maxOrNull(", arg, ")"], rt: nullable(input.rt) };
@@ -970,7 +1017,17 @@ class Printer {
       // written as one: the function multiplies integers of up to 64 bits in their own width, which wraps, and takes a wider one
       // as a Float64 itself. Under distinct an integer is written in 256 bits instead, which the function takes the same way, so
       // that two integers one Float64 stands for are still two pairs (decision 0041, E19).
-      case "wavg": return { sql: [`${fn("avgWeighted")}OrNull(`, ...keyed.flatMap((part, i) => [i ? ", " : "", (distinct ? wide : float)(part, inputs[i]!.rt)]), ")"], rt: nullable(FLOAT) };
+      case "wavg": {
+        const [x, w] = [{ sql: args[0]!, rt: inputs[0]!.rt }, { sql: args[1]!, rt: inputs[1]!.rt }];
+        if (x.rt.kind !== "decimal") return { sql: [`${fn("avgWeighted")}OrNull(`, ...keyed.flatMap((part, i) => [i ? ", " : "", (distinct ? wide : float)(part, inputs[i]!.rt)]), ")"], rt: nullable(FLOAT) };
+        // Of a decimal (S13): the exact sum of the exact products over the exact sum of the weights where the value is present, as a
+        // decimal quotient with the value's places. The weights sum to zero, or there is no row: no divisor, NULL.
+        const product = nullable(arithmeticType("MUL", x.rt, w.rt), false);
+        const weight = w.rt.kind === "decimal" ? w : { sql: [`toDecimal${magnitude(w.rt) <= 127 ? 128 : 256}(`, w.sql, ", 0)"] as Frag, rt: t.Decimal(magnitude(w.rt) <= 64 ? 18 : magnitude(w.rt) <= 127 ? 38 : 76, 0).rt };
+        const present: Frag = canBeNull[0] ? ["if(isNull(", x.sql, "), NULL, ", weight.sql, ")"] : weight.sql;
+        const out = Math.max(magnitude(x.rt), magnitude(w.rt)) > 128 ? 256 : 128;
+        return { sql: quotient(total(exact("*", x, w, product), product), total(present, weight.rt), x.rt.scale ?? 0, false, out), rt: nullable(t.Decimal(out === 256 ? 76 : 38, x.rt.scale ?? 0).rt) };
+      }
       default:
         return defect(node.kernel);
     }
@@ -1039,9 +1096,121 @@ function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
   return digits > 18 && digits <= 38 ? [`toDecimal128(${fn}(toDecimal256(`, sql, `, ${rt.scale ?? 0})), ${rt.scale ?? 0})`] : [`${fn}(`, sql, ")"];
 }
 
-/** An integer as the Float64 a weighted average takes it as; anything else as it is (decision 0041). */
+// ---- decimals and whole numbers (S13, S14, S27; decision 0045, experiment E20) ---------------------------------------
+//
+// What the server's own operators do with a decimal depends on the widths it finds: a product of two decimals of 38 digits wraps
+// with no error, a sum of two of different places wraps where one is rescaled, an integer beside a decimal is taken at the
+// decimal's width whatever its own, and a comparison rescales one side and, on 26.8, answers wrongly where that leaves the width.
+// So every operand is first a decimal of a width in which the operation cannot leave: 128 bits where both have at most 64, and
+// otherwise 256, from which a result of at most 38 digits is brought back by a conversion that fails where it does not fit.
+
+interface Typed { readonly sql: Frag; readonly rt: RType }
+type Comparison = "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE";
+
+/** The variables of a function the printer writes around a lowering that reads an operand more than once: reserved names (§10). */
+const [X, Y] = [`${RESERVED}x`, `${RESERVED}y`];
+/** `body` over the operands as `X` and `Y`, each written once: the text of a lowering nested in itself grows by a constant (L13). */
+const let2 = (body: Frag, x: Frag, y: Frag): Frag => [`arrayMap((${X}, ${Y}) -> `, body, ", [", x, "], [", y, "])[1]"];
+
+/** An operand as a decimal of `width` bits at its own scale: a conversion that multiplies nothing. One that is that already stands. */
+function decimal(x: Typed, width: 128 | 256): Frag {
+  return x.rt.kind === "decimal" && magnitude(x.rt) === width - 1 ? x.sql : [`toDecimal${width}(`, x.sql, `, ${x.rt.scale ?? 0})`];
+}
+
+/** `+`, `-` and `*` with a decimal on either side and no float: exact, or the query fails (S13). `rt` is the result's type. */
+function exact(symbol: string, a: Typed, b: Typed, rt: RType): Frag {
+  const top = Math.max(magnitude(a.rt), magnitude(b.rt));
+  // Two operands of at most 64 bits cannot leave 128, whatever they hold.
+  if (top <= 64) return ["(", decimal(a, 128), ` ${symbol} `, decimal(b, 128), ")"];
+  const wide: Frag = ["(", decimal(a, 256), ` ${symbol} `, decimal(b, 256), ")"];
+  // Two of at most 128 bits cannot leave 256, and the conversion back fails where the result is past 128 (error 407), whatever
+  // `decimal_check_overflow` says. With an operand of more than 128 bits there is nothing above: the result can wrap (§17).
+  return top <= 128 ? ["toDecimal128(", wide, `, ${rt.scale ?? 0})`] : wide;
+}
+
+/**
+ * A decimal quotient at `scale` (S13): rounded half away from zero, or truncated, NULL on a zero divisor, in `out` bits.
+ *
+ * The server's own quotient has the places of its dividend, truncated, and refuses a dividend of fewer places than the divisor.
+ * So the dividend is given the places of the result and one more, the guard digit, or the divisor's where those are more: the
+ * rounding reads the first place past the scale, and further places change nothing. Over `nullIf(divisor, 0)` the server gives
+ * NULL and divides nothing. The dividend's units times ten to the places added is the largest number the server holds on the way:
+ * where the types say it fits 128 bits, or 256, the server's division is exact. Where they do not, `divideDecimal` carries any
+ * dividend, and fails where the quotient with its guard digit is past 76 digits. It fails on a zero divisor too, and on a NULL
+ * one, which is a zero underneath, so there the divisor is 1 and the dividend 0, in the branch the server may compute and not take.
+ */
+function quotient(a: Typed, b: Typed, scale: number, truncate: boolean, out: 128 | 256): Frag {
+  const guard = truncate ? scale : scale + 1;
+  const places = Math.max(guard, b.rt.scale ?? 0);
+  const need = magnitude(a.rt) + Math.ceil((places - (a.rt.scale ?? 0) + (b.rt.scale ?? 0)) * Math.log2(10));
+  const width = need <= 126 && magnitude(b.rt) <= 127 ? 128 : need <= 254 && magnitude(b.rt) <= 255 ? 256 : 0;
+  const rounded = (q: Frag): Frag => [`toDecimal${out}(`, truncate ? q : ["round(", q, `, ${scale})`], `, ${scale})`];
+  if (width) return rounded([`(toDecimal${width}(`, a.sql, `, ${places}) / nullIf(`, decimal(b, width), ", 0))"]);
+  const own = (x: Typed): Frag => (x.rt.kind === "decimal" ? x.sql : [`toDecimal${magnitude(x.rt) <= 127 ? 128 : 256}(`, x.sql, ", 0)"]);
+  // One place more than the scale whichever the rounding, which the conversion truncates away: on 26.8 `divideDecimal` gives 0 for a
+  // dividend of one digit that it has no zero to append to, 0.01 over 1 at two places (experiment E20).
+  return let2(["if(isNull(", Y, "), NULL, ", rounded(`divideDecimal(if(isNull(${Y}), 0, ${X}), ifNull(${Y}, 1), ${scale + 1})`), ")"], own(a), ["nullIf(", own(b), ", 0)"]);
+}
+
+/**
+ * The exact sum of a decimal, for a quotient that brings its own result back: an input of up to 64 bits as the server sums it,
+ * in 38 digits, which no table can fill; one of up to 38 digits in 76; a wider one as the server sums it, which can wrap (S13, §17).
+ */
+function total(sql: Frag, rt: RType, fn = "sum"): Typed {
+  const [bits, scale] = [magnitude(rt), rt.scale ?? 0];
+  return { sql: [`${fn}(`, bits > 64 && bits <= 127 ? ["toDecimal256(", sql, `, ${scale})`] : sql, ")"], rt: t.Decimal(bits > 64 ? 76 : 38, scale).rt };
+}
+
+/**
+ * `floordiv` and `mod` (S14): NULL on a zero divisor, and for the least value of a signed type by -1. Of an integer, by a divisor of
+ * its type: the server's quotient rounds toward zero, and is one too many where the remainder is not zero and has not the
+ * divisor's sign; the remainder then lacks the divisor. Of a float, by any number: `floor(a / b)`, and `a - b * floor(a / b)`,
+ * in Float64, given back in the dividend's width.
+ */
+function whole(mod: boolean, a: Typed, b: Typed): Frag {
+  if (a.rt.kind === "float") {
+    const as64 = (x: Typed): Frag => (x.rt.kind === "float" && x.rt.bits !== 32 ? x.sql : ["toFloat64(", x.sql, ")"]);
+    const divisor: Frag = ["nullIf(", as64(b), ", 0)"];
+    const made: Frag = mod ? let2(`${X} - ${Y} * floor(${X} / ${Y})`, as64(a), divisor) : ["floor(", as64(a), " / ", divisor, ")"];
+    return a.rt.bits === 32 ? ["toFloat32(", made, ")"] : made;
+  }
+  const type = a.rt.text;
+  if (a.rt.signed === false) return mod ? [`to${type}(moduloOrNull(`, a.sql, ", ", b.sql, "))"] : ["intDivOrNull(", a.sql, ", ", b.sql, ")"];
+  const down = `(sign(moduloOrZero(${X}, ${Y})) * sign(${Y}) < 0)`;
+  return let2(`to${type}(${mod ? `moduloOrNull(${X}, ${Y}) + ${Y} * ${down}` : `intDivOrNull(${X}, ${Y}) - ${down}`})`, a.sql, b.sql);
+}
+
+/**
+ * A comparison with a decimal on one side that the server would rescale (S27, issue #160), or nothing where the two stand as they
+ * are. Beside an integer the decimal is compared by its whole parts, the floor or the ceiling, as an Int256, with nothing scaled:
+ * d < i is floor(d) < i, d <= i is ceil(d) <= i, and d = i is both at once. They are taken in 76 digits, since the floor of a
+ * decimal's least value wraps in its own width. Two decimals of different places, of at most 38 digits each, are compared in 76,
+ * where the rescaled side cannot leave. One of more than 38 digits beside other places is left to the server (§17).
+ */
+function decimalCompared(op: Comparison, left: Typed, right: Typed): Frag | undefined {
+  const symbol = { EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=" } as const;
+  if (left.rt.kind === "decimal" && right.rt.kind === "decimal") {
+    const through = left.rt.scale !== right.rt.scale && magnitude(left.rt) <= 127 && magnitude(right.rt) <= 127;
+    return through ? ["(", decimal(left, 256), ` ${symbol[op]} `, decimal(right, 256), ")"] : undefined;
+  }
+  const turned = left.rt.kind !== "decimal";
+  const [d, i] = turned ? [right, left] : [left, right];
+  if (d.rt.kind !== "decimal" || i.rt.kind !== "int") return undefined;
+  const as = turned ? ({ EQ: "EQ", NEQ: "NEQ", LT: "GT", LTE: "GTE", GT: "LT", GTE: "LTE" } as const)[op] : op;
+  const part = (which: "floor" | "ceil", x: Frag): Frag => [`toInt256(${which}(`, decimal({ sql: x, rt: d.rt }, 256), "))"];
+  if (as === "EQ" || as === "NEQ") {
+    const [test, join] = as === "EQ" ? [" = ", " AND "] : [" != ", " OR "];
+    return let2(["((", part("floor", X), test, Y, ")", join, "(", part("ceil", X), test, Y, "))"], d.sql, i.sql);
+  }
+  return ["(", part(as === "LT" || as === "GTE" ? "floor" : "ceil", d.sql), ` ${symbol[as]} `, i.sql, ")"];
+}
+
+/**
+ * An integer as the Float64 a weighted average takes it as; anything else as it is (decision 0041). A decimal weight beside a
+ * value that is none is a Float64 too: the function refuses the pair, and the average computes in Float64 (S11).
+ */
 function float(sql: Frag, rt: RType): Frag {
-  return rt.kind === "int" ? ["toFloat64(", sql, ")"] : sql;
+  return rt.kind === "int" || rt.kind === "decimal" ? ["toFloat64(", sql, ")"] : sql;
 }
 
 /**

@@ -180,9 +180,38 @@ function build(x: X, row: Row): any {
         return (arg.optional ? param.optional : param)(arg.p);
       });
       const made = on[x.method]!(...args);
+      if (before0045 && refusedBefore(x.method, on, args[0])) throw new ChdfError("E-CAPABILITY", `${x.method} with a decimal was specified and not built before decision 0045`);
       reached.add(`${on.grain}:${on.rt.kind}:${x.method}`);
       return made;
     }
+  }
+}
+
+/**
+ * Set while a case is drawn without what decision 0045 built (`Options.numerics` false). Until that decision the builders refused
+ * by name the arithmetic and the quotient of a decimal, a decimal widened, its mean, and wavg with a decimal on either side, and a
+ * drawing kept what stood or drew again. There the same calls are refused again, so that a seed draws the case it drew before.
+ */
+let before0045 = false;
+function refusedBefore(method: string, on: Ex, first: unknown): boolean {
+  const other = first instanceof Ex ? first.rt.kind : on.rt.kind;
+  const decimal = on.rt.kind === "decimal" || other === "decimal";
+  const float = on.rt.kind === "float" || other === "float";
+  switch (method) {
+    case "add": case "sub": case "mul": case "div": return decimal && !float;
+    case "widen": case "mean": return on.rt.kind === "decimal";
+    case "wavg": return decimal;
+    default: return false;
+  }
+}
+/** `draw`, with decimals as the builders took them before decision 0045 where `options.numerics` is false. */
+function drawn<T>(options: Pick<Options, "numerics">, draw: () => T): T {
+  const was = before0045;
+  before0045 = options.numerics === false;
+  try {
+    return draw();
+  } finally {
+    before0045 = was;
   }
 }
 
@@ -269,6 +298,14 @@ export interface Options {
    * true. Without them a seed draws what it drew before, from the same streams.
    */
   readonly reductions?: boolean;
+  /**
+   * Whether to draw what decision 0045 added: the arithmetic and the quotient of a decimal, a decimal widened and its mean, which
+   * the main stream draws once the builders take them, and floordiv, mod and a decimal's wavg, from a stream of their own. Default
+   * true. Without them a seed draws what it drew before, from the same streams.
+   */
+  readonly numerics?: boolean;
+  /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
+  readonly types?: readonly string[];
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
   readonly accept?: (steps: readonly Step[]) => boolean;
 }
@@ -281,7 +318,7 @@ export function generateData(seed: number, table: string, options: Options = {})
   const columns: [string, string][] = [];
   for (let i = 1 + Math.floor(next() * 6); i > 0 && names.length; i--) {
     const name = names.splice(Math.floor(next() * names.length), 1)[0]!;
-    columns.push([name, next() < 0.6 ? pick(FAVOURED) : pick(TYPES)]);
+    columns.push([name, options.types ? pick(options.types) : next() < 0.6 ? pick(FAVOURED) : pick(TYPES)]);
   }
   // A column is tame or wild: a tame one holds no edge value, so that sums and orders over it are decided.
   const drawn = columns.map(([, type]) => ({ rt: spec(type).rt, values: pool(spec(type).rt, options.strings), wild: next() < 0.5 }));
@@ -318,6 +355,8 @@ class Drawing {
   readonly side: () => number;
   /** A stream of its own for the reductions decision 0041 lowered, so that they move nothing the other streams draw. */
   readonly reductions: () => number;
+  /** And one for what decision 0045 lowered and no stream drew before: floordiv, mod, and a decimal's wavg. */
+  readonly numerics: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -326,10 +365,11 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side) {
     this.next = next;
     this.side = side;
     this.reductions = reductions;
+    this.numerics = numerics;
     this.frame = frame;
     this.options = options;
   }
@@ -405,7 +445,48 @@ class Drawing {
         if (!(error instanceof ChdfError)) throw error;
       }
     }
-    return x;
+    return this.options.numerics === false ? x : this.whole(x);
+  }
+
+  /**
+   * Now and then, the whole part of a number's quotient or what it leaves (S14), from the stream of the numerics: of an integer by
+   * a value or a column of its own type, of a float by a value or any column of numbers. The values are the type's own, its ends
+   * and zero among them: a zero divisor, and the least value by -1, are NULL.
+   */
+  whole(x: X): X {
+    if (this.numerics() >= 0.15) return x;
+    const pick = <T>(from: readonly T[]): T => from[Math.floor(this.numerics() * from.length)]!;
+    const rt = this.ex(x).rt;
+    if (rt.kind !== "int" && rt.kind !== "float") return x;
+    const beside = this.frame.cols.filter((c) => (rt.kind === "float" ? numericKind(c.rt) : c.rt.text === rt.text));
+    const { common, edge } = pool(rt);
+    const arg: Arg = beside.length && this.numerics() < 0.4 ? { x: "col", name: pick(beside).name } : { v: pick(this.numerics() < 0.25 ? edge : common) };
+    const made = call(pick(["floordiv", "mod"]), x, arg);
+    try {
+      this.ex(made);
+      return made;
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      return x;
+    }
+  }
+
+  /**
+   * Now and then, in place of a reduction of a decimal column, its weighted average (S13), from the stream of the numerics: by an
+   * integer or a decimal column, which the average stays a decimal beside.
+   */
+  decimalAverage(x: X, on: X): X {
+    if (on.x !== "col" || this.ex(on).rt.kind !== "decimal" || this.numerics() >= 0.4) return x;
+    const weights = this.frame.cols.filter((c) => c.rt.kind === "int" || c.rt.kind === "decimal");
+    if (!weights.length) return x;
+    const made = call("wavg", on, { x: "col", name: weights[Math.floor(this.numerics() * weights.length)]!.name });
+    try {
+      this.ex(made);
+      return made;
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      return x;
+    }
   }
 
   /** A boolean: a comparison, a NULL test, a membership, a Bool column, or and/or/not over those. */
@@ -471,12 +552,17 @@ class Drawing {
       const numbers = this.frame.cols.some((c) => numericKind(c.rt));
       const on = numbers && this.chance(0.25) ? this.number(1) : kernel === "count" || kernel === "nunique" ? this.col() : kernel === "min" || kernel === "max" ? this.col(ranked) : this.col((rt) => numericKind(rt) || rt.kind === "bool");
       x = kernel === "quantile" ? call(kernel, on, { v: this.pick([0, 0.25, 0.5, 0.95, 1]) }) : call(kernel, on);
+      const plain = x;
       if (this.options.reductions !== false) x = this.reduction(x, kernel, on);
+      // Where the reduction stands as it was drawn: what decision 0041 put in its place stays.
+      if (this.options.numerics !== false && x === plain) x = this.decimalAverage(x, on);
     }
+    // A decimal's wavg has no lowering under distinct (decision 0045): it is drawn, and not given it.
+    const exactAverage = x.x === "call" && x.method === "wavg" && this.ex(x).rt.kind === "decimal";
     if (this.chance(0.3)) x = call("where", x, this.predicate(1));
     // Under distinct (decision 0041), from the stream of the reductions: count() has no argument, and is not given it.
     const pair = x.x === "call" && /^(cov|corr|wavg)$/.test(x.method);
-    if (x.x === "call" && this.options.reductions !== false && this.reductions() < (pair ? 0.45 : x.on.x === "col" && this.ex(x.on).rt.kind === "float" ? 0.35 : 0.15)) x = call("distinct", x);
+    if (x.x === "call" && this.options.reductions !== false && this.reductions() < (pair ? 0.45 : x.on.x === "col" && this.ex(x.on).rt.kind === "float" ? 0.35 : 0.15) && !exactAverage) x = call("distinct", x);
     if (depth > 0 && this.chance(0.15)) x = call(this.pick(["add", "sub", "mul", "div"]), x, this.chance(0.6) ? this.measure(0) : { v: this.value(this.ex(x).rt) });
     this.ex(x);
     return x;
@@ -564,7 +650,10 @@ class Drawing {
  * every step is applied through the builders and compiled, and one that is refused is drawn again.
  */
 export function generateSteps(seed: number, start: Fr, length: number, options: Options = {}): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9));
+  return drawn(options, () => stepsOf(seed, start, length, options));
+}
+function stepsOf(seed: number, start: Fr, length: number, options: Options): Step[] {
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];
@@ -634,7 +723,99 @@ export function reductionCase(seed: number, options: Omit<Options, "accept"> = {
   }
 }
 
+/** The types of a table made for the numerics: decimals of each size, integers of each width and sign, and a float. */
+const NUMERIC_TYPES = [
+  "Decimal(9, 2)", "Decimal(18, 4)", "Decimal(38, 10)", "Nullable(Decimal(9, 2))", "Nullable(Decimal(18, 4))", "Nullable(Decimal(38, 10))", "Decimal(18, 4)", "Decimal(9, 2)",
+  "Int32", "Int64", "UInt8", "UInt64", "Nullable(Int32)", "Int8", "Int128", "UInt128", "Int256", "UInt256", "Float64", "Nullable(Float64)", "Float32",
+] as const;
+
+/**
+ * A case whose one step is over a table of numbers, measured by what decision 0045 lowered: a projection of the sums, differences,
+ * products and quotients of a decimal beside a decimal, an integer or a value, of floordiv and mod, and of a decimal compared with
+ * an integer or with a decimal of other places; or an aggregation by the mean and the wavg of a decimal. From a stream of its own.
+ * What a property compares, seed by seed, and what the mutant search asks of each seed besides the cases the generator draws,
+ * where these meet what shows a bug in their lowering too rarely: one column in twenty there is a decimal.
+ */
+export function numericCase(seed: number, options: Omit<Options, "accept" | "types"> = {}): Case {
+  const data = generateData(seed, `t${seed}`, { ...options, types: NUMERIC_TYPES });
+  const next = rng(seed ^ 0x27d4eb2f);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const frame = tableOf(data);
+  const of = (...kinds: readonly string[]): readonly { readonly name: string; readonly rt: RType }[] => frame.cols.filter((c) => kinds.includes(c.rt.kind));
+  const col = (from: readonly { readonly name: string }[]): X => ({ x: "col", name: pick(from).name });
+  const [decimals, ints, floats] = [of("decimal"), of("int"), of("float")];
+  const empty: Case = { ...data, steps: [] };
+  const valid = (x: X): X | undefined => {
+    try {
+      build(x, frame.c);
+      return x;
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      return undefined;
+    }
+  };
+  const value = (rt: RType): Arg => ((values) => ({ v: pick(next() < 0.3 ? values.edge.filter((v) => !Number.isNaN(v)) : values.common) }))(pool(rt));
+  /** A decimal, or an integer beside one: a column, or arithmetic over two of them. */
+  const exact = (depth: number): X | undefined => {
+    if (!decimals.length) return undefined;
+    const first = next() < 0.7 || !ints.length ? col(decimals) : col(ints);
+    const firstType = (build(first, frame.c) as Ex).rt;
+    const second: Arg = next() < 0.3 ? value(firstType) : firstType.kind === "int" || next() < 0.5 || !ints.length ? col(decimals) : col(ints);
+    const made = valid(call(pick(["add", "sub", "mul", "div", "div"]), first, second));
+    if (!made || depth === 0 || next() < 0.6) return made;
+    // Once more over the result, which has the 38 digits of its size: the next operation is one of two 128-bit operands.
+    return valid(call(pick(["add", "sub", "mul", "div"]), next() < 0.3 ? call("widen", made) : made, next() < 0.5 ? col(decimals) : value((build(made, frame.c) as Ex).rt))) ?? made;
+  };
+  const whole = (): X | undefined => {
+    const from = [...ints, ...floats];
+    if (!from.length) return undefined;
+    const first = col(from);
+    const rt = (build(first, frame.c) as Ex).rt;
+    const same = frame.cols.filter((c) => (rt.kind === "float" ? numericKind(c.rt) : c.rt.text === rt.text));
+    return valid(call(pick(["floordiv", "mod"]), first, same.length && next() < 0.5 ? col(same) : value(rt)));
+  };
+  const compared = (): X | undefined => {
+    if (!decimals.length) return undefined;
+    const first = col(decimals);
+    // Beside a column, or now and then an integer at an end of its type: what the server's own comparison cannot bring to the
+    // decimal's scale (#160).
+    const other: X = next() < 0.3 ? ((type) => ({ x: "lit", value: pick(pool(spec(type).rt).edge), type }))(pick(["Int64", "UInt64", "Int128", "Int256"] as const)) : col([...ints, ...decimals]);
+    return valid(call(pick(["eq", "ne", "lt", "le", "gt", "ge"]), ...(next() < 0.5 ? [first, other] : [other, first]) as [X, X]));
+  };
+  const reduced = (): X | undefined => {
+    if (!decimals.length) return undefined;
+    const first = col(decimals);
+    const weights = [...ints, ...decimals];
+    const made = next() < 0.5 ? call("mean", first) : call("wavg", first, col(weights));
+    const restricted = next() < 0.3 && ints.length ? call("where", made, call("gt", col(ints), { v: 0 })) : made;
+    return valid(made.x === "call" && made.method === "mean" && next() < 0.3 ? call("distinct", restricted) : restricted);
+  };
+  const some = (make: () => X | undefined): [string, X][] => Array.from({ length: 1 + Math.floor(next() * 3) }, make).flatMap((x, i) => (x ? [[`zz${i}`, x] as [string, X]] : []));
+  const roll = next();
+  let step: Step;
+  if (roll < 0.3) {
+    const measures = some(reduced);
+    if (!measures.length) return empty;
+    step = { verb: "agg", keys: next() < 0.4 ? [pick(frame.cols).name] : null, dropNull: false, measures };
+  } else {
+    const exprs = some(() => (roll < 0.65 ? exact(1) : roll < 0.85 ? whole() : compared()));
+    if (!exprs.length) return empty;
+    step = { verb: "selectAs", exprs: [...frame.cols.map((c) => [c.name, { x: "col", name: c.name }] as [string, X]).filter(([name]) => !name.startsWith("zz")), ...exprs] };
+  }
+  const c: Case = { ...data, steps: [step] };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return empty;
+  }
+}
+
 export function generateCase(seed: number, options: Omit<Options, "accept"> = {}, accept?: (candidate: Case) => boolean): Case {
+  return drawn(options, () => caseOf(seed, options, accept));
+}
+function caseOf(seed: number, options: Omit<Options, "accept">, accept?: (candidate: Case) => boolean): Case {
   const data = generateData(seed, `t${seed}`, options);
   const steps = generateSteps(seed, tableOf(data), 1 + (seed % 6), { ...options, ...(accept ? { accept: (steps) => accept({ ...data, steps }) } : {}) });
   if (options.tails === false) return { ...data, steps };

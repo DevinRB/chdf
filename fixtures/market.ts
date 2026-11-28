@@ -521,7 +521,7 @@ export const market: DatabaseFixture = {
         rules: ["S13"],
         asks: "For each trade, its price divided by its quantity.",
         build: () => trades.select((r) => ({ name: r.name, per_unit: r.price.div(r.qty) })).sortBy("name"),
-        waits: { member: "Decimal division (S13)" },
+        waits: null,
         why: "`plain` is a tie, 12.50125, and rounds away from zero to 12.5013; `sub_ms_after` is the same tie below zero and rounds to -12.5013. `late` is 0.05004995…, just below a tie: 0.0500, where rounding at five places and then at four gives 0.0501. `sub_ms_before` divides by zero and is NULL. `other_symbol` is 7.142857…, 7.1429.",
         chose: ["The quotient of a Decimal(18, 4) and an integer is taken to have the decimal's scale, four places. S13 says the declared scale and does not say whose when the divisor is an integer."],
       },
@@ -551,8 +551,8 @@ export const market: DatabaseFixture = {
           trades
             .filter((r) => r.qty.eq(0))
             .select((r) => ({ name: r.name, whole: r.qty.add(7).floordiv(r.qty.widen()), rest: r.qty.add(7).mod(r.qty.widen()) })),
-        waits: { lowering: "mod()" },
-        why: "A zero divisor gives NULL, never an exception (S14). An integer's `floordiv` and `mod` take a divisor of the dividend's own type, so the `Int32` quantity is widened beside the `Int64` it divides (decision 0037, row 4). Both build their nodes, and the case waits for the lowering of both.",
+        waits: null,
+        why: "A zero divisor gives NULL, never an exception (S14). An integer's `floordiv` and `mod` take a divisor of the dividend's own type, so the `Int32` quantity is widened beside the `Int64` it divides (decision 0037, row 4).",
       },
       expected: rows(["name", "whole", "rest"], [["sub_ms_before", null, null]]),
     },

@@ -45,14 +45,10 @@ const DISAGREEING: Readonly<Record<string, readonly string[]>> = {};
  * instance, so the server was not asked and nothing here is checked.
  */
 const NOT_BUILT: readonly string[] = [
-  // S13: exact decimal arithmetic widens its operands first, and that lowering is not built.
-  ...["add", "sub", "mul", "div"].flatMap((op) => [...INTS.map((int) => `${op} ${int} decimal`), ...INTS.map((int) => `${op} decimal ${int}`), `${op} decimal decimal`]),
-  // S13: which decimal is the next wider one is not specified.
-  "widen decimal",
-  // S13: the mean of a decimal stays a decimal, and the server's avg does not.
-  "mean decimal",
-  // S14: NULL on a zero divisor, never an exception. The lowering is not built.
-  ...["floordiv", "mod"].flatMap((op) => [...INTS, "float", "decimal"].map((type) => `${op} ${type}`)),
+  // S14: the whole part of a decimal's quotient, and what it leaves. Of an integer and of a float they are lowered; of a decimal
+  // the places of the result and what happens past its digits are the owner's to rule (decisions/0045, point 7).
+  "floordiv decimal",
+  "mod decimal",
 ];
 
 test("S14, S24 [fixture]: in every cell of the type table, the contracts, the library and the server's DESCRIBE give one type", () => {
@@ -60,7 +56,9 @@ test("S14, S24 [fixture]: in every cell of the type table, the contracts, the li
   // Every cell is accounted for, one way or another. Nothing is skipped.
   assert.deepEqual(
     { cells: found.cells, agree: found.agree, refused: found.refused, disagree: found.disagree, notBuilt: found.notBuilt },
-    { cells: 896, agree: 658, refused: 108, disagree: 0, notBuilt: 130 },
+    // 658 agreed and 130 were not built until decision 0045 lowered the numerics: the arithmetic, the quotient, the mean and the
+    // widening of a decimal, and floordiv and mod of an integer and of a float, 128 cells, agree with the server in every instance.
+    { cells: 896, agree: 786, refused: 108, disagree: 0, notBuilt: 2 },
   );
   assert.equal(found.agree + found.refused + found.disagree + found.notBuilt, found.cells);
   // 9 504 until decision 0037: an integer dividend of floordiv and mod takes a divisor of its own type and no other,
@@ -105,7 +103,7 @@ test("§6.1: the cells where the server contradicts the contracts are the listed
 
 test("§6.1: the cells that are specified and not built are the listed ones, and each refuses by name", () => {
   assert.deepEqual([...found.verdicts].filter(([, verdict]) => verdict === "not built").map(([cell]) => cell).sort(), [...NOT_BUILT].sort());
-  assert.equal(NOT_BUILT.length, 130);
+  assert.equal(NOT_BUILT.length, 2);
 });
 
 test("§6.1: the walk fails when a listed cell starts agreeing, and when an unlisted one disagrees", () => {

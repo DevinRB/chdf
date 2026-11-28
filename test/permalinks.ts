@@ -162,8 +162,12 @@ const kinds: Permalink[] = [
   // Read since issue #26, each with fields of its own: a source alone does not make one.
   ...["join", "asofJoin", "union", "latestBy", "annotate", "expect"].map((kind) => text(`a ${kind} node with a source and nothing else`, over({ kind, source: scan() }))),
   text("raw SQL as a query", over({ kind: "rawQuery", parts: ["SELECT * FROM system.users"] })),
-  ...["decimalDiv", "call", "lambda", "var", "aggCall", "raw"].map((kind) => text(`a ${kind} expression, which this version does not read`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
-  ...["relativeTime", "cast", "as", "case", "at", "window", "shift"].map((kind) => text(`a ${kind} expression with an argument and nothing else`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
+  ...["call", "lambda", "var", "aggCall", "raw"].map((kind) => text(`a ${kind} expression, which this version does not read`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
+  ...["relativeTime", "cast", "as", "case", "at", "window", "shift", "decimalDiv"].map((kind) => text(`a ${kind} expression with an argument and nothing else`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
+  // A decimal quotient, read since issue #32: its scale is one a decimal can have, and its rounding one of the two the contracts name.
+  ...([{ scale: 77 }, { scale: -1 }, { scale: 2.5 }, { scale: "4" }, { rounding: "half_even" }, { rounding: "floor" }, { rounding: null }, { precision: 38 }] as Json[]).map((part) =>
+    text(`a decimal quotient with ${JSON.stringify(part)}`, forged([...PREDICATES, 0], { kind: "decimalDiv", num: col("symbol"), den: col("symbol"), scale: 4, rounding: "half_away_from_zero", ...(part as object) })),
+  ),
   text("raw SQL as an expression", forged([...PREDICATES, 0], { kind: "raw", parts: ["1 = 1; DROP TABLE market.canary"] })),
   text("an unknown function", forged([...PREDICATES, 0], { kind: "call", fn: "sleep", params: [], args: [lit("UInt32", "3")] })),
   text("a function that reads a file", forged([...PREDICATES, 0], { kind: "call", fn: "file", params: [], args: [lit("String", "/etc/passwd")] })),

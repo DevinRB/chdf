@@ -95,6 +95,8 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       i: r.ts.lt(ago([1, "day"])),
       j: lit(1, t.UInt8),
       k: param("k", t.String),
+      // A decimal quotient is a node of its own (S13, decisions/0045).
+      l: r.s.cast(t.Decimal(18, 4)).div(r.n),
     })),
   "windows with everything said": () =>
     probe.assign((r) => ({

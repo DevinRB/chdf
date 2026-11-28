@@ -20,6 +20,8 @@ export type Grain = "row" | "agg";
 
 export const UNARY = ["NOT", "IS_NULL", "NEG", "ABS", "IS_NAN", "NAN_TO_NULL"] as const;
 export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "MOD_OR_NULL", "POW", "EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
+/** How a decimal quotient is rounded at its scale (contracts: `DecimalRounding`). The builders write the first. */
+export const ROUNDINGS = ["half_away_from_zero", "truncate"] as const;
 /** Each kernel: how many arguments it takes, then the options it may carry. `!` marks an option it always carries. */
 export const KERNELS = {
   count: "1", sum: "1 minCount", mean: "1", min: "1", max: "1", nunique: "1 approx", quantile: "1 p! approx",
@@ -126,6 +128,8 @@ export type Node =
   | { readonly kind: "relativeTime"; readonly back: FixedDuration }
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: Node }
   | { readonly kind: "bin"; readonly op: BinOp; readonly lhs: Node; readonly rhs: Node }
+  /** A quotient with a decimal on either side and no float: its scale and its rounding are stated (S13). */
+  | { readonly kind: "decimalDiv"; readonly num: Node; readonly den: Node; readonly scale: number; readonly rounding: (typeof ROUNDINGS)[number] }
   | { readonly kind: "cast"; readonly arg: Node; readonly to: string }
   | { readonly kind: "as"; readonly arg: Node; readonly type: string }
   | { readonly kind: "case"; readonly branches: readonly (readonly [when: Node, then: Node])[]; readonly otherwise: Node | null }
@@ -240,12 +244,36 @@ function numbers(what: string, ...operands: readonly RType[]): boolean {
   return operands.every((rt) => rt.kind !== "any");
 }
 
+/**
+ * How much a number's storage holds, in bits of its largest magnitude: 31, 63, 127 or 255 for a decimal, by its digits, and
+ * an integer's width, less one where it is signed.
+ */
+export const magnitude = (rt: RType): number =>
+  rt.kind === "decimal" ? ((digits) => (digits <= 9 ? 31 : digits <= 18 ? 63 : digits <= 38 ? 127 : 255))(rt.bits ?? 38) : (rt.bits ?? 64) - (rt.signed === false ? 0 : 1);
+
+/** Whether an operand has more than 128 bits: a decimal of more than 38 digits, or an integer of 256 bits. Nothing is above it (S13). */
+const past128 = (...operands: readonly RType[]): boolean => operands.some((rt) => magnitude(rt) > 128);
+
+/** A decimal result: at the widest precision of its size, 38 digits, or 76 where an operand has more than 128 bits (S13). */
+function decimalResult(scale: number, what: string, ...operands: readonly RType[]): RType {
+  const digits = past128(...operands) ? 76 : 38;
+  if (scale > digits) {
+    fail("E-TYPE", `${what} would have ${scale} places, and its ${digits} digits have no room for them (S13).`, { suggestion: digits === 38 ? "Call widen() on an operand: the result then has 76 digits." : "Cast an operand to a decimal of fewer places." });
+  }
+  return t.Decimal(digits, scale).rt;
+}
+
 /** `+`, `-` and `*`. Integers follow the server's promotion (S24); a float beside anything is `Float64`, as a float. */
 export function arithmeticType(op: Arith, a: RType, b: RType): RType {
   if (!numbers("Arithmetic", a, b)) return ANY;
   const isNull = a.nullable || b.nullable;
   if (a.kind === "float" || b.kind === "float") return nullable(FLOAT, isNull);
-  if (a.kind === "decimal" || b.kind === "decimal") notYet("Decimal arithmetic (S13)");
+  // A decimal beside a decimal or an integer, which is a decimal of no places: exact (S13). A sum and a difference have the places
+  // of the operand with more, and a product the places of both.
+  if (a.kind === "decimal" || b.kind === "decimal") {
+    const [x, y] = [a.scale ?? 0, b.scale ?? 0];
+    return nullable(decimalResult(op === "MUL" ? x + y : Math.max(x, y), `${name(a)} ${op === "ADD" ? "plus" : op === "SUB" ? "minus" : "times"} ${name(b)}`, a, b), isNull);
+  }
   const [x, y] = [a.bits ?? 64, b.bits ?? 64];
   if (a.signed !== b.signed && (a.signed === false ? x : y) >= 64) {
     fail("E-TYPE", `${name(a)} beside ${name(b)}: an unsigned operand of 64 bits or more beside a signed one has no result type (S14).`);
@@ -254,11 +282,14 @@ export function arithmeticType(op: Arith, a: RType, b: RType): RType {
   return nullable(int(bits >= 64 ? bits : bits * 2, op === "SUB" || a.signed !== false || b.signed !== false), isNull);
 }
 
-/** `/`: true division, `Float64` (S14). A decimal quotient is a decimal, and waits for S13. */
+/**
+ * `/`: true division, `Float64` (S14). With a decimal on either side and no float it is a decimal (S13), at the scale of the
+ * dividend, or of the divisor where the dividend is an integer, and it can always be NULL: a zero divisor gives NULL.
+ */
 export function quotientType(a: RType, b: RType): RType {
   if (!numbers("Division", a, b)) return ANY;
-  if ((a.kind === "decimal" || b.kind === "decimal") && a.kind !== "float" && b.kind !== "float") notYet("Decimal division (S13)");
-  return nullable(FLOAT, a.nullable || b.nullable);
+  if (a.kind === "float" || b.kind === "float" || (a.kind !== "decimal" && b.kind !== "decimal")) return nullable(FLOAT, a.nullable || b.nullable);
+  return nullable(decimalResult((a.kind === "decimal" ? a : b).scale ?? 0, "The quotient", a, b));
 }
 
 /** `neg`: signed, and the next size up for an unsigned input. */
@@ -272,10 +303,13 @@ export function absoluteType(a: RType): RType {
   return numbers("abs", a) && a.kind === "int" ? nullable(int(a.bits ?? 64, false), a.nullable) : a;
 }
 
-/** `widen`: the next size up with the same sign; `Float64` for a float. Unknown for an unknown input. */
+/**
+ * `widen`: the next size up with the same sign; `Float64` for a float; for a decimal the next size at its widest precision, 18,
+ * 38 or 76 digits, with the same places. Unknown for an unknown input.
+ */
 export function widenedType(a: RType): RType {
   if (!numbers("widen", a)) return ANY;
-  if (a.kind === "decimal") notYet("widen() of a Decimal (S13)");
+  if (a.kind === "decimal") return nullable(t.Decimal(((digits) => (digits <= 9 ? 18 : digits <= 18 ? 38 : 76))(a.bits ?? 38), a.scale ?? 0).rt, a.nullable);
   return nullable(a.kind === "float" ? FLOAT : int(next(a.bits ?? 64), a.signed !== false), a.nullable);
 }
 
@@ -605,10 +639,16 @@ export class Ex {
   sub(other: unknown): Ex { return this.#arith("SUB", other); }
   mul(other: unknown): Ex { return this.#arith("MUL", other); }
 
-  /** True division: `Float64`, whatever the session says about integer division (S14). */
+  /**
+   * True division: `Float64`, whatever the session says about integer division (S14). With a decimal on either side and no float
+   * it is a decimal quotient, rounded half away from zero at its scale, and NULL on a zero divisor (S13): a node of its own, which
+   * states the scale and the rounding.
+   */
   div(other: unknown): Ex {
     const rhs = this.#operand(other);
-    return this.#derive(freeze({ kind: "bin", op: "DIV", lhs: this.node, rhs: rhs.node }), quotientType(this.rt, rhs.rt));
+    const rt = quotientType(this.rt, rhs.rt);
+    if (rt.kind === "decimal") return this.#derive(freeze({ kind: "decimalDiv", num: this.node, den: rhs.node, scale: rt.scale ?? 0, rounding: ROUNDINGS[0] }), rt);
+    return this.#derive(freeze({ kind: "bin", op: "DIV", lhs: this.node, rhs: rhs.node }), rt);
   }
 
   /** `Float64`. A JavaScript number is a `Float64` exponent. */
@@ -775,11 +815,10 @@ export class Ex {
     const change = this.sub(prev);
     return this.rt.kind === "decimal" ? change.cast(t.Float64).div(prev.cast(t.Float64)) : change.div(prev);
   }
-  /** NULL for no rows (S4). */
+  /** NULL for no rows (S4). The mean of a decimal is a decimal, at the widest precision of its size, with the places of its input (S13). */
   mean(): Ex {
-    if (this.rt.kind === "decimal") notYet("mean of a Decimal (S13)");
     if (!isNumeric(this.rt) && this.rt.kind !== "bool") fail("E-TYPE", `mean needs a number, not ${this.rt.text}.`);
-    return this.#reduce("mean", nullable(FLOAT));
+    return this.#reduce("mean", nullable(this.rt.kind === "decimal" ? sumType(this.rt) : FLOAT));
   }
   /** Over the values that are not NaN, and NaN when there is nothing else (S3). A type with no order has neither (contracts: types.json). */
   min(): Ex { return this.#reduce("min", rankedType(this.rt, "min")); }
@@ -799,14 +838,17 @@ export class Ex {
   corr(other: unknown): Ex { return this.#stat("corr", {}, other); }
   /**
    * Σ(x·w) / Σw in `Float64` from the values as `Float64` (S11, §17): the owner's ruling, decision 0041. Exact sums of integers
-   * are written out, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`. A decimal value or weight waits for S13: the server
-   * would take it as a `Float64`, which is not decimal arithmetic.
+   * are written out, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`. Of a decimal it stays a decimal (S13): the exact sum
+   * of the products over the exact sum of the weights, as a decimal quotient with the places of the value. Its weight is a
+   * decimal or an integer; a float beside a decimal is one side to cast, as in a comparison (S27).
    */
   wavg(weight: unknown): Ex {
-    if (this.rt.kind === "decimal") notYet("wavg of a Decimal (S13)");
     const by = row(weight, "The second argument of wavg");
-    if (by.rt.kind === "decimal") notYet("wavg by a Decimal weight (S13)");
-    return this.#stat("wavg", {}, by);
+    if (this.rt.kind !== "decimal" || !numbers("wavg", this.rt, by.rt)) return this.#stat("wavg", {}, by);
+    if (by.rt.kind === "float") fail("E-TYPE", `wavg of ${name(this.rt)} by ${name(by.rt)}: a decimal is weighted by a decimal or an integer (S13).`, { suggestion: castOneSide(this.rt, by.rt)! });
+    // The products are exact, so their places have to fit the digits there are.
+    arithmeticType("MUL", this.rt, by.rt);
+    return this.#reduce("wavg", nullable(decimalResult(this.rt.scale ?? 0, "wavg", this.rt, by.rt)), {}, by.node);
   }
   ewm(options: { halflife?: unknown; orderBy?: unknown }): Ex {
     const half = options?.halflife as { rows?: unknown } | undefined;
@@ -827,6 +869,8 @@ export class Ex {
     if (this.node.kind !== "agg") return fail("E-COMBO", "distinct applies to a single reduction.");
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
     if (this.node.args.length === 0) return fail("E-COMBO", "count() has no argument, so it has no distinct values.", { suggestion: "Count the distinct values of a column: r.x.count().distinct(), which is r.x.nunique()." });
+    // Over distinct pairs the exact sums have no lowering yet: the server's sums take distinct values, not distinct pairs.
+    if (this.node.kernel === "wavg" && this.rt.kind === "decimal") notYet("wavg of a Decimal under distinct (S13)");
     return this.#derive(freeze({ ...this.node, distinct: true }), this.rt);
   }
 

@@ -1066,6 +1066,229 @@ test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the que
   }
 });
 
+// ---- issue #32: numerics (decisions/0045, experiment E20) ------------------------------------------------------------
+
+/**
+ * The settings a decimal's or a whole division's lowering must not depend on (L9): the server's check of decimal overflow off, which
+ * is what lets its own arithmetic wrap; the branch of an `if` that is not taken computed all the same; every expression compiled
+ * at first sight; and the old analyzer, where a server has it.
+ */
+const NUMERIC: readonly Record<string, string | number>[] = [{}, { decimal_check_overflow: 0 }, { short_circuit_function_evaluation: "disable" }, { min_count_to_compile_expression: 0 }, { enable_analyzer: 0 }];
+const typesOf = (frame: { sql(): { sql: string } }): Record<string, string> => db.typed(frame.sql().sql, wireParams(frame.sql() as never)).types;
+
+test("S13 [fixture]: the sum, the difference and the product of decimals, and of a decimal beside an integer, are exact, or the query fails with the server's overflow error, whatever the session says", () => {
+  db.exec("CREATE TABLE market.exact32 (k UInt8, d9 Decimal(9, 2), d18 Decimal(18, 4), d38 Decimal(38, 10), n18 Nullable(Decimal(18, 4)), i32 Int32, u64 UInt64, i128 Int128) ENGINE = Memory");
+  db.exec(`INSERT INTO market.exact32 VALUES
+    (1, '1.50', '100.01', '2.5', NULL, -8, 3, 7),
+    (2, '-12.25', '0.0001', '9999999999999999999999999999.9999999999', '1.5', 2, 18446744073709551615, 170141183460469231731687303715884105727),
+    (3, '0', '0', '7014118346046923173168730371.5884105728', NULL, 0, 0, 0),
+    (4, '0', '0', '7014118346046923173168730371.5884105729', NULL, 0, 0, 0)`);
+  const exact = tableRef("market", "exact32", { k: t.UInt8, d9: t.Decimal(9, 2), d18: t.Decimal(18, 4), d38: t.Decimal(38, 10), n18: t.Nullable(t.Decimal(18, 4)), i32: t.Int32, u64: t.UInt64, i128: t.Int128 });
+  const MOST = lit("9999999999999999999999999999.9999999999", t.Decimal(38, 10));
+  // The controls: what the server's own operators do with such operands. A product of two decimals of 38 digits wraps, a sum of
+  // two of different places wraps where one is rescaled, both with no error, and an integer beside a decimal is taken at the
+  // decimal's width, whatever its own.
+  assert.deepEqual(
+    db.query("SELECT toString(toDecimal128('99999999999999999999999999999999999999', 0) * toDecimal128('99', 0)) AS wrapped, toString(toDecimal128('9999999999999999999999999999', 10) + toDecimal128('0.5', 38)) AS rescaled, toTypeName(toDecimal32('1.5', 2) + toInt256(1)) AS beside"),
+    [{ wrapped: "31811359292784559562136384478721867677", rescaled: "-0.31075470245259662574659006577307025408", beside: "Decimal(9, 2)" }],
+  );
+  // Operands of at most 64 bits: a decimal beside a decimal, an integer either side, a NULL, and a value, which takes the type beside it (S23).
+  const narrow = (k: number) => exact.filter((r) => r.k.eq(k)).select((r) => ({ sum: r.d9.add(r.d18), difference: r.d18.sub(r.d9), product: r.d9.mul(r.d18), by: r.d18.mul(r.i32), of: r.i32.mul(r.d9), beside: r.d9.add(r.u64), missing: r.d18.add(r.n18), doubled: r.d9.mul(2), more: r.d9.sub("0.75") }));
+  // With an operand of 38 digits or 128 bits: in 76 digits, and back.
+  const wide = (k: number) => exact.filter((r) => r.k.eq(k)).select((r) => ({ difference: r.d18.sub(r.d38), square: r.d38.mul(r.d38), beside: r.d38.add(r.i128), top: r.d38.add(MOST) }));
+  for (const settings of NUMERIC) {
+    assert.deepEqual(db.run(narrow(1), settings), [{ sum: "101.51", difference: "98.51", product: "150.015", by: "-800.08", of: "-12", beside: "4.5", missing: null, doubled: "3", more: "0.75" }]);
+    assert.deepEqual(db.run(narrow(2), settings), [{ sum: "-12.2499", difference: "12.2501", product: "-0.001225", by: "0.0002", of: "-24.5", beside: "18446744073709551602.75", missing: "1.5001", doubled: "-24.5", more: "-13" }]);
+    assert.deepEqual(db.run(wide(1), settings), [{ difference: "97.51", square: "6.25", beside: "9.5", top: "10000000000000000000000000002.4999999999" }]);
+    // The largest Decimal(38, 10): squared, beside the largest Int128 and doubled it leaves the 128 bits of the result, and the query fails (error 407).
+    const one = (k: number, column: "difference" | "square" | "beside" | "top") => db.run(wide(k).select(column), settings);
+    assert.deepEqual(one(2, "difference"), [{ difference: "-9999999999999999999999999999.9998999999" }]);
+    for (const column of ["square", "beside", "top"] as const) assert.throws(() => one(2, column), /Code: 407\b/, column);
+    // What a Decimal(38, S) holds is its 128 bits: as far as 2^127 - 1 units the sum is exact, and one unit past it fails.
+    assert.deepEqual(one(3, "top"), [{ top: "17014118346046923173168730371.5884105727" }]);
+    assert.throws(() => one(4, "top"), /Code: 407\b/);
+  }
+  // The types: 38 digits, with the places of the operand with more for a sum, and of both for a product (S13).
+  assert.deepEqual(typesOf(narrow(1)), { sum: "Decimal(38, 4)", difference: "Decimal(38, 4)", product: "Decimal(38, 6)", by: "Decimal(38, 4)", of: "Decimal(38, 2)", beside: "Decimal(38, 2)", missing: "Nullable(Decimal(38, 4))", doubled: "Decimal(38, 4)", more: "Decimal(38, 2)" });
+  assert.deepEqual(typesOf(wide(1)), { difference: "Decimal(38, 10)", square: "Decimal(38, 20)", beside: "Decimal(38, 10)", top: "Decimal(38, 10)" });
+  // widen() is the next size at its widest precision, with the same places: and a product of three Decimal(38, 10) then has room.
+  const widened = exact.filter((r) => r.k.eq(1)).select((r) => ({ a: r.d9.widen(), b: r.d18.widen(), c: r.d38.widen(), cube: r.d38.widen().mul(r.d38).mul(r.d38).mul(r.d38) }));
+  assert.deepEqual(db.run(widened), [{ a: "1.5", b: "100.01", c: "2.5", cube: "39.0625" }]);
+  assert.deepEqual(typesOf(widened), { a: "Decimal(18, 2)", b: "Decimal(38, 4)", c: "Decimal(76, 10)", cube: "Decimal(76, 40)" });
+});
+
+test("S13 [fixture]: a decimal quotient is rounded half away from zero at its scale, or truncated where a plan says so, and is NULL on a zero divisor, whatever the session says", () => {
+  db.exec("CREATE TABLE market.quotients32 (k UInt8, p Decimal(18, 4), q Int32, nq Nullable(Int32), r Decimal(38, 10), s Decimal(38, 38), u UInt64) ENGINE = Memory");
+  db.exec(`INSERT INTO market.quotients32 VALUES
+    (1, '100.01', 8, 8, '1', '0.5', 18446744073709551615),
+    (2, '-100.01', 8, NULL, '1', '0.5', 1),
+    (3, '50.05', 1001, 1001, '1', '0.5', 1),
+    (4, '100.0499', 1999, 1999, '1', '0.5', 1),
+    (5, '7', 0, 0, '1', '0.5', 1),
+    (6, '7', -3, -3, '1', '0.5', 1),
+    (7, '0.0001', 2, 2, '1701411834604692317316873.0371588410', '0.00000000000000000000000000000000000003', 1),
+    (8, '-0.0001', 2, 2, '1', '0', 1),
+    (9, '100.01', 8, 8, '1', '0.00000000000000000000000000000000000003', 1),
+    (10, '0.0001', 2, 2, '1701411834604692317316873.0371588411', '0.5', 1)`);
+  const columns = { k: t.UInt8, p: t.Decimal(18, 4), q: t.Int32, nq: t.Nullable(t.Int32), r: t.Decimal(38, 10), s: t.Decimal(38, 38), u: t.UInt64 };
+  const quotients = tableRef("market", "quotients32", columns);
+  // The controls. The server's own quotient truncates, fails on a zero divisor, refuses a dividend of fewer places than its divisor
+  // and gives an integer over a decimal no places at all; `divideDecimal` fails on a NULL divisor too, on the engines where a NULL
+  // is still a zero underneath. So the lowering rounds on a guard digit, over a divisor that is NULL where it was zero.
+  assert.deepEqual(db.query("SELECT toString(toDecimal64('100.01', 4) / toInt32(8)) AS truncated, toString(toInt32(8) / toDecimal64('100.01', 4)) AS whole"), [{ truncated: "12.5012", whole: "0.0799" }]);
+  assert.throws(() => db.query("SELECT toDecimal64('7', 4) / materialize(toInt32(0))"), /Code: 153\b/);
+  assert.throws(() => db.query("SELECT toDecimal64('1', 4) / toDecimal64('3', 8)"), /Code: 69\b/);
+  // p / q is in 128 bits, r / p in 256, and p / s by divideDecimal: what the types say the dividend with its places added can hold.
+  const made = quotients.select((r) => ({ k: r.k, per: r.p.div(r.q), missing: r.p.div(r.nq), inverse: r.q.div(r.p), fine: r.r.div(r.p), small: r.p.div(r.s), half: r.p.div(2), unsigned: r.u.div(r.p) })).sortBy("k");
+  const due = [
+    { k: "1", per: "12.5013", missing: "12.5013", inverse: "0.08", fine: "0.0099990001", small: "200.02", half: "50.005", unsigned: "184448995837511764.9735" },
+    { k: "2", per: "-12.5013", missing: null, inverse: "-0.08", fine: "-0.0099990001", small: "-200.02", half: "-50.005", unsigned: "-0.01" },
+    { k: "3", per: "0.05", missing: "0.05", inverse: "20", fine: "0.01998002", small: "100.1", half: "25.025", unsigned: "0.02" },
+    // 0.050049974…, just below a tie: rounded at five places first it would be 0.05005, and then 0.0501.
+    { k: "4", per: "0.05", missing: "0.05", inverse: "19.98", fine: "0.0099950125", small: "200.0998", half: "50.025", unsigned: "0.01" },
+    { k: "5", per: null, missing: null, inverse: "0", fine: "0.1428571429", small: "14", half: "3.5", unsigned: "0.1429" },
+    { k: "6", per: "-2.3333", missing: "-2.3333", inverse: "-0.4286", fine: "0.1428571429", small: "14", half: "3.5", unsigned: "0.1429" },
+    // Ties: 0.00005 is 0.0001, and -0.00005 is -0.0001. And the largest quotients a Decimal(38, S) holds: 2^127 - 5728 units at ten
+    // places, and 38 threes at four.
+    { k: "7", per: "0.0001", missing: "0.0001", inverse: "20000", fine: "17014118346046923173168730371.58841", small: "3333333333333333333333333333333333.3333", half: "0.0001", unsigned: "10000" },
+    { k: "8", per: "-0.0001", missing: "-0.0001", inverse: "-20000", fine: "-10000", small: null, half: "-0.0001", unsigned: "-10000" },
+  ];
+  for (const settings of NUMERIC) {
+    assert.deepEqual(db.run(made.filter((r) => r.k.le(8)), settings), due, JSON.stringify(settings));
+    // A quotient past the 128 bits of its type fails the query (error 407), by each of the ways one comes to be past them: 100.01 over
+    // 3e-38, by divideDecimal, and 2^127 + 4272 units at ten places, in 256 bits. The columns beside it are not touched.
+    assert.deepEqual(db.run(made.filter((r) => r.k.eq(9)).select("per", "missing", "inverse", "fine", "half", "unsigned"), settings), [{ per: "12.5013", missing: "12.5013", inverse: "0.08", fine: "0.0099990001", half: "50.005", unsigned: "0.01" }]);
+    assert.deepEqual(db.run(made.filter((r) => r.k.eq(10)).select("per", "missing", "inverse", "small", "half", "unsigned"), settings), [{ per: "0.0001", missing: "0.0001", inverse: "20000", small: "0.0002", half: "0.0001", unsigned: "10000" }]);
+    for (const [k, column] of [[9, "small"], [10, "fine"]] as const) assert.throws(() => db.run(made.filter((r) => r.k.eq(k)).select(column), settings), /Code: 407\b/, column);
+  }
+  assert.deepEqual(typesOf(made.filter((r) => r.k.le(8))), { k: "UInt8", per: "Nullable(Decimal(38, 4))", missing: "Nullable(Decimal(38, 4))", inverse: "Nullable(Decimal(38, 4))", fine: "Nullable(Decimal(38, 10))", small: "Nullable(Decimal(38, 4))", half: "Nullable(Decimal(38, 4))", unsigned: "Nullable(Decimal(38, 4))" });
+  // Truncation has no builder: a plan that arrived as data states it (contracts: `DecimalRounding`), by each of the three ways.
+  const model = catalog(snapshotOf([table("market", "quotients32", Object.entries(columns).map(([name, type]) => [name, type.text] as [string, string]))]));
+  const written = JSON.stringify(made.filter((r) => r.k.le(8)).select("k", "per", "fine", "small").toIR());
+  assert.equal(written.split('"rounding":"half_away_from_zero"').length - 1, 7, "each of the seven quotients says how it is rounded");
+  const truncated = model.frame(loadPlan(written.replaceAll('"rounding":"half_away_from_zero"', '"rounding":"truncate"'), { mode: "safe" }));
+  for (const settings of NUMERIC) {
+    assert.deepEqual(db.run(truncated as never, settings), [
+      { k: "1", per: "12.5012", fine: "0.009999", small: "200.02" }, { k: "2", per: "-12.5012", fine: "-0.009999", small: "-200.02" }, { k: "3", per: "0.05", fine: "0.0199800199", small: "100.1" },
+      { k: "4", per: "0.05", fine: "0.0099950124", small: "200.0998" }, { k: "5", per: null, fine: "0.1428571428", small: "14" }, { k: "6", per: "-2.3333", fine: "0.1428571428", small: "14" },
+      { k: "7", per: "0", fine: "17014118346046923173168730371.58841", small: "3333333333333333333333333333333333.3333" }, { k: "8", per: "0", fine: "-10000", small: null },
+    ], JSON.stringify(settings));
+  }
+});
+
+test("S13 [fixture]: the mean and the wavg of a decimal stay decimal: the exact sum over the count, and the exact sum of the products over the exact sum of the weights, each as a decimal quotient, whatever the session says", () => {
+  db.exec("CREATE TABLE market.means32 (g UInt8, p Decimal(18, 4), w Nullable(Int32), d Decimal(38, 10), dw Decimal(18, 4)) ENGINE = Memory");
+  db.exec(`INSERT INTO market.means32 VALUES
+    (1, '100.01', 1, '9999999999999999999999999999.9999999999', '0.5'), (1, '100.02', 2, '9999999999999999999999999999.9999999999', '1.5'), (1, '100.04', NULL, '9999999999999999999999999999.9999999999', '2'),
+    (2, '0.0001', 1, '1', '1'), (2, '0.0002', 1, '2', '1'),
+    (3, '-0.0001', 1, '-1', '1'), (3, '-0.0002', 1, '-2', '1'),
+    (4, '5', 2, '5', '1'), (4, '7', -2, '7', '3'),
+    (5, '1', NULL, '0.0000000001', '0'),
+    (6, '2', 3, '2', '1'), (6, '2', 3, '2', '1'), (6, '4', 5, '4', '1')`);
+  const means = tableRef("market", "means32", { g: t.UInt8, p: t.Decimal(18, 4), w: t.Nullable(t.Int32), d: t.Decimal(38, 10), dw: t.Decimal(18, 4) });
+  // The controls: the server's avg of a decimal is a Float64, and it has no avgWeighted of one, by an integer or by a decimal.
+  assert.deepEqual(db.query("SELECT toTypeName(avg(p)) AS mean FROM market.means32"), [{ mean: "Float64" }]);
+  for (const weight of ["toInt32(1)", "dw"]) assert.throws(() => db.query(`SELECT avgWeighted(p, ${weight}) FROM market.means32`), /Code: 43\b/, weight);
+  const frame = means.groupBy("g").agg((r) => ({ mean: r.p.mean(), wavg: r.p.wavg(r.w), by: r.p.wavg(r.dw), wide: r.d.mean(), where: r.p.mean().where(r.w.gt(1)), distinct: r.p.mean().distinct(), float: r.w.wavg(r.p) })).sortBy("g");
+  const due = [
+    // 300.07 / 3 is 100.02333…; weighted by 1 and 2 where the weight is present, 300.05 / 3 is 100.01666…; by 0.5, 1.5 and 2, 400.115 / 4
+    // is 100.02875, a tie. Three of the largest Decimal(38, 10) have a mean, the value, though their sum is past 128 bits.
+    { g: "1", mean: "100.0233", wavg: "100.0167", by: "100.0288", wide: "9999999999999999999999999999.9999999999", where: "100.02", distinct: "100.0233", float: "1.5000249962505625" },
+    // 0.00015 is a tie, and -0.00015 too: half away from zero.
+    { g: "2", mean: "0.0002", wavg: "0.0002", by: "0.0002", wide: "1.5", where: null, distinct: "0.0002", float: "1" },
+    { g: "3", mean: "-0.0002", wavg: "-0.0002", by: "-0.0002", wide: "-1.5", where: null, distinct: "-0.0002", float: "1" },
+    // Weights 2 and -2 sum to zero: no divisor, NULL. By 1 and 3 it is 26 / 4.
+    { g: "4", mean: "6", wavg: null, by: "6.5", wide: "6", where: "5", distinct: "6", float: "-0.3333333333333333" },
+    // No weight is present: NULL. A weight of zero alone: NULL.
+    { g: "5", mean: "1", wavg: null, by: null, wide: "0.0000000001", where: null, distinct: "1", float: null },
+    // 2, 2 and 4: 8 / 3 is 2.6667, and over the distinct values 6 / 2. Weighted by 3, 3 and 5: 32 / 11 is 2.9091. An integer by a
+    // decimal weight is a Float64 (S11): 3, 3 and 5 by 2, 2 and 4 is 32 / 8.
+    { g: "6", mean: "2.6667", wavg: "2.9091", by: "2.6667", wide: "2.6666666667", where: "2.6667", distinct: "3", float: "4" },
+  ];
+  for (const settings of [...NUMERIC, { aggregate_functions_null_for_empty: 1 }, { min_count_to_compile_expression: 0, min_count_to_compile_aggregate_expression: 0 }] as Record<string, string | number>[]) {
+    assert.deepEqual(db.run(frame, settings), due, JSON.stringify(settings));
+    // Over no row every one of them is NULL (S4), with no key and with one.
+    assert.deepEqual(db.run(means.filter((r) => r.g.eq(9)).agg((r) => ({ mean: r.p.mean(), wavg: r.p.wavg(r.w), wide: r.d.mean() })), settings), [{ mean: null, wavg: null, wide: null }]);
+    assert.deepEqual(db.run(means.filter((r) => r.g.eq(9)).groupBy("g").agg((r) => ({ mean: r.p.mean() })), settings), []);
+  }
+  assert.deepEqual(typesOf(frame), { g: "UInt8", mean: "Nullable(Decimal(38, 4))", wavg: "Nullable(Decimal(38, 4))", by: "Nullable(Decimal(38, 4))", wide: "Nullable(Decimal(38, 10))", where: "Nullable(Decimal(38, 4))", distinct: "Nullable(Decimal(38, 4))", float: "Nullable(Float64)" });
+});
+
+test("S14 [fixture]: floordiv rounds toward minus infinity and mod has the divisor's sign; both are NULL on a zero divisor and for the least value of a signed type by -1, whatever the session says", () => {
+  db.exec("CREATE TABLE market.whole32 (k UInt8, a Int32, b Int32, u UInt8, v UInt8, x Float64, y Float64, f Float32, i Int8, j Int8, n Nullable(Int64), m Int64, w Int256, z Int256) ENGINE = Memory");
+  db.exec(`INSERT INTO market.whole32 VALUES
+    (1, 7, 2, 7, 2, 7.5, 2, 7.5, 7, 2, 7, 2, 7, 2),
+    (2, -7, 2, 7, 0, -7.5, 2, -7.5, -128, -1, NULL, 2, -7, 2),
+    (3, 7, -2, 255, 2, 7.5, -2, 7.5, -128, 1, 7, -2, 7, -2),
+    (4, -7, -2, 0, 5, -7.5, -2, -7.5, 127, -1, -7, -2, -7, -2),
+    (5, 7, 0, 9, 3, 7.5, 0, 7.5, 0, 0, 7, 0, 7, 0),
+    (6, -2147483648, -1, 6, 3, inf, 2, 0.5, -6, 3, -9223372036854775808, -1, -57896044618658097711785492504343953926634992332820282019728792003956564819968, -1),
+    (7, -2147483648, 2, 1, 255, 6, 3, 1e10, 6, -3, -9223372036854775808, 2, -57896044618658097711785492504343953926634992332820282019728792003956564819968, 3)`);
+  const whole = tableRef("market", "whole32", { k: t.UInt8, a: t.Int32, b: t.Int32, u: t.UInt8, v: t.UInt8, x: t.Float64, y: t.Float64, f: t.Float32, i: t.Int8, j: t.Int8, n: t.Nullable(t.Int64), m: t.Int64, w: t.Int256, z: t.Int256 });
+  // The controls: the server's quotient rounds toward zero and its remainder has the dividend's sign, and both fail on a zero divisor.
+  assert.deepEqual(db.query("SELECT intDiv(toInt32(-7), toInt32(2)) AS q, modulo(toInt32(-7), toInt32(2)) AS r"), [{ q: "-3", r: "-1" }]);
+  assert.throws(() => db.query("SELECT intDiv(toInt32(7), materialize(toInt32(0)))"), /Code: 153\b/);
+  const frame = whole.select((r) => ({ k: r.k, q: r.a.floordiv(r.b), r: r.a.mod(r.b), uq: r.u.floordiv(r.v), ur: r.u.mod(r.v), xq: r.x.floordiv(r.y), xr: r.x.mod(r.y), fq: r.f.floordiv(r.b), fr: r.f.mod(3), iq: r.i.floordiv(r.j), ir: r.i.mod(r.j), nq: r.n.floordiv(r.m), nr: r.n.mod(r.m), wq: r.w.floordiv(r.z), wr: r.w.mod(r.z), three: r.a.floordiv(3) })).sortBy("k");
+  const due = [
+    { k: "1", q: "3", r: "1", uq: "3", ur: "1", xq: "3", xr: "1.5", fq: "3", fr: "1.5", iq: "3", ir: "1", nq: "3", nr: "1", wq: "3", wr: "1", three: "2" },
+    // -7 over 2 is -3.5: its floor is -4, and what that leaves is 1, of the divisor's sign. 7 over the UInt8 0 is NULL.
+    { k: "2", q: "-4", r: "1", uq: null, ur: null, xq: "-4", xr: "0.5", fq: "-4", fr: "1.5", iq: null, ir: null, nq: null, nr: null, wq: "-4", wr: "1", three: "-3" },
+    { k: "3", q: "-4", r: "-1", uq: "127", ur: "1", xq: "-4", xr: "-0.5", fq: "-4", fr: "1.5", iq: "-128", ir: "0", nq: "-4", nr: "-1", wq: "-4", wr: "-1", three: "2" },
+    { k: "4", q: "3", r: "-1", uq: "0", ur: "0", xq: "3", xr: "-1.5", fq: "3", fr: "1.5", iq: "-127", ir: "0", nq: "3", nr: "-1", wq: "3", wr: "-1", three: "-3" },
+    // A zero divisor: NULL, of an integer and of a float alike.
+    { k: "5", q: null, r: null, uq: "3", ur: "0", xq: null, xr: null, fq: null, fr: "1.5", iq: null, ir: null, nq: null, nr: null, wq: null, wr: null, three: "2" },
+    // The least value by -1, whose quotient leaves the type: NULL, at 32, 64 and 256 bits. An infinity over 2 is an infinity, and what it leaves is NaN.
+    { k: "6", q: null, r: null, uq: "2", ur: "0", xq: "inf", xr: "nan", fq: "-1", fr: "0.5", iq: "-2", ir: "0", nq: null, nr: null, wq: null, wr: null, three: "-715827883" },
+    { k: "7", q: "-1073741824", r: "0", uq: "0", ur: "1", xq: "2", xr: "0", fq: "5000000000", fr: "1", iq: "-2", ir: "0", nq: "-4611686018427387904", nr: "0", wq: "-19298681539552699237261830834781317975544997444273427339909597334652188273323", wr: "1", three: "-715827883" },
+  ];
+  for (const settings of NUMERIC) assert.deepEqual(db.run(frame, settings), due, JSON.stringify(settings));
+  // Each has the dividend's type, and can be NULL.
+  assert.deepEqual(typesOf(frame), { k: "UInt8", q: "Nullable(Int32)", r: "Nullable(Int32)", uq: "Nullable(UInt8)", ur: "Nullable(UInt8)", xq: "Nullable(Float64)", xr: "Nullable(Float64)", fq: "Nullable(Float32)", fr: "Nullable(Float32)", iq: "Nullable(Int8)", ir: "Nullable(Int8)", nq: "Nullable(Int64)", nr: "Nullable(Int64)", wq: "Nullable(Int256)", wr: "Nullable(Int256)", three: "Nullable(Int32)" });
+});
+
+test("S27 [fixture]: a decimal beside an integer, and beside a decimal of other places, compares exactly on every server, whatever the session says (#160)", () => {
+  db.exec("CREATE TABLE market.beside32 (k UInt8, d9 Decimal(9, 2), d18 Decimal(18, 4), d38 Decimal(38, 10), d76 Decimal(76, 20), i32 Int32, i64 Int64, u64 UInt64, i128 Int128, i256 Int256, s38 Decimal(38, 38), n9 Nullable(Decimal(9, 2))) ENGINE = Memory");
+  db.exec(`INSERT INTO market.beside32 VALUES
+    (1, '1.5', '1.5', '1.5', '1.5', 2147483646, -9223372036854775808, 18446744073709551615, 170141183460469231731687303715884105727, 57896044618658097711785492504343953926634992332820282019728792003956564819967, '0.5', '1.5'),
+    (2, '3', '3', '3', '3', 3, 3, 3, 3, 3, '0.99999999999999999999999999999999999999', NULL),
+    (3, '-2.5', '-2.5', '-2.5', '-2.5', -3, -3, 0, -2, -3, '-0.5', '-2.5'),
+    (4, '0.5', '0.5', '9999999999999999999999999999', '0.5', 0, 1, 1, 0, 1, '0.5', '0.5')`);
+  const beside = tableRef("market", "beside32", { k: t.UInt8, d9: t.Decimal(9, 2), d18: t.Decimal(18, 4), d38: t.Decimal(38, 10), d76: t.Decimal(76, 20), i32: t.Int32, i64: t.Int64, u64: t.UInt64, i128: t.Int128, i256: t.Int256, s38: t.Decimal(38, 38), n9: t.Nullable(t.Decimal(9, 2)) });
+  // The controls: the server scales the integer to the decimal, and refuses where that leaves the decimal's width; two decimals
+  // of different places it rescales in the wider of their widths, and with its overflow check off answers wrongly.
+  assert.throws(() => db.query("SELECT toDecimal32('1.5', 2) < materialize(toInt64('-9223372036854775808'))"), /Code: 407\b/);
+  assert.deepEqual(db.query("SELECT toDecimal128('9999999999999999999999999999', 10) < toDecimal128('0.5', 38) AS less SETTINGS decimal_check_overflow = 0"), [{ less: "1" }]);
+  const DECIMALS = ["d9", "d18", "d38", "d76"] as const;
+  const INTS = ["i32", "i64", "u64", "i128", "i256"] as const;
+  const OPS = ["eq", "ne", "lt", "le", "gt", "ge"] as const;
+  const TURNED = { eq: "eq", ne: "ne", lt: "gt", le: "ge", gt: "lt", ge: "le" } as const;
+  type Cells = Record<string, { [op: string]: (other: unknown) => unknown }>;
+  // Every decimal beside every integer, under each operator, the decimal first and the integer first: one answer for each of the
+  // five integers, written as a digit. Each decimal column holds the same value, so the four give one answer.
+  const frame = (first: "decimal" | "integer") => beside.select((r) => ({ k: r.k, ...Object.fromEntries(DECIMALS.flatMap((d) => OPS.flatMap((op) => INTS.map((i) => [`${d} ${op} ${i}`, first === "decimal" ? (r as unknown as Cells)[d]![op]!((r as unknown as Cells)[i]) : (r as unknown as Cells)[i]![TURNED[op]]!((r as unknown as Cells)[d])])))) })).sortBy("k");
+  // 1.5 beside 2147483646, the least Int64 and the largest UInt64, Int128 and Int256; 3 beside 3; -2.5 beside -3, -3, 0, -2 and -3.
+  const due: Record<string, Record<(typeof OPS)[number], string>> = {
+    "1": { eq: "00000", ne: "11111", lt: "10111", le: "10111", gt: "01000", ge: "01000" },
+    "2": { eq: "11111", ne: "00000", lt: "00000", le: "11111", gt: "00000", ge: "11111" },
+    "3": { eq: "00000", ne: "11111", lt: "00110", le: "00110", gt: "11001", ge: "11001" },
+  };
+  for (const settings of NUMERIC) {
+    for (const first of ["decimal", "integer"] as const) {
+      const rows = db.run(frame(first).filter((r) => r.k.le(3)), settings);
+      for (const row of rows) for (const d of DECIMALS) for (const op of OPS) assert.equal(INTS.map((i) => row[`${d} ${op} ${i}`]).join(""), due[row["k"]!]![op], `${JSON.stringify(settings)}: row ${row["k"]}, ${d} ${op}, the ${first} first`);
+    }
+    // Two decimals of different places: 0.5 and 1.5 at two, four and ten places beside 0.5 at 38, and 10^28 - 1 beside it, which 26.8
+    // answers wrongly as it stands. A NULL on one side is NULL.
+    const places = beside.select((r) => ({ k: r.k, a: r.d9.gt(r.s38), b: r.d18.le(r.s38), c: r.d38.lt(r.s38), d: r.s38.lt(r.d38), e: r.d9.eq(r.d18), f: r.d18.ne(r.d38), g: r.n9.ge(r.s38), h: r.n9.lt(r.i64), same: r.d9.eq(r.n9) })).sortBy("k");
+    assert.deepEqual(db.run(places, settings), [
+      { k: "1", a: "1", b: "0", c: "0", d: "1", e: "1", f: "0", g: "1", h: "0", same: "1" },
+      { k: "2", a: "1", b: "0", c: "0", d: "1", e: "1", f: "0", g: null, h: null, same: null },
+      { k: "3", a: "0", b: "1", c: "1", d: "0", e: "1", f: "0", g: "0", h: "0", same: "1" },
+      { k: "4", a: "0", b: "1", c: "0", d: "1", e: "1", f: "1", g: "1", h: "1", same: "1" },
+    ], JSON.stringify(settings));
+  }
+});
+
 test("§4.4: value lists are ordinary plans", () => {
   assert.deepEqual(db.run(trades.valueCounts("symbol")), [{ value: "QQQ", count: "2" }, { value: "SPY", count: "2" }]);
   assert.deepEqual(db.run(trades.valueCounts("side")), [{ value: "BUY", count: "3" }, { value: "SELL", count: "1" }]);

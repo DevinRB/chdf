@@ -210,7 +210,7 @@ test("the loader reads what the builders write and nothing else: every kind, eve
 
 test("what the loader does not read has no builder: the contracts name it, and it refuses by name", () => {
   const read = new Set(Object.keys(Object.assign({}, TABLES[0], TABLES[1])));
-  for (const kind of ["view", "inline", "rawQuery", "decimalDiv", "call", "aggCall", "raw"]) {
+  for (const kind of ["view", "inline", "rawQuery", "call", "aggCall", "raw"]) {
     assert.equal(read.has(kind), false, kind);
     assert.throws(() => loadPlan({ irVersion: "0.5.0", root: { kind } }, { mode: "trusted" }), /E-IR/);
   }
@@ -1073,8 +1073,13 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "cov: with nothing": ["E-TYPE", () => (r.x as unknown as { cov(): unknown }).cov()],
     "cov: with a reduction": ["E-COMBO", () => r.x.cov(r.n.sum() as never)],
     "cov: of a reduction": ["E-COMBO", () => (r.x.sum() as unknown as { cov(other: unknown): unknown }).cov(r.n)],
-    "wavg: of a decimal, whose type waits for S13": ["E-CAPABILITY", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).c.p.wavg(probe.c.n)],
-    "wavg: by a decimal weight, which waits for S13 too": ["E-CAPABILITY", () => probe.c.n.wavg(tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).c.p as never)],
+    // Issue #32 (decisions/0045): a decimal's wavg stays a decimal, beside a decimal or an integer weight.
+    "wavg: of a decimal by a float, one side to cast (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).c.p.wavg(r.x)],
+    "wavg: of a decimal under distinct, which has no lowering": ["E-CAPABILITY", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).agg((d) => ({ v: d.p.wavg(d.w).distinct() }))],
+    "wavg: of a decimal by one whose places, with its own, are past 38 digits (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(38, 20), w: t.Decimal(38, 20) }).agg((d) => ({ v: d.p.wavg(d.w) }))],
+    "mul: two decimals whose places together are past 38 digits (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(38, 20) }).select((d) => ({ v: d.p.mul(d.p) }))],
+    "mul: past 76 digits, where widen() has nothing more to give (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(76, 40) }).select((d) => ({ v: d.p.mul(d.p) }))],
+    "add: a fraction as a JavaScript number beside a decimal (S23)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4) }).select((d) => ({ v: d.p.add(1.5) }))],
     "ewm: no halflife": ["E-TYPE", () => r.x.ewm({} as never)],
     "ewm: a halflife in months": ["E-TYPE", () => r.x.ewm({ halflife: "1mo" as never })],
     "ewm: a halflife of no rows": ["E-TYPE", () => r.x.ewm({ halflife: { rows: 0 } })],
@@ -1116,7 +1121,6 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "mod: by a fraction, beside an integer (S23)": ["E-TYPE", () => r.n.mod(1.5)],
     "mod: by text": ["E-TYPE", () => r.x.mod(r.s as never)],
     "pctChange: of text": ["E-TYPE", () => (r.s as unknown as { pctChange(): unknown }).pctChange()],
-    "pctChange: of a decimal, whose difference waits for S13": ["E-CAPABILITY", () => tableRef("x", "dec", { p: t.Decimal(18, 4) }).c.p.pctChange()],
     "roll: both a window and rows": ["E-TYPE", () => r.n.sum().roll({ window: "1h", on: "ts", rows: 2 } as never)],
     "roll: neither": ["E-TYPE", () => r.n.sum().roll({} as never)],
     "roll: no rows": ["E-TYPE", () => r.n.sum().roll({ rows: 0 })],
@@ -1474,7 +1478,9 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling over()": probe.select((r) => ({ v: r.n.sum().over() })),
     "Compiling isNaN()": probe.filter((r) => r.x.isNaN()),
     "Compiling nanToNull()": probe.nanToNull(),
-    "Compiling floordiv()": probe.select((r) => ({ v: r.n.floordiv(2) })),
+    // The whole quotient of a decimal waits for the owner (decisions/0045 point 7): of an integer and of a float it is lowered.
+    "Compiling floordiv() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).floordiv(r.n) })),
+    "Compiling mod() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).mod(2) })),
     "Compiling first()": probe.agg((r) => ({ v: r.s.first() })),
     "Compiling ewm()": probe.agg((r) => ({ v: r.x.ewm({ halflife: "1h" }) })),
     "Compiling nunique({ approx })": probe.agg((r) => ({ v: r.s.nunique({ approx: true }) })),
