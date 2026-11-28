@@ -39,7 +39,7 @@ A question is on one of four rungs. Nobody promotes a question: it climbs when t
 
 A question that compiles and that the engine refuses is a bug in the compiler, and the tests fail on it.
 
-**Nothing specified is nobody's.** Beside each member that is not built, `golden/surface.txt` has the package that builds it and that package's issue: `specified Frame.roles   A7 #29`. The table is `WAITS` in `coverage.ts` (decision 0046). The pull request that builds a member takes its row out, and one that adds a member to the contracts says who builds it: the probe fails otherwise. The status issue shows the same as a question over the `members` table, with whether each issue is still open, so a member that waits for a closed issue shows as left behind.
+**Nothing specified is nobody's.** Beside each member that is not built, `golden/surface.txt` has the package that builds it and that package's issue: `specified Frame.ledger   A7 #29`. The table is `WAITS` in `coverage.ts` (decision 0046). The pull request that builds a member takes its row out, and one that adds a member to the contracts says who builds it: the probe fails otherwise. The status issue shows the same as a question over the `members` table, with whether each issue is still open, so a member that waits for a closed issue shows as left behind.
 
 **Built is not compiled.** `golden/surface.txt` says which members are built, and built means the builder: the member makes its node of the plan, and that plan is a permalink. It does not mean `sql()` can lower the node. The ladder is where that shows: a question whose verbs are all built and not all lowered is still on rung 1, and its "waits for" begins with `Compiling`.
 
