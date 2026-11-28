@@ -237,7 +237,30 @@ test("the generator reaches every built verb, expression, reduction, constructor
     }
     return false;
   };
+  // The reductions decision 0041 lowered, counted by the calls of each in the measures.
+  const callsIn = (c: Case): X[] => {
+    const out: X[] = [];
+    const walk = (x: X): void => {
+      if (x.x === "call") {
+        out.push(x);
+        walk(x.on);
+        for (const arg of x.args) if ("x" in arg) walk(arg);
+      } else if (x.x === "is") walk(x.on);
+    };
+    for (const step of c.steps) if (step.verb === "agg") for (const [, x] of step.measures) walk(x);
+    return out;
+  };
+  const holding = (test: (x: X & { x: "call" }) => boolean) => cases.filter((c) => callsIn(c).some((x) => x.x === "call" && test(x))).length;
+  const ddofOf = (x: X & { x: "call" }) => x.args.flatMap((arg) => ("o" in arg ? [arg.o["ddof"]] : []))[0];
   const drawn = {
+    "var or std, ddof 1": holding((x) => (x.method === "var" || x.method === "std") && ddofOf(x) === 1),
+    "var or std, ddof 0": holding((x) => (x.method === "var" || x.method === "std") && ddofOf(x) === 0),
+    "cov": holding((x) => x.method === "cov"),
+    "corr": holding((x) => x.method === "corr"),
+    "wavg": holding((x) => x.method === "wavg"),
+    "sum with minCount, or sumOrNull": holding((x) => x.method === "sumOrNull" || (x.method === "sum" && x.args.some((arg) => "o" in arg))),
+    "a reduction under distinct": holding((x) => x.method === "distinct"),
+    "a reduction of two arguments under distinct": holding((x) => x.method === "distinct" && x.on.x === "call" && /^(cov|corr|wavg)$/.test(x.on.method)),
     "a filter after a grouping, in its HAVING": sharing(/^aggregate$/, /^filter$/, true),
     "a sort after a grouping, in its stage": sharing(/^aggregate$/, /^sort$/, true),
     "a projection after a projection, in its stage": sharing(projection, projection),
@@ -293,7 +316,7 @@ test("a generated table arrives on the server as the interpreter reads it", () =
   }
 });
 
-test("S2, S3, S4, S5, S11, S14, S15, S19, S24, S25, S26 [property]: on generated plans and tables the compiler's SQL on the server gives the rows the reference interpreter gives", () => {
+test("S2, S3, S4, S5, S11, S12, S14, S15, S19, S21, S24, S25, S26 [property]: on generated plans and tables the compiler's SQL on the server gives the rows the reference interpreter gives", () => {
   const verdicts = { agree: 0, open: 0, disagree: 0 };
   for (const [i, c] of cases.entries()) {
     const verdict = lab.check(c);

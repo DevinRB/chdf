@@ -475,7 +475,8 @@ class Drawing {
     }
     if (this.chance(0.3)) x = call("where", x, this.predicate(1));
     // Under distinct (decision 0041), from the stream of the reductions: count() has no argument, and is not given it.
-    if (x.x === "call" && this.options.reductions !== false && this.reductions() < (x.on.x === "col" && this.ex(x.on).rt.kind === "float" ? 0.35 : 0.15)) x = call("distinct", x);
+    const pair = x.x === "call" && /^(cov|corr|wavg)$/.test(x.method);
+    if (x.x === "call" && this.options.reductions !== false && this.reductions() < (pair ? 0.45 : x.on.x === "col" && this.ex(x.on).rt.kind === "float" ? 0.35 : 0.15)) x = call("distinct", x);
     if (depth > 0 && this.chance(0.15)) x = call(this.pick(["add", "sub", "mul", "div"]), x, this.chance(0.6) ? this.measure(0) : { v: this.value(this.ex(x).rt) });
     this.ex(x);
     return x;
@@ -490,16 +491,15 @@ class Drawing {
     const roll = this.reductions();
     const pick = <T>(from: readonly T[]): T => from[Math.floor(this.reductions() * from.length)]!;
     const rt = this.ex(on).rt;
-    // A mean is never replaced, so that a mean over no rows is met as often as before (the mutant mean-null-guard).
-    if (kernel === "mean" || roll >= 0.5 || !numericKind(rt) || rt.kind === "bool") return x;
-    // A sum is replaced one time in five, so that what the chain after it meets moves as little as it can.
-    if (kernel === "sum") return roll >= 0.2 ? x : roll < 0.1 ? call("sum", on, { o: { minCount: pick([0, 1, 2, 3]) } }) : call("sumOrNull", on);
+    // A mean is never replaced, so that a mean over no rows is met as often as before.
+    if (kernel === "mean" || roll >= 0.7 || !numericKind(rt) || rt.kind === "bool") return x;
+    if (kernel === "sum") return roll < 0.25 ? call("sum", on, { o: { minCount: pick([0, 1, 2, 3]) } }) : call("sumOrNull", on);
     // A second column of numbers, another than the first where there is one, and one that can be NULL where there is one: the
     // sample of two arguments is joint (S21).
     const numeric = this.frame.cols.filter((c) => (c.rt.kind === "int" || c.rt.kind === "float") && !(on.x === "col" && on.name === c.name));
     const others = numeric.some((c) => c.rt.nullable) && this.reductions() < 0.7 ? numeric.filter((c) => c.rt.nullable) : numeric;
     const ddof = (): Arg => ({ o: { ddof: pick([0, 1]) } });
-    const choice = pick(kernel === "median" || kernel === "quantile" || kernel === "mean" ? (["var", "std", "cov", "corr", "wavg"] as const) : (["cov", "corr", "wavg"] as const));
+    const choice = pick(kernel === "median" || kernel === "quantile" ? (["var", "std", "var", "std", "cov", "corr", "wavg", "wavg"] as const) : (["var", "std", "cov", "corr", "wavg", "wavg"] as const));
     if (choice === "var" || choice === "std") return call(choice, on, ddof());
     // Where both can be NULL the joint sample differs from either argument's: a column that can be NULL first, where there is one.
     const nullable = this.frame.cols.filter((c) => (c.rt.kind === "int" || c.rt.kind === "float") && c.rt.nullable);
