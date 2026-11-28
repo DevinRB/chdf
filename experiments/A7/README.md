@@ -31,6 +31,6 @@ So the generator steers: a filter on the `knownAt` column is followed by the pic
 
 **What the first runs showed.** On the first run of the first version, 10 of 59 mutants survived 3 000 cases: eight were rules across verbs, which led to the scripted chains, and two were mutants that changed nothing, which were rewritten. After an independent review of the rules, the list was rewritten for the rules as they now are; its first run left three alive (the max of a level, the mean of the distinct values of a level, and a sum of a declared measure and an inferred one in an aggregation), each a reduction the generator drew too rarely of a column that held the role. The reductions are now steered to them.
 
-**What it costs.** `size.ts` bundles the core as the `size` gate does, once as it is and once with `src/roles.ts` emptied: the rules are 4 436 B of the 46 327 B of the core.
+**What it costs.** `size.ts` bundles the core as the `size` gate does, once as it is and once with `src/roles.ts` emptied: the rules are 4 440 B of the 46 289 B of the core.
 
 **What it does not show.** A mutant is a rule made wrong in one place. A rule that is missing from both the implementation and the oracle is not found this way: that is what the pinned cases of `test/roles.test.ts`, written from decision 0047 rule by rule, and the independent review are for. And `resample` is outside it: its row is the second row of the law (`L12/time`).
