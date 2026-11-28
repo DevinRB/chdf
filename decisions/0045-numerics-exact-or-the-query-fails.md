@@ -4,7 +4,7 @@
 
 **Context.** Issue #32 (A10): decimals are exact, and integer promotion is the server's. Before this record the arithmetic and the quotient of a decimal, a decimal widened, its `mean`, and `wavg` with a decimal on either side refused by name; `floordiv` and `mod` built their nodes and had no lowering (decision 0037); and a decimal compared with an integer was written as it stood, which 26.8 refuses or answers wrongly (#160). S13 said how decimals would be lowered: operands widened to `Decimal128`, and division by `divideDecimal` on a masked divisor, marked **[HYP M1]**.
 
-Experiment E20 measured it. For every pair of six decimal and eight integer types, over every pair of the ends, the ordinary values, the ties and the zeros of each, as the columns are and as `Nullable`, on a Memory and a MergeTree table, it asked the forms below and, beside them, the operators as the server takes them, and compared every row with an exact answer in `bigint`: E20_STATEMENTS. Each proposed form was right in every row, on all three engines, under every profile. The server's own operators were not:
+Experiment E20 measured it. For every pair of six decimal and eight integer types, over every pair of the ends, the ordinary values, the ties and the zeros of each, as the columns are and as `Nullable`, on a Memory and a MergeTree table, it asked the forms below and, beside them, the operators as the server takes them, and compared every row with an exact answer in `bigint`: 538 001 statements and 30 034 593 rows over the three engines, 14 353 653 of the rows by a proposed form. Each proposed form was right in every row, on all three engines, under every profile. The server's own operators were not:
 
 - a product of two decimals of 38 digits wraps with no error, whatever `decimal_check_overflow` says, and a sum of two of different places wraps where one is rescaled;
 - an integer beside a decimal is taken at the decimal's width, whatever its own;
@@ -104,5 +104,5 @@ So S13's hypothesis did not stand as written, and its plan for `+`, `âˆ’` and `Ã
 - `spec/contracts.ts`: the comments on `div`, `widen`, `wavg` and `MeanOf` say what a decimal gives. No type changes.
 - `LAWS.md`: the rows S13 and S27, as point 11 says, when the owner has said so.
 - `spec/data/types.json` cites the run: 786 cells agree, 108 are refused, none disagrees, 2 are not built.
-- `BUDGETS.md`: the core grows by what the lowerings are, E20_BUDGET.
+- `BUDGETS.md`: the core grows by what the lowerings are, from 36 792 B to 40 942 B gzipped under a ceiling of 60 000 B, and the guide by the text of the three rules, from 9 827 B to 9 985 B. The type cost does not move.
 - Issue #160 closes with this record.
