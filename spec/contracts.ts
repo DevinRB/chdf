@@ -2755,8 +2755,6 @@ export interface Catalog<C extends CatalogTypes = DynamicCatalog> {
   annotate(overlays: readonly RoleOverlay[]): this;
   /** Every table and dictionary the catalog knows. No request (§4.4). */
   info(): CatalogInfo;
-  /** The whole DSL for the installed version, as `chdf guide` prints it. */
-  guide(): string;
 }
 
 /** The data model of a `chdf pull` snapshot, with no connection and no request (§4.1). */

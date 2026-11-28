@@ -267,6 +267,5 @@ function model(tables: readonly Described[], catalogVersion: string, declared: R
     /** This catalog with more roles declared: a new one, and this one as it was (spec §8). */
     annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, overlays, more ?? null)),
     info: later("info"),
-    guide: later("guide", "Import guide from chdf/guide (decision 0022)."),
   });
 }

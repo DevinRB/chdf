@@ -8,9 +8,9 @@ built     param
 built     ago
 built     when
 specified expr                         S1 #38
-specified fn                           owner #185
-specified aggFn                        owner #185
-specified sql                          owner #185
+specified fn                           A16 #188
+specified aggFn                        A16 #188
+specified sql                          A16 #188
 built     catalog
 specified connect                      W1 #41
 built     tableRef
@@ -227,11 +227,10 @@ built     Catalog.table
 built     Catalog.frame
 built     Catalog.annotate
 specified Catalog.info                 A14 #36
-specified Catalog.guide                owner #185
 specified Connection.capabilities      W1 #41
 specified Connection.attach            W1 #41
 specified Connection.view              W1 #41
-specified Connection.query             owner #185
+specified Connection.query             W1 #41
 specified Connection.inline            W1 #41
 specified Connection.observe           M3 #47
 specified Connection.doctor            W1 #41

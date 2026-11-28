@@ -175,15 +175,15 @@ test("table() finds a table by name, and a name the catalog lacks is E-NAME with
   }
 });
 
-test("what a catalog does not have yet refuses by name: info and guide", () => {
+test("what a catalog does not have yet refuses by name: info", () => {
   const model = load(shop()) as unknown as Record<string, () => unknown>;
-  for (const member of ["info", "guide"]) {
+  for (const member of ["info"]) {
     const refused = refusal(() => model[member]!());
     assert.equal(refused?.code, "E-CAPABILITY", member);
     assert.ok(refused!.message.includes(`catalog.${member}()`), refused!.message);
   }
-  // `guide()` is the export of `chdf/guide`, which the core does not carry (decision 0022).
-  assert.match(refusal(() => model["guide"]!())!.message, /chdf\/guide/);
+  // A catalog has no guide: the guide is the export of `chdf/guide`, which the core does not carry (decisions 0022, 0048).
+  assert.deepEqual(Object.keys(model).sort(), ["annotate", "catalogVersion", "db", "frame", "info", "table"]);
 });
 
 test("catalogVersion is the hash of the (database, table, column, type) tuples: a type or a name moves it, and nothing else does", () => {
