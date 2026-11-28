@@ -6,6 +6,7 @@
 // chdf only if the printer writes the same text. For every pair of the experiment's types, as they are and as Nullable, each
 // operator is built through the public surface and compiled, and the SQL of its one column is compared with the form's: the
 // same, up to the names of the two variables. A pair both refuse (a scale past the digits) is counted apart.
+import { mkdirSync, writeFileSync } from "node:fs";
 import { t, tableRef } from "../../src/index.ts";
 import { arith, decimalDecimal, decimalInt, meanOf, quotient, quotientScale, ty, wavgOf, whole, type Arg } from "./forms.ts";
 const DECIMALS = ["Decimal(9, 2)", "Decimal(18, 4)", "Decimal(18, 18)", "Decimal(38, 10)", "Decimal(38, 38)", "Decimal(76, 20)"];
@@ -49,4 +50,6 @@ for (const nullable of [false, true]) for (const left of [...DECIMALS, ...INTS])
 }
 console.log(`${same} forms are the text the printer writes, ${differ} differ, ${refused} are refused by both`);
 for (const line of shown) console.log("  " + line);
+mkdirSync(new URL("results/", import.meta.url), { recursive: true });
+writeFileSync(new URL("results/mirror.json", import.meta.url), JSON.stringify({ date: new Date().toISOString().slice(0, 10), same, differ, refused, differing: shown }, null, 1) + "\n");
 if (differ) process.exit(1);

@@ -1029,9 +1029,11 @@ class Printer {
         // conversion would be computed over what is under it.
         const none = [x, w].filter((part) => part.rt.nullable).map((part): Frag => ["isNull(", part.sql, ")"]);
         const there: Frag = none.length ? ["if(", anyOf(none), `, ${w.rt.kind === "decimal" ? constant(0, w.rt) : u8(0)}, `, w.sql, ")"] : w.sql;
-        const weight: Typed = w.rt.kind === "decimal" ? { sql: there, rt: w.rt } : { sql: [`toDecimal${magnitude(w.rt) <= 127 ? 128 : 256}(`, there, `, ${u8(0)})`], rt: t.Decimal(magnitude(w.rt) <= 64 ? 18 : magnitude(w.rt) <= 127 ? 38 : 76, 0).rt };
+        // An integer weight is a decimal of no places in the width that holds it. `total` reads the bits of the weight's own type:
+        // a sum of values of up to 64 bits is taken in 128, which no table fills, and one of up to 128 in 256.
+        const weight: Frag = w.rt.kind === "decimal" ? there : [`toDecimal${magnitude(w.rt) <= 127 ? 128 : 256}(`, there, `, ${u8(0)})`];
         const out = Math.max(magnitude(x.rt), magnitude(w.rt)) > 128 ? 256 : 128;
-        return { sql: quotient(total(exact("*", x, w, product), product), total(weight.sql, weight.rt), x.rt.scale ?? 0, false, out), rt: nullable(t.Decimal(out === 256 ? 76 : 38, x.rt.scale ?? 0).rt) };
+        return { sql: quotient(total(exact("*", x, w, product), product), total(weight, w.rt), x.rt.scale ?? 0, false, out), rt: nullable(t.Decimal(out === 256 ? 76 : 38, x.rt.scale ?? 0).rt) };
       }
       default:
         return defect(node.kernel);

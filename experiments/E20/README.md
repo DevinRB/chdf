@@ -14,6 +14,8 @@ Issues #32 (A10) and #160, for decision 0045. Spec S13, S14 and S27.
 
 In all 538 001 statements and 30 034 593 rows compared with the oracle, 14 353 653 of them by a proposed form. Of those, 14 265 180 gave the value or the NULL that is due, 71 712 failed where a failure is due, 2 232 failed where the quotient with its guard digit passes 76 digits (a limit, below), and 14 529 are past what 256 bits hold and are held to nothing. None was wrong.
 
+The grid is of the operators. The two reductions, the mean and the wavg of a decimal, are asked over groups made by hand (`REDUCED` in `run.ts`: 320 rows an engine, 512 on 26.8), and the long differential run draws them over generated tables: 725 means and 827 wavgs of a decimal among its 5 000 plans.
+
 No profile changed what a proposed form answered, so the forms rest on no setting. What the server's own operators do is the rest of the table, and most of it is wrong. Three things are not promised, all at the end of 256 bits, and §17 lists them:
 
 - with an operand of more than 128 bits, a sum, a difference or a product that leaves 256 bits wraps with no error or fails, by the server and the operation;
@@ -54,13 +56,13 @@ No profile changed what a proposed form answered, so the forms rest on no settin
 
 **A decimal beside an integer**, `d` and `i`: `(toInt256(floor(toDecimal256(d, Sd))) < i)` for `<` and `>=`, `ceil` for `<=` and `>`, and for `=` both at once, `arrayMap((x, y) -> ((floor … = y) AND (ceil … = y)), [d], [i])[1]`, with `!=` and `OR` for `!=`. **Two decimals of different places**, each of at most 38 digits: `(toDecimal256(a, Sa) < toDecimal256(b, Sb))`.
 
-**`mean`** of a decimal: the quotient of `sum(x)`, taken as `sum(toDecimal256(x, S))` for a column of 19 to 38 digits, by `count(x)`. **`wavg`**: the quotient of the sum of the products, each a product as above, by the sum of the weights, each 0 where either side is NULL.
+**`mean`** of a decimal: the quotient of `sum(x)`, taken as `sum(toDecimal256(x, S))` for a column of 19 to 38 digits, by `count(x)`. **`wavg`**: the quotient of the sum of the products, each a product as above, by the sum of the weights, each 0 where either side is NULL. A sum is typed 38 digits for a column of up to 18 and 76 for a wider one and for every sum of products, so the types send the mean of a narrow column to the server's own division in 256 bits, and every other mean and every wavg to `divideDecimal`: once a group, after the aggregation.
 
 ## What the server's own operators do
 
 - **`+`, `−`, `×` as they stand.** The server takes the two at the wider of their decimal widths, and an integer at the decimal's width whatever its own. A product of two `Decimal(38, S)` wraps with no error under both values of `decimal_check_overflow`, and so does a sum of two of 38 digits and different places, where one is rescaled. The server's documentation says as much: the overflow check is not implemented for `Decimal128` and `Decimal256`, and an overflow returns an incorrect result with no exception ([Decimal](https://clickhouse.com/docs/sql-reference/data-types/decimal)). In 32 and in 64 bits the same is refused (error 407), or wraps with the check off: `Decimal(9, 2)` times `Decimal(9, 2)` past nine digits, a `Decimal(18, 4)` and a `Decimal(18, 18)` added. A product whose scales together pass the digits is refused (error 69).
 - **`/` as it stands** has the places of its dividend, truncated; refuses a dividend of fewer places than its divisor (error 69); and fails on a zero divisor (error 153). Over `nullIf(b, 0)` it gives NULL and divides nothing: this is what S13's **[HYP M1]** asked.
-- **`divideDecimal` as it stands** fails on a zero divisor, and on a NULL one on 26.8 and the embedded engine, where a NULL is a zero underneath. On 26.8 it gives 0 for a dividend of one digit over a divisor of no places, where it has no zero to append: 0.01 over the integer 1, at two places. That is why the proposed form asks it for one place more than the scale and lets the conversion truncate. With a divisor of 76 digits, and with the dividend −2^255, it is wrong on every engine: nothing mends that, and §17 says so. For the same quotient it takes ten to twenty times as long as the server's division with a guard digit (below), which is why the proposed form uses it only where the dividend with its places added does not fit 256 bits.
+- **`divideDecimal` as it stands** fails on a zero divisor, and on a NULL one on 26.8 and the embedded engine, where a NULL is a zero underneath. On 26.8 it gives 0 for a dividend of one digit over a divisor of no places, where it has no zero to append: 0.01 over the integer 1, at two places. That is why the proposed form asks it for one place more than the scale and lets the conversion truncate. With a divisor of 76 digits, and with the dividend −2^255, it is wrong on every engine: nothing mends that, and §17 says so. For the same quotient it takes nine to twenty-two times as long as the server's division with a guard digit (below), which is why the proposed form uses it only where the types say the dividend with its places added may not fit 256 bits.
 - **`intDiv` and `modulo`** round toward zero and fail on a zero divisor; `intDivOrNull` and `moduloOrNull` round toward zero and are NULL there and for the least value by −1; `positiveModulo` has the sign of nothing S14 names.
 - **A comparison as it stands** brings the integer to the decimal's scale in the decimal's width. Where it does not fit, the server fails (error 407): `Decimal(9, 2)` beside the largest `Int64` is an error on every engine. Beside a signed integer of the decimal's own width 26.8 answers, wrongly: 0 as a `Decimal(38, 10)` is not below the largest `Int128` there (#160). Two decimals of different places are compared in the wider of their widths: 26.8 is wrong under its defaults where the rescaled side leaves 128 bits (−2.5 as `Decimal(9, 2)` is not below 0 as `Decimal(38, 38)`), and every server is with `decimal_check_overflow = 0`.
 - **`avg` of a decimal** is a `Float64`, and the server has no `avgWeighted` of a decimal at all (error 43).
@@ -75,7 +77,7 @@ The long differential run met it first: `NULL − 340282366920938463463374607431
 
 | Forms | Embedded 26.11.1.1 | 26.8.49.6 | 26.11.4.11 |
 | :-- | --: | --: | --: |
-| as first written: the conversion over the result as it stands | 2 578 of 13 560 not NULL (error 407), on each table | not asked | not asked |
+| as first written, before any form stood in for what is under a NULL (the printer at commit fc691ba; `results/under-embedded-before-the-masks.json`) | 3 359 of 13 560 not NULL (error 407), on each table | not asked | not asked |
 | **proposed**: 0 under the NULL, and the NULL put back | 13 560 NULL, on each table | 13 560 NULL, on each table | 13 560 NULL, on each table |
 
 The proposed forms bring a result back from 256 bits as 0 where it is NULL, take 0 for both operands of arithmetic past 128 bits where either is NULL, give `divideDecimal` 0 over 1 wherever there is no quotient, and count a weight as 0 where either side of a `wavg` is NULL. `run.ts` holds the same in its own tables: every NULL there has a value stored under it.
@@ -165,7 +167,7 @@ Seconds over 10 000 000 rows, the best of three.
 
 - A sum or a product costs a quarter to a half more than the operator as it stands in 128 bits, and up to a third more through 256 bits and back. A value under a NULL costs a tenth to a quarter on top.
 - A quotient with its guard digit and its rounding takes half as long again as the server's truncated one in 128 bits, and up to two and a half times as long in 256.
-- `divideDecimal` is the one form that is slow: ten to twenty times the quotient above for the same operands, and 0.7 to 1.5 microseconds a row for a `Decimal(76, 20)` over a `Decimal(18, 4)`. Nothing else reaches those operands.
+- `divideDecimal` is the one form that is slow: nine to twenty-two times the quotient above for the same operands, and 0.7 to 1.5 microseconds a row for a `Decimal(76, 20)` over a `Decimal(18, 4)`. A row pays it only for operands that wide; a decimal wavg and the mean of a decimal of more than 18 digits pay it once a group.
 - `floordiv` and `mod` of an integer take up to twice the server's `intDivOrNull`. The function that writes each operand once is not what costs: the same arithmetic with each operand written where it is read takes the same time, within two hundredths of a second either way.
 - A decimal beside an integer is compared in two to six times the time of the server's comparison, which fails where the integer does not fit the decimal.
 
@@ -228,7 +230,7 @@ Each row is one form, summed over its profiles and its tables. A row counted "pa
 | `under.ts` | A NULL over the largest values; `results/under-<engine>.json` |
 | `removed.ts` | A row the plan removes; `results/removed-<engine>.json` |
 | `collide.ts` | A constant behind a filter by signed parameters; `results/collide-<engine>.json` |
-| `mirror.ts` | The forms against the printer's text |
+| `mirror.ts` | The forms against the printer's text; `results/mirror.json` |
 | `timing.ts` | What the forms cost; `results/timing-<engine>.json` |
 
 Run on 2026-11-28 against the embedded engine (chdb, ClickHouse 26.11.1.1) and two local servers, `clickhouse/clickhouse-server:26.8` (26.8.49.6) and `:latest` (26.11.4.11).

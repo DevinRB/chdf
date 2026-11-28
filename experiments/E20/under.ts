@@ -52,7 +52,7 @@ for (const engine of ["Memory", "MergeTree ORDER BY k"]) {
       }
     }
   }
-  // The mean and the wavg over a group whose only row is NULL with a value under it, and with a second row.
+  // The mean and the wavg over a group whose only row is NULL with a value under it.
   for (const d of decimals) for (const w of types) for (const [dn, wn] of [[true, false], [false, true], [true, true]] as const) {
     let frame: any;
     try { frame = x.filter((r: any) => r.k.eq(1)).agg((r: any) => ({ v: r[name(d, dn)].wavg(r[name(w, wn)]), m: r[name(d, true)].mean() })); frame.sql(); } catch { refusedByChdf++; continue; }
