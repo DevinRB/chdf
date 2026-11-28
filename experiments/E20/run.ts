@@ -284,10 +284,12 @@ async function ask(form: Form): Promise<void> {
               if (want && type.replace(/^Nullable\((.*)\)$/, "$1") !== want.replace(/^Nullable\((.*)\)$/, "$1")) count(`WRONG TYPE: ${type} where ${want} is due`);
               if (want && /^Nullable/.test(want) && !/^Nullable/.test(type)) count(`WRONG TYPE: ${type} is not Nullable`);
             } catch {
-              // One row of them failed the statement. A proposed form is asked row by row, to find which; another only once.
+              // Asked again below, row by row.
             }
             for (const row of together) {
-              const text = got ? got.get(row.id) ?? "no row" : form.proposed || (n === 0 && e === 0) ? await alone(table, nullable, row, profile) : "error, with the rows that are due a value asked together";
+              // One row of them failed the statement. A proposed form is asked row by row, to find which. The server's own operator
+              // is asked so once, on the first table under the first profile: what it does to a row is the same on the others.
+              const text = got ? got.get(row.id) ?? "no row" : form.proposed || (n === 0 && e === 0 && !nullable) ? await alone(table, nullable, row, profile) : "error, with the rows that are due a value asked together";
               const v = text.startsWith("error,") ? `WRONG: ${text}` : verdict(row, text);
               count(v);
               if (v.startsWith("WRONG")) example(row, text, where);

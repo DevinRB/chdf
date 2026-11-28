@@ -44,7 +44,7 @@ const FORMS: readonly (readonly [group: string, name: string, sql: string])[] = 
 
   ["quotient", "the server's own, truncated, over nullIf: Decimal(18, 4) / Int32", "(d18 / nullIf(i, 0))"],
   ["quotient", "chdf, in 128 bits: Decimal(18, 4) / Int32", quotient(d18, i, 4, "half")],
-  ["quotient", "chdf, in 128 bits, a divisor that can be NULL", quotient(d18, ni, 4, "half")],
+  ["quotient", "chdf, in 128 bits, a dividend and a divisor that can be NULL", quotient(n18, ni, 4, "half")],
   ["quotient", "divideDecimal for the same, in a function of its own", `arrayMap((x, z) -> if(z = 0, NULL, toDecimal128(round(divideDecimal(x, toDecimal128(if(z = 0, 1, z), 0), 5), 4), 4)), [d18], [i])[1]`],
   ["quotient", "the server's own, truncated, over nullIf: Decimal(38, 10) / Decimal(18, 4)", "(d38 / nullIf(d18, 0))"],
   ["quotient", "chdf, in 256 bits: Decimal(38, 10) / Decimal(18, 4)", quotient(d38, d18, 10, "half")],

@@ -1,0 +1,189 @@
+{
+ "engine": "ClickHouse 26.8.49.6",
+ "date": "2026-11-28",
+ "settings": [
+  "defaults",
+  "short_circuit_function_evaluation=disable",
+  "enable_analyzer=0",
+  "query_plan_merge_expressions=0",
+  "optimize_move_to_prewhere=0"
+ ],
+ "results": [
+  {
+   "table": "Memory",
+   "plan": "a filter, then the product",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "Memory",
+   "plan": "a filter, then the product, sorted by it",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "Memory",
+   "plan": "the product, then a filter on the key",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "Memory",
+   "plan": "a filter, then a filter on the product",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "Memory",
+   "plan": "the sum of the products where the key is 2",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "error 407",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "Memory",
+   "plan": "a filter, then the sum of the products",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "Memory",
+   "plan": "the wavg of one by the other where the key is 2",
+   "under": {
+    "defaults": "1.5",
+    "short_circuit_function_evaluation=disable": "1.5",
+    "enable_analyzer=0": "1.5",
+    "query_plan_merge_expressions=0": "1.5",
+    "optimize_move_to_prewhere=0": "1.5"
+   }
+  },
+  {
+   "table": "Memory",
+   "plan": "the second row by a sort and a limit, then the product",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "error 407",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "a filter, then the product",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "a filter, then the product, sorted by it",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "the product, then a filter on the key",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "a filter, then a filter on the product",
+   "under": {
+    "defaults": "error 407",
+    "short_circuit_function_evaluation=disable": "error 407",
+    "enable_analyzer=0": "error 407",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "the sum of the products where the key is 2",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "error 407",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "a filter, then the sum of the products",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "3",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "the wavg of one by the other where the key is 2",
+   "under": {
+    "defaults": "1.5",
+    "short_circuit_function_evaluation=disable": "1.5",
+    "enable_analyzer=0": "1.5",
+    "query_plan_merge_expressions=0": "1.5",
+    "optimize_move_to_prewhere=0": "1.5"
+   }
+  },
+  {
+   "table": "MergeTree",
+   "plan": "the second row by a sort and a limit, then the product",
+   "under": {
+    "defaults": "3",
+    "short_circuit_function_evaluation=disable": "3",
+    "enable_analyzer=0": "3",
+    "query_plan_merge_expressions=0": "error 407",
+    "optimize_move_to_prewhere=0": "3"
+   }
+  }
+ ]
+}
