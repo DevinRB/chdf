@@ -2,9 +2,11 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, count, lit, param, t, tableRef, wireParams } from "../src/index.ts";
-import { slotType } from "../src/sql.ts";
+import { ChdfError, count, lit, loadPlan, param, t, tableRef, wireParams } from "../src/index.ts";
+import { compile } from "../src/bind.ts";
+import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
+import { mapFaults } from "./sourcemap.ts";
 
 const code = (fn: () => unknown): string => {
   try {
@@ -37,7 +39,7 @@ test("golden: filter, group, reduce", () => {
 
 test("golden: sort is explicit about NULLs, last by default in both directions (S2)", () => {
   const q = trades.select("symbol", "fee").sortBy({ by: "fee", dir: "desc" }, "symbol").limit(3, { offset: 1 }).sql();
-  assert.match(q.sql, /ORDER BY _chdf_1\.`fee` DESC NULLS LAST, _chdf_1\.`symbol` ASC NULLS LAST LIMIT 3 OFFSET 1$/);
+  assert.match(q.sql, /ORDER BY _chdf_0\.`fee` DESC NULLS LAST, _chdf_0\.`symbol` ASC NULLS LAST LIMIT 3 OFFSET 1$/);
 });
 
 test("L8 [fixture]: every value is a parameter and every identifier is quoted", () => {
@@ -66,9 +68,9 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
       [
         ...(["d", "s", "d", "d", "d", "d", "s"] as const).map((column, n) => `(_chdf_0.\`${column}\` = {_chdf_p${n}:Float${column === "d" ? 64 : 32}})`),
         // d can be NULL, and the empty list holds nothing, NULL included (S27).
-        "(notEmpty({ds:Array(Float64)}) AND (_chdf_0.`d` IN {ds:Array(Float64)}))",
+        "((_chdf_0.`d` IN {ds:Array(Float64)}) AND materialize(notEmpty({ds:Array(Float64)})))",
         "(_chdf_0.`s` IN {ss:Array(Float32)})",
-        "(notEmpty({none:Array(Float64)}) AND (_chdf_0.`d` IN {none:Array(Float64)}))",
+        "((_chdf_0.`d` IN {none:Array(Float64)}) AND materialize(notEmpty({none:Array(Float64)})))",
       ].join(" AND "),
   );
   assert.ok(!/reinterpret|unhex/.test(q.sql), "no float goes as bytes: the baseline reads float text exactly (decisions/0023)");
@@ -296,3 +298,282 @@ test("what is specified and not built says so, and a terminal with no connection
   assert.equal(code(() => trades.head(5)), "E-OFFLINE");
   assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ x: r.qty.sum().add(r.qty as never) }))), "E-COMBO");
 });
+
+// ---- staging and the source map (spec §10, decision 0039) ---------------------------------------------
+
+/** The single-stage chains of decision 0039: each verb joins the stage it follows where SQL evaluates what it adds after what the stage holds. */
+const staged = {
+  "a filter and a sort after a grouping are HAVING and ORDER BY, over the reductions written again": [
+    trades.groupBy("symbol").agg((r) => ({ n: count(), qty: r.qty.sum() })).filter((r) => r.qty.gt(5)).sortBy({ by: "n", dir: "desc" }),
+    "SELECT _chdf_0.`symbol` AS `symbol`, count() AS `n`, ifNull(sum(_chdf_0.`qty`), 0) AS `qty` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` HAVING (ifNull(sum(_chdf_0.`qty`), 0) > {_chdf_p0:UInt64}) ORDER BY count() DESC NULLS LAST",
+  ],
+  "a filter after a reduction of every row opens a stage: no HAVING follows a grouping with no key (point 10)": [
+    trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(3)),
+    "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
+  ],
+  "a projection after a projection, and a filter on what the second made, are one stage": [
+    trades.assign((r) => ({ notional: r.price.mul(r.qty) })).select((r) => ({ symbol: r.symbol, double: r.notional.mul(2) })).filter((r) => r.double.gt(10)),
+    "SELECT _chdf_0.`symbol` AS `symbol`, ((_chdf_0.`price` * _chdf_0.`qty`) * {_chdf_p0:Float64}) AS `double` FROM `market`.`trades` AS _chdf_0 WHERE (((_chdf_0.`price` * _chdf_0.`qty`) * {_chdf_p0:Float64}) > {_chdf_p1:Float64})",
+  ],
+  "a grouping after a filter and a projection reduces the expression the projection made": [
+    trades.filter((r) => r.side.is.BUY).assign((r) => ({ notional: r.price.mul(r.qty) })).groupBy("symbol").agg((r) => ({ total: r.notional.sum() })),
+    "SELECT _chdf_0.`symbol` AS `symbol`, ifNull(sum((_chdf_0.`price` * _chdf_0.`qty`)), 0) AS `total` FROM `market`.`trades` AS _chdf_0 WHERE (_chdf_0.`side` = {_chdf_p0:Enum8('BUY' = 1, 'SELL' = 2)}) GROUP BY _chdf_0.`symbol`",
+  ],
+  "a sort and a limit after distinct join it, the sort over the float key as distinct wrote it (S5)": [
+    trades.select("symbol", "price").distinct().sortBy("price").limit(2),
+    "SELECT DISTINCT _chdf_0.`symbol` AS `symbol`, if(isNaN(_chdf_0.`price`), nan, _chdf_0.`price` + 0) AS `price` FROM `market`.`trades` AS _chdf_0 ORDER BY if(isNaN(_chdf_0.`price`), nan, _chdf_0.`price` + 0) ASC NULLS LAST LIMIT 2",
+  ],
+  "a sort after a sort replaces it (S1, S2)": [
+    trades.select("price", "qty").sortBy("price").sortBy({ by: "qty", dir: "desc" }),
+    "SELECT _chdf_0.`price` AS `price`, _chdf_0.`qty` AS `qty` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` DESC NULLS LAST",
+  ],
+  "a projection after a sort and a limit joins them, and the sort key is the input column whatever the output is called": [
+    trades.sortBy("price").limit(2).select((r) => ({ qty: r.price, price: r.qty })),
+    "SELECT _chdf_0.`price` AS `qty`, _chdf_0.`qty` AS `price` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`price` ASC NULLS LAST LIMIT 2",
+  ],
+  "a renamed column is its input column where it is used": [
+    trades.select("symbol", "qty").rename({ qty: "q" }).filter((r) => r.q.gt(1)).sortBy("q"),
+    "SELECT _chdf_0.`symbol` AS `symbol`, _chdf_0.`qty` AS `q` FROM `market`.`trades` AS _chdf_0 WHERE (_chdf_0.`qty` > {_chdf_p0:UInt32}) ORDER BY _chdf_0.`qty` ASC NULLS LAST",
+  ],
+  "a filter after a limit opens a stage": [
+    trades.select("qty").sortBy("qty").limit(2).filter((r) => r.qty.gt(1)),
+    "SELECT _chdf_1.`_chdf_a0` AS `qty` FROM (SELECT _chdf_0.`qty` AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` ASC NULLS LAST LIMIT 2) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt32})",
+  ],
+  "a reduction with a presence flag is read by name from the next stage, never written again: it could stand under a not (§10, pass 3)": [
+    trades.agg((r) => ({ n: count().where(r.symbol.eq(param.optional("s"))) })).filter((r) => r.n.gt(1)),
+    "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT countIf(({_chdf_set_s:UInt8} = 0 OR (_chdf_0.`symbol` = {s:String}))) AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
+  ],
+} as const;
+
+test("golden: the single-stage verbs share one SELECT wherever SQL's order of evaluation allows, and no reference inside a stage is by an output alias (decision 0039)", () => {
+  for (const [what, [frame, sql]] of Object.entries(staged)) assert.equal(frame.sql().sql, sql, what);
+  // A grouping with no key is an aggregation only while a reduction is written in its stage: a projection that keeps none
+  // opens a stage, found by the differential run (decision 0039). With a key, GROUP BY keeps it one, and it joins.
+  assert.equal(
+    trades.agg(() => ({ n: count() })).assign(() => ({ n: lit(1, t.UInt8) })).sql().sql,
+    "SELECT {_chdf_p0:UInt8} AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+  );
+  // Nor is a new expression over the reductions enough: the server may fold it to a constant, as it folds this empty range
+  // (`optimize_redundant_comparisons`, decision 0038), and over no rows there would then be no row. A reduction kept as written is.
+  assert.equal(
+    trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ a: r.s.between(7, 0) })).sql().sql,
+    "SELECT ((_chdf_1.`_chdf_a0` >= {_chdf_p0:UInt64}) AND (_chdf_1.`_chdf_a0` <= {_chdf_p1:UInt64})) AS `a` FROM (SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+  );
+  assert.equal(
+    trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ a: r.s.between(7, 0) })).sql().sql,
+    "SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `s`, ((ifNull(sum(_chdf_0.`qty`), 0) >= {_chdf_p0:UInt64}) AND (ifNull(sum(_chdf_0.`qty`), 0) <= {_chdf_p1:UInt64})) AS `a` FROM `market`.`trades` AS _chdf_0",
+  );
+  assert.equal(
+    trades.groupBy("symbol").agg(() => ({ n: count() })).assign(() => ({ n: lit(1, t.UInt8) })).sql().sql,
+    "SELECT _chdf_0.`symbol` AS `symbol`, {_chdf_p0:UInt8} AS `n` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol`",
+  );
+  // The design's own example (issue #52): a sort after a grouping attaches to its stage.
+  assert.equal(
+    trades.groupBy("symbol").agg(() => ({ runs: count() })).sortBy({ by: "runs", dir: "desc" }).sql().sql,
+    "SELECT _chdf_0.`symbol` AS `symbol`, count() AS `runs` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` ORDER BY count() DESC NULLS LAST",
+  );
+});
+
+test("golden: a computed column is written again only while it has at most REWRITE_MOST expression nodes, so doubling a column grows the SQL linearly (L13)", () => {
+  assert.equal(REWRITE_MOST, 16);
+  const doubled = (n: number) => {
+    let frame = trades.select("qty") as unknown as { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): typeof frame; sql(): { sql: string } };
+    for (let i = 0; i < n; i++) frame = frame.assign((r) => ({ qty: r["qty"]!.add(r["qty"]) }));
+    return frame.sql().sql;
+  };
+  // 1, 3, 7, 15 nodes are written twice; the column of 31 is read by name from a stage of its own.
+  assert.equal(
+    doubled(6),
+    "SELECT ((_chdf_1.`_chdf_a0` + _chdf_1.`_chdf_a0`) + (_chdf_1.`_chdf_a0` + _chdf_1.`_chdf_a0`)) AS `qty` FROM (SELECT " +
+      "((((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`)) + ((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`))) + (((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`)) + ((_chdf_0.`qty` + _chdf_0.`qty`) + (_chdf_0.`qty` + _chdf_0.`qty`))))" +
+      " AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+  );
+  // Four doublings a stage: 40 doublings are 10 stages, and each stage's text is the same size, not twice the last.
+  const [small, large] = [doubled(20), doubled(40)];
+  assert.equal(large.split("SELECT").length - 1, 10);
+  assert.ok(large.length < small.length * 2.1, `${small.length} then ${large.length} characters`);
+  // Moving a column, which writes it once, is not writing it again: a large column selected by name stays in its stage.
+  let frame = trades.select("qty") as unknown as { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): typeof frame; select(...names: string[]): typeof frame; rename(m: Record<string, string>): typeof frame; sql(): { sql: string } };
+  for (let i = 0; i < 5; i++) frame = frame.assign((r) => ({ qty: r["qty"]!.add(r["qty"]) }));
+  assert.equal(frame.sql().sql.split("SELECT").length - 1, 2);
+  assert.equal(frame.select("qty").rename({ qty: "q" }).sql().sql.split("SELECT").length - 1, 2);
+});
+
+test("§10 source map [fixture]: the map of a chain, entry by entry, and every promise kept on each pinned chain", () => {
+  const frame = trades.filter((r) => r.price.gt(15)).groupBy("symbol").agg(() => ({ runs: count() })).sortBy({ by: "runs", dir: "desc" });
+  const q = frame.sql();
+  const at = (path: readonly (string | number)[]) => q.map.filter((e) => JSON.stringify(e.path) === JSON.stringify(path)).map((e) => [e.verb, q.sql.slice(...e.range)]);
+  // The scan is verb 0, the filter 1, the aggregate 2 and the sort 3. The stage's words are its last verb's, the sort's.
+  assert.deepEqual(at(["root"]), [
+    [3, q.sql],
+    [3, "ORDER BY count() DESC NULLS LAST"],
+  ]);
+  assert.deepEqual(at(["root", "source", "source", "source"]), [[0, "`market`.`trades`"]]);
+  assert.deepEqual(at(["root", "source", "source", "predicates", 0]), [[1, "(_chdf_0.`price` > {_chdf_p0:Float64})"]]);
+  assert.deepEqual(at(["root", "source", "source", "predicates", 0, "lhs"]), [[1, "_chdf_0.`price`"]]);
+  assert.deepEqual(at(["root", "source"]), [
+    [2, "_chdf_0.`symbol` AS `symbol`"],
+    [2, "count() AS `runs`"],
+    [2, "GROUP BY _chdf_0.`symbol`"],
+  ]);
+  // The reduction maps to the aggregate where it is defined, in the projection and again where the sort uses it, inside the sort's entry.
+  assert.deepEqual(at(["root", "source", "measures", 0, 1]), [[2, "count()"], [2, "count()"]]);
+  assert.deepEqual(at(["root", "source", "keys", 0, 1]), [[2, "_chdf_0.`symbol`"], [2, "_chdf_0.`symbol`"]]);
+  const order = q.map.find((e) => e.path.length === 1 && e.range[0] > 0)!;
+  const reused = q.map.filter((e) => JSON.stringify(e.path) === JSON.stringify(["root", "source", "measures", 0, 1]))[1]!;
+  assert.ok(order.range[0] <= reused.range[0] && reused.range[1] <= order.range[1]);
+  assert.deepEqual(mapFaults(q, frame.toIR()), []);
+  // A plan loaded back from its bytes and compiled again has the same SQL and the same map: the map is a function of the plan.
+  const loaded = loadPlan(JSON.stringify(frame.toIR()), { mode: "safe" });
+  const again = compile(loaded.root as never, new Map([[sourceKey("market", "trades"), (trades as unknown as { cols: readonly Col[] }).cols]]), new Map());
+  assert.equal(again.sql, q.sql);
+  assert.deepEqual(again.map, q.map);
+  for (const [what, [chain]] of Object.entries(staged)) assert.deepEqual(mapFaults(chain.sql(), chain.toIR()), [], what);
+  for (const chain of [trades, trades.valueCounts("symbol"), trades.distinctValues("venue", { dropNull: true }), trades.groupBy("venue", { dropNull: true }).agg((r) => ({ q: r.qty.quantile(0.9) })).sortBy("venue")]) {
+    assert.deepEqual(mapFaults(chain.sql(), chain.toIR()), []);
+  }
+  // An omitted parameter's criterion is removed, and what is left maps to where it sits in the plan.
+  const omitted = trades.filter((r) => r.symbol.eq(param.optional("p")).and(r.qty.gt(1)).or(r.fee.isNull())).bind({ p: undefined });
+  const left = omitted.sql();
+  assert.deepEqual(mapFaults(left, omitted.toIR()), []);
+  assert.deepEqual(
+    left.map.filter((e) => e.path.length > 2).map((e) => [e.path.slice(1).join("."), left.sql.slice(...e.range)]),
+    [
+      ["predicates.0", "((_chdf_0.`qty` > {_chdf_p0:UInt32}) OR (_chdf_0.`fee` IS NULL))"],
+      ["predicates.0.lhs.rhs", "(_chdf_0.`qty` > {_chdf_p0:UInt32})"],
+      ["predicates.0.lhs.rhs.lhs", "_chdf_0.`qty`"],
+      ["predicates.0.lhs.rhs.rhs", "{_chdf_p0:UInt32}"],
+      ["predicates.0.rhs", "(_chdf_0.`fee` IS NULL)"],
+      ["predicates.0.rhs.arg", "_chdf_0.`fee`"],
+    ],
+  );
+});
+
+test("golden: after a grouping with no key a projection joins only while some output is a reduction as a measure wrote it, moved or renamed: a column built from one is not (decision 0039, point 6)", () => {
+  const derived = trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ t: r.s.between(7, 0) }));
+  // The assign keeps s, the measure, so it joins; a verb that leaves only t, which holds the reduction inside a comparison, opens a stage.
+  assert.equal(derived.sql().sql.split("SELECT ").length - 1, 1);
+  for (const frame of [derived.select("t"), derived.drop("s"), derived.drop("s").rename({ t: "u" }), trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))]) {
+    assert.equal(frame.sql().sql.split("SELECT ").length - 1, 2, frame.sql().sql);
+  }
+  // A measure moved and renamed is still the measure.
+  assert.equal(trades.agg((r) => ({ s: r.qty.sum() })).rename({ s: "total" }).select("total").sql().sql.split("SELECT ").length - 1, 1);
+});
+
+test("golden: a column that holds a presence flag is only moved in its stage, and the S5 key wraps no computed float past the bound or with a flag in place (decision 0039, points 3 and 5)", () => {
+  const flagged = trades.groupBy("symbol").agg((r) => ({ m: r.price.mean().where(r.qty.gt(param.optional("a"))) }));
+  const noFlagUnderNot = (sql: string) => {
+    for (let at = sql.indexOf("(NOT "); at >= 0; at = sql.indexOf("(NOT ", at + 1)) {
+      let [depth, to] = [0, at];
+      do depth += sql[to] === "(" ? 1 : sql[to] === ")" ? -1 : 0; while (depth > 0 && ++to < sql.length);
+      assert.ok(!sql.slice(at, to).includes("_chdf_set_"), sql);
+    }
+  };
+  // Used inside a new expression, in a select or an assign: a stage of its own, where the flag stands once, and never under the not.
+  for (const frame of [flagged.select((r) => ({ symbol: r.symbol, c: r.m.le(25).not() })), flagged.assign((r) => ({ c: r.m.le(25).not() }))]) {
+    const { sql } = frame.sql();
+    assert.equal(sql.split("SELECT ").length - 1, 2, sql);
+    assert.equal(sql.split("{_chdf_set_a:UInt8}").length - 1, 1, sql);
+    noFlagUnderNot(sql);
+  }
+  // Moved, it stays.
+  assert.equal(flagged.select("m").sql().sql.split("SELECT ").length - 1, 1);
+  // Under distinct the float reduction would be its S5 key, written three times: a stage of its own, the flag once.
+  const distinct = flagged.distinct().sql().sql;
+  assert.equal(distinct.split("SELECT ").length - 1, 2, distinct);
+  assert.equal(distinct.split("{_chdf_set_a:UInt8}").length - 1, 1, distinct);
+  // And for any computed float past the bound, flagged or not: under distinct and in nunique.
+  let large = trades.select("price") as unknown as { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): typeof large; distinct(): { sql(): { sql: string } }; agg(f: (r: Record<string, { nunique(): unknown }>) => Record<string, unknown>): { sql(): { sql: string } }; sql(): { sql: string } };
+  for (let i = 0; i < 4; i++) large = large.assign((r) => ({ price: r["price"]!.add(r["price"]) }));
+  assert.equal(large.sql().sql.split("SELECT ").length - 1, 1);
+  assert.equal(large.distinct().sql().sql.split("SELECT ").length - 1, 2);
+  assert.equal(large.agg((r) => ({ n: r["price"]!.nunique() })).sql().sql.split("SELECT ").length - 1, 2);
+});
+
+test("golden: a list bound or empty beside a value that can be NULL writes the value once, as beside one that cannot, so a column past the bound is written in place under it as under any other test (S27, decision 0039 point 3, decision 0040)", () => {
+  type Large = { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): Large; select(f: (r: Record<string, { isIn(x: unknown): unknown }>) => Record<string, unknown>): { sql(): { sql: string } } };
+  const grow = (start: Large, name: string): Large => {
+    let large = start;
+    for (let i = 0; i < 4; i++) large = large.assign((r) => ({ [name]: r[name]!.add(r[name]) }));
+    return large;
+  };
+  const fee = grow(trades.select("fee") as unknown as Large, "fee");
+  const qty = grow(trades.select("qty") as unknown as Large, "qty");
+  const stages = (frame: { sql(): { sql: string } }) => frame.sql().sql.split("SELECT ").length - 1;
+  for (const list of [param("l"), []]) {
+    // ((x IN l) AND materialize(notEmpty(l))): fee once, written in place.
+    assert.equal(stages(fee.select((r) => ({ b: r["fee"]!.isIn(list) }))), 1);
+    // (x IN l): qty once, written in place.
+    assert.equal(stages(qty.select((r) => ({ b: r["qty"]!.isIn(list) }))), 1);
+  }
+  assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT \(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\) AS `b` /);
+});
+
+test("golden: a computed column named after an input column its stage reads stays in the stage only if it reads that column itself; otherwise the verb opens a stage (decision 0039, point 9)", () => {
+  // price reads price: one stage.
+  assert.equal(
+    trades.select("price", "qty").assign((r) => ({ price: r.price.mul(2), total: r.price.add(r.qty) })).sql().sql,
+    "SELECT (_chdf_0.`price` * {_chdf_p0:Float64}) AS `price`, _chdf_0.`qty` AS `qty`, (_chdf_0.`price` + _chdf_0.`qty`) AS `total` FROM `market`.`trades` AS _chdf_0",
+  );
+  // price does not read price and total does: the assign opens a stage over internal names, and its parameter is numbered as if it had joined.
+  assert.equal(
+    trades.select("price", "qty").assign((r) => ({ price: r.qty.mul(2), total: r.price.add(r.qty) })).sql().sql,
+    "SELECT (_chdf_1.`_chdf_a1` * {_chdf_p0:UInt32}) AS `price`, _chdf_1.`_chdf_a1` AS `qty`, (_chdf_1.`_chdf_a0` + _chdf_1.`_chdf_a1`) AS `total` FROM (SELECT _chdf_0.`price` AS `_chdf_a0`, _chdf_0.`qty` AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+  );
+  // distinct makes two moved floats computed, each named after the other's column: it opens a stage too.
+  assert.equal(
+    trades.select((r) => ({ fee: r.price, price: r.fee })).distinct().sql().sql,
+    "SELECT DISTINCT if(isNaN(_chdf_1.`_chdf_a0`), nan, _chdf_1.`_chdf_a0` + 0) AS `fee`, if(isNaN(_chdf_1.`_chdf_a1`), nan, _chdf_1.`_chdf_a1` + 0) AS `price` FROM (SELECT _chdf_0.`price` AS `_chdf_a0`, _chdf_0.`fee` AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+  );
+  // A criterion with an omitted parameter is gone, so it reads nothing: price = qty * 2 hides nothing once the filter on price goes.
+  assert.equal(trades.filter((r) => r.price.gt(param.optional("p"))).bind({ p: undefined }).assign((r) => ({ price: r.qty.mul(2) })).sql().sql.split("SELECT ").length - 1, 1);
+  assert.equal(trades.filter((r) => r.price.gt(param.optional("p"))).bind({ p: 1 }).assign((r) => ({ price: r.qty.mul(2) })).sql().sql.split("SELECT ").length - 1, 2);
+});
+
+test("golden: a table with a column named as an expression could be is read in a stage that only moves its columns, a filter after a grouping with no key opens a stage, and nunique of a column that can be NULL counts where it is not (decisions 0039, point 10, and 0040)", () => {
+  // A column named 0 is what 26.8 without the analyzer names a filter that folds to false: the table is a stage of its own.
+  assert.equal(
+    tableRef("market", "zero", { "0": t.Bool, b: t.Nullable(t.Float64) }).filter((r) => r.b.isNull()).sql().sql,
+    "SELECT _chdf_1.`_chdf_a0` AS `0`, _chdf_1.`_chdf_a1` AS `b` FROM (SELECT _chdf_0.`0` AS `_chdf_a0`, _chdf_0.`b` AS `_chdf_a1` FROM `market`.`zero` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a1` IS NULL)",
+  );
+  // The same chain over ordinary names is one stage.
+  assert.equal(tableRef("market", "plain", { a: t.Bool, b: t.Nullable(t.Float64) }).filter((r) => r.b.isNull()).sql().sql, "SELECT _chdf_0.`a` AS `a`, _chdf_0.`b` AS `b` FROM `market`.`plain` AS _chdf_0 WHERE (_chdf_0.`b` IS NULL)");
+  // Nothing but the move: the table alone is read and named in one stage.
+  assert.equal(tableRef("market", "zero", { "0": t.Bool }).sql().sql, "SELECT _chdf_0.`0` AS `0` FROM `market`.`zero` AS _chdf_0");
+  for (const name of ["false", "NULL", "Nan", "inf", "x y", "né", "2024"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Nullable(t.Float64) }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 2, name);
+  for (const name of ["a", "_x", "nulls", "falsey", "Infinity"]) assert.equal(tableRef("market", "z", { [name]: t.UInt8, b: t.Nullable(t.Float64) }).filter((r) => (r as unknown as { b: { isNull(): never } }).b.isNull()).sql().sql.split("SELECT ").length - 1, 1, name);
+  assert.equal(
+    trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(2)).sql().sql,
+    "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
+  );
+  assert.equal(
+    trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() })).sql().sql,
+    "SELECT uniqExactIf(_chdf_1.`_chdf_a0`, (_chdf_1.`_chdf_a0` IS NOT NULL)) AS `u` FROM (SELECT _chdf_0.`venue` AS `_chdf_a0`, count() AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`venue`) AS _chdf_1",
+  );
+});
+
+test("golden: a null test of what cannot be NULL is over toNullable, of what can it stays, and an empty list is a parameter sent empty, written as a bound one is: no lowering drops its argument (decision 0040)", () => {
+  const nullable = tableRef("market", "n", { a: t.Int8, b: t.Nullable(t.Int8), arr: t.Array(t.Int8) });
+  assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT (toNullable(_chdf_0.`a`) IS NULL) AS `x`, (NOT (toNullable(_chdf_0.`a`) IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.b.isNull(), y: r.b.notNull() })).sql().sql, "SELECT (_chdf_0.`b` IS NULL) AS `x`, (NOT (_chdf_0.`b` IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
+  // An expression whose type cannot be NULL is tested over toNullable too; a composite, which cannot be made Nullable, stays as it is.
+  assert.equal(nullable.select((r) => ({ x: r.a.add(1).isNull() })).sql().sql, "SELECT (toNullable((_chdf_0.`a` + {_chdf_p0:Int8})) IS NULL) AS `x` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.arr.isNull() })).sql().sql, "SELECT (_chdf_0.`arr` IS NULL) AS `x` FROM `market`.`n` AS _chdf_0");
+  // The empty list: a parameter typed as a bound list beside the argument, sent as the empty list; where the argument can be NULL, also asked whether it is NULL or the list is not empty (S27).
+  const empty = nullable.select((r) => ({ v: r.a.isIn([]), w: r.b.isIn([]) })).sql();
+  assert.equal(empty.sql, "SELECT (_chdf_0.`a` IN {_chdf_p0:Array(Int8)}) AS `v`, ((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) AND materialize(notEmpty({_chdf_p1:Array(Int8)}))) AS `w` FROM `market`.`n` AS _chdf_0");
+  assert.deepEqual(empty.params, [{ name: "_chdf_p0", type: "Array(Int8)", value: [] }, { name: "_chdf_p1", type: "Array(Int8)", value: [] }]);
+  assert.deepEqual(wireParams(empty), { _chdf_p0: "[]", _chdf_p1: "[]" });
+  // Written or bound, one shape.
+  const bound = nullable.select((r) => ({ v: r.a.isIn(param("l")) })).bind({ l: [] }).sql();
+  assert.equal(bound.sql.replace("{l:", "{_chdf_p0:"), nullable.select((r) => ({ v: r.a.isIn([]) })).sql().sql);
+  assert.doesNotMatch([empty.sql, nullable.filter((r) => [r.a.gt(0), r.a.isIn([])]).sql().sql].join(), /false|\(0 = [01]\)/);
+});
+
+test("golden: a keyless reduction whose only measure is a null test or an empty isIn of a reduction is still one row, over rows and over none (decision 0040)", () => {
+  // A constant there would leave no reduction in the stage, and no aggregation: a row for every input row.
+  for (const frame of [trades.agg((r) => ({ z: r.qty.sum().isNull() })), trades.agg((r) => ({ z: r.qty.sum().isIn([]) })), trades.agg((r) => ({ z: r.fee.mean().isIn([]) }))]) {
+    assert.match(frame.sql().sql, /(ifNull\(sum|avgOrNull)\(/, frame.sql().sql);
+  }
+});
+

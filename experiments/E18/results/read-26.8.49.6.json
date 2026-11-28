@@ -1,0 +1,808 @@
+{
+  "experiment": "E18, what the guard leaves of the index",
+  "version": "26.8.49.6",
+  "engine": "server",
+  "rows": 100000,
+  "runs": [
+    {
+      "table": "the argument is the table's key",
+      "list": "[4242, 7]",
+      "negated": false,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "2"
+        }
+      ]
+    },
+    {
+      "table": "the argument is the table's key",
+      "list": "[4242, 7]",
+      "negated": false,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 2/12500",
+          "to_read": "16",
+          "rows_read": "16",
+          "count": "2"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "65416",
+          "count": "2"
+        }
+      ]
+    },
+    {
+      "table": "the argument is the table's key",
+      "list": "[4242, 7]",
+      "negated": true,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        }
+      ]
+    },
+    {
+      "table": "the argument is the table's key",
+      "list": "[4242, 7]",
+      "negated": true,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        }
+      ]
+    },
+    {
+      "table": "the argument is the table's key",
+      "list": "[]",
+      "negated": false,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "nothing is read",
+          "to_read": "0",
+          "rows_read": "1",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        }
+      ]
+    },
+    {
+      "table": "the argument is the table's key",
+      "list": "[]",
+      "negated": false,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        }
+      ]
+    },
+    {
+      "table": "the argument is the table's key",
+      "list": "[]",
+      "negated": true,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "99900"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "nothing is read",
+          "to_read": "0",
+          "rows_read": "1",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "100000"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "100000"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        }
+      ]
+    },
+    {
+      "table": "the argument is the table's key",
+      "list": "[]",
+      "negated": true,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "99900"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "nothing is read",
+          "to_read": "0",
+          "rows_read": "1",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "100000"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "104",
+          "rows_read": "105",
+          "count": "100000"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[4242, 7]",
+      "negated": false,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "2"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[4242, 7]",
+      "negated": false,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500, Skip 6/12500",
+          "to_read": "48",
+          "rows_read": "48",
+          "count": "2"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "65416",
+          "count": "2"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[4242, 7]",
+      "negated": true,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[4242, 7]",
+      "negated": true,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99898"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[]",
+      "negated": false,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0, Skip 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "nothing is read",
+          "to_read": "0",
+          "rows_read": "1",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0, Skip 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0, Skip 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[]",
+      "negated": false,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0, Skip 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0, Skip 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "no index is named",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "Statistics 0/12500, PrimaryKey 0/0, Skip 0/0",
+          "to_read": "0",
+          "rows_read": "0",
+          "count": "0"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[]",
+      "negated": true,
+      "enable_analyzer": 0,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99900"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "nothing is read",
+          "to_read": "0",
+          "rows_read": "1",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        }
+      ]
+    },
+    {
+      "table": "the argument has a minmax index",
+      "list": "[]",
+      "negated": true,
+      "enable_analyzer": 1,
+      "spellings": [
+        {
+          "id": "(n IN l), no guard",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "99900"
+        },
+        {
+          "id": "(notEmpty(l) AND (n IN l))",
+          "granules": "nothing is read",
+          "to_read": "0",
+          "rows_read": "1",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND ((n IS NOT NULL) OR notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        },
+        {
+          "id": "((n IN l) AND materialize(notEmpty(l)))",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        },
+        {
+          "id": "(materialize(notEmpty(l)) AND (n IN l))",
+          "granules": "PrimaryKey 12500/12500, Skip 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        },
+        {
+          "id": "ifNull((n IN l), if(empty(l), 0, NULL))",
+          "granules": "PrimaryKey 12500/12500",
+          "to_read": "100000",
+          "rows_read": "100000",
+          "count": "100000"
+        }
+      ]
+    }
+  ]
+}

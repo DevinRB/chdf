@@ -40,10 +40,17 @@ export const PROFILES = [
   "prefer_column_name_to_alias=1",
   "sql_compatible_division_for_integers=0",
   "sql_compatible_division_for_integers=1",
+  // The old analyzer, which 26.8 still has: where it differs, the compiled SQL must not (decision 0039, point 10). A server
+  // that accepts the setting and ignores it, as 26.9 and later do, runs this cell as it runs the default one.
+  "enable_analyzer=0",
+  // Every expression compiled at first sight. A server compiles an expression once it has met it three times
+  // (`compile_expressions`), and experiment E18's compiled.ts is what that changed: a statement right three times failed from the
+  // fourth. A test asks each statement once, so this profile is what a server that keeps running does.
+  "min_count_to_compile_expression=0",
 ] as const;
 
-/** What a cell runs. */
-export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts"] as const;
+/** What a cell runs: the engine tests, and the differential test of the compiler against the reference interpreter. */
+export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts"] as const;
 
 /** `absent`: the server has no such setting, so the profile does not exist there (§14: "where they exist"). */
 export type Status = "pass" | "fail" | "absent";

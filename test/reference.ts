@@ -268,11 +268,14 @@ class Machine {
   readonly #bindings: ReadonlyMap<string, unknown>;
 
   readonly #watch: Watch | undefined;
+  /** Carry a decimal sum exactly past its type, where S13 lets the query fail: what a server that answers must give. */
+  readonly #exact: boolean;
 
-  constructor(tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown>, watch?: Watch) {
+  constructor(tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown>, watch?: Watch, exact = false) {
     this.#tables = tables;
     this.#bindings = bindings;
     this.#watch = watch;
+    this.#exact = exact;
   }
 
   // ---- S26: an omitted optional parameter removes the criterion that mentions it ----
@@ -573,7 +576,7 @@ class Machine {
               if (wide.bits > 38) return total >= 10n ** 76n || total <= -(10n ** 76n) ? refuse("a sum past 76 digits, which wraps, and the interpreter does not model the wrap") : total;
               // What a Decimal(38, S) holds is what its 128 bits hold, a little past 38 digits: the sum is exact as far as that,
               // so it can show 39 digits, and past it the server's conversion back fails.
-              if (total > 2n ** 127n - 1n || total < -(2n ** 127n)) throw new Failure(407, `the sum leaves the 128 bits of ${wide.text} (S13)`);
+              if (!this.#exact && (total > 2n ** 127n - 1n || total < -(2n ** 127n))) throw new Failure(407, `the sum leaves the 128 bits of ${wide.text} (S13)`);
               return total;
             },
           };
@@ -755,8 +758,12 @@ class Machine {
 }
 
 /** The rows a plan means, over these tables and these bound values. */
-export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown> = new Map(), watch?: Watch): Answer {
-  const machine = new Machine(tables, bindings, watch);
+/**
+ * `exact`: where S13 says "exact, or the query fails with the server's overflow error", the exact answer, a sum carried past the
+ * 128 bits of its type. A server that answers such a query is held to it; one that fails is held to the error.
+ */
+export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown> = new Map(), watch?: Watch, exact = false): Answer {
+  const machine = new Machine(tables, bindings, watch, exact);
   let out: Rel;
   try {
     out = machine.run(plan.root);

@@ -4,19 +4,23 @@
 // here finds a plan error: a name that does not resolve or a parameter with no type
 // was refused before any SQL was written. Three rules it never breaks, each verified
 // against ClickHouse in test/engine.test.ts:
-//   - Every reference to an input column is qualified by its stage's alias, so
-//     no output alias can capture it (spec §10, O-3).
+//   - No reference inside a stage is by an output alias. Every reference to an input
+//     column is qualified by its stage's alias, and a column the stage computed is
+//     written again as its expression where it is used, so no output alias can
+//     capture anything (spec §10, decision 0039).
 //   - Every value is a bound parameter and every identifier is quoted (L8).
 //   - Lowerings do not depend on session settings (L9): `sum` is 0 and the other
 //     kernels are NULL over no rows whatever `aggregate_functions_null_for_empty`
 //     says (S4), and `/` is true division whatever
 //     `sql_compatible_division_for_integers` says (S14).
+// A chain is printed in the fewest stages these allow (pass 4), and every piece of
+// the text knows the plan node that asked for it, which is the source map.
 
-import type { FixedDuration } from "../spec/contracts.ts";
+import type { FixedDuration, SourceMapEntry } from "../spec/contracts.ts";
 import { ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { absoluteType, arithmeticType, negatedType, nodeType, powerType, quotientType, sumType, type Node } from "./expr.ts";
-import { IR_VERSION, planHash, type PlanNode, type SortKey } from "./plan.ts";
+import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
@@ -58,7 +62,7 @@ export interface Compiled {
   readonly unbound: readonly ParamInfo[];
   readonly settings: readonly (readonly [string, string])[];
   readonly opaque: readonly never[];
-  readonly map: readonly never[];
+  readonly map: readonly SourceMapEntry[];
   readonly relative: readonly never[];
   readonly checks: readonly never[];
   readonly ledger: { readonly laws: readonly never[]; readonly entries: readonly never[] };
@@ -96,24 +100,6 @@ export function userName(name: unknown, what: string): string {
   return name;
 }
 
-/**
- * An integer of 128 bits or more, as the `Float64` it is beside a float and under `pow`: the server has no such
- * arithmetic and no such `pow` (error 43). A conversion function, so Nullable is kept whatever the session says (decisions/0026).
- */
-const asFloat = (x: { sql: string; rt: RType }): string => (x.rt.kind === "int" && (x.rt.bits ?? 0) >= 128 ? `toFloat64(${x.sql})` : x.sql);
-
-interface Stage {
-  source: string;
-  alias: string;
-  input: readonly Col[];
-  where: string[];
-  out: { name: string; sql: string; rt: RType }[] | null;
-  aggregated: boolean;
-  groupBy: string[];
-  distinct: boolean;
-  orderBy: string[];
-  limit: { n: number; offset: number } | null;
-}
 
 /** The parameters among `among` that an expression mentions anywhere inside it, in the order they are met. */
 export function mentions(node: Node, among: ReadonlySet<string>, found = new Set<string>()): Set<string> {
@@ -144,117 +130,444 @@ export function keep(node: Node, omitted: ReadonlySet<string>): Node | null {
   return mentions(node, omitted).size ? null : node;
 }
 
+/**
+ * An integer of 128 bits or more, as the `Float64` it is beside a float and under `pow`: the server has no such
+ * arithmetic and no such `pow` (error 43). A conversion function, so Nullable is kept whatever the session says (decisions/0026).
+ */
+const asFloat = (x: { sql: Frag; rt: RType }): Frag => (x.rt.kind === "int" && (x.rt.bits ?? 0) >= 128 ? ["toFloat64(", x.sql, ")"] : x.sql);
+
+// ---- fragments and the source map (spec §10) -------------------------------------
+
+/** Where a node sits in the plan: a key below the place of its parent. Linked, so that each place costs one cell however deep. */
+interface Place { readonly up: Place | null; readonly key: string | number }
+/** A plan node, or an expression node inside one, with the position on the chain of the plan node it belongs to. */
+interface At { readonly place: Place; readonly verb: number }
+const below = (parent: At, ...keys: readonly (string | number)[]): At => ({ place: keys.reduce<Place>((up, key) => ({ up, key }), parent.place), verb: parent.verb });
+
+/**
+ * SQL as the printer writes it: text, a list of fragments, or the fragment one node asked for. Each piece knows its node
+ * as it is written, so the source map is read off the text and nothing is searched for afterwards. A fragment may stand
+ * in two places, which is how a column is written again where it is used.
+ */
+type Frag = string | Ref | Span | readonly Frag[];
+/** An input column of a stage, qualified by the stage's alias: a leaf that knows the name it reads, so what a fragment reads is read off it. */
+class Ref {
+  readonly text: string;
+  readonly input: string;
+  constructor(alias: string, input: string) {
+    this.text = `${alias}.${quote(input)}`;
+    this.input = input;
+  }
+}
+class Span {
+  readonly at: At;
+  readonly body: Frag;
+  constructor(at: At, body: Frag) {
+    this.at = at;
+    this.body = body;
+  }
+}
+const span = (at: At, ...body: Frag[]): Span => new Span(at, body);
+const EMPTY: ReadonlySet<string> = new Set();
+const joined = (items: readonly Frag[], between: string): Frag[] => items.flatMap((item, i) => (i ? [between, item] : [item]));
+
+interface Spanned { readonly start: number; end: number; readonly at: At }
+
+/** The text of a fragment, and the range of every span in it, outer ones first. A loop over an explicit stack, so depth costs no stack. */
+function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
+  const out: string[] = [];
+  const spans: Spanned[] = [];
+  let length = 0;
+  // A number on the stack is a span to close: the index of its entry.
+  const todo: (Frag | number)[] = [root];
+  while (todo.length) {
+    const next = todo.pop()!;
+    if (typeof next === "number") spans[next]!.end = length;
+    else if (typeof next === "string" || next instanceof Ref) {
+      const text = typeof next === "string" ? next : next.text;
+      out.push(text);
+      length += text.length;
+    } else if (next instanceof Span) {
+      todo.push(spans.push({ start: length, end: length, at: next.at }) - 1, next.body);
+    } else for (let i = next.length; i-- > 0; ) todo.push(next[i]!);
+  }
+  return { sql: out.join(""), spans: spans.filter((s) => s.end > s.start) };
+}
+
+/**
+ * The source map from the spans. An entry's path is made when that entry's `path` is first read, and kept: a path is as long
+ * as its node is deep, so all the paths of a chain together are quadratic in its length, and the usual reader wants one entry,
+ * the innermost at an offset. `path` is an own, enumerable accessor, so `JSON.stringify`, `structuredClone` and a spread
+ * carry it. Reading `map` itself costs time and memory linear in the SQL.
+ */
+function sourceMap(spans: readonly Spanned[]): readonly SourceMapEntry[] {
+  const paths = new Map<Place, readonly (string | number)[]>();
+  const pathOf = (place: Place): readonly (string | number)[] => {
+    const keys: (string | number)[] = [];
+    let base: readonly (string | number)[] = [];
+    for (let at: Place | null = place; at; at = at.up) {
+      const found = paths.get(at);
+      if (found) {
+        base = found;
+        break;
+      }
+      keys.push(at.key);
+    }
+    const path = Object.freeze([...base, ...keys.reverse()]);
+    paths.set(place, path);
+    return path;
+  };
+  return Object.freeze(
+    spans.map(({ start, end, at }) => {
+      let made: readonly (string | number)[] | undefined;
+      const entry = Object.defineProperty({}, "path", { enumerable: true, get: () => (made ??= pathOf(at.place)) }) as { path: readonly (string | number)[]; verb: number; range: readonly [number, number] };
+      entry.verb = at.verb;
+      entry.range = Object.freeze([start, end] as const);
+      return Object.freeze(entry);
+    }),
+  );
+}
+
+// ---- staging (spec §10, pass 4) -------------------------------------------------
+
+/**
+ * The most expression nodes a computed column may have, with everything it uses written out, and still be written again
+ * where a verb of its stage uses it (decision 0039). A verb that would write a larger one again closes the stage, and the
+ * next stage reads the column by name. Without a bound, `assign({ c: b.add(b) })` repeated doubles the text at each step;
+ * with one, the SQL stays linear in the plan (L13).
+ */
+export const REWRITE_MOST = 16;
+
+/** A column of a stage, as an expression over the stage's input. */
+interface Column {
+  readonly name: string;
+  readonly rt: RType;
+  /** The input column it is, when it is one: written where it is used, as the stage's alias and that name. */
+  readonly input?: string;
+  /** Where a projection named an input column: what its text in the output maps to. */
+  readonly ref?: At;
+  /** Otherwise its expression over the stage's input, in the span of the node that defined it: written again where it is used. */
+  readonly sql?: Frag;
+  /** Expression nodes with everything it uses written out: 1 for an input column. */
+  readonly size: number;
+  /** The plan node whose output it is: what the alias it leaves under maps to. */
+  readonly named: At;
+  /** Written already as a float key, every NaN one value and -0 the value 0 (S5). */
+  readonly keyed?: true;
+  /** It is a reduction, the `agg` node a measure wrote, moved or renamed since but not written inside another expression. */
+  readonly measure?: true;
+  /** It mentions an optional parameter still unbound, behind its presence flag: it may only be moved in its stage (decision 0039, point 5). */
+  readonly flagged?: true;
+}
+
+/** A predicate where it restricts, with the plan node it came from. */
+interface Clause { readonly at: At; readonly sql: Frag }
+
+/** One SELECT. Its slots in the order SQL evaluates them: WHERE, GROUP BY, HAVING, the projection, DISTINCT, ORDER BY, LIMIT. */
+interface Stage {
+  readonly source: Frag;
+  readonly alias: string;
+  /** The last verb that joined it: what its words map to. Everything in its text is of that verb or an earlier one. */
+  last: At;
+  /** The names its input columns are read under. */
+  readonly inputs: ReadonlySet<string>;
+  /** A table read under a name an expression could have: the stage only moves its columns, and no verb joins it (point 10). */
+  sealed?: true;
+  cols: readonly Column[];
+  readonly where: Clause[];
+  group: { readonly at: At; readonly keys: readonly Frag[] } | null;
+  readonly having: Clause[];
+  distinct: At | null;
+  order: { readonly at: At; readonly keys: readonly Frag[] } | null;
+  limit: { readonly at: At; readonly n: number; readonly offset: number } | null;
+  /** How many verbs have joined it. */
+  verbs: number;
+}
+
+/**
+ * The name of a stage's output where another stage reads it: its position, after `a` in one stage and `b` in the next, `_chdf_a1`.
+ * So no output alias of a stage that another reads has the name of a column of its own input, which is a table's column (never
+ * reserved) or the stage below's, named with the other letter (decision 0039, point 2). Alternating, and not numbered by stage,
+ * keeps every name as short at any depth, so the text stays linear in the plan (L13). The old analyzer on 26.8 with `prefer_column_name_to_alias = 1`
+ * moves an outer stage's predicate into the inner SELECT, where an output named after one of that stage's input columns reads as
+ * the input column again: wrong rows, or error 47 (measured by the conformance matrix, run 46043276978).
+ */
+const inner = (stage: Stage, i: number): string => `${RESERVED}${Number(stage.alias.slice(RESERVED.length)) % 2 ? "b" : "a"}${i}`;
+
+/** A name no expression can have: an identifier that is not a word the server reads as a literal (decision 0039, point 10). */
+const SAFE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const LITERAL = /^(null|true|false|nan|inf)$/i;
+
+/** The kinds of a single value, which a comparison and a hash tell apart alike once a float is its S5 key. */
+const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip)$/;
+
+/**
+ * `x IN l` of a bound list, or of the empty list, which is sent as one (S27). Beside an argument that can be NULL the server's `IN`
+ * is NULL for a NULL argument whatever the list, where the empty list holds nothing: there it is
+ * `((x IN l) AND materialize(notEmpty(l)))`. `materialize` makes the emptiness of the list a column of every row, so nothing folds:
+ * for a NULL argument it is `NULL AND 0`, which is 0, or `NULL AND 1`, which is NULL; for any other, `(x IN l) AND true`. The
+ * argument is written once, so a list test nested in a list test grows the text by a constant (L13). `(notEmpty(l) AND (x IN l))`
+ * folds when the list is empty and is refused as a key of GROUP BY by 26.8 with the analyzer off (error 215, seed 3550), and
+ * `((x IN l) AND ((x IS NOT NULL) OR notEmpty(l)))` writes the argument twice (experiment E18, decision 0040).
+ */
+function guarded(arg: { readonly sql: Frag; readonly rt: RType }, list: Frag): Frag {
+  const test: Frag = ["(", arg.sql, " IN ", list, ")"];
+  return arg.rt.nullable ? ["(", test, " AND materialize(notEmpty(", list, ")))"] : test;
+}
+
+let everyVerbApart = false;
+/**
+ * `run` with every verb in a stage of its own, as the printer staged before decision 0039: what the engine tests compare
+ * a staged plan with, because there no reference is by anything but a qualified name. Not public surface.
+ */
+export function apart<T>(run: () => T): T {
+  const was = everyVerbApart;
+  everyVerbApart = true;
+  try {
+    return run();
+  } finally {
+    everyVerbApart = was;
+  }
+}
+
+/**
+ * How many times an expression names each column, `times` over. An `in` beside a float writes its argument once more for each
+ * value that is not a literal, an `in` of a bound or empty list writes it once (its guard, `guarded`, does not write it again),
+ * and `nunique` writes its argument three times, as the S5 key.
+ */
+function uses(nodes: readonly Node[], times: number, into = new Map<string, number>()): Map<string, number> {
+  const visit = (node: Node, n: number): void => {
+    switch (node.kind) {
+      case "col": into.set(node.name, (into.get(node.name) ?? 0) + n); break;
+      case "unary": case "cast": visit(node.arg, n); break;
+      case "bin": visit(node.lhs, n); visit(node.rhs, n); break;
+      case "in": {
+        const listed = node.values.length === 0 || (node.values[0]!.kind === "param" && node.values[0]!.many === true);
+        visit(node.arg, listed ? n : n * (1 + node.values.filter((v) => v.kind !== "lit").length));
+        for (const v of node.values) visit(v, n);
+        break;
+      }
+      // nunique writes its argument as the S5 key, three times.
+      case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) visit(part, node.kernel === "nunique" && part !== node.where ? n * 3 : n); break;
+      default: break;
+    }
+  };
+  for (const node of nodes) visit(node, times);
+  return into;
+}
+
 class Printer {
   readonly params: BoundParam[] = [];
   #stages = 0;
   #literals = 0;
   readonly bound: Bound;
+  readonly #apart = everyVerbApart;
+  /** For an `and`, `or` or `not` rebuilt without what is omitted, where each operand it holds sits in the plan. */
+  readonly #moved = new WeakMap<Node, Readonly<Record<string, At>>>();
 
   constructor(bound: Bound) {
     this.bound = bound;
   }
 
-  // ---- stages ----------------------------------------------------------------
-  #stage(source: string, input: readonly Col[]): Stage {
-    return { source, alias: `${RESERVED}${this.#stages++}`, input, where: [], out: null, aggregated: false, groupBy: [], distinct: false, orderBy: [], limit: null };
+  /** The SQL of a chain: the stages from its scan up, in a loop, so a long chain costs no stack. */
+  build(root: PlanNode): Frag {
+    const chain: PlanNode[] = [];
+    for (let node: PlanNode | undefined = root; node; node = "source" in node ? node.source : undefined) chain.push(node);
+    let place: Place = { up: null, key: "root" };
+    const ats = chain.map((_, i) => {
+      const at = { place, verb: chain.length - 1 - i };
+      place = { up: place, key: "source" };
+      return at;
+    });
+    let stage: Stage | undefined;
+    for (let i = chain.length - 1; i >= 0; i--) stage = this.#verb(chain[i]!, ats[i]!, stage);
+    return this.#print(stage!);
   }
 
-  outputs(stage: Stage): readonly Col[] {
-    return stage.out ? stage.out.map(({ name, rt }) => ({ name, rt })) : stage.input;
+  /** A stage over `source`, whose columns are `input`, each read by the name `as` gives it there: its own, for a table. */
+  #open(source: Frag, input: readonly Col[], opener: At, as: (c: Col, i: number) => string = (c) => c.name): Stage {
+    const cols = input.map((c, i): Column => ({ name: c.name, rt: c.rt, input: as(c, i), size: 1, named: opener }));
+    return { source, alias: `${RESERVED}${this.#stages++}`, last: opener, inputs: new Set(cols.map((c) => c.input!)), cols, where: [], group: null, having: [], distinct: null, order: null, limit: null, verbs: 0 };
   }
 
-  print(stage: Stage): string {
-    const out = stage.out ?? stage.input.map((c) => ({ name: c.name, sql: `${stage.alias}.${quote(c.name)}`, rt: c.rt }));
-    const parts = [`SELECT ${stage.distinct ? "DISTINCT " : ""}${out.map((c) => `${c.sql} AS ${quote(c.name)}`).join(", ")}`, `FROM ${stage.source} AS ${stage.alias}`];
-    if (stage.where.length) parts.push(`WHERE ${stage.where.join(" AND ")}`);
-    if (stage.groupBy.length) parts.push(`GROUP BY ${stage.groupBy.join(", ")}`);
-    if (stage.orderBy.length) parts.push(`ORDER BY ${stage.orderBy.join(", ")}`);
-    if (stage.limit) parts.push(`LIMIT ${stage.limit.n}${stage.limit.offset ? ` OFFSET ${stage.limit.offset}` : ""}`);
-    // Concatenated, not joined: a join copies the text of every stage inside this one, once for each stage around it.
-    return parts.reduce((sql, part) => `${sql} ${part}`);
+  /**
+   * The stage a verb joins: this one, when SQL evaluates what the verb adds after everything the stage holds (`fits`)
+   * and no computed column larger than `REWRITE_MOST` would be written again; otherwise a new one that reads it.
+   * `used` is how often the verb names each column, and `kept` whether a column is still an output after it, where it
+   * is written once more. Written again means more often than the once it is written now, as an output.
+   */
+  #join(stage: Stage, at: At, fits: boolean, used?: ReadonlyMap<string, number>, kept?: (c: Column) => boolean, inside: ReadonlyMap<string, number> | undefined = used): Stage {
+    const large = used && [...used].some(([name, n]) => {
+      const c = this.#col(stage, name);
+      return c.sql !== undefined && (c.size > REWRITE_MOST || c.flagged) && n + (kept!(c) ? 1 : 0) > 1;
+    });
+    // A column that holds a presence flag is only ever moved: inside another expression or a clause it could stand under a
+    // `not`, where no flag is written (spec §10, pass 3), so there it is read by name from the next stage.
+    const flagged = inside && [...inside.keys()].some((name) => this.#col(stage, name).flagged);
+    if (fits && !stage.sealed && !large && !flagged && !(this.#apart && stage.verbs > 0)) {
+      stage.verbs++;
+      stage.last = at;
+      return stage;
+    }
+    return this.#close(stage, at);
   }
 
-  #wrap(stage: Stage): Stage {
-    return this.#stage(`(${this.print(stage)})`, this.outputs(stage));
+  /** A new stage, opened by the verb at `at`, that reads `stage` under internal names. */
+  #close(stage: Stage, at: At): Stage {
+    const next = this.#open(["(", this.#print(stage, true), ")"], stage.cols, at, (_, i) => inner(stage, i));
+    next.verbs = 1;
+    return next;
   }
 
-  /** A stage that has only been scanned and filtered: its outputs are still its inputs. */
-  #plain(stage: Stage): boolean {
-    return stage.out === null && !stage.aggregated && !stage.distinct;
+  /**
+   * A verb that gives names (a projection, `rename`, an aggregation) or makes a moved column a computed one (`distinct`), `apply`, on the stage `#join` gave it. Where it joined
+   * and then a computed column has the name of an input column that the rest of the stage reads and it does not
+   * (`#hidden`), the verb is taken back, parameters and all, and applied again in a stage of its own (decision 0039, point 9).
+   */
+  #naming(stage: Stage, before: Stage, mark: { readonly verbs: number; readonly last: At }, at: At, apply: (s: Stage) => void): Stage {
+    if (stage !== before) {
+      apply(stage);
+      return stage;
+    }
+    const saved = { cols: stage.cols, where: stage.where.length, group: stage.group, distinct: stage.distinct, params: this.params.length, literals: this.#literals };
+    apply(stage);
+    if (this.#hidden(stage) === undefined) return stage;
+    Object.assign(stage, { cols: saved.cols, group: saved.group, distinct: saved.distinct, verbs: mark.verbs, last: mark.last });
+    stage.where.length = saved.where;
+    this.params.length = saved.params;
+    this.#literals = saved.literals;
+    const next = this.#close(stage, at);
+    apply(next);
+    return next;
   }
 
-  build(node: PlanNode): Stage {
+  /**
+   * The name of a computed output that hides an input column of its stage: it has the name the stage reads that column under,
+   * its own text does not read it, and the rest of the stage's text (WHERE, GROUP BY, HAVING, ORDER BY, every other output)
+   * does. Under the old analyzer such an alias can hide the column from the table, and what reads it after finds nothing
+   * (26.8, error 47; decision 0039, point 9). What is read is read off the SQL itself, so what the printer dropped or folded reads nothing.
+   */
+  #hidden(s: Stage): string | undefined {
+    const hiding = s.cols.filter((c) => c.sql !== undefined && s.inputs.has(c.name) && !this.#reads(c.sql).has(c.name));
+    if (!hiding.length) return undefined;
+    const rest: Frag[] = [...s.where.map((w) => w.sql), ...(s.group?.keys ?? []), ...s.having.map((h) => h.sql), ...(s.order?.keys ?? [])];
+    return hiding.find((c) => [...rest, ...s.cols.filter((other) => other !== c).map((other) => this.#value(other, s))].some((part) => this.#reads(part).has(c.name)))?.name;
+  }
+
+  readonly #read = new WeakMap<object, ReadonlySet<string>>();
+  /** The input columns a fragment reads, by the names its stage reads them under. Kept for each fragment, which may stand in many places. */
+  #reads(frag: Frag): ReadonlySet<string> {
+    if (typeof frag === "string") return EMPTY;
+    const known = this.#read.get(frag);
+    if (known) return known;
+    let found: ReadonlySet<string>;
+    if (frag instanceof Ref) found = new Set([frag.input]);
+    else {
+      const parts = frag instanceof Span ? [frag.body] : (frag as readonly Frag[]);
+      const union = new Set<string>();
+      for (const part of parts) for (const name of this.#reads(part)) union.add(name);
+      found = union;
+    }
+    this.#read.set(frag, found);
+    return found;
+  }
+
+  #verb(node: PlanNode, at: At, stage: Stage | undefined): Stage {
+    if (node.kind === "scan") {
+      const name = sourceKey(node.database, node.table);
+      const stage = this.#open(span(at, name), this.bound.sources.get(name)!, at);
+      // On 26.8 without the analyzer, a filter that folds to a constant is named by its text (`0`, `false`, `_CAST(0, 'UInt8')`),
+      // and a column of the table with that name is taken for it: wrong rows (experiment E16). A table with a column named as an
+      // expression could be is read in a stage that only moves its columns to internal names (decision 0039, point 10).
+      if (stage.cols.some((c) => !SAFE.test(c.input!) || LITERAL.test(c.input!))) stage.sealed = true;
+      return stage;
+    }
+    if (!stage) return defect(node.kind);
     switch (node.kind) {
-      case "scan": {
-        const name = sourceKey(node.database, node.table);
-        return this.#stage(name, this.bound.sources.get(name)!);
-      }
       case "filter": {
-        let stage = this.build(node.source);
-        if (!this.#plain(stage) || stage.limit) stage = this.#wrap(stage);
-        for (const predicate of node.predicates) {
-          const kept = this.#where(predicate, stage);
-          if (kept) stage.where.push(kept);
-        }
+        // Before a grouping a predicate is in WHERE, after one in HAVING. A filter after a sort joins: filtered and then ordered is the same rows.
+        // After a grouping with no key it opens a stage: 26.8 without the analyzer moves a HAVING that names no reduction in front of
+        // the aggregation, where the one row of no rows is still made (experiment E16, decision 0039, point 10).
+        const kept = node.predicates.map((predicate, i) => this.#kept(predicate, below(at, "predicates", i))).filter((p): p is readonly [Node, At] => p !== null);
+        stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
+        for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
         return stage;
       }
       case "project": {
-        let stage = this.build(node.source);
-        if (!this.#plain(stage)) stage = this.#wrap(stage);
-        const made = node.exprs.map(([name, expr]) => ({ name, ...this.expr(expr, stage) }));
-        if (node.mode === "select") stage.out = made;
-        else {
-          const replaced = new Map(made.map((c) => [c.name, c]));
-          const kept = stage.input.map((c) => replaced.get(c.name) ?? { name: c.name, sql: `${stage.alias}.${quote(c.name)}`, rt: c.rt });
-          stage.out = [...kept, ...made.filter((c) => !stage.input.some((i) => i.name === c.name))];
-        }
-        return stage;
+        // A projection changes neither which rows there are nor their order, so it joins after a sort or a limit.
+        const replaced = new Set(node.exprs.map(([name]) => name));
+        const s0 = stage;
+        const carried = node.exprs.some(([, expr]) => expr.kind === "col" && this.#col(s0, expr.name).measure) || (node.mode === "assign" && stage.cols.some((c) => c.measure && !replaced.has(c.name)));
+        // Named as it is, a column is moved; inside any other expression it is used.
+        const inside = uses(node.exprs.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1);
+        const mark = { verbs: stage.verbs, last: stage.last };
+        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
+        return this.#naming(joined, s0, mark, at, (s) => {
+          const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
+          if (node.mode === "select") s.cols = made;
+          else {
+            const byName = new Map(made.map((c) => [c.name, c]));
+            s.cols = [...s.cols.map((c) => byName.get(c.name) ?? c), ...made.filter((c) => !s.cols.some((old) => old.name === c.name))];
+          }
+        });
       }
       case "drop":
       case "rename": {
-        let stage = this.build(node.source);
-        if (!this.#plain(stage)) stage = this.#wrap(stage);
         const renamed = new Map(node.kind === "rename" ? node.pairs : []);
         const dropped = new Set(node.kind === "drop" ? node.names : []);
-        stage.out = stage.input
-          .filter((c) => !dropped.has(c.name))
-          .map((c) => ({ name: renamed.get(c.name) ?? c.name, sql: `${stage.alias}.${quote(c.name)}`, rt: c.rt }));
-        return stage;
+        const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
+        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))));
+        return this.#naming(joined, before, mark, at, (s) => {
+          s.cols = s.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
+        });
       }
       case "aggregate": {
-        let stage = this.build(node.source);
-        if (!this.#plain(stage) || stage.orderBy.length || stage.limit) stage = this.#wrap(stage);
-        const keys = node.keys.map(([name, expr]) => ({ name, ...this.expr(expr, stage) }));
-        if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) stage.where.push(`(${key.sql} IS NOT NULL)`);
-        const measures = node.measures.map(([name, expr]) => ({ name, ...this.expr(expr, stage) }));
-        // A float key is grouped by what it means, not by its bits (S5).
-        const grouped = keys.map((key) => ({ ...key, sql: identity(key.sql, key.rt) }));
-        stage.aggregated = true;
-        stage.groupBy = grouped.map((k) => k.sql);
-        stage.out = [...grouped, ...measures];
-        return stage;
+        // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped and it can be NULL.
+        const s1 = stage;
+        const used = new Map<string, number>();
+        for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
+        uses(node.measures.map(([, expr]) => expr), 1, used);
+        const mark = { verbs: stage.verbs, last: stage.last };
+        const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
+        return this.#naming(joined, s1, mark, at, (s) => {
+          const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
+          if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
+          const measures = node.measures.map(([name, expr], i): Column => {
+            const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
+            return expr.kind === "agg" ? { ...made, measure: true } : made;
+          });
+          // A float key is grouped by what it means, not by its bits (S5).
+          const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
+          s.group = { at, keys: grouped.map((key) => this.#value(key, s)) };
+          s.cols = [...grouped, ...measures];
+        });
       }
       case "distinct": {
-        let stage = this.build(node.source);
-        if (stage.aggregated || stage.distinct || stage.orderBy.length || stage.limit) stage = this.#wrap(stage);
-        // Rows are one row when their values are one value: every NaN is one, and -0 is 0 (S5).
-        if (this.outputs(stage).some((c) => c.rt.kind === "float")) {
-          const out = stage.out ?? stage.input.map((c) => ({ name: c.name, sql: `${stage.alias}.${quote(c.name)}`, rt: c.rt }));
-          stage.out = out.map((c) => ({ ...c, sql: identity(c.sql, c.rt) }));
-        }
-        stage.distinct = true;
-        return stage;
+        // The S5 key writes a float three times, so a computed float past the bound, or one that holds a presence flag, is not
+        // wrapped in place: the stage closes and the key is over a column read by name.
+        const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
+        const joined = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
+        // Rows are one row when their values are one value: every NaN is one, and -0 is 0 (S5). The key makes a moved float column
+        // a computed one, which can hide an input column as a projection can, so distinct is held to the same rule (point 9).
+        return this.#naming(joined, before, mark, at, (s) => {
+          s.cols = s.cols.map((c) => this.#keyed(c, s, at));
+          s.distinct = at;
+        });
       }
       case "sort": {
-        let stage = this.build(node.source);
-        if (!this.#plain(stage) || stage.limit) stage = this.#wrap(stage);
-        stage.orderBy = node.keys.map((key) => this.#sortKey(key, stage));
+        // A sort after a sort replaces it: the order among ties is arbitrary (S1, S2), so the earlier order cannot show.
+        // It joins a stage that holds DISTINCT only when every output is a scalar. With ORDER BY beside it, 26.8 tells the rows
+        // of DISTINCT apart by comparing them, so an array or a map that holds NaN or both zeros is fewer rows than DISTINCT alone
+        // makes, which tells them apart by their bits (conformance run 46043276978, decision 0039). A scalar float is written
+        // as its S5 key, where the two agree.
+        stage = this.#join(stage, at, !stage.limit && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
+        const s = stage;
+        stage.order = { at, keys: node.keys.map((key, i) => [this.expr(key.expr, below(at, "keys", i, "expr"), s).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]) };
         return stage;
       }
       case "limit": {
-        let stage = this.build(node.source);
-        if (stage.limit) stage = this.#wrap(stage);
-        stage.limit = { n: node.n, offset: node.offset };
+        stage = this.#join(stage, at, !stage.limit);
+        stage.limit = { at, n: node.n, offset: node.offset };
         return stage;
       }
       default:
@@ -262,15 +575,128 @@ class Printer {
     }
   }
 
-  #sortKey(key: SortKey, stage: Stage): string {
-    return `${this.expr(key.expr, stage).sql} ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`;
+  #col(stage: Stage, name: string): Column {
+    return stage.cols.find((c) => c.name === name) ?? defect(name);
+  }
+
+  /** A column as its text where it is written: an input column by the stage's alias, and a computed one as its expression. */
+  #value(c: Column, stage: Stage): Frag {
+    if (c.sql !== undefined) return c.sql;
+    const text = new Ref(stage.alias, c.input!);
+    return c.ref ? span(c.ref, text) : text;
+  }
+
+  /** What a projection, a key or a measure makes. Naming a column moves it: an input column stays one, and a computed one keeps its expression. */
+  #column(name: string, expr: Node, at: At, named: At, stage: Stage): Column {
+    if (expr.kind === "col") {
+      const c = this.#col(stage, expr.name);
+      return c.sql === undefined ? { name, rt: c.rt, input: c.input!, ref: at, size: 1, named } : { ...c, name, named };
+    }
+    const { sql, rt } = this.expr(expr, at, stage);
+    return { name, rt, sql, size: this.#size(expr, stage), named, ...(this.#flags(expr, stage) ? { flagged: true as const } : {}) };
+  }
+
+  /** Whether an expression mentions an optional parameter still unbound, itself or in a column it uses. */
+  #flags(node: Node, stage: Stage): boolean {
+    switch (node.kind) {
+      case "param": return this.bound.flagged.has(node.name);
+      case "col": return this.#col(stage, node.name).flagged === true;
+      case "unary": case "cast": return this.#flags(node.arg, stage);
+      case "bin": return this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
+      case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
+      case "agg": return (node.where ? [...node.args, node.where] : node.args).some((part) => this.#flags(part, stage));
+      default: return false;
+    }
+  }
+
+  /** Whether the S5 key would wrap a column where it stands: a computed float not yet a key. */
+  #wrapped(c: Column): boolean {
+    return c.rt.kind === "float" && !c.keyed && c.sql !== undefined;
+  }
+
+  /**
+   * Whether a stage stays an aggregation after a projection, `carried` being whether some output still is a reduction as a
+   * measure wrote it, moved or renamed and not inside another expression (`Column.measure`). A grouping with no key is one only while a reduction is written in it: `agg(...).assign({ n: 1 })`
+   * alone would be a row for every input row. A new expression over reductions is not enough, because the server may fold it
+   * to a constant: `optimize_redundant_comparisons` folds `sum(x) >= 7 AND sum(x) <= 0` to false, and over no rows the stage
+   * then gives no row where it should give one (§17, decision 0038). So a projection that keeps none opens a stage there.
+   */
+  #aggregates(stage: Stage, carried: boolean): boolean {
+    return !stage.group || stage.group.keys.length > 0 || carried;
+  }
+
+  /** A float column as a key (S5), once. */
+  #keyed(c: Column, stage: Stage, at: At): Column {
+    if (c.rt.kind !== "float" || c.keyed) return c;
+    return { name: c.name, rt: c.rt, sql: span(at, identity(this.#value(c, stage), c.rt)), size: c.size, named: c.named, keyed: true, ...(c.flagged ? { flagged: true as const } : {}) };
+  }
+
+  /** Expression nodes with every column written out. */
+  #size(node: Node, stage: Stage): number {
+    switch (node.kind) {
+      case "col": return this.#col(stage, node.name).size;
+      case "param": return 1;
+      case "unary": case "cast": return 1 + this.#size(node.arg, stage);
+      case "bin": return 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
+      case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
+      case "agg": return (node.where ? [...node.args, node.where] : node.args).reduce((n, part) => n + this.#size(part, stage), 1);
+      default: return 1;
+    }
+  }
+
+  /** A stage's SQL. Inside another stage (`within`) its outputs leave under internal names (`inner`), and only the outermost gives the user's. */
+  #print(s: Stage, within = false): Span {
+    // Where the outputs leave under the user's names, none hides an input column the stage reads: `#naming` decided that.
+    const hiding = within ? undefined : this.#hidden(s);
+    if (hiding !== undefined) fail("E-INTERNAL", `The output ${JSON.stringify(hiding)} hides an input column its stage reads (decision 0039, point 9).`);
+    // A table read under unsafe names is only moved; and no HAVING follows a grouping with no key (point 10).
+    if (s.sealed && (s.where.length || s.group || s.having.length || s.distinct || s.order || s.limit || s.cols.some((c) => c.sql !== undefined))) fail("E-INTERNAL", "A stage that reads a table with a column named as an expression could be does more than move its columns (decision 0039, point 10).");
+    if (s.group && s.group.keys.length === 0 && s.having.length) fail("E-INTERNAL", "A HAVING after a grouping with no key (decision 0039, point 10).");
+    const parts: Frag[] = ["SELECT "];
+    if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
+    s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(within ? inner(s, i) : c.name))));
+    parts.push(" FROM ", s.source, " AS ", s.alias);
+    const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
+    if (s.where.length) clause(s.where.at(-1)!.at, "WHERE ", s.where.map((w) => w.sql), " AND ");
+    if (s.group?.keys.length) clause(s.group.at, "GROUP BY ", s.group.keys, ", ");
+    if (s.having.length) clause(s.having.at(-1)!.at, "HAVING ", s.having.map((h) => h.sql), " AND ");
+    if (s.order) clause(s.order.at, "ORDER BY ", s.order.keys, ", ");
+    if (s.limit) parts.push(" ", span(s.limit.at, `LIMIT ${s.limit.n}${s.limit.offset ? ` OFFSET ${s.limit.offset}` : ""}`));
+    return span(s.last, parts);
   }
 
   // ---- optional parameters (S26) ---------------------------------------------
-  /** A predicate where it restricts, a filter or the `where` of a reduction, without what is omitted: undefined when nothing is left. */
-  #where(node: Node, stage: Stage): string | undefined {
-    const kept = keep(node, this.bound.omitted);
-    return kept ? (this.bound.flagged.size ? this.#flag(kept, stage)[0] : this.expr(kept, stage).sql) : undefined;
+  /** Where an operand sits: below its parent, unless the parent was rebuilt without what is omitted. */
+  #child(parent: Node, at: At, key: string): At {
+    return this.#moved.get(parent)?.[key] ?? below(at, key);
+  }
+
+  /** `keep`, and where what is left sits: a part rebuilt around what was removed remembers where each of its operands is. */
+  #kept(node: Node, at: At): readonly [Node, At] | null {
+    const omitted = this.bound.omitted;
+    if (omitted.size === 0) return [node, at];
+    if (node.kind === "bin" && (node.op === "AND" || node.op === "OR")) {
+      const lhs = this.#kept(node.lhs, below(at, "lhs"));
+      const rhs = this.#kept(node.rhs, below(at, "rhs"));
+      if (!lhs || !rhs) return lhs ?? rhs;
+      if (lhs[0] === node.lhs && rhs[0] === node.rhs) return [node, at];
+      const made: Node = { ...node, lhs: lhs[0], rhs: rhs[0] };
+      this.#moved.set(made, { lhs: lhs[1], rhs: rhs[1] });
+      return [made, at];
+    }
+    if (node.kind === "unary" && node.op === "NOT") {
+      const arg = this.#kept(node.arg, below(at, "arg"));
+      if (!arg || arg[0] === node.arg) return arg && [node, at];
+      const made: Node = { ...node, arg: arg[0] };
+      this.#moved.set(made, { arg: arg[1] });
+      return [made, at];
+    }
+    return mentions(node, omitted).size ? null : [node, at];
+  }
+
+  /** A predicate where it restricts, a filter or the `where` of a reduction, once what is omitted is removed (`#kept`). */
+  #restrict([node, at]: readonly [Node, At], stage: Stage): Frag {
+    return this.bound.flagged.size ? this.#flag(node, at, stage)[0] : this.expr(node, at, stage).sql;
   }
 
   /**
@@ -287,29 +713,33 @@ class Printer {
    *
    * No flag is written under a `not`: the server does not read the key through `NOT (1 AND criterion)`, which is
    * what a flag under one folds to (measured, decision 0032). So a `not` over anything that mentions a flagged
-   * parameter is written on the criteria themselves, `negated`: under it an `and` is the `or` of its negated
-   * operands and an `or` the `and` of them, which says the same of every row, NULL included.
+   * parameter is written on the criteria themselves, `not` being where that `not` stands: under it an `and` is
+   * the `or` of its negated operands and an `or` the `and` of them, which says the same of every row, NULL included.
    *
    * What comes back is the predicate beside an `and`, and beside an `or`.
    */
-  #flag(node: Node, stage: Stage, negated = false): readonly [and: string, or: string] {
+  #flag(node: Node, at: At, stage: Stage, not?: At): readonly [and: Frag, or: Frag] {
     const flags = [...mentions(node, this.bound.flagged)].reverse().map(flagOf);
-    if (flags.length && node.kind === "unary" && node.op === "NOT") return this.#flag(node.arg, stage, !negated);
+    if (flags.length && node.kind === "unary" && node.op === "NOT") return this.#flag(node.arg, this.#child(node, at, "arg"), stage, not ? undefined : at);
     if (flags.length && node.kind === "bin" && (node.op === "AND" || node.op === "OR")) {
-      const l = this.#flag(node.lhs, stage, negated);
-      const r = this.#flag(node.rhs, stage, negated);
+      const l = this.#flag(node.lhs, this.#child(node, at, "lhs"), stage, not);
+      const r = this.#flag(node.rhs, this.#child(node, at, "rhs"), stage, not);
       const goes = this.#goes(node);
-      if ((node.op === "AND") !== negated) {
-        const body = `(${l[0]} AND ${r[0]})`;
-        return [body, goes ? `(${guard(goes, 1, " OR ")} AND ${body})` : body];
+      if ((node.op === "AND") !== (not !== undefined)) {
+        const body = span(at, "(", l[0], " AND ", r[0], ")");
+        return [body, goes ? span(at, "(", guard(goes, 1, " OR "), " AND ", body, ")") : body];
       }
-      const body = `(${l[1]} OR ${r[1]})`;
-      return [goes ? `(${guard(goes, 0, " AND ")} OR ${body})` : body, body];
+      const body = span(at, "(", l[1], " OR ", r[1], ")");
+      return [goes ? span(at, "(", guard(goes, 0, " AND "), " OR ", body, ")") : body, body];
     }
     // A criterion, or a predicate no flag is in: written as it is, behind the flags of the parameters it mentions.
-    const { sql } = this.expr(node, stage);
-    const criterion = negated ? `(NOT ${sql})` : sql;
-    return [flags.reduce((inner, flag) => `(${flag} = 0 OR ${inner})`, criterion), flags.reduce((inner, flag) => `(${flag} = 1 AND ${inner})`, criterion)];
+    const { sql } = this.expr(node, at, stage);
+    const criterion = not ? span(not, "(NOT ", sql, ")") : sql;
+    if (!flags.length) return [criterion, criterion];
+    return [
+      span(at, flags.reduce<Frag>((inner, flag) => ["(", flag, " = 0 OR ", inner, ")"], criterion)),
+      span(at, flags.reduce<Frag>((inner, flag) => ["(", flag, " = 1 AND ", inner, ")"], criterion)),
+    ];
   }
 
   /**
@@ -329,11 +759,22 @@ class Printer {
   }
 
   // ---- expressions -----------------------------------------------------------
-  /** `compared` is whether the expression is an operand of a comparison, where the zone of an instant's type says nothing. */
-  expr(node: Node, stage: Stage, compared = false): { sql: string; rt: RType } {
+  /**
+   * An expression over the stage's input, in the span of its node. A column the stage computed is its expression,
+   * written again in the span of the node that defined it: no reference inside a stage is by an output alias (decision 0039).
+   * `compared` is whether the expression is an operand of a comparison, where the zone of an instant's type says nothing.
+   */
+  expr(node: Node, at: At, stage: Stage, compared = false): { sql: Frag; rt: RType } {
+    if (node.kind === "col") {
+      const c = this.#col(stage, node.name);
+      return { sql: c.sql ?? span(at, new Ref(stage.alias, c.input!)), rt: c.rt };
+    }
+    const { sql, rt } = this.#node(node, at, stage, compared);
+    return { sql: span(at, sql), rt };
+  }
+
+  #node(node: Node, at: At, stage: Stage, compared: boolean): { sql: Frag; rt: RType } {
     switch (node.kind) {
-      case "col":
-        return { sql: `${stage.alias}.${quote(node.name)}`, rt: stage.input.find((c) => c.name === node.name)?.rt ?? defect(node.name) };
       case "lit": {
         const name = `${RESERVED}p${this.#literals++}`;
         const type = slotType(node.type);
@@ -345,94 +786,122 @@ class Printer {
         return { sql: stated(slot(node.name, type), rt.text, type, compared), rt };
       }
       case "unary": {
-        const arg = this.expr(node.arg, stage);
+        // isNull() and notNull() of an argument whose type is known, cannot hold NULL and can be made Nullable (a scalar) test it
+        // over `toNullable`: the server then tests each row instead of folding the test to a constant by the type, and the text still
+        // names what it tests. A constant would drop the argument: a reduction under it would leave no aggregation, and a filter
+        // that names no column lets 26.8 without the analyzer read one of its own choosing (experiment E18, decision 0040).
+        if (node.op === "IS_NULL" || (node.op === "NOT" && node.arg.kind === "unary" && node.arg.op === "IS_NULL")) {
+          const test = node.op === "IS_NULL" ? { node, at } : { node: node.arg as Extract<Node, { kind: "unary" }>, at: this.#child(node, at, "arg") };
+          const tested = this.expr(test.node.arg, this.#child(test.node, test.at, "arg"), stage);
+          const lifted = !tested.rt.nullable && SCALAR.test(tested.rt.kind);
+          const isNull: Frag = ["(", lifted ? ["toNullable(", tested.sql, ")"] : tested.sql, " IS NULL)"];
+          return node.op === "IS_NULL" ? { sql: isNull, rt: BOOL } : { sql: ["(NOT ", span(test.at, isNull), ")"], rt: BOOL };
+        }
+        const arg = this.expr(node.arg, this.#child(node, at, "arg"), stage);
         switch (node.op) {
-          case "NOT": return { sql: `(NOT ${arg.sql})`, rt: arg.rt };
-          case "IS_NULL": return { sql: `(${arg.sql} IS NULL)`, rt: BOOL };
+          case "NOT": return { sql: ["(NOT ", arg.sql, ")"], rt: arg.rt };
           case "NEG": {
             // The server negates a UInt64 and a UInt128 in a signed type of the same width, which wraps. One size up does not.
             const rt = negatedType(arg.rt);
-            return { sql: /^UInt(64|128)$/.test(arg.rt.text) ? `negate(to${rt.text}(${arg.sql}))` : `negate(${arg.sql})`, rt };
+            return { sql: /^UInt(64|128)$/.test(arg.rt.text) ? [`negate(to${rt.text}(`, arg.sql, "))"] : ["negate(", arg.sql, ")"], rt };
           }
-          case "ABS": return { sql: `abs(${arg.sql})`, rt: absoluteType(arg.rt) };
+          case "ABS": return { sql: ["abs(", arg.sql, ")"], rt: absoluteType(arg.rt) };
           default: return defect(node.op);
         }
       }
       case "cast": {
         // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
         // What is pinned on the engine is what `widen()` writes: the next size up, and pass 1 lets no other cast through.
-        const arg = this.expr(node.arg, stage);
-        return { sql: `to${node.to}(${arg.sql})`, rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
+        const arg = this.expr(node.arg, below(at, "arg"), stage);
+        return { sql: [`to${node.to}(`, arg.sql, ")"], rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
       }
       case "bin":
-        return this.#bin(node, stage);
+        return this.#bin(node, at, stage);
       case "in": {
         // The `or` of `eq` over the list (S27). The empty list holds nothing, NULL included: the server's `IN` of an empty
-        // bound list is NULL for a NULL value, so beside a value that can be NULL the list is asked whether it is empty first.
-        const arg = this.expr(node.arg, stage, true);
+        // bound list is NULL for a NULL value, so beside a value that can be NULL a NULL value is asked whether the list is empty (`guarded`).
+        const arg = this.expr(node.arg, below(at, "arg"), stage, true);
         const first = node.values[0];
         if (first?.kind === "param" && first.many) {
-          const list = this.expr(first, stage, true).sql;
-          return { sql: arg.rt.nullable ? `(notEmpty(${list}) AND (${arg.sql} IN ${list}))` : `(${arg.sql} IN ${list})`, rt: nullable(BOOL, arg.rt.nullable) };
+          const list = this.expr(first, below(at, "values", 0), stage, true).sql;
+          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable) };
         }
-        if (node.values.length === 0) return { sql: "false", rt: BOOL };
+        // The empty written list is written as a bound one is: a parameter of the printer's own, typed as a bound list beside this
+        // argument would be, sent empty. So the text names the argument, as every isIn does, and is no constant: a constant would drop
+        // the argument (a reduction under it, a column a filter reads) and is a position as a key (experiment E18, decision 0040).
+        if (node.values.length === 0) {
+          if (arg.rt.kind === "any" || arg.rt.text === "") return defect("an empty list beside an argument of no known type");
+          const name = `${RESERVED}p${this.#literals++}`;
+          const type = slotType(`Array(${nullable(arg.rt, false).text})`);
+          this.params.push({ name, type, value: [] as unknown as Canonical });
+          const list = slot(name, type);
+          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable) };
+        }
         const float = arg.rt.kind === "float";
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
         const zeros = new Set(node.values.flatMap((v) => (v.kind === "lit" && /^-?0$/.test(String(v.value)) ? [String(v.value)] : [])));
-        const values = node.values.flatMap((v): Node[] => {
+        const values = node.values.flatMap((v, i): (readonly [Node, At])[] => {
+          const where = below(at, "values", i);
           if (float && v.kind !== "lit") return [];
           const twin = float && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
-          if (!twin || zeros.has(twin)) return [v];
+          if (!twin || zeros.has(twin)) return [[v, where]];
           zeros.add(twin);
-          return [v, { kind: "lit", type: arg.rt.text, value: twin }];
+          return [[v, where], [{ kind: "lit", type: arg.rt.text, value: twin }, where]];
         });
-        const terms = values.length ? [`(${arg.sql} IN (${values.map((v) => this.expr(v, stage, true).sql).join(", ")}))`] : [];
+        const terms: Frag[] = values.length ? [["(", arg.sql, " IN (", ...joined(values.map(([v, where]) => this.expr(v, where, stage, true).sql), ", "), "))"]] : [];
         // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
         // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
         // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
-        if (float) for (const v of node.values) if (v.kind !== "lit") terms.push(`(${arg.sql} = ${this.expr(v, stage, true).sql})`);
-        return { sql: terms.reduce((joined, term) => `(${joined} OR ${term})`), rt: nullable(BOOL, arg.rt.nullable) };
+        if (float) node.values.forEach((v, i) => v.kind !== "lit" && terms.push(["(", arg.sql, " = ", this.expr(v, below(at, "values", i), stage, true).sql, ")"]));
+        return { sql: terms.reduce((all, term) => ["(", all, " OR ", term, ")"]), rt: nullable(BOOL, arg.rt.nullable) };
       }
       case "agg":
-        return this.#agg(node, stage);
+        return this.#agg(node, at, stage);
       default:
         return defect(node.kind);
     }
   }
 
-  #bin(node: Extract<Node, { kind: "bin" }>, stage: Stage): { sql: string; rt: RType } {
+  #bin(node: Extract<Node, { kind: "bin" }>, at: At, stage: Stage): { sql: Frag; rt: RType } {
     const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
-    const left = this.expr(node.lhs, stage, compared);
-    const rhs = this.expr(node.rhs, stage, compared);
+    const left = this.expr(node.lhs, this.#child(node, at, "lhs"), stage, compared);
+    const rhs = this.expr(node.rhs, this.#child(node, at, "rhs"), stage, compared);
     const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "", MOD_OR_NULL: "" } as const;
-    if (node.op === "DIV") return { sql: `(toFloat64(${left.sql}) / toFloat64(${rhs.sql}))`, rt: quotientType(left.rt, rhs.rt) };
-    if (node.op === "POW") return { sql: `pow(${asFloat(left)}, ${asFloat(rhs)})`, rt: powerType(left.rt, rhs.rt) };
+    if (node.op === "DIV") return { sql: ["(toFloat64(", left.sql, ") / toFloat64(", rhs.sql, "))"], rt: quotientType(left.rt, rhs.rt) };
+    if (node.op === "POW") return { sql: ["pow(", asFloat(left), ", ", asFloat(rhs), ")"], rt: powerType(left.rt, rhs.rt) };
     if (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") {
       const float = left.rt.kind === "float" || rhs.rt.kind === "float";
-      return { sql: `(${float ? asFloat(left) : left.sql} ${symbol[node.op]} ${float ? asFloat(rhs) : rhs.sql})`, rt: arithmeticType(node.op, left.rt, rhs.rt) };
+      return { sql: ["(", float ? asFloat(left) : left.sql, ` ${symbol[node.op]} `, float ? asFloat(rhs) : rhs.sql, ")"], rt: arithmeticType(node.op, left.rt, rhs.rt) };
     }
-    return { sql: `(${left.sql} ${symbol[node.op]} ${rhs.sql})`, rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
+    return { sql: ["(", left.sql, ` ${symbol[node.op]} `, rhs.sql, ")"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
   }
 
-  #agg(node: Extract<Node, { kind: "agg" }>, stage: Stage): { sql: string; rt: RType } {
+  #agg(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage): { sql: Frag; rt: RType } {
     // An omitted parameter removes its criterion here as in a filter, and a where left with nothing restricts nothing (S26).
-    const condition = node.where && this.#where(node.where, stage);
+    const kept = node.where && this.#kept(node.where, below(at, "where"));
+    const condition = kept ? this.#restrict(kept, stage) : undefined;
     const first = node.args[0];
-    if (node.kernel === "count" && !first) return { sql: condition ? `countIf(${condition})` : "count()", rt: UINT64 };
+    if (node.kernel === "count" && !first) return { sql: condition ? ["countIf(", condition, ")"] : "count()", rt: UINT64 };
     if (!first) return defect(node.kernel);
-    const input = this.expr(first, stage);
-    const arg = condition ? `if(${condition}, ${input.sql}, NULL)` : input.sql;
+    const input = this.expr(first, below(at, "args", 0), stage);
+    const arg: Frag = condition ? ["if(", condition, ", ", input.sql, ", NULL)"] : input.sql;
     switch (node.kernel) {
-      case "count": return { sql: `count(${arg})`, rt: UINT64 };
-      case "nunique": return { sql: `uniqExact(${identity(arg, input.rt)})`, rt: UINT64 };
-      case "sum": return { sql: `ifNull(${exactSum(arg, input.rt)}, 0)`, rt: sumType(input.rt) };
-      case "mean": return { sql: `avgOrNull(${exactMean(arg, input.rt)})`, rt: nullable(FLOAT) };
-      case "min": return { sql: `minOrNull(${arg})`, rt: nullable(input.rt) };
-      case "max": return { sql: `maxOrNull(${arg})`, rt: nullable(input.rt) };
+      case "count": return { sql: ["count(", arg, ")"], rt: UINT64 };
+      case "nunique": {
+        // An argument that can be NULL, written as an input column of its stage, is counted where it is not NULL: 26.8 rewrites
+        // uniqExact of a subquery's only GROUP BY key or DISTINCT column to a count of its rows (`optimize_uniq_to_count`), which
+        // counts the NULL group (experiment E17, decision 0040). Anything else is already an expression, or cannot be NULL.
+        const bare = !condition && input.rt.nullable && input.rt.kind !== "float" && first.kind === "col" && this.#col(stage, first.name).sql === undefined;
+        return { sql: bare ? ["uniqExactIf(", arg, ", (", arg, " IS NOT NULL))"] : ["uniqExact(", identity(arg, input.rt), ")"], rt: UINT64 };
+      }
+      case "sum": return { sql: ["ifNull(", exactSum(arg, input.rt), ", 0)"], rt: sumType(input.rt) };
+      case "mean": return { sql: ["avgOrNull(", exactMean(arg, input.rt), ")"], rt: nullable(FLOAT) };
+      case "min": return { sql: ["minOrNull(", arg, ")"], rt: nullable(input.rt) };
+      case "max": return { sql: ["maxOrNull(", arg, ")"], rt: nullable(input.rt) };
       case "quantile": {
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
-        return { sql: `quantileExactInclusiveOrNull(${slot(name, "Float64")})(${arg})`, rt: nullable(FLOAT) };
+        return { sql: [`quantileExactInclusiveOrNull(${slot(name, "Float64")})(`, arg, ")"], rt: nullable(FLOAT) };
       }
       default:
         return defect(node.kernel);
@@ -463,10 +932,10 @@ function stated(sql: string, type: string, sent: string, compared: boolean): str
  * A float as a key, under `distinct` and in `nunique`: every NaN one value and -0 the value 0 (S5). The server keeps a
  * float by its bits, and the bits of NaN depend on the machine and the function. `Nullable` and the type are kept.
  */
-function identity(sql: string, rt: RType): string {
+function identity(sql: Frag, rt: RType): Frag {
   if (rt.kind !== "float") return sql;
-  const key = `if(isNaN(${sql}), nan, ${sql} + 0)`;
-  return rt.bits === 32 ? `toFloat32(${key})` : key;
+  const key = ["if(isNaN(", sql, "), nan, ", sql, " + 0)"];
+  return rt.bits === 32 ? ["toFloat32(", key, ")"] : key;
 }
 
 /**
@@ -474,10 +943,10 @@ function identity(sql: string, rt: RType): string {
  * in 256, so it does not wrap. Of 8 and 16 bits the server's own 64-bit sum cannot wrap below 2^48 rows. Of 256 bits
  * there is nothing wider, and the mean is taken over the values as `Float64`: it cannot wrap, and it is not exact (§17).
  */
-function exactMean(sql: string, rt: RType): string {
+function exactMean(sql: Frag, rt: RType): Frag {
   const bits = rt.kind === "int" ? (rt.bits ?? 64) : 0;
   if (bits < 32) return sql;
-  return bits === 256 ? `toFloat64(${sql})` : `to${rt.signed === false ? "U" : ""}Int${bits === 128 ? 256 : 128}(${sql})`;
+  return bits === 256 ? ["toFloat64(", sql, ")"] : [`to${rt.signed === false ? "U" : ""}Int${bits === 128 ? 256 : 128}(`, sql, ")"];
 }
 
 /**
@@ -485,9 +954,9 @@ function exactMean(sql: string, rt: RType): string {
  * with the server's overflow error (S13); the server's own sum of one would wrap. Of up to 18 digits the server sums
  * in 38, which no table fills. Of more than 38 there is nothing wider, and the sum can wrap (§17).
  */
-function exactSum(sql: string, rt: RType): string {
+function exactSum(sql: Frag, rt: RType): Frag {
   const digits = rt.kind === "decimal" ? (rt.bits ?? 38) : 0;
-  return digits > 18 && digits <= 38 ? `toDecimal128(sum(toDecimal256(${sql}, ${rt.scale ?? 0})), ${rt.scale ?? 0})` : `sum(${sql})`;
+  return digits > 18 && digits <= 38 ? ["toDecimal128(sum(toDecimal256(", sql, `, ${rt.scale ?? 0})), ${rt.scale ?? 0})`] : ["sum(", sql, ")"];
 }
 
 /** The presence flag of an optional parameter: named by it, a `UInt8` the caller sends as 0 or 1 (spec §10). */
@@ -510,7 +979,8 @@ const defect = (what: string): never => fail("E-INTERNAL", `Pass 1 let ${what} t
 /** Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. */
 export function print(bound: Bound, quantize?: FixedDuration): Compiled {
   const printer = new Printer(bound);
-  const sql = printer.print(printer.build(bound.root));
+  const { sql, spans } = render(printer.build(bound.root));
+  let map: readonly SourceMapEntry[] | undefined;
   return Object.freeze({
     // The hash of the plan as `toIR()` finishes it: a cached frame's grid is in it (spec §11.3).
     planHash: planHash(quantize ? { irVersion: IR_VERSION, root: bound.root, quantize } : { irVersion: IR_VERSION, root: bound.root }),
@@ -523,7 +993,10 @@ export function print(bound: Bound, quantize?: FixedDuration): Compiled {
     unbound: Object.freeze(bound.unbound),
     settings: Object.freeze([]),
     opaque: Object.freeze([]),
-    map: Object.freeze([]),
+    // Made when first read: its paths are as long as the plan is deep (`sourceMap`).
+    get map(): readonly SourceMapEntry[] {
+      return (map ??= sourceMap(spans));
+    },
     relative: Object.freeze([]),
     checks: Object.freeze([]),
     ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),

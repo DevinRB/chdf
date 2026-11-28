@@ -261,6 +261,17 @@ export class Engine {
   }
 
   /**
+   * Runs raw SQL as `query` does, and gives each column's type as the server describes the result, read from the answer itself
+   * (`TabSeparatedWithNamesAndTypes`): no query is wrapped around the statement to ask for them.
+   */
+  typed(sql: string, params: Record<string, unknown> = {}, session: Profile = {}): { rows: Row[]; types: Record<string, string> } {
+    const text = this.#backend.select(`${sql} FORMAT TabSeparatedWithNamesAndTypes`, params, sessionOf(session));
+    const [header = "", types = "", ...lines] = text.replace(/\n$/, "").split("\n");
+    const names = header.split("\t").map((name) => unescape(name) ?? "");
+    return { rows: parseRows([header, ...lines].join("\n")), types: Object.fromEntries(types.split("\t").map((type, i) => [names[i]!, unescape(type) ?? ""])) };
+  }
+
+  /**
    * The settings among `pins` that this server has. A profile applies where its settings exist (§14):
    * a server refuses a statement that names a setting it lacks, and what the pin protects against
    * cannot happen there. The embedded engine is the newest ClickHouse, so a name it lacks is a

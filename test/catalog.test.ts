@@ -468,7 +468,8 @@ test("SQL in every string of a snapshot arrives nowhere but inside quotes, in a 
   const frame = load({ ...snapshot, serverVersion: attack, dictionaries: [{ database: attack, name: attack, keys: [[attack, attack]], attributes: [[attack, attack]], comment: attack }] }).db[attack]![attack]!;
   const { sql, params } = frame.filter(frame.c[attack]!.eq(attack), frame.c["tier"]!.eq(attack)).sql();
   const name = "`x\\`; DROP TABLE shop.orders; --'\"\\\\`";
-  assert.equal(sql, `SELECT _chdf_0.${name} AS ${name}, _chdf_0.\`tier\` AS \`tier\` FROM ${name}.${name} AS _chdf_0 WHERE (_chdf_0.${name} = {_chdf_p0:Enum8('x\`; DROP TABLE shop.orders; --\\'"\\\\' = 1)}) AND (_chdf_0.\`tier\` = {_chdf_p1:String})`);
+  // The column's name is not one an expression could not have, so the table is read in a stage that only moves its columns (decision 0039, point 10).
+  assert.equal(sql, `SELECT _chdf_1.\`_chdf_a0\` AS ${name}, _chdf_1.\`_chdf_a1\` AS \`tier\` FROM (SELECT _chdf_0.${name} AS \`_chdf_a0\`, _chdf_0.\`tier\` AS \`_chdf_a1\` FROM ${name}.${name} AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.\`_chdf_a0\` = {_chdf_p0:Enum8('x\`; DROP TABLE shop.orders; --\\'"\\\\' = 1)}) AND (_chdf_1.\`_chdf_a1\` = {_chdf_p1:String})`);
   assert.deepEqual(params.map((p) => p.value), [attack, attack]);
 });
 

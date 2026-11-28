@@ -10,10 +10,20 @@ import { corpus } from "./corpus.ts";
 import { setParams } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
 import { rng } from "./generate.ts";
+import { apart } from "../src/sql.ts";
 import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
 const both = [0, 1] as const;
+/** Whether the run is on the old analyzer: a server that still has it, run with `enable_analyzer` 0. A control pins what the server does, and it does another thing there. */
+let oldAnalyzer: boolean | undefined;
+const onOldAnalyzer = (): boolean => {
+  if (oldAnalyzer === undefined) {
+    const row = db.query("SELECT value, is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0];
+    oldAnalyzer = row?.["is_obsolete"] === "0" && row["value"] === "0";
+  }
+  return oldAnalyzer;
+};
 
 /**
  * 64 symbols K00 to K63 in a table sorted by them, one granule each, with qty the number: what a presence flag is read on (S26).
@@ -77,7 +87,7 @@ test("S14 [fixture]: / is true division, whatever the session says about integer
   const truly = [{ per_row: "2.75" }];
   // On every server, under the session as it is: the baseline has no setting that could change `/`, and is held to the same answer.
   assert.deepEqual(db.run(frame), truly);
-  assert.deepEqual(db.query(`SELECT toTypeName(per_row) AS type FROM (${frame.sql().sql})`, wireParams(frame.sql())), [{ type: "Float64" }]);
+  assert.deepEqual(db.typed(frame.sql().sql, wireParams(frame.sql())).types, { per_row: "Float64" });
   // And under each value of the setting, on every server that has it (§14: `run` pins a setting where it exists).
   const pinned = Object.keys(db.existing({ sql_compatible_division_for_integers: 1 })).length;
   assert.equal(pinned, Number(db.query("SELECT count() AS n FROM system.settings WHERE name = 'sql_compatible_division_for_integers'")[0]?.["n"]), "the pin is dropped only where the server has no such setting");
@@ -157,6 +167,339 @@ test("§10 alias hygiene: an output name never captures an input column (O-3)", 
       assert.deepEqual(db.run(reduced, settings), [{ qty: "11", px: "22.727272727272727" }]);
     }
   }
+});
+
+/**
+ * Decision 0039: a verb joins the stage it follows, and inside a stage nothing is referred to by an output alias. Every input
+ * column is qualified by the stage's alias and a computed column is written again as its expression. That rests on one claim:
+ * a qualified column is never captured by an output alias of the same name, in any clause. Each fixture holds a plan whose
+ * outputs are named after input columns, compiled as it is (one stage) and with every verb in a stage of its own (`apart`,
+ * where nothing is referred to but by a qualified name), to the rows worked out by hand, under both values of
+ * `prefer_column_name_to_alias` and, where the server has both, both analyzers. The conformance matrix runs them on 26.8.
+ */
+function hygienic(what: string, frame: { sql(): { sql: string; params: readonly unknown[]; unbound: readonly { name: string; required: boolean }[] }; toIR(): { root: unknown } }, rows: Record<string, string | null>[], stages = 1, sent: Record<string, unknown> = {}): void {
+  const staged = frame.sql().sql;
+  const old = { sql: () => apart(() => frame.sql()) };
+  assert.equal(staged.split("SELECT ").length - 1, stages, `${what}: ${stages} stage(s)\n${staged}`);
+  // Every verb in a stage of its own is more stages, unless the plan has no more verbs than that: a plan of one verb is one
+  // stage either way, or two where point 9 of decision 0039 splits it.
+  let verbs = 0;
+  for (let node = frame.toIR().root as { source?: unknown } | undefined; node?.source; node = node.source as { source?: unknown }) verbs++;
+  if (verbs > stages) assert.ok(old.sql().sql.split("SELECT ").length - 1 > stages, `${what}: the old staging has more`);
+  else assert.ok(old.sql().sql.split("SELECT ").length - 1 >= stages, `${what}: the old staging has as many`);
+  for (const prefer of both) {
+    for (const analyzer of both) {
+      const settings = { prefer_column_name_to_alias: prefer, enable_analyzer: analyzer };
+      const how = `${what}, prefer_column_name_to_alias ${prefer}, analyzer ${analyzer}`;
+      assert.deepEqual(db.run(frame, settings, sent), rows, `${how}\n${staged}`);
+      assert.deepEqual(db.run(old, settings, sent), rows, `${how}, staged apart`);
+    }
+  }
+}
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): the two fixtures of the spec, each followed by a filter and a sort on the names that shadow an input column", () => {
+  hygienic("filter(price > 15).assign({ price: price * 2 })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ price: r.price.mul(2) })).select("price").sortBy("price"), [{ price: "40" }, { price: "60" }, { price: "80" }]);
+  // wavg has no lowering yet (issue #26): the weighted mean is written out, sum(price * qty) / sum(qty), which is what it lowers to.
+  const reduced = trades.agg((r) => ({ qty: r.qty.sum(), px: r.price.mul(r.qty).sum().div(r.qty.sum()) }));
+  hygienic("agg({ qty: qty.sum(), px: wavg(price, qty) })", reduced, [{ qty: "11", px: "22.727272727272727" }]);
+  // A filter after a grouping with no key opens a stage (decision 0039, point 10): the filter and the sort are over internal names.
+  hygienic("the same, then a filter and ORDER BY on qty and px", reduced.filter((r) => [r.qty.gt(10), r.px.gt(20)]).sortBy("qty", "px"), [{ qty: "11", px: "22.727272727272727" }], 2);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): a sort by a column, then an assign that gives another column its name", () => {
+  // Sorted by qty (5, 1, 2, 3), then qty is the price: the order is still the input qty's.
+  hygienic("sortBy(qty).assign({ qty: price })", trades.select("symbol", "price", "qty").sortBy("qty").assign((r) => ({ qty: r.price })).select("symbol", "qty"), [
+    { symbol: "SPY", qty: "20" }, { symbol: "QQQ", qty: "30" }, { symbol: "QQQ", qty: "40" }, { symbol: "SPY", qty: "10" },
+  ]);
+});
+
+test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a group key and reductions named after input columns that each reads the other's, then HAVING and ORDER BY on each, where 26.8 without the analyzer lost the column in one stage (error 47)", () => {
+  // The key `side` is the symbol, `price` the sum of qty and `qty` the largest price: SPY 6 and 20, QQQ 5 and 40.
+  const grouped = trades.select((r) => ({ side: r.symbol, qty: r.qty, price: r.price })).groupBy("side").agg((r) => ({ price: r.qty.sum(), qty: r.price.max() }));
+  const kept = grouped.filter((r) => [r.side.ne("XXX"), r.price.ge(5), r.qty.gt(15)]);
+  hygienic("sorted by the reduction named price", kept.sortBy({ by: "price", dir: "desc" }), [{ side: "SPY", price: "6", qty: "20" }, { side: "QQQ", price: "5", qty: "40" }], 2);
+  hygienic("sorted by the reduction named qty", kept.sortBy({ by: "qty", dir: "desc" }), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }], 2);
+  hygienic("sorted by the key named side", kept.sortBy("side"), [{ side: "QQQ", price: "5", qty: "40" }, { side: "SPY", price: "6", qty: "20" }], 2);
+  hygienic("HAVING on the reduction named qty alone", grouped.filter((r) => r.qty.lt(30)), [{ side: "SPY", price: "6", qty: "20" }], 2);
+  hygienic("HAVING on the key named side alone", grouped.filter((r) => r.side.eq("QQQ")), [{ side: "QQQ", price: "5", qty: "40" }], 2);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): an assign that swaps two names, then a filter and a sort on both", () => {
+  // price is the input qty and qty the input price: (5, 10), (1, 20), (2, 30), (3, 40); price > 1 and qty < 40 keep two.
+  const swapped = trades.select("symbol", "price", "qty").assign((r) => ({ price: r.qty, qty: r.price })).filter((r) => [r.price.gt(1), r.qty.lt(40)]);
+  hygienic("sorted by price", swapped.sortBy("price"), [{ symbol: "QQQ", price: "2", qty: "30" }, { symbol: "SPY", price: "5", qty: "10" }]);
+  hygienic("sorted by qty, descending", swapped.sortBy({ by: "qty", dir: "desc" }), [{ symbol: "QQQ", price: "2", qty: "30" }, { symbol: "SPY", price: "5", qty: "10" }]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): distinct then a sort, and a sort, a limit and a projection that gives the sort key's column another column's name", () => {
+  hygienic("distinct().sortBy(side, symbol), side being the symbol and symbol the side", trades.select((r) => ({ side: r.symbol, symbol: r.side })).distinct().sortBy("side", "symbol"), [
+    { side: "QQQ", symbol: "BUY" }, { side: "SPY", symbol: "BUY" }, { side: "SPY", symbol: "SELL" },
+  ]);
+  // The two cheapest by price, 10 and 20, then qty is the price and price the qty.
+  hygienic("sortBy(price).limit(2).select({ qty: price, price: qty })", trades.sortBy("price").limit(2).select((r) => ({ qty: r.price, price: r.qty })), [{ qty: "10", price: "5" }, { qty: "20", price: "1" }]);
+});
+
+test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): an alias that shadows a column used inside the S5 key of a group key, and inside the keys distinct writes, each a computed output named after a column the stage reads that does not read it", () => {
+  // k is the price, a float key written as its S5 key over the input price, and the reduction beside it is named price.
+  hygienic("a group key's S5 key under a reduction named after its column", trades.select((r) => ({ k: r.price, price: r.qty })).groupBy("k").agg((r) => ({ price: r.price.sum() })).sortBy("k"), [
+    { k: "10", price: "5" }, { k: "20", price: "1" }, { k: "30", price: "2" }, { k: "40", price: "3" },
+  ], 2);
+  // fee is the price and price the fee, each a float distinct writes as its S5 key over the other's input column.
+  hygienic("distinct's S5 keys over swapped names, then a sort", trades.select((r) => ({ fee: r.price, price: r.fee })).distinct().sortBy("fee"), [
+    { fee: "10", price: null }, { fee: "20", price: "0.5" }, { fee: "30", price: null }, { fee: "40", price: "0.25" },
+  ], 2);
+});
+
+test("§10 alias hygiene [fixture]: in one stage, and in two where point 9 splits it (decision 0039): the WHERE that dropNull adds, a grouping after a shadowing assign, nunique of a shadowed float, and a filter after a shadowing assign", () => {
+  // venue is the fee and fee the venue; dropNull adds WHERE on the input fee, and the reduction is named fee.
+  hygienic("dropNull's WHERE under a reduction named after the key's column", trades.select((r) => ({ venue: r.fee, fee: r.venue })).groupBy("venue", { dropNull: true }).agg((r) => ({ fee: r.fee.count() })).sortBy("venue"), [
+    { venue: "0.25", fee: "0" }, { venue: "0.5", fee: "1" },
+  ], 2);
+  hygienic("a grouping after assign({ qty: price }), its reduction named qty", trades.assign((r) => ({ qty: r.price })).groupBy("symbol").agg((r) => ({ qty: r.qty.sum(), n: count() })).sortBy("symbol"), [
+    { symbol: "QQQ", qty: "70", n: "2" }, { symbol: "SPY", qty: "30", n: "2" },
+  ]);
+  hygienic("nunique of price after assign({ price: fee }), named price", trades.assign((r) => ({ price: r.fee })).agg((r) => ({ price: r.price.nunique() })), [{ price: "2" }]);
+  hygienic("a filter after assign({ price: price * 2 })", trades.assign((r) => ({ price: r.price.mul(2) })).filter((r) => r.price.gt(50)).select("price").sortBy("price"), [{ price: "60" }, { price: "80" }]);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039, point 9): a computed column named after an input column the stage reads stays when its own expression reads that column", () => {
+  // As people write a grouping: price is the largest price and qty the sum of qty, each reading its own column. QQQ 40 and 5, SPY 20 and 6.
+  const grouped = trades.groupBy("symbol").agg((r) => ({ price: r.price.max(), qty: r.qty.sum() })).filter((r) => [r.price.gt(15), r.qty.ge(5)]);
+  hygienic("price = max(price), qty = sum(qty), sorted by price", grouped.sortBy({ by: "price", dir: "desc" }), [{ symbol: "QQQ", price: "40", qty: "5" }, { symbol: "SPY", price: "20", qty: "6" }]);
+  hygienic("price = max(price), qty = sum(qty), sorted by qty", grouped.sortBy({ by: "qty", dir: "desc" }), [{ symbol: "SPY", price: "20", qty: "6" }, { symbol: "QQQ", price: "40", qty: "5" }]);
+  // A reader after the column that reads itself: price is 20, 40, 60, 80 and total 15, 21, 32, 43.
+  hygienic("assign({ price: price * 2, total: price + qty })", trades.assign((r) => ({ price: r.price.mul(2), total: r.price.add(r.qty) })).select("price", "total").filter((r) => r.price.gt(30)).sortBy("total"), [
+    { price: "40", total: "21" }, { price: "60", total: "32" }, { price: "80", total: "43" },
+  ]);
+  // A reader before it.
+  hygienic("select({ total: price + qty, price: price * 2 })", trades.select((r) => ({ total: r.price.add(r.qty), price: r.price.mul(2) })).filter((r) => r.total.gt(20)).sortBy({ by: "price", dir: "desc" }), [
+    { total: "43", price: "80" }, { total: "32", price: "60" }, { total: "21", price: "40" },
+  ]);
+  // The empty isIn reads its argument as every isIn does (decision 0040), so price reads price and stays in one stage; total is 11, 21, 31, 41.
+  hygienic("the empty list reads its argument: assign({ price: price.isIn([]), total: price + 1 })", trades.assign((r) => ({ price: r.price.isIn([]), total: r.price.add(1) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("total"), [
+    { price: "0", total: "21" }, { price: "0", total: "31" }, { price: "0", total: "41" },
+  ]);
+  // Nothing else reads price: qty is 5, 1, 2, 3 and price 10, 2, 4, 6.
+  hygienic("assign({ price: qty * 2 }) where nothing else reads price", trades.select("symbol", "qty").assign((r) => ({ price: r.qty.mul(2) })).filter((r) => r.price.gt(4)).sortBy("price"), [
+    { symbol: "QQQ", qty: "3", price: "6" }, { symbol: "SPY", qty: "5", price: "10" },
+  ]);
+});
+
+test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a computed column named after an input column that the rest of its stage reads and it does not opens a stage, where every input has an internal name", () => {
+  // price is qty * 2 (10, 2, 4, 6) and total reads the input price (15, 21, 32, 43).
+  hygienic("assign({ price: qty * 2, total: price + qty })", trades.assign((r) => ({ price: r.qty.mul(2), total: r.price.add(r.qty) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("price"), [
+    { price: "2", total: "21" }, { price: "4", total: "32" }, { price: "6", total: "43" },
+  ], 2);
+  hygienic("a filter on price, then assign({ price: qty * 2 })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ price: r.qty.mul(2) })).select("symbol", "price").filter((r) => r.price.gt(2)).sortBy("price"), [
+    { symbol: "QQQ", price: "4" }, { symbol: "QQQ", price: "6" },
+  ], 2);
+  // Sorted by the input price (10, 20, 30, 40), then price is qty * 2: the order is the input's.
+  hygienic("a sort by price, then assign({ price: qty * 2 })", trades.sortBy("price").assign((r) => ({ price: r.qty.mul(2) })).select("symbol", "price"), [
+    { symbol: "SPY", price: "10" }, { symbol: "SPY", price: "2" }, { symbol: "QQQ", price: "4" }, { symbol: "QQQ", price: "6" },
+  ], 2);
+  hygienic("the rename path: filter(price > 15).assign({ p2: qty * 2 }).drop(price).rename({ p2: price })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ p2: r.qty.mul(2) })).drop("price").rename({ p2: "price" }).select("symbol", "price").sortBy("price"), [
+    { symbol: "SPY", price: "2" }, { symbol: "QQQ", price: "4" }, { symbol: "QQQ", price: "6" },
+  ], 2);
+});
+
+test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after a grouping whose predicate holds an optional parameter left for later, its flag in HAVING at 0 and at 1", () => {
+  const frame = trades.groupBy("symbol").agg((r) => ({ qty: r.qty.sum() })).filter((r) => r.qty.ge(param.optional("least"))).sortBy("symbol");
+  assert.match(frame.sql().sql, / HAVING \(\{_chdf_set_least:UInt8\} = 0 OR \(ifNull\(sum\(_chdf_0\.`qty`\), 0\) >= \{least:UInt64\}\)\) ORDER BY /);
+  hygienic("the flag at 0", frame, [{ symbol: "QQQ", qty: "5" }, { symbol: "SPY", qty: "6" }]);
+  hygienic("the flag at 1, least 6", frame, [{ symbol: "SPY", qty: "6" }], 1, setParams(frame, { least: 6 }));
+});
+
+test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a parameter, is not read as the position of an output, whatever enable_positional_arguments says", () => {
+  // The empty list is a parameter of the printer's own, sent empty (decision 0040): in a key it is no literal, so no position. A bare false
+  // was (found by the differential run of decision 0039, where a column written again put it in a key).
+  const marked = trades.select((r) => ({ symbol: r.symbol, qty: r.qty, none: r.qty.isIn([]) }));
+  const sorted = marked.sortBy("none", "qty").select("symbol", "none");
+  const grouped = marked.groupBy("none").agg(() => ({ n: count() }));
+  assert.match(sorted.sql().sql, / ORDER BY \(_chdf_0\.`qty` IN \{_chdf_p0:Array\(UInt32\)\}\) ASC NULLS LAST, /);
+  assert.match(grouped.sql().sql, / GROUP BY \(_chdf_0\.`qty` IN \{_chdf_p0:Array\(UInt32\)\}\)$/);
+  for (const enable_positional_arguments of both) {
+    for (const enable_analyzer of both) {
+      const settings = { enable_positional_arguments, enable_analyzer };
+      assert.deepEqual(db.run(sorted, settings), [{ symbol: "SPY", none: "0" }, { symbol: "QQQ", none: "0" }, { symbol: "QQQ", none: "0" }, { symbol: "SPY", none: "0" }]);
+      assert.deepEqual(db.run(grouped, settings), [{ none: "0", n: "4" }]);
+    }
+  }
+  // What it replaces: the bare literal in a key is a position, error 36, under the analyzer. The old analyzer, run with it off, reads
+  // no literal as a position and sorts by the constant (measured on port 28125, 26.8): the hazard is the analyzer's, and held there.
+  const bare = "SELECT symbol, false AS b FROM market.trades ORDER BY false SETTINGS enable_positional_arguments = 1";
+  if (onOldAnalyzer()) assert.deepEqual(db.query(bare).map((row) => row["b"]), ["false", "false", "false", "false"]);
+  else assert.throws(() => db.query(bare), /Code: 36\b.*Positional argument/s);
+  // Every other value is a parameter, and a parameter in a key is the constant it holds and never a position: a column that is
+  // a number, written again as a key (decision 0039), is `{_chdf_p0:UInt8}` there. Read as a position, the 2 would sort by the
+  // price and give 40 first, and the 1 would group by the symbol and give two groups.
+  const numbered = trades.select((r) => ({ symbol: r.symbol, price: r.price, k: lit(2, t.UInt8) })).sortBy({ by: "k", dir: "desc" }, "symbol", "price").limit(3);
+  const constant = trades.select((r) => ({ symbol: r.symbol, k: lit(1, t.UInt8) })).groupBy("k").agg(() => ({ n: count() }));
+  assert.match(numbered.sql().sql, / ORDER BY \{_chdf_p0:UInt8\} DESC NULLS LAST, /);
+  assert.match(constant.sql().sql, / GROUP BY \{_chdf_p0:UInt8\}$/);
+  for (const enable_positional_arguments of both) {
+    for (const enable_analyzer of both) {
+      const settings = { enable_positional_arguments, enable_analyzer };
+      assert.deepEqual(db.run(numbered, settings), [{ symbol: "QQQ", price: "30", k: "2" }, { symbol: "QQQ", price: "40", k: "2" }, { symbol: "SPY", price: "10", k: "2" }]);
+      assert.deepEqual(db.run(constant, settings), [{ k: "1", n: "4" }]);
+    }
+  }
+});
+
+test("§10 staging [fixture]: after a reduction of every row, a column built from a reduction and then moved gives one row, not one for each input row (decision 0039, point 6)", () => {
+  // In one stage with no reduction left as written, the server folds the empty range to false, and the query no longer aggregates (#159).
+  const derived = trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ t: r.s.between(7, 0) }));
+  for (const frame of [derived.select("t"), derived.drop("s"), derived.drop("s").rename({ t: "u" })]) {
+    const [row, ...more] = db.run(frame);
+    assert.equal(more.length, 0, frame.sql().sql);
+    assert.deepEqual(Object.values(row!), ["0"]);
+  }
+  assert.deepEqual(db.run(trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))), [{ t: "0" }]);
+});
+
+/**
+ * Two tables whose columns have names an expression could have: `0`, which is what 26.8 without the analyzer names a filter that
+ * folds to false, and `false`, the literal the empty isIn is written as. Three rows each, b never NULL.
+ */
+const unsafeTables = (() => {
+  let made: { zero: ReturnType<typeof tableRef<{ "0": typeof t.Bool; b: typeof t.Float64; g: typeof t.String }>>; named: ReturnType<typeof tableRef<{ false: typeof t.UInt8; b: typeof t.Float64; g: typeof t.String }>> } | undefined;
+  return () => {
+    if (made) return made;
+    db.exec("CREATE TABLE market.unsafe_zero (`0` Bool, b Float64, g String) ENGINE = Memory");
+    db.exec("INSERT INTO market.unsafe_zero VALUES (true, 1.5, 'x'), (false, 2.5, 'y'), (true, 3.5, 'y')");
+    db.exec("CREATE TABLE market.unsafe_false (`false` UInt8, b Float64, g String) ENGINE = Memory");
+    db.exec("INSERT INTO market.unsafe_false VALUES (1, 1.5, 'x'), (0, 2.5, 'y'), (1, 3.5, 'y')");
+    made = {
+      zero: tableRef("market", "unsafe_zero", { "0": t.Bool, b: t.Float64, g: t.String }),
+      named: tableRef("market", "unsafe_false", { false: t.UInt8, b: t.Float64, g: t.String }),
+    };
+    return made;
+  };
+})();
+
+test("§10 staging [fixture]: a table with a column named as an expression could be is read in a stage that only moves its columns, so a filter that folds to a constant finds no column of that name (decision 0039, point 10)", () => {
+  const { zero, named } = unsafeTables();
+  for (const [what, table] of [["a column named 0", zero], ["a column named false", named]] as const) {
+    const frame = table as unknown as typeof zero;
+    // b is never NULL and the list is empty: no row, though each folds to a constant.
+    hygienic(`${what}: isNull() of a column that cannot be NULL`, frame.filter((r) => r.b.isNull()), [], 2);
+    hygienic(`${what}: the empty list, written`, frame.filter((r) => r.b.isIn([])), [], 2);
+    hygienic(`${what}: a list bound empty`, frame.filter((r) => r.b.isIn(param("l"))).bind({ l: [] }), [], 2);
+    // The optional parameter omitted when it runs: its criterion goes, and what is left, b IS NULL, holds of no row. Set to 2.5, one row.
+    const flagged = frame.filter((r) => r.b.eq(param.optional("p")).or(r.b.isNull())).select("g", "b");
+    hygienic(`${what}: an optional parameter's flag form, at 0`, flagged, [], 2);
+    hygienic(`${what}: the same flag at 1, p 2.5`, flagged, [{ g: "y", b: "2.5" }], 2, setParams(flagged, { p: 2.5 }));
+    // After a grouping, on its key: HAVING that folds. And a count of every row with a filter that folds.
+    hygienic(`${what}: a filter on a group key after a grouping`, frame.groupBy("g").agg(() => ({ n: count() })).filter((r) => r.g.isIn([])), [], 2);
+    hygienic(`${what}: count() of every row, then a filter that folds`, frame.agg(() => ({ n: count() })).filter((r) => r.n.isIn([])), [], 3);
+    // And what does not fold is right too: two rows have b over 2.
+    hygienic(`${what}: a filter that does not fold`, frame.filter((r) => r.b.gt(2)).select("g", "b").sortBy("b"), [{ g: "y", b: "2.5" }, { g: "y", b: "3.5" }], 2);
+  }
+});
+
+test("§10 staging [fixture]: a filter after a grouping with no key opens a stage: the one row of a count over no rows is not made by a HAVING moved in front of it (decision 0039, point 10)", () => {
+  // count() of trades is 4. A filter that folds to false leaves no row; one that holds leaves the row.
+  hygienic("agg({ n: count() }).filter(n in [])", trades.agg(() => ({ n: count() })).filter((r) => r.n.isIn([])), [], 2);
+  hygienic("agg({ n: count() }).filter(n > 2)", trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(2)), [{ n: "4" }], 2);
+  // The same predicate before the grouping is a count over no rows: one row of 0, which is meant.
+  hygienic("filter(qty in []).agg({ n: count() })", trades.filter((r) => r.qty.isIn([])).agg(() => ({ n: count() })), [{ n: "0" }]);
+});
+
+test("S3, S11 [fixture]: nunique of a column that can be NULL counts its values and not its NULL, over a stage grouped by it or made distinct on it, whatever optimize_uniq_to_count says (decision 0040)", () => {
+  // venue is NYSE, ARCA, NULL, NULL: two values.
+  const frames = [
+    ["over a grouping by venue", trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() }))],
+    ["over distinct venues", trades.select("venue").distinct().agg((r) => ({ u: r.venue.nunique() }))],
+    ["over valueCounts of venue", trades.valueCounts("venue").agg((r) => ({ u: r.value.nunique() }))],
+    ["in one stage", trades.agg((r) => ({ u: r.venue.nunique() }))],
+  ] as const;
+  for (const [what, frame] of frames) {
+    assert.match(frame.sql().sql, /uniqExactIf\(/, what);
+    for (const enable_analyzer of both) for (const optimize_uniq_to_count of both) assert.deepEqual(db.run(frame as never, { enable_analyzer, optimize_uniq_to_count }), [{ u: "2" }], `${what}, analyzer ${enable_analyzer}, optimize_uniq_to_count ${optimize_uniq_to_count}`);
+  }
+});
+
+test("§10 lowering [fixture]: isNull() and notNull() of a column that cannot be NULL, as a conjunct of WHERE and again inside reductions in the same SELECT, are right under both analyzers (decision 0040)", () => {
+  // A Memory table of the generated shape: b is a DateTime64 that is never NULL, and c is 2 in two rows, x's and z's. A server compiles
+  // an expression once it has met it three times (compile_expressions), and error 44 is what the compiled, folded `(b IS NULL)` does
+  // under the old analyzer (experiment E18, compiled.ts): so each is asked as the server stands and compiled at first sight.
+  db.exec("CREATE TABLE market.lowering_null (s String, b DateTime64(3), c Int8) ENGINE = Memory");
+  db.exec("INSERT INTO market.lowering_null VALUES ('x', '2026-01-01 00:00:00', 2), ('y', '2026-01-01 00:00:01', 3), ('z', '2026-01-01 00:00:02', 2)");
+  const table = tableRef("market", "lowering_null", { s: t.String, b: t.DateTime64(3), c: t.Int8 });
+  const frame = table.filter((r) => [r.b.notNull(), r.c.eq(param("p"))]).bind({ p: 2 }).agg((r) => ({ k: r.s.nunique().where(r.b.notNull()), z: count().where(r.b.isNull()) }));
+  // Tested over toNullable, so the server tests each row and nothing is a constant in one place and a column in another (decision 0040).
+  assert.match(frame.sql().sql, /\(toNullable\(_chdf_0\.`b`\) IS NULL\)/);
+  for (const enable_analyzer of both) {
+    for (const compiled of [{}, { min_count_to_compile_expression: 0 }] as Record<string, number>[]) {
+      assert.deepEqual(db.run(frame, { enable_analyzer, ...compiled }), [{ k: "2", z: "0" }], `analyzer ${enable_analyzer} ${JSON.stringify(compiled)}`);
+    }
+  }
+});
+
+test("S27 [fixture]: the empty isIn as an output beside a WHERE that folds, and beside one that keeps rows, under both analyzers (decision 0040)", () => {
+  // No row: the list is empty. qty over 2 keeps 5 and 3, and v is 0 in each, as every isIn arrives (UInt8).
+  const marked = trades.assign((r) => ({ v: r.qty.isIn([]) }));
+  for (const enable_analyzer of both) {
+    assert.deepEqual(db.run(marked.filter((r) => [r.qty.gt(0), r.qty.isIn([])]).select("qty", "v"), { enable_analyzer }), [], `analyzer ${enable_analyzer}`);
+    assert.deepEqual(db.run(marked.filter((r) => r.qty.gt(2)).select("qty", "v").sortBy("qty"), { enable_analyzer }), [{ qty: "3", v: "0" }, { qty: "5", v: "0" }], `analyzer ${enable_analyzer}`);
+  }
+});
+
+test("S4 [fixture]: a reduction of every row whose only measure is a null test or an empty isIn of a reduction is one row, over rows and over none, whatever the analyzer (decision 0040)", () => {
+  // trades has four rows; its empty twin none. qty's sum is never NULL and no number is in the empty list: 0 in the one row.
+  db.exec("CREATE TABLE market.trades_none AS market.trades");
+  const none = tableRef("market", "trades_none", { qty: t.UInt32, fee: t.Nullable(t.Float64) });
+  for (const [what, table] of [["over rows", trades], ["over none", none]] as const) {
+    const frame = table as unknown as typeof none;
+    for (const enable_analyzer of both) {
+      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isNull() })), { enable_analyzer }), [{ z: "0" }], `${what}: isNull of a sum, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isIn([]) })), { enable_analyzer }), [{ z: "0" }], `${what}: an empty isIn of a sum, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(frame.agg(() => ({ z: count().isIn([]) })), { enable_analyzer }), [{ z: "0" }], `${what}: an empty isIn of count(), analyzer ${enable_analyzer}`);
+    }
+  }
+});
+
+test("S27 [fixture]: a group key that is isIn of a list beside a value that can be NULL, bound empty, written empty or holding a value, beside a measure that reads the value, is right whatever the analyzer (seed 3550, decision 0040)", () => {
+  // Rows (NULL, 1), (2, 2), (3, 3) of (n, c), and an empty twin. No value is in the empty list, NULL included: one group, 0, whose
+  // sum of n is 2 + 3. In [2]: NULL is NULL's own group (the sum of no value is 0), 2 is in it, 3 is not.
+  db.exec("CREATE TABLE market.guarded (n Nullable(Int8), c Int8) ENGINE = Memory");
+  db.exec("INSERT INTO market.guarded VALUES (NULL, 1), (2, 2), (3, 3)");
+  db.exec("CREATE TABLE market.guarded_none AS market.guarded");
+  const of = (name: string) => tableRef("market", name, { n: t.Nullable(t.Int8), c: t.Int8 });
+  const byKey = (rows: readonly Record<string, unknown>[]) => [...rows].sort((a, b) => String(a["b"]).localeCompare(String(b["b"])));
+  for (const [name, due] of [["guarded", true], ["guarded_none", false]] as const) {
+    const table = of(name);
+    const written = table.assign((r) => ({ b: r.n.isIn([]) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
+    const bound = table.assign((r) => ({ b: r.n.isIn(param("l")) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
+    // The guard as the printer writes it: no operand that decides it alone, so nothing folds (decision 0040).
+    assert.match(written.sql().sql, /GROUP BY \(\(_chdf_0\.`n` IN \{_chdf_p0:Array\(Int8\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Int8\)\}\)\)\)$/);
+    for (const enable_analyzer of both) {
+      // transform_null_in would make NULL IN [2] false, where S27 says NULL (#145): held at the server's default here, by name.
+      const settings = { enable_analyzer, transform_null_in: 0 };
+      const empty = due ? [{ b: "0", s: "5", k: "3" }] : [];
+      assert.deepEqual(db.run(written, settings), empty, `${name}: the written empty list, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(bound.bind({ l: [] }), settings), empty, `${name}: a list bound empty, analyzer ${enable_analyzer}`);
+      const holding = due ? [{ b: "0", s: "3", k: "1" }, { b: "1", s: "2", k: "1" }, { b: null, s: "0", k: "1" }] : [];
+      assert.deepEqual(byKey(db.run(bound.bind({ l: [2] }), settings)), byKey(holding), `${name}: a list bound to [2], analyzer ${enable_analyzer}`);
+    }
+  }
+});
+
+test("§10 lowering [fixture]: a filter that tests what cannot be NULL, or an empty list, still names the column it tests: on a table with a column named 0 that the frame does not declare, a count under it is 0, whatever the analyzer (decision 0040)", () => {
+  // Rows (1, 1, x), (2, 2, y), (0, 3, z) of (`0`, b, s): b is never NULL and no b is in the empty list, so no row passes either filter.
+  db.exec("CREATE TABLE market.undeclared_zero (`0` UInt8, b UInt8, s String) ENGINE = Memory");
+  db.exec("INSERT INTO market.undeclared_zero VALUES (1, 1, 'x'), (2, 2, 'y'), (0, 3, 'z')");
+  const table = tableRef("market", "undeclared_zero", { b: t.UInt8, s: t.String });
+  for (const enable_analyzer of both) {
+    assert.deepEqual(db.run(table.filter((r) => r.b.isNull()).agg(() => ({ n: count() })), { enable_analyzer }), [{ n: "0" }], `isNull, analyzer ${enable_analyzer}`);
+    assert.deepEqual(db.run(table.filter((r) => r.b.isIn([])).agg(() => ({ n: count() })), { enable_analyzer }), [{ n: "0" }], `an empty isIn, analyzer ${enable_analyzer}`);
+  }
+  // What a lowering cannot help (spec §17, #162): where the only criterion that names b is removed because its parameter was omitted
+  // (S26), what is left is the user's comparison of two literals, the statement names no column, and the old analyzer counts the rows
+  // whose 0 is not zero. 0 is due; 26.8 with the analyzer off counts 2 (measured on port 28125). If this fails there, the server no
+  // longer does it, and only that half goes.
+  const oldAnalyzerHere = db.query("SELECT is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0]?.["is_obsolete"] === "0";
+  const removed = table.filter((r) => r.b.eq(param.optional("p", t.UInt8)).or(lit(1, t.UInt8).eq(lit(2, t.UInt8)))).agg(() => ({ n: count() })).bind({ p: undefined });
+  for (const enable_analyzer of both) assert.deepEqual(db.run(removed, { enable_analyzer }), [{ n: oldAnalyzerHere && enable_analyzer === 0 ? "2" : "0" }], `the criterion removed, analyzer ${enable_analyzer}`);
 });
 
 test("S2 [fixture]: NULLs sort last in both directions", () => {
@@ -500,6 +843,8 @@ test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, un
   const floats = floatsTable();
   // The control: the server keeps a float key by its bits, so the three values of x are six keys, and of s five.
   assert.deepEqual(db.query("SELECT uniqExact(x) AS x, uniqExact(s) AS s, (SELECT count() FROM (SELECT DISTINCT x FROM market.floats110)) AS d FROM market.floats110"), [{ x: "6", s: "5", d: "6" }]);
+  // Over scalars, distinct and a sort are one stage, each float written as its key (decision 0039).
+  assert.equal(floats.select("x", "s").distinct().sortBy("x").sql().sql.split("SELECT ").length - 1, 1);
   for (const enable_analyzer of both) {
     const settings = { enable_analyzer };
     const groups = (by: "x" | "n" | "s") => db.run(floats.groupBy(by).agg(() => ({ c: count() })).sortBy(by), settings);
@@ -513,7 +858,9 @@ test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, un
   }
   // The key keeps its type and its nullability, and a dropped NULL key is still dropped.
   const typed = floats.groupBy(["x", "n", "s"], { dropNull: true }).agg(() => ({ c: count() }));
-  assert.deepEqual(db.query(`SELECT toTypeName(x) AS x, toTypeName(n) AS n, toTypeName(s) AS s, count() AS rows FROM (${typed.sql().sql})`, wireParams(typed.sql())), [{ x: "Float64", n: "Nullable(Float64)", s: "Float32", rows: "3" }]);
+  // Read from the answer itself, not by wrapping chdf's SQL in a query of the test's own (decision 0039, what is not decided).
+  const described = db.typed(typed.sql().sql, wireParams(typed.sql()));
+  assert.deepEqual([described.types, described.rows.length], [{ x: "Float64", n: "Nullable(Float64)", s: "Float32", c: "UInt64" }, 3]);
 });
 
 test("S5 [fixture]: a float inside an array or a map that is a key, under distinct or in nunique, is kept by its bits, as it is: S5's rule reaches a float key and not inside one", () => {
@@ -523,6 +870,11 @@ test("S5 [fixture]: a float inside an array or a map that is a key, under distin
     map('v', [nan, reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808), reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1), 0., -0., 1.][number + 1])
     FROM numbers(6)`);
   const inside = tableRef("market", "inside110", { k: t.UInt8, a: t.Array(t.Float64), m: t.Map(t.String, t.Float64) });
+  // A sort joins a DISTINCT stage only when every output is a scalar (decision 0039): beside ORDER BY, 26.8 tells the rows of
+  // DISTINCT apart by comparing them, which makes these six maps three. So distinctValues of the map is two stages, and over scalars one.
+  assert.equal(inside.distinctValues("m").sql().sql.split("SELECT ").length - 1, 2);
+  assert.equal(inside.distinctValues("k").sql().sql.split("SELECT ").length - 1, 1);
+  assert.equal(inside.select("k", "m").sortBy("k").sql().sql.split("SELECT ").length - 1, 1);
   // Six arrays a reader sees as three, [NaN], [0] and [1], and the same as maps: six keys, where a float key is three (decision 0036, provisional).
   for (const enable_analyzer of both) {
     const settings = { enable_analyzer };
@@ -530,6 +882,12 @@ test("S5 [fixture]: a float inside an array or a map that is a key, under distin
     assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })), settings).length, 6);
     assert.equal(db.run(inside.select("a").distinct(), settings).length, 6);
     assert.equal(db.run(inside.distinctValues("m"), settings).length, 6);
+    // Where joining a stage could let the server compare what it would otherwise hash (decision 0039): a grouping with a sort on
+    // its key or on a reduction in its stage, and DISTINCT with LIMIT. Measured here on the embedded engine; the matrix measures 26.8.
+    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })).sortBy("a"), settings).length, 6);
+    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })).sortBy("c"), settings).length, 6);
+    assert.equal(db.run(inside.select("a").distinct().limit(10), settings).length, 6);
+    assert.equal(db.run(inside.select("m").distinct().limit(10), settings).length, 6);
     assert.deepEqual(db.run(inside.agg((r) => ({ a: r.a.nunique(), m: r.m.nunique() })), settings), [{ a: "6", m: "6" }]);
   }
 });
@@ -607,9 +965,11 @@ test("S27 [fixture]: a chain of equalities as chdf writes it is not rewritten to
     assert.match(chain.sql().sql, /\(\(\(_chdf_0\.`x` = \{_chdf_p0:Float64\}\) OR \(_chdf_0\.`x` = \{_chdf_p1:Float64\}\)\) OR \(_chdf_0\.`x` = \{_chdf_p2:Float64\}\)\)/);
     assert.deepEqual(db.run(chain, { enable_analyzer }).map((row) => row["k"]).sort(), ["4", "5", "6", "7"]);
   }
-  // The server's defect, as it is: the same three equalities written flat are rewritten, and lose the 0. If this fails the server
-  // no longer rewrites them so, and only this line goes.
-  assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x = -0. OR x = 1 OR x = 2 ORDER BY k)"), [{ ks: "[5,6,7]" }]);
+  // The server's defect, as it is: the same three equalities written flat are rewritten by the analyzer, and lose the 0. The old
+  // analyzer, run with it off, does not rewrite them so, and keeps it (measured on port 28125, 26.8). If this fails the server no
+  // longer does what it did, and only this line goes.
+  const flat = db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x = -0. OR x = 1 OR x = 2 ORDER BY k)");
+  assert.deepEqual(flat, [{ ks: onOldAnalyzer() ? "[4,5,6,7]" : "[5,6,7]" }]);
 });
 
 test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written or bound, so its not keeps every row; a list that is not empty gives NULL for NULL, whatever the analyzer", () => {
@@ -624,14 +984,23 @@ test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written
   };
   const kept = (list: number[], enable_analyzer: 0 | 1) => db.run(nulls.filter((r) => r.v.isIn(param("l")).not()).bind({ l: list }).select("k"), { enable_analyzer }).map((row) => row["k"]).sort();
   for (const enable_analyzer of both) {
-    // Written empty, the list is the constant false; bound, it is 0 behind notEmpty. Neither is NULL.
-    assert.deepEqual(shown([], enable_analyzer), ["false 0", "false 0", "false 0"]);
+    // Empty, written or bound, the list is a parameter sent empty, guarded beside a value that can be NULL: 0, never NULL (decision 0040).
+    assert.deepEqual(shown([], enable_analyzer), ["0 0", "0 0", "0 0"]);
     assert.deepEqual(shown([1], enable_analyzer), ["NULL NULL", "1 1", "0 0"]);
     assert.deepEqual(kept([], enable_analyzer), ["1", "2", "3"]);
     assert.deepEqual(kept([1], enable_analyzer), ["3"]);
     // Left for whoever runs it, the list is the same criterion behind its flag.
     const late = nulls.filter((r) => r.v.isIn(param.optional("l")).not()).select("k");
     assert.deepEqual(db.run(late, { enable_analyzer }, setParams(late, { l: [] })).map((row) => row["k"]).sort(), ["1", "2", "3"]);
+    // S26 around the guard, on a value that can be NULL: omitted, the criterion is gone and every row stays, beside an and and under a
+    // not alike; given, it is the guarded list. v is NULL, 1, 2 for k 1, 2, 3.
+    const flagged = nulls.filter((r) => r.v.isIn(param.optional("l"))).select("k");
+    const rows = (frame: typeof late, values: Record<string, unknown>) => db.run(frame, { enable_analyzer }, setParams(frame, values)).map((row) => row["k"]).sort();
+    assert.deepEqual(rows(flagged, {}), ["1", "2", "3"]);
+    assert.deepEqual(rows(flagged, { l: [] }), []);
+    assert.deepEqual(rows(flagged, { l: [1] }), ["2"]);
+    assert.deepEqual(rows(late, {}), ["1", "2", "3"]);
+    assert.deepEqual(rows(late, { l: [1] }), ["3"]);
   }
 });
 
@@ -657,7 +1026,7 @@ test("S14 [fixture]: the mean of integers is the exact sum over the count and do
     // Over no row it is NULL (S4).
     assert.deepEqual(db.run(means.filter((r) => r.g.eq(9)).agg((r) => ({ m: r.i64.mean(), w: r.i64.mean().where(r.g.eq(1)) })), settings), [{ m: null, w: null }]);
   }
-  assert.deepEqual(db.query(`SELECT toTypeName(i64) AS t FROM (${frame.sql().sql})`, wireParams(frame.sql()))[0], { t: "Nullable(Float64)" });
+  assert.equal(db.typed(frame.sql().sql, wireParams(frame.sql())).types["i64"], "Nullable(Float64)");
 });
 
 test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the query fails with the server's overflow error, whatever the session says", () => {
@@ -679,7 +1048,8 @@ test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the que
     // What fits is exact, at the type the contracts give: 38 digits at the input's scale.
     const fits = decimals.filter((r) => r.g.eq(2)).agg((r) => ({ d38: r.d38.sum(), d19: r.d19.sum(), d18: r.d18.sum(), where: r.d38.sum().where(r.d38.lt("0")) }));
     assert.deepEqual(db.run(fits, settings), [{ d38: "9999999999999999999999999999.9999999998", d19: "-999999999999999.9998", d18: "0.0002", where: "-0.0000000001" }]);
-    assert.deepEqual(db.query(`SELECT toTypeName(d38) AS d38, toTypeName(d19) AS d19, toTypeName(d18) AS d18 FROM (${fits.sql().sql})`, wireParams(fits.sql())), [{ d38: "Decimal(38, 10)", d19: "Decimal(38, 4)", d18: "Decimal(38, 4)" }]);
+    const { d38, d19, d18 } = db.typed(fits.sql().sql, wireParams(fits.sql())).types;
+    assert.deepEqual({ d38, d19, d18 }, { d38: "Decimal(38, 10)", d19: "Decimal(38, 4)", d18: "Decimal(38, 4)" });
     // A 19-digit input that leaves 19 digits still fits in 38; two 38-digit maxima do not, and the query fails (error 407, which chdf reports as E-SERVER).
     assert.deepEqual(db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d19: r.d19.sum(), d18: r.d18.sum() })), settings), [{ d19: "1999999999999999.9998", d18: "199999999999999.9998" }]);
     assert.throws(() => db.run(decimals.filter((r) => r.g.eq(1)).agg((r) => ({ d38: r.d38.sum() })), settings), /Code: 407\b/);

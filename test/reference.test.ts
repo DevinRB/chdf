@@ -3,7 +3,7 @@
 //   - generated cases: the compiler's SQL on a real ClickHouse against test/reference.ts, shrunk when they differ
 //   - the fixtures: every dogfood question and the frames of the engine tests, against their pinned answers
 //   - mutants: compiler bugs injected into the SQL, each found by the search and shrunk to a small plan
-//   - what is known to disagree, pinned and closed both ways
+//   - what is known to disagree, pinned and closed both ways, on each server by its version
 //
 //   CHDF_REFERENCE_CASES   how many generated cases the differential test runs. Default 250, about two seconds;
 //                          a long run is `CHDF_REFERENCE_CASES=5000 node --test test/reference.test.ts`.
@@ -16,16 +16,21 @@ import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/tables.ts";
 import { uses } from "../dogfood/uses.ts";
-import { ChdfError, count, lit, loadPlan, param, t, type BindValue } from "../src/index.ts";
+import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
-import { engine, trades, wide } from "./fixture.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, stands, type Verdict } from "./differential.ts";
+import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
+import { mapFaults, stagesOf, writtenAgain } from "./sourcemap.ts";
+import { REWRITE_MOST } from "../src/sql.ts";
 
 const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
-const db = engine();
+/** The engine tests' two tables, in a database of this file's own: a cell of the matrix runs both files at once on one server. */
+const FIXTURE = "market_ref";
+const { trades, wide } = tablesIn(FIXTURE);
+const db = engine(FIXTURE);
 const lab = new Lab(db);
 
 /** Whether a case fails, for the shrinker: a candidate that is no longer a plan does not. */
@@ -128,6 +133,42 @@ const NOT_COMPILED: readonly string[] = [
   "MapAccessors.keys", "ArrayAccessors.arr.len", "ArrayAccessors.arr.at", "ArrayAccessors.arr.contains", "ArrayAccessors.arr.map", "ArrayAccessors.arr.filter",
 ];
 
+/** Expression nodes of a generated expression. */
+const nodesOf = (x: X): number => (x.x === "call" ? 1 + nodesOf(x.on) + x.args.reduce((n, arg) => n + ("x" in arg ? nodesOf(arg) : 1), 0) : x.x === "is" ? 1 + nodesOf(x.on) : 1);
+/** Every parameter an expression names. */
+const paramsOf = (x: X): string[] => (x.x === "param" ? [x.name] : x.x === "is" ? paramsOf(x.on) : x.x === "call" ? [...paramsOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? paramsOf(arg) : "p" in arg ? [arg.p] : []))] : []);
+/** Every column an expression names. */
+const namesOf = (x: X): string[] => (x.x === "col" ? [x.name] : x.x === "is" ? namesOf(x.on) : x.x === "call" ? [...namesOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? namesOf(arg) : []))] : []);
+/** Whether a case assigns a column larger than the bound on what a stage writes again, and a later verb filters, sorts or groups on it. */
+function usesLarge(c: Case): boolean {
+  const large = new Set<string>();
+  for (const step of c.steps) {
+    const used = step.verb === "filter" ? step.predicates.flatMap(namesOf) : step.verb === "sortBy" ? step.keys.flatMap((key) => (typeof key.by === "string" ? [key.by] : namesOf(key.by))) : step.verb === "agg" ? [...(step.keys ?? []), ...step.measures.flatMap(([, x]) => namesOf(x))] : [];
+    if (used.some((name) => large.has(name))) return true;
+    if (step.verb === "assign" || step.verb === "selectAs") for (const [name, x] of step.exprs) if (nodesOf(x) > REWRITE_MOST) large.add(name);
+  }
+  return false;
+}
+
+/** The tail of decision 0039's point 9, as its last step: a column named after an input column, and another expression that reads that column. */
+function hider(c: Case): "itself" | "not" | undefined {
+  const last = c.steps.at(-1);
+  if (last?.verb !== "assign" || last.exprs.length !== 2 || last.exprs[1]![0] !== "zz0") return undefined;
+  const [[name, x]] = last.exprs as [readonly [string, X]];
+  if (x.x === "lit") return "not";
+  return x.x === "call" && x.method === "eq" && x.on.x === "col" && x.on.name === name ? "itself" : undefined;
+}
+/** The same assign with a literal for the column named after an input column, which then reads nothing. */
+const readingNothing = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "lit", value: 1, type: "UInt8" }], ...step.exprs.slice(1)] } : step);
+/** The same assign with the column named after an input column reading that column itself. */
+const readingItself = (step: Case["steps"][number]): Case["steps"][number] => (step.verb === "assign" ? { ...step, exprs: [[step.exprs[0]![0], { x: "call", method: "eq", on: { x: "col", name: step.exprs[0]![0] }, args: [{ x: "col", name: step.exprs[0]![0] }] }], ...step.exprs.slice(1)] } : step);
+/** Whether the last verb of a case is in the stage that reads the table. */
+function tableStage(c: Case): boolean {
+  const frame = frameOf(c);
+  const { stage } = stagesOf(frame.sql(), frame.toIR());
+  return stage.at(-1) === stage[0];
+}
+
 test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
   const types = new Set(cases.flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
   const called = [...reached].map((entry) => entry.split(":"));
@@ -176,11 +217,65 @@ test("the generator reaches every built verb, expression, reduction, constructor
       assert.ok(!sql.slice(at, to).includes("_chdf_set_"), `a presence flag under a not: ${sql}`);
     }
   }
+  // Staging (decision 0039): the chains that now share a stage are drawn, each counted where the source map puts the two verbs in
+  // one SELECT, and so are the shapes staging has a rule for: a column past the bound, a projection after a reduction of every
+  // row (joined and not), a column built from such a reduction that the server could fold, and a reduction behind a presence
+  // flag used inside a new expression or followed by distinct.
+  const staged = cases.map((c) => {
+    const frame = frameOf(c);
+    return stagesOf(frame.sql(), frame.toIR());
+  });
+  const projection = /^(project|drop|rename)$/;
+  /** Cases where a node of kind `first` is followed, at once or `anywhere` later, by one of kind `then`, the two in one stage, or `apart`. */
+  const sharing = (first: RegExp, then: RegExp, anywhere = false, apart = false, keyless = false) =>
+    staged.filter(({ kinds, stage, keyless: none }) => kinds.some((kind, j) => then.test(kind) && kinds.some((before, i) => i < j && (anywhere || i === j - 1) && first.test(before) && (!keyless || none[i]) && (stage[i] === stage[j]) !== apart))).length;
+  const flaggedMeasure = (c: Case, then: (step: Case["steps"][number], measures: Set<string>) => boolean) => {
+    const late = new Set([...bindingsOf(c, true).keys()]);
+    const measures = new Set<string>();
+    for (const step of c.steps) {
+      if (step.verb !== "agg" && measures.size && then(step, measures)) return true;
+      if (step.verb === "agg") for (const [name, x] of step.measures) if (paramsOf(x).some((p) => late.has(p))) measures.add(name);
+    }
+    return false;
+  };
+  const drawn = {
+    "a filter after a grouping, in its HAVING": sharing(/^aggregate$/, /^filter$/, true),
+    "a sort after a grouping, in its stage": sharing(/^aggregate$/, /^sort$/, true),
+    "a projection after a projection, in its stage": sharing(projection, projection),
+    "an aggregate after a projection, in its stage": sharing(projection, /^aggregate$/),
+    "a sort after distinct, in its stage": sharing(/^distinct$/, /^sort$/, true),
+    "a projection after a limit, in its stage": sharing(/^limit$/, projection),
+    "a projection after a reduction of every row, in its stage": sharing(/^aggregate$/, projection, true, false, true),
+    "a projection after a reduction of every row, in a stage of its own": sharing(/^aggregate$/, projection, true, true, true),
+    "a computed column written again": cases.filter((c) => writtenAgain(frameOf(c).sql(), frameOf(c).toIR()) > 0).length,
+    [`a column of more than ${REWRITE_MOST} expression nodes that a later verb uses`]: cases.filter(usesLarge).length,
+    "a comparison over a reduction of every row, some range empty, moved or kept": cases.filter((c) => c.steps.some((step, i) => step.verb === "agg" && step.keys === null && c.steps.slice(i + 1).some((later) => later.verb === "assign" && later.exprs.some(([, x]) => x.x === "call" && /^(between|and)$/.test(x.method))))).length,
+    "a reduction of every row whose only measure is a null test or an empty list of a reduction": cases.filter((c) => c.steps.some((step) => step.verb === "agg" && step.keys === null && step.measures.length === 1 && step.measures[0]![1].x === "call" && /^(isNull|notNull|isIn)$/.test((step.measures[0]![1] as { method: string }).method))).length,
+    "a reduction behind a presence flag, used inside a not": cases.filter((c) => flaggedMeasure(c, (step, measures) => (step.verb === "selectAs" || step.verb === "assign") && step.exprs.some(([, x]) => x.x !== "col" && namesOf(x).some((name) => measures.has(name))))).length,
+    "a reduction behind a presence flag, followed by distinct": cases.filter((c) => flaggedMeasure(c, (step) => step.verb === "distinct")).length,
+    "a computed column named after an input column another expression reads, which reads it itself, joined in the stage that reads the table where a literal would not": cases.filter((c) => hider(c) === "itself" && tableStage(c) && !tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingNothing(c.steps.at(-1)!)] })).length,
+    "a computed column named after an input column another expression reads, which does not, in a stage of its own where reading itself would join": cases.filter((c) => hider(c) === "not" && !tableStage(c) && tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingItself(c.steps.at(-1)!)] })).length,
+  };
+  for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 50, `${n} generated cases hold ${what}: ${JSON.stringify(drawn)}`);
+  if (process.env["CHDF_REFERENCE_REPORT"]) console.log(JSON.stringify(drawn));
   // And the edges are in the data: NULL, NaN, both zeros, the infinities, the ends of the integers, the empty string and the empty table.
   const cells = cases.flatMap((c) => c.rows.flat());
   for (const edge of [null, NaN, -0, Infinity, -Infinity, "", 127n, -128n, 18446744073709551615n, -(2n ** 255n)]) assert.ok(cells.some((cell) => Object.is(cell, edge)), `no cell is ${show(edge)}`);
   assert.ok(cases.some((c) => c.rows.length === 0), "no table is empty");
   assert.ok(cases.some((c) => new Set(c.rows.map((row) => show(row))).size < c.rows.length), "no table repeats a row");
+});
+
+test("the generator's tail moves nothing before it: the chain of a case with its tail taken off is the chain the generator draws with no tail", () => {
+  let tails = 0;
+  for (let seed = 1; seed <= 400; seed++) {
+    for (const options of [{}, { names: hostileNames, strings: hostileValues }]) {
+      const whole = generateCase(seed, options);
+      const base = generateCase(seed, { ...options, tails: false });
+      assert.equal(show({ ...whole, steps: whole.steps.slice(0, base.steps.length) }), show(base), `seed ${seed}`);
+      if (whole.steps.length > base.steps.length) tails++;
+    }
+  }
+  assert.ok(tails > 200, `${tails} of 800 cases have a tail`);
 });
 
 test("the generator is a function of its seed, and what it draws again is named", () => {
@@ -207,14 +302,73 @@ test("S2, S3, S4, S5, S11, S14, S15, S19, S24, S25, S26 [property]: on generated
     if (verdict.kind === "disagree") assert.fail(report(i + 1, c, (x) => lab.check(x)));
   }
   assert.deepEqual(verdicts, { agree: CASES, open: 0, disagree: 0 });
+  // What a known limit of this server let through (spec §17), counted: none on the embedded engine or under the defaults.
+  for (const issue of lab.limited.keys()) assert.ok(LIMITS.some((limit) => limit.issue === issue), issue);
+  if (!lab.oldAnalyzerOff) assert.equal(lab.limited.size, 0);
+  console.log(`known limits let through: ${JSON.stringify(Object.fromEntries(lab.limited))} over ${CASES} cases, ${lab.oldAnalyzerOff ? "on a server with the old analyzer, run with it off" : "where no limit applies"}`);
 });
 
-test("what is known to disagree still does, exactly as pinned", () => {
+test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
+  for (const limit of LIMITS) {
+    const frame = frameOf(limit.case);
+    const before = lab.limited.get(limit.issue) ?? 0;
+    assert.equal(lab.check(limit.case).kind, "agree", limit.issue);
+    if (lab.oldAnalyzerOff) {
+      assert.equal(lab.limited.get(limit.issue), before + 1, `${limit.issue}: let through, and counted`);
+      assert.throws(() => db.query(frame.sql().sql, wireParams(frame.sql())), /\bCode: 59\b/, `${limit.issue}: ${limit.title}. If it no longer fails, the limit goes from LIMITS and spec §17.`);
+    } else {
+      // Anywhere else the case is held as any other: it agrees, and nothing is let through.
+      assert.equal(lab.limited.get(limit.issue) ?? 0, before, `${limit.issue}: nothing let through where the limit does not apply`);
+    }
+  }
+});
+
+test("a known limit lets through its own signature and nothing wider: an error 59 that names another column's type, or a statement that is also wrong with the analyzer on, is a disagreement", () => {
+  // A table with a column named 0 (String) and a time d. Each mutant stands for a compiler bug, written into the SQL.
+  const c: Case = { table: "limit_narrow", columns: [["0", "String"], ["n", "Float32"], ["d", "DateTime('UTC')"]], rows: [["a", 1.5, "2026-01-01T00:00:00Z"]], steps: [] };
+  const stage = (where: string) => (sql: string) => `SELECT _chdf_1.\`_chdf_a0\` AS \`0\`, _chdf_1.\`_chdf_a1\` AS \`n\`, _chdf_1.\`_chdf_a2\` AS \`d\` FROM (${sql.replace(/AS `0`, (.*) AS `n`, (.*) AS `d` FROM/, "AS `_chdf_a0`, $1 AS `_chdf_a1`, $2 AS `_chdf_a2` FROM")}) AS _chdf_1 WHERE ${where}`;
+  const before = lab.limited.get("#162") ?? 0;
+  // A filter on the time: with the analyzer off, error 59 names DateTime, not the String of column 0.
+  assert.equal(lab.check(c, stage("_chdf_1.`_chdf_a2`")).kind, "disagree", "an error 59 for another column's type");
+  // A bug that drops every row with a constant filter: with the analyzer off error 59 names String, column 0's type, and with it on the
+  // statement gives no row where the reference has one.
+  assert.equal(lab.check(c, stage("(1 = 0)")).kind, "disagree", "a statement that is also wrong with the analyzer on");
+  assert.equal(lab.limited.get("#162") ?? 0, before, "neither is let through");
+});
+
+test("S13 [property]: a decimal sum past its type is exact or the query fails with the server's overflow error, and the comparison holds a server that answers to the exact answer", () => {
+  // Hostile seed 2908: the sum leaves 128 bits, and the comparison over it is a range no number is in, so the server answers false
+  // without computing the sum. That is the exact answer, which S13 allows as it allows the error.
+  const folded: Case = { table: "s13_folded", columns: [["x", "Decimal(38, 10)"]], rows: [[MAX38], [MAX38]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["s", { x: "call", method: "sum", on: { x: "col", name: "x" }, args: [] }]] }, { verb: "assign", exprs: [["t", { x: "call", method: "between", on: { x: "col", name: "s" }, args: [{ v: 7 }, { v: 0 }] }]] }, { verb: "select", names: ["t"] }] };
+  assert.equal(reference(folded).failure?.code, 407);
+  assert.equal(compare([{ t: "false" }], reference(folded, undefined, true)), undefined);
+  assert.equal(lab.check(folded).kind, "agree");
+  // Where the sum past the type is itself the output, no row the server gives can be it: a server that answered would disagree.
+  const selected: Case = { table: "s13_selected", ...decimalSum(MAX38, MAX38) };
+  assert.equal(lab.check(selected).kind, "agree", "it fails with 407");
+  const answered = lab.check(selected, () => "SELECT toDecimal128(1, 10) AS m");
+  assert.equal(answered.kind, "disagree");
+  // The exact answer can reach what the failing run never reached: two groups that both overflow, then a limit with no sort, whose row is
+  // arbitrary. The failing run is decided, the exact one open, so the generator draws such a case again rather than compare it.
+  const reaching: Case = { table: "s13_open", columns: [["k", "Int8"], ["x", "Decimal(38, 10)"]], rows: [[1, MAX38], [1, MAX38], [2, MAX38], [2, MAX38]], steps: [{ verb: "agg", keys: ["k"], dropNull: false, measures: [["s", { x: "call", method: "sum", on: { x: "col", name: "x" }, args: [] }]] }, { verb: "limit", n: 1, offset: 0 }] };
+  assert.deepEqual([reference(reaching).failure?.code, reference(reaching).unspecified, reference(reaching).indeterminate], [407, [], []]);
+  assert.deepEqual(reference(reaching, undefined, true).indeterminate, ["limit-arbitrary"]);
+  assert.equal(accepts(reaching), false);
+});
+
+test("what is known to disagree still does, exactly as pinned, and agrees on a server from the version an entry says it is gone", () => {
+  const version = lab.engine.version();
   for (const known of KNOWN) {
     assert.ok(known.avoid(known.case), `${known.id}: the generator does not avoid its own case`);
     const verdict = lab.check(known.case);
-    assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If the two now agree, the entry goes, with what the generator avoided for it.`);
+    if (stands(known, version)) assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If the two now agree, the entry goes, with what the generator avoided for it; if they agree on this server alone (${version}), the entry says from which version (until).`);
+    // A server that has mended it is held to that: a case that still disagrees there, or disagrees another way, is a finding.
+    else assert.equal(verdict.kind === "disagree" ? verdict.what : verdict.kind, "agree", `${known.id} (${known.rule}): gone from ${known.until!.join(".")} by its entry, and this server is ${version}`);
   }
+  // Which servers an entry stands on is by the four numbers of the version, the build included: the embedded engine is 26.11.1.1.
+  const pow = KNOWN.find((known) => known.id === "pow-out-of-range")!;
+  assert.deepEqual(["26.8.49.6", "26.10.15.10", "26.11.1.1", "26.11.1.2941", "26.11.1.2942", "26.11.4.11", "27.1.1.1"].map((v) => stands(pow, v)), [true, true, true, true, false, false, false]);
+  assert.equal(stands({}, "99.1.1.1"), true);
   assert.deepEqual(KNOWN.map((known) => known.id), [...new Set(KNOWN.map((known) => known.id))]);
   // quantile-wide-int avoids what its defect is, a quantile or a median of an integer of 128 bits or more, by the type the
   // builders give the argument, and nothing else: a UInt64 with a neg beside it, which agrees, is drawn.
@@ -457,7 +611,7 @@ const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql():
 ];
 
 test("the interpreter agrees with the server on the engine fixture: the frames of test/engine.test.ts, against the server and against their pinned answers", () => {
-  const tables = new Map([["market.trades", TRADES], ["market.wide", WIDE]]);
+  const tables = new Map([[`${FIXTURE}.trades`, TRADES], [`${FIXTURE}.wide`, WIDE]]);
   for (const [name, frame, pinned, bind] of FRAMES) {
     const run = bind ? (frame as typeof bound).bind(bind) : (frame as typeof bound);
     const plan = JSON.parse(JSON.stringify(run.toIR())) as Plan;
@@ -494,12 +648,25 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
   const missed: string[] = [];
   const sent = new Map<Case, string>();
   const sqlOf = (c: Case): string => sent.get(c) ?? (sent.set(c, frameOf(c).sql().sql), sent.get(c)!);
+  // Whether the run holds every setting a mutant names as harmless, read from the server through the run's profile.
+  const holds = (settings: Readonly<Record<string, string>>): boolean =>
+    Object.entries(settings).every(([name, value]) => lab.engine.query("SELECT value FROM system.settings WHERE name = {name:String}", { name })[0]?.["value"] === value);
+  const harmless: string[] = [];
   for (const mutant of MUTANTS) {
+    const silent = mutant.harmlessUnder !== undefined && holds(mutant.harmlessUnder);
     let hit: { seed: number; c: Case } | undefined;
     for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
-      const c = sample(seed);
+      // The cases without their tails, which are the cases this search ran over before tails were drawn: a tail exists for staging
+      // (decision 0039), and one that reduces every row can hide what the chain before it shows, which is not what this measures.
+      const c = sample(seed, { tails: false }, "base");
       // A case the mutation does not touch cannot show it, and is not sent.
       if (mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
+    }
+    if (silent) {
+      // Under these settings the mutated SQL means what the compiler's does: a disagreement found is not the bug.
+      assert.equal(hit, undefined, `${mutant.id} is harmless under ${JSON.stringify(mutant.harmlessUnder)}, and the search found it at case ${hit?.seed}`);
+      harmless.push(mutant.id);
+      continue;
     }
     if (!hit) {
       missed.push(mutant.id);
@@ -515,9 +682,9 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
     assert.equal(lab.check(least).kind, "agree", mutant.id);
   }
   assert.deepEqual(missed, Object.keys(FOUND_LATER).filter((id) => FOUND_LATER[id]! > FOUND_WITHIN), `found: ${found.join("; ")}`);
-  assert.ok(MUTANTS.length - missed.length >= 5, "at least five distinct mutants are found");
+  assert.ok(MUTANTS.length - missed.length - harmless.length >= 5, "at least five distinct mutants are found");
   assert.ok(new Set(MUTANTS.map((mutant) => mutant.id)).size === MUTANTS.length && Object.keys(FOUND_LATER).every((id) => MUTANTS.some((mutant) => mutant.id === id)));
-  if (process.env["CHDF_REFERENCE_REPORT"]) console.log(found.join("\n"));
+  if (process.env["CHDF_REFERENCE_REPORT"]) console.log([...found, ...harmless.map((id) => `${id}: harmless under this run, not found as it must not be`)].join("\n"));
 });
 
 // ---- laws ------------------------------------------------------------------------------------------------
@@ -564,6 +731,11 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
     } catch (error) {
       return `the SQL holds ${String(error)}`;
     }
+    // The quoted names are the user's, which never begin with the reserved prefix, and the names the compiler gives the outputs of
+    // a stage that another reads (decision 0039): `_chdf_a0`, `_chdf_b1`, each one an alias the SQL defines.
+    const names = [...text.matchAll(/`((?:[^`\\]|\\.)*)`/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1"));
+    const ours = names.find((name) => name.startsWith("_chdf_") && !(/^_chdf_[ab]\d+$/.test(name) && text.includes(` AS \`${name}\``)));
+    if (ours !== undefined) return `a quoted name the compiler did not make as an internal alias: ${JSON.stringify(ours)}`;
     const stray = /[^A-Za-z0-9_ .,()=<>!*+\-/]/.exec(left);
     if (stray) return `outside its quoted names and parameter slots the SQL holds ${JSON.stringify(stray[0])}`;
     const verdict = lab.check(c);
@@ -589,6 +761,22 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
   assert.equal(skeleton("(_chdf_0.`a` IN reinterpret(unhex({p:String}), 'Array(Float32)'))"), "(_chdf_0.N IN reinterpret(unhex(P), T))");
   assert.match(skeleton("SELECT _chdf_0.`a``b` FROM `d`.`t` AS _chdf_0 WHERE _chdf_0.x = 1; DROP TABLE t"), /;/);
   assert.equal(skeleton("SELECT _chdf_0.`x\\`; DROP` AS `{p:String}` FROM `d`.`t` AS _chdf_0 WHERE (_chdf_0.`a` = {p:Enum8('a}' = 1)}) AND reinterpret(unhex({q:String}), 'Float64')"), "SELECT _chdf_0.N AS N FROM N.N AS _chdf_0 WHERE (_chdf_0.N = P) AND reinterpret(unhex(P), T)");
+});
+
+test("§10 source map [property]: on generated plans, ordinary and over hostile names and values, every character of the SQL is in an entry, entries nest, every path resolves to the node that asked for its text, and verb is that node's position on the chain", () => {
+  let entries = 0;
+  let plans = 0;
+  const hostile = Array.from({ length: Math.max(60, Math.floor(CASES / 4)) }, (_, i) => sample(i + 1, { names: hostileNames, strings: hostileValues }, "hostile"));
+  for (const [i, c] of [...cases, ...hostile].entries()) {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    const faults = mapFaults(compiled, frame.toIR());
+    if (faults.length) assert.fail(`case ${i + 1}: ${faults.join("\n")}\n${compiled.sql}\n${show(c)}`);
+    entries += compiled.map.length;
+    plans++;
+  }
+  assert.equal(plans, CASES + hostile.length);
+  assert.ok(entries > plans * 10, `${entries} entries over ${plans} plans`);
 });
 
 /**

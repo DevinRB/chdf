@@ -10,6 +10,7 @@ import { ChdfError } from "../src/errors.ts";
 import { Ex, count, literal, param } from "../src/expr.ts";
 import { tableRef, type Fr } from "../src/frame.ts";
 import { t, type RType, type TypeSpecImpl } from "../src/types.ts";
+import { stagesOf } from "./sourcemap.ts";
 
 /** mulberry32: a small generator with a fixed sequence for each seed. */
 export function rng(seed: number): () => number {
@@ -260,6 +261,8 @@ export interface Options {
   readonly params?: boolean;
   /** Whether to leave optional parameters unbound where the plan is compiled, for whoever runs it to send. Default true. */
   readonly late?: boolean;
+  /** Whether to draw a tail after the chain (`tailSteps`). Default true. The chain before it is what the generator draws without one. */
+  readonly tails?: boolean;
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
   readonly accept?: (steps: readonly Step[]) => boolean;
 }
@@ -538,7 +541,87 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
 /** A whole case: a table from the seed, and a chain of 1 to 6 verbs over it. `accept` is asked of the case after each step. */
 export function generateCase(seed: number, options: Omit<Options, "accept"> = {}, accept?: (candidate: Case) => boolean): Case {
   const data = generateData(seed, `t${seed}`, options);
-  return { ...data, steps: generateSteps(seed, tableOf(data), 1 + (seed % 6), { ...options, ...(accept ? { accept: (steps) => accept({ ...data, steps }) } : {}) }) };
+  const steps = generateSteps(seed, tableOf(data), 1 + (seed % 6), { ...options, ...(accept ? { accept: (steps) => accept({ ...data, steps }) } : {}) });
+  if (options.tails === false) return { ...data, steps };
+  const tail = tailSteps(seed, applySteps(tableOf(data), steps), options);
+  if (!tail.length) return { ...data, steps };
+  const whole = { ...data, steps: [...steps, ...tail] };
+  try {
+    const frame = frameOf(whole);
+    frame.sql();
+    applySteps(tableOf(data), whole.steps.map((step) => (step.verb === "bind" ? { verb: "bind", values: step.values } : step))).sql();
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps };
+  }
+  return !accept || accept(whole) ? whole : { ...data, steps };
+}
+
+/** Whether the last verb of a frame is in the stage that reads its table, as the source map places it. */
+function lastInTableStage(frame: Fr): boolean {
+  const { stage } = stagesOf(frame.sql(), frame.toIR());
+  return stage.at(-1) === stage[0];
+}
+
+/** Names a tail gives the columns it makes: fixed, and none a generated table has, so that nothing drawn is replaced. */
+const FRESH = ["zz0", "zz1", "zz2"] as const;
+
+/**
+ * A tail after a chain, drawn from a stream of its own, so the chain before it is exactly what the generator draws without
+ * one: nothing in it moves the main stream, and the columns it makes are named afresh. Half of the cases have one, each of
+ * a shape staging has a rule for that the main draw meets too rarely (decision 0039):
+ *   - a column past the bound on what a stage writes again (REWRITE_MOST), which a verb then uses;
+ *   - a column built from a reduction of every row, a comparison, some of them a range no value is in, moved or kept;
+ *   - a reduction behind a presence flag, used inside a not in a projection, or followed by distinct;
+ *   - a computed column named after an input column that another expression reads, reading it itself or not.
+ */
+export function tailSteps(seed: number, frame: Fr, options: Omit<Options, "accept"> = {}): Step[] {
+  const next = rng(seed ^ 0x7f4a7c15);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const roll = next();
+  const numbers = frame.cols.filter((c) => numericKind(c.rt));
+  if (frame.cols.some((c) => (FRESH as readonly string[]).includes(c.name))) return [];
+  const [a, b, c] = FRESH;
+  // Where the chain's last verb is still in the stage that reads the table, a column named after one of the table's columns:
+  // it reads the column itself and joins, or it does not and another expression does, and it opens a stage (decision 0039, point 9).
+  const tick = (name: string): string => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+  // Few chains still have the table's stage open at their end (a table with a column named as an expression could be never
+  // does, decision 0039, point 10), so where it is open this is the tail nine times in ten.
+  const bare = roll < 0.9 && lastInTableStage(frame) ? frame.cols.filter((col) => frame.sql().sql.includes(`_chdf_0.${tick(col.name)} AS ${tick(col.name)}`)) : [];
+  if (bare.length) {
+    // Both read the column by comparing it with itself, which every scalar type has: the column named after it reads it, and joins,
+    // or is a literal, which reads nothing, and opens a stage.
+    const x = { x: "col", name: pick(bare).name } as const;
+    const reads = call("eq", x, x);
+    return [{ verb: "assign", exprs: [[x.name, next() < 0.5 ? reads : { x: "lit", value: 1, type: "UInt8" }], [a, reads]] }];
+  }
+  if (roll < 0.35 || !numbers.length) return [];
+  const x = { x: "col", name: pick(numbers).name } as const;
+  if (roll < 0.5) {
+    let large: X = x;
+    for (let i = 0; i < 4; i++) large = call("add", large, large);
+    const use: Step = next() < 0.5 ? { verb: "sortBy", keys: [{ by: a }, ...frame.cols.map((col) => ({ by: col.name }))] } : { verb: "filter", predicates: [call("ne", { x: "col", name: a }, { v: 0 })] };
+    return [{ verb: "assign", exprs: [[a, large]] }, use];
+  }
+  if (roll < 0.75) {
+    // A reduction of every row whose only measure is a null test or an empty list of a reduction: what a lowering to a constant
+    // would leave with no reduction in its stage (decision 0040).
+    if (next() < 0.3) return [{ verb: "agg", keys: null, dropNull: false, measures: [[a, next() < 0.5 ? call(next() < 0.5 ? "isNull" : "notNull", call("sum", x)) : call("isIn", call("sum", x), { v: [] })]] }];
+    const [lo, hi] = next() < 0.5 ? [7, 0] : [0, 7];
+    const test = next() < 0.7 ? call("between", { x: "col", name: a }, { v: lo }, { v: hi }) : call("and", call("gt", { x: "col", name: a }, { v: 100 }), call("lt", { x: "col", name: a }, { v: 5 }));
+    const then = pick<Step[]>([[{ verb: "select", names: [b] }], [{ verb: "drop", names: [a] }], [{ verb: "drop", names: [a] }, { verb: "rename", pairs: [[b, c]] }], []]);
+    return [{ verb: "agg", keys: null, dropNull: false, measures: [[a, call("sum", x)]] }, { verb: "assign", exprs: [[b, test]] }, ...then];
+  }
+  if (options.params === false) return [];
+  const key = pick(frame.cols);
+  const by = pick(frame.cols);
+  const value = pick(pool(by.rt, options.strings).common);
+  if (value === undefined) return [];
+  const flagged = call("where", call("mean", x), call("ne", { x: "col", name: by.name }, { p: "pt0", optional: true }));
+  const bind: Step = { verb: "bind", values: { pt0: next() < 0.5 ? undefined : value }, late: ["pt0"] };
+  const grouped: Step = { verb: "agg", keys: [key.name], dropNull: false, measures: [[a, flagged]] };
+  const after: Step = next() < 0.5 ? { verb: "distinct" } : { verb: next() < 0.5 ? "selectAs" : "assign", exprs: [[b, call("not", call("le", { x: "col", name: a }, { v: 25 }))]] } as Step;
+  return [grouped, bind, after];
 }
 
 // ---- shrinking ------------------------------------------------------------------------------
