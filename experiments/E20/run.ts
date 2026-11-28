@@ -6,9 +6,11 @@
 //
 // Every form of forms.ts, and beside it the operator as the server takes it, is asked over tables of two columns that hold every
 // pair of the values below: the ends of each type, its ordinary values, ties and zeros. The columns are asked as they are and as
-// Nullable, with NULLs among the rows, on a Memory and a MergeTree table, under every profile. What comes back is compared with the
-// exact answer (forms.ts, in `bigint`). Rows that are due a value are asked together, a row that is due a failed query is asked
-// alone and has to fail, and a row whose answer 256 bits cannot hold is asked alone and what happens is written down.
+// Nullable, on a Memory and a MergeTree table, under every profile. The Nullable table holds every pair four times: as it is,
+// with a NULL over the first value, over the second, and over both. The value stays stored under its NULL, as a table keeps what
+// `nullIf` and `if` left there, and the server computes over it. What comes back is compared with the exact answer (forms.ts,
+// in `bigint`). Rows that are due a value or a NULL are asked together, a row that is due a failed query is asked alone and has
+// to fail, and a row whose answer 256 bits cannot hold is asked alone and what happens is written down.
 // The database `e20` is created, and dropped first if it is there. Results go to results/<version>.json.
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -90,11 +92,12 @@ db.exec("DROP DATABASE IF EXISTS `e20`");
 db.exec("CREATE DATABASE `e20`");
 const ENGINES = [{ id: "Memory", sql: "Memory" }, { id: "MergeTree", sql: "MergeTree ORDER BY tuple()" }] as const;
 
-interface Row { readonly id: number; readonly a: bigint | null; readonly b: bigint | null }
+/** `under`: the values stored under the row's NULLs, which are the pair's own. */
+interface Row { readonly id: number; readonly a: bigint | null; readonly b: bigint | null; readonly under?: readonly [bigint, bigint] }
 interface Pair {
   readonly a: Ty;
   readonly b: Ty;
-  /** Every pair of values, and for the Nullable table three rows more: a NULL on each side, and on both. */
+  /** Every pair of values, and for the Nullable table each pair three times more: a NULL over the first value, the second, and both. */
   readonly rows: readonly Row[];
   readonly nulls: readonly Row[];
   /** [engine][nullable] */
@@ -108,14 +111,21 @@ function pair(a: Ty, b: Ty): Pair {
   if (found) return found;
   const rows: Row[] = [];
   for (const x of values(a)) for (const y of values(b)) rows.push({ id: rows.length, a: x, b: y });
-  const nulls: Row[] = [{ id: rows.length, a: null, b: values(b)[1]! }, { id: rows.length + 1, a: values(a)[1]!, b: null }, { id: rows.length + 2, a: null, b: null }];
+  const nulls: Row[] = rows.flatMap((r, i) => [[null, r.b], [r.a, null], [null, null]].map(([x, y], j): Row => ({ id: rows.length + 3 * i + j, a: x!, b: y!, under: [r.a!, r.b!] })));
   const tables = ENGINES.map((engine) => {
     const make = (nullable: boolean): string => {
       const name = `t${made++}`;
       const type = (t: Ty): string => (nullable ? `Nullable(${t.text})` : t.text);
       db.exec(`CREATE TABLE \`e20\`.\`${name}\` (\`id\` UInt32, \`a\` ${type(a)}, \`b\` ${type(b)}) ENGINE = ${engine.sql}`);
-      const cell = (v: bigint | null, t: Ty): string => (v === null ? "NULL" : literal(v, t));
-      db.exec(`INSERT INTO \`e20\`.\`${name}\` SELECT * FROM (${[...rows, ...(nullable ? nulls : [])].map((r) => `SELECT ${r.id} AS id, ${cell(r.a, a)} AS a, ${cell(r.b, b)} AS b`).join(" UNION ALL ")})`);
+      if (!nullable) db.exec(`INSERT INTO \`e20\`.\`${name}\` SELECT * FROM (${rows.map((r) => `SELECT ${r.id} AS id, ${literal(r.a!, a)} AS a, ${literal(r.b!, b)} AS b`).join(" UNION ALL ")})`);
+      else {
+        // The NULL is made over a column, not written: so the value stays stored under it.
+        const all = [...rows, ...nulls];
+        db.exec(`INSERT INTO \`e20\`.\`${name}\` SELECT id, if(an = 1, NULL, a) AS a, if(bn = 1, NULL, b) AS b FROM (${all.map((r) => `SELECT ${r.id} AS id, ${literal(r.under?.[0] ?? r.a!, a)} AS a, ${r.a === null ? 1 : 0} AS an, ${literal(r.under?.[1] ?? r.b!, b)} AS b, ${r.b === null ? 1 : 0} AS bn`).join(" UNION ALL ")})`);
+        const kept = db.query(`SELECT count() AS n, countIf(isNull(a) OR isNull(b)) AS nulls, countIf(isNull(a) AND assumeNotNull(a) != ${literal(0n, a)}) + countIf(isNull(b) AND assumeNotNull(b) != ${literal(0n, b)}) AS under FROM \`e20\`.\`${name}\``)[0]!;
+        const due = nulls.filter((r) => r.a === null && r.under![0] !== 0n).length + nulls.filter((r) => r.b === null && r.under![1] !== 0n).length;
+        if (Number(kept["n"]) !== all.length || Number(kept["nulls"]) !== nulls.length || Number(kept["under"]) !== due) throw new Error(`${name}: the table does not hold its NULLs over their values: ${JSON.stringify(kept)}, where ${all.length} rows, ${nulls.length} with a NULL and ${due} values under one are due`);
+      }
       return name;
     };
     return [make(false), make(true)] as const;
@@ -216,9 +226,10 @@ async function ask(form: Form): Promise<void> {
   const count = (what: string, n = 1): void => void (cell.rows[what] = (cell.rows[what] ?? 0) + n);
   await each(form.pairs, async ([ta, tb]) => {
     const p = pair(ta, tb);
-    const arg = (name: "a" | "b", t: Ty): Arg => ({ sql: `_chdf_0.\`${name}\``, ty: t });
-    const sql = form.sql(arg("a", ta), arg("b", tb));
-    if (sql === null) {
+    // A form is written from what the printer knows of its operands: their types, and whether they can be NULL.
+    const arg = (name: "a" | "b", t: Ty, nullable: boolean): Arg => ({ sql: `_chdf_0.\`${name}\``, ty: t, nullable });
+    const sqls = [false, true].map((nullable) => form.sql(arg("a", ta, nullable), arg("b", tb, nullable)));
+    if (sqls[0] === null) {
       cell.refused++;
       return;
     }
@@ -226,14 +237,15 @@ async function ask(form: Form): Promise<void> {
     const dueOf = (row: Row): Due => (row.a === null || row.b === null ? { null: true } : form.due({ units: row.a, scale: ta.scale }, ta, { units: row.b, scale: tb.scale }, tb)!);
     const example = (row: Row, got: string, where: string): void => {
       cell.wrongBy[`${ta.text}, ${tb.text}`] = (cell.wrongBy[`${ta.text}, ${tb.text}`] ?? 0) + 1;
-      if (cell.examples.length < 40) cell.examples.push({ types: `${ta.text}, ${tb.text}`, a: row.a === null ? "NULL" : show({ units: row.a, scale: ta.scale }), b: row.b === null ? "NULL" : show({ units: row.b, scale: tb.scale }), due: say(dueOf(row)), got, where });
+      const shown = (v: bigint | null, under: bigint | undefined, t: Ty): string => (v === null ? `NULL over ${show({ units: under!, scale: t.scale })}` : show({ units: v, scale: t.scale }));
+      if (cell.examples.length < 40) cell.examples.push({ types: `${ta.text}, ${tb.text}`, a: shown(row.a, row.under?.[0], ta), b: shown(row.b, row.under?.[1], tb), due: say(dueOf(row)), got, where });
     };
-    const statement = (table: string, ids: readonly number[]): string => `SELECT _chdf_0.\`id\` AS \`id\`, ${sql} AS \`v\` FROM \`e20\`.\`${table}\` AS _chdf_0 WHERE _chdf_0.\`id\` IN (${ids.join(", ")}) ORDER BY \`id\``;
+    const statement = (table: string, nullable: boolean, ids: readonly number[]): string => `SELECT _chdf_0.\`id\` AS \`id\`, ${sqls[nullable ? 1 : 0]} AS \`v\` FROM \`e20\`.\`${table}\` AS _chdf_0 WHERE _chdf_0.\`id\` IN (${ids.join(", ")}) ORDER BY \`id\``;
     /** One row alone: what came back, as the text to compare. */
-    const alone = async (table: string, row: Row, profile: Record<string, string>): Promise<string> => {
+    const alone = async (table: string, nullable: boolean, row: Row, profile: Record<string, string>): Promise<string> => {
       cell.statements++;
       try {
-        const got = (await typed(statement(table, [row.id]), profile)).rows[0]?.["v"];
+        const got = (await typed(statement(table, nullable, [row.id]), profile)).rows[0]?.["v"];
         return got === undefined ? "no row" : got === null ? "NULL" : got;
       } catch (error) {
         return code(error);
@@ -264,7 +276,7 @@ async function ask(form: Form): Promise<void> {
             cell.statements++;
             let got: Map<number, string> | undefined;
             try {
-              const answer = await typed(statement(table, together.map((row) => row.id)), profile);
+              const answer = await typed(statement(table, nullable, together.map((row) => row.id)), profile);
               got = new Map(answer.rows.map((r) => [Number(r["id"]), r["v"] === null ? "NULL" : r["v"]!]));
               const type = answer.types["v"]!;
               cell.types.add(`${ta.text}, ${tb.text} -> ${type.replace(/^Nullable\((.*)\)$/, "$1")}`);
@@ -275,7 +287,7 @@ async function ask(form: Form): Promise<void> {
               // One row of them failed the statement. A proposed form is asked row by row, to find which; another only once.
             }
             for (const row of together) {
-              const text = got ? got.get(row.id) ?? "no row" : form.proposed || (n === 0 && e === 0) ? await alone(table, row, profile) : "error, with the rows that are due a value asked together";
+              const text = got ? got.get(row.id) ?? "no row" : form.proposed || (n === 0 && e === 0) ? await alone(table, nullable, row, profile) : "error, with the rows that are due a value asked together";
               const v = text.startsWith("error,") ? `WRONG: ${text}` : verdict(row, text);
               count(v);
               if (v.startsWith("WRONG")) example(row, text, where);
@@ -286,7 +298,7 @@ async function ask(form: Form): Promise<void> {
           if (e === 0 && !nullable && (form.proposed || n === 0)) {
             for (const row of apart) {
               if (n > 0 && "any" in dueOf(row)) continue;
-              const text = await alone(table, row, profile);
+              const text = await alone(table, false, row, profile);
               const v = verdict(row, text);
               count(v);
               if (v.startsWith("WRONG")) example(row, text, where);
@@ -310,11 +322,14 @@ for (const form of FORMS) if ((!only || only.includes(form.section)) && (form.pr
 const total = (x: Arg): Arg => {
   const digits = Number(/^Decimal\((\d+)/.exec(x.ty.text)![1]);
   const wide = digits > 18;
-  return { sql: `ifNull(sum(${wide && digits <= 38 ? `toDecimal256(${x.sql}, ${x.ty.scale})` : x.sql}), 0)`, ty: ty(`Decimal(${wide ? 76 : 38}, ${x.ty.scale})`) };
+  return { sql: `sum(${wide && digits <= 38 ? `toDecimal256(${x.sql}, ${x.ty.scale})` : x.sql})`, ty: ty(`Decimal(${wide ? 76 : 38}, ${x.ty.scale})`) };
 };
 /** The width of a reduction's result: 128 bits unless an input has more than 38 digits. */
 const outOf = (...inputs: readonly Ty[]): 128 | 256 => (inputs.some((t) => level(t) === 2) ? 256 : 128);
-interface Reduced { readonly id: string; readonly x: string; readonly w?: string; readonly rows: readonly (readonly [string | null, string | null])[] }
+/** A cell is a value, a NULL, or a NULL with a value stored under it. */
+type Held = string | null | { readonly under: string };
+interface Reduced { readonly id: string; readonly x: string; readonly w?: string; readonly rows: readonly (readonly [Held, Held])[] }
+const MOST38 = "9999999999999999999999999999.9999999999";
 const REDUCED: readonly Reduced[] = [
   { id: "no rows", x: "Decimal(18, 4)", w: "Int32", rows: [] },
   { id: "only NULL", x: "Decimal(18, 4)", w: "Int32", rows: [[null, "1"], [null, null]] },
@@ -332,11 +347,17 @@ const REDUCED: readonly Reduced[] = [
   { id: "38 digits past a Float64", x: "Decimal(38, 10)", w: "Int32", rows: [["1000000000000000000000000000.1", "1"], ["1000000000000000000000000000.3", "2"]] },
   { id: "the top of 38 digits, twice", x: "Decimal(38, 10)", w: "Int32", rows: [["9999999999999999999999999999.9999999999", "1"], ["9999999999999999999999999999.9999999999", "1"]] },
   { id: "76 digits", x: "Decimal(76, 20)", w: "Int32", rows: [["12345678901234567890123456789012345678901234567890.00000000000000000001", "1"], ["0.00000000000000000002", "3"]] },
+  // A NULL keeps what is stored under it, and the server multiplies it all the same: the product of the two largest values is
+  // past 128 bits, and the row is no pair. 1.5 by 2 is what is left.
+  { id: "NULLs over the largest values", x: "Decimal(38, 10)", w: "Decimal(38, 10)", rows: [[{ under: MOST38 }, MOST38], [MOST38, { under: MOST38 }], [{ under: MOST38 }, { under: MOST38 }], ["1.5", "2"]] },
+  { id: "only NULLs over the largest values", x: "Decimal(38, 10)", w: "UInt128", rows: [[{ under: MOST38 }, "340282366920938463463374607431768211455"], [{ under: MOST38 }, { under: "340282366920938463463374607431768211455" }]] },
+  { id: "NULLs over the largest of 76 digits", x: "Decimal(76, 20)", w: "Decimal(76, 20)", rows: [[{ under: "99999999999999999999999999999999999999999999999999999999.99999999999999999999" }, "99999999999999999999999999999999999999999999999999999999.99999999999999999999"], ["1.5", "2"]] },
 ];
 interface Agg { readonly kernel: string; readonly id: string; readonly proposed: boolean; readonly sql: (x: Arg, w: Arg) => string | null }
 const present = (x: Arg, w: Arg): Arg => ({ sql: `if(isNull(${x.sql}), NULL, ${w.sql})`, ty: w.ty });
 const asDecimal = (w: Arg): Arg => (w.ty.kind === "decimal" ? w : { sql: `toDecimal${w.ty.mag <= 127 ? 128 : 256}(${w.sql}, 0)`, ty: ty(w.ty.mag <= 127 ? "Decimal(38, 0)" : "Decimal(76, 0)") });
 const AGGS: readonly Agg[] = [
+  // Neither the sum nor the count is typed as one that can be NULL: a sum over no value is the NULL of the server's own, with nothing under it.
   { kernel: "mean", id: "proposed: the exact sum over the count, as a quotient", proposed: true, sql: (x) => quotient(total(x), { sql: `count(${x.sql})`, ty: ty("UInt64") }, x.ty.scale, "half", outOf(x.ty)) },
   { kernel: "mean", id: "avg, as the server takes it", proposed: false, sql: (x) => `avgOrNull(${x.sql})` },
   {
@@ -353,7 +374,8 @@ const AGGS: readonly Agg[] = [
 const parse = (text: string, scale: number): Num => ({ units: read(text, scale), scale });
 function reducedDue(kernel: string, c: Reduced): Due {
   const [tx, tw] = [ty(c.x), ty(c.w!)];
-  const rows = c.rows.filter(([x, w]) => x !== null && (kernel === "mean" || w !== null)).map(([x, w]) => [parse(x!, tx.scale), w === null ? null : parse(w, tw.scale)] as const);
+  const value = (held: Held): string | null => (typeof held === "string" ? held : null);
+  const rows = c.rows.map(([x, w]) => [value(x), value(w)] as const).filter(([x, w]) => x !== null && (kernel === "mean" || w !== null)).map(([x, w]) => [parse(x!, tx.scale), w === null ? null : parse(w, tw.scale)] as const);
   if (rows.length === 0) return { null: true };
   if (kernel === "mean") {
     const sum = rows.reduce((n, [x]) => n + x.units, 0n);
@@ -370,14 +392,16 @@ if (!only || only.includes("reductions")) {
     const tables = ENGINES.map((engine) => {
       const name = `t${made++}`;
       db.exec(`CREATE TABLE \`e20\`.\`${name}\` (\`g\` UInt8, \`x\` Nullable(${c.x}), \`w\` Nullable(${c.w})) ENGINE = ${engine.sql}`);
-      const cell = (v: string | null, t: Ty): string => (v === null ? "NULL" : t.kind === "int" ? `to${t.text}('${v}')` : `CAST('${v}' AS ${t.text})`);
-      if (c.rows.length) db.exec(`INSERT INTO \`e20\`.\`${name}\` SELECT * FROM (${c.rows.map(([x, w]) => `SELECT 1 AS g, ${cell(x, tx)} AS x, ${cell(w, tw)} AS w`).join(" UNION ALL ")})`);
+      // A NULL is made over a column, so that what a cell says is under it stays stored there (0 where it says nothing).
+      const stored = (held: Held, t: Ty): string => ((v) => (t.kind === "int" ? `to${t.text}('${v}')` : `CAST('${v}' AS ${t.text})`))(held === null ? "0" : typeof held === "string" ? held : held.under);
+      const isNull = (held: Held): number => (typeof held === "string" ? 0 : 1);
+      if (c.rows.length) db.exec(`INSERT INTO \`e20\`.\`${name}\` SELECT g, if(xn = 1, NULL, x) AS x, if(wn = 1, NULL, w) AS w FROM (${c.rows.map(([x, w]) => `SELECT 1 AS g, ${stored(x, tx)} AS x, ${isNull(x)} AS xn, ${stored(w, tw)} AS w, ${isNull(w)} AS wn`).join(" UNION ALL ")})`);
       return name;
     });
     for (const agg of AGGS) {
       const key = `reductions|${agg.kernel}|${agg.id}`;
       const cell: Cell = cells.get(key) ?? (cells.set(key, { section: "reductions", op: agg.kernel, form: agg.id, proposed: agg.proposed, statements: 0, rows: {}, examples: [], wrongBy: {}, types: new Set(), refused: 0 }), cells.get(key)!);
-      const sql = agg.sql({ sql: "_chdf_0.`x`", ty: tx }, { sql: "_chdf_0.`w`", ty: tw });
+      const sql = agg.sql({ sql: "_chdf_0.`x`", ty: tx, nullable: true }, { sql: "_chdf_0.`w`", ty: tw, nullable: true });
       if (sql === null) continue;
       const due = reducedDue(agg.kernel, c);
       for (const [e, table] of tables.entries()) {

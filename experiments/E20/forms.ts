@@ -31,8 +31,18 @@ export function ty(text: string): Ty {
   throw new Error(`not a type of E20: ${text}`);
 }
 
-/** An operand: its SQL and its type. */
-export interface Arg { readonly sql: string; readonly ty: Ty }
+/** An operand: its SQL, its type, and whether it can be NULL. */
+export interface Arg { readonly sql: string; readonly ty: Ty; readonly nullable?: boolean }
+
+/** 0 or 1 as a decimal of a type: a constant of the operand's own type, so that standing in for one changes no type. */
+const constant = (value: 0 | 1, t: Ty): string => `toDecimal${t.width}(${value}, ${t.scale})`;
+/**
+ * `wide`, a decimal of 256 bits and `places` places that can be NULL, brought to `out` bits at `scale`: 0 where it is NULL, with
+ * the NULL put back over it. A conversion fails where the value is past its bits, and under a NULL the server computes a value
+ * all the same, from whatever is stored under the NULL and the other operand as it stands: a table keeps what `nullIf` and `if`
+ * left there (under.ts). That value is nobody's, and it must not fail the query.
+ */
+const broughtBack = (wide: string, places: number, out: 128 | 256, scale: number): string => `arrayMap(x -> if(isNull(x), NULL, toDecimal${out}(ifNull(x, toDecimal256(0, ${places})), ${scale})), [${wide}])[1]`;
 
 /**
  * 0: at most 64 bits of magnitude, a decimal of up to 18 digits or an integer of up to 64 bits. Two of them added, subtracted or
@@ -60,7 +70,14 @@ export function arith(op: "+" | "-" | "*", a: Arg, b: Arg): string | null {
   const top = Math.max(level(a.ty), level(b.ty));
   if (top === 0) return `(${dec(a, 128)} ${op} ${dec(b, 128)})`;
   const wide = `(${dec(a, 256)} ${op} ${dec(b, 256)})`;
-  return top === 1 ? `toDecimal128(${wide}, ${type.scale})` : wide;
+  // Brought back to 128 bits, which fails past them: a NULL beside the largest UInt128 is NULL, and not that failure.
+  if (top === 1) return a.nullable || b.nullable ? broughtBack(wide, type.scale, 128, type.scale) : `toDecimal128(${wide}, ${type.scale})`;
+  // With an operand of more than 128 bits there is nothing above: the result can wrap, or fail on a server that checks. Where an
+  // operand is NULL neither happens: both stand as 0 there, and the result is the NULL.
+  if (!a.nullable && !b.nullable) return wide;
+  const none = [a.nullable ? "isNull(x)" : "", b.nullable ? "isNull(y)" : ""].filter((test) => test).join(" OR ");
+  const still = (name: string, x: Arg): string => dec({ sql: `if(${none}, ${x.ty.kind === "decimal" ? constant(0, x.ty) : "0"}, ${name})`, ty: x.ty }, 256);
+  return `arrayMap((x, y) -> if(${none}, NULL, (${still("x", a)} ${op} ${still("y", b)})), [${a.sql}], [${b.sql}])[1]`;
 }
 
 /** The scale of a quotient: the dividend's, or the divisor's where the dividend is an integer. */
@@ -88,16 +105,26 @@ export function quotientPath(a: Ty, b: Ty, scale: number, rounding: Rounding): 1
  * `out` is the width of the result: 128 bits, or 256 where an operand has more than 128.
  */
 export function quotient(a: Arg, b: Arg, scale: number, rounding: Rounding, out: 128 | 256 = Math.max(level(a.ty), level(b.ty)) === 2 ? 256 : 128): string {
-  const rounded = (q: string): string => `toDecimal${out}(${rounding === "half" ? `round(${q}, ${scale})` : q}, ${scale})`;
+  const rounded = (q: string): string => (rounding === "half" ? `round(${q}, ${scale})` : q);
   const path = quotientPath(a.ty, b.ty, scale, rounding);
-  if (path !== "divideDecimal") return rounded(`(toDecimal${path}(${a.sql}, ${dividendScale(b.ty, scale, rounding)}) / nullIf(${dec(b, path)}, 0))`);
-  const own = (x: Arg): string => (x.ty.kind === "decimal" ? x.sql : `toDecimal${x.ty.mag <= 127 ? 128 : 256}(${x.sql}, 0)`);
+  if (path !== "divideDecimal") {
+    const places = dividendScale(b.ty, scale, rounding);
+    const q = rounded(`(toDecimal${path}(${a.sql}, ${places}) / nullIf(${dec(b, path)}, 0))`);
+    // In the width it was computed in, the quotient at one place fewer always fits. Brought from 256 bits to 128 it can fail, and
+    // under a NULL dividend it must not: the server divides what is stored under the NULL.
+    return path > out && a.nullable ? broughtBack(q, places, out, scale) : `toDecimal${out}(${q}, ${scale})`;
+  }
+  const own = (x: Arg): Arg => (x.ty.kind === "decimal" ? x : { sql: `toDecimal${x.ty.mag <= 127 ? 128 : 256}(${x.sql}, 0)`, ty: ty(x.ty.mag <= 127 ? "Decimal(38, 0)" : "Decimal(76, 0)") });
+  const [dividend, divisor] = [own(a), own(b)];
   // `divideDecimal` fails on a zero divisor, and on a NULL one too, which is a zero underneath (26.8 and the embedded engine). So the
-  // divisor is 1 where it was zero or NULL, and the dividend 0 there: the server may compute the branch it does not take
-  // (`short_circuit_function_evaluation`), and a dividend over 1 with a guard digit can pass 76 digits where the row is NULL anyway.
-  // It is asked for one place more than the scale whichever the rounding, and a conversion truncates that place away: on 26.8 it
-  // gives 0 for a dividend of one digit that it has no zero to append to, 0.01 over 1 at two places.
-  return `arrayMap((x, z) -> if(isNull(z), NULL, ${rounded(`divideDecimal(if(isNull(z), 0, x), ifNull(z, 1), ${scale + 1})`)}), [${own(a)}], [nullIf(${own(b)}, 0)])[1]`;
+  // divisor is 1 where it was zero or NULL, and the dividend 0 there and where it is NULL itself: the server may compute the branch
+  // it does not take (`short_circuit_function_evaluation`), over whatever is stored under a NULL, and a dividend over 1 with a
+  // guard digit can pass 76 digits where the row is NULL anyway. It is asked for one place more than the scale whichever the
+  // rounding, and a conversion truncates that place away: on 26.8 it gives 0 for a dividend of one digit that it has no zero to
+  // append to, 0.01 over 1 at two places.
+  const none = a.nullable ? "isNull(x) OR isNull(z)" : "isNull(z)";
+  const divided = `divideDecimal(if(${none}, ${constant(0, dividend.ty)}, x), ifNull(z, ${constant(1, divisor.ty)}), ${scale + 1})`;
+  return `arrayMap((x, z) -> if(${none}, NULL, toDecimal${out}(${rounded(divided)}, ${scale})), [${dividend.sql}], [nullIf(${divisor.sql}, 0)])[1]`;
 }
 
 /** The floor of the quotient of two integers of one type, and what it leaves (S14): NULL on a zero divisor and for the least value by -1. */
