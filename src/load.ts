@@ -169,9 +169,19 @@ const ROLE: Record<string, Type> = {
   appendOnly: flag,
   uniqueOrder: flag,
 };
-const ROLES = shape({}, ROLE, (made: object) => void some(Object.keys(made), "roles"));
+/** A column has one measure and one dimension: of two said of it, neither is the one meant. */
+const apart = (made: Roles): void => {
+  for (const key of ["measures", "dimensions"] as const) {
+    const seen = new Set<string>();
+    for (const [column] of made[key] ?? []) {
+      if (seen.has(column)) refuse(`${key} that name the column ${JSON.stringify(column)} twice`);
+      seen.add(column);
+    }
+  }
+};
+const ROLES = shape({}, ROLE, (made: Roles) => (some(Object.keys(made), "roles"), apart(made)));
 /** The roles of a catalog table, which may be none (contracts: `TableRoles`). */
-export const ANY_ROLES = shape({}, ROLE);
+export const ANY_ROLES = shape({}, ROLE, apart);
 
 /** The closed set: plan nodes, expressions, measures, laws and scopes, each with the fields it must and may have. */
 export const TABLES: readonly Record<string, Shape>[] = [
@@ -438,6 +448,6 @@ export function readRoles(roles: unknown): Roles {
   try {
     return walk(roles, ROLES, MAX_NODES, MAX_DEPTH);
   } catch (error) {
-    return fail("E-TYPE", `These are not roles: ${error instanceof ChdfError ? error.message : String(error)}.`);
+    return fail("E-TYPE", `These are not roles: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass Roles: each role once, over columns the frame has." });
   }
 }

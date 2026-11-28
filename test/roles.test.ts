@@ -14,6 +14,7 @@ import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
 import { ChdfError, canonicalize, catalog, count, fn, loadPlan, rolesOf, sql as rawSql, t, tableRef } from "../src/index.ts";
+import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
 import { applySteps, generateCase, rng, tableOf } from "./generate.ts";
 import { ROW_OF, QUOTES, TRADES, drawCase, shrink, snapshot, tablesOf, violates } from "./roles.ts";
@@ -57,25 +58,60 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
   assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "0864ef799272f3bc90081c647a305a5a", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
 
   const reached: Record<string, number> = {};
-  // What the cases held: a refusal, a role lost, roles all kept, an inferred role carried, and a pick of the latest row that folded or was held.
-  const seen = { refused: 0, lost: 0, kept: 0, inferred: 0, folded: 0, held: 0, steps: 0 };
+  // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
+  const seen = {
+    steps: 0,
+    "a role lost": 0,
+    "roles all kept": 0,
+    "a pick that folded": 0,
+    "a pick a filter held": 0,
+    "a union with an inferred role": 0,
+    "a union of a role inferred and the same annotated": 0,
+    "a sum of an inferred measure": 0,
+    "a plan read back": 0,
+  };
+  const refusals: Record<string, number> = {};
   const lostRoles = new Set<string>();
+  const keptRoles = new Set<string>();
   for (let seed = 1; seed <= CASES; seed++) {
     const c = drawCase(rng(seed));
-    const wrong = violates(c, (step, before, after) => {
+    let made: Fr | undefined;
+    const wrong = violates(c, (step, before, after, refused, frame) => {
       reached[ROW_OF[step.verb]] = (reached[ROW_OF[step.verb]] ?? 0) + 1;
       seen.steps++;
-      if (!after) return void seen.refused++;
-      if (after.dropped.length > before.dropped.length) seen.lost++;
-      else if (Object.keys(after.roles).length) seen.kept++;
-      for (const drop of after.dropped.slice(before.dropped.length)) lostRoles.add(drop.role);
-      if (after.inferred.length) seen.inferred++;
+      made = frame;
+      if (!after) {
+        // Which refusal: the sum of a level, each roll-up of a ratio, a declaration with no event time, a default with none.
+        const kind = /sums /.exec(refused!.message)?.[0] ?? /takes the (\w+) of/.exec(refused!.message)?.[1] ?? /do not hold together|no event time/.exec(refused!.message)![0];
+        return void (refusals[kind] = (refusals[kind] ?? 0) + 1);
+      }
+      const lost = after.dropped.slice(before.dropped.length);
+      seen[lost.length ? "a role lost" : "roles all kept"]++;
+      for (const drop of lost) lostRoles.add(drop.role);
+      if (lost.length) for (const key of Object.keys(after.roles)) keptRoles.add(key);
       // A `knownAt` that was not folded before the pick: folded by it, or held by a filter.
-      if (step.verb === "latestBy" && before.roles.knownAt && !before.roles.knownAt.collapsed) seen[after.roles.knownAt?.collapsed ? "folded" : "held"]++;
+      if (step.verb === "latestBy" && before.roles.knownAt && !before.roles.knownAt.collapsed) seen[after.roles.knownAt?.collapsed ? "a pick that folded" : "a pick a filter held"]++;
+      if (step.verb === "union" && after.inferred.length) seen["a union with an inferred role"]++;
+      // A role one input has by inference and another by annotation: the chain's, or the table's as it is among the others.
+      const guessed = (key: string): boolean => before.inferred.includes(key as "eventTime") || (step.verb === "union" && step.others.some((other) => !Object.keys(other).length) && key in c.trades.inferred && !(key in c.trades.annotated));
+      if (step.verb === "union" && (["eventTime", "entityKeys"] as const).some((key) => key in after.roles && !after.inferred.includes(key) && guessed(key))) seen["a union of a role inferred and the same annotated"]++;
+      if ((step.verb === "groupBy" || step.verb === "agg") && after.inferred.includes("measures")) seen["a sum of an inferred measure"]++;
     });
     if (wrong !== undefined) {
       const least = shrink(c, (candidate) => violates(candidate) !== undefined);
       assert.fail(`seed ${seed}: ${wrong}\n  the least case that fails: ${violates(least)}\n  ${JSON.stringify(least)}`);
+    }
+    // The plan the chain wrote, read back as data and given to a catalog of the case's tables, has the chain's roles: pass 1
+    // gives the plan to the verbs again. Where the plan holds a node with no lowering yet, pass 1 refuses it by name.
+    if (!made) continue;
+    try {
+      const again = (catalog(snapshot(c.trades, c.quotes)) as unknown as { frame(plan: unknown): { roles(): FrameRoles } }).frame(read(bytes(made))).roles();
+      assert.deepEqual(again, made.roles(), `seed ${seed}: the plan read back has other roles than the chain that wrote it\n  ${JSON.stringify(c)}`);
+      seen["a plan read back"]++;
+    } catch (error) {
+      // Not every plan a chain writes is one pass 1 takes: a node with no lowering yet is refused by name, and a
+      // plan's parameters are held to S25 and S26 over the whole plan, which no single verb can do.
+      if (!(error instanceof ChdfError && (error.code === "E-CAPABILITY" || error.code === "E-PARAM" || / \(S25\)\. /.test(error.message)))) throw error;
     }
   }
 
@@ -87,9 +123,12 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
     else assert.ok((reached[row] ?? 0) >= CASES / 60, `${row}: ${reached[row] ?? 0} steps of ${seen.steps}`);
   }
   assert.deepEqual(Object.keys(reached).filter((row) => !rows.includes(row)), [], "a step of the generator names a row verbs.json does not have");
-  // And every outcome: a role lost and a role kept, of every kind; an inferred one carried; E-ROLE; a fold, and one a filter prevented.
-  for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 60, `${outcome}: ${n} of ${seen.steps} steps`);
-  assert.deepEqual([...lostRoles].sort(), ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"]);
+  // And every outcome: each role lost somewhere and kept somewhere, each refusal, a fold and a pick a filter held, standing through a union and a sum.
+  for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
+  const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];
+  assert.deepEqual([[...lostRoles].sort(), [...keptRoles].sort()], [ROLES, ROLES]);
+  assert.deepEqual(Object.keys(refusals).sort(), ["do not hold together", "ewm", "mean", "no event time", "sum", "sums ", "wavg"]);
+  for (const [kind, n] of Object.entries(refusals)) assert.ok(n >= CASES / 1000, `refused for ${kind}: ${n}`);
 
   // The shrinker finds the part that matters: a property that fails on any union shrinks to a union alone, over tables with no role.
   let united = drawCase(rng(1));
@@ -161,6 +200,19 @@ test("§8.1: assign keeps a column it gives its own value, or its own value with
   assert.equal(mixed.roles().roles.measures.length, 2);
 });
 
+test("§8.1: distinct keeps what is true of a row and loses what its rows add up to: an additive measure goes, and a level and a ratio stay", () => {
+  const frame = trades(DECLARED);
+  const once = frame.distinct().roles();
+  assert.deepEqual(once.dropped, ["qty", "fee"].map((column) => ({ role: "measures", column, verb: 1, reason: "A row of the result stands for every row equal to it, so the column no longer adds up." })));
+  // The columns are there still, and the ratio of one to the other is true of each row: it stays, and so does a level.
+  assert.deepEqual(once.roles, { ...frame.roles().roles, measures: [["bal", { kind: "snapshot", entityKey: ["acct"] }], ["px", { kind: "ratio", numerator: "fee", denominator: "qty" }]] });
+  // The verbs that are a distinct of one column: its values do not add up to the column either.
+  assert.deepEqual(frame.distinctValues("qty").roles().roles, { appendOnly: true });
+  assert.deepEqual(dropped(frame.select("qty", "bal", "acct").distinct().roles()).filter((line) => line.endsWith("@2")), ["measures qty @2"]);
+  // Said again after it, the measure is the caller's claim that no two rows were equal.
+  assert.deepEqual(frame.distinct().withRoles({ measures: [["qty", { kind: "additive", unit: "shares" }]] }).roles().roles.measures!.at(-1), ["qty", { kind: "additive", unit: "shares" }]);
+});
+
 test("§8.1: an aggregation keeps a clock and a dimension on a group key, the event time and knownAt as the max of their column, and a measure as the reduction that carries it", () => {
   const frame = trades(DECLARED);
   const byKey = frame.groupBy(["sym", "ts", "venue"]).agg((r: any) => ({ shares: r.qty.sum(), both: r.qty.add(r.fee).sum(), known: r.t2.max(), n: count(), top: r.qty.max() })).roles();
@@ -198,6 +250,12 @@ test("§8.1: E-ROLE: the sum of a snapshot, and the sum, mean and ewm of a ratio
   for (const allowed of [(r: any) => r.px.wavg(r.qty), (r: any) => r.px.max(), (r: any) => r.px.min(), (r: any) => r.px.median(), (r: any) => r.px.count(), (r: any) => r.px.std(), (r: any) => r.bal.mean(), (r: any) => r.bal.max(), (r: any) => r.bal.std(), (r: any) => r.qty.sum(), (r: any) => r.qty.mean()]) {
     assert.equal(refused(allowed), undefined);
   }
+  // With NaN made NULL the column is the column still: what is refused of it is refused, and what it carries it carries.
+  assert.match(refused((r) => r.px.nanToNull().sum())!, /^E-ROLE: The measure "m" takes the sum of "px", which is the ratio of "fee" to "qty"\./);
+  assert.match(refused((r) => r.bal.nanToNull().sum())!, /^E-ROLE: The measure "m" sums "bal", which is a snapshot/);
+  assert.match(refused((r) => r.px.wavg(r.bal.nanToNull()))!, /^E-ROLE: The measure "m" takes the wavg of "px"/);
+  assert.equal(refused((r) => r.px.nanToNull().wavg(r.qty)), undefined);
+  assert.deepEqual(frame.groupBy("acct").agg((r: any) => ({ level: r.bal.nanToNull().mean() })).roles().roles.measures, [["level", { kind: "snapshot", entityKey: ["acct"] }]]);
   // A value computed from one is a new value, with no role to misuse; and so is the column once it is assigned one.
   assert.equal(refused((r) => r.bal.mul(2).sum()), undefined);
   assert.equal(refusal(() => frame.assign((r: any) => ({ bal: r.bal.add(1) })).agg((r: any) => ({ m: r.bal.sum() }))), undefined);
@@ -216,20 +274,36 @@ test("§8.1: a join has the clocks of its left side and the measures and dimensi
   // The right side's `px` is `px_q` in the result, and a key is the left's column, with the left's role.
   assert.deepEqual(joined.roles.measures.slice(4), [["size", { kind: "additive" }], ["px_q", { kind: "additive", unit: "usd" }]]);
   assert.deepEqual(joined.roles.dimensions, [["sym", {}], ["venue", { values: ["XNAS", "XNYS"] }], ["src", {}]]);
-  assert.deepEqual([joined.roles.eventTime, joined.roles.entityKeys, joined.roles.knownAt, joined.roles.uniqueOrder, joined.roles.appendOnly], ["ts", ["sym"], undefined, undefined, undefined]);
-  assert.deepEqual(dropped(joined), ["knownAt t2 @1", "uniqueOrder @1", "appendOnly @1", "entityKeys sym @1", "eventTime ts @1", "knownAt t2 @1"]);
-  // A join that cannot repeat a left row keeps `uniqueOrder`, and an inner join of two append-only sides is append-only.
+  // A left row can be there twice, so nothing tells its copies apart: neither `uniqueOrder` nor the tie-break (§8.4).
+  assert.deepEqual([joined.roles.eventTime, joined.roles.entityKeys, joined.roles.knownAt, joined.roles.tieBreakSeq, joined.roles.uniqueOrder, joined.roles.appendOnly], ["ts", ["sym"], undefined, undefined, undefined, undefined]);
+  // The left side's first, then the right side's, each named as its own side names it: both have a `knownAt` on a column called t2.
+  assert.deepEqual(dropped(joined), ["knownAt t2 @1", "tieBreakSeq seq @1", "uniqueOrder @1", "appendOnly @1", "entityKeys sym @1", "eventTime ts @1", "knownAt t2 @1", "dimensions sym @1"]);
+  assert.deepEqual(joined.dropped.filter((drop: { role: string }) => drop.role === "knownAt").map((drop: { reason: string }) => drop.reason), [
+    "Both sides have one, and the row is known at the later of the two, which is a column of neither.",
+    "It is the right side's, and a join keeps the clocks of its left side.",
+  ]);
+  // A key is the left side's column: the right side's dimension of it, with a list the left's values were never held to, is not the result's.
+  assert.equal(joined.dropped.at(-1).reason, 'It is the right side\'s, and "sym" is a key of the join: the left side\'s column.');
+  const bare = tables({ eventTime: "ts" }, QUOTED).trades.join(quotes, { on: "sym", how: "left", suffix: "_q" }).roles().roles;
+  assert.deepEqual(bare.dimensions, [["src", {}]]);
+  // A join that cannot repeat a left row keeps what tells rows apart, and an inner join of two append-only sides is append-only.
   const one = left.join(quotes, { on: "sym", expect: "m:1", suffix: "_q" }).roles().roles;
-  assert.deepEqual([one.uniqueOrder, one.appendOnly], [true, true]);
+  assert.deepEqual([one.tieBreakSeq, one.uniqueOrder, one.appendOnly], ["seq", true, true]);
   assert.deepEqual(left.join(quotes, { on: "sym", how: "semi" }).roles().roles, left.roles().roles);
   const asof = left.asofJoin(quotes, { on: "sym", time: ["ts", "ts"], tieBreak: "unique", suffix: "_q" }).roles().roles;
-  assert.deepEqual([asof.uniqueOrder, asof.appendOnly, asof.knownAt], [true, undefined, undefined]);
+  assert.deepEqual([asof.tieBreakSeq, asof.uniqueOrder, asof.appendOnly, asof.knownAt], ["seq", true, undefined, undefined]);
 
   // A union: what every input has, and the same. Two inputs can each hold a row.
   const other = left.withRoles({ eventTime: "t3", tieBreakSeq: "seq", lateness: hour, uniqueOrder: true, measures: [["qty", { kind: "additive", unit: "usd" }]] });
   const united = left.union(other).roles();
   assert.deepEqual(united.roles, { entityKeys: ["sym"], knownAt: { column: "t2" }, measures: DECLARED.measures!.filter(([column]) => column !== "qty"), dimensions: DECLARED.dimensions, appendOnly: true });
-  assert.deepEqual(dropped(united), ["eventTime ts @1", "measures qty @1", "uniqueOrder @1", "tieBreakSeq seq @1", "lateness @1"]);
+  assert.deepEqual(dropped(united), ["eventTime ts @1", "tieBreakSeq seq @1", "measures qty @1", "uniqueOrder @1", "lateness @1"]);
+  // Inputs that agree on everything still lose what tells rows apart, and nothing else.
+  assert.deepEqual(dropped(left.union(left, left).roles()), ["tieBreakSeq seq @1", "uniqueOrder @1"]);
+  // A role rests on inference alone where it does in every input.
+  const guessed = tables({}, {}).trades;
+  const half = tablesOf({ trades: { inferred: { eventTime: "ts", entityKeys: ["sym"] }, annotated: {} }, quotes: NONE }).trades as any;
+  assert.deepEqual([half.union(half).roles().inferred, half.union(half.withRoles({ eventTime: "ts" })).roles().inferred, guessed.union(guessed).roles().inferred], [["entityKeys", "eventTime"], ["entityKeys"], []]);
 
   // `latestBy`, and the filter that holds what it folds to an instant.
   const pick = (frame: any): unknown => frame.latestBy({ key: "sym", orderBy: ["ts", "seq"] }).roles().roles.knownAt;
@@ -242,8 +316,19 @@ test("§8.1: a join has the clocks of its left side and the measures and dimensi
   for (const loose of [(r: any) => r.t2.le(r.ts), (r: any) => r.t2.ge("2026-01-01T00:00:00Z"), (r: any) => r.ts.le("2026-01-01T00:00:00Z"), (r: any) => r.t2.le("2026-01-01T00:00:00Z").or(r.qty.gt(1))]) {
     assert.deepEqual(pick(left.filter(loose)), { column: "t2", collapsed: true });
   }
-  // Folded stays folded, whatever is filtered after.
-  assert.deepEqual(pick(left.latestBy({ key: "sym", orderBy: "ts" }).filter((r: any) => r.t2.le("2026-01-01T00:00:00Z"))), { column: "t2", collapsed: true });
+  // What a row decides holds nothing, however it is reached: the value of another row is not the same for every row.
+  assert.deepEqual(pick(left.filter((r: any) => r.t2.le(r.t3.shift(1, { orderBy: "seq" })))), { column: "t2", collapsed: true });
+  // Folded stays folded, whatever is filtered after: it is the frame that is folded, so a `knownAt` declared later is too.
+  const folded = left.latestBy({ key: "sym", orderBy: "ts" });
+  assert.deepEqual(pick(folded.filter((r: any) => r.t2.le("2026-01-01T00:00:00Z"))), { column: "t2", collapsed: true });
+  assert.deepEqual([folded.withRoles({ knownAt: { column: "t2" } }).roles().roles.knownAt, folded.withRoles({ knownAt: { column: "t3" } }).roles().roles.knownAt], [{ column: "t2", collapsed: true }, { column: "t3", collapsed: true }]);
+  const plain = tableRef("m", "t", { k: t.String, at: t.DateTime64(3, "UTC") });
+  assert.deepEqual(plain.latestBy({ key: "k", orderBy: "at" }).withRoles({ knownAt: { column: "at" } }).roles().roles, { knownAt: { column: "at", collapsed: true } });
+  // The filter holds the column that is `knownAt` where the filter stands: a role declared after it does not look back.
+  assert.deepEqual(plain.filter((r) => r.at.le("2026-01-01T00:00:00Z")).withRoles({ knownAt: { column: "at" } }).latestBy({ key: "k", orderBy: "at" }).roles().roles, { knownAt: { column: "at", collapsed: true } });
+  assert.deepEqual(plain.withRoles({ knownAt: { column: "at" } }).filter((r) => r.at.le("2026-01-01T00:00:00Z")).latestBy({ key: "k", orderBy: "at" }).roles().roles, { knownAt: { column: "at" } });
+  // A union of a folded frame and one that is not is folded.
+  assert.deepEqual(left.union(left.latestBy({ key: "sym", orderBy: "ts" })).roles().roles.knownAt, { column: "t2", collapsed: true });
 });
 
 test("§8.1: withRoles replaces the roles it names, a measure and a dimension by its column, and what was declared of an earlier event time goes unless it is said again", () => {
@@ -254,7 +339,8 @@ test("§8.1: withRoles replaces the roles it names, a measure and a dimension by
   assert.deepEqual(dropped(again), ["tieBreakSeq seq @1", "uniqueOrder @1"]);
   // The same event time said again takes nothing with it, and other entity keys take `uniqueOrder`.
   assert.deepEqual(frame.withRoles({ eventTime: "ts" }).roles().dropped, []);
-  assert.deepEqual(dropped(frame.withRoles({ entityKeys: ["sym", "venue"] }).roles()), ["uniqueOrder @1"]);
+  assert.deepEqual(dropped(frame.withRoles({ entityKeys: ["sym", "venue"] }).roles()), ["tieBreakSeq seq @1", "uniqueOrder @1"]);
+  assert.deepEqual(frame.withRoles({ entityKeys: ["sym", "venue"], tieBreakSeq: "seq", uniqueOrder: true }).roles().dropped, []);
   // What is about the event time needs one.
   const bare = tableRef("m", "t", { ts: t.DateTime64(3, "UTC"), seq: t.UInt64 });
   assert.match(refusal(() => bare.withRoles({ tieBreakSeq: "seq" }))!.message, /^E-TYPE: These roles do not hold together: tieBreakSeq is about the event time, and no eventTime is declared\. Declare eventTime with it\./);
@@ -292,7 +378,8 @@ test("§8.1: a plan as data has the roles of the chain that wrote it: rolesOf, a
     table,
     "a filter, a projection and a rename": table.filter((r: any) => r.qty.gt(1)).select("sym", "ts", "qty", "fee", "t2").assign((r: any) => ({ total: r.qty.add(r.fee) })).rename({ ts: "at" }).drop("fee"),
     "an aggregation": table.groupBy(["sym", "ts"]).agg((r: any) => ({ shares: r.qty.sum(), known: r.t2.max() })).sortBy("sym").limit(5),
-    "a declaration in the chain": table.select("sym", "ts", "seq", "qty").withRoles({ eventTime: "ts", tieBreakSeq: "seq", measures: [["qty", { kind: "additive", unit: "lots" }]] }).distinct(),
+    "a declaration in the chain": table.select("sym", "ts", "seq", "qty").withRoles({ eventTime: "ts", tieBreakSeq: "seq", measures: [["qty", { kind: "additive", unit: "lots" }]] }).sortBy("ts"),
+    "distinct rows": table.select("sym", "qty", "bal", "acct").distinct(),
     "value counts": table.valueCounts("venue"),
   };
   const model = catalog(snap) as unknown as { frame(plan: unknown): { roles(): FrameRoles } };
@@ -301,6 +388,22 @@ test("§8.1: a plan as data has the roles of the chain that wrote it: rolesOf, a
     assert.deepEqual(rolesOf(plan, snap), frame.roles(), what);
     assert.deepEqual(model.frame(plan).roles(), frame.roles(), what);
   }
+  // A plan as data may give a group key another name than its column's, which no builder writes: the key has the
+  // column's roles under the name it has, and a column that is two keys has them under the first.
+  const grouped = JSON.parse(bytes(table.groupBy(["sym", "ts"]).agg((r: any) => ({ shares: r.qty.sum() }))));
+  const keyed = (keys: Record<string, string>): FrameRoles => {
+    grouped.root.keys = Object.entries(keys).map(([name, column]) => [name, { kind: "col", name: column }]);
+    const plan = read(canonicalize(grouped));
+    assert.deepEqual(model.frame(plan).roles(), rolesOf(plan, snap));
+    return rolesOf(plan, snap);
+  };
+  const shares: Roles["measures"] = [["shares", { kind: "additive", unit: "shares" }]];
+  const other = keyed({ k: "sym", at: "ts", sym: "venue" });
+  assert.deepEqual(other.roles, { entityKeys: ["k"], eventTime: "at", measures: shares, dimensions: [["sym", { values: ["XNAS", "XNYS"] }], ["k", {}]], lateness: hour, uniqueOrder: true });
+  assert.deepEqual(dropped(other), ["tieBreakSeq seq @1", "knownAt t2 @1", "appendOnly @1", "measures fee @1", "measures bal @1", "measures px @1"]);
+  const twice = keyed({ k: "sym", k2: "sym", day: "ts" });
+  assert.deepEqual(twice.roles, { entityKeys: ["k"], eventTime: "day", measures: shares, dimensions: [["k", {}]], lateness: hour, uniqueOrder: true });
+  assert.equal(dropped(twice).includes("dimensions venue @1"), true);
   // The same plan over a snapshot that says nothing of its table has what the plan itself declares, and no more.
   const bare = snapshot(NONE, NONE);
   assert.deepEqual(rolesOf(read(bytes(chains["an aggregation"])), bare), { roles: {}, inferred: [], dropped: [] });
@@ -363,6 +466,16 @@ test("§8: a snapshot whose roles name a column its table does not have, or do n
   assert.match(refusal(() => load({ inferred: {}, annotated: { measures: [["px", { kind: "ratio", numerator: "fee", denominator: "gone" }]] } }))!.message, /a role on the column "gone"/);
   assert.match(refusal(() => load({ inferred: {}, annotated: { lateness: hour } }))!.message, /^E-IR: The snapshot was refused: the table "trades" with lateness is about the event time, and no eventTime is declared\./);
   assert.equal(refusal(() => load({ inferred: { eventTime: "ts" }, annotated: { lateness: hour } })), undefined);
+  // What only a person can say of the data is not inferred (§8.5), whoever wrote the snapshot.
+  for (const [inferred, what] of [[{ knownAt: { column: "t2" } }, "knownAt"], [{ eventTime: "ts", uniqueOrder: true }, "uniqueOrder"], [{ measures: [["bal", { kind: "snapshot", entityKey: ["acct"] }]] }, "ratio or snapshot measure"]] as const) {
+    assert.equal(refusal(() => load({ inferred: inferred as Roles, annotated: {} }))!.message.startsWith(`E-IR: The snapshot was refused: the table "trades" with an inferred ${what}, which is never inferred.`), true);
+  }
+  assert.equal(refusal(() => load({ inferred: { eventTime: "ts", entityKeys: ["sym"], measures: [["qty", { kind: "additive" }]], dimensions: [["sym", {}]] }, annotated: {} })), undefined);
+  // A column has one measure and one dimension: of two, neither is the one meant. In a snapshot, an overlay and a declaration alike.
+  const two: Roles = { measures: [["qty", { kind: "additive" }], ["qty", { kind: "additive", unit: "lots" }]] };
+  assert.match(refusal(() => load({ inferred: {}, annotated: two }))!.message, /^E-IR: The snapshot was refused: measures that name the column "qty" twice\./);
+  assert.match(refusal(() => (catalog(snapshot(NONE, NONE)) as any).annotate([{ database: "m", table: "trades", roles: two }]))!.message, /^E-TYPE: These are not roles for the tables of a catalog: measures that name the column "qty" twice\./);
+  assert.equal(refusal(() => trades({}).withRoles({ dimensions: [["sym", {}], ["sym", { values: ["a"] }]] }))!.message, 'E-TYPE: These are not roles: dimensions that name the column "sym" twice. Pass Roles: each role once, over columns the frame has.');
 });
 
 // ---- a declaration writes no SQL -------------------------------------------------------------------------

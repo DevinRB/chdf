@@ -162,13 +162,18 @@ interface Claim {
   readonly column?: string;
   readonly names: readonly string[];
   readonly say: (names: readonly string[]) => unknown;
+  /** It rests on inference alone. */
   readonly inferred: boolean;
 }
 
-/** What the oracle knows of a frame: its claims, whether a filter holds the `knownAt` column to an instant, and where it is on its chain. */
+/** What the oracle knows of a frame. */
 export interface Model {
   readonly claims: readonly Claim[];
+  /** A filter holds the `knownAt` column to an instant. */
   readonly bounded: boolean;
+  /** A pick of the latest row folded revisions that nothing held to an instant: whatever `knownAt` the frame has is `collapsed`. */
+  readonly folded: boolean;
+  /** Where the frame is on its chain, the scan being 0. */
   readonly verb: number;
   /** Every drop so far: the role, its column, the verb. */
   readonly dropped: readonly (readonly [Key, string | undefined, number])[];
@@ -176,8 +181,10 @@ export interface Model {
   readonly expects?: boolean;
 }
 
+/** About the event time: each goes when it goes. */
 const ABOUT_TIME: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"];
-const flag = (role: Key, held: unknown): Claim => ({ role, names: [], say: () => held, inferred: false });
+/** They say that rows can be told apart: they go with the entity keys too, and where a row can be there twice (spec §8.1, §8.4). */
+const TELL_APART: readonly Key[] = ["tieBreakSeq", "uniqueOrder"];
 
 function measureClaim(column: string, m: Measure, inferred: boolean): Claim {
   const beside = m.kind === "ratio" ? [m.numerator, m.denominator] : m.kind === "snapshot" ? [...m.entityKey] : [];
@@ -185,16 +192,17 @@ function measureClaim(column: string, m: Measure, inferred: boolean): Claim {
   return { role: "measures", column, names: [column, ...beside], say, inferred };
 }
 const dimensionClaim = (column: string, d: Dimension, inferred: boolean): Claim => ({ role: "dimensions", column, names: [column], say: ([own]) => [own, d], inferred });
+const measureIn = (claim: Claim): Measure | undefined => (claim.role === "measures" ? (claim.say(claim.names) as [string, Measure])[1] : undefined);
 
-/** The claims roles make. `inferred` says which rest on inference: all of them, none, or those a set names. */
+/** The claims roles make, all resting on inference or none. Whether `knownAt` is folded is the frame's to say, not the claim's. */
 function claimsOf(roles: Roles, inferred: boolean): Claim[] {
   const out: Claim[] = [];
   if (roles.entityKeys) out.push({ role: "entityKeys", names: roles.entityKeys, say: (n) => n, inferred });
   if (roles.eventTime !== undefined) out.push({ role: "eventTime", names: [roles.eventTime], say: ([n]) => n, inferred });
   if (roles.tieBreakSeq !== undefined) out.push({ role: "tieBreakSeq", names: [roles.tieBreakSeq], say: ([n]) => n, inferred });
   if (roles.validInterval) out.push({ role: "validInterval", names: roles.validInterval, say: (n) => n, inferred });
-  if (roles.knownAt) out.push({ role: "knownAt", names: [roles.knownAt.column], say: ([n]) => ({ ...roles.knownAt, column: n }), inferred });
-  for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder"] as const) if (roles[key] !== undefined) out.push({ ...flag(key, roles[key]), inferred });
+  if (roles.knownAt) out.push({ role: "knownAt", names: [roles.knownAt.column], say: ([n]) => ({ column: n }), inferred });
+  for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder"] as const) if (roles[key] !== undefined) out.push({ role: key, names: [], say: () => roles[key], inferred });
   for (const [column, m] of roles.measures ?? []) out.push(measureClaim(column, m, inferred));
   for (const [column, d] of roles.dimensions ?? []) out.push(dimensionClaim(column, d, inferred));
   return out;
@@ -204,7 +212,7 @@ const sameClaim = (a: Claim, b: Claim): boolean => a.role === b.role && a.column
 /** A flag that is false, and a dimension that is not enabled, is no claim. */
 const inForce = (c: Claim): boolean => !(c.say(c.names) === false || (c.role === "dimensions" && (c.say(c.names) as [string, Dimension])[1].enabled === false));
 
-/** `more` declared over `claims`: each replaces the claim of its role, a measure or a dimension that of its column, and is not inferred. */
+/** `more` declared over `claims`: each replaces the claim of its role, a measure or a dimension that of its column. */
 function over(claims: readonly Claim[], more: readonly Claim[]): Claim[] {
   const out = [...claims];
   for (const claim of more) {
@@ -217,18 +225,19 @@ function over(claims: readonly Claim[], more: readonly Claim[]): Claim[] {
 
 /** The model of a table of a catalog: what is annotated over what is inferred (spec §8, §8.5). */
 export function scanned(roles: TableRoles): Model {
-  return { claims: over(claimsOf(roles.inferred, true), claimsOf(roles.annotated, false)), bounded: false, verb: 0, dropped: [] };
+  const folded = [roles.inferred, roles.annotated].some((said) => said.knownAt?.collapsed === true);
+  return { claims: over(claimsOf(roles.inferred, true), claimsOf(roles.annotated, false)), bounded: false, folded, verb: 0, dropped: [] };
 }
 
-/** What a step did, as the oracle expects it: the model after it, or the error. */
-export type Outcome = { readonly model: Model } | { readonly error: "E-ROLE" };
+/** What a step did, as the oracle expects it: the model after it, or the refusal. */
+export type Outcome = { readonly model: Model } | { readonly error: "E-ROLE" | "E-TYPE" };
 
 /**
  * The claims of `m` in a result where a column is named `to(column, claim)`, or is not there: kept where every column a
- * claim names is there, lost where one is not. Then what is about the event time is lost with it, and `uniqueOrder`
- * with the entity keys, where there were any (spec §8.1).
+ * claim names is there, lost where one is not. Then what is about the event time is lost with it, and what tells rows
+ * apart with the entity keys too, where there were any (spec §8.1).
  */
-function through(m: Model, to: (column: string, claim: Claim) => string | undefined, also: readonly Claim[] = []): { kept: Claim[]; lost: Claim[] } {
+function through(m: Pick<Model, "claims">, to: (column: string, claim: Claim) => string | undefined): { kept: Claim[]; lost: Claim[] } {
   let kept: Claim[] = [];
   const lost: Claim[] = [];
   /** A claim that was kept, as the frame before the verb named it: a drop names the columns the caller knows. */
@@ -241,12 +250,11 @@ function through(m: Model, to: (column: string, claim: Claim) => string | undefi
       was.set(kept.at(-1)!, claim);
     }
   }
-  kept = [...kept, ...also];
   const has = (role: Key): boolean => kept.some((claim) => claim.role === role);
   const hadKeys = m.claims.some((claim) => claim.role === "entityKeys");
   for (const claim of [...kept]) {
     if (!ABOUT_TIME.includes(claim.role)) continue;
-    if (has("eventTime") && !(claim.role === "uniqueOrder" && hadKeys && !has("entityKeys"))) continue;
+    if (has("eventTime") && !(TELL_APART.includes(claim.role) && hadKeys && !has("entityKeys"))) continue;
     kept = kept.filter((one) => one !== claim);
     lost.push(was.get(claim) ?? claim);
   }
@@ -254,53 +262,50 @@ function through(m: Model, to: (column: string, claim: Claim) => string | undefi
 }
 
 /** The model after a verb: one further along the chain, with what was lost there added to what was lost before. */
-function next(m: Model, kept: readonly Claim[], lost: readonly Claim[], bounded = m.bounded): Outcome {
+function next(m: Model, kept: readonly Claim[], lost: readonly Claim[], bounded = m.bounded, folded = m.folded): Outcome {
   const verb = m.verb + 1;
-  // A column of a claim that names one alone, or of a measure or a dimension, is reported. Which column of several went is the implementation's to say.
+  // The column of a claim that names one alone, or of a measure or a dimension, is reported. Which column of several went is the implementation's to say.
   const dropped = lost.map((claim) => [claim.role, claim.column ?? (claim.names.length === 1 ? claim.names[0] : undefined), verb] as const);
-  return { model: { claims: kept, bounded: bounded && kept.some((claim) => claim.role === "knownAt"), verb, dropped: [...m.dropped, ...dropped] } };
+  return { model: { claims: kept, bounded: bounded && kept.some((claim) => claim.role === "knownAt"), folded, verb, dropped: [...m.dropped, ...dropped] } };
 }
 const same = (m: Model): Outcome => next(m, m.claims, []);
-const without = (m: Model, role: Key): Outcome => next(m, m.claims.filter((claim) => claim.role !== role), m.claims.filter((claim) => claim.role === role));
+const losing = (m: Model, goes: (claim: Claim) => boolean, bounded = m.bounded, folded = m.folded): Outcome => next(m, m.claims.filter((claim) => !goes(claim)), m.claims.filter(goes), bounded, folded);
 
 const measureOf = (m: Model, column: string): { m: Measure; inferred: boolean } | undefined => {
   const claim = m.claims.find((one) => one.role === "measures" && one.column === column);
-  return claim && { m: (claim.say(claim.names) as [string, Measure])[1], inferred: claim.inferred };
+  return claim && { m: measureIn(claim)!, inferred: claim.inferred };
 };
-/** A sum or a difference of two additive measures of one unit and one currency is one (spec §8.1). */
+/** A sum or a difference of two additive measures of one unit and one currency is one, and rests on inference alone where both do (spec §8.1). */
 function summed(m: Model, name: string, [a, b]: readonly [string, string]): Claim | undefined {
   const [x, y] = [measureOf(m, a), measureOf(m, b)];
   if (x?.m.kind !== "additive" || y?.m.kind !== "additive" || x.m.unit !== y.m.unit || x.m.currency !== y.m.currency) return undefined;
-  return measureClaim(name, x.m, x.inferred || y.inferred);
+  return measureClaim(name, x.m, x.inferred && y.inferred);
 }
 const pair = (v: Value): readonly [string, string] | undefined => ("sum" in v ? v.sum : "diff" in v ? v.diff : undefined);
+/** The column a value is, to every role: the column as it is, or the column with NaN made NULL (spec §8.1). */
+const plain = (v: Value): string | undefined => ("c" in v ? v.c : "nan" in v ? v.nan : undefined);
 
 /** A projection: `select` with a function, or `assign`. */
 function projected(m: Model, exprs: readonly (readonly [string, Value])[], select: boolean): Outcome {
   const sums = exprs.flatMap(([name, v]) => (pair(v) ? [summed(m, name, pair(v)!)].filter((claim): claim is Claim => claim !== undefined) : []));
-  let to: (column: string) => string | undefined;
-  if (select) {
-    // A column remains where an output is that column and nothing else: under its own name if an output has it, and else the first.
-    const plain = exprs.filter(([, v]) => "c" in v) as [string, { c: string }][];
-    to = (column) => (plain.find(([name, v]) => v.c === column && name === column) ?? plain.find(([, v]) => v.c === column))?.[0];
-  } else {
-    // A column goes when it is given a value that is not itself, or itself with NaN made NULL.
-    const replaced = new Set(exprs.filter(([name, v]) => !(("c" in v && v.c === name) || ("nan" in v && v.nan === name))).map(([name]) => name));
-    to = (column) => (replaced.has(column) ? undefined : column);
-  }
+  // In `select` a column remains where an output is that column and nothing else: under its own name if an output has it, and else the first.
+  // In `assign` it goes when it is given a value that is not its own.
+  const to = (column: string): string | undefined =>
+    select ? (exprs.find(([name, v]) => plain(v) === column && name === column) ?? exprs.find(([, v]) => plain(v) === column))?.[0] : exprs.some(([name, v]) => name === column && plain(v) !== name) ? undefined : column;
   const { kept, lost } = through(m, to);
-  const now = over(kept, sums);
   // A column that was a measure and is one again, the same, lost nothing.
   const again = (claim: Claim): boolean => claim.role === "measures" && sums.some((sum) => sum.column === claim.column && JSON.stringify(canon(sum.say(sum.names))) === JSON.stringify(canon(claim.say(claim.names))));
-  return next(m, now, lost.filter((claim) => !again(claim)));
+  return next(m, over(kept, sums), lost.filter((claim) => !again(claim)));
 }
 
 /** An aggregation by `keys`, each a column of the frame: `groupBy().agg()`, and `agg` with none (spec §8.1). */
 function aggregated(m: Model, keys: readonly string[], measures: readonly Reduction[]): Outcome {
   const key = (column: string): boolean => keys.includes(column);
-  const maxOf = (column: string): string | undefined => measures.find((r) => r.kernel === "max" && "c" in r.of && r.of.c === column && !r.where)?.name;
+  const maxOf = (column: string): string | undefined => measures.find((r) => r.kernel === "max" && plain(r.of) === column && !r.where)?.name;
+  // A measure rolled up against its kind: the sum of a level, and the sum, mean or ewm of a ratio, or its wavg by anything but its denominator.
   for (const r of measures) {
-    const of = "c" in r.of ? measureOf(m, r.of.c)?.m : undefined;
+    const column = plain(r.of);
+    const of = column === undefined ? undefined : measureOf(m, column)?.m;
     if (of?.kind === "snapshot" && r.kernel === "sum") return { error: "E-ROLE" };
     if (of?.kind === "ratio" && (/^(sum|mean|ewm)$/.test(r.kernel) || (r.kernel === "wavg" && r.weight !== of.denominator))) return { error: "E-ROLE" };
   }
@@ -311,7 +316,7 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
   const carriers = new Set<string>();
   for (const r of measures) {
     if (r.distinct) continue;
-    const columns = "c" in r.of ? [r.of.c] : pair(r.of) ? [...pair(r.of)!] : [];
+    const columns = plain(r.of) !== undefined ? [plain(r.of)!] : pair(r.of) ? [...pair(r.of)!] : [];
     const first = columns[0] === undefined ? undefined : measureOf(m, columns[0]);
     let made: Claim | undefined;
     if (r.kernel === "sum") made = columns.length === 2 ? summed(m, r.name, columns as [string, string]) : first?.m.kind === "additive" ? measureClaim(r.name, first.m, first.inferred) : undefined;
@@ -320,14 +325,8 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
     carried.push(made);
     for (const column of columns) carriers.add(column);
   }
-  const { kept, lost } = through(
-    {
-      ...m,
-      // A measure follows no key: it is carried by an output, or it is lost.
-      claims: m.claims.filter((claim) => claim.role !== "measures"),
-    },
-    (column, claim) => (key(column) ? column : claim.role === "eventTime" || claim.role === "knownAt" ? maxOf(column) : undefined),
-  );
+  // A measure follows no key: it is carried by an output, or it is lost.
+  const { kept, lost } = through({ claims: m.claims.filter((claim) => claim.role !== "measures") }, (column, claim) => (key(column) ? column : claim.role === "eventTime" || claim.role === "knownAt" ? maxOf(column) : undefined));
   // What is about the event time holds of a group only where the event time is a key, and a group changes as rows arrive.
   const gone = (claim: Claim): boolean => claim.role === "appendOnly" || (ABOUT_TIME.includes(claim.role) && !timeIsKey);
   const measuresLost = m.claims.filter((claim) => claim.role === "measures" && !carriers.has(claim.column!));
@@ -341,43 +340,40 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   const has = (model: Model, role: Key): boolean => model.claims.some((claim) => claim.role === role);
   const repeats = !asof && !none && step.expect !== "1:1" && step.expect !== "m:1";
   const append = !asof && (step.how === "inner" || step.how === "semi") && has(m, "appendOnly") && has(right, "appendOnly");
-  const goes = (claim: Claim): boolean => (claim.role === "knownAt" && has(right, "knownAt") && !none) || (claim.role === "uniqueOrder" && repeats) || (claim.role === "appendOnly" && !append);
-  // The right side's columns as the join names them (S9): a key is the left's column, and another name the left has takes the suffix.
-  const there = (column: string): string | undefined => (none ? undefined : step.on.includes(column) ? column : leftColumns.includes(column) ? column + step.suffix : column);
-  const mine = through({ ...right, claims: right.claims.filter((claim) => claim.role === "measures" || claim.role === "dimensions") }, there);
-  const kept = m.claims.filter((claim) => !goes(claim));
-  // A key is one column of the result, and the left side's role for it stands.
-  const added = mine.kept.filter((claim) => !kept.some((old) => sameClaim(old, claim)));
+  const goes = (claim: Claim): boolean => (claim.role === "knownAt" && has(right, "knownAt") && !none) || (TELL_APART.includes(claim.role) && repeats) || (claim.role === "appendOnly" && !append);
+  // The right side's columns as the join names them (S9): one the left has too takes the suffix. A key is the left side's column, with the left side's roles.
+  const there = (column: string): string | undefined => (none || step.on.includes(column) ? undefined : leftColumns.includes(column) ? column + step.suffix : column);
+  const mine = through({ claims: right.claims.filter((claim) => claim.role === "measures" || claim.role === "dimensions") }, there);
   // The right side's clocks are lost, each reported, and `appendOnly` once for the two sides.
   const clocks = right.claims.filter((claim) => claim.role !== "measures" && claim.role !== "dimensions" && claim.role !== "appendOnly");
-  const appendLost = !append && !has(m, "appendOnly") && has(right, "appendOnly") ? right.claims.filter((claim) => claim.role === "appendOnly") : [];
-  return next(m, [...kept, ...added], [...m.claims.filter(goes), ...clocks, ...mine.lost, ...appendLost]);
+  const appendLost = !append && !has(m, "appendOnly") ? right.claims.filter((claim) => claim.role === "appendOnly") : [];
+  return next(m, [...m.claims.filter((claim) => !goes(claim)), ...mine.kept], [...m.claims.filter(goes), ...clocks, ...mine.lost, ...appendLost]);
 }
 
 const canon = (value: unknown): unknown => (Array.isArray(value) ? value.map(canon) : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, canon(v)])) : value);
-const said = (claim: Claim): string => JSON.stringify(canon(claim.role === "knownAt" ? { column: claim.names[0] } : claim.say(claim.names)));
+const said = (claim: Claim): string => JSON.stringify(canon(claim.say(claim.names)));
 
-/** A union: a role is kept where every input has it, and the same; `uniqueOrder` never, and a fold in one input is a fold in all (spec §8.1). */
+/** A union: a role is kept where every input has it, and the same; what tells rows apart never, and a fold in one input is a fold in all (spec §8.1). */
 function united(m: Model, others: readonly Model[]): Outcome {
   const inputs = [m, ...others];
-  const all = inputs.flatMap((input) => input.claims);
-  const agreed = (claim: Claim): boolean => claim.role !== "uniqueOrder" && inputs.every((input) => input.claims.some((other) => sameClaim(other, claim) && said(other) === said(claim)));
+  const agreed = (claim: Claim): boolean => !TELL_APART.includes(claim.role) && inputs.every((input) => input.claims.some((other) => sameClaim(other, claim) && said(other) === said(claim)));
   const kept: Claim[] = [];
   const lost: Claim[] = [];
-  for (const claim of all) {
+  for (const claim of inputs.flatMap((input) => input.claims)) {
     if ([...kept, ...lost].some((seen) => sameClaim(seen, claim))) continue;
     if (!agreed(claim)) lost.push(claim);
-    else {
-      const each = inputs.map((input) => input.claims.find((other) => sameClaim(other, claim))!);
-      const collapsed = claim.role === "knownAt" && each.some((one) => (one.say(one.names) as { collapsed?: true }).collapsed);
-      kept.push({ ...claim, say: collapsed ? (n) => ({ column: n[0], collapsed: true }) : claim.role === "knownAt" ? (n) => ({ column: n[0] }) : claim.say, inferred: each.some((one) => one.inferred) });
-    }
+    // It rests on inference alone where it does in every input.
+    else kept.push({ ...claim, inferred: inputs.every((input) => input.claims.find((other) => sameClaim(other, claim))!.inferred) });
   }
-  const settled = through({ ...m, claims: kept }, (column) => column);
-  return next(m, settled.kept, [...lost, ...settled.lost], inputs.every((input) => input.bounded));
+  const settled = through({ claims: kept }, (column) => column);
+  return next(m, settled.kept, [...lost, ...settled.lost], inputs.every((input) => input.bounded), inputs.some((input) => input.folded));
 }
 
-/** `withRoles`: what it names replaces what was there, and what was declared of an earlier event time or of earlier entity keys goes unless it is said again (spec §8.1). */
+/**
+ * `withRoles`: what it names replaces what was there, and what was declared of an earlier event time, or of earlier
+ * entity keys, goes unless it is said again. What is about the event time cannot be declared where there is none
+ * (spec §8.1).
+ */
 function declared(m: Model, roles: Roles): Outcome {
   const more = claimsOf(roles, false);
   const names = (model: readonly Claim[], role: Key): string | undefined => {
@@ -387,9 +383,11 @@ function declared(m: Model, roles: Roles): Outcome {
   const says = (role: Key): boolean => more.some((claim) => claim.role === role);
   const timeMoved = says("eventTime") && names(m.claims, "eventTime") !== undefined && names(more, "eventTime") !== names(m.claims, "eventTime");
   const keysMoved = says("entityKeys") && names(m.claims, "entityKeys") !== undefined && names(more, "entityKeys") !== names(m.claims, "entityKeys");
-  const stale = (claim: Claim): boolean => !says(claim.role) && ((timeMoved && ABOUT_TIME.includes(claim.role)) || (keysMoved && claim.role === "uniqueOrder"));
+  const stale = (claim: Claim): boolean => !says(claim.role) && ((timeMoved && ABOUT_TIME.includes(claim.role)) || (keysMoved && TELL_APART.includes(claim.role)));
   const kept = over(m.claims.filter((claim) => !stale(claim)), more);
-  return next(m, kept, m.claims.filter(stale), m.bounded && names(kept, "knownAt") === names(m.claims, "knownAt"));
+  if (!kept.some((claim) => claim.role === "eventTime") && kept.some((claim) => ABOUT_TIME.includes(claim.role))) return { error: "E-TYPE" };
+  // A declaration can say that a frame is folded, and cannot say that a folded one is not.
+  return next(m, kept, m.claims.filter(stale), m.bounded && names(kept, "knownAt") === names(m.claims, "knownAt"), m.folded || roles.knownAt?.collapsed === true);
 }
 
 /**
@@ -404,22 +402,21 @@ export function expected(m: Model, step: Step, kinds: ReadonlyMap<string, string
   const made = rowOf(m, step, kinds, right, base);
   return "model" in made && made.model !== m ? { model: { ...made.model, expects: false } } : made;
 }
-function rowOf(m: Model, step: Step, kinds: ReadonlyMap<string, string>, right: Model, base: Model): Outcome {
+function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds: ReadonlyMap<string, string>, right: Model, base: Model): Outcome {
   const columns = [...kinds.keys()];
+  const known = m.claims.find((claim) => claim.role === "knownAt")?.names[0];
+  const eventTime = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
   switch (step.verb) {
     // Kept for columns that remain. A filter that holds the `knownAt` column to an instant is remembered for `latestBy`.
-    case "filter": {
-      const known = m.claims.find((claim) => claim.role === "knownAt")?.names[0];
+    case "filter":
       return next(m, m.claims, [], m.bounded || (known === step.on && BOUNDING.includes(step.hold)));
-    }
-    case "sortBy": case "distinct": case "expect":
-      return same(m);
-    // The filter `now − back ≤ t < now`: on the `knownAt` column it holds it to now, which is an instant no row decides.
+    // The filter `now − back ≤ t < now`, on the column given or else on the event time, which it needs. On the `knownAt` column it holds it to now.
     case "last": {
-      const known = m.claims.find((claim) => claim.role === "knownAt")?.names[0];
-      const on = step.on ?? m.claims.find((claim) => claim.role === "eventTime")?.names[0];
-      return next(m, m.claims, [], m.bounded || (known !== undefined && known === on));
+      const on = step.on ?? eventTime;
+      return on === undefined ? { error: "E-TYPE" } : next(m, m.claims, [], m.bounded || (known !== undefined && known === on));
     }
+    case "sortBy":
+      return same(m);
     // `untyped`, `typed`, `cached` and `bind` add no node, so the frame is where it was on its chain.
     case "untyped": case "typed": case "cached": case "bind":
       return { model: m };
@@ -429,7 +426,11 @@ function rowOf(m: Model, step: Step, kinds: ReadonlyMap<string, string>, right: 
       return floats.length ? projected(m, floats.map((name) => [name, { nan: name }] as const), false) : { model: m };
     }
     // A limit lets a row go as rows arrive.
-    case "limit": return without(m, "appendOnly");
+    case "limit":
+      return losing(m, (claim) => claim.role === "appendOnly");
+    // A row of the result stands for every row equal to it: a column that added up no longer does. A level and a ratio are what they were.
+    case "distinct":
+      return losing(m, (claim) => measureIn(claim)?.kind === "additive");
     case "select": {
       const { kept, lost } = through(m, (column) => (step.names.includes(column) ? column : undefined));
       return next(m, kept, lost);
@@ -453,16 +454,21 @@ function rowOf(m: Model, step: Step, kinds: ReadonlyMap<string, string>, right: 
       return chain(m, steps, kinds, right, base);
     }
     case "valueCounts":
-      return chain(m, [{ verb: "selectAs", exprs: [["value", { c: step.column }]] }, { verb: "groupBy", keys: ["value"], measures: [{ name: "count", kernel: "count", of: { c: "value" } }] }, { verb: "sortBy", by: "count" }], kinds, right, base);
+      return chain(m, [{ verb: "selectAs", exprs: [["value", { c: step.column }]] }, { verb: "groupBy", keys: ["value"], measures: [{ name: "count", kernel: "count", of: { twice: "value" } }] }, { verb: "sortBy", by: "count" }], kinds, right, base);
     case "join": case "asofJoin": return joined(m, right, step, columns);
-    case "union": return united(m, step.others.map((roles) => (Object.keys(roles).length ? (declared(base, roles) as { model: Model }).model : base)));
-    case "latestBy": {
-      // The latest row of a key is replaced as rows arrive, and folds every revision unless a filter held them to an instant.
-      const picked = (without(m, "appendOnly") as { model: Model }).model;
-      const fold = (claim: Claim): Claim => (claim.role !== "knownAt" || m.bounded ? claim : { ...claim, say: (n) => ({ column: n[0], collapsed: true }) });
-      return { model: { ...picked, claims: picked.claims.map(fold) } };
+    case "union": {
+      const others: Model[] = [];
+      for (const roles of step.others) {
+        const other = Object.keys(roles).length ? declared(base, roles) : { model: base };
+        // An input whose own declaration is refused is no input: the builders refuse it where it is declared.
+        if (!("model" in other)) return other;
+        others.push(other.model);
+      }
+      return united(m, others);
     }
-    case "pipe": return expected(m, step.inner, kinds, right, base);
+    // The latest row of a key is replaced as rows arrive, and folds every revision unless a filter held them to an instant.
+    case "latestBy":
+      return losing(m, (claim) => claim.role === "appendOnly", m.bounded, m.folded || !(known !== undefined && m.bounded));
     case "withRoles": return declared(m, step.roles);
   }
 }
@@ -474,12 +480,13 @@ function chain(m: Model, steps: readonly Step[], kinds: ReadonlyMap<string, stri
 
 // ---- holding a frame to a model --------------------------------------------------------------------
 
-/** Roles as the contracts hold them, from claims: the lists by column, everything else as it is said. */
-function rolesOf(claims: readonly Claim[]): { roles: Record<string, unknown>; inferred: string[] } {
+/** Roles as the contracts hold them, from claims: the lists by column, everything else as it is said, and `knownAt` as the frame is folded or not. */
+function rolesOf(model: Model): { roles: Record<string, unknown>; inferred: string[] } {
+  const { claims } = model;
   const roles: Record<string, unknown> = {};
   for (const claim of claims) {
     if (claim.role === "measures" || claim.role === "dimensions") ((roles[claim.role] ??= []) as unknown[]).push(claim.say(claim.names));
-    else roles[claim.role] = claim.say(claim.names);
+    else roles[claim.role] = claim.role === "knownAt" && model.folded ? { column: claim.names[0], collapsed: true } : claim.say(claim.names);
   }
   for (const key of ["measures", "dimensions"]) if (roles[key]) (roles[key] as [string, unknown][]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const keys = [...new Set(claims.map((claim) => claim.role))];
@@ -495,7 +502,7 @@ const byColumn = (roles: Roles): Record<string, unknown> => {
 
 /** Why what a frame says of its roles is not what the model says, or nothing. */
 export function differs(actual: FrameRoles, model: Model): string | undefined {
-  const want = rolesOf(model.claims);
+  const want = rolesOf(model);
   const got = JSON.stringify(canon(byColumn(actual.roles)));
   if (got !== JSON.stringify(canon(want.roles))) return `the roles are ${got}, and spec §8.1 gives ${JSON.stringify(canon(want.roles))}`;
   if (JSON.stringify([...actual.inferred].sort()) !== JSON.stringify(want.inferred)) return `inferred is ${JSON.stringify([...actual.inferred].sort())}, and ${JSON.stringify(want.inferred)} rest on inference alone`;
@@ -571,9 +578,10 @@ export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
 /**
  * One step for a frame with these columns: `kinds` gives each column's kind, and `model` what the oracle knows of the
  * frame. `prefer` is a verb to draw where the frame can take it: what a filter does to `knownAt` shows only in the
- * `latestBy` after it.
+ * `latestBy` after it. `plain` draws each verb with nothing to steer it towards the rules that need steering, which is
+ * what experiments/A7 measures them against.
  */
-export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>, model: Model, fresh: () => string, inner = false, prefer?: Step["verb"]): Step {
+export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>, model: Model, fresh: () => string, inner = false, prefer?: Step["verb"], plain = false): Step {
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const names = [...kinds.keys()];
   const of = (kind: string): string[] => names.filter((name) => kinds.get(name) === kind);
@@ -594,21 +602,38 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     if (roll < 0.85 && floats.length) return { nan: names.includes(name) && floats.includes(name) ? name : pick(floats) };
     return { twice: column(numbers) };
   };
+  // Where the frame has a ratio, a level or a measure held by inference, a reduction of it now and then: the refusals are
+  // of the first two, and the third keeps its standing through a sum.
+  const whole = (claim: Model["claims"][number]): boolean => claim.names.every((name) => kinds.has(name));
+  const kindsOf = (kind: Measure["kind"]): Model["claims"][number][] => (plain ? [] : model.claims.filter((claim) => measureIn(claim)?.kind === kind && whole(claim)));
+  const [ratios, levels] = [kindsOf("ratio"), kindsOf("snapshot")];
+  const guesses = plain ? [] : model.claims.filter((claim) => claim.role === "measures" && claim.inferred && whole(claim));
   const reductions = (): Reduction[] =>
     Array.from({ length: 1 + Math.floor(next() * 3) }, (): Reduction => {
       const roll = next();
       const name = fresh();
+      const steer = next();
+      if (ratios.length && steer < 0.3) {
+        const ratio = pick(ratios);
+        const kernel = pick(["wavg", "wavg", "wavg", "sum", "mean", "ewm"] as const);
+        const m = measureIn(ratio) as Extract<Measure, { kind: "ratio" }>;
+        return kernel === "wavg" ? { name, kernel, of: { c: ratio.column! }, weight: next() < 0.5 ? m.denominator : column(numbers) } : { name, kernel, of: { c: ratio.column! } };
+      }
+      if (levels.length && steer < 0.4) return { name, kernel: pick(["sum", "mean", "last"] as const), of: { c: pick(levels).column! } };
+      if (guesses.length && steer < 0.55) return { name, kernel: "sum", of: { c: pick(guesses).column! } };
       const extra = { ...(next() < 0.15 ? { where: true as const } : {}), ...(next() < 0.1 ? { distinct: true as const } : {}) };
       if (roll < 0.1 || !numbers.length) return { name, kernel: "count", of: { c: column() } };
       if (roll < 0.25 && times.length) return { name, kernel: next() < 0.75 ? "max" : "min", of: { c: column(times) }, ...(next() < 0.1 ? { where: true as const } : {}) };
       if (roll < 0.33) return { name, kernel: "sum", of: { sum: [column(numbers), column(numbers)] }, ...extra };
       if (roll < 0.4 && numbers.length > 1) return { name, kernel: "wavg", of: { c: column(numbers) }, weight: column(numbers) };
-      return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of: { c: column(numbers) }, ...extra };
+      // A float with NaN made NULL is the column still, to every role.
+      const of: Value = floats.length && next() < 0.15 ? { nan: pick(floats) } : { c: column(numbers) };
+      return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of, ...extra };
     });
   const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union"];
   if (times.length) verbs.push("last");
   // Where there is a `knownAt`, more filters: one may hold it.
-  if (model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
+  if (!plain && model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
   if (!inner) verbs.push("pipe");
   // A join needs its keys on both sides, and names of the result that do not collide.
   if (["sym", "ts"].every((name) => kinds.has(name)) && !names.some((name) => /_q$|^(bid|size|src)$/.test(name))) verbs.push("join", "join", "asofJoin");
@@ -616,7 +641,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
   const known = model.claims.find((claim) => claim.role === "knownAt")?.names[0];
   switch (verb) {
     // The `knownAt` column often, where there is one: a filter holds it to an instant, or does not.
-    case "filter": return { verb, on: known !== undefined && kinds.has(known) && next() < 0.4 ? known : column(), hold: pick(HOLDS) };
+    case "filter": return { verb, on: !plain && known !== undefined && kinds.has(known) && next() < 0.4 ? known : column(), hold: pick(HOLDS) };
     case "select": return { verb, names: some(names, Math.min(names.length, 5)).map((name) => (next() < 0.5 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i) };
     case "selectAs": {
       const out = new Map<string, Value>();
@@ -640,7 +665,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, pairs: from.map((name) => [name, fresh()] as const) };
     }
     case "sortBy": return { verb, by: column() };
-    case "last": return model.claims.some((claim) => claim.role === "eventTime") && next() < 0.6 ? { verb } : { verb, on: column(times) };
+    // With no column given it takes the event time, and now and then it is asked that of a frame with none.
+    case "last": return next() < (model.claims.some((claim) => claim.role === "eventTime") ? 0.6 : plain ? 0.08 : 0.2) ? { verb } : { verb, on: column(times) };
     case "distinctValues": return { verb, column: column(), dropNull: next() < 0.3 };
     case "valueCounts": return { verb, column: column() };
     case "groupBy": return { verb, keys: some(names, 3).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i), measures: reductions() };
@@ -648,17 +674,17 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     case "join": return { verb, how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q" };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
-    case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5))) };
+    case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };
     case "latestBy": return { verb, key: some(names, 2), orderBy: some(names, 2) };
-    case "pipe": return { verb, inner: drawStep(next, kinds, model, fresh, true, prefer) };
-    case "withRoles": return { verb, roles: drawDeclared(next, kinds, model, 1) };
+    case "pipe": return { verb, inner: drawStep(next, kinds, model, fresh, true, prefer, plain) };
+    case "withRoles": return { verb, roles: drawDeclared(next, kinds, model, 1, plain) };
     case "expect": return { verb, column: pick(names) };
     default: return { verb };
   }
 }
 
-/** Roles a `withRoles` may declare on a frame: over its columns, and coherent with what the frame has, so that the verb takes them. */
-function drawDeclared(next: () => number, kinds: ReadonlyMap<string, string>, model: Model, plenty: number): Roles {
+/** Roles a `withRoles` may declare on a frame: over its columns, and nearly always coherent with what the frame has, so that the verb takes them. */
+function drawDeclared(next: () => number, kinds: ReadonlyMap<string, string>, model: Model, plenty: number, plain = false): Roles {
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const names = [...kinds.keys()];
   const of = (kind: string): string[] => names.filter((name) => kinds.get(name) === kind);
@@ -667,7 +693,8 @@ function drawDeclared(next: () => number, kinds: ReadonlyMap<string, string>, mo
   const chance = (p: number): boolean => next() < p * plenty;
   const hasTime = model.claims.some((claim) => claim.role === "eventTime");
   if (times.length && chance(0.45)) roles["eventTime"] = pick(times);
-  const timed = roles["eventTime"] !== undefined || hasTime;
+  // Now and then what is about the event time is declared where there is none, which the verb refuses.
+  const timed = roles["eventTime"] !== undefined || hasTime || next() < (plain ? 0.04 : 0.2);
   if (timed && numbers.length && chance(0.25)) roles["tieBreakSeq"] = pick(numbers);
   if (timed && chance(0.2)) roles["uniqueOrder"] = next() < 0.85;
   if (timed && chance(0.15)) roles["lateness"] = length(60e9);
@@ -685,7 +712,7 @@ function drawDeclared(next: () => number, kinds: ReadonlyMap<string, string>, mo
   if (strings.length && chance(0.35)) roles["dimensions"] = [[pick(strings), next() < 0.25 ? { enabled: false } : next() < 0.3 ? { values: ["a", "b"] } : {}]];
   // A role the frame has by inference, said again as it is: the same role, and annotated from here on.
   const inferred = model.claims.filter((claim) => claim.inferred && claim.names.every((name) => kinds.has(name)));
-  if (inferred.length && chance(0.25)) {
+  if (!plain && inferred.length && chance(0.25)) {
     const claim = pick(inferred);
     roles[claim.role] = claim.role === "measures" || claim.role === "dimensions" ? [claim.say(claim.names)] : claim.say(claim.names);
   }
@@ -698,8 +725,8 @@ const HOLDS: readonly Hold[] = ["le", "lt", "eq", "turned", "and", "param", "ge"
 
 /**
  * A chain whose verbs only show together, which a draw of one verb at a time meets too rarely: a filter on the `knownAt`
- * column, another filter or none, and then the pick of the latest row; and an inferred role said again, then a union
- * with the table as it was, where the role is annotated in one input and inferred in the other.
+ * column, another filter or none, and then the pick of the latest row; and a union where a role is annotated in one
+ * input and inferred in another: said again on the chain, with the table as it was beside it, or said on an input beside it.
  */
 function scripted(next: () => number, trades: TableRoles): Case["steps"] | undefined {
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
@@ -711,17 +738,25 @@ function scripted(next: () => number, trades: TableRoles): Case["steps"] | undef
   }
   const inferred = (["eventTime", "entityKeys"] as const).filter((key) => trades.inferred[key] !== undefined && trades.annotated[key] === undefined);
   if (roll < 0.11 && inferred.length) {
-    const key = pick(inferred);
-    return [{ verb: "withRoles", roles: { [key]: trades.inferred[key] } }, { verb: "union", others: next() < 0.5 ? [{}] : [{}, {}] }];
+    const said = { [pick(inferred)]: undefined } as Record<string, unknown>;
+    for (const key of Object.keys(said)) said[key] = trades.inferred[key as "eventTime"];
+    // Said on the chain or on another input: whichever says it, and wherever it stands among the inputs.
+    if (next() < 0.5) return [{ verb: "withRoles", roles: said as Roles }, { verb: "union", others: next() < 0.5 ? [{}] : [{}, {}] }];
+    return [{ verb: "union", others: pick([[said], [{}, said], [said, {}]]) as Roles[] }];
   }
   return undefined;
 }
 
-/** A case: roles for the two tables, and a chain of one to four steps the builders take. */
-export function drawCase(next: () => number): Case {
+/** What a refusal is about, where it is about roles: a measure against its kind, or a declaration or a default with no event time to stand on. */
+function about(error: ChdfError): "E-ROLE" | "E-TYPE" | undefined {
+  return error.code === "E-ROLE" ? "E-ROLE" : error.code === "E-TYPE" && /^E-TYPE: (These roles do not hold together|last needs a time column, and this frame has no event time)/.test(error.message) ? "E-TYPE" : undefined;
+}
+
+/** A case: roles for the two tables, and a chain of one to four steps the builders take. `plain` draws it one verb at a time and nothing more. */
+export function drawCase(next: () => number, plain = false): Case {
   const trades = drawRoles(next, TRADES);
   const quotes = drawRoles(next, QUOTES, 0.8);
-  const script = scripted(next, trades);
+  const script = plain ? undefined : scripted(next, trades);
   if (script) return { trades, quotes, steps: script };
   const tables = tablesOf({ trades, quotes });
   let frame = tables.trades;
@@ -735,15 +770,16 @@ export function drawCase(next: () => number): Case {
   for (let wanted = 1 + Math.floor(next() * 4), tries = 0; steps.length < wanted && tries < 50; tries++) {
     const kinds = new Map(frame.cols.map((col) => [col.name, col.rt.kind]));
     const hint = next();
-    const step = drawStep(next, kinds, model, fresh, false, pending > 0 ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined);
+    const step = drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
     const want = expected(model, step, kinds, right, scanned(trades));
     let after: Fr;
     try {
       after = apply(frame, step, tables.quotes, tables.trades);
     } catch (error) {
-      // A step the builders do not take is drawn again, but for the one refusal this is about: that one ends the case.
+      // A step the builders do not take is drawn again, but for a refusal that is about roles: that one ends the case, and
+      // is held to what the oracle says of the step.
       if (!(error instanceof ChdfError)) throw error;
-      if (error.code !== "E-ROLE") continue;
+      if (!about(error)) continue;
       steps.push(step);
       break;
     }
@@ -759,9 +795,10 @@ export function drawCase(next: () => number): Case {
 
 /**
  * Why a case does not hold, or nothing: after each step, what the frame says of its roles is what the oracle says, and
- * `E-ROLE` falls where it says. `observe` is told of each step that held: the roles before it, and after it where it built.
+ * a refusal about roles falls where it says and nowhere else. `observe` is told of each step that held: the roles before
+ * it, and after it where it built, or the refusal; and the frame the step made, or the one it was refused on.
  */
-export function violates(c: Case, observe?: (step: Step, before: FrameRoles, after: FrameRoles | undefined) => void): string | undefined {
+export function violates(c: Case, observe?: (step: Step, before: FrameRoles, after: FrameRoles | undefined, refused: ChdfError | undefined, frame: Fr) => void): string | undefined {
   const tables = tablesOf(c);
   const right = scanned(c.quotes);
   const base = scanned(c.trades);
@@ -772,24 +809,26 @@ export function violates(c: Case, observe?: (step: Step, before: FrameRoles, aft
   for (const [i, step] of c.steps.entries()) {
     const want = expected(model, step, new Map(frame.cols.map((col) => [col.name, col.rt.kind])), right, base);
     let after: Fr | undefined;
-    let code: string | undefined;
+    let refused: ChdfError | undefined;
     try {
       after = apply(frame, step, tables.quotes, tables.trades);
     } catch (error) {
       if (!(error instanceof ChdfError)) throw error;
-      code = error.code;
+      refused = error;
     }
     const what = `step ${i + 1}, ${step.verb}`;
+    const why = refused && about(refused);
     if (!("model" in want)) {
-      if (code !== want.error) return `${what}: ${code ?? "no error"}, where ${want.error} belongs`;
-      observe?.(step, frame.roles(), undefined);
+      if (why !== want.error) return `${what}: ${refused ? refused.message.slice(0, 90) : "no error"}, where ${want.error} belongs`;
+      observe?.(step, frame.roles(), undefined, refused, frame);
       return undefined;
     }
-    // A step the builders refuse for a reason of their own is not a case: a shrunk case may name a column that is gone.
-    if (!after) return code === "E-ROLE" ? `${what}: E-ROLE, and no measure is aggregated against its kind` : undefined;
+    // A refusal that is about roles, where the row gives the step roles, is wrong. One the builders make for a reason of
+    // their own is not a case: a shrunk case may name a column that is gone.
+    if (!after) return why ? `${what}: ${refused!.message.slice(0, 90)}, where the row gives it roles` : undefined;
     const wrong = differs(after.roles(), want.model);
     if (wrong) return `${what}: ${wrong}`;
-    observe?.(step, frame.roles(), after.roles());
+    observe?.(step, frame.roles(), after.roles(), undefined, after);
     frame = after;
     model = want.model;
   }

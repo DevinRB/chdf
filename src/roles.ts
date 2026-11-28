@@ -25,8 +25,10 @@ export interface Facts {
   readonly roles: Roles;
   /** What rests on inference alone: a role by its key, and a measure or a dimension by its key, a NUL and its column. */
   readonly inferred: ReadonlySet<string>;
-  /** A filter beneath bounds the `knownAt` column from above, so picking the latest row folds no revision after it (§8.1). */
+  /** A filter beneath holds the `knownAt` column to an instant, so picking the latest row folds no revision after it (§8.1). */
   readonly bounded: boolean;
+  /** A pick of the latest row folded the revisions of each key with nothing to hold them to an instant. It is the frame that is folded: a `knownAt` it has, or is given later, is `collapsed`. */
+  readonly folded: boolean;
   readonly dropped: Drops | null;
   /** Where this frame's node is on its chain, the scan being 0, as in the source map. */
   readonly verb: number;
@@ -34,12 +36,22 @@ export interface Facts {
 
 const NO_ROLES: Roles = Object.freeze({});
 /** A frame with no roles: one over `tableRef`, which has no catalog to say any. */
-export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, dropped: null, verb: 0 });
+export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, dropped: null, verb: 0 });
 
 /** The order a frame's roles are written in: the contracts'. */
 const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "assumedLag", "measures", "dimensions", "lateness", "appendOnly", "uniqueOrder"];
-/** The roles that name no column and are about the event time: each lives while it does. */
+/** The roles that are about the event time: each goes when it goes. */
 const TIMED: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"];
+/**
+ * Of those, the two that say rows can be told apart: by the entity keys and the event time, and by those and the
+ * tie-break (§8.4). They go with the entity keys too, and where a row can be there twice.
+ */
+const IDENTIFY: readonly Key[] = ["tieBreakSeq", "uniqueOrder"];
+/** The column a value is: a column, or a column with NaN made NULL, which every role takes for the column (§8.1). */
+function columnOf(value: Node | undefined): string | undefined {
+  const inner = value?.kind === "unary" && value.op === "NAN_TO_NULL" ? value.arg : value;
+  return inner?.kind === "col" ? inner.name : undefined;
+}
 const quote = (name: string): string => JSON.stringify(name);
 const mark = (key: Listed, column: string): string => `${key}\0${column}`;
 const lost = (role: Key, verb: number, reason: string, column?: string): RoleDrop => Object.freeze(column === undefined ? { role, verb, reason } : { role, column, verb, reason });
@@ -67,25 +79,28 @@ export function incoherent(roles: Roles): string | undefined {
   return about && `${about} is about the event time, and no eventTime is declared`;
 }
 
-/** The roles in force, in their one order, and the one empty value where there are none. */
-function settle(out: Out): Roles {
+/** The roles in force, in their one order, `knownAt` marked as the frame is folded or not, and the one empty value where there are none. */
+function settle(out: Out, folded: boolean): Roles {
   const roles: Record<string, unknown> = {};
   for (const key of ORDER) {
     const value = out[key];
-    if (value !== undefined && value !== false && !((key === "measures" || key === "dimensions") && !(value as readonly unknown[]).length)) roles[key] = value;
+    if (value === undefined || value === false || ((key === "measures" || key === "dimensions") && !(value as readonly unknown[]).length)) continue;
+    const known = key === "knownAt" ? (value as NonNullable<Roles["knownAt"]>) : undefined;
+    roles[key] = !known || !!known.collapsed === folded ? value : Object.freeze(folded ? { column: known.column, collapsed: true } : { column: known.column });
   }
   return Object.keys(roles).length ? (Object.freeze(roles) as Roles) : NO_ROLES;
 }
 
-const after = (from: Facts, verb: number, out: Out, inferred: ReadonlySet<string>, drops: readonly RoleDrop[], bounded = from.bounded): Facts => {
-  const roles = settle(out);
-  return { roles, inferred, bounded: bounded && roles.knownAt !== undefined, dropped: drops.length ? { before: from.dropped, here: drops } : from.dropped, verb };
+const after = (from: Facts, verb: number, out: Out, inferred: ReadonlySet<string>, drops: readonly RoleDrop[], bounded = from.bounded, folded = from.folded): Facts => {
+  const roles = settle(out, folded);
+  return { roles, inferred, bounded: bounded && roles.knownAt !== undefined, folded, dropped: drops.length ? { before: from.dropped, here: drops } : from.dropped, verb };
 };
 
 /**
  * `roles` declared over what `base` has: each role they name replaces the earlier one, a measure or a dimension
  * column by column, and is annotated (§8.1). A role about the event time that is not said again goes when the event
- * time becomes another column, and `uniqueOrder` when the entity keys change: each was a claim about the earlier one.
+ * time becomes another column, and what says rows can be told apart when the entity keys change: each was a claim
+ * about the earlier one. A declaration can say that a frame is folded, and cannot say that a folded one is not.
  */
 function declare(base: Facts, roles: Roles, verb: number): Facts {
   const before = base.roles;
@@ -114,8 +129,8 @@ function declare(base: Facts, roles: Roles, verb: number): Facts {
     delete out[key];
   };
   if (roles.eventTime !== undefined && before.eventTime !== undefined && roles.eventTime !== before.eventTime) for (const key of TIMED) again(key, "event time");
-  if (roles.entityKeys && before.entityKeys && canonicalText(roles.entityKeys) !== canonicalText(before.entityKeys)) again("uniqueOrder", "entity keys");
-  return after(base, verb, out, inferred, drops, base.bounded && out.knownAt?.column === before.knownAt?.column);
+  if (roles.entityKeys && before.entityKeys && canonicalText(roles.entityKeys) !== canonicalText(before.entityKeys)) for (const key of IDENTIFY) again(key, "entity keys");
+  return after(base, verb, out, inferred, drops, base.bounded && out.knownAt?.column === before.knownAt?.column, base.folded || roles.knownAt?.collapsed === true);
 }
 
 /** The roles of a table of a catalog: the annotated ones over the inferred ones, and each overlay over those, in turn (§8, §8.5). */
@@ -132,7 +147,8 @@ export function scanned(table: TableRoles, overlays: readonly Roles[] = []): Fac
 /**
  * The roles of `from` in a result where its column `c` is named `to(c, role)`, or is not there. A role is kept where
  * every column it names remains, and dropped where one does not, with that column and with `why` it went. What is
- * about the event time goes with it, and `uniqueOrder` with the entity keys too. `skip` is a role the caller settles.
+ * about the event time goes with it, and what says rows can be told apart with the entity keys too. `skip` is a role
+ * the caller settles.
  */
 function carry(from: Facts, verb: number, to: (column: string, role: Key) => string | undefined, why: (column: string, role: Key) => string, skip?: Key): { out: Out; inferred: Set<string>; drops: RoleDrop[] } {
   const { roles } = from;
@@ -174,7 +190,7 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
   }
   for (const key of TIMED) {
     if (out[key] === undefined) continue;
-    const without = out.eventTime === undefined ? "event time" : key === "uniqueOrder" && roles.entityKeys && !out.entityKeys ? "entity keys" : undefined;
+    const without = out.eventTime === undefined ? "event time" : IDENTIFY.includes(key) && roles.entityKeys && !out.entityKeys ? "entity keys" : undefined;
     if (!without) continue;
     drops.push(lost(key, verb, `It is about the ${without}, and the result has none.`, key === "tieBreakSeq" ? roles.tieBreakSeq : undefined));
     delete out[key];
@@ -193,10 +209,11 @@ function additive(root: Node, measures: ReadonlyMap<string, Measure>, leaves: st
     const node = todo.pop()!;
     if (node.kind === "bin" && (node.op === "ADD" || node.op === "SUB")) todo.push(node.lhs, node.rhs);
     else {
-      const measure = node.kind === "col" ? measures.get(node.name) : undefined;
+      const column = columnOf(node);
+      const measure = column === undefined ? undefined : measures.get(column);
       if (measure?.kind !== "additive" || (found && (found.unit !== measure.unit || found.currency !== measure.currency))) return undefined;
       found ??= measure;
-      leaves.push((node as { name: string }).name);
+      leaves.push(column!);
     }
   }
   return found;
@@ -234,14 +251,14 @@ function fixed(root: Node): boolean {
 
 /** The output that is `max` of `column` over every row of its group: when the group has all happened, and when all of it is known. */
 const latest = (measures: readonly Named[], column: string): string | undefined =>
-  measures.find(([, m]) => m.kind === "agg" && m.kernel === "max" && !m.where && m.args[0]?.kind === "col" && m.args[0].name === column)?.[0];
+  measures.find(([, m]) => m.kind === "agg" && m.kernel === "max" && !m.where && columnOf(m.args[0]) === column)?.[0];
 
 /** A measure aggregated against its kind does not compile (§8.1, `E-ROLE`). */
 function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure): void {
   if (measure.kind === "snapshot" && kernel === "sum") fail("E-ROLE", `The measure ${quote(name)} sums ${quote(column)}, which is a snapshot: a level is not added up.`);
   if (measure.kind !== "ratio" || !/^(sum|mean|ewm|wavg)$/.test(kernel)) return;
   // Weighted by its denominator, the average of a ratio is the sum of its numerator over the sum of its denominator.
-  if (kernel === "wavg" && weight?.kind === "col" && weight.name === measure.denominator) return;
+  if (kernel === "wavg" && columnOf(weight) === measure.denominator) return;
   fail("E-ROLE", `The measure ${quote(name)} takes the ${kernel} of ${quote(column)}, which is the ratio of ${quote(measure.numerator)} to ${quote(measure.denominator)}.`);
 }
 
@@ -249,7 +266,10 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   const { roles } = from;
   // A key that is a column and nothing else is that column, under the key's name.
   const kept = new Map<string, string>();
-  for (const [name, key] of node.keys) if (key.kind === "col" && (!kept.has(key.name) || name === key.name)) kept.set(key.name, name);
+  for (const [name, key] of node.keys) {
+    const column = columnOf(key);
+    if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
+  }
   const bucket = node.bucket?.on.kind === "col" ? node.bucket.on.name : undefined;
   const { out, inferred, drops } = carry(
     from,
@@ -280,15 +300,17 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   for (const [name, m] of node.measures) {
     if (m.kind !== "agg") continue;
     const [arg, weight] = m.args;
-    const of = arg?.kind === "col" ? before.get(arg.name) : undefined;
-    if (of) admit(name, m.kernel, weight, (arg as { name: string }).name, of);
+    const column = columnOf(arg);
+    const of = column === undefined ? undefined : before.get(column);
+    if (of) admit(name, m.kernel, weight, column!, of);
     const leaves: string[] = [];
     const sum = m.kernel === "sum" && !m.distinct && arg ? additive(arg, before, leaves) : undefined;
     const level = of?.kind === "snapshot" && /^(mean|first|last)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? moved(of, of.entityKey.map((key) => kept.get(key)!)) : undefined;
-    if (level) leaves.push((arg as { name: string }).name);
+    if (level) leaves.push(column!);
     if (!sum && !level) continue;
     measures.push(Object.freeze([name, (sum ?? level)!] as const));
-    if (leaves.some((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
+    // It rests on inference alone where everything it is made of does.
+    if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     for (const leaf of leaves) carried.add(leaf);
   }
   for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "No output carries it: a sum carries an additive measure, and a mean, first or last a snapshot whose entity key is among the keys.", column));
@@ -296,21 +318,17 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   return after(from, verb, out, inferred, drops);
 }
 
-/** A column that an assignment gives its own value again, or its own value with NaN made NULL, is that column still. */
-function itself(name: string, value: Node): boolean {
-  const inner = value.kind === "unary" && value.op === "NAN_TO_NULL" ? value.arg : value;
-  return inner.kind === "col" && inner.name === name;
-}
-
 function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb: number): Facts {
   const select = node.mode === "select";
-  // In `select`, a column remains where an output is that column and nothing else: under its own name if one is, and else the first.
+  // In `select`, a column remains where an output is that column and nothing else: under its own name if one is, and else the
+  // first. In `assign`, unless it is given a value that is not its own.
   const kept = new Map<string, string>();
   const assigned = new Set<string>();
   for (const [name, value] of node.exprs) {
+    const column = columnOf(value);
     if (!select) {
-      if (!itself(name, value)) assigned.add(name);
-    } else if (value.kind === "col" && (!kept.has(value.name) || name === value.name)) kept.set(value.name, name);
+      if (column !== name) assigned.add(name);
+    } else if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
   }
   const { out, inferred, drops } = carry(
     from,
@@ -326,7 +344,7 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
     const sum = value.kind === "bin" ? additive(value, before, leaves) : undefined;
     if (!sum) continue;
     measures.set(name, sum);
-    if (leaves.some((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
+    if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     // A column that was that measure and is assigned one again lost nothing.
     const at = drops.findIndex((drop) => drop.role === "measures" && drop.column === name && canonicalText(before.get(name)) === canonicalText(sum));
     if (at >= 0) drops.splice(at, 1);
@@ -345,12 +363,12 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   const go = (key: Key, reason: string): void => {
     if (out[key] === undefined) return;
     delete out[key];
-    drops.push(lost(key, verb, reason, key === "knownAt" ? left.roles.knownAt!.column : undefined));
+    drops.push(lost(key, verb, reason, key === "knownAt" ? left.roles.knownAt!.column : key === "tieBreakSeq" ? left.roles.tieBreakSeq : undefined));
   };
   // The row is known when both halves are, which is a column of neither side.
   if (right.roles.knownAt && !none) go("knownAt", "Both sides have one, and the row is known at the later of the two, which is a column of neither.");
-  // A left row that meets several right rows is there several times. An as-of join gives it one at most.
-  if (!asof && !none && node.expect !== "1:1" && node.expect !== "m:1") go("uniqueOrder", "The join can repeat a row of its left side.");
+  // A left row that meets several right rows is there several times, and nothing tells its copies apart. An as-of join gives it one at most.
+  if (!asof && !none && node.expect !== "1:1" && node.expect !== "m:1") for (const key of IDENTIFY) go(key, "The join can repeat a row of its left side.");
   // A row that was there stays as it was only where no later row of either side can change it or take it away.
   const append = !asof && (node.how === "inner" || node.how === "semi") && left.roles.appendOnly === true && right.roles.appendOnly === true;
   if (!append && (left.roles.appendOnly || right.roles.appendOnly)) {
@@ -358,21 +376,21 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     const why = asof ? "A row of the right side that arrives late can change which one matches." : node.how === "left" || node.how === "anti" ? `A row of the right side that arrives later changes a row of ${node.how === "anti" ? "an anti" : "a left"} join, or takes it away.` : "Both sides must be append-only, and one is not.";
     drops.push(lost("appendOnly", verb, why));
   }
-  // The right side: its measures and dimensions under the names the join gives its columns (S9), and nothing else.
-  const there = (column: string): string | undefined => (none ? undefined : node.on.includes(column) ? column : taken(column) ? column + node.rightSuffix : column);
+  // The right side: its measures and dimensions under the names the join gives its columns (S9), and nothing else. A key is
+  // one column of the result, the left side's, with the left side's roles: in a left join it holds values the right side never had.
+  const there = (column: string): string | undefined => (none || node.on.includes(column) ? undefined : taken(column) ? column + node.rightSuffix : column);
+  const clocks = "It is the right side's, and a join keeps the clocks of its left side.";
   const mine = carry(
     right,
     verb,
     (column, role) => (role === "measures" || role === "dimensions" ? there(column) : undefined),
-    (_, role) => (role === "measures" || role === "dimensions" ? `A ${node.how} join has no column of its right side.` : "A join keeps the clocks of its left side."),
+    (column, role) => (role !== "measures" && role !== "dimensions" ? clocks : none ? `It is the right side's, and ${node.how === "anti" ? "an anti" : "a semi"} join has no column of its right side.` : `It is the right side's, and ${quote(column)} is a key of the join: the left side's column.`),
   );
   // What is about the right side's event time went with it, for the one reason.
-  for (const drop of mine.drops) drops.push(TIMED.includes(drop.role) ? lost(drop.role, verb, "A join keeps the clocks of its left side.", drop.column) : drop);
+  for (const drop of mine.drops) drops.push(TIMED.includes(drop.role) ? lost(drop.role, verb, clocks, drop.column) : drop);
   for (const key of ["measures", "dimensions"] as const) {
     const list = new Map<string, Measure | Dimension>(out[key] ?? []);
     for (const [column, value] of (mine.out[key] ?? []) as readonly (readonly [string, Measure | Dimension])[]) {
-      // A key is one column of the result, and the left side's role for it stands.
-      if (list.has(column)) continue;
       list.set(column, value);
       if (mine.inferred.has(mark(key, column))) inferred.add(mark(key, column));
     }
@@ -397,23 +415,24 @@ function union(inputs: readonly Facts[], verb: number): Facts {
         if (!lists.every((one) => one.has(column) && same(one.get(column), lists[0]!.get(column)))) drops.push(lost(key, verb, differ, column));
         else {
           list.push(Object.freeze([column, lists[0]!.get(column)!] as const));
-          if (inputs.some((input) => input.inferred.has(mark(key, column)))) inferred.add(mark(key, column));
+          if (inputs.every((input) => input.inferred.has(mark(key, column)))) inferred.add(mark(key, column));
         }
       }
       (out as Record<string, unknown>)[key] = Object.freeze(list);
       continue;
     }
     if (inputs.every((input) => input.roles[key] === undefined)) continue;
-    // Two inputs can each hold a row, so the keys and the time no longer identify one. A fold in one input is a fold in the whole.
-    const value = key === "knownAt" ? first.roles.knownAt && { column: first.roles.knownAt.column } : first.roles[key];
-    const agree = key !== "uniqueOrder" && rest.every((input) => same(key === "knownAt" ? input.roles.knownAt && { column: input.roles.knownAt.column } : input.roles[key], value));
+    // Two inputs can each hold a row, so nothing tells its copies apart. Whether `knownAt` is folded is the frame's to say, below.
+    const value = key === "knownAt" ? first.roles.knownAt?.column : first.roles[key];
+    const twice = IDENTIFY.includes(key);
+    const agree = !twice && rest.every((input) => same(key === "knownAt" ? input.roles.knownAt?.column : input.roles[key], value));
     if (!agree) {
       const held = inputs.find((input) => input.roles[key] !== undefined)!.roles;
-      drops.push(lost(key, verb, key === "uniqueOrder" ? "Two inputs of a union can each hold a row." : differ, key === "knownAt" ? held.knownAt!.column : key === "eventTime" || key === "tieBreakSeq" ? held[key] : undefined));
-    }
-    else {
-      (out as Record<string, unknown>)[key] = key === "knownAt" && inputs.some((input) => input.roles.knownAt?.collapsed) ? Object.freeze({ ...(value as object), collapsed: true }) : first.roles[key];
-      if (inputs.some((input) => input.inferred.has(key))) inferred.add(key);
+      drops.push(lost(key, verb, twice ? "Two inputs of a union can each hold a row." : differ, key === "knownAt" ? held.knownAt!.column : key === "eventTime" || key === "tieBreakSeq" ? held[key] : undefined));
+    } else {
+      (out as Record<string, unknown>)[key] = first.roles[key];
+      // It rests on inference alone where it does in every input.
+      if (inputs.every((input) => input.inferred.has(key))) inferred.add(key);
     }
   }
   // What is about the event time goes with it.
@@ -422,7 +441,8 @@ function union(inputs: readonly Facts[], verb: number): Facts {
     drops.push(lost(key, verb, "It is about the event time, and the result has none.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
     delete out[key];
   }
-  return after(first, verb, out, inferred, drops, inputs.every((input) => input.bounded));
+  // A fold in one input is a fold in the whole.
+  return after(first, verb, out, inferred, drops, inputs.every((input) => input.bounded), inputs.some((input) => input.folded));
 }
 
 /**
@@ -433,13 +453,16 @@ function union(inputs: readonly Facts[], verb: number): Facts {
 export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: string) => boolean = () => false): Facts {
   const from = inputs[0]!;
   const verb = from.verb + 1;
-  // Nothing in, nothing out: only a declaration and a bucket make a role where there was none.
-  if (inputs.every((input) => input.roles === NO_ROLES) && node.kind !== "annotate" && !(node.kind === "aggregate" && node.bucket)) return { ...from, verb };
-  const without = (key: "appendOnly", reason: string): Facts => {
-    if (!from.roles[key]) return { ...from, verb };
+  // Nothing in, nothing out: only a declaration and a bucket make a role where there was none. A frame with no role is
+  // folded all the same by a pick of the latest row, for the `knownAt` it may be given later.
+  if (inputs.every((input) => input.roles === NO_ROLES) && node.kind !== "annotate" && !(node.kind === "aggregate" && node.bucket)) {
+    return { ...from, folded: node.kind === "latestBy" || (node.kind === "union" ? inputs.some((input) => input.folded) : from.folded), verb };
+  }
+  /** Without `appendOnly`, where a verb can change or remove a row that is there; folded too, where it folds. */
+  const without = (reason: string, folded = from.folded): Facts => {
     const out: Out = { ...from.roles };
-    delete out[key];
-    return after(from, verb, out, from.inferred, [lost(key, verb, reason)]);
+    delete out.appendOnly;
+    return after(from, verb, out, from.inferred, from.roles.appendOnly ? [lost("appendOnly", verb, reason)] : [], from.bounded, folded);
   };
   switch (node.kind) {
     case "filter": {
@@ -461,12 +484,19 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
     case "aggregate":
       return aggregate(node, from, verb);
     case "limit":
-      return without("appendOnly", "A limit lets a row go as rows arrive.");
-    case "latestBy": {
+      return without("A limit lets a row go as rows arrive.");
+    case "latestBy":
       // The latest row of each key, and so of every revision of it, unless a filter beneath held them to an instant (§8.1).
-      const picked = without("appendOnly", "The latest row of a key is replaced as rows arrive.");
-      const known = picked.roles.knownAt;
-      return !known || picked.bounded || known.collapsed ? picked : { ...picked, roles: Object.freeze({ ...picked.roles, knownAt: Object.freeze({ ...known, collapsed: true as const }) }) };
+      return without("The latest row of a key is replaced as rows arrive.", from.folded || !(from.roles.knownAt && from.bounded));
+    case "distinct": {
+      // A row of the result stands for every row equal to it, so a column that added up no longer does. A level and a ratio are what they were.
+      const measures = from.roles.measures ?? [];
+      const sums = measures.filter(([, measure]) => measure.kind === "additive");
+      if (!sums.length) return { ...from, verb };
+      const inferred = new Set(from.inferred);
+      for (const [column] of sums) inferred.delete(mark("measures", column));
+      const drops = sums.map(([column]) => lost("measures", verb, "A row of the result stands for every row equal to it, so the column no longer adds up.", column));
+      return after(from, verb, { ...from.roles, measures: Object.freeze(measures.filter(([, measure]) => measure.kind !== "additive")) }, inferred, drops);
     }
     case "join":
     case "asofJoin":
@@ -476,7 +506,7 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
     case "annotate":
       return declare(from, node.roles, verb);
     default:
-      // `distinct`, `sort` and `expect` keep the rows they are given, and say nothing of a column.
+      // `sort` and `expect` keep the rows they are given, and say nothing of a column.
       return { ...from, verb };
   }
 }
