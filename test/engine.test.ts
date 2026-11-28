@@ -1214,6 +1214,42 @@ test("S13 [fixture]: the mean and the wavg of a decimal stay decimal: the exact 
   assert.deepEqual(typesOf(frame), { g: "UInt8", mean: "Nullable(Decimal(38, 4))", wavg: "Nullable(Decimal(38, 4))", by: "Nullable(Decimal(38, 4))", wide: "Nullable(Decimal(38, 10))", where: "Nullable(Decimal(38, 4))", distinct: "Nullable(Decimal(38, 4))", float: "Nullable(Float64)" });
 });
 
+test("S13 [fixture]: a NULL operand is NULL whatever is stored under it: beside the largest values, decimal arithmetic, a quotient, a mean and a wavg do not fail the query for a row whose answer is NULL, whatever the session says", () => {
+  const MOST9 = "toDecimal32('9999999.99', 2)";
+  const MOST38 = "toDecimal128('9999999999999999999999999999.9999999999', 10)";
+  const MOST76 = "toDecimal256('999999999999999999999999999999999999999999999999999999999999999999999999.9999', 4)";
+  const U128 = "toUInt128('340282366920938463463374607431768211455')";
+  const U256 = "toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935')";
+  db.exec("CREATE TABLE market.under32 (k UInt8, n9 Nullable(Decimal(9, 2)), n38 Nullable(Decimal(38, 10)), n76 Nullable(Decimal(76, 4)), d38 Decimal(38, 10), d18 Decimal(18, 4), u UInt128, u256 UInt256, nu256 Nullable(UInt256)) ENGINE = Memory");
+  // Row 1 holds a NULL in each Nullable column, made over a column: the largest value of the type stays stored under it, as it
+  // does under the NULL that nullIf or if made of a value. Beside it, the columns that cannot be NULL hold the largest values.
+  const held = (most: string, plain: string): string => `if(number = 1, ${most}, ${plain})`;
+  db.exec(`INSERT INTO market.under32 SELECT number AS k,
+    if(number = 1, NULL, ${held(MOST9, "toDecimal32('1.5', 2)")}), if(number = 1, NULL, ${held(MOST38, "toDecimal128('1.5', 10)")}), if(number = 1, NULL, ${held(MOST76, "toDecimal256('1.5', 4)")}),
+    ${held(MOST38, "toDecimal128('2', 10)")}, ${held("toDecimal64('0.0001', 4)", "toDecimal64('2', 4)")}, ${held(U128, "toUInt128(3)")}, ${held(U256, "toUInt256(3)")}, if(number = 1, NULL, ${held(U256, "toUInt256(3)")})
+    FROM numbers(2)`);
+  // The controls. The table holds what was put under its NULLs, and the server computes over it: the difference of the NULL and
+  // the largest UInt128, brought back to 128 bits as the first lowering wrote it, fails the query for a row that is NULL.
+  assert.deepEqual(db.query("SELECT isNull(n9) AS none, toString(assumeNotNull(n9)) AS under9, toString(assumeNotNull(n38)) AS under38, toString(assumeNotNull(nu256)) AS under256 FROM market.under32 WHERE k = 1"), [{ none: "1", under9: "9999999.99", under38: "9999999999999999999999999999.9999999999", under256: "115792089237316195423570985008687907853269984665640564039457584007913129639935" }]);
+  assert.throws(() => db.query("SELECT toDecimal128(toDecimal256(n9, 2) - toDecimal256(u, 0), 2) AS v FROM market.under32 WHERE k = 1"), /Code: 407\b/);
+  const under = tableRef("market", "under32", { k: t.UInt8, n9: t.Nullable(t.Decimal(9, 2)), n38: t.Nullable(t.Decimal(38, 10)), n76: t.Nullable(t.Decimal(76, 4)), d38: t.Decimal(38, 10), d18: t.Decimal(18, 4), u: t.UInt128, u256: t.UInt256, nu256: t.Nullable(t.UInt256) });
+  // Each way a lowering is written where an operand can be NULL: brought back from 256 bits (a difference, a sum, a product), with
+  // an operand of more than 128 bits, a quotient in 256 bits brought back to 128, one by divideDecimal over a UInt256 and under
+  // one, a NULL divisor, and a comparison.
+  const rows = under.select((r) => ({
+    k: r.k, difference: r.n9.sub(r.u), sum: r.d38.add(r.n38), product: r.n38.mul(r.d38), wide: r.n76.add(r.u256), other: r.u256.sub(r.n9),
+    quotient: r.n38.div(r.d18), over: r.n9.div(r.u256), by: r.d38.div(r.n76), whole: r.u256.div(r.n9), both: r.n76.div(r.nu256), less: r.n38.lt(r.u256), same: r.n9.eq(r.nu256),
+  })).sortBy("k");
+  const reduced = under.groupBy("k").agg((r) => ({ mean: r.n38.mean(), wavg: r.n38.wavg(r.u), wide: r.n9.wavg(r.nu256), by: r.d38.wavg(r.n76) })).sortBy("k");
+  for (const settings of NUMERIC) {
+    assert.deepEqual(db.run(rows, settings), [
+      { k: "0", difference: "-1.5", sum: "3.5", product: "3", wide: "4.5", other: "1.5", quotient: "0.75", over: "0.5", by: "1.3333333333", whole: "2", both: "0.5", less: "1", same: "0" },
+      { k: "1", difference: null, sum: null, product: null, wide: null, other: null, quotient: null, over: null, by: null, whole: null, both: null, less: null, same: null },
+    ], JSON.stringify(settings));
+    assert.deepEqual(db.run(reduced, settings), [{ k: "0", mean: "1.5", wavg: "1.5", wide: "1.5", by: "2" }, { k: "1", mean: null, wavg: null, wide: null, by: null }], JSON.stringify(settings));
+  }
+});
+
 test("S14 [fixture]: floordiv rounds toward minus infinity and mod has the divisor's sign; both are NULL on a zero divisor and for the least value of a signed type by -1, whatever the session says", () => {
   db.exec("CREATE TABLE market.whole32 (k UInt8, a Int32, b Int32, u UInt8, v UInt8, x Float64, y Float64, f Float32, i Int8, j Int8, n Nullable(Int64), m Int64, w Int256, z Int256) ENGINE = Memory");
   db.exec(`INSERT INTO market.whole32 VALUES
