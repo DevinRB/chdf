@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { canonicalize, loadPlan, planHash } from "../src/index.ts";
-import { coverage } from "../dogfood/coverage.ts";
+import { coverage, line, waiting, type Member } from "../dogfood/coverage.ts";
 import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { model } from "../dogfood/model.ts";
@@ -94,7 +94,9 @@ test("the built surface: everything the contracts specify exists at run time", (
   const found = coverage();
   assert.deepEqual(found.missing, [], "the contracts name these and nothing is there; add them, or a stub that refuses with E-CAPABILITY");
   // One line per member. A pull request that builds something shows it here.
-  pinned("surface.txt", `${found.members.map((m) => `${m.status.padEnd(9)} ${m.name}`).join("\n")}\n`);
+  // A member that is not built says which package builds it, by its issue: nothing the contracts specify is nobody's.
+  pinned("surface.txt", `${found.members.map(line).join("\n")}\n`);
+  for (const member of found.members) assert.equal(member.waits === undefined, member.status === "built", member.name);
 });
 
 test("the report renders from the answers", () => {
@@ -102,6 +104,36 @@ test("the report renders from the answers", () => {
   assert.match(text, /\| milestone \| done \| doing \| ready \| blocked \| dropped \| total \|\n[^\n]*\n\| M0 \| 3 \| 2 \| 4 \| 0 \| 1 \| 10 \|/);
   assert.match(text, /questions answer/);
   assert.match(text, /### Rows of LAWS\.md checked at their recorded evidence[^\n]*\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|/);
+});
+
+test("the table of what waits for what is held both ways: a member that is not built has a row, and a row has a member that is not built", () => {
+  const members: Member[] = [
+    { group: "Frame verbs", name: "Frame.filter", status: "built" },
+    { group: "Frame verbs", name: "Frame.roles", status: "specified" },
+    { group: "Results", name: "Table.rows", status: "specified" },
+    { group: "Results", name: "Table.col", status: "specified" },
+  ];
+  const held = waiting(members, [[29, "A7", ["Frame.roles"]], [42, "W2", ["Table.*"]]]);
+  assert.deepEqual(held.map((m) => m.waits), [undefined, { issue: 29, package: "A7" }, { issue: 42, package: "W2" }, { issue: 42, package: "W2" }]);
+  // Whoever specifies a member says who builds it.
+  assert.throws(() => waiting(members, [[42, "W2", ["Table.*"]]]), /Frame\.roles is not built, and nothing says which package builds it/);
+  // The pull request that builds a member takes its row out.
+  assert.throws(() => waiting(members, [[29, "A7", ["Frame.roles", "Frame.filter"]], [42, "W2", ["Table.*"]]]), /Frame\.filter is built, and is still listed as waiting for #29/);
+  assert.throws(() => waiting([...members, { group: "Results", name: "Table.meta", status: "built" }], [[29, "A7", ["Frame.roles"]], [42, "W2", ["Table.*"]]]), /Table\.meta is built, and is still listed as waiting for #42: name the members of Table that wait one by one/);
+  // A row names a member of the contracts, once.
+  assert.throws(() => waiting(members, [[29, "A7", ["Frame.roles", "Frame.role"]], [42, "W2", ["Table.*"]]]), /Frame\.role is listed as waiting for #29, and the contracts name no such member/);
+  assert.throws(() => waiting(members, [[29, "A7", ["Frame.roles"]], [42, "W2", ["Table.*"]], [44, "W4", ["Table.rows"]]]), /Table\.rows is listed as waiting for #42 and for #44/);
+});
+
+test("export: a member that is not built carries the package that builds it and the state of that package's issue", () => {
+  const rows = Object.fromEntries((fixture.members as { name: string; built: boolean; package: string; issue: number | null; issue_state: string | null }[]).map((m) => [m.name, m]));
+  assert.deepEqual(rows["Frame.filter"], { name: "Frame.filter", area: "Frame verbs", built: true, package: "", issue: null, issue_state: null });
+  assert.deepEqual([rows["Frame.roles"]!.package, rows["Frame.roles"]!.issue, rows["Frame.roles"]!.issue_state], ["A6", 8, "open"]);
+  assert.equal(rows["Table.detach"]!.issue_state, "closed", "#2 is closed: the member was left behind");
+  assert.equal(rows["toLocal"]!.issue_state, "unknown", "#99 is not among the issues the export read");
+  // The report says so, in a table that is a question like the others, with the issue as a reference the host links.
+  const text = render(answers, coverage(), "Fixture.");
+  assert.match(text, /### Members not built, by the package that builds them\n\n\| package \| issue \| issue_state \| members \|\n[^\n]*\n\| B3 \| #2 \| closed \| 1 \|\n\| A6 \| #8 \| open \| 2 \|\n\| E4 \| #19 \| open \| 1 \|\n\| M5 \| #99 \| unknown \| 1 \|/);
 });
 
 test("export: status comes from state, the doing label and open needs", () => {

@@ -14,14 +14,14 @@ queries.ts ──chdf, over db.chdf.*──▶ sql() + params                   
 
 | File | Is |
 | :-- | :-- |
-| `tables.ts` | The one declaration that creates the four tables: the DDL, with each column's comment, and the two lists a person declares (the kinds of work, the conclusions of a run) |
+| `tables.ts` | The one declaration that creates the five tables: the DDL, with each column's comment, and the two lists a person declares (the kinds of work, the conclusions of a run) |
 | `catalog.json`, `catalog.d.ts` | The catalog snapshot pulled from the engine those statements create, and its static types (spec §4.6). Written only by `node tools/pull.ts`; `test/dogfood.test.ts` fails when they are not what a fresh pull gives |
 | `model.ts` | `catalog(snapshot)`: the data model, with no connection (spec §4.1). The questions are typed from it, not from `tables.ts` |
 | `queries.ts` | The questions, in chdf, written against `db.chdf.issues` and its neighbours. Add yours here |
-| `export.ts` | Issues, pull requests and runs from the REST API, with who holds each claim, the pull request that closes each issue, what blocks it and what CI says, and the laws of `LAWS.md` with what the `laws` gate found, as rows. Read-only |
+| `export.ts` | Issues, pull requests and runs from the REST API, with who holds each claim, the pull request that closes each issue, what blocks it and what CI says; the laws of `LAWS.md` with what the `laws` gate found; and the members of the contracts with what `coverage.ts` found, as rows. Read-only |
 | `fixture.ts` | A fixed picture of a repository in mid-flight, for the tests |
 | `engine.ts` | ClickHouse in the test process, or a server over HTTP when `CHDF_ENGINE_URL` names one (the nightly matrix). Also what the engine tests in `test/` use |
-| `coverage.ts` | Asks the library about every member the contracts specify: built, specified, or missing |
+| `coverage.ts` | Asks the library about every member the contracts specify: built, specified, or missing. A member that is not built names the issue of the package that builds it (`WAITS`), and the probe fails on one that names none |
 | `uses.ts` | One real call of every built verb, operator and reduction, typed by the contracts. What `coverage.ts` means by built: the call returns a frame whose plan loads back from its bytes as itself |
 | `report.ts` | Runs the questions and renders the status issue |
 | `golden/` | What each question sent and what came back on the fixture, and the built surface. Rewritten only by `npm run golden` |
@@ -39,6 +39,8 @@ A question is on one of four rungs. Nobody promotes a question: it climbs when t
 
 A question that compiles and that the engine refuses is a bug in the compiler, and the tests fail on it.
 
+**Nothing specified is nobody's.** Beside each member that is not built, `golden/surface.txt` has the package that builds it and that package's issue: `specified Frame.roles   A7 #29`. The table is `WAITS` in `coverage.ts` (decision 0046). The pull request that builds a member takes its row out, and one that adds a member to the contracts says who builds it: the probe fails otherwise. The status issue shows the same as a question over the `members` table, with whether each issue is still open, so a member that waits for a closed issue shows as left behind.
+
 **Built is not compiled.** `golden/surface.txt` says which members are built, and built means the builder: the member makes its node of the plan, and that plan is a permalink. It does not mean `sql()` can lower the node. The ladder is where that shows: a question whose verbs are all built and not all lowered is still on rung 1, and its "waits for" begins with `Compiling`.
 
 ## Changing a table
@@ -53,7 +55,7 @@ To show its answer in the status issue, add a `section(...)` line to `render` in
 
 ## Reading a pull request
 
-- `golden/surface.txt` changed: the pull request built (or broke) those members.
+- `golden/surface.txt` changed: the pull request built (or broke) those members, or moved one to another package.
 - `golden/<id>.sql` changed in its `-- plan` line: the question is a different plan, or the canonical form or the hash function changed. The first is an edit to `queries.ts`. The second is an IR version change and needs a decision record (decision 0009).
 - `golden/<id>.sql` changed in its SQL only: the compiler emits something different for the same question. The plan line and the answer below it must not have moved.
 - `golden/<id>.sql` changed in its answer: a lowering changed meaning. That needs a reason in the pull request, and usually a decision record.

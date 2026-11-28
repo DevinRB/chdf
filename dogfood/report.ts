@@ -15,7 +15,7 @@ import { ChdfError } from "../src/index.ts";
 import { readLaws, runTests, suite } from "../tools/laws.ts";
 import { coverage, type Coverage } from "./coverage.ts";
 import { Engine, type Row } from "./engine.ts";
-import { fetchRows, lawRows, type Rows } from "./export.ts";
+import { fetchRows, lawRows, memberRows, type Rows } from "./export.ts";
 import { fixture, NOW } from "./fixture.ts";
 import { questions, type Question } from "./queries.ts";
 import { DATABASE, ddl, type TableName } from "./tables.ts";
@@ -70,7 +70,7 @@ export function ask(question: Question, engine: Engine, now: string): Answer {
 const cell = (value: string | null): string => (value === null ? "" : value.replace(/\|/g, "\\|"));
 
 /** The columns that hold an issue or a pull request number. Written `#n`, the host links them. */
-const REFERENCES = new Set(["number", "pull", "closes"]);
+const REFERENCES = new Set(["number", "pull", "closes", "issue"]);
 
 export function table(rows: readonly Row[], empty = "_Nothing._"): string {
   const first = rows[0];
@@ -132,6 +132,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     "| --- | --- | --- |",
     ...built.groups.map((g) => `| ${g.group} | ${g.built} | ${g.total} |`),
     "",
+    section("owed", "Members not built, by the package that builds them", "_Every member the contracts specify is built._"),
     `**${answering} of ${answers.length}** questions answer.`,
     "",
     "| question | rung | waits for |",
@@ -180,7 +181,9 @@ if (import.meta.main) {
   // Live, the laws are LAWS.md against a test run of this checkout, as in the `laws` gate.
   // The only clock in the report: a live run is measured from when it ran, the fixture from its own instant.
   const now = live ? new Date().toISOString().replace(/\.\d+Z$/, "Z") : NOW;
-  const rows: Rows = live ? { ...(await fetchRows(repository!, token!, Math.floor(Date.parse(now) / 1000))), laws: lawRows(suite(readLaws(), runTests()).verdicts) } : fixture;
+  // Live, the members are the probe of this checkout against the issues as they are now.
+  const fetched = live ? await fetchRows(repository!, token!, Math.floor(Date.parse(now) / 1000)) : undefined;
+  const rows: Rows = fetched ? { ...fetched, laws: lawRows(suite(readLaws(), runTests()).verdicts), members: memberRows(coverage().members, fetched.issues) } : fixture;
   const engine = load(rows);
   const answers = questions.map((question) => ask(question, engine, now));
   const commit = process.env["GITHUB_SHA"]?.slice(0, 7);

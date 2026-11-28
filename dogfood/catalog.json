@@ -1,8 +1,8 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-11-26T11:57:43Z",
-  "catalogVersion": "9bf8cc246620da09590911415d46e985",
+  "pulledAt": "2026-11-28T19:35:09Z",
+  "catalogVersion": "1f1784f4d0f378cfdc55f13776453458",
   "tables": [
     {
       "database": "chdf",
@@ -223,6 +223,71 @@
       ],
       "constraints": [],
       "roles": {"inferred":{"dimensions":[["part",{}],["kind",{}],["evidence",{}],["due",{}],["checked",{}]]},"annotated":{}}
+    },
+    {
+      "database": "chdf",
+      "table": "members",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "name",
+          "position": 1,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "comment": "As the contracts name it: Frame.collect, or a function of the entry point.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "area",
+          "position": 2,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "comment": "The group the probe counts it in: Frame verbs, Expressions, Results.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "built",
+          "position": 3,
+          "typeText": "Bool",
+          "dtype": {"kind":"bool"},
+          "comment": "A real call of it does what it is for. One that refuses by name is specified, and not built.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"true"},{"value":"false"}]}}
+        },
+        {
+          "name": "package",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "comment": "For a member that is not built, what the plan calls the package that builds it: A7, W2. Empty for one that is built.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "issue",
+          "position": 5,
+          "typeText": "Nullable(UInt32)",
+          "dtype": {"kind":"nullable","inner":{"kind":"int","bits":32,"signed":false}},
+          "comment": "The issue of that package. NULL for a member that is built.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "issue_state",
+          "position": 6,
+          "typeText": "Nullable(Enum8('open' = 1, 'closed' = 2, 'unknown' = 3))",
+          "dtype": {"kind":"nullable","inner":{"kind":"enum","bits":8,"members":[["open",1],["closed",2],["unknown",3]]}},
+          "comment": "Whether that issue is open. A member that waits for a closed issue was left behind; unknown is an issue the export did not read.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"open"},{"value":"closed"},{"value":"unknown"}]}}
+        }
+      ],
+      "constraints": [],
+      "roles": {"inferred":{"dimensions":[["area",{}],["built",{}],["package",{}],["issue_state",{}]]},"annotated":{}}
     },
     {
       "database": "chdf",
