@@ -12,7 +12,7 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, FixedDuration, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
+import type { Advisory, FixedDuration, FrameRoles, Ledger, Roles, TableRoles } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
@@ -20,6 +20,7 @@ import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES,
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
+import { NO_PROOF, ledgerOf, prove, type Proof } from "./evidence.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
@@ -133,6 +134,8 @@ export function declareRoles(cols: readonly Col[], names: ReadonlySet<string>, t
 }
 /** What a frame knows of its roles, for pass 1 and for a catalog, which make frames of plans. */
 export let factsOf: (frame: Fr) => Facts;
+/** What a frame proves, and what it relied on: its uniqueness evidence, its laws, its ledger, and a refusal to raise where it compiles. */
+export let proofOf: (frame: Fr) => Proof;
 /** The frame `node` makes over `source`, with the columns given: for pass 1, which types the keys and the measures of an aggregation itself. */
 export let after: (source: Fr, node: PlanNode, cols: readonly Col[]) => Fr;
 
@@ -144,14 +147,16 @@ export class Fr {
   readonly #bindings: ReadonlyMap<string, unknown>;
   readonly #cache: Cache | undefined;
   readonly #facts: Facts;
+  readonly #proof: Proof;
 
   static {
     factsOf = (frame) => frame.#facts;
+    proofOf = (frame) => frame.#proof;
     after = (source, node, cols) => source.#make(node, cols);
   }
 
   /** Without `facts` the frame is a scan, and its roles are the ones a catalog declared for its columns, or none. */
-  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts) {
+  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts, proof?: Proof) {
     this.node = node;
     this.cols = cols;
     this.c = c ?? namespace(cols);
@@ -159,6 +164,7 @@ export class Fr {
     this.#bindings = bindings;
     this.#cache = cache;
     this.#facts = facts ?? DECLARED.get(cols) ?? NONE;
+    this.#proof = proof ?? NO_PROOF;
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
   }
@@ -169,7 +175,7 @@ export class Fr {
    * union reads beside this one: their tables and their bindings come along. Its roles are what the node makes
    * of the roles it reads (spec §8.1), unless `facts` says the node stands where this frame's did.
    */
-  #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = [], facts?: Facts): Fr {
+  #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = [], facts?: Facts, proofs?: readonly Proof[]): Fr {
     let sources = this.#sources;
     let bindings = this.#bindings;
     // The cache travels as bindings do. Of two frames that meet, this one's, and else the first of the others that has one.
@@ -185,7 +191,9 @@ export class Fr {
     const same = cols === this.cols;
     if (!cols.length) fail("E-TYPE", "A frame needs at least one column.");
     facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c);
-    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts);
+    // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
+    const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb);
+    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts, proof);
   }
 
   #has(name: unknown): Col {
@@ -501,7 +509,8 @@ export class Fr {
     const stated = Object.freeze({ law, atLeast: options?.check ? "checked" : options?.assume ? "assumed" : "proved" });
     const before = this.node.kind === "expect" ? this.node : undefined;
     const laws = new Map([...(before?.laws ?? []), stated].map((one) => [canonicalText(one), one]));
-    return this.#make({ kind: "expect", source: before?.source ?? this.node, laws: Object.freeze([...laws.keys()].sort().map((text) => laws.get(text)!)) } as PlanNode, this.cols, [], before && this.#facts);
+    // A law stated on an `expect` joins it, and every law of the node is held to the frame the first was stated on.
+    return this.#make({ kind: "expect", source: before?.source ?? this.node, laws: Object.freeze([...laws.keys()].sort().map((text) => laws.get(text)!)) } as PlanNode, this.cols, [], before && this.#facts, before && [this.#proof.before ?? NO_PROOF]);
   }
 
   /**
@@ -526,7 +535,7 @@ export class Fr {
   bind(values: Record<string, unknown>): Fr {
     const next = new Map(this.#bindings);
     for (const [name, value] of entries(values, "bind")) next.set(name, value);
-    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts);
+    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts, this.#proof);
   }
 
   /**
@@ -536,13 +545,20 @@ export class Fr {
   cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
     const quantize = options?.quantize;
     const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(quantize === undefined ? {} : { quantize: fixedDuration(quantize) }) });
-    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts);
+    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts, this.#proof);
   }
 
   // ---- inspection, no network ------------------------------------------------
   /** Pure: the same plan, schema and bindings always give the same bytes (L10, L15). */
   sql(): Compiled {
+    // Pass 1 gives the plan to the verbs again, and refuses what they refuse: an order that is not total, a law that is not proved.
     return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache));
+  }
+
+  /** Every law of the plan with its verdict, and everything it relied on without proof (spec §8.3). It refuses what compiling refuses. */
+  ledger(): Ledger {
+    if (this.#proof.refused) throw this.#proof.refused;
+    return ledgerOf(this.#proof);
   }
 
   toIR(): Plan {
@@ -613,7 +629,7 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
   });
 }
 // What the contracts specify and this build does not have yet: the causal check, the ledger (§8) and `info` (§4.4).
-for (const name of ["checkCausal", "ledger", "info"]) {
+for (const name of ["checkCausal", "info"]) {
   Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
 }
 // What each verb takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`, `sortBy`
@@ -623,7 +639,7 @@ strict(Fr.prototype, {
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0,
 });
 strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);

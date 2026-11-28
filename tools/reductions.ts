@@ -111,7 +111,9 @@ export function derive(db: Engine = new Engine()): Derived {
       }
     } catch (error) {
       if (!(error instanceof ChdfError)) throw error;
-      if (error.code === "E-CAPABILITY") {
+      // The rows repeat on purpose, so no order of them is total, and an order-dependent kernel is E-ORDER here (S1). That is
+      // not the cell's answer: the cell waits for the lowering of the kernel, and for a table with a column that orders it.
+      if (error.code === "E-CAPABILITY" || (error.code === "E-ORDER" && /^(first|last|ewm)$/.test(cell.kernel))) {
         unknown.push({ ...cell, waits: waitsFor(cell) });
         continue;
       }

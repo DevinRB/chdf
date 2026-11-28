@@ -25,8 +25,9 @@ import { canonical } from "./value.ts";
 /**
  * The limits of `LoadOptions` where the caller names none. The spec says that there are
  * limits (L13) and gives no numbers, so these are this build's. A node is a plan node, an
- * expression node, or a name in a `drop` or `rename` list; depth is the number of nodes on
- * the longest path from the root.
+ * expression node, a law, or a name in a list of names (what a `drop`, a `rename`, a join or a
+ * law names, and the roles a plan declares); depth is the number of nodes on the longest path
+ * from the root.
  */
 export const MAX_NODES = 10_000;
 export const MAX_DEPTH = 256;

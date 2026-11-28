@@ -441,6 +441,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Frame.toIR": [() => probe],
     "Frame.advise": [() => probe],
     "Frame.roles": [() => probe],
+    "Frame.ledger": [() => probe],
     "TableHandle.open": [() => model.table("probe", "listed")],
     "Catalog.table": [() => model, "probe", "listed"],
     "Catalog.frame": [() => model, model.db.probe.listed.limit(1).toIR()],
@@ -1462,33 +1463,37 @@ test("issue #51: a key written __proto__ in an object literal is refused by name
 // ---- what is built and has no lowering yet -----------------------------------------------
 
 test("sql() on a plan with a node that has no lowering refuses by name, and never returns SQL: for every such plan here", () => {
+  // What depends on the order of rows is held to the frame's order first (S1): here the order is total, so what refuses is the lowering.
+  const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
   const waiting: Record<string, AnyFrame> = {
     "Compiling join()": probe.join(other, { on: "n" }),
     "Compiling asofJoin()": probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique" }),
     "Compiling union()": probe.union(probe),
     "Compiling latestBy()": probe.latestBy({ key: "s", orderBy: "ts" }),
-    "Compiling expect()": probe.expect(law.notNull("n")),
+    "Compiling expect(law.unique(...), { check: true })": probe.expect(law.unique("n"), { check: true }),
     "Compiling resample()": probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })),
     "Compiling ago() and last()": probe.filter((r) => r.ts.ge(ago("1h"))),
     "Compiling when() and fillNull()": probe.select((r) => ({ v: r.q.fillNull(0) })),
     "Compiling as()": probe.select((r) => ({ v: r.s.as(t.UUID) })),
     "Compiling at()": probe.select((r) => ({ v: r.m.at("k") })),
-    "Compiling shift()": probe.select((r) => ({ v: r.n.diff() })),
-    "Compiling cum()": probe.select((r) => ({ v: r.n.sum().cum() })),
+    "Compiling shift()": ordered.select((r) => ({ v: r.n.diff() })),
+    "Compiling cum()": ordered.select((r) => ({ v: r.n.sum().cum() })),
     "Compiling over()": probe.select((r) => ({ v: r.n.sum().over() })),
     "Compiling isNaN()": probe.filter((r) => r.x.isNaN()),
     "Compiling nanToNull()": probe.nanToNull(),
     // The whole quotient of a decimal waits for the owner (decisions/0045 point 7): of an integer and of a float it is lowered.
     "Compiling floordiv() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).floordiv(r.n) })),
     "Compiling mod() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).mod(2) })),
-    "Compiling first()": probe.agg((r) => ({ v: r.s.first() })),
-    "Compiling ewm()": probe.agg((r) => ({ v: r.x.ewm({ halflife: "1h" }) })),
+    "Compiling first()": ordered.agg((r) => ({ v: r.s.first() })),
+    "Compiling ewm()": ordered.agg((r) => ({ v: r.x.ewm({ halflife: "1h" }) })),
     "Compiling nunique({ approx })": probe.agg((r) => ({ v: r.s.nunique({ approx: true }) })),
     "Compiling quantile({ approx })": probe.agg((r) => ({ v: r.x.median({ approx: true }) })),
     "Compiling a cast to Float32 from Float64": probe.select((r) => ({ v: r.x.cast(t.Float32) })),
     "Compiling a cast to UInt64 from String": probe.select((r) => ({ v: r.s.cast(t.UInt64) })),
     "Compiling a cast to UInt16 from UInt32": probe.select((r) => ({ v: r.n.cast(t.UInt16) })),
   };
+  // A law that is proved, or assumed, writes no SQL (spec §8.3).
+  assert.equal(sqlOf(probe.expect(law.notNull("n")).expect(law.unique("s"), { assume: true })), sqlOf(probe));
   for (const [refusal, frame] of Object.entries(waiting)) {
     assert.equal(sqlOf(frame), `E-CAPABILITY: ${refusal}`);
     // Deep in a chain it is the same, and the verbs that do compile do not hide it.

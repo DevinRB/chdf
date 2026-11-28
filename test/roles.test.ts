@@ -116,7 +116,9 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
     } catch (error) {
       // Not every plan a chain writes is one pass 1 takes: a node with no lowering yet is refused by name, and a
       // plan's parameters are held to S25 and S26 over the whole plan, which no single verb can do.
-      if (!(error instanceof ChdfError && (error.code === "E-CAPABILITY" || error.code === "E-PARAM" || / \(S25\)\. /.test(error.message)))) throw error;
+      // So is a law the plan states and nothing proves (E-LAW), and an order that is not total (E-ORDER), which pass 1 raises
+      // as the chain's ledger() does.
+      if (!(error instanceof ChdfError && (error.code === "E-CAPABILITY" || error.code === "E-PARAM" || error.code === "E-LAW" || error.code === "E-ORDER" || / \(S25\)\. /.test(error.message)))) throw error;
       const named = /^E-CAPABILITY: Compiling (.+) is specified but not implemented yet\./.exec(error.message)?.[1];
       if (named !== undefined) waiting.add(named);
     }
@@ -132,7 +134,11 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
   assert.deepEqual(Object.keys(reached).filter((row) => !rows.includes(row)), [], "a step of the generator names a row verbs.json does not have");
   // A plan as data has roles where pass 1 takes it. These are the nodes it does not take yet: the day one is lowered its
   // name leaves this list, and from then on every plan with it is held to the roles of the chain that wrote it.
-  assert.deepEqual([...waiting].sort(), ["ago() and last()", "asofJoin()", "ewm()", "expect()", "first()", "join()", "last()", "latestBy()", "nanToNull()", "union()"]);
+  // An order-dependent reduction is there only where its order is total, which few cases draw, so it is held to the list and not to
+  // being in it.
+  const NOT_LOWERED = ["ago() and last()", "asofJoin()", "ewm()", "first()", "join()", "last()", "latestBy()", "nanToNull()", "union()"];
+  assert.deepEqual([...waiting].filter((name) => !NOT_LOWERED.includes(name)), [], "pass 1 refuses by name a node this list does not know");
+  for (const name of ["ago() and last()", "asofJoin()", "join()", "latestBy()", "nanToNull()", "union()"]) assert.ok(waiting.has(name), `${name} is lowered now: take it out of the lists, and hold its plans to their roles`);
   // And every outcome: each role lost somewhere and kept somewhere, each refusal, a fold and a pick a filter held, standing through a union and a sum.
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
   const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];

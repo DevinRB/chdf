@@ -72,7 +72,7 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   BoolKernels: { grain: "row", kinds: /^bool$/ },
   AggOps: { grain: "agg", kinds: /./ },
 };
-const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", lit: "lit", param: "param", "ParamBuilder.optional": "param.optional" };
+const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", lit: "lit", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
 
 /**
  * Built, and not something a generated plan can reach. Closed both ways: a name here that the generator
@@ -94,6 +94,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "TableHandle.open": "returns the frame it is: there is nothing to read",
   "Frame.advise": "reads a plan and adds nothing to it: test/catalog.test.ts holds it to S25",
   "Frame.roles": "reads a plan and adds nothing to it: test/roles.test.ts holds it to §8.1",
+  "Frame.ledger": "a report of what a plan proves and relies on, not a part of it: test/evidence.test.ts holds it",
   "Frame.withRoles": "says what the columns mean and writes no SQL: test/roles.test.ts holds every generated plan with one in it to the SQL of the plan without",
   rolesOf: "the roles of a plan that exists already: test/roles.test.ts holds it to the roles of the chain that wrote the plan",
   "Catalog.annotate": "a catalog with more roles declared, not a part of a plan",
@@ -117,9 +118,9 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  */
 const NOT_COMPILED: readonly string[] = [
   // Verbs: joins (A11), time buckets and row picks (M2), roles and laws (A7).
-  "Frame.join", "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull", "Frame.expect",
-  // Constructors whose nodes wait with them.
-  "ago", "when", "law.unique", "law.notNull", "law.causal",
+  "Frame.join", "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull",
+  // Constructors whose nodes wait with them; and the causal law, which checkCausal proves (M2).
+  "ago", "when", "law.causal",
   // Operators: the rest of pass 1 (A6).
   "CoreOps.fillNull", "CoreOps.cast", "CoreOps.as", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
   // What needs a total order within the group (A7) or a window (M2): the scopes of decision 0041 that wait.
@@ -958,7 +959,8 @@ function measure(plan: Plan): { nodes: number; depth: number } {
     if (counts) nodes++;
     depth = Math.max(depth, here);
     for (const [key, child] of Object.entries(node)) {
-      if ((node["kind"] === "drop" && key === "names") || (node["kind"] === "rename" && key === "pairs")) nodes += (child as unknown[]).length;
+      // A name in a list counts as a node, as the loader counts it: of what a drop or a rename names, and of the columns of a law.
+      if ((node["kind"] === "drop" && key === "names") || (node["kind"] === "rename" && key === "pairs") || (node["kind"] === "unique" && key === "keys") || (node["kind"] === "notNull" && key === "columns")) nodes += (child as unknown[]).length;
       else if (key !== "options") visit(child, here);
     }
   };

@@ -7,7 +7,7 @@
 // it in a child process. What it draws is decided by the seed alone.
 
 import { ChdfError } from "../src/errors.ts";
-import { Ex, count, literal, param } from "../src/expr.ts";
+import { Ex, count, law, literal, param } from "../src/expr.ts";
 import { tableRef, type Fr } from "../src/frame.ts";
 import { t, type RType, type TypeSpecImpl } from "../src/types.ts";
 import { stagesOf } from "./sourcemap.ts";
@@ -64,6 +64,8 @@ export type Step =
   | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
   /** `pipe((f) => f.untyped().typed())`: three verbs that change nothing. */
   | { readonly verb: "pipe" }
+  /** A law about the frame: proved, where the algebra or the types prove it, or else assumed (spec §8.3). It writes no SQL. */
+  | { readonly verb: "expect"; readonly law: "unique" | "notNull"; readonly columns: readonly string[]; readonly assume: boolean }
   /**
    * Follows the step whose parameters it binds. `undefined` omits an optional one (S26). The optional ones named in
    * `late` are not bound where the plan is compiled: whoever runs it sends each, set to its value or omitted, behind
@@ -251,6 +253,9 @@ export function applyStep(frame: Fr, step: Step): Fr {
     case "pipe":
       reached.add("Frame.untyped").add("Frame.typed");
       return frame.pipe((f) => f.untyped().typed());
+    case "expect":
+      reached.add(`law.${step.law}`);
+      return frame.expect(step.law === "unique" ? law.unique(...(step.columns as [string])) : law.notNull(...(step.columns as [string])), step.assume ? { assume: true } : undefined);
     case "bind": return frame.bind(Object.fromEntries(Object.entries(step.values).filter(([name]) => !step.late?.includes(name))));
   }
 }
@@ -640,7 +645,11 @@ class Drawing {
       steps = [{ verb: "agg", keys, dropNull: keys !== null && this.chance(0.3), measures: this.named(() => this.measure(1), false) }];
     } else if (roll < 0.95) steps = [{ verb: "valueCounts", column: this.pick(names), order: this.pick(["count", "value"] as const), dropNull: this.chance(0.3) }];
     else if (roll < 0.98) steps = [{ verb: "distinctValues", column: this.pick(names), dropNull: this.chance(0.3) }];
-    else steps = [{ verb: "pipe" }];
+    else if (roll < 0.99) {
+      // Of every column, or one, or two. Where nothing proves it and it is not assumed it is E-LAW, and drawn again.
+      const columns = this.chance(0.3) ? names : [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 2) }, () => this.pick(names)))];
+      steps = [{ verb: "expect", law: this.chance(0.5) ? "unique" : "notNull", columns, assume: this.chance(0.3) }];
+    } else steps = [{ verb: "pipe" }];
     return Object.keys(this.bound).length ? [...steps, { verb: "bind", values: this.bound, ...(this.late.length ? { late: this.late } : {}) }] : steps;
   }
 }
