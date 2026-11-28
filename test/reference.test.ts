@@ -415,6 +415,7 @@ const measured = (method: string, column: string): Case["steps"] => [{ verb: "ag
 const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINATE, Omit<Case, "table">>> = {
   "limit-arbitrary": { columns: [["a", "Int32"]], rows: [[1], [2]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
   "float-sum-order": { columns: [["a", "Float64"]], rows: [[0.1], [0.2], [0.3]], steps: measured("sum", "a") },
+  "float-statistic-range": { columns: [["a", "Float64"]], rows: [[1e308], [-1e308]], steps: measured("var", "a") },
 };
 
 test("what the spec leaves open is named, case by case, and nothing else is: every entry of the lists has a smallest case, and each plain neighbour of one is decided", () => {
@@ -430,6 +431,7 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
     { table: "open", columns: [["a", "Float64"]], rows: [[0.5], [0.25], [3]], steps: measured("sum", "a") },
     { table: "open", columns: [["a", "Int64"]], rows: [[9223372036854775807n], [-1n]], steps: measured("mean", "a") },
     { table: "open", columns: [["a", "Int32"]], rows: [[1], [1]], steps: [{ verb: "limit", n: 1, offset: 0 }] },
+    { table: "open", columns: [["a", "Float64"]], rows: [[1e150], [-1e150]], steps: measured("var", "a") },
   ];
   for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
 });
@@ -697,7 +699,12 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
       for (const c of [sample(seed, { tails: false, reductions: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed)]) {
         if (!c) continue;
         // A case the mutation does not touch cannot show it, and is not sent.
-        if (!hit && mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
+        if (!hit && mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") {
+          // A disagreement the compiler as it is shares is not the mutant: it is a defect, or a case the reference decides wrongly.
+          const itself = lab.check(c);
+          assert.notEqual(itself.kind, "disagree", `the compiler as it is disagrees at case ${seed}, which the search for ${mutant.id} met: ${itself.kind === "disagree" ? itself.what : ""}\n${show(c)}`);
+          hit = { seed, c };
+        }
       }
     }
     if (silent) {

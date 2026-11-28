@@ -78,6 +78,7 @@
    - What they give exactly is 0 where a side does not vary, where every deviation is 0. Those are compared exactly, and so are NULL, NaN and the infinities.
    - Every other statistic is compared within `STATISTIC_TOLERANCE` of the size of its deviations: its own value for `var` and `std`, √(var x · var y) for `cov`, 1 for `corr`. A covariance that cancels to nearly 0 is held to that size and not to its own.
    - The bound is set a margin above the largest difference measured over the long run (Evidence). `compare` in `test/differential.ts` documents it.
+   - Where a deviation, a sum of n values or a product of two deviations can pass the largest double, the server's algorithm overflows on the way, to NaN or an infinity by the order it meets the values. The reference names such a statistic `float-statistic-range`, an indeterminate result as `float-sum-order` is, and §17 says so. Case 1109 of the long run found it: a covariance of 1.8 × 10³⁰⁸ against integers near 2³², which is −inf exactly rounded and NaN on the server, by the SQL as written and by every simpler form of it.
 
 9. *Matrix profile (ruling 10).* E19's compiled-at-first-sight runs set `min_count_to_compile_expression = 0` and `min_count_to_compile_aggregate_expression = 0`. A profile of two settings goes through `PROFILES`, the workflow, the cell file names and `CHDF_ENGINE_PROFILE` cleanly. But `test/support.json` holds cells that run 46090468651 recorded under `min_count_to_compile_expression=0`, and a test holds every recorded profile to be one the matrix has. So `min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0` is added as a second profile, and the recorded one keeps its name.
 
@@ -108,6 +109,8 @@
       - as the generator drew it before this record, where every earlier mutant is found;
       - as it draws now;
       - as one reduction of its table by what this record lowered (`reductionCase`).
+
+      A disagreement the compiler as it is shares is not a mutant found: the search fails on it, and names the case.
 
 **Evidence.**
 

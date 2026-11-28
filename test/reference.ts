@@ -39,6 +39,7 @@ export type Unspecified = keyof typeof UNSPECIFIED;
 export const INDETERMINATE = {
   "limit-arbitrary": "A limit that cuts through rows the order does not separate (§5.2: on an unordered frame the result is arbitrary).",
   "float-sum-order": "A float sum or mean whose value depends on the order of addition (§17: no law promises bit-identical floats).",
+  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64: the server's algorithm gives NaN or an infinity by the order it meets the values (§17, decision 0041).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -698,6 +699,11 @@ class Machine {
     const n = seen.length;
     if (n < (kernel === "corr" ? 2 : ddof + 1)) return null;
     if (seen.some((t) => t.some((v) => !Number.isFinite(v)))) return NaN;
+    // Where a deviation, a sum of n values or a product of two deviations can pass the largest double, the server's Float64
+    // algorithm overflows on the way, to NaN or an infinity by the order it meets the values, and the exact answer is not its.
+    const largest = (i: number): number => Math.max(...seen.map((t) => Math.abs(t[i] ?? t[0]!)));
+    const [mx, my] = [largest(0), kernel === "cov" || kernel === "corr" ? largest(1) : largest(0)];
+    if (n * mx >= Number.MAX_VALUE / 2 || n * my >= Number.MAX_VALUE / 2 || 4 * n * mx * my >= Number.MAX_VALUE) this.indeterminate.add("float-statistic-range");
     const xs = seen.map((t) => rational(t[0]!));
     const ys = kernel === "cov" || kernel === "corr" ? seen.map((t) => rational(t[1]!)) : xs;
     const N = BigInt(n);
