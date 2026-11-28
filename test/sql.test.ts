@@ -509,6 +509,24 @@ test("golden: a list bound or empty beside a value that can be NULL writes the v
   assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT \(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\) AS `b` /);
 });
 
+test("golden: a reduction decision 0041 lowered writes its argument as often as its form does, and a column past the bound is read from the stage before where that is more than once (decision 0039 point 3, decision 0041)", () => {
+  type Large = { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): Large; agg(f: (r: Record<string, any>) => Record<string, unknown>): { sql(): { sql: string } } };
+  let large = trades.select("price", "qty") as unknown as Large;
+  for (let i = 0; i < 4; i++) large = large.assign((r) => ({ price: r["price"]!.add(r["price"]) }));
+  const stages = (frame: { sql(): { sql: string } }) => frame.sql().sql.split("SELECT ").length - 1;
+  // Written once: in place. Twice (the count of var, and var), three times (and the value times 0 under ddof 0), four (the S5 key
+  // of each under distinct): from the stage before.
+  assert.equal(stages(large.agg((r) => ({ s: r["price"].sum() }))), 1);
+  assert.equal(stages(large.agg((r) => ({ v: r["price"].var() }))), 2);
+  assert.equal(stages(large.agg((r) => ({ v: r["price"].var({ ddof: 0 }) }))), 2);
+  assert.equal(stages(large.agg((r) => ({ v: r["price"].var().distinct() }))), 2);
+  assert.equal(stages(large.agg((r) => ({ c: r["price"].cov(r["qty"]) }))), 2);
+  assert.equal(stages(large.agg((r) => ({ w: r["price"].wavg(r["qty"]) }))), 1);
+  // The joint count tests NULL only of what can be NULL (E18): of two columns that cannot be, it is count().
+  assert.equal(trades.agg((r) => ({ c: r.price.cov(r.qty) })).sql().sql, "SELECT if(count() >= 2, covarSampStable(_chdf_0.`price`, _chdf_0.`qty`), NULL) AS `c` FROM `market`.`trades` AS _chdf_0");
+  assert.equal(trades.agg((r) => ({ c: r.fee.corr(r.price) })).sql().sql, "SELECT if(count(_chdf_0.`fee`) >= 2, corrStable(_chdf_0.`fee`, _chdf_0.`price`), NULL) AS `c` FROM `market`.`trades` AS _chdf_0");
+});
+
 test("golden: a computed column named after an input column its stage reads stays in the stage only if it reads that column itself; otherwise the verb opens a stage (decision 0039, point 9)", () => {
   // price reads price: one stage.
   assert.equal(
