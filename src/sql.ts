@@ -1027,8 +1027,8 @@ class Printer {
         const product = nullable(arithmeticType("MUL", x.rt, w.rt), false);
         // The weight of a row where either is NULL is 0, which adds nothing to the sum: a NULL would be skipped as well, and a
         // conversion would be computed over what is under it.
-        const none = [x, w].filter((part) => part.rt.nullable).flatMap((part, i) => [i ? " OR " : "", "isNull(", part.sql, ")"]);
-        const there: Frag = none.length ? ["if(", none, `, ${w.rt.kind === "decimal" ? constant(0, w.rt) : "0"}, `, w.sql, ")"] : w.sql;
+        const none = [x, w].filter((part) => part.rt.nullable).map((part): Frag => ["isNull(", part.sql, ")"]);
+        const there: Frag = none.length ? ["if(", anyOf(none), `, ${w.rt.kind === "decimal" ? constant(0, w.rt) : "0"}, `, w.sql, ")"] : w.sql;
         const weight: Typed = w.rt.kind === "decimal" ? { sql: there, rt: w.rt } : { sql: [`toDecimal${magnitude(w.rt) <= 127 ? 128 : 256}(`, there, ", 0)"], rt: t.Decimal(magnitude(w.rt) <= 64 ? 18 : magnitude(w.rt) <= 127 ? 38 : 76, 0).rt };
         const out = Math.max(magnitude(x.rt), magnitude(w.rt)) > 128 ? 256 : 128;
         return { sql: quotient(total(exact("*", x, w, product), product), total(weight.sql, weight.rt), x.rt.scale ?? 0, false, out), rt: nullable(t.Decimal(out === 256 ? 76 : 38, x.rt.scale ?? 0).rt) };
@@ -1118,6 +1118,11 @@ const [X, Y] = [`${RESERVED}x`, `${RESERVED}y`];
 const let2 = (body: Frag, x: Frag, y: Frag): Frag => [`arrayMap((${X}, ${Y}) -> `, body, ", [", x, "], [", y, "])[1]"];
 /** The same over one operand, as `X`. */
 const let1 = (body: Frag, x: Frag): Frag => [`arrayMap(${X} -> `, body, ", [", x, "])[1]"];
+/**
+ * Whether any of `tests` holds, written as the function `or`: the operators ` OR ` and ` AND ` in the SQL are the plan's own
+ * `or` and `and` (§5.4) and the presence flags (§10), and a guard of a lowering is neither.
+ */
+const anyOf = (tests: readonly Frag[]): Frag => (tests.length === 1 ? tests[0]! : ["or(", ...tests.flatMap((test, i) => [i ? ", " : "", test]), ")"]);
 /** 0 or 1 as a decimal of a type: a constant of the operand's own type, so that standing in for one changes no type. */
 const constant = (value: 0 | 1, rt: RType): string => `toDecimal${magnitude(rt) + 1}(${value}, ${rt.scale ?? 0})`;
 /**
@@ -1146,8 +1151,8 @@ function exact(symbol: string, a: Typed, b: Typed, rt: RType): Frag {
   // With an operand of more than 128 bits there is nothing above: the result can wrap, or fail on a server that checks (§17).
   // Where one is NULL neither happens: both stand as 0 there, and the result is the NULL.
   if (!a.rt.nullable && !b.rt.nullable) return wide;
-  const none = [a.rt.nullable ? `isNull(${X})` : "", b.rt.nullable ? `isNull(${Y})` : ""].filter((test) => test).join(" OR ");
-  const still = (name: string, x: Typed): Frag => decimal({ sql: `if(${none}, ${x.rt.kind === "decimal" ? constant(0, x.rt) : "0"}, ${name})`, rt: x.rt }, 256);
+  const none = anyOf([a.rt.nullable ? `isNull(${X})` : "", b.rt.nullable ? `isNull(${Y})` : ""].filter((test) => test));
+  const still = (name: string, x: Typed): Frag => decimal({ sql: ["if(", none, `, ${x.rt.kind === "decimal" ? constant(0, x.rt) : "0"}, ${name})`], rt: x.rt }, 256);
   return let2(["if(", none, ", NULL, (", still(X, a), ` ${symbol} `, still(Y, b), "))"], a.sql, b.sql);
 }
 
@@ -1178,11 +1183,11 @@ function quotient(a: Typed, b: Typed, scale: number, truncate: boolean, out: 128
   }
   // Where there is no quotient: a NULL on either side, or a zero divisor. There the dividend is 0 and the divisor 1, before either
   // is made a decimal: an integer is one by a conversion, which fails for a UInt256 past 2^255 on the newer servers.
-  const none = [a.rt.nullable ? `isNull(${X}) OR ` : "", b.rt.nullable ? `isNull(${Y}) OR ` : "", `${Y} = 0`].join("");
-  const own = (x: Typed, name: string, value: 0 | 1): string => (x.rt.kind === "decimal" ? `if(${none}, ${constant(value, x.rt)}, ${name})` : `toDecimal${magnitude(x.rt) <= 127 ? 128 : 256}(if(${none}, ${value}, ${name}), 0)`);
+  const none = anyOf([a.rt.nullable ? `isNull(${X})` : "", b.rt.nullable ? `isNull(${Y})` : "", `${Y} = 0`].filter((test) => test));
+  const own = (x: Typed, name: string, value: 0 | 1): Frag => (x.rt.kind === "decimal" ? ["if(", none, `, ${constant(value, x.rt)}, ${name})`] : [`toDecimal${magnitude(x.rt) <= 127 ? 128 : 256}(if(`, none, `, ${value}, ${name}), 0)`]);
   // One place more than the scale whichever the rounding, which the conversion truncates away: on 26.8 `divideDecimal` gives 0 for a
   // dividend of one digit that it has no zero to append to, 0.01 over 1 at two places (experiment E20).
-  const divided = `divideDecimal(${own(a, X, 0)}, ${own(b, Y, 1)}, ${scale + 1})`;
+  const divided: Frag = ["divideDecimal(", own(a, X, 0), ", ", own(b, Y, 1), `, ${scale + 1})`];
   return let2(["if(", none, ", NULL, ", [`toDecimal${out}(`, rounded(divided), `, ${scale})`], ")"], a.sql, b.sql);
 }
 

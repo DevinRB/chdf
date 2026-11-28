@@ -34,6 +34,8 @@ export function ty(text: string): Ty {
 /** An operand: its SQL, its type, and whether it can be NULL. */
 export interface Arg { readonly sql: string; readonly ty: Ty; readonly nullable?: boolean }
 
+/** Whether any of `tests` holds, as the function `or`: the printer keeps the operator's text for a plan's own `or`. */
+const anyOf = (tests: readonly string[]): string => (tests.length === 1 ? tests[0]! : `or(${tests.join(", ")})`);
 /** 0 or 1 as a decimal of a type: a constant of the operand's own type, so that standing in for one changes no type. */
 const constant = (value: 0 | 1, t: Ty): string => `toDecimal${t.width}(${value}, ${t.scale})`;
 /**
@@ -75,7 +77,7 @@ export function arith(op: "+" | "-" | "*", a: Arg, b: Arg): string | null {
   // With an operand of more than 128 bits there is nothing above: the result can wrap, or fail on a server that checks. Where an
   // operand is NULL neither happens: both stand as 0 there, and the result is the NULL.
   if (!a.nullable && !b.nullable) return wide;
-  const none = [a.nullable ? "isNull(x)" : "", b.nullable ? "isNull(y)" : ""].filter((test) => test).join(" OR ");
+  const none = anyOf([a.nullable ? "isNull(x)" : "", b.nullable ? "isNull(y)" : ""].filter((test) => test));
   const still = (name: string, x: Arg): string => dec({ sql: `if(${none}, ${x.ty.kind === "decimal" ? constant(0, x.ty) : "0"}, ${name})`, ty: x.ty }, 256);
   return `arrayMap((x, y) -> if(${none}, NULL, (${still("x", a)} ${op} ${still("y", b)})), [${a.sql}], [${b.sql}])[1]`;
 }
@@ -114,17 +116,16 @@ export function quotient(a: Arg, b: Arg, scale: number, rounding: Rounding, out:
     // under a NULL dividend it must not: the server divides what is stored under the NULL.
     return path > out && a.nullable ? broughtBack(q, places, out, scale) : `toDecimal${out}(${q}, ${scale})`;
   }
-  const own = (x: Arg): Arg => (x.ty.kind === "decimal" ? x : { sql: `toDecimal${x.ty.mag <= 127 ? 128 : 256}(${x.sql}, 0)`, ty: ty(x.ty.mag <= 127 ? "Decimal(38, 0)" : "Decimal(76, 0)") });
-  const [dividend, divisor] = [own(a), own(b)];
-  // `divideDecimal` fails on a zero divisor, and on a NULL one too, which is a zero underneath (26.8 and the embedded engine). So the
-  // divisor is 1 where it was zero or NULL, and the dividend 0 there and where it is NULL itself: the server may compute the branch
-  // it does not take (`short_circuit_function_evaluation`), over whatever is stored under a NULL, and a dividend over 1 with a
-  // guard digit can pass 76 digits where the row is NULL anyway. It is asked for one place more than the scale whichever the
-  // rounding, and a conversion truncates that place away: on 26.8 it gives 0 for a dividend of one digit that it has no zero to
-  // append to, 0.01 over 1 at two places.
-  const none = a.nullable ? "isNull(x) OR isNull(z)" : "isNull(z)";
-  const divided = `divideDecimal(if(${none}, ${constant(0, dividend.ty)}, x), ifNull(z, ${constant(1, divisor.ty)}), ${scale + 1})`;
-  return `arrayMap((x, z) -> if(${none}, NULL, toDecimal${out}(${rounded(divided)}, ${scale})), [${dividend.sql}], [nullIf(${divisor.sql}, 0)])[1]`;
+  // `divideDecimal` fails on a zero divisor, and on a NULL one too, which is a zero underneath (26.8 and the embedded engine). So
+  // where there is no quotient, a NULL on either side or a zero divisor, the dividend is 0 and the divisor 1: the server may
+  // compute the branch it does not take (`short_circuit_function_evaluation`), over whatever is stored under a NULL, and a
+  // dividend over 1 with a guard digit can pass 76 digits where the row is NULL anyway. They stand so before either is made a
+  // decimal: an integer is one by a conversion, which fails for a UInt256 past 2^255 on the newer servers. It is asked for one
+  // place more than the scale whichever the rounding, and a conversion truncates that place away: on 26.8 it gives 0 for a
+  // dividend of one digit that it has no zero to append to, 0.01 over 1 at two places.
+  const none = anyOf([a.nullable ? "isNull(x)" : "", b.nullable ? "isNull(z)" : "", "z = 0"].filter((test) => test));
+  const own = (x: Arg, name: string, value: 0 | 1): string => (x.ty.kind === "decimal" ? `if(${none}, ${constant(value, x.ty)}, ${name})` : `toDecimal${x.ty.mag <= 127 ? 128 : 256}(if(${none}, ${value}, ${name}), 0)`);
+  return `arrayMap((x, z) -> if(${none}, NULL, toDecimal${out}(${rounded(`divideDecimal(${own(a, "x", 0)}, ${own(b, "z", 1)}, ${scale + 1})`)}, ${scale})), [${a.sql}], [${b.sql}])[1]`;
 }
 
 /** The floor of the quotient of two integers of one type, and what it leaves (S14): NULL on a zero divisor and for the least value by -1. */
@@ -159,6 +160,40 @@ export function decimalInt(op: "=" | "!=" | "<" | "<=" | ">" | ">=", d: Arg, i: 
 export function decimalDecimal(op: string, a: Arg, b: Arg): string {
   const through = a.ty.scale !== b.ty.scale && level(a.ty) < 2 && level(b.ty) < 2;
   return through ? `(${dec(a, 256)} ${op} ${dec(b, 256)})` : `(${a.sql} ${op} ${b.sql})`;
+}
+
+// ---- the mean and the weighted average of a decimal -----------------------------------------------------------------------
+
+/**
+ * The exact sum of a decimal column for a quotient: an input of up to 18 digits as the server sums it, in 38 digits, which no table
+ * can fill; one of 19 to 38 digits in 76, and not brought back, since the quotient is; a wider one as the server sums it (S13).
+ * Over no value a sum is NULL, so it is an operand that can be.
+ */
+function total(x: Arg): Arg {
+  const wide = x.ty.width > 64;
+  return { sql: `sum(${wide && x.ty.width <= 128 ? `toDecimal256(${x.sql}, ${x.ty.scale})` : x.sql})`, ty: ty(`Decimal(${wide ? 76 : 38}, ${x.ty.scale})`), nullable: true };
+}
+/** The width of a reduction's result: 128 bits unless an input has more. */
+const outOf = (...inputs: readonly Ty[]): 128 | 256 => (inputs.some((t) => level(t) === 2) ? 256 : 128);
+
+/** `mean` of a decimal (S13): its exact sum over the count of its values, as a quotient at its scale. */
+export function meanOf(x: Arg): string {
+  return quotient(total(x), { sql: `count(${x.sql})`, ty: ty("UInt64") }, x.ty.scale, "half", outOf(x.ty));
+}
+
+/**
+ * `wavg` of a decimal by a decimal or an integer (S13): the exact sum of the exact products over the exact sum of the weights where
+ * both are present, as a quotient with the value's places. The weight of a row where either side is NULL is 0: that adds nothing to
+ * the sum, as a NULL would be skipped, and no conversion is computed over what is stored under a NULL.
+ */
+export function wavgOf(x: Arg, w: Arg): string | null {
+  const product = arith("*", x, w);
+  const type = arithType("*", x.ty, w.ty);
+  if (!product || !type) return null;
+  const none = [x, w].filter((part) => part.nullable).map((part) => `isNull(${part.sql})`);
+  const there = none.length ? `if(${anyOf(none)}, ${w.ty.kind === "decimal" ? constant(0, w.ty) : "0"}, ${w.sql})` : w.sql;
+  const weight: Arg = w.ty.kind === "decimal" ? { sql: there, ty: w.ty } : { sql: `toDecimal${w.ty.mag <= 127 ? 128 : 256}(${there}, 0)`, ty: ty(w.ty.mag <= 64 ? "Decimal(18, 0)" : w.ty.mag <= 127 ? "Decimal(38, 0)" : "Decimal(76, 0)") };
+  return quotient(total({ sql: product, ty: ty(`Decimal(${type.digits}, ${type.scale})`) }), total(weight), x.ty.scale, "half", outOf(x.ty, w.ty));
 }
 
 // ---- the oracle -----------------------------------------------------------------------------------------------------------

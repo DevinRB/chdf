@@ -15,7 +15,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { Engine, parseRows } from "../../dogfood/engine.ts";
-import { arith, arithDue, arithType, compare, decimalDecimal, decimalInt, divide, fits, level, pastDigits, quotient, quotientDue, quotientPath, quotientScale, read, show, ty, whole, wholeDue, type Arg, type Due, type Num, type Rounding, type Ty } from "./forms.ts";
+import { arith, arithDue, arithType, compare, decimalDecimal, decimalInt, divide, fits, level, meanOf, pastDigits, quotient, quotientDue, quotientPath, quotientScale, read, show, ty, wavgOf, whole, wholeDue, type Arg, type Due, type Num, type Rounding, type Ty } from "./forms.ts";
 
 const only = process.env["E20_ONLY"]?.split(",");
 const DECIMALS = ["Decimal(9, 2)", "Decimal(18, 4)", "Decimal(18, 18)", "Decimal(38, 10)", "Decimal(38, 38)", "Decimal(76, 20)"].map(ty);
@@ -315,17 +315,6 @@ for (const form of FORMS) if ((!only || only.includes(form.section)) && (form.pr
 
 // ---- reductions: the mean and the weighted average of decimals ------------------------------------------------------------
 
-/**
- * The exact sum of a decimal column for a quotient: an input of up to 18 digits as the server sums it, in 38 digits, which no table
- * can fill; one of 19 to 38 digits in 76, and not brought back, since the quotient is; a wider one as the server sums it (S13).
- */
-const total = (x: Arg): Arg => {
-  const digits = Number(/^Decimal\((\d+)/.exec(x.ty.text)![1]);
-  const wide = digits > 18;
-  return { sql: `sum(${wide && digits <= 38 ? `toDecimal256(${x.sql}, ${x.ty.scale})` : x.sql})`, ty: ty(`Decimal(${wide ? 76 : 38}, ${x.ty.scale})`) };
-};
-/** The width of a reduction's result: 128 bits unless an input has more than 38 digits. */
-const outOf = (...inputs: readonly Ty[]): 128 | 256 => (inputs.some((t) => level(t) === 2) ? 256 : 128);
 /** A cell is a value, a NULL, or a NULL with a value stored under it. */
 type Held = string | null | { readonly under: string };
 interface Reduced { readonly id: string; readonly x: string; readonly w?: string; readonly rows: readonly (readonly [Held, Held])[] }
@@ -354,20 +343,12 @@ const REDUCED: readonly Reduced[] = [
   { id: "NULLs over the largest of 76 digits", x: "Decimal(76, 20)", w: "Decimal(76, 20)", rows: [[{ under: "99999999999999999999999999999999999999999999999999999999.99999999999999999999" }, "99999999999999999999999999999999999999999999999999999999.99999999999999999999"], ["1.5", "2"]] },
 ];
 interface Agg { readonly kernel: string; readonly id: string; readonly proposed: boolean; readonly sql: (x: Arg, w: Arg) => string | null }
-const present = (x: Arg, w: Arg): Arg => ({ sql: `if(isNull(${x.sql}), NULL, ${w.sql})`, ty: w.ty });
-const asDecimal = (w: Arg): Arg => (w.ty.kind === "decimal" ? w : { sql: `toDecimal${w.ty.mag <= 127 ? 128 : 256}(${w.sql}, 0)`, ty: ty(w.ty.mag <= 127 ? "Decimal(38, 0)" : "Decimal(76, 0)") });
 const AGGS: readonly Agg[] = [
-  // Neither the sum nor the count is typed as one that can be NULL: a sum over no value is the NULL of the server's own, with nothing under it.
-  { kernel: "mean", id: "proposed: the exact sum over the count, as a quotient", proposed: true, sql: (x) => quotient(total(x), { sql: `count(${x.sql})`, ty: ty("UInt64") }, x.ty.scale, "half", outOf(x.ty)) },
+  { kernel: "mean", id: "proposed: the exact sum over the count, as a quotient", proposed: true, sql: (x) => meanOf(x) },
   { kernel: "mean", id: "avg, as the server takes it", proposed: false, sql: (x) => `avgOrNull(${x.sql})` },
   {
     kernel: "wavg", id: "proposed: the exact sum of the products over the exact sum of the weights, as a quotient", proposed: true,
-    sql: (x, w) => {
-      const product = arith("*", x, w);
-      const type = arithType("*", x.ty, w.ty);
-      if (!product || !type) return null;
-      return quotient(total({ sql: product, ty: ty(`Decimal(${type.digits}, ${type.scale})`) }), total(asDecimal(present(x, w))), x.ty.scale, "half", outOf(x.ty, w.ty));
-    },
+    sql: (x, w) => wavgOf(x, w),
   },
   { kernel: "wavg", id: "avgWeighted, as the server takes it", proposed: false, sql: (x, w) => `avgWeightedOrNull(${x.sql}, ${w.sql})` },
 ];

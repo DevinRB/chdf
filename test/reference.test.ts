@@ -358,16 +358,19 @@ test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic a
   const verdicts = { agree: 0, open: 0, disagree: 0 };
   const shapes: Readonly<Record<string, RegExp>> = {
     "exact arithmetic in 128 bits": /\(toDecimal128\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal128\(/,
-    "exact arithmetic through 256 bits": /toDecimal128\(\(toDecimal256\(.* [-+*] toDecimal256\(/,
-    "a quotient by the server's own": /toDecimal(128|256)\(round\(\(toDecimal(128|256)\(/,
+    "exact arithmetic in 256 bits, brought back as it is": /toDecimal128\(\(toDecimal256\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal256\(/,
+    "exact arithmetic in 256 bits, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, \d+\)\), \d+\)\), \[\(toDecimal256\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal256\(/,
+    "arithmetic with an operand of more than 128 bits, 0 under a NULL": /if\((or\()?isNull\(_chdf_[xy]\).*, NULL, \((toDecimal256\()?if\(/,
+    "a quotient by the server's own": /\(toDecimal(128|256)\((?:[^()]|\([^()]*\))*\) \/ nullIf\(/,
+    "a quotient by the server's own, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, \d+\)\), \d+\)\), \[round\(\(toDecimal256\(/,
     "a quotient by divideDecimal": /round\(divideDecimal\(/,
     "floordiv or mod of a signed integer": /(intDivOrNull|moduloOrNull)\(_chdf_x, _chdf_y\)/,
     "floordiv or mod of an unsigned integer": /(intDivOrNull|moduloOrNull)\(_chdf_\d+\./,
     "floordiv or mod of a float": /floor\((_chdf_x \/ _chdf_y|.* \/ nullIf\()/,
     "a decimal beside an integer": /toInt256\((floor|ceil)\(/,
     "two decimals of different places": /\(toDecimal256\((?:[^()]|\([^()]*\))*\) (=|!=|<|<=|>|>=) toDecimal256\(/,
-    "the mean of a decimal": /\[?(toDecimal256\()?sum(Distinct)?\(.*count|uniqExact/,
-    "the wavg of a decimal": /\[sum\(toDecimal256\(.* \* /,
+    "the mean of a decimal": /sum(Distinct)?\(.*(count|uniqExact)\(/s,
+    "the wavg of a decimal": /sum\(.* \* .*sum\(/s,
   };
   const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
   let [compared, failing] = [0, 0];

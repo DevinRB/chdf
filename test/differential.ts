@@ -64,6 +64,20 @@ export function cellSql(text: string | null, ty: Ty): string {
   }
 }
 
+/**
+ * What a generated table stores under a NULL of a number: the largest value of its type. A Nullable column keeps a value under
+ * each NULL (`if(c, NULL, x)` and `nullIf(x, y)` leave x there, and an INSERT stores it), and a server computes over it before
+ * it puts the NULL back: a lowering that converts or divides what it finds there fails the query for a row whose answer is NULL
+ * (decision 0045, experiment E20). So the tables hold one, and every lowering is held to not showing it.
+ */
+export function underNull(ty: Ty): string | null {
+  if (!ty.nullable) return null;
+  if (ty.kind === "int") return String(ty.signed ? (1n << BigInt(ty.bits - 1)) - 1n : (1n << BigInt(ty.bits)) - 1n);
+  if (ty.kind === "decimal") return ty.scale === ty.bits ? `0.${"9".repeat(ty.scale)}` : `${"9".repeat(ty.bits - ty.scale)}${ty.scale ? `.${"9".repeat(ty.scale)}` : ""}`;
+  if (ty.kind === "float") return ty.bits === 32 ? "3.4028234663852886e38" : "1.7976931348623157e308";
+  return null;
+}
+
 // ---- comparing ----------------------------------------------------------------------------------
 
 /**
@@ -235,8 +249,14 @@ export class Lab {
     if (this.#loaded.has(c.table)) this.engine.exec(`DROP TABLE ${name}`);
     this.engine.exec(`CREATE TABLE ${name} (${c.columns.map(([column, type]) => `${tick(column)} ${type}`).join(", ")}) ENGINE = Memory`);
     const types = c.columns.map(([, type]) => parseType(type));
-    const rows = tableData(c).rows.map((row) => `(${row.map((cell, i) => cellSql(cell, types[i]!)).join(", ")})`);
-    if (rows.length) this.engine.exec(`INSERT INTO ${name} VALUES ${rows.join(", ")}`);
+    // A NULL of a number is made over a column, not written, so that a value stays stored under it (`underNull`): the rows are a
+    // `values` table of each value and whether it is NULL. (Not a UNION ALL of constants: the server gives -0 and 0 so joined
+    // as the first of them twice.)
+    const under = types.map((ty) => ((text) => (text === null ? null : cellSql(text, ty)))(underNull(ty)));
+    const quoted = (text: string): string => text.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    const structure = c.columns.map(([, type], i) => (under[i] === null ? `v${i} ${quoted(type)}` : `v${i} ${quoted(types[i]!.text)}, n${i} UInt8`)).join(", ");
+    const rows = tableData(c).rows.map((row) => `(${row.map((cell, i) => (under[i] === null ? cellSql(cell, types[i]!) : `${cell === null ? under[i] : cellSql(cell, types[i]!)}, ${cell === null ? 1 : 0}`)).join(", ")})`);
+    if (rows.length) this.engine.exec(`INSERT INTO ${name} SELECT ${types.map((_, i) => (under[i] === null ? `v${i}` : `if(n${i} = 1, NULL, v${i})`)).join(", ")} FROM values('${structure}', ${rows.join(", ")})`);
     this.#loaded.set(c.table, key);
   }
 
@@ -568,6 +588,29 @@ function narrowed(sql: string, name: string): string {
     return `${name}(${bare(args.slice(0, comma))}, ${bare(args.slice(comma + 2))})`;
   });
 }
+/**
+ * Each result the printer brings back from 256 bits under its NULL (`broughtBack` in src/sql.ts), brought back as it stands:
+ * `arrayMap(x -> if(isNull(x), NULL, toDecimalN(ifNull(x, 0), S)), [wide])[1]` as `toDecimalN(wide, S)`, those inside it too.
+ */
+function unmasked(sql: string): string {
+  const head = /arrayMap\(_chdf_x -> if\(isNull\(_chdf_x\), NULL, toDecimal(128|256)\(ifNull\(_chdf_x, toDecimal256\(0, \d+\)\), (\d+)\)\), \[/g;
+  let out = "";
+  let at = 0;
+  for (let found = head.exec(sql); found; found = head.exec(sql)) {
+    const open = found.index + found[0].length;
+    let end = open;
+    for (let depth = 1; depth > 0; end++) {
+      const c = sql[end]!;
+      if (c === "`" || c === "'") for (end++; sql[end] !== c; end++) if (sql[end] === "\\") end++;
+      if (c === "[") depth++;
+      if (c === "]") depth--;
+    }
+    out += `${sql.slice(at, found.index)}toDecimal${found[1]}(${unmasked(sql.slice(open, end - 1))}, ${found[2]})`;
+    at = head.lastIndex = end + ")[1]".length;
+  }
+  return out + sql.slice(at);
+}
+
 const DISTINCT_PAIRS = ["covarSampStableDistinct", "covarPopStableDistinct", "corrStableDistinct", "avgWeightedDistinctOrNull"] as const;
 const DISTINCT_ONE = ["sumDistinct", "avgDistinctOrNull", "quantileExactInclusiveDistinctOrNull", "varSampStableDistinct", "varPopStableDistinct", "stddevSampStableDistinct", "stddevPopStableDistinct"] as const;
 
@@ -624,11 +667,17 @@ export const MUTANTS: readonly Mutant[] = [
   { id: "decimal-detour-dropped", rule: "S13, S27", bug: "the arithmetic, the comparison and the sum of decimals of 128 bits in their own width, where the server wraps or refuses: not in 256 bits", mutate: (sql) => sql.replaceAll("toDecimal256(", "toDecimal128(") },
   {
     id: "wavg-weights-of-every-row", rule: "S13, S21", bug: "wavg of a decimal over the sum of every weight, not of the weights whose value is present",
+    // The weight of a row is 0 where its value or the weight is NULL: here it is the weight as it stands. The guards of the other
+    // lowerings test the variables of their own function, and are left.
     mutate: (sql) => rewriteCalls(sql, "if", (args) => {
-      const rest = args.startsWith("isNull(") && !args.startsWith("isNull(_chdf_y)") ? args.slice(firstComma(args) + 2) : "";
-      return rest.startsWith("NULL, ") ? rest.slice(6) : undefined;
+      const test = args.slice(0, firstComma(args));
+      if (!/^(or\()?isNull\(/.test(test) || /_chdf_[xy]\b/.test(test)) return undefined;
+      const rest = args.slice(test.length + 2);
+      const zero = rest.slice(0, firstComma(rest));
+      return /^(0|toDecimal\d+\(0, \d+\))$/.test(zero) ? rest.slice(zero.length + 2) : undefined;
     }),
   },
+  { id: "under-null-converted", rule: "S13", bug: "a result that can be NULL brought back to 128 bits as it stands: the server converts what it computed under the NULL, and a NULL operand fails the query where that is past them", mutate: unmasked },
   // One mutant for every conversion, because the SQL does not say which is which: `x.widen().neg()` and `neg` of a UInt64 are both negate(toInt128(x)).
   { id: "conversion-dropped", rule: "S14", bug: "a conversion not emitted: widen(), so the arithmetic wraps, and the one before a float, under pow and before neg (decisions/0026), so the server refuses or wraps", mutate: (sql) => sql.replace(/\bto(U?Int(16|32|64|128|256)|Float64)\(/g, "(") },
 ];
