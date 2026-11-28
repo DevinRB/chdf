@@ -129,7 +129,7 @@ function status(receiver: unknown, path: string): Status {
  */
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
 const WAITS: Waits = [
-  [29, "A7", ["rolesOf", "Frame.roles", "Frame.ledger", "Catalog.annotate"]],
+  [29, "A7", ["Frame.ledger"]],
   [36, "A14", ["Frame.info", "Catalog.info"]],
   [38, "S1", ["expr"]],
   [39, "S2", ["toSource", "parseSource"]],

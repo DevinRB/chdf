@@ -285,9 +285,9 @@ test("names: unknown, duplicate and reserved", () => {
 });
 
 test("what is specified and not built says so, and a terminal with no connection is E-OFFLINE", () => {
-  // A verb the contracts specify and nothing builds refuses where it is called: `last` waits for the event-time role without `on`.
-  assert.equal(code(() => (trades as unknown as { last(back: string): unknown }).last("1h")), "E-CAPABILITY");
+  // A verb the contracts specify and nothing builds refuses where it is called.
   assert.equal(code(() => trades.checkCausal()), "E-CAPABILITY");
+  assert.equal(code(() => trades.ledger()), "E-CAPABILITY");
   // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
   assert.equal(trades.join(trades, { on: "symbol", how: "semi" }).toIR().root.kind, "join");
   assert.equal(code(() => trades.join(trades, { on: "symbol", how: "semi" }).sql()), "E-CAPABILITY");

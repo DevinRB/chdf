@@ -12,13 +12,14 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, FixedDuration } from "../spec/contracts.ts";
+import type { Advisory, FixedDuration, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, closed, count, list, natural, row, sortKey, type Node } from "./expr.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
+import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
@@ -115,6 +116,26 @@ function grid(root: PlanNode, cache: Cache | undefined): FixedDuration | undefin
 }
 const STATUS = t.Enum("valid", "invalid", "unmatched").rt;
 
+/**
+ * The roles a catalog gives a table, by the columns it made for that table: a scan of those columns starts from them
+ * (spec §8). A table nothing declared roles for, and every `tableRef`, starts from none.
+ */
+const DECLARED = new WeakMap<readonly Col[], Facts>();
+/** Declares them, and says why they do not fit the table if they do not: a column it does not have, or roles that do not hold together. */
+export function declareRoles(cols: readonly Col[], names: ReadonlySet<string>, table: TableRoles, overlays: readonly Roles[] = []): string | undefined {
+  for (const roles of [table.inferred, table.annotated, ...overlays]) {
+    const missing = named(roles).find((name) => !names.has(name));
+    if (missing !== undefined) return `a role on the column ${JSON.stringify(missing)}, which the table does not have`;
+  }
+  const facts = scanned(table, overlays);
+  DECLARED.set(cols, facts);
+  return incoherent(facts.roles);
+}
+/** What a frame knows of its roles, for pass 1 and for a catalog, which make frames of plans. */
+export let factsOf: (frame: Fr) => Facts;
+/** The frame `node` makes over `source`, with the columns given: for pass 1, which types the keys and the measures of an aggregation itself. */
+export let after: (source: Fr, node: PlanNode, cols: readonly Col[]) => Fr;
+
 export class Fr {
   readonly node: PlanNode;
   readonly cols: readonly Col[];
@@ -122,14 +143,22 @@ export class Fr {
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #bindings: ReadonlyMap<string, unknown>;
   readonly #cache: Cache | undefined;
+  readonly #facts: Facts;
 
-  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache) {
+  static {
+    factsOf = (frame) => frame.#facts;
+    after = (source, node, cols) => source.#make(node, cols);
+  }
+
+  /** Without `facts` the frame is a scan, and its roles are the ones a catalog declared for its columns, or none. */
+  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts) {
     this.node = node;
     this.cols = cols;
     this.c = c ?? namespace(cols);
     this.#sources = sources;
     this.#bindings = bindings;
     this.#cache = cache;
+    this.#facts = facts ?? DECLARED.get(cols) ?? NONE;
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
   }
@@ -137,9 +166,10 @@ export class Fr {
   /**
    * The frame a verb returns. Without `cols` the schema is this one's, and so is the namespace (spec §5.1);
    * with them the namespace is new and shares every expression it can. `others` are the frames a join or a
-   * union reads beside this one: their tables and their bindings come along.
+   * union reads beside this one: their tables and their bindings come along. Its roles are what the node makes
+   * of the roles it reads (spec §8.1), unless `facts` says the node stands where this frame's did.
    */
-  #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = []): Fr {
+  #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = [], facts?: Facts): Fr {
     let sources = this.#sources;
     let bindings = this.#bindings;
     // The cache travels as bindings do. Of two frames that meet, this one's, and else the first of the others that has one.
@@ -154,7 +184,8 @@ export class Fr {
     }
     const same = cols === this.cols;
     if (!cols.length) fail("E-TYPE", "A frame needs at least one column.");
-    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache);
+    facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c);
+    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts);
   }
 
   #has(name: unknown): Col {
@@ -252,8 +283,9 @@ export class Fr {
    */
   last(back: unknown, options?: { on?: unknown }): Fr {
     const from = ago(back);
-    const name = options?.on;
-    if (name === undefined) return notYet("last() without on");
+    // The column is written into the plan here, so the plan says which one it used (spec §8.5).
+    const name = options?.on ?? this.#facts.roles.eventTime;
+    if (name === undefined) return fail("E-TYPE", "last needs a time column, and this frame has no event time.", { suggestion: "Pass { on }, or declare the eventTime role." });
     const on = this.#has(name);
     if (on.rt.kind === "date") notYet("last() on a Date column");
     if (on.rt.kind !== "time") fail("E-TYPE", `last needs a time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
@@ -469,7 +501,7 @@ export class Fr {
     const stated = Object.freeze({ law, atLeast: options?.check ? "checked" : options?.assume ? "assumed" : "proved" });
     const before = this.node.kind === "expect" ? this.node : undefined;
     const laws = new Map([...(before?.laws ?? []), stated].map((one) => [canonicalText(one), one]));
-    return this.#make({ kind: "expect", source: before?.source ?? this.node, laws: Object.freeze([...laws.keys()].sort().map((text) => laws.get(text)!)) } as PlanNode);
+    return this.#make({ kind: "expect", source: before?.source ?? this.node, laws: Object.freeze([...laws.keys()].sort().map((text) => laws.get(text)!)) } as PlanNode, this.cols, [], before && this.#facts);
   }
 
   /**
@@ -479,22 +511,22 @@ export class Fr {
    */
   withRoles(roles: unknown): Fr {
     const read = readRoles(roles);
-    const named: (string | undefined)[] = [...(read.entityKeys ?? []), read.eventTime, read.tieBreakSeq, ...(read.validInterval ?? []), read.knownAt?.column];
-    for (const [column, measure] of read.measures ?? []) named.push(column, ...(measure.kind === "ratio" ? [measure.numerator, measure.denominator] : measure.kind === "snapshot" ? measure.entityKey : []));
+    for (const name of named(read)) this.#has(name);
     const hints = new Map((read.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
-    for (const name of [...named, ...hints.keys()]) if (name !== undefined) this.#has(name);
     const hinted = (col: Col): Col => {
       const hint = hints.get(col.name);
       return hint && col.rt.kind === "string" ? { name: col.name, rt: Object.freeze({ ...col.rt, hint }) } : col;
     };
-    return this.#make({ kind: "annotate", source: this.node, roles: read }, [...hints.values()].some(Boolean) ? this.cols.map(hinted) : this.cols);
+    const made = this.#make({ kind: "annotate", source: this.node, roles: read }, [...hints.values()].some(Boolean) ? this.cols.map(hinted) : this.cols);
+    const why = incoherent(made.#facts.roles);
+    return why ? fail("E-TYPE", `These roles do not hold together: ${why}.`, { suggestion: "Declare eventTime with it." }) : made;
   }
 
   // ---- execution options: beside the plan ------------------------------------
   bind(values: Record<string, unknown>): Fr {
     const next = new Map(this.#bindings);
     for (const [name, value] of entries(values, "bind")) next.set(name, value);
-    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache);
+    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts);
   }
 
   /**
@@ -504,7 +536,7 @@ export class Fr {
   cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
     const quantize = options?.quantize;
     const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(quantize === undefined ? {} : { quantize: fixedDuration(quantize) }) });
-    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache);
+    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts);
   }
 
   // ---- inspection, no network ------------------------------------------------
@@ -526,6 +558,11 @@ export class Fr {
     const advice: Advisory[] = [];
     bind(this.node, this.#sources, this.#bindings, advice);
     return Object.freeze(advice);
+  }
+
+  /** What the columns mean here, and every role a verb on the way could not keep (spec §8.1, L12). */
+  roles(): FrameRoles {
+    return report(this.#facts);
   }
 }
 
@@ -575,8 +612,8 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
     },
   });
 }
-// What the contracts specify and this build does not have yet: roles and the ledger (§8).
-for (const name of ["checkCausal", "roles", "ledger", "info"]) {
+// What the contracts specify and this build does not have yet: the causal check, the ledger (§8) and `info` (§4.4).
+for (const name of ["checkCausal", "ledger", "info"]) {
   Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
 }
 // What each verb takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`, `sortBy`
@@ -586,7 +623,7 @@ strict(Fr.prototype, {
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0,
 });
 strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);
