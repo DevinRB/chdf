@@ -21,7 +21,7 @@ import type { CatalogSnapshot, ChDtype, ColumnInfo, Roles, TableRoles } from "..
 import { fail, nearest, notYet } from "./errors.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
-import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readRoles, reason, shape, text, walk, type Type } from "./load.ts";
+import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, walk, type Type } from "./load.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { sourceKey, type Col } from "./sql.ts";
 import { takes } from "./takes.ts";
@@ -180,12 +180,11 @@ interface Described {
 
 /** Roles declared beside a snapshot (contracts: `RoleOverlay`), read as `withRoles` reads them and held to a table the snapshot has. */
 function overlaid(overlays: unknown, tables: readonly Described[]): ReadonlyMap<Described, readonly Roles[]> {
-  if (!Array.isArray(overlays)) return fail("E-TYPE", "Roles for a catalog are a list of { database, table, roles }.");
   const by = new Map<Described, Roles[]>();
-  for (const overlay of overlays as readonly { database?: unknown; table?: unknown; roles?: unknown }[]) {
-    const table = tables.find((one) => one.database === overlay?.database && one.table === overlay.table);
-    if (!table) return fail("E-NAME", `The catalog has no table ${shown(overlay?.table)} in ${shown(overlay?.database)} to declare roles for.`, { suggestion: "Use a table the snapshot describes, or pull again." });
-    by.set(table, [...(by.get(table) ?? []), readRoles(overlay.roles)]);
+  for (const overlay of readOverlays(overlays)) {
+    const table = tables.find((one) => one.database === overlay.database && one.table === overlay.table);
+    if (!table) return fail("E-NAME", `The catalog has no table ${shown(overlay.table)} in ${shown(overlay.database)} to declare roles for.`, { suggestion: "Use a table the snapshot describes, or pull again." });
+    by.set(table, [...(by.get(table) ?? []), overlay.roles]);
   }
   return by;
 }

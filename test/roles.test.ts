@@ -339,7 +339,18 @@ test("§8: roles declared beside a snapshot, and by annotate, make a catalog of 
   assert.equal(refused([{ database: "m", table: "quotes", roles: { uniqueOrder: true } }]), "E-TYPE: The roles declared for m.quotes do not fit it: uniqueOrder is about the event time, and no eventTime is declared");
   assert.match(refused([{ database: "m", table: "trades", roles: { eventTime: 7 } }]), /^E-TYPE: These are not roles/);
   assert.match(refused([{ database: "m", table: "trades", roles: {} }]), /^E-TYPE: These are not roles/);
-  for (const notAList of [undefined, null, {}, "roles", 7]) assert.equal(refused(notAList), "E-TYPE: Roles for a catalog are a list of { database, table, roles }");
+  for (const notAList of [undefined, null, {}, "roles", 7]) assert.match(refused(notAList), /^E-TYPE: These are not roles for the tables of a catalog: .* where a list belongs$/);
+  // An overlay is read as data from outside is: a field too many, one too few, or one that is not plain data, and it is refused whole.
+  let ran = 0;
+  const hostile = [
+    [{ database: "m", table: "trades", roles: { appendOnly: true }, sql: "SELECT 1" }],
+    [{ database: "m", table: "trades" }],
+    [{ database: 7, table: "trades", roles: { appendOnly: true } }],
+    [{ table: "trades", roles: { appendOnly: true }, get database() { ran++; return "m"; } }],
+    [{ database: "m", table: "trades", roles: { ["__proto__"]: { eventTime: "ts" } } }],
+  ];
+  for (const overlays of hostile) assert.match(refused(overlays), /^E-TYPE: These are not roles for the tables of a catalog: /);
+  assert.equal(ran, 0);
   assert.equal(refusal(() => load({ roles: {} }))?.code, "E-TYPE");
   assert.equal(refusal(() => (plain.annotate as any)([], 1))?.code, "E-TYPE");
   // With nothing to declare it is the catalog again.

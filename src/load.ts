@@ -13,7 +13,7 @@
 // tables (expr.ts), and test/builders.test.ts holds the node kinds to the builder
 // in both directions.
 
-import type { LoadOptions, Roles } from "../spec/contracts.ts";
+import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { BINARY, BUILTINS, KERNELS, ROUNDINGS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType } from "./expr.ts";
@@ -418,6 +418,16 @@ export function reason(error: unknown): string {
     // Nothing to add.
   }
   return typeof why === "string" ? why.slice(0, 200) : "it could not be read";
+}
+
+/** Roles declared for tables of a catalog (contracts: `RoleOverlay`), each read as `withRoles` reads its own. */
+const OVERLAYS: Type = { l: shape({ database: name, table: name, roles: ROLES }) };
+export function readOverlays(overlays: unknown): readonly RoleOverlay[] {
+  try {
+    return walk(overlays, OVERLAYS, MAX_NODES, MAX_DEPTH);
+  } catch (error) {
+    return fail("E-TYPE", `These are not roles for the tables of a catalog: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass a list of { database, table, roles }." });
+  }
 }
 
 /**

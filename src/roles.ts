@@ -449,7 +449,8 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
     case "project":
       return project(node, from, verb);
     case "drop": {
-      const made = carry(from, verb, (column) => (node.names.includes(column) ? undefined : column), (column) => `${quote(column)} is dropped.`);
+      const gone = new Set(node.names);
+      const made = carry(from, verb, (column) => (gone.has(column) ? undefined : column), (column) => `${quote(column)} is dropped.`);
       return after(from, verb, made.out, made.inferred, made.drops);
     }
     case "rename": {
