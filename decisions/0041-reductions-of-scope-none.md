@@ -1,6 +1,6 @@
 # 0041: Reductions of scope `none`: what each kernel and `.distinct()` mean, the SQL that gives it on every reference server, and `reductions.json` established by a run
 
-2026-11-28 · provisional · issue #31 · the scope and rulings 1 to 10 below are the coordinator's, for the owner to confirm or change
+2026-11-27 · accepted · issue #31 · the scope and rulings 1 to 10 below are the coordinator's and **provisional**: the owner's to confirm or change (issues #31 and #166)
 
 **Context.** Issue #31 (A9): every reduction means the same thing whatever the server's settings say. Before this record `count`, `sum`, `mean`, `min`, `max`, `nunique`, `quantile` and `.where` had lowerings (decision 0006), and everything else refused by name: `std`, `var`, `cov`, `corr`, `wavg`, `first`, `last`, `ewm`, `.distinct()`, and every option but quantile's `p`. `spec/data/reductions.json` had no established cell: 300 were unknown. Experiment E19 measured, for each kernel and combinator set of scope `none`, which SQL gives what spec §5.3 and S3, S4, S5, S11 and S12 say. It ran on the embedded engine, on 26.8.49.6 under both analyzers, and on 26.11.4.11, under both values of `aggregate_functions_null_for_empty`, as the server stands and with every expression and aggregate compiled at first sight.
 
@@ -16,7 +16,7 @@
    - `var`, `std` and `cov` with ddof 0 of one value or one pair are 0. With ddof 1 they are NULL, and `corr` below two pairs is NULL. S12 says so. The comment on `std` in `src/expr.ts` follows.
    - `corr` where a side does not vary is NaN, which is what 0/0 is.
    - `wavg(w)` is Σ(x·w) / Σw as a true division (S14), over the rows where both are present. An empty joint sample is NULL. Weights that sum to zero give NaN where the numerator is zero, and ±inf by its sign otherwise: what the formula gives when written by hand (§10's fixture writes `sum(price * qty) / sum(qty)`). There is no zero-weight guard. This overrules the recommendation of E19's first answer, so that `corr` with no variance and `wavg` with no weight are one case.
-   - An infinity among the values makes every variance NaN: a deviation from an infinite mean is inf − inf.
+   - An infinity among the values makes `var`, `std` and `corr` NaN: a deviation from an infinite mean is inf − inf. A `cov` with an infinity among its values is NaN or an infinity, by the order in which the server meets the rows: over the same four rows, arranged four ways, every engine gave both (E19, `infinity.ts`). No rule promises one of them, and §17 says so. One value alone is not in doubt: under ddof 0 it is (x − x)², NaN, and the term of point 4 makes it so on every server.
 
 3. *`.distinct()` (ruling 5).* It is the reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (every NaN one value, −0 the value 0), after `.where`.
    - It is `ok` for every kernel that takes an argument, `wavg` included (over distinct pairs). `min`, `max` and `nunique` keep their form.

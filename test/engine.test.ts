@@ -1325,7 +1325,7 @@ const measured = (r: any) => ({
   c1: r.x.cov(r.y), c0: r.x.cov(r.y, { ddof: 0 }), r: r.x.corr(r.y), wx: r.x.wavg(r.w), wi: r.i.wavg(r.w), m2: r.x.sum({ minCount: 2 }), sn: r.w.sumOrNull(),
 });
 
-test("S12, S3, S4, S21 [fixture]: var, std and cov are NULL below ddof + 1 values and corr below two pairs, NaN where a value is NaN or infinite, over the pairs where both are present; wavg is Σ(x·w)/Σw over them; sum({ minCount }) and sumOrNull() are NULL below their count, whatever the settings (decision 0041)", () => {
+test("S12, S3, S4, S21 [fixture]: var, std and cov are NULL below ddof + 1 values and corr below two pairs, NaN where a value is NaN or the one value is infinite, over the pairs where both are present; wavg is Σ(x·w)/Σw over them; sum({ minCount }) and sumOrNull() are NULL below their count, whatever the settings (decision 0041)", () => {
   const { stats: table, none } = stats();
   const frame = table.groupBy("g").agg(measured as never).sortBy("g");
   // By hand, group by group (x; the pairs of x and y; the pairs of x and w):

@@ -173,9 +173,23 @@ The rules were silent on these. The coordinator ruled on each for decision 0041,
 - *Fewer than ddof + 1 values is NULL.* `var` and `std` with ddof 0 of one value are 0, and `cov` with ddof 0 of one pair is 0. `corr` is NULL below two pairs. S12 now says so.
 - *`corr` where one side does not vary is NaN*, as every engine gives it: 0/0.
 - *`wavg` is Σ(x·w)/Σw as a true division* over the joint sample. Weights that sum to zero give NaN or ±inf, as the formula does. An empty joint sample is NULL.
-- *An infinity among the values makes every variance NaN*, as IEEE arithmetic does: a deviation from an infinite mean is inf − inf. One infinity alone, under ddof 0, is NaN too: (x − x)².
+- *An infinity among the values makes `var`, `std` and `corr` NaN*: a deviation from an infinite mean is inf − inf. One infinity alone, under ddof 0, is NaN too: (x − x)². A `cov` with an infinity among several values is not one answer: it depends on the order in which the server meets the rows (the next section), and no rule promises one.
 - *The sample of a two-argument kernel is joint* (S21): a row counts where neither argument is NULL. Every engine's kernel already skips such a row, and only the guard's count had to be written so.
 - *`.distinct()` is the reduction over distinct values, or distinct pairs, under S5's equality*, for every kernel that takes an argument.
+
+## An infinity among the values
+
+`run.ts` asks each statistic over one input with an infinity, in one order, and every engine gave NaN. The long run of the differential test then met a covariance that was −inf on the server. So `infinity.ts` asks the same four rows, (3, 3), (1.5, inf), (3, 3) and (2, 7), in four physical arrangements (one insert with the infinity second, last and first, and a part for each row), on a Memory and a MergeTree table, with one thread and with four: sixteen runs on each engine.
+
+| Kernel, over the column with the infinity | Embedded 26.11.1.1 | 26.8.49.6 | 26.11.4.11 |
+| :-- | :-- | :-- | :-- |
+| `varSampStable`, `varPopStable`, `stddevSampStable`, `stddevPopStable`, `varSampStableDistinct` | nan | nan | nan |
+| `corrStable`, `corrStableDistinct` | nan | nan | nan |
+| `covarSampStable`, `covarPopStable`, `covarSampStableDistinct` | **−inf or nan, by the order** | **−inf or nan** | **−inf or nan** |
+| `avgWeightedOrNull`, the infinity a weight | nan | nan | nan |
+| `avgWeightedOrNull`, the infinity a value | inf | inf | inf |
+
+With the infinity last in its insert the covariance is −inf, and NaN with it first or second; with a part for each row and four threads it is one or the other by the run, and on 26.11.4.11 the sample and the population covariance of one run differed. The exact value is neither: a deviation from an infinite mean is inf − inf. So decision 0041 says NaN of `var`, `std` and `corr`, and of `cov` only that it is NaN or an infinity, which §17 lists beside the overflow of a deviation on the way. The reference interpreter calls both `float-statistic-range` and the differential test does not compare them.
 
 ## What was run
 
@@ -183,6 +197,9 @@ The rules were silent on these. The coordinator ruled on each for decision 0041,
 node --no-warnings experiments/E19/run.ts                                                 # results/embedded.json
 NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28123 node --no-warnings experiments/E19/run.ts   # results/26.8.49.6.json
 NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28141 node --no-warnings experiments/E19/run.ts   # results/26.11.4.11.json
+node --no-warnings experiments/E19/infinity.ts                                                             # results/infinity-embedded.json
+NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28123 node --no-warnings experiments/E19/infinity.ts   # results/infinity-26.8.49.6.json
+NO_PROXY=127.0.0.1 CHDF_ENGINE_URL=http://127.0.0.1:28141 node --no-warnings experiments/E19/infinity.ts   # results/infinity-26.11.4.11.json
 ```
 
 Every candidate was asked over every input of its kind:
