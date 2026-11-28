@@ -124,7 +124,9 @@ test("§5.3: reductions.json holds every cell of the contracts once: those of sc
   assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [...rest, { ...first!, kernel: "mode" }] }).join("\n"), /mode \[\] \S+ is not a cell of the contracts/);
   assert.match(reductionsProblems(spec, contracts, { ...reductions, servers: [] }).join("\n"), /no server is named/);
   assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [{ ...first!, waits: undefined }, ...rest] }).join("\n"), /does not say what it waits for/);
-  assert.match(reductionsProblems(spec.replace("`wavg`, ", ""), contracts, reductions).join("\n"), /spec §5\.3 lists the kernels/);
+  // The kernel is taken out of §5.3's own list, by its neighbours there: the spec names `wavg` in other places too.
+  assert.ok(spec.includes("`quantile`, `wavg`, `first`"));
+  assert.match(reductionsProblems(spec.replace("`quantile`, `wavg`, `first`", "`quantile`, `first`"), contracts, reductions).join("\n"), /spec §5\.3 lists the kernels/);
   // The scopes are the contracts' five, with `roll` split by its frame (decision 0027).
   assert.deepEqual([...new Set([...reductions.cells, ...reductions.unknown].map((cell) => cell.scope))], ["none", "roll.time", "roll.rows", "cum", "over"]);
   assert.match(reductionsProblems(spec.replace("`roll.time` and `roll.rows`", "`roll`"), contracts, reductions).join("\n"), /spec §5\.3 lists the scopes none, roll, cum, over, and the contracts none, roll\.time, roll\.rows, cum, over/);
