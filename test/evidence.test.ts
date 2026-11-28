@@ -44,16 +44,24 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
   const across = refusal(() => trades.agg((r: any) => ({ f: r.px.first() })).sql())!;
   assert.equal(across.code, "E-ORDER");
   assert.match(across.message, /^E-ORDER: The first of "px" depends on the order of rows, and its order by "ts", "seq", the frame's event time and tie-break as no orderBy is given, covers no key set with uniqueness evidence/);
-  assert.match(across.message, /Order by columns that tell the rows of a partition apart, declare eventTime with tieBreakSeq, or state law\.unique\(\) of them with expect before this verb\.$/);
+
   // Each operation that depends on the order of rows, in a partition that the keys cover and in one they do not.
   const cases: [string, (r: any) => unknown, (r: any) => unknown][] = [
     ["last", (r) => r.px.last(), (r) => r.px.last({ orderBy: "ts" })],
-    ["ewm", (r) => r.px.ewm({ halflife: "1h" }), (r) => r.px.ewm({ halflife: { rows: 3 }, orderBy: ["ts", "seq"] })],
+    ["ewm", (r) => r.px.ewm({ halflife: { rows: 3 }, orderBy: ["ts", "seq"] }), (r) => r.px.ewm({ halflife: "1h", orderBy: "ts" })],
   ];
   for (const [kernel, total, partial] of cases) {
     assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ m: total(r) }))), "E-CAPABILITY", kernel);
-    assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ m: partial(r) }))), kernel === "last" ? "E-ORDER" : "E-CAPABILITY", kernel);
+    assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ m: partial(r) }))), "E-ORDER", kernel);
   }
+  // What would make it total is said: the column of the nearest key set that the partition and the order lack.
+  assert.match(across.message, /Add "sym" to the partition or to the order: with them it covers a key set that tells rows apart\.$/);
+  // An order by expressions alone names no column, and covers nothing.
+  assert.match(refusal(() => trades.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: [r.qty.add(1)] }) })).sql())!.message, /its order, by expressions alone, which name no column, covers no key set|its partition by "sym" and its order, by expressions alone, which name no column, cover no key set/);
+  // A bucket is coarser than the column it rounds: it bounds no partition by that column (a resample has no lowering yet; ledger() says what compiling will).
+  const grouped = tables().trades.groupBy(["sym", "ts"]).agg((r: any) => ({ q: r.qty.sum() }));
+  assert.equal(refusal(() => grouped.resample("1h", { on: "ts" }).agg((r: any) => ({ f: r.q.first({ orderBy: "sym" }) })).ledger())?.code, "E-ORDER");
+  assert.equal(refusal(() => grouped.resample("1h", { on: "ts", by: "sym" }).agg((r: any) => ({ f: r.q.first({ orderBy: "ts" }) })).ledger())?.code, undefined);
   // A shift, a running total and a window of rows, by their partition and their order.
   for (const [what, make] of [
     ["shift", (r: any, by: unknown) => r.px.shift(1, { by })],
@@ -130,13 +138,19 @@ test("§8.4: evidence is kept by the verbs that keep a row once and its columns,
   assert.equal(holds(plain.latestBy({ key: "sym", orderBy: "ts" }), "sym"), "proved");
   // A union of two frames whose rows are each unique can hold a row twice.
   assert.equal(holds(grouped.union(grouped), "sym", "ts"), "E-LAW");
-  // A join keeps a left row once where it cannot repeat one: m:1, 1:1, semi, anti, and an as-of join.
+  // A semi or an anti join and an as-of join give a left row once by what they are. A join that expects 1:1 or m:1 says so,
+  // and a left row is once only as surely as that: the set is assumed, or checked where the join validates it. One that
+  // expects neither can repeat a row.
   const { trades, quotes } = tables();
   const left = trades.groupBy(["sym", "ts"]).agg((r: any) => ({ q: r.qty.sum() }));
-  for (const [how, kept] of [[{ expect: "m:1" }, "proved"], [{ expect: "1:1" }, "proved"], [{ how: "semi" }, "proved"], [{ how: "anti" }, "proved"], [{ expect: "1:m" }, "E-LAW"], [{}, "E-LAW"]] as const) {
+  for (const [how, kept] of [[{ how: "semi" }, "proved"], [{ how: "anti" }, "proved"], [{ expect: "m:1" }, "E-LAW"], [{ expect: "1:1", validate: true }, "E-LAW"], [{ expect: "1:m" }, "E-LAW"], [{}, "E-LAW"]] as const) {
     assert.equal(holds(left.join(quotes, { on: "sym", suffix: "_q", ...how }), "sym", "ts"), kept, JSON.stringify(how));
   }
   assert.equal(holds(left.asofJoin(quotes, { on: ["sym"], time: ["ts", "ts"], tieBreak: "unique", suffix: "_q" }), "sym", "ts"), "proved");
+  // As evidence for an order the assumed set serves, and the order rests on the join's expect, which the ledger lists.
+  const joined = left.join(quotes, { on: "sym", expect: "m:1", suffix: "_q" }).groupBy("sym").agg((r: any) => ({ f: r.q.first({ orderBy: "ts" }) }));
+  assert.deepEqual(joined.ledger().entries.map((entry: { source: string }) => entry.source), ["joinExpect"]);
+  assert.deepEqual(left.join(quotes, { on: "sym", expect: "m:1", validate: true, suffix: "_q" }).expect(law.unique("sym", "ts"), { check: true }).ledger().laws.map((one: { verdict: string }) => one.verdict), ["checked"]);
 });
 
 // ---- §8.3: laws -------------------------------------------------------------------------------------
@@ -146,15 +160,20 @@ test("§8.3: a law is proved, or checked, or assumed, or it is E-LAW; a proved o
   const ledger = (frame: any): Ledger => frame.ledger();
   assert.deepEqual(ledger(plain.expect(law.notNull("qty"))), { laws: [{ law: { kind: "notNull", columns: ["qty"] }, verdict: "proved" }], entries: [] });
   assert.equal(refusal(() => plain.expect(law.notNull("note")).ledger())?.message, 'E-LAW: The law notNull("note") is not proved: the type of "note" can hold NULL. State it with { check: true } to have a query check it when the plan runs, or with { assume: true } to rely on it unverified, which the ledger records.');
-  assert.match(refusal(() => plain.expect(law.unique("sym")).sql())!.message, /^E-LAW: The law unique\("sym"\) is not proved: no aggregation, distinct or pick of the latest row beneath it makes those keys unique\./);
+  assert.match(refusal(() => plain.expect(law.unique("sym")).sql())!.message, /^E-LAW: The law unique\("sym"\) is not proved: nothing proves a key set among those keys unique here \(an aggregation, distinct or the pick of the latest row proves one, and a join or a union that can repeat a row loses it\)\./);
   // Assumed: in the ledger, at the verb that stated it.
   assert.deepEqual(ledger(plain.filter((r: any) => r.qty.gt(1)).expect(law.unique("sym", "ts"), { assume: true })), {
     laws: [{ law: { kind: "unique", keys: ["sym", "ts"] }, verdict: "assumed" }],
     entries: [{ verdict: "assumed", source: "law", what: 'unique("sym", "ts")', verb: 2 }],
   });
   // Checked: still to be checked where the plan runs, and that query is the terminals' (W4), so sql() refuses it by name.
-  assert.deepEqual(ledger(plain.expect(law.unique("sym"), { check: true })).laws, [{ law: { kind: "unique", keys: ["sym"] }, verdict: "checked", pending: true }]);
-  assert.match(refusal(() => plain.expect(law.unique("sym"), { check: true }).sql())!.message, /^E-CAPABILITY: Compiling expect\(law\.unique\(\.\.\.\), \{ check: true \}\)/);
+  const checked = plain.expect(law.unique("sym"), { check: true });
+  assert.deepEqual(ledger(checked).laws, [{ law: { kind: "unique", keys: ["sym"] }, verdict: "checked", pending: true }]);
+  assert.match(refusal(() => checked.sql())!.message, /^E-CAPABILITY: Compiling expect\(law\.unique\(\.\.\.\), \{ check: true \}\)/);
+  // A plan as data with such a law is one pass 1 takes: a catalog makes a frame of it with the same ledger, and refuses to compile it the same.
+  const fromData = (catalog(snapshot(NONE, NONE)) as any).frame(read(checked));
+  assert.deepEqual(ledger(fromData), ledger(checked));
+  assert.equal(refusal(() => fromData.sql())?.message, refusal(() => checked.sql())?.message);
   // What is proved is proved, whatever its author would have accepted: no check to run, and nothing assumed.
   assert.deepEqual(ledger(plain.expect(law.notNull("qty"), { assume: true }).expect(law.notNull("qty"), { check: true })).laws.map((one) => one.verdict), ["proved", "proved"]);
   // The causal law is proved by checkCausal, which comes with the time verbs.
@@ -173,14 +192,19 @@ test("§8.3: the ledger lists what a plan relied on without proof: assumed laws 
   // What is stated of nothing, the default m:m, claims nothing.
   assert.deepEqual(trades.join(quotes, { on: "sym", suffix: "_q" }).ledger(), { laws: [], entries: [] });
   assert.deepEqual(trades.asofJoin(quotes, { on: ["sym"], time: ["ts", "ts"], tieBreak: "unique", suffix: "_q" }).ledger().entries.map((entry: { source: string }) => entry.source), ["tieBreak"]);
-  assert.deepEqual(trades.select((r: any) => ({ id: r.sym.as(t.UUID) })).ledger().entries, [{ verdict: "assumed", source: "as", what: "An expression is taken to be UUID.", verb: 1 }]);
-  // An entry relied on twice is listed once; what the other side of a join relied on is listed without a place on this chain.
+  assert.deepEqual(trades.select((r: any) => ({ id: r.sym.as(t.UUID) })).ledger().entries, [{ verdict: "assumed", source: "as", what: 'An expression of "id" is taken to be UUID.', verb: 1 }]);
+  // What the other side of a join relied on is a claim about that frame: listed after this chain's, without a place on it.
   const laws = trades.expect(law.unique("sym"), { assume: true });
   const both = laws.join(quotes.expect(law.unique("sym"), { assume: true }), { on: "sym", expect: "1:1", suffix: "_q" }).ledger();
   assert.deepEqual(both.entries, [
     { verdict: "assumed", source: "law", what: 'unique("sym")', verb: 1 },
     { verdict: "assumed", source: "joinExpect", what: 'The join on "sym" expects 1:1, and nothing validates it.', verb: 2 },
+    { verdict: "assumed", source: "law", what: 'unique("sym")' },
   ]);
+  // A stated type, wherever a verb holds an expression, named by the output it makes; one relied on twice by a chain is listed once.
+  assert.deepEqual(trades.select((r: any) => ({ a: r.sym.as(t.UUID), b: r.venue.as(t.UUID) })).ledger().entries.map((entry: { what: string }) => entry.what), ['An expression of "a" is taken to be UUID.', 'An expression of "b" is taken to be UUID.']);
+  assert.equal(trades.join(quotes, { on: "sym", where: (l: any, r: any) => l.px.as(t.Float64).gt(r.px), suffix: "_q" }).ledger().entries[0].source, "as");
+  assert.equal(trades.latestBy({ key: "sym", orderBy: [trades.c.px.as(t.Float64)] }).ledger().entries[0].source, "as");
   assert.deepEqual(both.laws, [{ law: { kind: "unique", keys: ["sym"] }, verdict: "assumed" }, { law: { kind: "unique", keys: ["sym"] }, verdict: "assumed" }]);
 });
 

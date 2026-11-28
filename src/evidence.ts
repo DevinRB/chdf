@@ -18,7 +18,7 @@
 import type { Law, LawRequirement, LawResult, Ledger, LedgerEntry } from "../spec/contracts.ts";
 import { ChdfError } from "./errors.ts";
 import type { Node } from "./expr.ts";
-import type { PlanNode, SortKey } from "./plan.ts";
+import type { Named, PlanNode, SortKey } from "./plan.ts";
 import type { Facts } from "./roles.ts";
 import type { Col } from "./sql.ts";
 
@@ -45,6 +45,7 @@ export interface Proof {
 export const NO_PROOF: Proof = Object.freeze({ unique: Object.freeze([]), laws: Object.freeze([]), entries: Object.freeze([]), refused: undefined });
 
 const RANK: Readonly<Record<Strength, number>> = { proved: 0, checked: 1, assumed: 2 };
+const weakest = (a: Strength, b: Strength): Strength => (RANK[a] >= RANK[b] ? a : b);
 const quote = (name: string): string => JSON.stringify(name);
 const listed = (names: readonly string[]): string => names.map(quote).join(", ");
 /** A law as its author wrote it. */
@@ -117,8 +118,9 @@ function expressions(node: PlanNode): (readonly [Node, readonly string[]])[] {
     case "project": return node.exprs.map(([, one]) => [one, []] as const);
     case "sort": return node.keys.map((key) => [key.expr, []] as const);
     case "aggregate": {
-      // A reduction is evaluated in its group: the rows that share the keys, and the bucket.
-      const group = [...(node.bucket ? [columnOf(node.bucket.on)] : []), ...node.keys.map(([, key]) => columnOf(key))].filter((name): name is string => name !== undefined);
+      // A reduction is evaluated in its group: the rows that share the keys and the bucket. A bucket is a column's values
+      // rounded down, coarser than the column, so it bounds no partition by any column of the input.
+      const group = node.keys.map(([, key]) => columnOf(key)).filter((name): name is string => name !== undefined);
       return [...node.keys.map(([, key]) => [key, []] as const), ...node.measures.map(([, one]) => [one, group] as const)];
     }
     default: return [];
@@ -175,8 +177,13 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[]):
       const keys = node.key.map(columnOf);
       return keys.every((key) => key !== undefined) ? [...from, { keys: keys as string[], verdict: "proved" }] : from;
     }
-    // A left row that a join cannot repeat is there once still, under its own names.
-    case "join": return node.how === "semi" || node.how === "anti" || node.expect === "1:1" || node.expect === "m:1" ? from : [];
+    // A left row that a join cannot repeat is there once still, under its own names: a semi or an anti join and an as-of join
+    // give each left row once by what they are. A join that expects 1:1 or m:1 says so, and a row is once only as surely as
+    // that is: assumed, or checked where the join validates it (§8.4).
+    case "join":
+      if (node.how === "semi" || node.how === "anti") return from;
+      if (node.expect !== "1:1" && node.expect !== "m:1") return [];
+      return from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, node.validate ? "checked" : "assumed") }));
     case "asofJoin": return from;
     default: return [];
   }
@@ -191,7 +198,7 @@ function hold(requirement: LawRequirement, unique: readonly Unique[], cols: read
   let why: string;
   if (law.kind === "unique") {
     proved = unique.some((one) => one.verdict === "proved" && one.keys.every((key) => (law.keys as readonly string[]).includes(key)));
-    why = "no aggregation, distinct or pick of the latest row beneath it makes those keys unique";
+    why = "nothing proves a key set among those keys unique here (an aggregation, distinct or the pick of the latest row proves one, and a join or a union that can repeat a row loses it)";
   } else {
     const nullable = law.columns.filter((name) => cols.find((col) => col.name === name)?.rt.nullable !== false);
     proved = !nullable.length;
@@ -225,9 +232,11 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
   const rely = (entry: LedgerEntry): void => {
     if (!entries.some((one) => one.verdict === entry.verdict && one.source === entry.source && one.what === entry.what)) entries.push(entry);
   };
+  // What another input relied on is a claim about that frame: listed beside this chain's, once among the other inputs'.
+  const others: LedgerEntry[] = [];
   for (const other of inputs.slice(1)) {
     for (const { verb: _verb, ...law } of other.laws) laws.push(law);
-    for (const { verb: _verb, ...entry } of other.entries) rely(entry);
+    for (const { verb: _verb, ...entry } of other.entries) if (!others.some((one) => one.source === entry.source && one.what === entry.what)) others.push(entry);
   }
 
   // An order-dependent operation needs an order that is total within its partition (S1, L7).
@@ -241,13 +250,18 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
         continue;
       }
       const columns = new Set([...site.partition, ...order]);
-      const ordered = `its order by ${listed(order)}${site.orderBy.length ? "" : `, the frame's event time${own.roles.tieBreakSeq !== undefined ? " and tie-break" : ""} as no orderBy is given,`}`;
+      const ordered = !order.length ? "its order, by expressions alone, which name no column," : `its order by ${listed(order)}${site.orderBy.length ? "" : `, the frame's event time${own.roles.tieBreakSeq !== undefined ? " and tie-break" : ""} as no orderBy is given,`}`;
       const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
-      const best = cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>([...from.unique, ...roles], columns);
+      const evidence = [...from.unique, ...roles];
+      const best = cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(evidence, columns);
       if (!best) {
         const within = site.partition.length ? `its partition by ${listed(site.partition)} and ${ordered} cover` : `${ordered} covers`;
+        // The key set it comes nearest to, and what it lacks of it: that is what would make it total.
+        const near = evidence.map((one) => one.keys.filter((key) => !columns.has(key))).sort((a, b) => a.length - b.length)[0];
         refused ??= new ChdfError("E-ORDER", `${capital(site.what)} depends on the order of rows, and ${within} no key set with uniqueness evidence, so rows that tie can come in either order (S1).`, {
-          suggestion: "Order by columns that tell the rows of a partition apart, declare eventTime with tieBreakSeq, or state law.unique() of them with expect before this verb.",
+          suggestion: near
+            ? `Add ${listed(near)} to the partition or to the order: with them it covers a key set that tells rows apart.`
+            : "Order by columns that tell the rows of a partition apart, declare eventTime with tieBreakSeq, or state law.unique() of them with expect before this verb.",
         });
       } else if (best.source) rely({ verdict: "assumed", source: best.source, what: best.what!, verb });
     }
@@ -278,15 +292,26 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
     default:
       break;
   }
-  // `.as(type)` states a type nothing checks (§5.5).
-  for (const [expr] of expressions(node)) for (const stated of typed(expr)) rely({ verdict: "assumed", source: "as", what: `An expression is taken to be ${stated}.`, verb });
-  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze(entries), refused, ...(before ? { before } : {}) });
+  // `.as(type)` states a type nothing checks (§5.5): wherever a verb holds an expression, named by the output it makes where it makes one.
+  for (const [name, expr] of held(node)) for (const stated of typed(expr)) rely({ verdict: "assumed", source: "as", what: `${name === undefined ? "An expression" : `An expression of ${quote(name)}`} is taken to be ${stated}.`, verb });
+  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}) });
 }
 
 const capital = (text: string): string => text[0]!.toUpperCase() + text.slice(1);
 
+/** Every expression a node holds, with the output it makes where it makes one by name. Plans it reads are not looked into. */
+function held(node: PlanNode): (readonly [string | undefined, unknown])[] {
+  const out: (readonly [string | undefined, unknown])[] = [];
+  for (const [field, value] of Object.entries(node)) {
+    if (field === "source" || field === "left" || field === "right" || field === "inputs") continue;
+    if ((field === "exprs" || field === "keys" || field === "measures") && Array.isArray(value) && value.every((one) => Array.isArray(one))) for (const [name, expr] of value as unknown as Named[]) out.push([name, expr]);
+    else out.push([undefined, value]);
+  }
+  return out;
+}
+
 /** The types `.as(type)` states inside an expression. */
-function typed(root: Node): string[] {
+function typed(root: unknown): string[] {
   const out: string[] = [];
   const todo: unknown[] = [root];
   while (todo.length) {

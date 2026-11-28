@@ -6,7 +6,7 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 49 711 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
+| `core.gzip` | 50 008 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
 | `core.gzip.max` | 60 000 B | ceiling | The ceiling of spec §3.2, raised from 30 000 B to 40 000 B by decision 0032 and to 60 000 B by the owner in decision 0043. Still a hypothesis: see "Open" below |
 | `guide.gzip` | 10 591 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the five data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
 | `types.current.instantiations` | 287 661 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
@@ -79,7 +79,7 @@ Issue #114 (decision 0037) built the 30 members that waited for the owner's ruli
 
 Issue #29, first part (decision 0047), built roles: what each node of a plan does to them, `roles()`, `rolesOf`, a catalog's overlays and `annotate`, and `E-ROLE`. The core went from 40 903 B, on `main` at b95bb4a, to 46 289 B. Of the 5 386 B, 4 440 B is `src/roles.ts`: the core's size less its size with that file emptied, which `experiments/A7/size.ts` measures. That is the rules for fifteen kinds of node, and a reason in words for each drop. The other 946 B carries roles on a frame, reads them from a snapshot and from overlays, and declares them over a frame. `chdf/guide` went from 9 985 B to 10 591 B: the rows of `verbs.json` that decision 0047 restated, each of which now says its verb's exceptions.
 
-Issue #29, second part (decision 0049), built uniqueness evidence, total order (`E-ORDER`), laws (`E-LAW`), `expect` compiling and `ledger()`. The core went from 46 289 B to 49 711 B. Of the 3 422 B, 2 554 B is `src/evidence.ts`, measured the same way: the key sets each node proves, the order check, the laws and the ledger, with the words of each refusal and entry. The other 868 B is pass 1 rebuilding `shift`, the windows and `first`, `last` and `ewm` so that their order can be checked before they are refused by name, `ledger()`, and carrying a proof on a frame. Checking a frame of 1 600 columns costs no time that can be measured: each verb looks into its own expressions, once.
+Issue #29, second part (decision 0049), built uniqueness evidence, total order (`E-ORDER`), laws (`E-LAW`), `expect` compiling and `ledger()`. The core went from 46 289 B to 50 008 B. Of the 3 719 B, 2 872 B is `src/evidence.ts`, measured the same way: the key sets each node proves, the order check, the laws and the ledger, with the words of each refusal and entry. The other 847 B is pass 1 rebuilding `shift`, the windows and `first`, `last` and `ewm` so that their order can be checked before they are refused by name, `ledger()`, and carrying a proof on a frame. Checking a frame of 1 600 columns costs no time that can be measured: each verb looks into its own expressions, once.
 
 ## Open
 

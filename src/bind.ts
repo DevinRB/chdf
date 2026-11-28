@@ -329,13 +329,10 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   compiles(root, true);
   const binder = new Binder(sources, advice);
   const frame = binder.frame(root);
-  // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name; then a law
-  // that only a query can check, which has none yet.
+  // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.
   const proof = proofOf(frame);
   if (proof.refused) throw proof.refused;
   compiles(root);
-  const pending = proof.laws.find((law) => law.pending);
-  if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
   const { cols } = frame;
   const { user } = binder;
   for (const name of bindings.keys()) {
@@ -389,5 +386,9 @@ export function bothZeros(items: readonly string[]): readonly string[] {
 
 /** The whole compiler: pass 1, then the SQL of what it bound. Every plan pass 1 binds has a lowering, so nothing refuses between the two. */
 export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration): Compiled {
-  return print(bind(root, sources, bindings), quantize);
+  const bound = bind(root, sources, bindings);
+  // A law that only a query can check is the plan's, and pass 1 takes it; the query that checks it is not written yet.
+  const pending = bound.proof.laws.find((law) => law.pending);
+  if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
+  return print(bound, quantize);
 }

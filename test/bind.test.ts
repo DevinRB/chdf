@@ -271,7 +271,8 @@ const NEGATIVE: readonly Negative[] = [
   { what: "a join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling join\(\)/, built: () => frame.join(trades, { on: "symbol", how: "semi" }), loaded: (frame.join(trades, { on: "symbol", how: "semi" }) as Frame).toIR().root },
   { what: "a conversion that is not a widening", code: "E-CAPABILITY", says: /Compiling a cast to String from UInt32/, built: () => frame.select((row: Row) => ({ x: row.qty.cast(t.String) })), loaded: project("select", [["x", { kind: "cast", arg: col("qty"), to: "String" }]]) },
   { what: "a reduction with no lowering yet, in an order that is total", code: "E-CAPABILITY", says: /Compiling first\(\)/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
-  { what: "a law that only a query can check", code: "E-CAPABILITY", says: /\{ check: true \}/, built: () => frame.expect(law.unique("symbol"), { check: true }), loaded: (frame.expect(law.unique("symbol"), { check: true }) as Frame).toIR().root },
+  // Pass 1 takes it: what refuses it is the printer's caller, which has no query to check it with (test/evidence.test.ts holds the plan as data).
+  { what: "a law that only a query can check", code: "E-CAPABILITY", says: /\{ check: true \}/, built: () => frame.expect(law.unique("symbol"), { check: true }) },
 
   // E-ORDER: what depends on the order of rows needs an order that is total within its partition (S1, L7), and pass 1 says so before it refuses the operation by name.
   { what: "S1: first with no orderBy, on a frame with no event time", code: "E-ORDER", says: /has none/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
@@ -339,7 +340,7 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
   }
   // The table, as it is reported: so a case added or lost shows.
   assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 4, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [160, 122, 21]);
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [160, 121, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
