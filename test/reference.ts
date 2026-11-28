@@ -1016,6 +1016,19 @@ class Machine {
           ranks: null,
         };
       }
+      // A law writes nothing. One that compiled without a check or an assumption was proved: it holds of these rows, or the
+      // proof that let it through is wrong (spec §8.3, §8.4).
+      case "expect": {
+        const source = this.run(node.source);
+        for (const { law, atLeast } of node.laws) {
+          if (atLeast !== "proved" || law.kind === "causal") continue;
+          const at = (law.kind === "unique" ? law.keys : law.columns).map((name) => source.cols.findIndex((col) => col.name === name));
+          const ids = source.rows.map((row) => at.map((i) => this.#identity(row[i]!)).join("\u0000"));
+          const broken = law.kind === "unique" ? new Set(ids).size !== ids.length : source.rows.some((row) => at.some((i) => row[i] === null));
+          if (broken) throw new Error(`The law ${JSON.stringify(law)} was proved, and these rows break it.`);
+        }
+        return source;
+      }
       case "distinct": {
         const source = this.run(node.source);
         const seen = new Map<string, Row>();

@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bind, compile } from "../src/bind.ts";
-import { ChdfError, ago, canonicalize, catalog, count, lit, loadPlan, param, t, tableRef, wireParams, type ErrorCode, type Plan } from "../src/index.ts";
+import { ChdfError, ago, canonicalize, catalog, count, law, lit, loadPlan, param, t, tableRef, wireParams, type ErrorCode, type Plan } from "../src/index.ts";
 import { print, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, show, shrink, tableOf, type Case } from "./generate.ts";
@@ -95,6 +95,8 @@ interface Negative {
 
 const stray = tableRef("market", "trades", { symbl: t.String, zzz: t.UInt32 });
 const r = (trades as unknown as Frame).c;
+/** The trades with a law that no two rows share a time, taken on trust: an order by time is total on it (§8.4). */
+const sequenced = (trades as unknown as Row).expect(law.unique("ts"), { assume: true }) as Row;
 const frame = trades as unknown as Row;
 const n = (ints as unknown as Frame).c;
 const m = (mixed as unknown as Frame).c;
@@ -268,7 +270,18 @@ const NEGATIVE: readonly Negative[] = [
   // E-CAPABILITY: what is built and has no lowering yet refuses by name, in pass 1, so no SQL is half written.
   { what: "a join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling join\(\)/, built: () => frame.join(trades, { on: "symbol", how: "semi" }), loaded: (frame.join(trades, { on: "symbol", how: "semi" }) as Frame).toIR().root },
   { what: "a conversion that is not a widening", code: "E-CAPABILITY", says: /Compiling a cast to String from UInt32/, built: () => frame.select((row: Row) => ({ x: row.qty.cast(t.String) })), loaded: project("select", [["x", { kind: "cast", arg: col("qty"), to: "String" }]]) },
-  { what: "a reduction with no lowering yet", code: "E-CAPABILITY", says: /Compiling first\(\)/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
+  { what: "a reduction with no lowering yet, in an order that is total", code: "E-CAPABILITY", says: /Compiling first\(\)/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
+  // Pass 1 takes it: what refuses it is the printer's caller, which has no query to check it with (test/evidence.test.ts holds the plan as data).
+  { what: "a law that only a query can check", code: "E-CAPABILITY", says: /\{ check: true \}/, built: () => frame.expect(law.unique("symbol"), { check: true }) },
+
+  // E-ORDER: what depends on the order of rows needs an order that is total within its partition (S1, L7), and pass 1 says so before it refuses the operation by name.
+  { what: "S1: first with no orderBy, on a frame with no event time", code: "E-ORDER", says: /has none/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
+  { what: "S1: first by a column that rows can share", code: "E-ORDER", says: /its order by "ts" covers no key set/, built: () => frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
+  { what: "S1: a shift whose partition and order cover no key set", code: "E-ORDER", says: /its partition by "symbol" and its order by "ts" cover no key set/, built: () => frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })), loaded: (frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })) as Frame).toIR().root },
+
+  // E-LAW: a law stated with expect and neither proved nor accepted as checked or assumed (§8.3).
+  { what: "§8.3: a uniqueness nothing beneath proves", code: "E-LAW", says: /unique\("symbol"\) is not proved/, built: () => frame.expect(law.unique("symbol")), loaded: (frame.expect(law.unique("symbol")) as Frame).toIR().root },
+  { what: "§8.3: notNull of a column whose type holds NULL", code: "E-LAW", says: /notNull\("fee"\) is not proved: the type of "fee" can hold NULL/, built: () => frame.expect(law.notNull("fee")), loaded: (frame.expect(law.notNull("fee")) as Frame).toIR().root },
 
   // E-IR: an invalid or unsupported plan, which only data can be.
   { what: "a node this version does not read", code: "E-IR", loaded: { kind: "rawQuery", sql: "SELECT 1" }, atLoad: true },
@@ -326,8 +339,8 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
     if (c.built && c.loaded !== undefined) twice++;
   }
   // The table, as it is reported: so a case added or lost shows.
-  assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 3, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [154, 116, 21]);
+  assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 4, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [160, 121, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
@@ -639,7 +652,7 @@ test("pass 1 is its own function: it returns the bound plan and writes no SQL, a
   const built = frame.filter((row: Row) => [row.side.eq(p("side")), row.qty.gt(optional("lo")), row.symbol.isIn(optional("symbols"))]).groupBy("symbol").agg((row: Row) => ({ n: count(), mean: row.price.mean() })) as Frame;
   const root = built.toIR().root as never;
   const bound = bind(root, sources, new Map<string, unknown>([["side", "BUY"], ["symbols", undefined]]));
-  assert.deepEqual(Object.keys(bound).sort(), ["cols", "facts", "flagged", "omitted", "params", "root", "sources", "unbound", "user"]);
+  assert.deepEqual(Object.keys(bound).sort(), ["cols", "facts", "flagged", "omitted", "params", "proof", "root", "sources", "unbound", "user"]);
   assert.equal(JSON.stringify(bound).includes("SELECT"), false);
   assert.deepEqual(bound.cols.map((c) => [c.name, c.rt.text, c.rt.nullable]), [["symbol", "String", false], ["n", "UInt64", false], ["mean", "Float64", true]]);
   assert.deepEqual([...bound.user].map(([name, u]) => [name, u.type, u.optional]), [["side", SIDE, false], ["lo", "UInt32", true], ["symbols", "Array(String)", true]]);

@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, count, lit, loadPlan, param, t, tableRef, wireParams } from "../src/index.ts";
+import { ChdfError, count, law, lit, loadPlan, param, t, tableRef, wireParams } from "../src/index.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
@@ -287,13 +287,14 @@ test("names: unknown, duplicate and reserved", () => {
 test("what is specified and not built says so, and a terminal with no connection is E-OFFLINE", () => {
   // A verb the contracts specify and nothing builds refuses where it is called.
   assert.equal(code(() => trades.checkCausal()), "E-CAPABILITY");
-  assert.equal(code(() => trades.ledger()), "E-CAPABILITY");
   // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
   assert.equal(trades.join(trades, { on: "symbol", how: "semi" }).toIR().root.kind, "join");
   assert.equal(code(() => trades.join(trades, { on: "symbol", how: "semi" }).sql()), "E-CAPABILITY");
-  assert.equal(code(() => trades.agg((r) => ({ s: r.price.first() })).sql()), "E-CAPABILITY");
+  // What depends on the order of rows, in an order that is total (S1): what refuses it is the lowering.
+  const ordered = trades.expect(law.unique("ts"), { assume: true }).withRoles({ eventTime: "ts" });
+  assert.equal(code(() => ordered.agg((r) => ({ s: r.price.first() })).sql()), "E-CAPABILITY");
   assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "E-CAPABILITY");
-  assert.equal(code(() => trades.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "E-CAPABILITY");
   assert.equal(code(() => trades.last("1h", { on: "ts" }).sql()), "E-CAPABILITY");
   assert.equal(code(() => trades.head(5)), "E-OFFLINE");
   assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ x: r.qty.sum().add(r.qty as never) }))), "E-COMBO");

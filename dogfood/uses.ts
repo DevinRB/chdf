@@ -68,6 +68,13 @@ type R = typeof probe.c;
 const column = (build: (r: R) => Typed<"row">) => (): AnyFrame => probe.select((r) => ({ v: build(r) }));
 const criterion = (build: (r: R) => Typed<"row", any, boolean>) => (): AnyFrame => probe.filter((r) => build(r) as never);
 const measure = (build: (r: R) => Typed<"agg">) => (): AnyFrame => probe.agg((r) => ({ v: build(r) }));
+/**
+ * The probe, with what an order needs (S1): an event time, and a law that no two rows share it, taken on trust. What
+ * depends on the order of rows is used on this frame, as a caller would.
+ */
+const sequenced = probe.withRoles({ eventTime: "ts" }).expect(law.unique("ts"), { assume: true });
+const inOrder = (build: (r: R) => Typed<"row">) => (): AnyFrame => sequenced.select((r) => ({ v: build(r) }));
+const inOrderMeasure = (build: (r: R) => Typed<"agg">) => (): AnyFrame => sequenced.agg((r) => ({ v: build(r) }));
 
 export const uses: Readonly<Record<string, () => AnyFrame>> = {
   // ---- constructors ---------------------------------------------------------
@@ -121,6 +128,12 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.expect": () => probe.groupBy("s").agg(() => ({ rows: count() })).expect(law.unique("s")),
   "Frame.withRoles": () => probe.withRoles({ entityKeys: ["s"], eventTime: "ts", dimensions: [["s", { values: ["a", "b"] }]] }),
   // What a frame says its columns mean, and what a verb on the way could not keep (L12).
+  // A law the grouping proves, and one taken on trust: the ledger has both, the second as an assumption.
+  "Frame.ledger": () => {
+    const frame = probe.groupBy(["s"]).agg((r) => ({ total: r.n.sum() })).expect(law.unique("s")).expect(law.notNull("total"), { assume: true });
+    frame.ledger();
+    return frame;
+  },
   "Frame.roles": () => {
     const frame = probe.withRoles({ entityKeys: ["s"], eventTime: "ts", measures: [["n", { kind: "additive" }]] }).groupBy(["s", "ts"]).agg((r) => ({ total: r.n.sum() }));
     frame.roles();
@@ -212,9 +225,9 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   // ---- reductions -------------------------------------------------------------
   "CommonKernels.count": measure((r) => r.q.count()),
   "CommonKernels.nunique": measure((r) => r.s.nunique({ approx: true })),
-  "CommonKernels.first": measure((r) => r.s.first({ orderBy: "ts" })),
-  "CommonKernels.last": measure((r) => r.s.last()),
-  "CommonKernels.shift": column((r) => r.n.shift(1, { by: "s", orderBy: ["ts", { by: r.n, dir: "desc" }] })),
+  "CommonKernels.first": inOrderMeasure((r) => r.s.first({ orderBy: "ts" })),
+  "CommonKernels.last": inOrderMeasure((r) => r.s.last()),
+  "CommonKernels.shift": inOrder((r) => r.n.shift(1, { by: "s", orderBy: ["ts", { by: r.n, dir: "desc" }] })),
   "OrderKernels.min": measure((r) => r.ts.min()),
   "OrderKernels.max": measure((r) => r.s.max()),
   "NumericKernels.sum": measure((r) => r.n.sum({ minCount: 2 })),
@@ -227,14 +240,14 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "NumericKernels.cov": measure((r) => r.x.cov(r.n)),
   "NumericKernels.corr": measure((r) => r.x.corr(r.n)),
   "NumericKernels.wavg": measure((r) => r.x.wavg(r.n)),
-  "NumericKernels.ewm": measure((r) => r.x.ewm({ halflife: "1h", orderBy: "ts" })),
-  "NumericKernels.diff": column((r) => r.n.diff(1, { orderBy: "ts" })),
-  "NumericKernels.pctChange": column((r) => r.x.pctChange(1, { orderBy: "ts" })),
+  "NumericKernels.ewm": inOrderMeasure((r) => r.x.ewm({ halflife: "1h", orderBy: "ts" })),
+  "NumericKernels.diff": inOrder((r) => r.n.diff(1, { orderBy: "ts" })),
+  "NumericKernels.pctChange": inOrder((r) => r.x.pctChange(1, { orderBy: "ts" })),
   "BoolKernels.sum": measure((r) => r.b.sum()),
   "BoolKernels.mean": measure((r) => r.b.mean()),
   "AggOps.where": measure((r) => r.n.sum().where(r.b)),
   "AggOps.distinct": measure((r) => r.s.count().distinct()),
-  "AggOps.cum": column((r) => r.n.sum().cum({ by: "s", orderBy: "ts" })),
+  "AggOps.cum": inOrder((r) => r.n.sum().cum({ by: "s", orderBy: "ts" })),
   "AggOps.roll": column((r) => r.n.sum().roll({ window: "1h", on: "ts", by: "s" })),
   "AggOps.over": column((r) => r.x.mean().over({ by: ["s", r.e], support: "perLeaf" })),
 };

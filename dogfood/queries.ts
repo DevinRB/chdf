@@ -8,7 +8,7 @@
 // A question that measures from "now" is given the instant. Nothing here reads
 // a clock, so the fixture pins the answer and the live report passes the time.
 
-import { count, param, type CompiledQuery, type Plan } from "../src/index.ts";
+import { count, law, param, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, members, pulls, runs } = db.chdf;
@@ -164,6 +164,8 @@ export const questions: readonly Question[] = [
           p95_s: r.duration_s.quantile(0.95),
           slowest_s: r.duration_s.max(),
         }))
+        // One row a workflow: the grouping proves it, and a later change that breaks it is E-LAW where the plan compiles (§8.3).
+        .expect(law.unique("workflow"))
         .sortBy("workflow"),
   },
   {

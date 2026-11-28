@@ -16,12 +16,13 @@
 // A chain is printed in the fewest stages these allow (pass 4), and every piece of
 // the text knows the plan node that asked for it, which is the source map.
 
-import type { FixedDuration, SourceMapEntry } from "../spec/contracts.ts";
+import type { FixedDuration, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import type { Facts } from "./roles.ts";
+import { ledgerOf, type Proof } from "./evidence.ts";
 import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
@@ -52,6 +53,8 @@ export interface Bound {
   readonly unbound: readonly ParamInfo[];
   /** What the result knows of its roles (spec §8.1). */
   readonly facts: Facts;
+  /** What the plan proves and relied on: its ledger (spec §8.3). */
+  readonly proof: Proof;
 }
 
 export interface Compiled {
@@ -68,7 +71,7 @@ export interface Compiled {
   readonly map: readonly SourceMapEntry[];
   readonly relative: readonly never[];
   readonly checks: readonly never[];
-  readonly ledger: { readonly laws: readonly never[]; readonly entries: readonly never[] };
+  readonly ledger: Ledger;
 }
 
 export const COMPILER_VERSION = "0.0.0";
@@ -622,8 +625,10 @@ class Printer {
         stage.limit = { at, n: node.n, offset: node.offset };
         return stage;
       }
-      // A declaration of roles says what the columns mean and writes nothing (spec §8.1).
+      // A declaration of roles says what the columns mean, and a law that is proved or assumed what is true of the rows: neither
+      // writes anything (spec §8.1, §8.3). A law that a query checks is refused before the printer.
       case "annotate":
+      case "expect":
         return stage;
       default:
         return defect(node.kind);
@@ -1317,6 +1322,6 @@ export function print(bound: Bound, quantize?: FixedDuration): Compiled {
     },
     relative: Object.freeze([]),
     checks: Object.freeze([]),
-    ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+    ledger: ledgerOf(bound.proof),
   });
 }

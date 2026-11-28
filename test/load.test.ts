@@ -555,7 +555,8 @@ test("L13 [fixture]: an operator nested inside itself grows the SQL linearly in 
   for (const name of [...Object.keys(NESTED), ...Object.keys(NOT_NESTED), ...TAKES_EXPRESSION]) assert.ok(listed.has(name), `${name} is not an operator the guide lists`);
   for (const name of TAKES_EXPRESSION) assert.ok((NESTED[name] ?? []).some((recipe) => recipe.side === "argument") || name in ARGUMENT_NOT_NESTED, `${name}() takes an expression as an argument: nest it on that side too, or say why it cannot be`);
   for (const name of Object.keys(ARGUMENT_NOT_NESTED)) assert.ok((TAKES_EXPRESSION as readonly string[]).includes(name), `${name} is not listed as taking an expression`);
-  const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), z: t.Decimal(18, 0), w: t.Decimal(76, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) });
+  // An event time and a tie-break: an operation that depends on the order of rows has a total one here (S1).
+  const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), z: t.Decimal(18, 0), w: t.Decimal(76, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) }).withRoles({ eventTime: "at", tieBreakSeq: "i" });
   const model = chdf.catalog(snapshotOf([snapshotTable("x", "y", [["n", "Nullable(Int32)"], ["i", "Int32"], ["f", "Float64"], ["nf", "Nullable(Float64)"], ["d", "Decimal(18, 4)"], ["z", "Decimal(18, 0)"], ["w", "Decimal(76, 4)"], ["b", "Bool"], ["nb", "Nullable(Bool)"], ["s", "String"], ["day", "Date"], ["at", "DateTime('UTC')"], ["a", "Array(Int32)"]])]));
   const nested = (recipe: Nest, depth: number): { sql(): { sql: string } } => {
     if (recipe.asData) {
@@ -750,7 +751,7 @@ test("L15 [property]: a generated plan has one canonical form, one hash and one 
       assert.fail(`seed ${seed}: ${sameEveryWay(least) ?? wrong}\nshrunk from ${steps.length} steps to ${least.length}: ${JSON.stringify(least)}`);
     }
   }
-  assert.deepEqual([...kinds].sort(), ["agg", "assign", "bind", "distinct", "distinctValues", "drop", "filter", "limit", "pipe", "rename", "select", "selectAs", "sortBy", "valueCounts"], "the generator reaches every verb");
+  assert.deepEqual([...kinds].sort(), ["agg", "assign", "bind", "distinct", "distinctValues", "drop", "expect", "filter", "limit", "pipe", "rename", "select", "selectAs", "sortBy", "valueCounts"], "the generator reaches every verb");
   assert.ok(verbs > 3000, `${verbs} verbs over 400 plans`);
   // The shrinker finds the step that matters: a property that fails on any chain with a drop shrinks to that drop.
   // (A chain that opens with the drop: every step after it can go, last first, and none before it has to stay for it.)

@@ -15,8 +15,8 @@
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { fail, fixFor, nearest, notYet } from "./errors.ts";
 import { Ex, Placeholder, count, noNaN, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
-import { Fr, after, factsOf, listed } from "./frame.ts";
-import type { Named, PlanNode } from "./plan.ts";
+import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
+import type { Named, PlanNode, SortKey } from "./plan.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
 import { ANY, nullable, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
@@ -32,7 +32,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
+const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
 const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg)$/;
 /** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
@@ -75,15 +75,19 @@ function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean;
 const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago() and last", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
 const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
 
-/** A loop over an explicit stack, so a deep plan costs no stack (L13). */
-function compiles(root: PlanNode): void {
+/**
+ * A loop over an explicit stack, so a deep plan costs no stack (L13). `first` passes over what depends on the order of
+ * rows: pass 1 holds its order to the frame's evidence (S1) before anything that has no lowering refuses by name.
+ */
+function compiles(root: PlanNode, first = false): void {
   const todo: unknown[] = [root];
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean };
+    const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && /^(first|last|ewm)$/.test(node.kernel!)));
     const waits =
-      node.kind === undefined || Array.isArray(value) ? undefined
+      node.kind === undefined || Array.isArray(value) || ordered ? undefined
       : !LOWERED.test(node.kind) ? written(node.kind === "builtin" ? node.name! : node.scope?.kind ?? node.kind)
       : node.side ? "a reference to one side of a join"
       : node.bucket ? "resample()"
@@ -91,8 +95,10 @@ function compiles(root: PlanNode): void {
       : node.kind !== "agg" ? undefined
       : reduction(node as Parameters<typeof reduction>[0]);
     if (waits) notYet(`Compiling ${waits}`);
-    // The roles a declaration holds are data: a measure has a kind and a length of time has one, and neither is a node.
-    if (node.kind === "annotate") todo.push((value as { source: unknown }).source);
+    // The roles a declaration holds and the laws an `expect` states are data: a measure has a kind and so has a law, and neither is a node.
+    if (node.kind === "annotate" || node.kind === "expect") todo.push((value as { source: unknown }).source);
+    // Passed over now, what depends on the order of rows has its expressions looked into, and not its scope or its options, which are data.
+    else if (ordered) todo.push(...expressionsOf(value as Node));
     // Pushed one by one: a list may be longer than a call takes arguments.
     else for (const part of Object.values(value)) todo.push(part);
   }
@@ -100,11 +106,21 @@ function compiles(root: PlanNode): void {
 
 // ---- the plan, given again to the builders ------------------------------------------
 
+/** The expressions an order-dependent node holds: what it reads, its partition and its order. */
+function expressionsOf(node: Node): unknown[] {
+  const keys = (sort: readonly SortKey[] | undefined): unknown[] => (sort ?? []).map((key) => key.expr);
+  if (node.kind === "shift") return [node.arg, ...node.by, ...keys(node.orderBy)];
+  if (node.kind === "window") return [node.body, ...node.scope.by, ...(node.scope.kind === "cum" ? keys(node.scope.orderBy) : node.scope.kind === "roll" ? (node.scope.frame.kind === "rows" ? keys(node.scope.frame.orderBy) : [node.scope.frame.on]) : [])];
+  return node.kind === "agg" ? [...node.args, node.where, ...keys(node.options.orderBy)] : [];
+}
+
 /** The method of an expression that makes each operator. */
 const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
 /** A comparison with its sides exchanged, where that is another operator. */
 const TURNED: Readonly<Record<string, string>> = { LT: "GT", LTE: "GTE", GT: "LT", GTE: "LTE" };
 type Call = Record<string, (...args: unknown[]) => Ex>;
+/** The scopes of a reduction, as pass 1 calls them with what a plan holds. */
+type Scoped = Record<"over" | "cum" | "roll", (options: object) => Ex>;
 type Param = Extract<Node, { kind: "param" }>;
 const untyped = (node: Node): node is Param => node.kind === "param" && node.type === undefined;
 const NONE: ReadonlyMap<string, unknown> = new Map();
@@ -227,9 +243,13 @@ class Binder {
         // The condition first: it is written first.
         const where = node.where && this.ex(node.where, c, true);
         const [arg, other] = node.args.map((part) => ex(part));
-        const { p, ddof, minCount } = node.options;
+        const { p, ddof, minCount, orderBy, halflife } = node.options;
+        // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
+        const order = orderBy && { orderBy: orderBy.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })) };
         const made =
           !arg ? count()
+          : node.kernel === "first" || node.kernel === "last" ? arg[node.kernel](order)
+          : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })
           : node.kernel === "quantile" ? arg.quantile(Number(p))
           : node.kernel === "sum" && minCount !== undefined ? arg.sum({ minCount })
           : node.kernel === "std" || node.kernel === "var" ? arg[node.kernel]({ ddof })
@@ -239,8 +259,25 @@ class Binder {
         const restricted = where ? made.where(where) : made;
         return node.distinct ? restricted.distinct() : restricted;
       }
+      // What depends on the order of rows is rebuilt so that its order is held to the frame's evidence (S1, L7). None of it
+      // has a lowering yet: the check of lowerings that follows refuses it by name.
+      case "shift":
+        return ex(node.arg).shift(node.n, { by: node.by.map((key) => ex(key)), orderBy: sorted(node.orderBy) });
+      case "window": {
+        const { scope } = node;
+        const body = ex(node.body) as unknown as Scoped;
+        const by = scope.by.map((key) => ex(key));
+        if (scope.kind === "over") return body.over({ by, support: scope.support });
+        if (scope.kind === "cum") return body.cum({ by, orderBy: sorted(scope.orderBy), support: scope.support });
+        const { frame } = scope;
+        const shape = frame.kind === "rows" ? { rows: frame.n, orderBy: sorted(frame.orderBy) } : { window: `${frame.length.ns}ns`, on: ex(frame.on), closed: frame.closed };
+        return body.roll({ ...shape, by, minPeriods: scope.minPeriods, support: scope.support });
+      }
       default:
         return notYet(`Compiling ${node.kind}`);
+    }
+    function sorted(keys: readonly SortKey[]): unknown[] {
+      return keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls }));
     }
   }
 
@@ -276,6 +313,8 @@ class Binder {
       case "sort": return frame.sortBy(...node.keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })));
       case "limit": return frame.limit(node.n, { offset: node.offset });
       case "annotate": return frame.withRoles(node.roles);
+      // Laws, stated again in their order: one node, held to the frame they were stated on.
+      case "expect": return node.laws.reduce((made, { law, atLeast }) => made.expect({ law }, atLeast === "checked" ? { check: true } : atLeast === "assumed" ? { assume: true } : undefined), frame);
       default: return notYet(`Compiling ${node.kind}()`);
     }
   }
@@ -287,9 +326,13 @@ class Binder {
  * by name. `advice`, when given, is filled with what `advise()` reports. It changes nothing that is bound.
  */
 export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[]): Bound {
-  compiles(root);
+  compiles(root, true);
   const binder = new Binder(sources, advice);
   const frame = binder.frame(root);
+  // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.
+  const proof = proofOf(frame);
+  if (proof.refused) throw proof.refused;
+  compiles(root);
   const { cols } = frame;
   const { user } = binder;
   for (const name of bindings.keys()) {
@@ -324,7 +367,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
-  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame) };
+  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof };
 }
 
 /**
@@ -343,5 +386,9 @@ export function bothZeros(items: readonly string[]): readonly string[] {
 
 /** The whole compiler: pass 1, then the SQL of what it bound. Every plan pass 1 binds has a lowering, so nothing refuses between the two. */
 export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration): Compiled {
-  return print(bind(root, sources, bindings), quantize);
+  const bound = bind(root, sources, bindings);
+  // A law that only a query can check is the plan's, and pass 1 takes it; the query that checks it is not written yet.
+  const pending = bound.proof.laws.find((law) => law.pending);
+  if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
+  return print(bound, quantize);
 }

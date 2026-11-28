@@ -22,7 +22,8 @@ test("§5.3 [property]: every cell of reductions.json is what running the SQL ch
 });
 
 test("§5.3 [fixture]: pass 1 compiles a reduction of scope none exactly where its cell is ok, and refuses it by name where the cell is not established", () => {
-  const table = tableRef(DATABASE, "reductions", { x: t.Nullable(t.Float64), y: t.Float64, k: t.UInt8 });
+  // An event time and a tie-break, so that first, last and ewm have a total order (S1) and what refuses them is the lowering.
+  const table = tableRef(DATABASE, "reductions", { x: t.Nullable(t.Float64), y: t.Float64, k: t.UInt8, ts: t.DateTime64(3, "UTC"), seq: t.UInt64 }).withRoles({ eventTime: "ts", tieBreakSeq: "seq" });
   const kernel = (name: string, r: any): any => {
     switch (name) {
       case "cov": case "corr": case "wavg": return r.x[name](r.y);
