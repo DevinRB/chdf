@@ -2,7 +2,7 @@
 
 Issues #32 (A10) and #160, for decision 0045. Spec S13, S14 and S27.
 
-**Hypothesis.** For each numeric operator there is SQL that gives what the rules say over every pair of values of every pair of types: the exact answer, or a failed query where the answer does not fit its type. It does so on the embedded engine, on 26.8 under both analyzers and on the newest release, whatever the session says of decimal overflow, of short-circuit evaluation and of compiled expressions, whether an operand can be NULL or not, and whatever a table stores under a NULL. And it writes each operand once.
+**Hypothesis.** For each numeric operator there is SQL that gives what the rules say over every pair of values of every pair of types: the exact answer, or a failed query where the answer does not fit its type. It does so on the embedded engine, on 26.8 under both analyzers and on the newest release, whatever the session says of decimal overflow, of short-circuit evaluation and of compiled expressions, whether an operand can be NULL or not, whatever a table stores under a NULL, and whatever parameters the statement holds beside it. And it writes each operand once.
 
 **Answer.** Yes, as far as 256 bits go. Every proposed form below was right in every row, on all three engines, under every profile. A run asks every form, and beside it the operator as the server takes it, over every pair of the values of two types:
 
@@ -30,7 +30,7 @@ No profile changed what a proposed form answered, so the forms rest on no settin
 
 ## The proposed forms
 
-`a` and `b` are the operands as the printer writes them, `Sa` and `Sb` their places, and an integer has none. A type's bits are the bits of the largest magnitude its storage holds: 31, 63, 127 or 255 for a decimal, and an integer's width, less one when it is signed.
+`a` and `b` are the operands as the printer writes them, `Sa` and `Sb` their places, and an integer has none. A type's bits are the bits of the largest magnitude its storage holds: 31, 63, 127 or 255 for a decimal, and an integer's width, less one when it is signed. A scale is written `toUInt8(S)` in the text, and so is a 0 or a 1 that stands in for an integer: the tables below write them bare to be read, and `collide.ts` below says why the text does not.
 
 **`+`, `−` and `×`** with a decimal on either side. The result has 38 digits, or 76 where an operand has more than 128 bits, and `S` places: the more of the two for a sum, both together for a product.
 
@@ -96,6 +96,37 @@ The proposed forms bring a result back from 256 bits as 0 where it is NULL, take
 | the second row by a sort and a limit, then the product | 3, 3, 3, 3, 3; on 26.8 the fourth is **407** | 3, 3, 3, **407**, 3 |
 
 An error, never a wrong row. Over a MergeTree table the server orders the conditions of a `WHERE` itself, so a second filter can meet a row the first would have removed, under the defaults. A decimal `wavg` under `where` does not fail: its products are brought back under the NULL the `where` made.
+
+## A constant is not taken for a parameter's (`collide.ts`)
+
+The statements of `run.ts` hold no parameter, so it could not see what the long differential run met at its 2 446th plan on 26.8 under the old analyzer: `Illegal type of toDecimal() scale Int8` (error 43), from a statement that every other engine and profile answers.
+
+On 26.8 with `enable_analyzer = 0`, a literal in an aggregate's argument or in a grouping key is bound to the constant of the same text that the `WHERE` of the same `SELECT` left behind. A parameter is substituted as a conversion of a literal: `{p:Int16}` sent as 2 is `_CAST(2, 'Int16')`, and for a signed type of up to 64 bits that 2 is an `Int8`. What the server then does with a bare constant, over a table of three rows:
+
+| Statement, under the old analyzer | 26.8.49.6 says |
+| :-- | :-- |
+| `sum(toDecimal128(d, 4))` after `WHERE k > {p:Int16}`, p sent as 4 | error 43: Illegal type of toDecimal() scale Int8 |
+| the same with `toUInt8(4)` | 0.25 |
+| the same with p sent as 5 | 0.25 |
+| the same with `{p:UInt16}` | 0.25 |
+| the same with no aggregate: `toDecimal128(d, 4)` | 1.5, the first row |
+| `max(divideDecimal(d, d, 5))` after `WHERE k > {p:Int64}`, p sent as 5 | error 43: Illegal type Int8 of third argument of function divideDecimal |
+| `sum(if(k = 101, 0, u))` over a `UInt64`, p sent as 0, where 5 is due | 170380152 |
+| the same with `toUInt8(0)` | 5 |
+| the type of that `if` | `Variant(Int8, UInt64)`, which `sum` reads as a `UInt64` |
+
+- What is reached is what is computed before the aggregation, an aggregate's argument and a grouping key, from the `WHERE` and from a `HAVING` that is a constant. A plain projection, an `ORDER BY`, a window, what is computed after the aggregation, and a `WHERE` in a stage below are not.
+- A parameter of an unsigned type, a float, a decimal, or an integer of more than 64 bits leaves no such constant: it is unsigned, or it is written `4.`, or it is converted from a string.
+- With the analyzer on, on 26.11 and on the embedded engine a literal is its own.
+
+So a constant is written `toUInt8(n)` wherever its type matters, and the conversion is right whichever constant the literal was bound to. `collide.ts` asks it. A filter of 78 parameters of a signed type, sent as 0 to 77, that every row passes; behind it, through the public surface, every operator over every pair of thirteen types with a decimal in it, as the argument of `max` and of `sum`, as a grouping key and under `count().where`, and the mean and the wavg: 2 987 chains, and 49 more that the compiler refuses for more places than digits. Each is asked without the filter under the new analyzer, which is the answer; with it under the old analyzer, alone and with compiled expressions and with short-circuit evaluation off; and with it after every `toUInt8(n)` of the text is put back to `n`, which is the text as first written.
+
+| | 26.8.49.6 | Embedded 26.11.1.1, 26.11.4.11 |
+| :-- | :-- | :-- |
+| as the printer writes them, behind the filter, under the old analyzer | 0 of 8 961 statements not the answer | 0 of 8 961: there is no old analyzer, and the setting is obsolete |
+| with every constant bare | 2 797 of 2 987 chains refused (error 43) | 0 of 2 987 |
+
+The 190 chains that pass bare write no conversion before the aggregation: the comparisons of two decimals of the same places and of a `Decimal(76, 4)` with anything, and the arithmetic, the mean and the wavg of two `Decimal(76, 4)`.
 
 ## The forms are what the printer writes (`mirror.ts`)
 
@@ -195,6 +226,7 @@ Each row is one form, summed over its profiles and its tables. A row counted "pa
 | `read.ts` | The tables of this page, from the results |
 | `under.ts` | A NULL over the largest values; `results/under-<engine>.json` |
 | `removed.ts` | A row the plan removes; `results/removed-<engine>.json` |
+| `collide.ts` | A constant behind a filter by signed parameters; `results/collide-<engine>.json` |
 | `mirror.ts` | The forms against the printer's text |
 | `timing.ts` | What the forms cost; `results/timing-<engine>.json` |
 

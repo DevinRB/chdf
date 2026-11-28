@@ -81,7 +81,7 @@ const said = (run: () => unknown): string => {
     return m ? `error ${m[1]}: ${m[2]!.trim()}` : String(e).slice(0, 90);
   }
 };
-const [differs, bare]: [string[], string[]] = [[], []];
+const [differs, bare, passing]: [string[], string[], string[]] = [[], [], []];
 let statements = 0;
 const kinds: Record<string, number> = {};
 for (const { what, make } of asked) {
@@ -95,11 +95,11 @@ for (const { what, make } of asked) {
     if (got !== answer) differs.push(`${what} under ${JSON.stringify(settings)}: ${got} where ${answer} is due`);
     // The text as it was first written: every constant bare.
     const first = said(() => db.query(compiled.sql.replace(/toUInt8\((\d+)\)/g, "$1") + tail(settings), wireParams(compiled as never)));
-    if (first !== answer) {
-      if (settings === OLD[0]) bare.push(`${what}: ${first} where ${answer} is due`);
-      const kind = first.startsWith("error") ? first : "another answer";
-      if (settings === OLD[0]) kinds[kind] = (kinds[kind] ?? 0) + 1;
-    }
+    if (settings !== OLD[0]) continue;
+    if (first === answer) { passing.push(what); continue; }
+    bare.push(`${what}: ${first} where ${answer} is due`);
+    const kind = first.startsWith("error") ? first : "another answer";
+    kinds[kind] = (kinds[kind] ?? 0) + 1;
   }
 }
 
@@ -131,6 +131,6 @@ mkdirSync(new URL("results/", import.meta.url), { recursive: true });
 writeFileSync(new URL(`results/collide-${embedded ? "embedded" : db.version()}.json`, import.meta.url), JSON.stringify({
   engine: embedded ? `embedded ${db.version()}` : `ClickHouse ${db.version()}`, date: new Date().toISOString().slice(0, 10), oldAnalyzer, types, parameters: HOSTILE,
   chains: asked.length, refused, statements, settings: OLD, controls: Object.fromEntries(controls),
-  printed: { notTheAnswer: differs }, bare: { chains: bare.length, kinds, first: bare.slice(0, 40) },
+  printed: { notTheAnswer: differs }, bare: { chains: bare.length, kinds, first: bare.slice(0, 40), right: passing },
 }, null, 1) + "\n");
 if (differs.length) process.exit(1);
