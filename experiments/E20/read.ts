@@ -3,7 +3,8 @@
 //   node experiments/E20/read.ts
 //
 // One row for each form: how many rows it was right in on each engine, how many failed as they were due to, how many are
-// past what 256 bits hold, and how many were wrong, with the first few of those. Reads results/<engine>.json and nothing else.
+// past what 256 bits hold, and how many were wrong, with an example of each kind of wrong. Then the timings of timing.ts.
+// Reads results/<engine>.json and results/timing-<engine>.json, and nothing else.
 
 import { readFileSync } from "node:fs";
 
@@ -15,6 +16,14 @@ const FILES = ["embedded", "26.8.49.6", "26.11.4.11"];
 const runs = FILES.map((name) => JSON.parse(readFileSync(new URL(`results/${name}.json`, import.meta.url), "utf8")) as Run);
 const count = (cell: Cell, test: (what: string) => boolean): number => Object.entries(cell.rows).reduce((n, [what, rows]) => n + (test(what) ? rows : 0), 0);
 const number = (n: number): string => String(n).replace(/\B(?=(\d{3})+$)/g, " ");
+const short = (text: string): string => (text.length > 44 ? `${text.slice(0, 41)}...` : text);
+// The kind of a wrong row, as run.ts names it.
+const kindOf = (e: Example): string =>
+  e.due === "a failed query" ? "a value where the query is due to fail"
+  : e.got.startsWith("error") ? e.got
+  : e.due === "NULL" ? "a value where NULL is due"
+  : e.got === "NULL" || e.got === "no row" ? "NULL where a value is due"
+  : "another value";
 
 console.log(`| Engine | Profiles | Statements | Rows compared |\n| :-- | :-- | --: | --: |`);
 for (const run of runs) console.log(`| ${run.engine} | ${run.profiles.length}: ${run.profiles.join("; ")} | ${number(run.cells.reduce((n, c) => n + c.statements, 0))} | ${number(run.cells.reduce((n, c) => n + count(c, () => true), 0))} |`);
@@ -29,16 +38,30 @@ for (const first of runs[0]!.cells) {
     const [right, fails, past] = [count(cell, (what) => what === "right"), count(cell, (what) => what.startsWith("fails")), count(cell, (what) => what.startsWith("past 256 bits"))];
     return wrong ? `**${number(wrong)} wrong of ${number(total)}**` : `${number(right)} right${fails ? `, ${number(fails)} fail as due` : ""}${past ? `, ${number(past)} past 256 bits` : ""}`;
   });
-  // What was wrong, by kind, with one example of each kind from the first engine that has it.
+  // What was wrong, by kind, with an example of the kind where a run kept one (each keeps the first forty of a form):
+  // one under the defaults where any engine has one. A statement of many rows that failed is counted as its rows are, and
+  // it is not a kind of its own here: the rows asked one by one beside it say what the failure was.
   const kinds = new Map<string, string>();
-  each.forEach((cell, i) => {
-    for (const [what, rows] of Object.entries(cell?.rows ?? {})) {
-      if (!what.startsWith("WRONG")) continue;
-      const kind = what.replace(/^WRONG( TYPE)?: /, "").replace(/-?\d[\d.]{12,}/g, "a value");
-      const example = cell!.examples.find((e) => (what.includes("error") ? e.got.startsWith("error") : !e.got.startsWith("error")));
-      if (!kinds.has(kind)) kinds.set(kind, example ? `${kind}, as ${example.types}: ${example.a.slice(0, 44)} and ${example.b.slice(0, 44)} gave ${example.got.slice(0, 44)} where ${example.due.slice(0, 44)} is due (${runs[i]!.engine})` : kind);
-      void rows;
-    }
-  });
-  console.log(`| ${first.section} ${first.op} | ${first.proposed ? "**proposed** " : ""}${first.form.replace(/^proposed: /, "")} | ${told.join(" | ")} | ${[...kinds.values()].slice(0, 3).join("; ")} |`);
+  for (const pass of ["defaults", ""]) {
+    each.forEach((cell, i) => {
+      for (const what of Object.keys(cell?.rows ?? {})) {
+        if (!what.startsWith("WRONG") || what.includes("asked together")) continue;
+        const kind = what.replace(/^WRONG( TYPE)?(: )?/, "").replace(/^.* where the query is due to fail$/, "a value where the query is due to fail") || "not what is due";
+        if (kinds.get(kind)?.includes(" gave ")) continue;
+        const example = cell!.examples.find((e) => (kind === "not what is due" || kindOf(e) === kind) && e.where.startsWith(pass));
+        const of = example && (example.b ? `${short(example.a)} and ${short(example.b)}` : example.a);
+        kinds.set(kind, example ? `${kind}: ${example.types}, ${of} gave ${short(example.got)} where ${short(example.due)} is due (${runs[i]!.engine.replace("ClickHouse ", "")}, ${example.where})` : kind);
+      }
+    });
+  }
+  console.log(`| ${first.section} ${first.op} | ${first.proposed ? "**proposed** " : ""}${first.form.replace(/^proposed: /, "")} | ${told.join(" | ")} | ${[...kinds.values()].sort((a, b) => Number(b.includes(" gave ")) - Number(a.includes(" gave "))).join("; ")} |`);
 }
+
+// The timings: seconds for each form over the rows of the table, on each engine, and how many times the form before it
+// that is the server's own.
+interface Timing { readonly engine: string; readonly rows: number; readonly forms: readonly { readonly group: string; readonly form: string; readonly seconds: number | null }[] }
+const timings = FILES.map((name) => JSON.parse(readFileSync(new URL(`results/timing-${name}.json`, import.meta.url), "utf8")) as Timing);
+console.log("");
+console.log(`Seconds over ${number(timings[0]!.rows)} rows, the best of three.\n`);
+console.log(`| | Form | ${timings.map((t) => t.engine).join(" | ")} |\n| :-- | :-- | ${timings.map(() => "--:").join(" | ")} |`);
+timings[0]!.forms.forEach((form, at) => console.log(`| ${form.group} | ${form.form} | ${timings.map((t) => t.forms[at]!.seconds?.toFixed(2) ?? "failed").join(" | ")} |`));
