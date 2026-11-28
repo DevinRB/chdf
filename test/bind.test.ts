@@ -275,8 +275,8 @@ const NEGATIVE: readonly Negative[] = [
 
   // E-ORDER: what depends on the order of rows needs an order that is total within its partition (S1, L7), and pass 1 says so before it refuses the operation by name.
   { what: "S1: first with no orderBy, on a frame with no event time", code: "E-ORDER", says: /has none/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
-  { what: "S1: first by a column that rows can share", code: "E-ORDER", says: /the order "ts" cover no key set/, built: () => frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
-  { what: "S1: a shift whose partition and order cover no key set", code: "E-ORDER", says: /by "symbol" and the order "ts"/, built: () => frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })), loaded: (frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })) as Frame).toIR().root },
+  { what: "S1: first by a column that rows can share", code: "E-ORDER", says: /its order by "ts" covers no key set/, built: () => frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
+  { what: "S1: a shift whose partition and order cover no key set", code: "E-ORDER", says: /its partition by "symbol" and its order by "ts" cover no key set/, built: () => frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })), loaded: (frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })) as Frame).toIR().root },
 
   // E-LAW: a law stated with expect and neither proved nor accepted as checked or assumed (§8.3).
   { what: "§8.3: a uniqueness nothing beneath proves", code: "E-LAW", says: /unique\("symbol"\) is not proved/, built: () => frame.expect(law.unique("symbol")), loaded: (frame.expect(law.unique("symbol")) as Frame).toIR().root },

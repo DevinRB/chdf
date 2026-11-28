@@ -63,10 +63,10 @@ function declared(facts: Facts): { keys: readonly string[]; source: "role" | "un
   const said = (key: "eventTime" | "entityKeys"): boolean => roles[key] !== undefined && !inferred.has(key);
   if (!said("eventTime") || (roles.entityKeys && !said("entityKeys"))) return [];
   const keys = [...(roles.entityKeys ?? []), roles.eventTime!];
-  const of = `${roles.entityKeys ? `the entity keys ${listed(roles.entityKeys)} and ` : ""}the event time ${quote(roles.eventTime!)}`;
+  const keyed = roles.entityKeys ? `the entity keys ${listed(roles.entityKeys)}, ` : "";
   const out: { keys: readonly string[]; source: "role" | "uniqueOrder"; what: string }[] = [];
-  if (roles.tieBreakSeq !== undefined && !inferred.has("tieBreakSeq")) out.push({ keys: [...keys, roles.tieBreakSeq], source: "role", what: `tieBreakSeq ${quote(roles.tieBreakSeq)}: no two rows share ${of} and it` });
-  if (roles.uniqueOrder === true) out.push({ keys, source: "uniqueOrder", what: `uniqueOrder: no two rows share ${of}` });
+  if (roles.tieBreakSeq !== undefined && !inferred.has("tieBreakSeq")) out.push({ keys: [...keys, roles.tieBreakSeq], source: "role", what: `tieBreakSeq ${quote(roles.tieBreakSeq)}: no two rows share ${keyed}the event time ${quote(roles.eventTime!)} and the tie-break ${quote(roles.tieBreakSeq)}` });
+  if (roles.uniqueOrder === true) out.push({ keys, source: "uniqueOrder", what: `uniqueOrder: no two rows share ${keyed ? `${keyed.slice(0, -2)} and ` : ""}the event time ${quote(roles.eventTime!)}` });
   return out;
 }
 
@@ -221,13 +221,14 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
   // What the other inputs relied on is relied on here, without a place on this chain.
   const laws: Stated[] = [...from.laws];
   const entries: LedgerEntry[] = [...from.entries];
-  for (const other of inputs.slice(1)) {
-    for (const { verb: _verb, ...law } of other.laws) laws.push(law);
-    for (const { verb: _verb, ...entry } of other.entries) entries.push(entry);
-  }
+  /** An entry, once: what is relied on twice is relied on. */
   const rely = (entry: LedgerEntry): void => {
     if (!entries.some((one) => one.verdict === entry.verdict && one.source === entry.source && one.what === entry.what)) entries.push(entry);
   };
+  for (const other of inputs.slice(1)) {
+    for (const { verb: _verb, ...law } of other.laws) laws.push(law);
+    for (const { verb: _verb, ...entry } of other.entries) rely(entry);
+  }
 
   // An order-dependent operation needs an order that is total within its partition (S1, L7).
   if (own) {
@@ -240,11 +241,12 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
         continue;
       }
       const columns = new Set([...site.partition, ...order]);
+      const ordered = `its order by ${listed(order)}${site.orderBy.length ? "" : `, the frame's event time${own.roles.tieBreakSeq !== undefined ? " and tie-break" : ""} as no orderBy is given,`}`;
       const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
       const best = cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>([...from.unique, ...roles], columns);
       if (!best) {
-        const by = site.partition.length ? `by ${listed(site.partition)} and ` : "";
-        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} depends on the order of rows, and ${by}the order ${listed(order)} cover no key set with uniqueness evidence, so rows that tie can come in either order (S1).`, {
+        const within = site.partition.length ? `its partition by ${listed(site.partition)} and ${ordered} cover` : `${ordered} covers`;
+        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} depends on the order of rows, and ${within} no key set with uniqueness evidence, so rows that tie can come in either order (S1).`, {
           suggestion: "Order by columns that tell the rows of a partition apart, declare eventTime with tieBreakSeq, or state law.unique() of them with expect before this verb.",
         });
       } else if (best.source) rely({ verdict: "assumed", source: best.source, what: best.what!, verb });

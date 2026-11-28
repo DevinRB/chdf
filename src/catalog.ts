@@ -262,7 +262,7 @@ function model(tables: readonly Described[], catalogVersion: string, declared: R
       const { root, quantize } = known(plan, true);
       const bound = bind(root, sources, new Map());
       // A plan's grid is part of the plan, and stays with the frame made of it (spec §11.3). Its roles are what this catalog's tables give it.
-      return new Fr(root, bound.cols, sources, new Map(), undefined, quantize ? { quantize } : undefined, bound.facts);
+      return new Fr(root, bound.cols, sources, new Map(), undefined, quantize ? { quantize } : undefined, bound.facts, bound.proof);
     }),
     /** This catalog with more roles declared: a new one, and this one as it was (spec §8). */
     annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, overlays, more ?? null)),
