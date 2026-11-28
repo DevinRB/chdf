@@ -127,7 +127,8 @@ function status(receiver: unknown, path: string): Status {
  * pull request that builds a member takes its row out. Whether the issue is still open is the status report's
  * to say, from the repository: a member that waits for a closed issue was left behind.
  */
-const WAITS: readonly (readonly [issue: number, name: string, members: readonly string[]])[] = [
+export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
+const WAITS: Waits = [
   [29, "A7", ["rolesOf", "Frame.roles", "Frame.ledger", "Catalog.annotate"]],
   [36, "A14", ["Frame.info", "Catalog.info"]],
   [38, "S1", ["expr"]],
@@ -148,11 +149,11 @@ const WAITS: readonly (readonly [issue: number, name: string, members: readonly 
 ];
 
 /** Each member with what it waits for, where it is not built. Throws where the table and the library disagree. */
-function waiting(members: readonly Member[]): Member[] {
+export function waiting(members: readonly Member[], table: Waits = WAITS): Member[] {
   const unbuilt = new Map(members.filter((m) => m.status !== "built").map((m) => [m.name, m]));
   const waits = new Map<string, { issue: number; package: string }>();
   const wrong: string[] = [];
-  for (const [issue, name, listed] of WAITS) {
+  for (const [issue, name, listed] of table) {
     for (const entry of listed) {
       const all = entry.endsWith(".*");
       const own = all ? members.filter((m) => m.name.startsWith(entry.slice(0, -1))) : members.filter((m) => m.name === entry);
