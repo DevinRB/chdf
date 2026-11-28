@@ -10,6 +10,8 @@
 // arithmetic written by hand, with sums that are exact in 256 bits, and as the column stands, with and without a key, as the
 // server stands and with every aggregate compiled at first sight. Beside them is the quotient of the exact sums, rounded once,
 // which this script computes in whole numbers.
+// Then what the server makes of an integer past 2^64 when it takes it to a Float64, which is the last step of every exact sum: of
+// 2^64 + 2049, one past the middle of two Float64s, and of the mean of 2^64 - 1 and 2050, which sum to it.
 // Last, how long each form takes over E19_ROWS rows of two Int64 columns made from `numbers` (fifty million unless it says
 // otherwise, where the sum of the products passes 2^53): the least of three runs each, on whatever machine this is, so the
 // ratios are what to read and not the seconds.
@@ -80,6 +82,17 @@ const inputs = INPUTS.map((input, n) => {
   return { id: input.id, why: input.why, types: [input.x, input.w], rows: input.rows.map((row) => row.map(String)), exact: exact(input.rows), exactDistinct: exact(distinct(input.rows)), answers };
 });
 
+// ---- an integer past 2^64 as a Float64 ------------------------------------------------------------------------------------
+
+// Float64 has multiples of 4096 from 2^64: 2^64 + 2049 is nearest to 2^64 + 4096. The mean is as the printer writes it for a UInt64.
+const PAST = 2n ** 64n + 2049n;
+const rounding = {
+  integer: String(PAST),
+  nearest: String(BigInt(Number(PAST))),
+  asFloat64: ask(`SELECT toString(toUInt128(toFloat64(toInt256('${PAST}')))) AS \`v\``),
+  mean: { of: [String(2n ** 64n - 1n), "2050"], roundedOnce: String(BigInt(Number(PAST) / 2)), given: ask("SELECT toString(toUInt128(avgOrNull(toUInt128(x)))) AS `v` FROM (SELECT arrayJoin([toUInt64(18446744073709551615), toUInt64(2050)]) AS x)") },
+};
+
 // ---- how long each form takes ---------------------------------------------------------------------------------------------
 
 const ROWS = Number(process.env["E19_ROWS"] ?? 50_000_000);
@@ -97,7 +110,7 @@ const timing = ROWS > 0 ? TIMED.map((form) => {
   return { form: form.id, answer, seconds: Math.min(...seconds) };
 }) : [];
 
-const out = { experiment: "E19, integers inside avgWeighted", version: db.version(), engine: db.target.url ? "server" : "embedded", inputs, timing: { rows: ROWS, forms: timing } };
+const out = { experiment: "E19, integers inside avgWeighted", version: db.version(), engine: db.target.url ? "server" : "embedded", inputs, rounding, timing: { rows: ROWS, forms: timing } };
 db.exec("DROP DATABASE IF EXISTS `e19w`");
 mkdirSync(new URL("results/", import.meta.url), { recursive: true });
 writeFileSync(new URL(`results/weights-${out.engine === "embedded" ? "embedded" : out.version}.json`, import.meta.url), `${JSON.stringify(out, null, 2)}\n`);
@@ -107,6 +120,8 @@ for (const input of inputs) {
   console.log(`\n${input.id} (${input.types.join(", ")}): ${input.why}\n  ${"the exact quotient, rounded once".padEnd(36)} ${input.exact}${input.exactDistinct === input.exact ? "" : `   over distinct pairs: ${input.exactDistinct}`}`);
   for (const [form, seen] of Object.entries(input.answers)) console.log(`  ${form.padEnd(36)} ${seen.join(" | ")}`);
 }
+console.log(`\n${rounding.integer} as a Float64: ${rounding.asFloat64}, where the nearest is ${rounding.nearest}`);
+console.log(`the mean of ${rounding.mean.of.join(" and ")}: ${rounding.mean.given}, where the exact sum over the count, rounded once, is ${rounding.mean.roundedOnce}`);
 if (timing.length) {
   const least = Math.min(...timing.map((t) => t.seconds));
   console.log(`\n${ROWS} rows of two Int64 columns, the least of three runs`);

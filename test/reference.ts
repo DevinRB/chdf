@@ -39,7 +39,7 @@ export type Unspecified = keyof typeof UNSPECIFIED;
 export const INDETERMINATE = {
   "limit-arbitrary": "A limit that cuts through rows the order does not separate (§5.2: on an unordered frame the result is arbitrary).",
   "float-sum-order": "A float sum or mean whose value depends on the order of addition (§17: no law promises bit-identical floats).",
-  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64, or a cov with an infinity among its values: the server's algorithm gives NaN or an infinity by the order it meets the values (§17, decision 0041).",
+  "float-statistic-range": "A var, std, cov or corr whose deviations, their products or their sums can pass the range of a Float64, or a cov of two pairs or more with an infinity among them: the server's algorithm gives NaN or an infinity by the order it meets the values (§17, decision 0041).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -687,8 +687,8 @@ class Machine {
   /**
    * var, std, cov and corr over values taken as Float64 (S11, decision 0041), in exact arithmetic on those doubles and then
    * rounded once: NULL below ddof + 1 values, or below two pairs for corr (S12); NaN where a value is NaN (S3), or infinite for var,
-   * std and corr (a deviation from an infinite mean is inf - inf), while a cov with an infinity is not one answer and is named
-   * indeterminate; otherwise the formula, where 0/0 is NaN (corr of a side that does not vary). A server computes these by its own algorithm in Float64, and is exact only where a side does not vary, where every
+   * std and corr and for a cov of one pair (a deviation from an infinite mean is inf - inf), while a cov of more pairs with an
+   * infinity is not one answer and is named indeterminate; otherwise the formula, where 0/0 is NaN (corr of a side that does not vary). A server computes these by its own algorithm in Float64, and is exact only where a side does not vary, where every
    * deviation is 0: there the result is recorded as exact, and anywhere else with the size of the deviations it is measured
    * against (`floats`), so that a covariance that cancels to nearly 0 is held to that size and not to its own.
    */
@@ -696,9 +696,10 @@ class Machine {
     const n = seen.length;
     if (n < (kernel === "corr" ? 2 : ddof + 1)) return null;
     if (seen.some((t) => t.some((v) => !Number.isFinite(v)))) {
-      // A NaN among the values is NaN (S3), and an infinity makes var, std and corr NaN. A covariance with an infinity among its
-      // values, and no NaN, is NaN or an infinity by the order in which the server meets the rows (experiment E19, infinity.ts).
-      if (kernel === "cov" && !seen.some((t) => t.some((v) => Number.isNaN(v)))) this.indeterminate.add("float-statistic-range");
+      // A NaN among the values is NaN (S3), and an infinity makes var, std and corr NaN, and a covariance of one pair too: it is
+      // (x − x)(y − y). A covariance of more pairs with an infinity among them, and no NaN, is NaN or an infinity by the order
+      // in which the server meets the rows (experiment E19, infinity.ts).
+      if (kernel === "cov" && n >= 2 && !seen.some((t) => t.some((v) => Number.isNaN(v)))) this.indeterminate.add("float-statistic-range");
       return NaN;
     }
     // Where a deviation, a sum of n values or a product of two deviations can pass the largest double, the server's Float64

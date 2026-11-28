@@ -45,7 +45,7 @@ What the alternatives show:
 
 - `varSampStable`, `covarSampStable` and `corrStable` alone give `inf` for one value or one pair, and `varPopStable` gives `inf` for none, under both values of `aggregate_functions_null_for_empty`: the count guard is needed.
 - The ddof 0 forms without the term give 0 for one NaN or one infinity on 26.8 only.
-- `avgWeighted` as the columns stand is three things by their types. Two integers of up to 64 bits are multiplied and summed in their own width: two rows of 2^63 − 1 weighted by themselves give −1, and `UInt64` at its ends overflows to `inf`. A float value beside an integer weight is taken as an integer: 0.5 and 1.5 weighted by 1 and 3 give 0.75, where 1.25 is due. An integer of more than 64 bits is taken as a `Float64`. So the proposed form writes every integer as a `Float64` itself: it does not wrap, it keeps the fraction, and it gave the same answer as the integer written in 256 bits on every input, in less than a fifth of the time (below). Where the weights sum to 0 it gives `nan` or `±inf`, which is what Σ(x·w)/Σw gives, and decision 0041 takes that as the meaning. `OrNull` gives NULL for an empty joint sample under both values of `aggregate_functions_null_for_empty`, so no guard is written.
+- `avgWeighted` as the columns stand is three things by their types. Two integers of up to 64 bits are multiplied and summed in their own width: two rows of 2^63 − 1 weighted by themselves give −1, and `UInt64` at its ends overflows to `inf`. A float value beside an integer weight is taken as an integer: 0.5 and 1.5 weighted by 1 and 3 give 0.75, where 1.25 is due. An integer of more than 64 bits is taken as a `Float64`. So the proposed form writes every integer as a `Float64` itself: it does not wrap, it keeps the fraction, and it gave the same answer as the integer written in 256 bits on every input, in about a fifth of the time (below). Where the weights sum to 0 it gives `nan` or `±inf`, which is what Σ(x·w)/Σw gives, and decision 0041 takes that as the meaning. `OrNull` gives NULL for an empty joint sample under both values of `aggregate_functions_null_for_empty`, so no guard is written.
 - Under `.distinct()` the integer is written in 256 bits and not as a `Float64`: 2^53 and 2^53 + 1 are one `Float64`, and `avgWeightedDistinctOrNull` over `toFloat64` takes the pairs (2^53, 1) and (2^53 + 1, 1) as one.
 - `avgDistinctOrNull(x)` without the S5 key counts −0 and 0 as two values: 0.75 where 1 is due. `avgWeightedDistinctOrNull` without it gives 0.5 for pairs equal but for the sign of a zero. `sumDistinct` without the key was right on every input, because adding a second zero or a second NaN changes no sum. The key is written anyway, so that one rule holds under `.distinct()`.
 - `avgDistinctOrNull` and `avgOrNullDistinct` agree, and so do `sumDistinctOrNull` and `sumOrNullDistinct`, empty and not.
@@ -222,19 +222,21 @@ The forms:
 
 In 256 bits the function takes each value and each weight as a `Float64`, multiplies them as `Float64` and sums in `Float64`. The first three forms agree on every input, and they part from the exact sums wherever a `Float64` does not hold a value or a sum, in bold. The exact sums are not the exact quotient either, in the last place: each sum is rounded to a `Float64` before the division.
 
+That last step is not one rounding on these servers. From 2^64 a `Float64` has multiples of 4096, and 2^64 + 2049 is nearest to 2^64 + 4096; `toFloat64(toInt256(2^64 + 2049))` is 2^64 on every engine, which is what rounding twice gives, first to 64 bits and then to 53. The mean of integers has the same last step (S14: the exact sum over the count): the mean of the `UInt64` values 2^64 − 1 and 2050, `avgOrNull(toUInt128(x))`, is 2^63 on every engine, where the exact sum over the count, rounded once, is 2^63 + 2048. That is one unit in the last place, inside the twelve digits a float is compared to (§14), and §17 now says it.
+
 Under `.distinct()`, over the last input, the three distinct pairs give 4503599627370496 written in 256 bits, which is 2^52. `avgWeightedDistinctOrNull(toFloat64(x), toFloat64(w))` gives 3002399751580330.5, 2^53 / 3: it took (2^53, 1) and (2^53 + 1, 1) as one pair.
 
 How long each form takes, over fifty million rows of two `Int64` columns made from `numbers` (`number % 1000003` weighted by `number % 997`), the least of three runs, on the two cores these ran on:
 
 | Form | Embedded 26.11.1.1 | 26.8.49.6 | 26.11.4.11 | Answer |
 | :-- | --: | --: | --: | :-- |
-| In 256 bits | 1.34 s | 1.33 s | 1.37 s | 499985.9586013691 |
-| As the printer writes it | 0.25 s | 0.25 s | 0.25 s | 499985.9586013691 |
-| `Float64` by hand | 0.24 s | 0.28 s | 0.25 s | 499985.95860136993 |
-| Sums exact in 256 bits | 0.78 s | 0.92 s | 0.90 s | 499985.9586013697 |
-| As the column stands | 0.19 s | 0.17 s | 0.16 s | 499985.9586013697 |
+| In 256 bits | 1.34 s | 1.37 s | 1.40 s | 499985.9586013691 |
+| As the printer writes it | 0.28 s | 0.27 s | 0.26 s | 499985.9586013691 |
+| `Float64` by hand | 0.28 s | 0.26 s | 0.25 s | 499985.95860136993 |
+| Sums exact in 256 bits | 0.82 s | 0.77 s | 0.80 s | 499985.9586013697 |
+| As the columns stand | 0.16 s | 0.15 s | 0.15 s | 499985.9586013697 |
 
-The sum of the products is past 2^53 here, so the forms that add in `Float64` round as they go: they part from the exact sums in the sixteenth digit, and from each other by the order of addition. Written as a `Float64`, the integer costs less than a fifth of what it costs in 256 bits, for the same answer. The exact sums cost three to four times what the proposed form does.
+The sum of the products is past 2^53 here, so the forms that add in `Float64` round as they go: they part from the exact sums in the sixteenth digit, and from each other by the order of addition. Written as a `Float64`, the integer costs about a fifth of what it costs in 256 bits, for the same answer. The exact sums cost about three times what the proposed form does.
 
 Decision 0041 takes from this that `wavg` computes in `Float64`, as ruling 1 has every reduction whose result is a `Float64` do, and writes the integer as one. Under `.distinct()` it keeps the 256 bits, which tell the pairs apart as integers. The exact sums are a candidate in `run.ts`, right over every input of integers up to 64 bits, and wait in issue #166 with the exact variance.
 

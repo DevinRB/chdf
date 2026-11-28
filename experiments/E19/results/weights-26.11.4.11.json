@@ -227,33 +227,46 @@
       }
     }
   ],
+  "rounding": {
+    "integer": "18446744073709553665",
+    "nearest": "18446744073709555712",
+    "asFloat64": "18446744073709551616",
+    "mean": {
+      "of": [
+        "18446744073709551615",
+        "2050"
+      ],
+      "roundedOnce": "9223372036854777856",
+      "given": "9223372036854775808"
+    }
+  },
   "timing": {
     "rows": 50000000,
     "forms": [
       {
         "form": "in 256 bits",
         "answer": "499985.9586013691",
-        "seconds": 1.366752342
+        "seconds": 1.402931412
       },
       {
         "form": "as the printer writes it",
         "answer": "499985.9586013691",
-        "seconds": 0.253175215
+        "seconds": 0.263240607
       },
       {
         "form": "Float64 by hand",
         "answer": "499985.95860136993",
-        "seconds": 0.250852387
+        "seconds": 0.247766354
       },
       {
         "form": "sums exact in 256 bits",
         "answer": "499985.9586013697",
-        "seconds": 0.898397688
+        "seconds": 0.801985085
       },
       {
         "form": "as the column stands",
         "answer": "499985.9586013697",
-        "seconds": 0.155283601
+        "seconds": 0.152323118
       }
     ]
   }
