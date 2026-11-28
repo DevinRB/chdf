@@ -82,12 +82,22 @@ export const spec = {
 export type TableName = keyof typeof spec;
 
 /**
- * Declared lists (spec §4.2, §4.3): what the values usually are, said by a person. They suggest
- * and advise and never restrict, because a `kind:*` label nobody listed is still a kind.
+ * What a person says of the tables that no schema can (spec §4.2, §4.3, §8).
+ *
+ * Declared lists: what the values usually are. They suggest and advise and never restrict, because a `kind:*` label
+ * nobody listed is still a kind.
+ *
+ * Roles: which column is the time a row happened at, what identifies a row, and which numbers add up. An issue and a
+ * pull request are one row a number. Two runs of a workflow can start in one second, and their ids tell them apart.
  */
 export const annotations: readonly RoleOverlay[] = [
-  { database: DATABASE, table: "issues", roles: { dimensions: [["kind", { values: ["package", "experiment", "decision", "friction", "bug"] }]] } },
-  { database: DATABASE, table: "runs", roles: { dimensions: [["conclusion", { values: ["success", "failure", "cancelled", "skipped"] }]] } },
+  { database: DATABASE, table: "issues", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, dimensions: [["kind", { values: ["package", "experiment", "decision", "friction", "bug"] }]] } },
+  { database: DATABASE, table: "pulls", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, measures: [["hours_open", { kind: "additive", unit: "h" }]] } },
+  {
+    database: DATABASE,
+    table: "runs",
+    roles: { entityKeys: ["workflow"], eventTime: "created_at", tieBreakSeq: "id", measures: [["duration_s", { kind: "additive", unit: "s" }]], dimensions: [["conclusion", { values: ["success", "failure", "cancelled", "skipped"] }]] },
+  },
 ];
 
 const quoted = (text: string): string => `'${text.replace(/[\\']/g, "\\$&")}'`;

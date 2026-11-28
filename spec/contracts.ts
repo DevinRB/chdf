@@ -368,7 +368,10 @@ export interface ColumnOrigin {
 export type Measure =
   | { readonly kind: "additive"; readonly unit?: string; readonly currency?: string }
   | {
-      /** Aggregated by its numerator and denominator, never directly (§8.1). */
+      /**
+       * Rolled up by its numerator and its denominator, never directly: its `sum`, `mean` and `ewm` are `E-ROLE`, and
+       * its `wavg` unless weighted by its denominator. What picks a value or counts them is not a roll-up (§8.1).
+       */
       readonly kind: "ratio";
       readonly numerator: string;
       readonly denominator: string;

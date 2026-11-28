@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { ago, catalog, count, law, lit, param, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { ago, catalog, count, law, lit, param, rolesOf, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -73,6 +73,14 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   // ---- constructors ---------------------------------------------------------
   tableRef: () => tableRef("probe", "third", { n: t.UInt8 }),
   catalog: () => catalog<Listed>(snapshot).db.probe.listed.filter((r) => [r.e.is.up, r.s.is.a]),
+  // The roles of a plan as data are the roles of the chain that wrote it: here the dimension the snapshot infers for `e`.
+  rolesOf: () => {
+    const frame = model.db.probe.listed.select("e", "n");
+    rolesOf(frame.toIR(), snapshot);
+    return frame;
+  },
+  // More roles over the snapshot's: the sum of a column declared additive is an additive measure of the result.
+  "Catalog.annotate": () => model.annotate([{ database: "probe", table: "listed", roles: { measures: [["n", { kind: "additive", unit: "items" }]] } }]).db.probe.listed.groupBy("e").agg((r) => ({ total: r.n.sum() })),
   count: measure(() => count()),
   lit: criterion((r) => r.x.lt(lit(1.5, t.Float64))),
   param: criterion((r) => r.n.eq(param("n"))),
@@ -112,6 +120,12 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.bind": () => probe.filter((r) => r.n.gt(param("least"))).bind({ least: 1 }),
   "Frame.expect": () => probe.groupBy("s").agg(() => ({ rows: count() })).expect(law.unique("s")),
   "Frame.withRoles": () => probe.withRoles({ entityKeys: ["s"], eventTime: "ts", dimensions: [["s", { values: ["a", "b"] }]] }),
+  // What a frame says its columns mean, and what a verb on the way could not keep (L12).
+  "Frame.roles": () => {
+    const frame = probe.withRoles({ entityKeys: ["s"], eventTime: "ts", measures: [["n", { kind: "additive" }]] }).groupBy(["s", "ts"]).agg((r) => ({ total: r.n.sum() }));
+    frame.roles();
+    return frame;
+  },
   "Frame.sql": () => {
     const frame = probe.limit(1);
     frame.sql();

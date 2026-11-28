@@ -1,7 +1,7 @@
 built     loadPlan
 built     canonicalize
 built     planHash
-specified rolesOf                      A7 #29
+built     rolesOf
 built     count
 built     lit
 built     param
@@ -189,7 +189,7 @@ built     Frame.sql
 built     Frame.toIR
 built     Frame.advise
 specified Frame.checkCausal            M2 #46
-specified Frame.roles                  A7 #29
+built     Frame.roles
 specified Frame.ledger                 A7 #29
 specified Frame.info                   A14 #36
 specified Frame.schema                 W4 #44
@@ -225,7 +225,7 @@ built     Catalog.db
 built     Catalog.catalogVersion
 built     Catalog.table
 built     Catalog.frame
-specified Catalog.annotate             A7 #29
+built     Catalog.annotate
 specified Catalog.info                 A14 #36
 specified Connection.capabilities      W1 #41
 specified Connection.attach            W1 #41

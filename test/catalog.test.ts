@@ -175,16 +175,15 @@ test("table() finds a table by name, and a name the catalog lacks is E-NAME with
   }
 });
 
-test("what a catalog does not have yet refuses by name: annotate, info, and roles beside a snapshot", () => {
+test("what a catalog does not have yet refuses by name: info", () => {
   const model = load(shop()) as unknown as Record<string, () => unknown>;
-  for (const member of ["annotate", "info"]) {
+  for (const member of ["info"]) {
     const refused = refusal(() => model[member]!());
     assert.equal(refused?.code, "E-CAPABILITY", member);
     assert.ok(refused!.message.includes(`catalog.${member}()`), refused!.message);
   }
   // A catalog has no guide: the guide is the export of `chdf/guide`, which the core does not carry (decisions 0022, 0048).
   assert.deepEqual(Object.keys(model).sort(), ["annotate", "catalogVersion", "db", "frame", "info", "table"]);
-  assert.match(refusal(() => load(shop(), { roles: [] }))!.message, /^E-CAPABILITY: catalog\(\{ roles \}\)/);
 });
 
 test("catalogVersion is the hash of the (database, table, column, type) tuples: a type or a name moves it, and nothing else does", () => {
@@ -272,7 +271,7 @@ test("L14, S25 [fixture]: beside a closed domain a value outside does not compil
   const before = asked.sql();
   asked.advise();
   assert.deepEqual(asked.sql(), before);
-  assert.equal(refusal(() => built((frame as unknown as typeof orders).withRoles({ entityKeys: ["id"] })).advise())?.code, "E-CAPABILITY");
+  assert.equal(refusal(() => built((frame as unknown as typeof orders).union(frame as unknown as typeof orders)).advise())?.code, "E-CAPABILITY");
 });
 
 /** The frame of a generated case from a snapshot, and its twin from `tableRef` with no domain but the types'. */

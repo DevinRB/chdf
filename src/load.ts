@@ -13,7 +13,7 @@
 // tables (expr.ts), and test/builders.test.ts holds the node kinds to the builder
 // in both directions.
 
-import type { LoadOptions, Roles } from "../spec/contracts.ts";
+import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { BINARY, BUILTINS, KERNELS, ROUNDINGS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType } from "./expr.ts";
@@ -169,9 +169,19 @@ const ROLE: Record<string, Type> = {
   appendOnly: flag,
   uniqueOrder: flag,
 };
-const ROLES = shape({}, ROLE, (made: object) => void some(Object.keys(made), "roles"));
+/** A column has one measure and one dimension: of two said of it, neither is the one meant. */
+const apart = (made: Roles): void => {
+  for (const key of ["measures", "dimensions"] as const) {
+    const seen = new Set<string>();
+    for (const [column] of made[key] ?? []) {
+      if (seen.has(column)) refuse(`${key} that name the column ${JSON.stringify(column)} twice`);
+      seen.add(column);
+    }
+  }
+};
+const ROLES = shape({}, ROLE, (made: Roles) => (some(Object.keys(made), "roles"), apart(made)));
 /** The roles of a catalog table, which may be none (contracts: `TableRoles`). */
-export const ANY_ROLES = shape({}, ROLE);
+export const ANY_ROLES = shape({}, ROLE, apart);
 
 /** The closed set: plan nodes, expressions, measures, laws and scopes, each with the fields it must and may have. */
 export const TABLES: readonly Record<string, Shape>[] = [
@@ -420,6 +430,16 @@ export function reason(error: unknown): string {
   return typeof why === "string" ? why.slice(0, 200) : "it could not be read";
 }
 
+/** Roles declared for tables of a catalog (contracts: `RoleOverlay`), each read as `withRoles` reads its own. */
+const OVERLAYS: Type = { l: shape({ database: name, table: name, roles: ROLES }) };
+export function readOverlays(overlays: unknown): readonly RoleOverlay[] {
+  try {
+    return walk(overlays, OVERLAYS, MAX_NODES, MAX_DEPTH);
+  } catch (error) {
+    return fail("E-TYPE", `These are not roles for the tables of a catalog: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass a list of { database, table, roles }." });
+  }
+}
+
 /**
  * Roles as a verb was handed them, read against the table `loadPlan` reads an `annotate` node
  * against: so what `withRoles` writes is, by construction, what loads. A new frozen copy, or `E-TYPE`.
@@ -428,6 +448,6 @@ export function readRoles(roles: unknown): Roles {
   try {
     return walk(roles, ROLES, MAX_NODES, MAX_DEPTH);
   } catch (error) {
-    return fail("E-TYPE", `These are not roles: ${error instanceof ChdfError ? error.message : String(error)}.`);
+    return fail("E-TYPE", `These are not roles: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass Roles: each role once, over columns the frame has." });
   }
 }

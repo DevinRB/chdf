@@ -21,6 +21,7 @@ import { ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
+import type { Facts } from "./roles.ts";
 import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
@@ -49,6 +50,8 @@ export interface Bound {
   /** The bound values, in canonical text. */
   readonly params: readonly BoundParam[];
   readonly unbound: readonly ParamInfo[];
+  /** What the result knows of its roles (spec §8.1). */
+  readonly facts: Facts;
 }
 
 export interface Compiled {
@@ -619,6 +622,9 @@ class Printer {
         stage.limit = { at, n: node.n, offset: node.offset };
         return stage;
       }
+      // A declaration of roles says what the columns mean and writes nothing (spec §8.1).
+      case "annotate":
+        return stage;
       default:
         return defect(node.kind);
     }

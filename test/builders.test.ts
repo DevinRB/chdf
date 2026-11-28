@@ -305,6 +305,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     loadPlan: [() => lib, canonicalize(plan), { mode: "safe" }],
     canonicalize: [() => lib, plan],
     planHash: [() => lib, plan],
+    rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],
     "TypeSpecs.Decimal": [() => t, 18, 4],
     "TypeSpecs.FixedString": [() => t, 8],
     "TypeSpecs.DateTime": [() => t, "UTC"],
@@ -439,9 +440,11 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Frame.sql": [() => probe.limit(1)],
     "Frame.toIR": [() => probe],
     "Frame.advise": [() => probe],
+    "Frame.roles": [() => probe],
     "TableHandle.open": [() => model.table("probe", "listed")],
     "Catalog.table": [() => model, "probe", "listed"],
     "Catalog.frame": [() => model, model.db.probe.listed.limit(1).toIR()],
+    "Catalog.annotate": [() => model, [{ database: "probe", table: "listed", roles: { appendOnly: true } }]],
     "Builders.ident": [() => chdf.build, "n"],
     "Builders.fnName": [() => chdf.build, "abs"],
   };
@@ -643,7 +646,7 @@ test("issue #114: what the second review found: floordiv refuses an argument mor
   assert.match(message(() => r.ts.dt.year({ foo: 1 } as never)), /^E-TYPE: dt\.year takes no option "foo": it takes tz\./);
 });
 
-test("issue #114: what it ruled refuses by name does, each with its name: last without on, last, resample and dt.floor on a Date, roll over time without on, a sort key's collate", () => {
+test("issue #114: what it ruled refuses by name does, each with its name: last, resample and dt.floor on a Date, roll over time without on, a sort key's collate", () => {
   const refused = (attempt: () => unknown): string => {
     try {
       attempt();
@@ -655,7 +658,6 @@ test("issue #114: what it ruled refuses by name does, each with its name: last w
   };
   assert.deepEqual(
     {
-      "last without on": refused(() => (probe as unknown as { last(back: string): unknown }).last("1h")),
       "last on a Date": refused(() => probe.last("1d", { on: "d" })),
       "resample on a Date": refused(() => probe.resample("1d", { on: "d", tz: "UTC" })),
       "dt.floor on a Date": refused(() => probe.c.d.dt.floor("1d")),
@@ -664,7 +666,6 @@ test("issue #114: what it ruled refuses by name does, each with its name: last w
       "a collate in a reduction's order": refused(() => probe.c.n.first({ orderBy: [{ by: "s", collate: "en" }] })),
     },
     {
-      "last without on": "E-CAPABILITY: last() without on",
       "last on a Date": "E-CAPABILITY: last() on a Date column",
       "resample on a Date": "E-CAPABILITY: resample() on a Date column",
       "dt.floor on a Date": "E-CAPABILITY: dt.floor() on a Date",
@@ -1467,7 +1468,6 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling union()": probe.union(probe),
     "Compiling latestBy()": probe.latestBy({ key: "s", orderBy: "ts" }),
     "Compiling expect()": probe.expect(law.notNull("n")),
-    "Compiling withRoles()": probe.withRoles({ eventTime: "ts" }),
     "Compiling resample()": probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })),
     "Compiling ago() and last()": probe.filter((r) => r.ts.ge(ago("1h"))),
     "Compiling when() and fillNull()": probe.select((r) => ({ v: r.q.fillNull(0) })),

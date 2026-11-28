@@ -1,0 +1,474 @@
+{
+  "cases": 3000,
+  "drawn": "steered",
+  "mutants": 93,
+  "killed": 93,
+  "survived": [],
+  "results": [
+    {
+      "what": "what is about the event time stays when it goes",
+      "killedAt": 5,
+      "how": "step 1, valueCounts: dropped is [entityKeys of note at verb 1; eventTime of t3 at verb 1; knownAt of ts at verb 1; measures of qty at verb 1; measures of px at verb 1; dimensions of sym at verb 1; dimensions of venue at verb 1; assumedLag at verb 2; measures of value at verb 2], and what was lost is"
+    },
+    {
+      "what": "what tells rows apart stays when the entity keys go",
+      "killedAt": 10,
+      "how": "step 2, select: the roles are {\"appendOnly\":true,\"dimensions\":[[\"venue\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t3\"},\"uniqueOrder\":true}, and spec §8.1 gives {\"appendOnly\":true,\"dimensions\":[[\"venue\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t3\"}}"
+    },
+    {
+      "what": "the tie-break stays when the entity keys go",
+      "killedAt": 604,
+      "how": "step 2, assign: the roles are {\"dimensions\":[[\"acct\",{}],[\"note\",{}]],\"eventTime\":\"t2\",\"measures\":[[\"bal\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"px\",{\"denominator\":\"bal\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"qty\",{\"kind\":\"additive\",\"unit\":\"shares\"}]],\"tieBreakSeq\":\"seq\"}, and spec §"
+    },
+    {
+      "what": "a rename leaves the columns a measure names beside its own",
+      "killedAt": 35,
+      "how": "step 1, asofJoin: the roles are {\"dimensions\":[[\"note\",{\"values\":[\"a\",\"b\"]}],[\"venue\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"bid\",{\"denominator\":\"size\",\"kind\":\"ratio\",\"numerator\":\"px\"}],[\"fee\",{\"entityKey\":[\"sym\",\"venu"
+    },
+    {
+      "what": "the mark of an inferred measure does not follow a rename",
+      "killedAt": 20,
+      "how": "step 2, selectAs: inferred is [], and [\"measures\"] rest on inference alone"
+    },
+    {
+      "what": "NaN made NULL is another value than the column",
+      "killedAt": 7,
+      "how": "step 1, nanToNull: the roles are {\"appendOnly\":true,\"entityKeys\":[\"acct\"],\"eventTime\":\"ts\",\"measures\":[[\"fee\",{\"entityKey\":[\"sym\",\"venue\"],\"kind\":\"snapshot\"}],[\"qty\",{\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"appendOnly\":true,\"entityKeys\":[\"acct\"],\"eventTime\":\"ts\",\"measures\":[[\"ba"
+    },
+    {
+      "what": "a column assigned itself loses its roles",
+      "killedAt": 7,
+      "how": "step 1, nanToNull: the roles are {\"appendOnly\":true,\"entityKeys\":[\"acct\"],\"eventTime\":\"ts\",\"measures\":[[\"fee\",{\"entityKey\":[\"sym\",\"venue\"],\"kind\":\"snapshot\"}],[\"qty\",{\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"appendOnly\":true,\"entityKeys\":[\"acct\"],\"eventTime\":\"ts\",\"measures\":[[\"ba"
+    },
+    {
+      "what": "a column assigned another column keeps its roles",
+      "killedAt": 61,
+      "how": "step 1, pipe: the roles are {\"assumedLag\":{\"kind\":\"fixed\",\"ns\":\"60000000000\"},\"dimensions\":[[\"note\",{\"values\":[\"a\",\"b\"]}],[\"sym\",{}]],\"entityKeys\":[\"venue\",\"acct\"],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t2\"},\"lateness\":{\"kind\":\"fixed\",\"ns\":\"3600000000000\"},\"measures\":[[\"bal\",{\"kind\":\"additive\"}],[\"fe"
+    },
+    {
+      "what": "select takes the first output that is the column, not the one of its name",
+      "killedAt": 76,
+      "how": "step 2, selectAs: the roles are {\"appendOnly\":true,\"measures\":[[\"n1\",{\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"appendOnly\":true,\"measures\":[[\"px\",{\"kind\":\"additive\",\"unit\":\"shares\"}]]}"
+    },
+    {
+      "what": "a new column that is a sum of additive measures has no role",
+      "killedAt": 61,
+      "how": "step 1, pipe: the roles are {\"dimensions\":[[\"note\",{\"values\":[\"a\",\"b\"]}],[\"sym\",{}]],\"entityKeys\":[\"venue\",\"acct\"],\"knownAt\":{\"column\":\"t2\"},\"measures\":[[\"bal\",{\"kind\":\"additive\"}],[\"fee\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"note\",{\"values\":[\""
+    },
+    {
+      "what": "a column that is a measure again is still reported as dropped",
+      "killedAt": 97,
+      "how": "step 1, assign: dropped is [measures of fee at verb 1; measures of bal at verb 1], and what was lost is [measures of bal at verb 1]"
+    },
+    {
+      "what": "two units add",
+      "killedAt": 545,
+      "how": "step 1, selectAs: the roles are {\"measures\":[[\"acct\",{\"kind\":\"additive\"}],[\"fee\",{\"kind\":\"additive\"}],[\"n1\",{\"kind\":\"additive\"}],[\"ts\",{\"kind\":\"additive\"}]]}, and spec §8.1 gives {\"measures\":[[\"acct\",{\"kind\":\"additive\"}],[\"fee\",{\"kind\":\"additive\"}]]}"
+    },
+    {
+      "what": "two currencies add",
+      "killedAt": 278,
+      "how": "step 2, assign: the roles are {\"dimensions\":[[\"acct\",{}],[\"note\",{\"values\":[\"a\",\"b\"]}],[\"sym\",{}]],\"entityKeys\":[\"venue\",\"note\"],\"eventTime\":\"ts\",\"measures\":[[\"bal\",{\"kind\":\"additive\"}],[\"px\",{\"currency\":\"USD\",\"kind\":\"additive\"}],[\"qty\",{\"kind\":\"additive\"}],[\"t3\",{\"currency\":\"USD\",\"kind\":\"additive\"}"
+    },
+    {
+      "what": "a sum of an annotated measure and an inferred one is inferred, in a projection",
+      "killedAt": 562,
+      "how": "step 1, selectAs: inferred is [\"measures\"], and [] rest on inference alone"
+    },
+    {
+      "what": "a measure follows a group key",
+      "killedAt": 2,
+      "how": "step 1, groupBy: dropped is [entityKeys of venue at verb 1; knownAt of ts at verb 1; measures of fee at verb 1; measures of qty at verb 1; measures of px at verb 1; measures of bal at verb 1; dimensions of sym at verb 1; measures of qty at verb 1; measures of px at verb 1; measures of bal at verb 1]"
+    },
+    {
+      "what": "what is about the event time is kept through its max",
+      "killedAt": 156,
+      "how": "step 1, groupBy: the roles are {\"assumedLag\":{\"kind\":\"fixed\",\"ns\":\"60000000000\"},\"eventTime\":\"n1\"}, and spec §8.1 gives {\"eventTime\":\"n1\"}"
+    },
+    {
+      "what": "an aggregation keeps appendOnly",
+      "killedAt": 3,
+      "how": "step 2, groupBy: the roles are {\"appendOnly\":true,\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}]],\"knownAt\":{\"column\":\"t2\"}}, and spec §8.1 gives {\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}]],\"knownAt\":{\"column\":\"t2\"}}"
+    },
+    {
+      "what": "the min of a clock carries it too",
+      "killedAt": 3,
+      "how": "step 3, agg: the roles are {\"knownAt\":{\"column\":\"n4\"}}, and spec §8.1 gives {\"knownAt\":{\"column\":\"n5\"}}"
+    },
+    {
+      "what": "the max of a clock over some rows carries it",
+      "killedAt": 17,
+      "how": "step 2, agg: the roles are {\"eventTime\":\"n2\"}, and spec §8.1 gives {}"
+    },
+    {
+      "what": "the sum of a snapshot compiles",
+      "killedAt": 162,
+      "how": "step 1, agg: no error, where E-ROLE belongs"
+    },
+    {
+      "what": "the mean of a ratio compiles",
+      "killedAt": 13,
+      "how": "step 2, groupBy: no error, where E-ROLE belongs"
+    },
+    {
+      "what": "the ewm of a ratio compiles",
+      "killedAt": 79,
+      "how": "step 2, groupBy: no error, where E-ROLE belongs"
+    },
+    {
+      "what": "the wavg of a ratio by its denominator is refused",
+      "killedAt": 53,
+      "how": "step 2, groupBy: E-ROLE: The measure \"n1\" takes the wavg of \"bal\", which is the ratio of \"qty\" to \"px\". Agg, where the row gives it roles"
+    },
+    {
+      "what": "the wavg of a ratio by anything compiles",
+      "killedAt": 572,
+      "how": "step 3, groupBy: no error, where E-ROLE belongs"
+    },
+    {
+      "what": "a weight with NaN made NULL is not the denominator",
+      "killedAt": 53,
+      "how": "step 2, groupBy: E-ROLE: The measure \"n2\" takes the wavg of \"bal\", which is the ratio of \"qty\" to \"px\". Agg, where the row gives it roles"
+    },
+    {
+      "what": "a measure with NaN made NULL is no measure to a reduction",
+      "killedAt": 460,
+      "how": "step 1, groupBy: no error, where E-ROLE belongs"
+    },
+    {
+      "what": "a snapshot stays one without its entity key among the keys",
+      "killedAt": 120,
+      "how": "step 1, groupBy: the roles are {\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}]],\"measures\":[[\"n3\",{\"entityKey\":[null],\"kind\":\"snapshot\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}]]}"
+    },
+    {
+      "what": "the max of a snapshot is a snapshot",
+      "killedAt": 388,
+      "how": "step 2, groupBy: the roles are {\"dimensions\":[[\"note\",{}]],\"knownAt\":{\"column\":\"ts\"},\"measures\":[[\"n1\",{\"entityKey\":[\"acct\"],\"kind\":\"snapshot\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"note\",{}]],\"knownAt\":{\"column\":\"ts\"}}"
+    },
+    {
+      "what": "the mean of the distinct values of a snapshot is a snapshot",
+      "killedAt": 195,
+      "how": "step 1, groupBy: the roles are {\"measures\":[[\"n1\",{\"entityKey\":[\"sym\"],\"kind\":\"snapshot\"}]]}, and spec §8.1 gives {}"
+    },
+    {
+      "what": "the sum of the distinct values of an additive measure is additive",
+      "killedAt": 185,
+      "how": "step 2, agg: the roles are {\"measures\":[[\"n1\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"n2\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"usd\"}]]}, and spec §8.1 gives {\"measures\":[[\"n2\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"usd\"}]]}"
+    },
+    {
+      "what": "the mean of an additive measure is additive",
+      "killedAt": 116,
+      "how": "step 2, groupBy: the roles are {\"measures\":[[\"n1\",{\"kind\":\"additive\",\"unit\":\"usd\"}]]}, and spec §8.1 gives {}"
+    },
+    {
+      "what": "a sum of an annotated measure and an inferred one is inferred, in an aggregation",
+      "killedAt": 190,
+      "how": "step 1, groupBy: inferred is [\"measures\"], and [] rest on inference alone"
+    },
+    {
+      "what": "a join keeps knownAt with one on each side",
+      "killedAt": 16,
+      "how": "step 2, join: the roles are {\"dimensions\":[[\"n1\",{}],[\"sym\",{}]],\"entityKeys\":[\"sym\"],\"eventTime\":\"ts\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"n2\",{\"entityKey\":[\"note\"],\"kind\":\"snapshot\"}],[\"qty\",{\"kind\":\"additive\",\"unit\":\"usd\"}]],\"tieBreakSeq\":\"seq\"}, and sp"
+    },
+    {
+      "what": "an anti join drops knownAt with one on each side",
+      "killedAt": 67,
+      "how": "step 1, join: the roles are {\"dimensions\":[[\"note\",{}],[\"venue\",{}]],\"entityKeys\":[\"acct\"],\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"px\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"note\",{}],[\""
+    },
+    {
+      "what": "a semi join keeps knownAt with one on each side",
+      "killedAt": 16,
+      "how": "step 2, join: the roles are {\"dimensions\":[[\"n1\",{}],[\"sym\",{}]],\"entityKeys\":[\"sym\"],\"eventTime\":\"ts\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"n2\",{\"entityKey\":[\"note\"],\"kind\":\"snapshot\"}],[\"qty\",{\"kind\":\"additive\",\"unit\":\"usd\"}]],\"tieBreakSeq\":\"seq\"}, and sp"
+    },
+    {
+      "what": "an assumedLag on the right side is no knownAt",
+      "killedAt": 241,
+      "how": "step 1, join: the roles are {\"dimensions\":[[\"note\",{}],[\"src\",{}]],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"fee\",{\"kind\":\"additive\"}],[\"px\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"qty\",{\"currency\":\"EUR\",\"kind\":\"additive\"}]],\"ti"
+    },
+    {
+      "what": "the left side's assumedLag stays beside a knownAt of the right",
+      "killedAt": 509,
+      "how": "step 1, asofJoin: the roles are {\"assumedLag\":{\"kind\":\"fixed\",\"ns\":\"60000000000\"},\"dimensions\":[[\"acct\",{}],[\"src\",{\"values\":[\"a\",\"b\"]}],[\"venue\",{}]],\"entityKeys\":[\"venue\"],\"eventTime\":\"t2\",\"measures\":[[\"bid\",{\"denominator\":\"size\",\"kind\":\"ratio\",\"numerator\":\"px_q\"}],[\"fee\",{\"currency\":\"USD\",\"kind\":"
+    },
+    {
+      "what": "a join keeps lateness",
+      "killedAt": 13,
+      "how": "step 1, join: the roles are {\"assumedLag\":{\"kind\":\"fixed\",\"ns\":\"60000000000\"},\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}],[\"note\",{\"values\":[\"a\",\"b\"]}],[\"sym\",{}]],\"entityKeys\":[\"acct\",\"note\"],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t2\"},\"lateness\":{\"kind\":\"fixed\",\"ns\":\"3600000000000\"},\"measures\":[[\"b"
+    },
+    {
+      "what": "a join that can repeat a row keeps what tells rows apart",
+      "killedAt": 284,
+      "how": "step 1, join: the roles are {\"dimensions\":[[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"entityKeys\":[\"sym\",\"note\"],\"eventTime\":\"t2\",\"measures\":[[\"bal\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}],[\"size\",{\"entityKey\":[\"src\"],\"kind\":\"snapshot\"}]],\"tieBreakSeq\":\"seq\"}, and spec §8.1 gives {\"dimensions\":[[\"sym\",{\"valu"
+    },
+    {
+      "what": "a join that can repeat a row keeps the tie-break",
+      "killedAt": 284,
+      "how": "step 1, join: the roles are {\"dimensions\":[[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"entityKeys\":[\"sym\",\"note\"],\"eventTime\":\"t2\",\"measures\":[[\"bal\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}],[\"size\",{\"entityKey\":[\"src\"],\"kind\":\"snapshot\"}]],\"tieBreakSeq\":\"seq\"}, and spec §8.1 gives {\"dimensions\":[[\"sym\",{\"valu"
+    },
+    {
+      "what": "an as-of join can repeat a left row",
+      "killedAt": 9,
+      "how": "step 2, asofJoin: the roles are {\"dimensions\":[[\"acct\",{}],[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"validInterval\":[\"t2\",\"t3\"]}, and spec §8.1 gives {\"dimensions\":[[\"acct\",{}],[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}]],\"uniqueOrder\""
+    },
+    {
+      "what": "a semi join can repeat a left row",
+      "killedAt": 13,
+      "how": "step 1, join: the roles are {\"assumedLag\":{\"kind\":\"fixed\",\"ns\":\"60000000000\"},\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}],[\"note\",{\"values\":[\"a\",\"b\"]}],[\"sym\",{}]],\"entityKeys\":[\"acct\",\"note\"],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t2\"},\"measures\":[[\"bal\",{\"denominator\":\"fee\",\"kind\":\"ratio\",\"numerato"
+    },
+    {
+      "what": "a join expecting 1:m cannot repeat a left row",
+      "killedAt": 28,
+      "how": "step 1, pipe: the roles are {\"dimensions\":[[\"acct\",{}],[\"src\",{}],[\"venue\",{}]],\"entityKeys\":[\"note\",\"venue\"],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"bid\",{\"kind\":\"additive\"}],[\"px\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}],"
+    },
+    {
+      "what": "a join that can repeat a left row keeps its additive measures",
+      "killedAt": 28,
+      "how": "step 1, pipe: the roles are {\"dimensions\":[[\"acct\",{}],[\"src\",{}],[\"venue\",{}]],\"entityKeys\":[\"note\",\"venue\"],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"bid\",{\"kind\":\"additive\"}],[\"px\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}],"
+    },
+    {
+      "what": "a join that can repeat a right row keeps its additive measures",
+      "killedAt": 9,
+      "how": "step 2, asofJoin: the roles are {\"dimensions\":[[\"acct\",{}],[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"measures\":[[\"bid\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}]],\"uniqueOrder\":true,\"validInterval\":[\"t2\",\"t3\"]}, and spec §8.1 gives {\"dimensions\":[[\"acct\",{}],"
+    },
+    {
+      "what": "a join expecting m:1 cannot repeat a right row",
+      "killedAt": 203,
+      "how": "step 2, join: the roles are {\"dimensions\":[[\"acct\",{}],[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"entityKeys\":[\"venue\",\"sym\"],\"measures\":[[\"bid\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"currency\":\"USD\",\"kind\":\"additive\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"acct\",{}],[\"sym\",{\"values\":["
+    },
+    {
+      "what": "an as-of join cannot repeat a right row",
+      "killedAt": 9,
+      "how": "step 2, asofJoin: the roles are {\"dimensions\":[[\"acct\",{}],[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"measures\":[[\"bid\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}]],\"uniqueOrder\":true,\"validInterval\":[\"t2\",\"t3\"]}, and spec §8.1 gives {\"dimensions\":[[\"acct\",{}],"
+    },
+    {
+      "what": "a level of a side that can repeat goes too",
+      "killedAt": 28,
+      "how": "step 1, pipe: the roles are {\"dimensions\":[[\"acct\",{}],[\"src\",{}],[\"venue\",{}]],\"entityKeys\":[\"note\",\"venue\"],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bid\",{\"kind\":\"additive\"}],[\"px_q\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"size\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"uni"
+    },
+    {
+      "what": "a left join of two append-only sides is append-only",
+      "killedAt": 209,
+      "how": "step 1, join: the roles are {\"appendOnly\":true,\"dimensions\":[[\"src\",{}]],\"entityKeys\":[\"acct\",\"sym\"],\"eventTime\":\"t3\",\"knownAt\":{\"collapsed\":true,\"column\":\"t2\"},\"measures\":[[\"bal\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"fee\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}],[\"qty\",{\"kind\":\"additive\"}]],\"tieBre"
+    },
+    {
+      "what": "a join is append-only when its left side is",
+      "killedAt": 284,
+      "how": "step 1, join: the roles are {\"appendOnly\":true,\"dimensions\":[[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"entityKeys\":[\"sym\",\"note\"],\"eventTime\":\"t2\",\"measures\":[[\"bal\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}],[\"size\",{\"entityKey\":[\"src\"],\"kind\":\"snapshot\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"sym\",{\"values"
+    },
+    {
+      "what": "the right side's columns keep their names",
+      "killedAt": 28,
+      "how": "step 1, pipe: the roles are {\"dimensions\":[[\"acct\",{}],[\"src\",{}],[\"venue\",{}]],\"entityKeys\":[\"note\",\"venue\"],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bid\",{\"kind\":\"additive\"}],[\"px\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"qty\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerat"
+    },
+    {
+      "what": "a join key takes the right side's role",
+      "killedAt": 9,
+      "how": "step 2, asofJoin: the roles are {\"dimensions\":[[\"acct\",{}],[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"size\",{\"entityKey\":[\"sym_q\",\"src\"],\"kind\":\"snapshot\"}]],\"uniqueOrder\":true,\"validInterval\":[\"t2\",\"t3\"]}, and spec §8.1 gives {\"dimension"
+    },
+    {
+      "what": "the right side's clocks go unreported",
+      "killedAt": 9,
+      "how": "step 2, asofJoin: dropped is [appendOnly at verb 2; measures of bid at verb 2; measures of size at verb 2], and what was lost is [appendOnly at verb 2; entityKeys at verb 2; eventTime of ts at verb 2; knownAt of ts at verb 2; lateness at verb 2; measures of bid at verb 2; measures of size at verb 2]"
+    },
+    {
+      "what": "what the right side folded is not folded in the join",
+      "killedAt": 67,
+      "how": "step 1, join: the roles are {\"dimensions\":[[\"note\",{}],[\"venue\",{}]],\"entityKeys\":[\"acct\"],\"knownAt\":{\"column\":\"ts\"},\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"px\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"d"
+    },
+    {
+      "what": "a union keeps what tells rows apart",
+      "killedAt": 31,
+      "how": "step 2, union: the roles are {\"eventTime\":\"t3\",\"measures\":[[\"qty\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}]],\"tieBreakSeq\":\"seq\",\"uniqueOrder\":true}, and spec §8.1 gives {\"eventTime\":\"t3\",\"measures\":[[\"qty\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}]]}"
+    },
+    {
+      "what": "a union keeps the tie-break",
+      "killedAt": 31,
+      "how": "step 2, union: the roles are {\"eventTime\":\"t3\",\"measures\":[[\"qty\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}]],\"tieBreakSeq\":\"seq\"}, and spec §8.1 gives {\"eventTime\":\"t3\",\"measures\":[[\"qty\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}]]}"
+    },
+    {
+      "what": "a union keeps what its first input has",
+      "killedAt": 76,
+      "how": "step 1, union: dropped is [tieBreakSeq of seq at verb 1], and what was lost is [tieBreakSeq of seq at verb 1; lateness at verb 1]"
+    },
+    {
+      "what": "a fold in another input of a union is forgotten",
+      "killedAt": 80,
+      "how": "step 1, union: the roles are {\"dimensions\":[[\"sym\",{}]],\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"fee\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"px\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"qty\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"sym\",{}"
+    },
+    {
+      "what": "a union is held to an instant where its first input is",
+      "killedAt": 249,
+      "how": "step 3, latestBy: the roles are {\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}],[\"venue\",{}]],\"entityKeys\":[\"sym\",\"note\"],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"fee\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"px\",{\"denominator\":\"bal\","
+    },
+    {
+      "what": "a union of an annotated role and an inferred one is inferred",
+      "killedAt": 25,
+      "how": "step 2, union: inferred is [\"entityKeys\"], and [] rest on inference alone"
+    },
+    {
+      "what": "a role of a union has the standing of its first input",
+      "killedAt": 146,
+      "how": "step 1, union: inferred is [\"entityKeys\",\"eventTime\"], and [\"eventTime\"] rest on inference alone"
+    },
+    {
+      "what": "a measure of a union has the standing of its first input",
+      "killedAt": 112,
+      "how": "step 1, union: inferred is [\"dimensions\"], and [] rest on inference alone"
+    },
+    {
+      "what": "latestBy never folds",
+      "killedAt": 6,
+      "how": "step 2, latestBy: the roles are {\"dimensions\":[[\"sym\",{}]],\"eventTime\":\"ts\",\"knownAt\":{\"column\":\"t2\"},\"measures\":[[\"px\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"fee\"}]],\"tieBreakSeq\":\"seq\",\"uniqueOrder\":true}, and spec §8.1 gives {\"dimensions\":[[\"sy"
+    },
+    {
+      "what": "latestBy folds whatever was filtered",
+      "killedAt": 65,
+      "how": "step 3, latestBy: the roles are {\"dimensions\":[[\"acct\",{}],[\"venue\",{}]],\"eventTime\":\"t2\",\"knownAt\":{\"collapsed\":true,\"column\":\"t3\"},\"measures\":[[\"bal\",{\"entityKey\":[\"sym\",\"venue\"],\"kind\":\"snapshot\"}],[\"px\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"kind\":\"additive\"}]]}, and spec §8.1 gives {\"dim"
+    },
+    {
+      "what": "a limit and a pick of the latest row keep appendOnly",
+      "killedAt": 6,
+      "how": "step 2, latestBy: the roles are {\"appendOnly\":true,\"dimensions\":[[\"sym\",{}]],\"eventTime\":\"ts\",\"knownAt\":{\"collapsed\":true,\"column\":\"t2\"},\"measures\":[[\"px\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"fee\"}]],\"tieBreakSeq\":\"seq\",\"uniqueOrder\":true}, and "
+    },
+    {
+      "what": "a limit and a pick of the latest row keep lateness",
+      "killedAt": 1,
+      "how": "step 1, latestBy: the roles are {\"dimensions\":[[\"note\",{}],[\"venue\",{}]],\"eventTime\":\"ts\",\"lateness\":{\"kind\":\"fixed\",\"ns\":\"3600000000000\"},\"measures\":[[\"bal\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"fee\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"qty\",{\"currency\":\"USD\",\"kind\":\"additive\","
+    },
+    {
+      "what": "a limit keeps how rows arrive",
+      "killedAt": 46,
+      "how": "step 3, limit: the roles are {\"appendOnly\":true,\"dimensions\":[[\"note\",{}],[\"venue\",{}]],\"entityKeys\":[\"note\"],\"eventTime\":\"t3\",\"lateness\":{\"kind\":\"fixed\",\"ns\":\"3600000000000\"},\"measures\":[[\"bal\",{\"entityKey\":[\"acct\"],\"kind\":\"snapshot\"}],[\"px\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"qty\",{\"currency\":\"USD"
+    },
+    {
+      "what": "distinct keeps an additive measure",
+      "killedAt": 1,
+      "how": "step 2, distinct: the roles are {\"dimensions\":[[\"note\",{}],[\"venue\",{}]],\"eventTime\":\"ts\",\"measures\":[[\"bal\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"fee\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"qty\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"dimens"
+    },
+    {
+      "what": "distinct loses a level too",
+      "killedAt": 71,
+      "how": "step 2, distinct: dropped is [measures of px at verb 1; measures of qty at verb 1; measures of fee at verb 1; measures of bal at verb 1], and what was lost is [measures of px at verb 1; measures of qty at verb 1; measures of fee at verb 1]"
+    },
+    {
+      "what": "a pick of the latest rows of a frame with no role does not fold it",
+      "killedAt": 86,
+      "how": "step 2, withRoles: the roles are {\"knownAt\":{\"column\":\"t3\"}}, and spec §8.1 gives {\"knownAt\":{\"collapsed\":true,\"column\":\"t3\"}}"
+    },
+    {
+      "what": "a lower bound holds knownAt to an instant",
+      "killedAt": 270,
+      "how": "step 2, latestBy: the roles are {\"dimensions\":[[\"acct\",{}],[\"note\",{}],[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"entityKeys\":[\"note\",\"sym\"],\"knownAt\":{\"column\":\"ts\"},\"measures\":[[\"bal\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"fee\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"px\",{\"kind\":"
+    },
+    {
+      "what": "a bound written the other way round is not seen",
+      "killedAt": 489,
+      "how": "step 2, latestBy: the roles are {\"entityKeys\":[\"acct\",\"venue\"],\"eventTime\":\"t3\",\"knownAt\":{\"collapsed\":true,\"column\":\"t3\"},\"measures\":[[\"fee\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"shares\"}]]}, and spec §8.1 gives {\"entityKeys\":[\"acct\",\"venue\"],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"t3\"},\"measur"
+    },
+    {
+      "what": "an equality written the other way round is not seen",
+      "killedAt": 73,
+      "how": "step 2, latestBy: the roles are {\"dimensions\":[[\"acct\",{}],[\"sym\",{}]],\"knownAt\":{\"collapsed\":true,\"column\":\"ts\"},\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"px\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"entityKey\":[\"sym\",\"venue\"],\"kind\":\"snapshot\"}]]}, and spec §8"
+    },
+    {
+      "what": "a bound that may be left out holds",
+      "killedAt": 380,
+      "how": "step 3, latestBy: the roles are {\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}],[\"note\",{}]],\"entityKeys\":[\"note\"],\"eventTime\":\"t3\",\"knownAt\":{\"column\":\"ts\"},\"measures\":[[\"bal\",{\"entityKey\":[\"sym\",\"venue\"],\"kind\":\"snapshot\"}],[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"px\",{\"entityKey\":[\"acct\"],\"kind"
+    },
+    {
+      "what": "a bound a row decides holds",
+      "killedAt": 155,
+      "how": "step 3, latestBy: the roles are {\"assumedLag\":{\"kind\":\"fixed\",\"ns\":\"60000000000\"},\"dimensions\":[[\"sym\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"ts\",\"knownAt\":{\"column\":\"t2\"},\"measures\":[[\"bal\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"fee\",{\"kind\":\"additive\"}],[\"px\",{\"denominator\":\"fee\",\"ki"
+    },
+    {
+      "what": "a bound under an or holds",
+      "killedAt": 265,
+      "how": "step 2, latestBy: the roles are {\"dimensions\":[[\"acct\",{}]],\"entityKeys\":[\"acct\",\"sym\"],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"shares\"}]],\"validInterval\":[\"t2\",\"t3\"]}, and spec §8.1 gives {\"dimensions\":[[\"acct\",{}]],\"entityKeys\":[\"ac"
+    },
+    {
+      "what": "a bound on another column holds",
+      "killedAt": 323,
+      "how": "step 3, latestBy: the roles are {\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}],[\"note\",{}],[\"sym\",{}],[\"venue\",{}]],\"entityKeys\":[\"acct\",\"note\"],\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"denominator\":\"fee\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"fee\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"usd\"}"
+    },
+    {
+      "what": "a filter forgets that knownAt was held once another filter follows",
+      "killedAt": 131,
+      "how": "step 3, latestBy: the roles are {\"dimensions\":[[\"acct\",{}],[\"note\",{}],[\"sym\",{}],[\"venue\",{}]],\"entityKeys\":[\"sym\"],\"eventTime\":\"t3\",\"knownAt\":{\"collapsed\":true,\"column\":\"t3\"},\"measures\":[[\"bal\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"fee\",{\"currency\":\"USD\",\"kind\":\"additive\",\"unit\":\"usd\"}],[\"px\",{\"kind"
+    },
+    {
+      "what": "withRoles keeps what was declared of the earlier event time",
+      "killedAt": 159,
+      "how": "step 1, withRoles: the roles are {\"dimensions\":[[\"sym\",{\"values\":[\"a\",\"b\"]}],[\"venue\",{\"values\":[\"a\",\"b\"]}]],\"eventTime\":\"t3\",\"lateness\":{\"kind\":\"fixed\",\"ns\":\"3600000000000\"},\"measures\":[[\"bal\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"fee\",{\"entityKey\":[\"acct\"],\"kind\":\"snapshot\"}],[\"px\",{\"kind\":\"additive"
+    },
+    {
+      "what": "withRoles keeps what told rows apart over other entity keys",
+      "killedAt": 16,
+      "how": "step 3, withRoles: the roles are {\"appendOnly\":true,\"dimensions\":[[\"n1\",{}],[\"sym\",{}]],\"entityKeys\":[\"sym\",\"note\"],\"eventTime\":\"ts\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"n2\",{\"denominator\":\"qty\",\"kind\":\"ratio\",\"numerator\":\"seq\"}],[\"qty\",{\"kind\":\"additive\","
+    },
+    {
+      "what": "withRoles keeps the tie-break over other entity keys",
+      "killedAt": 16,
+      "how": "step 3, withRoles: the roles are {\"appendOnly\":true,\"dimensions\":[[\"n1\",{}],[\"sym\",{}]],\"entityKeys\":[\"sym\",\"note\"],\"eventTime\":\"ts\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"fee\",{\"kind\":\"additive\",\"unit\":\"usd\"}],[\"n2\",{\"denominator\":\"qty\",\"kind\":\"ratio\",\"numerator\":\"seq\"}],[\"qty\",{\"kind\":\"additive\","
+    },
+    {
+      "what": "a dimension declared not enabled stays",
+      "killedAt": 2,
+      "how": "the table: the roles are {\"dimensions\":[[\"note\",{\"enabled\":false}],[\"sym\",{}]],\"entityKeys\":[\"venue\",\"acct\"],\"knownAt\":{\"column\":\"ts\"},\"measures\":[[\"bal\",{\"denominator\":\"fee\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"px\",{\"denominator\":\"bal\",\"kind\":\"ratio\",\"num"
+    },
+    {
+      "what": "a role declared false stays",
+      "killedAt": 216,
+      "how": "step 2, withRoles: the roles are {\"appendOnly\":false,\"dimensions\":[[\"venue\",{}]],\"measures\":[[\"note\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"venue\",{}]],\"measures\":[[\"note\",{\"entityKey\":[\"venue\"],\"kind\":\"snapshot\"}]]}"
+    },
+    {
+      "what": "withRoles replaces the whole list of measures",
+      "killedAt": 1,
+      "how": "the table: the roles are {\"dimensions\":[[\"note\",{}]],\"eventTime\":\"ts\",\"lateness\":{\"kind\":\"fixed\",\"ns\":\"3600000000000\"},\"measures\":[[\"fee\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"qty\"}]]}, and spec §8.1 gives {\"dimensions\":[[\"note\",{}],[\"venue\",{}]],\"eventTime\":\"ts\",\"lateness\":{\"kind\":\"fixed\""
+    },
+    {
+      "what": "a declared role keeps the mark of an inferred one",
+      "killedAt": 15,
+      "how": "step 4, withRoles: inferred is [\"entityKeys\"], and [] rest on inference alone"
+    },
+    {
+      "what": "a declared measure keeps the mark of an inferred one",
+      "killedAt": 112,
+      "how": "step 1, union: inferred is [\"dimensions\"], and [] rest on inference alone"
+    },
+    {
+      "what": "a declaration unfolds a frame",
+      "killedAt": 15,
+      "how": "step 4, withRoles: the roles are {\"appendOnly\":true,\"dimensions\":[[\"n1\",{\"values\":[\"a\",\"b\"]}],[\"sym\",{}],[\"venue\",{}]],\"entityKeys\":[\"sym\"],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}]"
+    },
+    {
+      "what": "a knownAt declared collapsed does not fold the frame",
+      "killedAt": 15,
+      "how": "the table: the roles are {\"dimensions\":[[\"acct\",{\"values\":[\"a\",\"b\"]}],[\"sym\",{}],[\"venue\",{}]],\"entityKeys\":[\"sym\"],\"eventTime\":\"t2\",\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"denominator\":\"px\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"fee\",{\"kind\":\"additive\",\"unit\":\"shares\"}],[\"px\",{\"entityKey\":[\"sy"
+    },
+    {
+      "what": "a filter holds a knownAt declared of another column afterwards",
+      "killedAt": 88,
+      "how": "step 3, latestBy: the roles are {\"dimensions\":[[\"acct\",{}],[\"note\",{}],[\"venue\",{}]],\"knownAt\":{\"column\":\"t3\"},\"measures\":[[\"bal\",{\"denominator\":\"fee\",\"kind\":\"ratio\",\"numerator\":\"qty\"}],[\"fee\",{\"kind\":\"additive\"}],[\"px\",{\"currency\":\"EUR\",\"kind\":\"additive\",\"unit\":\"shares\"}],[\"qty\",{\"kind\":\"additive\","
+    },
+    {
+      "what": "a list is inferred when one of its columns is",
+      "killedAt": 1,
+      "how": "the table: inferred is [\"dimensions\",\"measures\"], and [] rest on inference alone"
+    },
+    {
+      "what": "a verb is where the one before it was",
+      "killedAt": 1,
+      "how": "step 1, latestBy: dropped is [lateness at verb 0], and what was lost is [lateness at verb 1]"
+    },
+    {
+      "what": "a verb over a frame with no role does not count",
+      "killedAt": 86,
+      "how": "step 2, withRoles: the roles are {\"knownAt\":{\"column\":\"t3\"}}, and spec §8.1 gives {\"knownAt\":{\"collapsed\":true,\"column\":\"t3\"}}"
+    },
+    {
+      "what": "drops of earlier verbs are forgotten",
+      "killedAt": 1,
+      "how": "step 2, distinct: dropped is [measures of qty at verb 2; measures of bal at verb 2], and what was lost is [lateness at verb 1; measures of qty at verb 2; measures of bal at verb 2]"
+    }
+  ]
+}

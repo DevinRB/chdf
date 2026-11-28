@@ -6,9 +6,9 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 40 941 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
+| `core.gzip` | 46 289 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
 | `core.gzip.max` | 60 000 B | ceiling | The ceiling of spec §3.2, raised from 30 000 B to 40 000 B by decision 0032 and to 60 000 B by the owner in decision 0043. Still a hypothesis: see "Open" below |
-| `guide.gzip` | 9 985 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the five data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
+| `guide.gzip` | 10 591 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the five data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
 | `types.current.instantiations` | 287 661 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
 | `types.current.seconds.max` | 60 s | ceiling | Check time for that program on TypeScript 7.0. Measured: about 0.6 s on a quiet machine, and 12.1 s at worst on an overloaded one |
 
@@ -76,6 +76,8 @@ Issue #26 built the rest of the builder surface: 35 more members, 132 of the 245
 These are builders only: each makes its node of the plan, and the lowerings that turn the nodes into SQL are not in this number.
 
 Issue #114 (decision 0037) built the 30 members that waited for the owner's rulings, and gave a `Date` accessors of its own. The core went from 28 669 B to 33 298 B, measured on `main` at b740158 and on the branch: the builders, the loader's rows for the `builtin`, `lambda`, `var` and `roll` nodes and a plan's grid, and the naming of lambda variables where a verb puts them into a plan. The type cost went from 269 482 to 287 661 instantiations. Of that, 17 100 is the result of a `Date`'s `plus` and `minus`, which is a `Date`: the expression type of a `Date` is worked out where the contracts declare it, and it is the same 17 100 with a table of 10, 100 or 1 600 columns, none of them a `Date`. The divisor of `floordiv` and `mod`, the dividend's own type for an integer, is 52. The other 1 027 are the accessors split by receiver and the `Builtin` list. `chdf/guide` went from 9 017 B to 9 827 B: `functions.json` and the section that renders it.
+
+Issue #29, first part (decision 0047), built roles: what each node of a plan does to them, `roles()`, `rolesOf`, a catalog's overlays and `annotate`, and `E-ROLE`. The core went from 40 903 B, on `main` at b95bb4a, to 46 289 B. Of the 5 386 B, 4 440 B is `src/roles.ts`: the core's size less its size with that file emptied, which `experiments/A7/size.ts` measures. That is the rules for fifteen kinds of node, and a reason in words for each drop. The other 946 B carries roles on a frame, reads them from a snapshot and from overlays, and declares them over a frame. `chdf/guide` went from 9 985 B to 10 591 B: the rows of `verbs.json` that decision 0047 restated, each of which now says its verb's exceptions.
 
 ## Open
 

@@ -44,7 +44,8 @@ const laterNamespace = <T>(name: string): T =>
     get: (_, key) => (typeof key === "symbol" || key === "then" ? undefined : notYet(`${name}.${key}`)),
   }) as T;
 
-export const rolesOf = later<typeof C.rolesOf>("rolesOf");
+/** The roles of a plan's output: the plan bound to the snapshot's tables, with the roles each has there (spec §8.1). */
+export const rolesOf = takes("rolesOf", 2, (plan: unknown, snapshot: unknown): unknown => (catalogImpl(snapshot) as { frame(plan: unknown): { roles(): unknown } }).frame(plan).roles()) as unknown as typeof C.rolesOf;
 export const expr = later<typeof C.expr>("expr");
 export const sql = later<typeof C.sql>("sql");
 export const connect = later<typeof C.connect>("connect");

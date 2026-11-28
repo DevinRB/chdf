@@ -93,6 +93,10 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "TableHandle.opened": "a table of a snapshot is always open",
   "TableHandle.open": "returns the frame it is: there is nothing to read",
   "Frame.advise": "reads a plan and adds nothing to it: test/catalog.test.ts holds it to S25",
+  "Frame.roles": "reads a plan and adds nothing to it: test/roles.test.ts holds it to §8.1",
+  "Frame.withRoles": "says what the columns mean and writes no SQL: test/roles.test.ts holds every generated plan with one in it to the SQL of the plan without",
+  rolesOf: "the roles of a plan that exists already: test/roles.test.ts holds it to the roles of the chain that wrote the plan",
+  "Catalog.annotate": "a catalog with more roles declared, not a part of a plan",
   "guide (chdf/guide)": "documentation, in its own entry point",
   "Builders.ident": "a classifier",
   "Builders.fnName": "a classifier",
@@ -113,7 +117,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  */
 const NOT_COMPILED: readonly string[] = [
   // Verbs: joins (A11), time buckets and row picks (M2), roles and laws (A7).
-  "Frame.join", "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull", "Frame.expect", "Frame.withRoles",
+  "Frame.join", "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull", "Frame.expect",
   // Constructors whose nodes wait with them.
   "ago", "when", "law.unique", "law.notNull", "law.causal",
   // Operators: the rest of pass 1 (A6).

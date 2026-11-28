@@ -15,7 +15,7 @@
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { fail, fixFor, nearest, notYet } from "./errors.ts";
 import { Ex, Placeholder, count, noNaN, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
-import { Fr, listed } from "./frame.ts";
+import { Fr, after, factsOf, listed } from "./frame.ts";
 import type { Named, PlanNode } from "./plan.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
 import { ANY, nullable, type RType } from "./types.ts";
@@ -32,7 +32,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
+const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
 const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg)$/;
 /** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
@@ -91,8 +91,10 @@ function compiles(root: PlanNode): void {
       : node.kind !== "agg" ? undefined
       : reduction(node as Parameters<typeof reduction>[0]);
     if (waits) notYet(`Compiling ${waits}`);
+    // The roles a declaration holds are data: a measure has a kind and a length of time has one, and neither is a node.
+    if (node.kind === "annotate") todo.push((value as { source: unknown }).source);
     // Pushed one by one: a list may be longer than a call takes arguments.
-    for (const part of Object.values(value)) todo.push(part);
+    else for (const part of Object.values(value)) todo.push(part);
   }
 }
 
@@ -268,11 +270,12 @@ class Binder {
         // The keys are row expressions and the measures reductions, each named once among them all.
         const keys = node.keys.length ? frame.select(record(node.keys)).cols : [];
         const measures = node.measures.length || !keys.length ? frame.agg(record(node.measures)).cols : [];
-        return new Fr(node, [...keys, ...measures], this.#sources, NONE);
+        return after(frame, node, [...keys, ...measures]);
       }
       case "distinct": return frame.distinct();
       case "sort": return frame.sortBy(...node.keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })));
       case "limit": return frame.limit(node.n, { offset: node.offset });
+      case "annotate": return frame.withRoles(node.roles);
       default: return notYet(`Compiling ${node.kind}()`);
     }
   }
@@ -286,7 +289,8 @@ class Binder {
 export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[]): Bound {
   compiles(root);
   const binder = new Binder(sources, advice);
-  const { cols } = binder.frame(root);
+  const frame = binder.frame(root);
+  const { cols } = frame;
   const { user } = binder;
   for (const name of bindings.keys()) {
     if (!user.has(name)) {
@@ -320,7 +324,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
-  return { root, sources, cols, user, omitted, flagged, params, unbound };
+  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame) };
 }
 
 /**
