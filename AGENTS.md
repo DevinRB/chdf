@@ -23,6 +23,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 - **Nothing in `src/` touches the network, the clock, randomness or storage** unless it returns a Promise (L10).
 - **No run-time dependencies** in the core entry point. The `size` gate fails on one.
 - **An unverified lowering is a hypothesis.** If SQL has to mean something, pin it on the engine in `test/engine.test.ts` under the settings that could change it.
+- **Nothing lives only in a session.** What is found, ruled or offered while working is written down before the session ends: a finding in an issue, a ruling in a decision record, a question for the owner in a `kind:decision` issue labelled `owner`, and work left for another package in that package's issue. What was said in a chat is not a record.
 
 ## Stop and ask
 
