@@ -1290,7 +1290,7 @@ test("L8 [fixture]: every name in the injection corpus that is a name reaches th
 
 /** Every value each lowering must not depend on: both analyzers, both values of aggregate_functions_null_for_empty, and every expression and aggregate compiled at first sight (E18, E19). */
 const REDUCTION_SETTINGS: readonly Record<string, number>[] = both.flatMap((enable_analyzer) => both.flatMap((aggregate_functions_null_for_empty) =>
-  [{}, { min_count_to_compile_expression: 0, min_count_to_compile_aggregate_expression: 0 }].map((compiled) => ({ enable_analyzer, aggregate_functions_null_for_empty, ...compiled }))));
+  ([{}, { min_count_to_compile_expression: 0, min_count_to_compile_aggregate_expression: 0 }] as Record<string, number>[]).map((compiled) => ({ enable_analyzer, aggregate_functions_null_for_empty, ...compiled }))));
 /** What a statistic is, written as a number, "nan", an infinity, or null: a float within twelve places of it (S11, decision 0041). */
 type Due = number | string | null;
 function near(rows: readonly Record<string, string | null>[], due: readonly Record<string, Due>[], what: string): void {
