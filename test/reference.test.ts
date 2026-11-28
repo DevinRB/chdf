@@ -3,7 +3,7 @@
 //   - generated cases: the compiler's SQL on a real ClickHouse against test/reference.ts, shrunk when they differ
 //   - the fixtures: every dogfood question and the frames of the engine tests, against their pinned answers
 //   - mutants: compiler bugs injected into the SQL, each found by the search and shrunk to a small plan
-//   - what is known to disagree, pinned and closed both ways
+//   - what is known to disagree, pinned and closed both ways, on each server by its version
 //
 //   CHDF_REFERENCE_CASES   how many generated cases the differential test runs. Default 250, about two seconds;
 //                          a long run is `CHDF_REFERENCE_CASES=5000 node --test test/reference.test.ts`.
@@ -19,7 +19,7 @@ import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, stands, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -356,12 +356,19 @@ test("S13 [property]: a decimal sum past its type is exact or the query fails wi
   assert.equal(accepts(reaching), false);
 });
 
-test("what is known to disagree still does, exactly as pinned", () => {
+test("what is known to disagree still does, exactly as pinned, and agrees on a server from the version an entry says it is gone", () => {
+  const version = lab.engine.version();
   for (const known of KNOWN) {
     assert.ok(known.avoid(known.case), `${known.id}: the generator does not avoid its own case`);
     const verdict = lab.check(known.case);
-    assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If the two now agree, the entry goes, with what the generator avoided for it.`);
+    if (stands(known, version)) assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If the two now agree, the entry goes, with what the generator avoided for it; if they agree on this server alone (${version}), the entry says from which version (until).`);
+    // A server that has mended it is held to that: a case that still disagrees there, or disagrees another way, is a finding.
+    else assert.equal(verdict.kind === "disagree" ? verdict.what : verdict.kind, "agree", `${known.id} (${known.rule}): gone from ${known.until!.join(".")} by its entry, and this server is ${version}`);
   }
+  // Which servers an entry stands on is by the four numbers of the version, the build included: the embedded engine is 26.11.1.1.
+  const pow = KNOWN.find((known) => known.id === "pow-out-of-range")!;
+  assert.deepEqual(["26.8.49.6", "26.10.15.10", "26.11.1.1", "26.11.1.2941", "26.11.1.2942", "26.11.4.11", "27.1.1.1"].map((v) => stands(pow, v)), [true, true, true, true, false, false, false]);
+  assert.equal(stands({}, "99.1.1.1"), true);
   assert.deepEqual(KNOWN.map((known) => known.id), [...new Set(KNOWN.map((known) => known.id))]);
   // quantile-wide-int avoids what its defect is, a quantile or a median of an integer of 128 bits or more, by the type the
   // builders give the argument, and nothing else: a UInt64 with a neg beside it, which agrees, is drawn.

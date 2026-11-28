@@ -300,6 +300,9 @@ export const LIMITS: readonly Limit[] = [
 // smallest case. The list is closed both ways (test/reference.test.ts): every entry must still
 // disagree exactly as pinned, and the generated sample must not disagree anywhere else. The
 // generator avoids what `avoid` matches, which is how the sample stays clean while an entry stands.
+// The tests run on more than one server (the conformance matrix), and a server may have mended
+// what an entry pins. Such an entry says from which version (`until`), as measured, and is held
+// both ways there too: before that version the case disagrees as pinned, and from it on it agrees.
 
 export interface Known {
   readonly id: string;
@@ -313,6 +316,19 @@ export interface Known {
   readonly case: Case;
   /** What `check` says of the case. */
   readonly what: RegExp;
+  /** The first server version, of those measured, that no longer has it. Without one the entry stands on every server. */
+  readonly until?: readonly [number, number, number, number];
+}
+
+/** Whether a known disagreement stands on a server of this version: on every one, unless the entry names the version it is gone from. */
+export function stands(known: Pick<Known, "until">, version: string): boolean {
+  if (!known.until) return true;
+  const have = version.split(".").map(Number);
+  for (const [i, part] of known.until.entries()) {
+    const mine = have[i] ?? 0;
+    if (mine !== part) return mine < part;
+  }
+  return false;
 }
 
 /** Every expression of a case, with the type text of the columns it could name. */
@@ -390,10 +406,11 @@ export const KNOWN: readonly Known[] = [
     id: "pow-out-of-range",
     rule: "S14 (pow gives Float64)",
     title: "pow that overflows or underflows far enough comes back as garbage from the server",
-    read: "Verified on ClickHouse 26.11.1.1 (embedded): pow(10., 1e18) is -inf, pow(1.5, -1e18) is 2.73594e-319, pow(1e21, -1e14) is 5e-324, where IEEE 754 gives inf, 0 and 0. The server is wrong; the lowering pow(a, b) is the obvious one. Inferred: its pow loses the exponent when y log2 x leaves the range of an integer. The generator stays below |y log2 x| = 1000, which is past every finite result.",
+    read: "Verified on ClickHouse 26.11.1.1 (embedded): pow(10., 1e18) is -inf, pow(1.5, -1e18) is 2.73594e-319, pow(1e21, -1e14) is 5e-324, where IEEE 754 gives inf, 0 and 0. The server is wrong; the lowering pow(a, b) is the obvious one. Inferred: its pow loses the exponent when y log2 x leaves the range of an integer. The generator stays below |y log2 x| = 1000, which is past every finite result. The server has mended it: the same three are wrong on the server images 26.8.49.6, 26.9.41.4 and 26.10.15.10, as on the embedded 26.11.1.1, and are inf, 0 and 0 on 26.11.1.2942, 26.11.2.4 and 26.11.4.11 (measured 2026-11-28, when the conformance matrix first ran this test on the newest release). The embedded engine is a build of 26.11 from before the first release.",
     avoid: (c) => calls(c, "pow").length > 0 && hugePower(c),
     case: { table: "known_pow", columns: [["x", "Float64"], ["y", "Float64"]], rows: [[10, 1e18]], steps: [{ verb: "selectAs", exprs: [["p", { x: "call", method: "pow", on: { x: "col", name: "x" }, args: [{ x: "col", name: "y" }] }]] }] },
     what: /^the reference has the row \("Infinity"\), and the server does not\n  server:    \("-inf"\)\n  reference: \("Infinity"\)$/,
+    until: [26, 11, 1, 2942],
   },
   {
     id: "quantile-wide-int",
