@@ -19,7 +19,7 @@ import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reference, refusals, sample, stands, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, accepts, allowances, compare, planData, reductionSample, reference, refusals, sample, stands, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -640,7 +640,11 @@ const ROWS_AT_MOST = 2;
  * Mutants the search does not find within the per-commit bound, with the case that first shows each. Reported, not
  * removed: a run of that many cases must find it, and a run that finds it sooner fails until this says so.
  */
-const FOUND_LATER: Readonly<Record<string, number>> = {};
+const FOUND_LATER: Readonly<Record<string, number>> = {
+  // The guard of cov and corr counted over one argument shows only where a group has two values of it and fewer than two pairs:
+  // the long run finds it (decision 0041).
+  "joint-per-leaf": 869,
+};
 
 test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
   const found: string[] = [];
@@ -651,19 +655,29 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
   const holds = (settings: Readonly<Record<string, string>>): boolean =>
     Object.entries(settings).every(([name, value]) => lab.engine.query("SELECT value FROM system.settings WHERE name = {name:String}", { name })[0]?.["value"] === value);
   const harmless: string[] = [];
+  // Whether the server is that version or later.
+  const version = lab.engine.version().split(".").map(Number);
+  const from = (least: readonly number[]): boolean => {
+    for (let i = 0; i < least.length; i++) if ((version[i] ?? 0) !== least[i]) return (version[i] ?? 0) > least[i]!;
+    return true;
+  };
   for (const mutant of MUTANTS) {
-    const silent = mutant.harmlessUnder !== undefined && holds(mutant.harmlessUnder);
+    const silent = (mutant.harmlessUnder !== undefined && holds(mutant.harmlessUnder)) || (mutant.harmlessFrom !== undefined && from(mutant.harmlessFrom));
     let hit: { seed: number; c: Case } | undefined;
     for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
       // The cases without their tails, which are the cases this search ran over before tails were drawn: a tail exists for staging
       // (decision 0039), and one that reduces every row can hide what the chain before it shows, which is not what this measures.
-      const c = sample(seed, { tails: false }, "base");
-      // A case the mutation does not touch cannot show it, and is not sent.
-      if (mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
+      // Each seed three times: as the generator drew it before decision 0041 added its reductions, where every earlier mutant was
+      // found; as it draws now; and as one reduction of its table by what that decision lowered (`reductionCase`).
+      for (const c of [sample(seed, { tails: false, reductions: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed)]) {
+        if (!c) continue;
+        // A case the mutation does not touch cannot show it, and is not sent.
+        if (!hit && mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") hit = { seed, c };
+      }
     }
     if (silent) {
       // Under these settings the mutated SQL means what the compiler's does: a disagreement found is not the bug.
-      assert.equal(hit, undefined, `${mutant.id} is harmless under ${JSON.stringify(mutant.harmlessUnder)}, and the search found it at case ${hit?.seed}`);
+      assert.equal(hit, undefined, `${mutant.id} is harmless ${mutant.harmlessFrom ? `from ${mutant.harmlessFrom.join(".")}` : `under ${JSON.stringify(mutant.harmlessUnder)}`}, and the search found it at case ${hit?.seed}`);
       harmless.push(mutant.id);
       continue;
     }
@@ -676,7 +690,7 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
     if (lab.check(least).kind !== "agree") least = shrink(hit.c, fails((x) => (lab.check(x).kind === "agree" ? lab.check(x, mutant.mutate) : { kind: "agree" })), 200);
     const { verbs, rows } = sizeOf(least);
     found.push(`${mutant.id} (${mutant.rule}): case ${hit.seed}, ${verbs} verbs, ${rows} rows`);
-    assert.ok(verbs <= VERBS_AT_MOST && rows <= ROWS_AT_MOST, `${mutant.id} (${mutant.bug}) was found at case ${hit.seed} and shrunk only to ${verbs} verbs over ${rows} rows:\n${show(least)}`);
+    assert.ok(verbs <= VERBS_AT_MOST && rows <= Math.max(ROWS_AT_MOST, mutant.rows?.least ?? 0), `${mutant.id} (${mutant.bug}) was found at case ${hit.seed} and shrunk only to ${verbs} verbs over ${rows} rows:\n${show(least)}`);
     assert.equal(lab.check(least, mutant.mutate).kind, "disagree", mutant.id);
     assert.equal(lab.check(least).kind, "agree", mutant.id);
   }

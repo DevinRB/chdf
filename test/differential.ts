@@ -8,7 +8,7 @@ import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, reached, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -465,6 +465,14 @@ export const refusals = new Map<string, number>();
 
 const drawn = new Map<string, Case>();
 /** The case of a seed, as the differential tests draw it. Drawn once: the tests share them. */
+/** The reduction case of a seed (`reductionCase`), as the comparison accepts it, or none. */
+export function reductionSample(seed: number): Case | undefined {
+  const id = `reductions:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = reductionCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
 export function sample(seed: number, options: Omit<Options, "accept"> = {}, key = ""): Case {
   const id = `${key}:${seed}`;
   let found = drawn.get(id);
@@ -525,14 +533,57 @@ export interface Mutant {
    * found it would be finding something that is not there. Under them the search is held to not finding it; elsewhere, to finding it.
    */
   readonly harmlessUnder?: Readonly<Record<string, string>>;
+  /** The server version from which the bug changes no answer: from it on the search is held to not finding it, as under `harmlessUnder`. */
+  readonly harmlessFrom?: readonly number[];
+  /** The fewest rows any case that shows the bug can have, where that is more than the search's bound, and why. */
+  readonly rows?: { readonly least: number; readonly why: string };
 }
 
+/** The S5 key of a float, as the printer writes it, taken back to its argument. */
+const unkeyed = (args: string): string => args.replace(/toFloat32\(if\(isNaN\((.+?)\), nan, \1 \+ 0\)\)|if\(isNaN\((.+?)\), nan, \2 \+ 0\)/g, (_, a: string | undefined, b: string | undefined) => (a ?? b)!);
+/** Each call of a function named `name`, with the S5 key taken out of its arguments: those after its parameters, where it has any. */
+function unkeyedIn(sql: string, name: string, pairs = false): string {
+  let out = "";
+  let at = 0;
+  for (let found = sql.indexOf(`${name}(`); found >= 0; found = sql.indexOf(`${name}(`, at)) {
+    let open = found + name.length + 1;
+    let end = closing(sql, open);
+    if (sql[end + 1] === "(") [open, end] = [end + 2, closing(sql, end + 2)];
+    const args = sql.slice(open, end);
+    // Of a function of one or two arguments, a pair alone: the count of distinct pairs, not nunique's of values.
+    const two = (() => { try { return firstComma(args) >= 0; } catch { return false; } })();
+    out += sql.slice(at, open) + (!pairs || two ? unkeyed(args) : args);
+    at = end;
+  }
+  return out + sql.slice(at);
+}
+const DISTINCT_PAIRS = ["covarSampStableDistinct", "covarPopStableDistinct", "corrStableDistinct", "avgWeightedDistinctOrNull"] as const;
+const DISTINCT_ONE = ["sumDistinct", "avgDistinctOrNull", "quantileExactInclusiveDistinctOrNull", "varSampStableDistinct", "varPopStableDistinct", "stddevSampStableDistinct", "stddevPopStableDistinct"] as const;
+
 export const MUTANTS: readonly Mutant[] = [
+  // Decision 0041's lowerings.
+  {
+    id: "statistic-guard-dropped", rule: "S12", bug: "var, std, cov or corr without the count that makes fewer than ddof + 1 values NULL",
+    mutate: (sql) => rewriteCalls(sql, "if", (args) => {
+      const end = firstComma(args);
+      return /^(count|countIf|uniqExact|uniqExactIf)\(/.test(args) && / >= [12]$/.test(args.slice(0, end)) && args.endsWith(", NULL") ? args.slice(end + 2, -6) : undefined;
+    }),
+  },
+  { id: "ddof-exchanged", rule: "S12", bug: "the sample and the population variance exchanged", mutate: (sql) => sql.replace(/\b(var|stddev|covar)(Samp|Pop)Stable/g, (_, f: string, which: string) => `${f}${which === "Samp" ? "Pop" : "Samp"}Stable`) },
+  { id: "joint-per-leaf", rule: "S21", bug: "the sample of cov or corr counted over one argument, not where both are present", mutate: (sql) => rewriteCalls(sql, "countIf", (args) => {
+    const first = /^\(\((.+?)\) IS NOT NULL\) AND \(\(/s.exec(args)?.[1];
+    return first === undefined ? undefined : `count(${first})`;
+  }) },
+  { id: "single-value-term-dropped", rule: "S3, S12", bug: "the population variance of one NaN or infinity as the server's own, which 26.8 gives as 0", mutate: (sql) => rewriteCalls(sql, "any", (args) => (/ \* 0$/.test(args) ? "0" : undefined)), harmlessFrom: [26, 11] },
+  { id: "min-count-strict", rule: "S4", bug: "sum({ minCount: k }) NULL at k values, not below them", mutate: (sql) => sql.replace(/ >= (\{_chdf_p\d+:UInt64\})/g, " > $1") },
+  { id: "distinct-key-dropped", rule: "S5", bug: "a reduction under distinct over the bits of a float: -0 and 0, or two NaNs, are two values", rows: { least: 3, why: "both zeros and a value besides: over 0 and -0 alone every kernel under distinct gives one answer by the key and by the bits" }, mutate: (sql) => DISTINCT_ONE.reduce((text, name) => unkeyedIn(text, name), sql) },
+  { id: "pair-key-dropped", rule: "S5", bug: "a reduction of two arguments under distinct over the bits of their floats", mutate: (sql) => unkeyedIn(DISTINCT_PAIRS.reduce((text, name) => unkeyedIn(text, name), sql), "uniqExact", true) },
+  { id: "wavg-narrow", rule: "S14", bug: "wavg of integers multiplied in their own width, which wraps", mutate: (sql) => rewriteCalls(sql, "avgWeightedOrNull", (args) => `avgWeightedOrNull(${args.replace(/\btoU?Int256\(/g, "(")})`) },
   { id: "lt-for-le", rule: "§5.4 comparisons", bug: "<= lowered as <", mutate: (sql) => sql.replaceAll(" <= ", " < ") },
   { id: "flag-unread", rule: "S26, §10", bug: "a presence flag beside an and that is not read: an omitted parameter restricts, by the value sent in its place", mutate: (sql) => sql.replace(/\{_chdf_set_\w+:UInt8\} = 0 OR /g, "1 = 0 OR ") },
   { id: "flag-forms-exchanged", rule: "S26, §10", bug: "beside an or, the form that belongs beside an and: an omitted parameter lets every row through", mutate: (sql) => sql.replace(/\{(_chdf_set_\w+):UInt8\} = 1 AND /g, "{$1:UInt8} = 0 OR ") },
   { id: "sum-null-guard", rule: "S4", bug: "sum without its NULL guard: NULL, not 0, over no values", mutate: (sql) => rewriteCalls(sql, "ifNull", (args) => (args.startsWith("sum(") && args.endsWith(", 0") ? args.slice(0, -3) : undefined)) },
-  { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg("), harmlessUnder: { aggregate_functions_null_for_empty: "1" } },
+  { id: "mean-null-guard", rule: "S4", bug: "mean as avg: NaN, not NULL, over no values, under distinct too", mutate: (sql) => sql.replaceAll("avgOrNull(", "avg(").replaceAll("avgDistinctOrNull(", "avgDistinct("), harmlessUnder: { aggregate_functions_null_for_empty: "1" } },
   { id: "floor-division", rule: "S14", bug: "/ lowered as integer division", mutate: (sql) => rewriteCalls(sql, "", (args) => (/^toFloat64\(.*\) \/ toFloat64\(.*\)$/s.test(args) ? `floor(${args})` : undefined)) },
   { id: "nulls-first", rule: "S2", bug: "NULLS LAST and NULLS FIRST exchanged", mutate: (sql) => sql.replace(/ NULLS (LAST|FIRST)/g, (_, where: string) => ` NULLS ${where === "LAST" ? "FIRST" : "LAST"}`) },
   { id: "limit-plus-one", rule: "§5.2 limit", bug: "LIMIT n + 1", mutate: (sql) => sql.replace(/ LIMIT (\d+)/g, (_, n: string) => ` LIMIT ${Number(n) + 1}`) },
