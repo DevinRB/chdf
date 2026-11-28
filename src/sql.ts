@@ -867,7 +867,7 @@ class Printer {
         if (arg.rt.kind === "decimal") {
           // The next size at the same scale: a conversion that multiplies nothing, so it cannot leave the wider type.
           const rt = widenedType(arg.rt);
-          return { sql: [`toDecimal${magnitude(rt) + 1}(`, arg.sql, `, ${rt.scale ?? 0})`], rt };
+          return { sql: [`toDecimal${magnitude(rt) + 1}(`, arg.sql, `, ${u8(rt.scale ?? 0)})`], rt };
         }
         return { sql: [`to${node.to}(`, arg.sql, ")"], rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
       }
@@ -1028,8 +1028,8 @@ class Printer {
         // The weight of a row where either is NULL is 0, which adds nothing to the sum: a NULL would be skipped as well, and a
         // conversion would be computed over what is under it.
         const none = [x, w].filter((part) => part.rt.nullable).map((part): Frag => ["isNull(", part.sql, ")"]);
-        const there: Frag = none.length ? ["if(", anyOf(none), `, ${w.rt.kind === "decimal" ? constant(0, w.rt) : "0"}, `, w.sql, ")"] : w.sql;
-        const weight: Typed = w.rt.kind === "decimal" ? { sql: there, rt: w.rt } : { sql: [`toDecimal${magnitude(w.rt) <= 127 ? 128 : 256}(`, there, ", 0)"], rt: t.Decimal(magnitude(w.rt) <= 64 ? 18 : magnitude(w.rt) <= 127 ? 38 : 76, 0).rt };
+        const there: Frag = none.length ? ["if(", anyOf(none), `, ${w.rt.kind === "decimal" ? constant(0, w.rt) : u8(0)}, `, w.sql, ")"] : w.sql;
+        const weight: Typed = w.rt.kind === "decimal" ? { sql: there, rt: w.rt } : { sql: [`toDecimal${magnitude(w.rt) <= 127 ? 128 : 256}(`, there, `, ${u8(0)})`], rt: t.Decimal(magnitude(w.rt) <= 64 ? 18 : magnitude(w.rt) <= 127 ? 38 : 76, 0).rt };
         const out = Math.max(magnitude(x.rt), magnitude(w.rt)) > 128 ? 256 : 128;
         return { sql: quotient(total(exact("*", x, w, product), product), total(weight.sql, weight.rt), x.rt.scale ?? 0, false, out), rt: nullable(t.Decimal(out === 256 ? 76 : 38, x.rt.scale ?? 0).rt) };
       }
@@ -1098,7 +1098,7 @@ function exactMean(sql: Frag, rt: RType): Frag {
  */
 function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
   const digits = rt.kind === "decimal" ? (rt.bits ?? 38) : 0;
-  return digits > 18 && digits <= 38 ? [`toDecimal128(${fn}(toDecimal256(`, sql, `, ${rt.scale ?? 0})), ${rt.scale ?? 0})`] : [`${fn}(`, sql, ")"];
+  return digits > 18 && digits <= 38 ? [`toDecimal128(${fn}(toDecimal256(`, sql, `, ${u8(rt.scale ?? 0)})), ${u8(rt.scale ?? 0)})`] : [`${fn}(`, sql, ")"];
 }
 
 // ---- decimals and whole numbers (S13, S14, S27; decision 0045, experiment E20) ---------------------------------------
@@ -1123,19 +1123,27 @@ const let1 = (body: Frag, x: Frag): Frag => [`arrayMap(${X} -> `, body, ", [", x
  * `or` and `and` (§5.4) and the presence flags (§10), and a guard of a lowering is neither.
  */
 const anyOf = (tests: readonly Frag[]): Frag => (tests.length === 1 ? tests[0]! : ["or(", ...tests.flatMap((test, i) => [i ? ", " : "", test]), ")"]);
+/**
+ * A constant of the printer's whose type matters, a scale or a 0 or 1 that stands in for an integer: unsigned, whatever else the
+ * statement holds. On 26.8 under the old analyzer a literal in an aggregate's argument or in a grouping key is bound to the
+ * constant of the same text that the WHERE left behind, and a parameter of a signed type leaves a signed one: after
+ * `WHERE k < {p:Int16}` with p sent as 2, `sum(toDecimal128(x, 2))` is error 43, and `sum(if(c, 0, u))` over an unsigned `u` is
+ * a number nobody stored (experiment E20, `collide.ts`). The conversion is right whichever constant the literal was bound to.
+ */
+const u8 = (n: number): string => `toUInt8(${n})`;
 /** 0 or 1 as a decimal of a type: a constant of the operand's own type, so that standing in for one changes no type. */
-const constant = (value: 0 | 1, rt: RType): string => `toDecimal${magnitude(rt) + 1}(${value}, ${rt.scale ?? 0})`;
+const constant = (value: 0 | 1, rt: RType): string => `toDecimal${magnitude(rt) + 1}(${value}, ${u8(rt.scale ?? 0)})`;
 /**
  * `wide`, a decimal of 256 bits and `places` places that can be NULL, brought to `out` bits at `scale`: 0 where it is NULL, with
  * the NULL put back over it. A conversion fails where the value is past its bits, and under a NULL the server computes a value all the same, from
  * whatever is stored under the NULL and the other operand as it stands (a table keeps what `nullIf` and `if` left there). That
  * value is nobody's, and it must not fail the query.
  */
-const broughtBack = (wide: Frag, places: number, out: 128 | 256, scale: number): Frag => let1(["if(isNull(", X, "), NULL, ", `toDecimal${out}(ifNull(${X}, toDecimal256(0, ${places})), ${scale})`, ")"], wide);
+const broughtBack = (wide: Frag, places: number, out: 128 | 256, scale: number): Frag => let1(["if(isNull(", X, "), NULL, ", `toDecimal${out}(ifNull(${X}, toDecimal256(0, ${u8(places)})), ${u8(scale)})`, ")"], wide);
 
 /** An operand as a decimal of `width` bits at its own scale: a conversion that multiplies nothing. One that is that already stands. */
 function decimal(x: Typed, width: 128 | 256): Frag {
-  return x.rt.kind === "decimal" && magnitude(x.rt) === width - 1 ? x.sql : [`toDecimal${width}(`, x.sql, `, ${x.rt.scale ?? 0})`];
+  return x.rt.kind === "decimal" && magnitude(x.rt) === width - 1 ? x.sql : [`toDecimal${width}(`, x.sql, `, ${u8(x.rt.scale ?? 0)})`];
 }
 
 /** `+`, `-` and `*` with a decimal on either side and no float: exact, or the query fails (S13). `rt` is the result's type. */
@@ -1147,12 +1155,12 @@ function exact(symbol: string, a: Typed, b: Typed, rt: RType): Frag {
   const scale = rt.scale ?? 0;
   // Two of at most 128 bits cannot leave 256, and the conversion back fails where the result is past 128 (error 407), whatever
   // `decimal_check_overflow` says. A NULL beside the largest UInt128 is NULL, and not that failure (`broughtBack`).
-  if (top <= 128) return a.rt.nullable || b.rt.nullable ? broughtBack(wide, scale, 128, scale) : ["toDecimal128(", wide, `, ${scale})`];
+  if (top <= 128) return a.rt.nullable || b.rt.nullable ? broughtBack(wide, scale, 128, scale) : ["toDecimal128(", wide, `, ${u8(scale)})`];
   // With an operand of more than 128 bits there is nothing above: the result can wrap, or fail on a server that checks (§17).
   // Where one is NULL neither happens: both stand as 0 there, and the result is the NULL.
   if (!a.rt.nullable && !b.rt.nullable) return wide;
   const none = anyOf([a.rt.nullable ? `isNull(${X})` : "", b.rt.nullable ? `isNull(${Y})` : ""].filter((test) => test));
-  const still = (name: string, x: Typed): Frag => decimal({ sql: ["if(", none, `, ${x.rt.kind === "decimal" ? constant(0, x.rt) : "0"}, ${name})`], rt: x.rt }, 256);
+  const still = (name: string, x: Typed): Frag => decimal({ sql: ["if(", none, `, ${x.rt.kind === "decimal" ? constant(0, x.rt) : u8(0)}, ${name})`], rt: x.rt }, 256);
   return let2(["if(", none, ", NULL, (", still(X, a), ` ${symbol} `, still(Y, b), "))"], a.sql, b.sql);
 }
 
@@ -1176,19 +1184,19 @@ function quotient(a: Typed, b: Typed, scale: number, truncate: boolean, out: 128
   const width = need <= 126 && magnitude(b.rt) <= 127 ? 128 : need <= 254 && magnitude(b.rt) <= 255 ? 256 : 0;
   const rounded = (q: Frag): Frag => (truncate ? q : ["round(", q, `, ${scale})`]);
   if (width) {
-    const q = rounded([`(toDecimal${width}(`, a.sql, `, ${places}) / nullIf(`, decimal(b, width), ", 0))"]);
+    const q = rounded([`(toDecimal${width}(`, a.sql, `, ${u8(places)}) / nullIf(`, decimal(b, width), ", 0))"]);
     // In the width it was computed in, the quotient at one place fewer always fits. Brought from 256 bits to 128 it can fail,
     // and under a NULL dividend it must not.
-    return width > out && a.rt.nullable ? broughtBack(q, places, out, scale) : [`toDecimal${out}(`, q, `, ${scale})`];
+    return width > out && a.rt.nullable ? broughtBack(q, places, out, scale) : [`toDecimal${out}(`, q, `, ${u8(scale)})`];
   }
   // Where there is no quotient: a NULL on either side, or a zero divisor. There the dividend is 0 and the divisor 1, before either
   // is made a decimal: an integer is one by a conversion, which fails for a UInt256 past 2^255 on the newer servers.
   const none = anyOf([a.rt.nullable ? `isNull(${X})` : "", b.rt.nullable ? `isNull(${Y})` : "", `${Y} = 0`].filter((test) => test));
-  const own = (x: Typed, name: string, value: 0 | 1): Frag => (x.rt.kind === "decimal" ? ["if(", none, `, ${constant(value, x.rt)}, ${name})`] : [`toDecimal${magnitude(x.rt) <= 127 ? 128 : 256}(if(`, none, `, ${value}, ${name}), 0)`]);
+  const own = (x: Typed, name: string, value: 0 | 1): Frag => (x.rt.kind === "decimal" ? ["if(", none, `, ${constant(value, x.rt)}, ${name})`] : [`toDecimal${magnitude(x.rt) <= 127 ? 128 : 256}(if(`, none, `, ${u8(value)}, ${name}), ${u8(0)})`]);
   // One place more than the scale whichever the rounding, which the conversion truncates away: on 26.8 `divideDecimal` gives 0 for a
   // dividend of one digit that it has no zero to append to, 0.01 over 1 at two places (experiment E20).
-  const divided: Frag = ["divideDecimal(", own(a, X, 0), ", ", own(b, Y, 1), `, ${scale + 1})`];
-  return let2(["if(", none, ", NULL, ", [`toDecimal${out}(`, rounded(divided), `, ${scale})`], ")"], a.sql, b.sql);
+  const divided: Frag = ["divideDecimal(", own(a, X, 0), ", ", own(b, Y, 1), `, ${u8(scale + 1)})`];
+  return let2(["if(", none, ", NULL, ", [`toDecimal${out}(`, rounded(divided), `, ${u8(scale)})`], ")"], a.sql, b.sql);
 }
 
 /**
@@ -1198,7 +1206,7 @@ function quotient(a: Typed, b: Typed, scale: number, truncate: boolean, out: 128
  */
 function total(sql: Frag, rt: RType, fn = "sum"): Typed {
   const [bits, scale] = [magnitude(rt), rt.scale ?? 0];
-  return { sql: [`${fn}(`, bits > 64 && bits <= 127 ? ["toDecimal256(", sql, `, ${scale})`] : sql, ")"], rt: nullable(t.Decimal(bits > 64 ? 76 : 38, scale).rt) };
+  return { sql: [`${fn}(`, bits > 64 && bits <= 127 ? ["toDecimal256(", sql, `, ${u8(scale)})`] : sql, ")"], rt: nullable(t.Decimal(bits > 64 ? 76 : 38, scale).rt) };
 }
 
 /**

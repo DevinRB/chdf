@@ -359,10 +359,10 @@ test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic a
   const shapes: Readonly<Record<string, RegExp>> = {
     "exact arithmetic in 128 bits": /\(toDecimal128\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal128\(/,
     "exact arithmetic in 256 bits, brought back as it is": /toDecimal128\(\(toDecimal256\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal256\(/,
-    "exact arithmetic in 256 bits, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, \d+\)\), \d+\)\), \[\(toDecimal256\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal256\(/,
+    "exact arithmetic in 256 bits, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, toUInt8\(\d+\)\)\), toUInt8\(\d+\)\)\), \[\(toDecimal256\((?:[^()]|\([^()]*\))*\) [-+*] toDecimal256\(/,
     "arithmetic with an operand of more than 128 bits, 0 under a NULL": /if\((or\()?isNull\(_chdf_[xy]\).*, NULL, \((toDecimal256\()?if\(/,
     "a quotient by the server's own": /\(toDecimal(128|256)\((?:[^()]|\([^()]*\))*\) \/ nullIf\(/,
-    "a quotient by the server's own, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, \d+\)\), \d+\)\), \[round\(\(toDecimal256\(/,
+    "a quotient by the server's own, brought back under a NULL": /toDecimal128\(ifNull\(_chdf_x, toDecimal256\(0, toUInt8\(\d+\)\)\), toUInt8\(\d+\)\)\), \[round\(\(toDecimal256\(/,
     "a quotient by divideDecimal": /round\(divideDecimal\(/,
     "floordiv or mod of a signed integer": /(intDivOrNull|moduloOrNull)\(_chdf_x, _chdf_y\)/,
     "floordiv or mod of an unsigned integer": /(intDivOrNull|moduloOrNull)\(_chdf_\d+\./,

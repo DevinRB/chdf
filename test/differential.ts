@@ -590,10 +590,11 @@ function narrowed(sql: string, name: string): string {
 }
 /**
  * Each result the printer brings back from 256 bits under its NULL (`broughtBack` in src/sql.ts), brought back as it stands:
- * `arrayMap(x -> if(isNull(x), NULL, toDecimalN(ifNull(x, 0), S)), [wide])[1]` as `toDecimalN(wide, S)`, those inside it too.
+ * `arrayMap(x -> if(isNull(x), NULL, toDecimalN(ifNull(x, 0), S)), [wide])[1]` as `toDecimalN(wide, S)`, those inside it too. A
+ * scale is written `toUInt8(S)` there and here.
  */
 function unmasked(sql: string): string {
-  const head = /arrayMap\(_chdf_x -> if\(isNull\(_chdf_x\), NULL, toDecimal(128|256)\(ifNull\(_chdf_x, toDecimal256\(0, \d+\)\), (\d+)\)\), \[/g;
+  const head = /arrayMap\(_chdf_x -> if\(isNull\(_chdf_x\), NULL, toDecimal(128|256)\(ifNull\(_chdf_x, toDecimal256\(0, toUInt8\(\d+\)\)\), toUInt8\((\d+)\)\)\), \[/g;
   let out = "";
   let at = 0;
   for (let found = head.exec(sql); found; found = head.exec(sql)) {
@@ -605,7 +606,7 @@ function unmasked(sql: string): string {
       if (c === "[") depth++;
       if (c === "]") depth--;
     }
-    out += `${sql.slice(at, found.index)}toDecimal${found[1]}(${unmasked(sql.slice(open, end - 1))}, ${found[2]})`;
+    out += `${sql.slice(at, found.index)}toDecimal${found[1]}(${unmasked(sql.slice(open, end - 1))}, toUInt8(${found[2]}))`;
     at = head.lastIndex = end + ")[1]".length;
   }
   return out + sql.slice(at);
@@ -660,7 +661,7 @@ export const MUTANTS: readonly Mutant[] = [
     id: "decimal-int-rescaled", rule: "S27", bug: "a decimal compared with an integer as the server compares them: the integer brought to the decimal's scale in the decimal's width, which it can leave (#160)",
     mutate: (sql) => rewriteCalls(sql, "toInt256", (args) => {
       const part = /^(?:floor|ceil)\((.*)\)$/s.exec(args)?.[1];
-      return part === undefined ? undefined : (/^toDecimal256\((.*), \d+\)$/s.exec(part)?.[1] ?? part);
+      return part === undefined ? undefined : (/^toDecimal256\((.*), toUInt8\(\d+\)\)$/s.exec(part)?.[1] ?? part);
     }),
   },
   { id: "decimal-int-part-exchanged", rule: "S27", bug: "a decimal compared with an integer by the wrong whole part: its ceiling where its floor decides, and its floor for its ceiling", mutate: (sql) => sql.replace(/toInt256\((floor|ceil)\(/g, (_, part: string) => `toInt256(${part === "floor" ? "ceil" : "floor"}(`) },
@@ -674,7 +675,7 @@ export const MUTANTS: readonly Mutant[] = [
       if (!/^(or\()?isNull\(/.test(test) || /_chdf_[xy]\b/.test(test)) return undefined;
       const rest = args.slice(test.length + 2);
       const zero = rest.slice(0, firstComma(rest));
-      return /^(0|toDecimal\d+\(0, \d+\))$/.test(zero) ? rest.slice(zero.length + 2) : undefined;
+      return /^(toUInt8\(0\)|toDecimal\d+\(0, toUInt8\(\d+\)\))$/.test(zero) ? rest.slice(zero.length + 2) : undefined;
     }),
   },
   { id: "under-null-converted", rule: "S13", bug: "a result that can be NULL brought back to 128 bits as it stands: the server converts what it computed under the NULL, and a NULL operand fails the query where that is past them", mutate: unmasked },

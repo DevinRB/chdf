@@ -52,6 +52,7 @@ const FORMS: readonly (readonly [group: string, name: string, sql: string])[] = 
   ["quotient", "chdf, by divideDecimal: Decimal(76, 20) / Decimal(18, 4)", quotient(w, d18, 20, "half")],
 
   ["whole division", "the server's own, toward zero: intDivOrNull(Int32, Int32)", "intDivOrNull(i, j)"],
+  ["whole division", "the same arithmetic with each operand written where it is read, and no function", "toInt32(intDivOrNull(i, j) - (sign(moduloOrZero(i, j)) * sign(j) < 0))"],
   ["whole division", "chdf: floordiv of Int32", whole("floordiv", i, j)],
   ["whole division", "chdf: mod of Int32", whole("mod", i, j)],
 

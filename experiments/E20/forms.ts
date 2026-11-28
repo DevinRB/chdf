@@ -36,15 +36,21 @@ export interface Arg { readonly sql: string; readonly ty: Ty; readonly nullable?
 
 /** Whether any of `tests` holds, as the function `or`: the printer keeps the operator's text for a plan's own `or`. */
 const anyOf = (tests: readonly string[]): string => (tests.length === 1 ? tests[0]! : `or(${tests.join(", ")})`);
+/**
+ * A constant whose type matters, a scale or a 0 or 1 that stands in for an integer: unsigned, whatever else the statement holds.
+ * On 26.8 under the old analyzer a literal in an aggregate's argument or a grouping key is bound to the constant of the same text
+ * that the WHERE left behind, and a parameter of a signed type leaves a signed one (collide.ts).
+ */
+const u8 = (n: number): string => `toUInt8(${n})`;
 /** 0 or 1 as a decimal of a type: a constant of the operand's own type, so that standing in for one changes no type. */
-const constant = (value: 0 | 1, t: Ty): string => `toDecimal${t.width}(${value}, ${t.scale})`;
+const constant = (value: 0 | 1, t: Ty): string => `toDecimal${t.width}(${value}, ${u8(t.scale)})`;
 /**
  * `wide`, a decimal of 256 bits and `places` places that can be NULL, brought to `out` bits at `scale`: 0 where it is NULL, with
  * the NULL put back over it. A conversion fails where the value is past its bits, and under a NULL the server computes a value
  * all the same, from whatever is stored under the NULL and the other operand as it stands: a table keeps what `nullIf` and `if`
  * left there (under.ts). That value is nobody's, and it must not fail the query.
  */
-const broughtBack = (wide: string, places: number, out: 128 | 256, scale: number): string => `arrayMap(x -> if(isNull(x), NULL, toDecimal${out}(ifNull(x, toDecimal256(0, ${places})), ${scale})), [${wide}])[1]`;
+const broughtBack = (wide: string, places: number, out: 128 | 256, scale: number): string => `arrayMap(x -> if(isNull(x), NULL, toDecimal${out}(ifNull(x, toDecimal256(0, ${u8(places)})), ${u8(scale)})), [${wide}])[1]`;
 
 /**
  * 0: at most 64 bits of magnitude, a decimal of up to 18 digits or an integer of up to 64 bits. Two of them added, subtracted or
@@ -55,7 +61,7 @@ export const level = (t: Ty): 0 | 1 | 2 => (t.mag <= 64 ? 0 : t.mag <= 128 ? 1 :
 /** The operand as a decimal of `width` bits at its own scale. A conversion at one scale multiplies nothing. */
 function dec(x: Arg, width: 128 | 256): string {
   if (x.ty.kind === "decimal" && x.ty.width === width) return x.sql;
-  return `toDecimal${width}(${x.sql}, ${x.ty.scale})`;
+  return `toDecimal${width}(${x.sql}, ${u8(x.ty.scale)})`;
 }
 
 /** The digits and the scale of what `+`, `-` and `*` give, or null where the scale is past the digits. */
@@ -73,12 +79,12 @@ export function arith(op: "+" | "-" | "*", a: Arg, b: Arg): string | null {
   if (top === 0) return `(${dec(a, 128)} ${op} ${dec(b, 128)})`;
   const wide = `(${dec(a, 256)} ${op} ${dec(b, 256)})`;
   // Brought back to 128 bits, which fails past them: a NULL beside the largest UInt128 is NULL, and not that failure.
-  if (top === 1) return a.nullable || b.nullable ? broughtBack(wide, type.scale, 128, type.scale) : `toDecimal128(${wide}, ${type.scale})`;
+  if (top === 1) return a.nullable || b.nullable ? broughtBack(wide, type.scale, 128, type.scale) : `toDecimal128(${wide}, ${u8(type.scale)})`;
   // With an operand of more than 128 bits there is nothing above: the result can wrap, or fail on a server that checks. Where an
   // operand is NULL neither happens: both stand as 0 there, and the result is the NULL.
   if (!a.nullable && !b.nullable) return wide;
   const none = anyOf([a.nullable ? "isNull(x)" : "", b.nullable ? "isNull(y)" : ""].filter((test) => test));
-  const still = (name: string, x: Arg): string => dec({ sql: `if(${none}, ${x.ty.kind === "decimal" ? constant(0, x.ty) : "0"}, ${name})`, ty: x.ty }, 256);
+  const still = (name: string, x: Arg): string => dec({ sql: `if(${none}, ${x.ty.kind === "decimal" ? constant(0, x.ty) : u8(0)}, ${name})`, ty: x.ty }, 256);
   return `arrayMap((x, y) -> if(${none}, NULL, (${still("x", a)} ${op} ${still("y", b)})), [${a.sql}], [${b.sql}])[1]`;
 }
 
@@ -111,10 +117,10 @@ export function quotient(a: Arg, b: Arg, scale: number, rounding: Rounding, out:
   const path = quotientPath(a.ty, b.ty, scale, rounding);
   if (path !== "divideDecimal") {
     const places = dividendScale(b.ty, scale, rounding);
-    const q = rounded(`(toDecimal${path}(${a.sql}, ${places}) / nullIf(${dec(b, path)}, 0))`);
+    const q = rounded(`(toDecimal${path}(${a.sql}, ${u8(places)}) / nullIf(${dec(b, path)}, 0))`);
     // In the width it was computed in, the quotient at one place fewer always fits. Brought from 256 bits to 128 it can fail, and
     // under a NULL dividend it must not: the server divides what is stored under the NULL.
-    return path > out && a.nullable ? broughtBack(q, places, out, scale) : `toDecimal${out}(${q}, ${scale})`;
+    return path > out && a.nullable ? broughtBack(q, places, out, scale) : `toDecimal${out}(${q}, ${u8(scale)})`;
   }
   // `divideDecimal` fails on a zero divisor, and on a NULL one too, which is a zero underneath (26.8 and the embedded engine). So
   // where there is no quotient, a NULL on either side or a zero divisor, the dividend is 0 and the divisor 1: the server may
@@ -124,8 +130,8 @@ export function quotient(a: Arg, b: Arg, scale: number, rounding: Rounding, out:
   // place more than the scale whichever the rounding, and a conversion truncates that place away: on 26.8 it gives 0 for a
   // dividend of one digit that it has no zero to append to, 0.01 over 1 at two places.
   const none = anyOf([a.nullable ? "isNull(x)" : "", b.nullable ? "isNull(z)" : "", "z = 0"].filter((test) => test));
-  const own = (x: Arg, name: string, value: 0 | 1): string => (x.ty.kind === "decimal" ? `if(${none}, ${constant(value, x.ty)}, ${name})` : `toDecimal${x.ty.mag <= 127 ? 128 : 256}(if(${none}, ${value}, ${name}), 0)`);
-  return `arrayMap((x, z) -> if(${none}, NULL, toDecimal${out}(${rounded(`divideDecimal(${own(a, "x", 0)}, ${own(b, "z", 1)}, ${scale + 1})`)}, ${scale})), [${a.sql}], [${b.sql}])[1]`;
+  const own = (x: Arg, name: string, value: 0 | 1): string => (x.ty.kind === "decimal" ? `if(${none}, ${constant(value, x.ty)}, ${name})` : `toDecimal${x.ty.mag <= 127 ? 128 : 256}(if(${none}, ${u8(value)}, ${name}), ${u8(0)})`);
+  return `arrayMap((x, z) -> if(${none}, NULL, toDecimal${out}(${rounded(`divideDecimal(${own(a, "x", 0)}, ${own(b, "z", 1)}, ${u8(scale + 1)})`)}, ${u8(scale)})), [${a.sql}], [${b.sql}])[1]`;
 }
 
 /** The floor of the quotient of two integers of one type, and what it leaves (S14): NULL on a zero divisor and for the least value by -1. */
@@ -143,7 +149,7 @@ export function whole(op: "floordiv" | "mod", a: Arg, b: Arg): string {
  * on. The floor and the ceiling are taken in 76 digits: in its own width the floor of a decimal's least value wraps.
  */
 export function decimalInt(op: "=" | "!=" | "<" | "<=" | ">" | ">=", d: Arg, i: Arg): string {
-  const wide = (x: string): string => (d.ty.width === 256 ? x : `toDecimal256(${x}, ${d.ty.scale})`);
+  const wide = (x: string): string => (d.ty.width === 256 ? x : `toDecimal256(${x}, ${u8(d.ty.scale)})`);
   const low = (x: string): string => `toInt256(floor(${wide(x)}))`;
   const high = (x: string): string => `toInt256(ceil(${wide(x)}))`;
   switch (op) {
@@ -171,7 +177,7 @@ export function decimalDecimal(op: string, a: Arg, b: Arg): string {
  */
 function total(x: Arg): Arg {
   const wide = x.ty.width > 64;
-  return { sql: `sum(${wide && x.ty.width <= 128 ? `toDecimal256(${x.sql}, ${x.ty.scale})` : x.sql})`, ty: ty(`Decimal(${wide ? 76 : 38}, ${x.ty.scale})`), nullable: true };
+  return { sql: `sum(${wide && x.ty.width <= 128 ? `toDecimal256(${x.sql}, ${u8(x.ty.scale)})` : x.sql})`, ty: ty(`Decimal(${wide ? 76 : 38}, ${x.ty.scale})`), nullable: true };
 }
 /** The width of a reduction's result: 128 bits unless an input has more. */
 const outOf = (...inputs: readonly Ty[]): 128 | 256 => (inputs.some((t) => level(t) === 2) ? 256 : 128);
@@ -191,8 +197,8 @@ export function wavgOf(x: Arg, w: Arg): string | null {
   const type = arithType("*", x.ty, w.ty);
   if (!product || !type) return null;
   const none = [x, w].filter((part) => part.nullable).map((part) => `isNull(${part.sql})`);
-  const there = none.length ? `if(${anyOf(none)}, ${w.ty.kind === "decimal" ? constant(0, w.ty) : "0"}, ${w.sql})` : w.sql;
-  const weight: Arg = w.ty.kind === "decimal" ? { sql: there, ty: w.ty } : { sql: `toDecimal${w.ty.mag <= 127 ? 128 : 256}(${there}, 0)`, ty: ty(w.ty.mag <= 64 ? "Decimal(18, 0)" : w.ty.mag <= 127 ? "Decimal(38, 0)" : "Decimal(76, 0)") };
+  const there = none.length ? `if(${anyOf(none)}, ${w.ty.kind === "decimal" ? constant(0, w.ty) : u8(0)}, ${w.sql})` : w.sql;
+  const weight: Arg = w.ty.kind === "decimal" ? { sql: there, ty: w.ty } : { sql: `toDecimal${w.ty.mag <= 127 ? 128 : 256}(${there}, ${u8(0)})`, ty: ty(w.ty.mag <= 64 ? "Decimal(18, 0)" : w.ty.mag <= 127 ? "Decimal(38, 0)" : "Decimal(76, 0)") };
   return quotient(total({ sql: product, ty: ty(`Decimal(${type.digits}, ${type.scale})`) }), total(weight), x.ty.scale, "half", outOf(x.ty, w.ty));
 }
 
