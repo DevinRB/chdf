@@ -8,7 +8,7 @@
 node experiments/A7/mutants.ts 3000        # writes results/mutants.json
 ```
 
-**Result** (`results/mutants.json`, 2026-11-28, the source at the commit that adds this file). All 60 are found within 3 000 cases, the last at case 1 593. Half are found within 60 cases, 48 within 500 and 56 within 1 000. The property runs 2 500 cases a commit.
+**Result** (`results/mutants.json`, 2026-11-28, the source at the commit that adds this file). All 60 are found within 3 000 cases, the last at case 1 593. Half are found within 30 cases, 52 within 500 and 58 within 1 000. The property runs 2 500 cases a commit.
 
 **What the first run showed.** Ten of 59 survived 3 000 cases.
 
