@@ -7,7 +7,7 @@
 //     and `verb` is the position on the chain of the plan node the path belongs to, the scan being 0: a join is on the chain of
 //     its left side, and its right side is a chain of its own (decision 0050);
 //   - the innermost entry at a piece of text names what asked for it: a slot its literal or parameter, the table its
-//     scan, LIMIT its limit, ORDER BY and the direction of a key their sort, GROUP BY its aggregate, HAVING a filter,
+//     scan, LIMIT its limit, ORDER BY and the direction of a key their sort, GROUP BY its aggregate, HAVING a filter or a join,
 //     WHERE a filter, an aggregate or a join, DISTINCT its distinct or a semi or anti join, the words of a join its join,
 //     the words of a stage and the alias of an output a plan node,
 //     and a qualified column a column node or a plan node;
@@ -141,7 +141,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
   scan(/ ON \(/, planKind("join"), "the keys of a join");
   scan(/\bGROUP BY\b/, planKind("aggregate"), "GROUP BY");
-  scan(/\bHAVING\b/, planKind("filter"), "HAVING");
+  scan(/\bHAVING\b/, planKind("filter", "join"), "HAVING");
   scan(/\bORDER BY\b/, planKind("sort"), "ORDER BY");
   scan(/ (?:ASC|DESC) NULLS (?:FIRST|LAST)\b/, planKind("sort"), "the direction of a sort key", 1);
   scan(/\bLIMIT\b/, planKind("limit"), "LIMIT");

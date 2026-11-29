@@ -386,6 +386,7 @@ test("S6, S7, S8, S9, S27 [property]: on generated tables, a join of the table w
     "a float key": sent.filter((sql) => / ON .*if\(isNaN\(/.test(sql)).length,
     "keys of two integer types": sent.filter((sql) => / ON .*toU?Int\d+\(/.test(sql)).length,
     "a join of a join": joins.filter(([, c]) => c.steps.filter((step) => step.verb === "join").length > 1).length,
+    "a right side that is a join": steps.filter((step) => step.right.some((one) => one.verb === "join")).length,
   };
   for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 100, `${what}: ${n} of ${joins.length} join cases`);
   console.log(`joins compared: ${joins.length} of ${CASES}; ${JSON.stringify(drawn)}`);

@@ -715,7 +715,7 @@ Four rules and one law turn on whether rows can be told apart. They share one de
 
 An inferred role is never evidence (§8.5).
 
-**Through a join.** A join keeps the key sets of its left side where it repeats no row of that side: a `semi` or an `anti` join; one that expects `1:1` or `m:1`; and one whose keys cover a key set that is unique on its right side, with what that side proves, checks or assumes, its annotated roles included. Each set is kept as surely as the weaker of the two: a set proved on the left beside keys the right side's roles assume is assumed, and the ledger records the role.
+**Through a join.** A join keeps the key sets of its left side where it repeats no row of that side: a `semi` or an `anti` join; one that expects `1:1` or `m:1`; one that validates its right side's keys, whatever it expects; and one whose keys cover a key set that is unique on its right side, with what that side proves, checks or assumes, its annotated roles included. With `nullsEqual` every NULL key meets every other, and only a set the algebra proves counts, since it takes NULL as one value (S5). Each set is kept as surely as the weaker of the two: a set proved on the left beside keys the right side's roles assume is assumed, and the ledger records the role.
 
 **Total order.** An order is *total* within a partition when the partition keys and the order keys together cover a unique key set. That is what "total" means in L7, S1, S10 and S20, and what "uniqueness evidence" means for the right side of a join in S7.
 

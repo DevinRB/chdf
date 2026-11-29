@@ -161,12 +161,18 @@ function projected(node: Extract<PlanNode, { kind: "project" }>, unique: readonl
  * that the right side proves, checks or assumes, its roles included. Where there is one, the join repeats no row of its left side.
  */
 export function meets(node: Extract<PlanNode, { kind: "join" }>, right: Proof, facts: Facts): (Unique & { source?: "role" | "uniqueOrder"; what?: string }) | undefined {
-  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>([...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))], new Set(node.on));
+  // NULL-safe, every NULL key meets every other: only a set the algebra proves takes NULL as one value (S5); what is assumed or
+  // checked says nothing of NULLs.
+  const sets = node.nullsEqual ? right.unique.filter((one) => one.verdict === "proved") : [...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
+  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(sets, new Set(node.on));
 }
 
-/** How surely a join repeats no row of its left side: what its `expect` says, or what the right side's keys are, the stronger. */
+/**
+ * How surely a join repeats no row of its left side: what its `expect` says, what a validation checks of the right side's keys
+ * (§8.4, whatever it expects), or what those keys are, the strongest.
+ */
 function once(node: Extract<PlanNode, { kind: "join" }>, inputs: readonly Proof[], facts: readonly Facts[]): Strength | undefined {
-  const stated: Strength | undefined = node.expect === "1:1" || node.expect === "m:1" ? (node.validate ? "checked" : "assumed") : undefined;
+  const stated: Strength | undefined = node.validate ? "checked" : node.expect === "1:1" || node.expect === "m:1" ? "assumed" : undefined;
   const found = inputs[1] && facts[1] ? meets(node, inputs[1], facts[1])?.verdict : undefined;
   return !stated ? found : !found ? stated : RANK[found] < RANK[stated] ? found : stated;
 }

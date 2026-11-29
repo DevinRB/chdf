@@ -882,6 +882,18 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
         if (!(error instanceof ChdfError)) throw error;
         return undefined;
       }
+      // One right side in eight is itself a join: a side that a join reads through a stage of its own.
+      if (n < 2 && next() < 0.125) {
+        const inner = drawJoin(rightFrame, n + 2);
+        if (inner) {
+          try {
+            rightFrame = applyStep(rightFrame, inner);
+            right.push(inner);
+          } catch (error) {
+            if (!(error instanceof ChdfError)) throw error;
+          }
+        }
+      }
       const other = (name: string): RType | undefined => rightFrame.cols.find((c) => c.name === name)?.rt;
       const shared = leftFrame.cols.filter((c) => other(c.name) && comparable(c.rt, other(c.name)!));
       if (!shared.length) return undefined;

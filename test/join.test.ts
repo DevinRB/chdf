@@ -51,6 +51,11 @@ test("S7 [fixture]: a join whose right side's keys have no uniqueness evidence r
   const unique = tables({}, { entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true }).quotes;
   assert.deepEqual(fanout(tables().trades.join(unique, { on: ["sym", "ts"], suffix: "_q" })), []);
   assert.equal(fanout(tables().trades.join(unique, { on: "sym", suffix: "_q" })).length, 1);
+  // A validation checks the right side's keys, whatever the join expects (§8.4).
+  assert.deepEqual(fanout(trades.join(quotes, { on: "sym", validate: true, suffix: "_q" })), []);
+  // NULL-safe, only what the algebra proves counts: it takes NULL as one value (S5), where an assumption says nothing of NULLs.
+  assert.equal(fanout(trades.join(quotes.expect(law.unique("sym"), { assume: true }), { on: "sym", nullsEqual: true, suffix: "_q" })).length, 1);
+  assert.deepEqual(fanout(trades.join(quotes.groupBy("sym").agg(() => ({ n: count() })), { on: "sym", nullsEqual: true })), []);
   // An inferred role is never evidence (§8.5).
   const inferred = tablesOf({ trades: NONE, quotes: { inferred: { entityKeys: ["sym"], eventTime: "ts" }, annotated: { uniqueOrder: true } } }).quotes as any;
   assert.equal(fanout(tables().trades.join(inferred, { on: ["sym", "ts"], suffix: "_q" })).length, 1);
@@ -91,9 +96,16 @@ test("§8.1 [fixture]: where the right side's keys tell its rows apart, the left
   // Without evidence: the left side can repeat, so qty no longer adds up, and seq no longer tells rows apart.
   const repeated = trades.join(plain, { on: ["sym", "ts"], suffix: "_q" }).roles();
   assert.deepEqual([repeated.roles.measures ?? [], repeated.roles.tieBreakSeq], [[], undefined]);
-  // With it: each left row meets one right row at most.
+  // With it: each left row meets one right row at most, whether the right side's roles say so, it proves it, or the join validates it.
   const once = trades.join(unique, { on: ["sym", "ts"], suffix: "_q" }).roles();
   assert.deepEqual([once.roles.measures, once.roles.tieBreakSeq], [[["qty", { kind: "additive" }]], "seq"]);
+  const grouped = trades.join(plain.groupBy(["sym", "ts"]).agg(() => ({ n: count() })), { on: ["sym", "ts"] }).roles();
+  assert.deepEqual([grouped.roles.measures, grouped.roles.tieBreakSeq], [[["qty", { kind: "additive" }]], "seq"]);
+  const validated = trades.join(plain, { on: ["sym", "ts"], validate: true, suffix: "_q" }).roles();
+  assert.deepEqual([validated.roles.measures, validated.roles.tieBreakSeq], [[["qty", { kind: "additive" }]], "seq"]);
+  // NULL-safe, the right side's roles say nothing of its NULL keys, every one of which meets every NULL key of the left.
+  const nullSafe = trades.join(unique, { on: ["sym", "ts"], nullsEqual: true, suffix: "_q" }).roles();
+  assert.deepEqual([nullSafe.roles.measures ?? [], nullSafe.roles.tieBreakSeq], [[], undefined]);
 });
 
 test("S9 [fixture]: the keys are one column, the left side's; another name both sides have takes the suffix on the right; the SQL names each so", () => {
@@ -113,6 +125,9 @@ test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in 
   // Keys of two types that are not two integers.
   assert.match(message(() => l.join(r, { on: "s" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "s", which is Int64 on the left and Float64 on the right/);
   assert.match(message(() => l.join(r, { on: "d" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "d", which is Decimal\(9, 2\) on the left and Int32 on the right/);
+  // An array, a map or a tuple as a key, which a server joins by its bits where eq compares what it holds: [0] is [-0] (S27).
+  const listed = tableRef("db", "a", { k: t.Array(t.Float64) });
+  assert.match(message(() => listed.join(listed, { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is Array\(Float64\) is specified but not implemented yet\. A server joins an array/);
   // An array, a map or a tuple from the right side of a left join, which the server cannot make NULL (#194).
   const arrays = tableRef("db", "r", { k: t.UInt32, tags: t.Array(t.String), m: t.Map(t.String, t.UInt8) });
   assert.match(message(() => l.join(arrays, { on: "k", how: "left" }).sql())!, /^E-CAPABILITY: Compiling a left join that carries Array\(String\) from its right side, as the column "tags"/);

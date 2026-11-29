@@ -215,6 +215,8 @@ class Binder {
       case "col": {
         // A reference taken from one side of a join reads that side, and stands only in that join's condition (spec §5.1).
         if (node.side && !this.#sides) fail("E-NAME", `The reference to ${JSON.stringify(node.name)} was taken from one side of a join, and stands only in that join's where (spec §5.1).`);
+        // In a join's condition a column says which side it reads, as the callback's rows give it (spec §5.1).
+        if (!node.side && this.#sides) fail("E-NAME", `The column ${JSON.stringify(node.name)} in a join's where names neither side: it was not taken from the rows the condition is given (spec §5.1).`, { suggestion: "Write where: (l, r) => ..., and take each column from l or r." });
         const named = node.side ? this.#sides![node.side] : c;
         const col = node.name in named ? named[node.name] : undefined;
         if (col) return col;
@@ -363,7 +365,9 @@ class Binder {
         // Keys of two types are compared once each is brought to one type that holds both, which is built for two integers (S27).
         for (const key of node.on) {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
-          if (keyCast(mine, theirs) === undefined) notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, "Join on keys of one type: bring one side to the other's type before the join.");
+          if (keyCast(mine, theirs) !== undefined) continue;
+          if (mine.text === theirs.text) notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text}`, "A server joins an array, a map or a tuple by its bits, where eq compares what it holds (S27): join on scalar keys.");
+          notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, "Join on keys of one type: bring one side to the other's type before the join.");
         }
         // The server makes no array, map or tuple NULL where no row met it: what S8 gives one waits for the owner (#194).
         const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));

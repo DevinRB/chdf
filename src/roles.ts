@@ -357,7 +357,8 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
 
 /**
  * The roles of a join: the clocks of the left side, and the measures and dimensions of each (§8.1). `taken` says whether the
- * left has a column of a name; `once`, that the right side's keys tell its rows apart (S7), so no left row meets two.
+ * left has a column of a name; `once`, that the right side's keys tell its rows apart or the join validates that they do (S7,
+ * §8.4), so no left row meets two.
  */
 function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Facts, right: Facts, verb: number, taken: (name: string) => boolean, once: boolean): Facts {
   const out: Out = { ...left.roles };

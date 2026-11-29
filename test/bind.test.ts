@@ -273,6 +273,8 @@ const NEGATIVE: readonly Negative[] = [
   { what: "S6, S27: nullsEqual on a float key, which a NULL-safe comparison would take NaN for NULL in", code: "E-CAPABILITY", says: /nullsEqual: true \}\) on the float key "price"/, built: () => frame.join(trades, { on: "price", nullsEqual: true }), loaded: (frame.join(trades, { on: "price", nullsEqual: true }) as Frame).toIR().root },
   // Pass 1 takes it, as it takes a law with { check: true }: what refuses it is the printer's caller, which has no query to count with.
   { what: "S7: a join that validates its cardinality", code: "E-CAPABILITY", says: /Compiling join\(\{ validate: true \}\)/, built: () => frame.join(trades, { on: "symbol", validate: true }) },
+  // A column in a join's condition says which side it reads: one taken from a frame and not from the callback's rows names neither.
+  { what: "a column in a join's condition that names neither side", code: "E-NAME", says: /names neither side/, built: () => frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }) as Frame).toIR().root },
   // A reference taken from one side of a join stands in that join's condition, and nowhere else (spec §5.1).
   {
     what: "a reference taken from one side of a join, outside it",
@@ -354,8 +356,8 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
     if (c.built && c.loaded !== undefined) twice++;
   }
   // The table, as it is reported: so a case added or lost shows.
-  assert.deepEqual(byCode, { "E-NAME": 19, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 6, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [163, 122, 21]);
+  assert.deepEqual(byCode, { "E-NAME": 20, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 6, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [164, 123, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
