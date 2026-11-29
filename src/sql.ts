@@ -23,7 +23,7 @@ import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerTy
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, keyCast, nullable, t, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 export interface Col {
@@ -733,9 +733,13 @@ class Printer {
     return { sql, alias, cols, names, ...(seen ? { seen: new Ref(alias, SEEN) } : {}) };
   }
 
-  /** A key of a join: equal where neither is NULL, or either way NULL with `nullsEqual` (S6). A float is compared as S27 compares it. */
+  /**
+   * A key of a join: equal where neither is NULL, or either way NULL with `nullsEqual` (S6). A float is compared as S27 compares
+   * it: NaN meets nothing, and -0 is 0. Two integers of different types are each brought to one that holds both (`keyCast`).
+   */
   #equal(left: Column, right: Column, nullsEqual: boolean): Frag {
-    const key = (c: Column): Frag => (c.rt.kind === "float" ? ["if(isNaN(", c.sql!, "), NULL, ", c.sql!, " + 0)"] : c.sql!);
+    const cast = keyCast(left.rt, right.rt) ?? defect(`the keys ${left.rt.text} and ${right.rt.text}`);
+    const key = (c: Column): Frag => (c.rt.kind === "float" ? ["if(isNaN(", c.sql!, "), NULL, ", c.sql!, " + 0)"] : cast && c.rt.text !== cast ? [`to${cast}(`, c.sql!, ")"] : c.sql!);
     return nullsEqual ? ["isNotDistinctFrom(", key(left), ", ", key(right), ")"] : ["(", key(left), " = ", key(right), ")"];
   }
 

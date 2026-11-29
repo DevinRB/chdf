@@ -8,7 +8,7 @@ import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -397,6 +397,7 @@ function expressions(c: Case): X[] {
     if (step.verb === "selectAs" || step.verb === "assign") step.exprs.forEach(([, x]) => walk(x));
     if (step.verb === "agg") step.measures.forEach(([, x]) => walk(x));
     if (step.verb === "sortBy") step.keys.forEach((key) => typeof key.by !== "string" && walk(key.by));
+    if (step.verb === "join") step.where.forEach(walk);
   }
   return out;
 }
@@ -461,6 +462,8 @@ export const KNOWN: readonly Known[] = [
 /** What the differential sample is drawn with: nothing the spec leaves open, and nothing that is known to disagree. */
 export function accepts(c: Case): boolean {
   if (KNOWN.some((known) => known.avoid(c))) return false;
+  // The right side of a join is a chain over the same table: what is avoided in a chain is avoided there too.
+  for (const step of c.steps) if (step.verb === "join" && step.right.length && KNOWN.some((known) => known.avoid({ ...c, steps: step.right }))) return false;
   const answer = reference(c);
   // Where the reference fails, a server may still answer, and is held to the exact answer (S13), which can reach what the failing
   // run never reached: so that is asked too, and a case open there is drawn again like any other.
@@ -479,6 +482,14 @@ export function reductionSample(seed: number): Case | undefined {
   const id = `reductions:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = reductionCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The join case of a seed (`joinCase`), as the comparison accepts it, or none. */
+export function joinSample(seed: number): Case | undefined {
+  const id = `joins:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = joinCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 

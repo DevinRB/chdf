@@ -19,7 +19,7 @@ import { meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import type { Named, PlanNode, SortKey } from "./plan.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
-import { ANY, nullable, type RType } from "./types.ts";
+import { ANY, keyCast, nullable, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -360,6 +360,11 @@ class Binder {
           }
         };
         const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate });
+        // Keys of two types are compared once each is brought to one type that holds both, which is built for two integers (S27).
+        for (const key of node.on) {
+          const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
+          if (keyCast(mine, theirs) === undefined) notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, "Join on keys of one type: bring one side to the other's type before the join.");
+        }
         // A float key compared NULL-safe would take NaN for NULL, or for itself (S6, S27).
         const float = node.nullsEqual && node.on.find((key) => frame.cols.find((col) => col.name === key)!.rt.kind === "float" || right.cols.find((col) => col.name === key)!.rt.kind === "float");
         if (float) notYet(`Compiling join({ nullsEqual: true }) on the float key ${JSON.stringify(float)}`, "NaN is neither NULL nor equal to itself, and a NULL-safe comparison of floats takes it for one of the two. Join on the key without nullsEqual, or with the NULLs replaced first.");

@@ -9,7 +9,7 @@
 import { ChdfError } from "../src/errors.ts";
 import { Ex, count, law, literal, param } from "../src/expr.ts";
 import { tableRef, type Fr } from "../src/frame.ts";
-import { t, type RType, type TypeSpecImpl } from "../src/types.ts";
+import { comparable, t, type RType, type TypeSpecImpl } from "../src/types.ts";
 import { stagesOf } from "./sourcemap.ts";
 
 /** mulberry32: a small generator with a fixed sequence for each seed. */
@@ -30,7 +30,8 @@ export type V = number | bigint | string | boolean;
 
 /** An expression: which builders to call, on what. */
 export type X =
-  | { readonly x: "col"; readonly name: string }
+  /** A column; in a join's condition, of the right side, or of the left where `left` is set. */
+  | { readonly x: "col"; readonly name: string; readonly left?: true }
   /** `lit(value, type)`. */
   | { readonly x: "lit"; readonly value: V; readonly type: string }
   /** `param(name, type)`, or `param.optional`. */
@@ -71,7 +72,21 @@ export type Step =
    * `late` are not bound where the plan is compiled: whoever runs it sends each, set to its value or omitted, behind
    * its presence flag (spec §10).
    */
-  | { readonly verb: "bind"; readonly values: Readonly<Record<string, V | readonly V[] | undefined>>; readonly late?: readonly string[] };
+  | { readonly verb: "bind"; readonly values: Readonly<Record<string, V | readonly V[] | undefined>>; readonly late?: readonly string[] }
+  /**
+   * A join with the table the chain began with, read through the chain `right`; `where` reads the right side, and the left where a
+   * column says so. The table is the case's: a join of the table with itself, each side as a chain draws it.
+   */
+  | {
+      readonly verb: "join";
+      readonly how: "inner" | "left" | "semi" | "anti";
+      readonly on: readonly string[];
+      readonly right: readonly Step[];
+      readonly where: readonly X[];
+      readonly nullsEqual: boolean;
+      readonly expect: "1:1" | "m:1" | "1:m" | "m:m";
+      readonly suffix: string;
+    };
 
 export interface Case {
   readonly table: string;
@@ -150,10 +165,10 @@ export const reached = new Set<string>();
 
 type Row = Record<string, any>;
 
-function build(x: X, row: Row): any {
+function build(x: X, row: Row, left?: Row): any {
   switch (x.x) {
     case "col": {
-      const found = row[x.name];
+      const found = (x.left ? left ?? {} : row)[x.name];
       if (!(found instanceof Ex)) throw new ChdfError("E-NAME", `There is no column ${JSON.stringify(x.name)}.`);
       return found;
     }
@@ -167,15 +182,15 @@ function build(x: X, row: Row): any {
       reached.add("count");
       return count();
     case "is": {
-      const made = build(x.on, row).is?.[x.label];
+      const made = build(x.on, row, left).is?.[x.label];
       if (!(made instanceof Ex)) throw new ChdfError("E-NAME", `There is no label ${JSON.stringify(x.label)}.`);
       reached.add("is");
       return made;
     }
     case "call": {
-      const on = build(x.on, row) as Ex & Record<string, (...args: unknown[]) => unknown>;
+      const on = build(x.on, row, left) as Ex & Record<string, (...args: unknown[]) => unknown>;
       const args = x.args.map((arg) => {
-        if ("x" in arg) return build(arg, row);
+        if ("x" in arg) return build(arg, row, left);
         if ("v" in arg) return arg.v;
         if ("o" in arg) return arg.o;
         reached.add(arg.optional ? "param.optional" : "param");
@@ -257,13 +272,33 @@ export function applyStep(frame: Fr, step: Step): Fr {
       reached.add(`law.${step.law}`);
       return frame.expect(step.law === "unique" ? law.unique(...(step.columns as [string])) : law.notNull(...(step.columns as [string])), step.assume ? { assume: true } : undefined);
     case "bind": return frame.bind(Object.fromEntries(Object.entries(step.values).filter(([name]) => !step.late?.includes(name))));
+    case "join":
+      return frame.join(applySteps(tableOf(beneath(frame)), step.right), {
+        on: [...step.on],
+        how: step.how,
+        ...(step.where.length ? { where: (l: Row, r: Row) => step.where.map((x) => build(x, r, l)) } : {}),
+        ...(step.nullsEqual ? { nullsEqual: true } : {}),
+        ...(step.expect !== "m:m" ? { expect: step.expect } : {}),
+        ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
+      });
   }
+}
+
+/** The columns of each table `tableOf` made, by name: what a join reads its right side from. */
+const TABLES = new Map<string, Case["columns"]>();
+
+/** The table a frame's chain began with: down its sources, and down the left side of a join. */
+function beneath(frame: Fr): Pick<Case, "table" | "columns"> {
+  let node = frame.toIR().root as { kind: string; source?: unknown; left?: unknown; table?: string };
+  while (node.kind !== "scan") node = (node.source ?? node.left) as typeof node;
+  return { table: node.table!, columns: TABLES.get(node.table!)! };
 }
 
 export const applySteps = (frame: Fr, steps: readonly Step[]): Fr => steps.reduce(applyStep, frame);
 
 /** The frame a case's table is: an offline `tableRef` with its columns. */
 export function tableOf(c: Pick<Case, "table" | "columns">): Fr {
+  TABLES.set(c.table, c.columns);
   return tableRef(DATABASE, c.table, Object.fromEntries(c.columns.map(([name, type]) => [name, spec(type)])));
 }
 
@@ -821,6 +856,93 @@ export function numericCase(seed: number, options: Omit<Options, "accept" | "typ
   }
 }
 
+/**
+ * A case whose chain holds a join of its table with itself (S6 to S9), from streams of its own: perhaps a chain on the left before it,
+ * a chain on the right, keys among the columns both sides have with types that compare, each kind of join, a condition on the right
+ * side and, in an inner join, one on both, NULL-safe keys, a stated cardinality and a suffix, and perhaps a chain after it. The
+ * generated tables hold NULLs, both zeros, NaN and repeated rows, which are what the keys of a join are held to. Only the left
+ * chain draws parameters, so that no name is drawn twice.
+ */
+export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): Case {
+  return drawn(options, () => {
+    const data = generateData(seed, `t${seed}`, options);
+    const next = rng(seed ^ 0x165667b1);
+    const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+    const table = tableOf(data);
+    const empty: Case = { ...data, steps: [] };
+    const quiet: Options = { ...options, params: false, tails: false };
+    const before = next() < 0.4 ? generateSteps(seed ^ 0x7feb352d, table, 1 + Math.floor(next() * 2), options) : [];
+    /** A join of `leftFrame` with the table through a chain of its own, drawn from the streams numbered `n`; or none. */
+    const drawJoin = (leftFrame: Fr, n: number): Step | undefined => {
+      const right = next() < 0.6 ? generateSteps(seed ^ (0x846ca68b + n), table, 1 + Math.floor(next() * 2), quiet) : [];
+      let rightFrame: Fr;
+      try {
+        rightFrame = applySteps(table, right);
+      } catch (error) {
+        if (!(error instanceof ChdfError)) throw error;
+        return undefined;
+      }
+      const other = (name: string): RType | undefined => rightFrame.cols.find((c) => c.name === name)?.rt;
+      const shared = leftFrame.cols.filter((c) => other(c.name) && comparable(c.rt, other(c.name)!));
+      if (!shared.length) return undefined;
+      const first = pick(shared).name;
+      const second = next() < 0.25 ? pick(shared).name : first;
+      const on = [...new Set([first, second])];
+      // Now and then a key of another width or sign on the right: what the two keys are brought to before they meet (S27).
+      const kind = other(first)!.kind;
+      if ((kind === "int" || kind === "float") && next() < 0.3) {
+        const key: X = { x: "col", name: first };
+        const widened: Step[] = [...right, { verb: "assign", exprs: [[first, kind === "float" || next() < 0.5 ? call("widen", key) : call("neg", call("neg", key))]] }];
+        try {
+          rightFrame = applySteps(table, widened);
+          right.splice(0, right.length, ...widened);
+        } catch (error) {
+          if (!(error instanceof ChdfError)) throw error;
+        }
+      }
+      const how = pick(["inner", "inner", "left", "left", "semi", "anti"] as const);
+      const float = on.some((name) => leftFrame.cols.find((c) => c.name === name)!.rt.kind === "float" || other(name)!.kind === "float");
+      const where: X[] = [];
+      if (next() < 0.35) {
+        const drawing = new Drawing(rng(seed ^ (0x68e31da4 + n)), rng(seed ^ (0x1b873593 + n)), rightFrame, quiet);
+        try {
+          where.push(drawing.predicate(1));
+        } catch (error) {
+          if (!(error instanceof ChdfError)) throw error;
+        }
+      }
+      // A condition on both sides, in an inner join: a column of the left beside one of the right that it can be ordered against.
+      if (how === "inner" && next() < 0.3) {
+        const pairs = leftFrame.cols.flatMap((l) => rightFrame.cols.filter((r) => comparable(l.rt, r.rt) && ranked(l.rt) && ranked(r.rt)).map((r) => [l.name, r.name] as const));
+        if (pairs.length) {
+          const [l, r] = pick(pairs);
+          where.push(call(pick(["lt", "le", "eq", "ne", "gt", "ge"]), { x: "col", name: l, left: true }, { x: "col", name: r }));
+        }
+      }
+      return { verb: "join", how, on, right, where, nullsEqual: !float && next() < 0.25, expect: pick(["m:m", "m:m", "m:m", "m:1", "1:m", "1:1"] as const), suffix: next() < 0.3 ? "_r" : "_right" };
+    };
+    const steps: Step[] = [...before];
+    try {
+      let frame = applySteps(table, before);
+      // One join, and one in five a second: a join whose left side is a join.
+      for (let n = 0; n < (next() < 0.2 ? 2 : 1); n++) {
+        const join = drawJoin(frame, n);
+        if (!join) break;
+        frame = applyStep(frame, join);
+        steps.push(join);
+      }
+      if (!steps.some((step) => step.verb === "join")) return empty;
+      if (next() < 0.5) steps.push(...generateSteps(seed ^ 0x2c1b3c6d, frame, 1 + Math.floor(next() * 2), quiet));
+      const c: Case = { ...data, steps };
+      frameOf(c).sql();
+      return c;
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      return empty;
+    }
+  });
+}
+
 export function generateCase(seed: number, options: Omit<Options, "accept"> = {}, accept?: (candidate: Case) => boolean): Case {
   return drawn(options, () => caseOf(seed, options, accept));
 }
@@ -972,9 +1094,33 @@ function smallerStep(step: Step): Step[] {
       // A parameter bound where the plan is compiled is the plainer case: no flag stands before its criterion.
       step.late?.forEach((_, i) => out.push({ verb: "bind", values: step.values, ...(step.late!.length > 1 ? { late: without(step.late!, i) } : {}) }));
       break;
+    case "join":
+      // Fewer verbs on the right, then smaller ones; a condition less, or smaller; one key less; and the plainer options.
+      for (let i = step.right.length - 1; i >= 0; i--) {
+        const takes = step.right[i + 1]?.verb === "bind" && step.right[i]!.verb !== "bind" ? 2 : 1;
+        out.push({ ...step, right: [...step.right.slice(0, i), ...step.right.slice(i + takes)] });
+      }
+      step.right.forEach((one, i) => smallerStep(one).forEach((less) => out.push({ ...step, right: replaced(step.right, i, less) })));
+      step.where.forEach((x, i) => {
+        out.push({ ...step, where: without(step.where, i) });
+        for (const less of smallerX(x)) out.push({ ...step, where: replaced(step.where, i, less) });
+      });
+      step.on.forEach((_, i) => step.on.length > 1 && out.push({ ...step, on: without(step.on, i) }));
+      if (step.nullsEqual) out.push({ ...step, nullsEqual: false });
+      if (step.how !== "inner") out.push({ ...step, how: "inner", where: step.where.filter((x) => !leftIn(x)) });
+      if (step.expect !== "m:m") out.push({ ...step, expect: "m:m" });
+      if (step.suffix !== "_right") out.push({ ...step, suffix: "_right" });
+      break;
     default: break;
   }
   return out;
+}
+
+/** Whether an expression reads the left side of a join. */
+function leftIn(x: X): boolean {
+  if (x.x === "col") return x.left === true;
+  if (x.x === "is") return leftIn(x.on);
+  return x.x === "call" && (leftIn(x.on) || x.args.some((arg) => "x" in arg && leftIn(arg)));
 }
 
 /** Every case one step smaller than `c`: fewer verbs first, then smaller verbs, then fewer rows, then fewer columns, then plainer types. */
