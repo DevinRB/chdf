@@ -1,5 +1,11 @@
 -- open-pulls: Which pull requests are open, for how long, and what does CI say?
 -- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
+--     .select(number: number, title: title, closes: closes, hours_open: hours_open, ci: ci)
+--     .sortBy(number.asc())
 -- plan 1cd21deb0f00bfbf57d0ea8eb75a6233
 SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`closes` AS `closes`, _chdf_0.`hours_open` AS `hours_open`, _chdf_0.`ci` AS `ci` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}) ORDER BY _chdf_0.`number` ASC NULLS LAST
 -- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "open"

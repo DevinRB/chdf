@@ -316,6 +316,8 @@ test("issue #154: every member that is built refuses one argument more than its 
     sql: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     expr: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     canonicalize: [() => lib, plan],
+    toSource: [() => lib, plan],
+    parseSource: [() => lib, (lib["toSource"] as (p: unknown) => string)(plan), { mode: "safe" }],
     planHash: [() => lib, plan],
     rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],
     "TypeSpecs.Decimal": [() => t, 18, 4],

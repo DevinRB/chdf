@@ -1,2 +1,8 @@
 -- ci-hours: At which hour of the day, in UTC, do CI runs start, and how many of them fail?
 -- rung 1, written. Waits for: Compiling dt.hour()
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .assign(hour: created_at.dt.hour())
+--     .groupBy(hour: hour).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)))
+--     .sortBy(hour.asc())

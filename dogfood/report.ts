@@ -11,7 +11,7 @@
 //   3 answers   the SQL runs on the engine; the answer on the fixture is pinned
 
 import { appendFileSync } from "node:fs";
-import { ChdfError } from "../src/index.ts";
+import { ChdfError, toSource } from "../src/index.ts";
 import { said } from "../src/info.ts";
 import { readLaws, runTests, suite } from "../tools/laws.ts";
 import { coverage, type Coverage } from "./coverage.ts";
@@ -29,6 +29,8 @@ export interface Answer {
   /** Rung 1: what the question waits for, in the library's own words. */
   readonly waits?: string;
   readonly sql?: string;
+  /** The question's plan as canonical source (spec §5.4), where it builds one. */
+  readonly source?: string;
   /** Rungs 2 and 3: the hash of the question's plan (spec §3.1). A question that does not build has no plan, so it has none. */
   readonly planHash?: string;
   readonly params?: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
@@ -52,18 +54,20 @@ export function ask(question: Question, engine: Engine, now: string): Answer {
   const { id, asks } = question;
   let frame;
   let compiled;
+  let source: string | undefined;
   try {
     frame = question.frame(now);
+    source = toSource(frame.toIR());
     compiled = frame.sql();
   } catch (error) {
-    if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
+    if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, ...(source === undefined ? {} : { source }), waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
     throw error;
   }
   const { sql, params, planHash } = compiled;
   try {
-    return { id, asks, rung: 3, sql, planHash, params, rows: engine.run(frame) };
+    return { id, asks, rung: 3, source, sql, planHash, params, rows: engine.run(frame) };
   } catch (error) {
-    return { id, asks, rung: 2, sql, planHash, params, error: String(error).split("\n")[0]! };
+    return { id, asks, rung: 2, source, sql, planHash, params, error: String(error).split("\n")[0]! };
   }
 }
 
@@ -102,6 +106,8 @@ ${table(fields.map((field) => ({ column: field.name, type: field.typeText ?? "",
 /** One golden file per question: what was asked, what was sent, and what came back on the fixture. */
 export function golden(answer: Answer): string {
   const lines = [`-- ${answer.id}: ${answer.asks}`, `-- rung ${answer.rung}, ${RUNG[answer.rung]}${answer.rung === 1 ? `. Waits for: ${answer.waits}` : ""}`];
+  // The plan as canonical source (spec §5.4), beside the SQL it compiles to.
+  if (answer.source) lines.push("-- source:", ...answer.source.trimEnd().split("\n").map((line) => `--   ${line}`));
   if (answer.rung === 1) return `${lines.join("\n")}\n`;
   lines.push(`-- plan ${answer.planHash}`, answer.sql ?? "");
   for (const p of answer.params ?? []) lines.push(`-- ${p.name} ${p.type} = ${JSON.stringify(p.value)}`);

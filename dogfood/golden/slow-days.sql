@@ -1,2 +1,8 @@
 -- slow-days: Which days had CI runs slower than twice the mean?
 -- rung 1, written. Waits for: Compiling over()
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .assign(mean_s: duration_s.mean().window({ by: [workflow], kind: 'over', support: 'joint' }))
+--     .filter(duration_s.gt(mean_s.mul(2:Float64)))
+--     .select(workflow: workflow, created_at: created_at, duration_s: duration_s)

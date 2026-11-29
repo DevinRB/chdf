@@ -1,5 +1,10 @@
 -- review: How long does a pull request stay open?
 -- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
+--     .agg(merged: count(), median_hours: hours_open.quantile(p: '0.5'), slowest_hours: hours_open.max())
 -- plan 2b37bd1ff801451a3b4b1de0138d7583
 SELECT count() AS `merged`, quantileExactInclusiveOrNull({_chdf_p1:Float64})(_chdf_0.`hours_open`) AS `median_hours`, maxOrNull(_chdf_0.`hours_open`) AS `slowest_hours` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)})
 -- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "merged"

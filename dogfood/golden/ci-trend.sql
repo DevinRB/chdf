@@ -1,2 +1,8 @@
 -- ci-trend: How does each workflow's run time move: the mean of the week up to each run, and the change from the run before it?
 -- rung 1, written. Waits for: Compiling shift()
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .assign(week_mean_s: duration_s.mean().window({ by: [workflow], frame: { closed: 'right', kind: 'time', length: 1w, on: created_at }, kind: 'roll', minPeriods: 0, support: 'joint' }), change: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])).div(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])))
+--     .select(id: id, workflow: workflow, created_at: created_at, duration_s: duration_s, week_mean_s: week_mean_s, change: change)
+--     .sortBy(workflow.asc(), created_at.asc(), id.asc())

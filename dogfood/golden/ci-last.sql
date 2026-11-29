@@ -1,5 +1,10 @@
 -- ci-last: How did the last run of each workflow end, when was it, and how long do its runs take, weighted to the recent ones?
 -- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .groupBy(workflow: workflow).agg(conclusion: conclusion.last(orderBy: [created_at.asc(), id.asc()]), at: created_at.last(orderBy: [created_at.asc(), id.asc()]), duration_s: duration_s.last(orderBy: [created_at.asc(), id.asc()]), smoothed_s: duration_s.ewm(halflife: { rows: 5 }, orderBy: [created_at.asc(), id.asc()]), runs: count())
+--     .sortBy(workflow.asc())
 -- plan 5c781f1fc4cfec020978d5df0c8d9c02
 SELECT _chdf_0.`workflow` AS `workflow`, argMaxOrNull(_chdf_0.`conclusion`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `conclusion`, argMaxOrNull(_chdf_0.`created_at`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `at`, argMaxOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `duration_s`, arrayMap(_chdf_x -> if(empty(_chdf_x), NULL, arrayMap(_chdf_w -> arraySum(arrayMap((_chdf_y, _chdf_v) -> tupleElement(_chdf_y, 2) * _chdf_v, _chdf_x, _chdf_w)) / arraySum(_chdf_w), [arrayMap(_chdf_j -> exp2((_chdf_j - length(_chdf_x)) / {_chdf_p0:Float64}), arrayEnumerate(_chdf_x))])[1]), [arraySort(groupArray((tuple(_chdf_0.`created_at`, _chdf_0.`id`), toFloat64(_chdf_0.`duration_s`))))])[1] AS `smoothed_s`, count() AS `runs` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
 -- _chdf_p0 Float64 = "5"

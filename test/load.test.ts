@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { types } from "node:util";
 import * as chdf from "../src/index.ts";
-import { ChdfError, count, loadPlan, param, t, type LoadOptions, type Plan } from "../src/index.ts";
+import { ChdfError, count, loadPlan, param, parseSource, t, toSource, type LoadOptions, type Plan } from "../src/index.ts";
 import { MAX_DEPTH, MAX_NODES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
 import { quote, sourceKey, type Col } from "../src/sql.ts";
@@ -723,6 +723,12 @@ function sameEveryWay(steps: readonly Step[]): string | undefined {
     if (planHash(loaded) !== hash) return `loaded ${how}, it has another hash`;
     if (JSON.stringify(compile(loaded.root as never, orderSources, bindingsOf({ steps }))) !== compiled) return `loaded ${how}, it compiles to other SQL, parameters or settings`;
   }
+  // Read from its canonical source text (spec §5.4), it is the same plan, and so the same compilation.
+  const text = toSource(plan as never);
+  const read = parseSource(text, ANY_SIZE);
+  if (canonicalize(read) !== bytes || planHash(read) !== hash) return `read from its source, it is another plan:\n${text}`;
+  if (toSource(read) !== text) return "read from its source, its source is another text";
+  if (JSON.stringify(compile(read.root as never, orderSources, bindingsOf({ steps }))) !== compiled) return "read from its source, it compiles to other SQL, parameters or settings";
   return undefined;
 }
 

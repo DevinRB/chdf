@@ -1,5 +1,11 @@
 -- plan: Where does each milestone stand?
 -- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(milestone.ne('':String))
+--     .groupBy(milestone: milestone).agg(done: count().where(status.eq('done':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), doing: count().where(status.eq('doing':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), ready: count().where(status.eq('ready':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), blocked: count().where(status.eq('blocked':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), dropped: count().where(status.eq('dropped':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), total: count())
+--     .sortBy(milestone.asc())
 -- plan c3e0a3c770a9de7fbed5ca07e7c45a40
 SELECT _chdf_0.`milestone` AS `milestone`, countIf((_chdf_0.`status` = {_chdf_p1:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `done`, countIf((_chdf_0.`status` = {_chdf_p2:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `doing`, countIf((_chdf_0.`status` = {_chdf_p3:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `ready`, countIf((_chdf_0.`status` = {_chdf_p4:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `blocked`, countIf((_chdf_0.`status` = {_chdf_p5:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AS `dropped`, count() AS `total` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`milestone` != {_chdf_p0:String}) GROUP BY _chdf_0.`milestone` ORDER BY _chdf_0.`milestone` ASC NULLS LAST
 -- _chdf_p0 String = ""
