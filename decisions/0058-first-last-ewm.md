@@ -93,8 +93,13 @@
   - an order by a float key that grouping proved unique, of a column with three NaNs and both zeros and of one with NULL. Its ledger is empty: the order rested on nothing assumed.
 
   The file passes on the embedded engine, on 26.8.49.6 under its defaults and with the old analyzer, and on 26.11.4.11.
-- `test/reference.test.ts`: the generator reaches `first` and `last`, and a smallest case for each of the two new open results is held to its plain neighbours.
-- The baseline server, under each profile it has, and the newest under its defaults: `tools/conformance.ts run`. The nightly matrix cannot run while CI is blocked (#200). The local cells are the evidence, as the owner allowed.
+- `test/reference.test.ts`: the generator reaches `first`, `last` and `ewm`, and a smallest case for each of the two new open results is held to its plain neighbours.
+- `tools/conformance.ts run`, 162 tests in each cell, all of them passing:
+  - 26.8.49.6, under each of its profiles. It has no `sql_compatible_division_for_integers`, so those two run nothing.
+  - 26.11.4.11, under its defaults.
+
+  The nightly matrix cannot run while CI is blocked (#200). These local cells are the evidence, as the owner allowed.
+- The long differential run (`CHDF_REFERENCE_CASES=5000`, embedded) stops at seed 3300. That seed is a `FixedString` searched for a zero byte, whose padding `toString` drops: a defect of A14's lowering, not of this one, recorded as #212. The run at its default size passes.
 
 **Consequences.**
 
