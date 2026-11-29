@@ -103,6 +103,10 @@ test("the report renders from the answers", () => {
   const text = render(answers, coverage(), "Fixture.");
   assert.match(text, /\| milestone \| done \| doing \| ready \| blocked \| dropped \| total \|\n[^\n]*\n\| M0 \| 3 \| 2 \| 4 \| 0 \| 1 \| 10 \|/);
   assert.match(text, /questions answer/);
+  // What info() says of three of the tables, from the catalog snapshot: a closed domain, a declared one, roles and comments (§4.4).
+  assert.match(text, /## The data\n\n[^\n]*\n\n### issues\n\n\| column \| type \| roles \| domain \| comment \|\n[^\n]*\n\| number \| UInt32 \| entityKey \|  \|  \|/);
+  assert.match(text, /\| kind \| LowCardinality\(String\) \| dimension \| declared: package, experiment, decision, friction, bug \| From the kind:\* label\. \|/);
+  assert.match(text, /### runs\n\n[^\n]*\n[^\n]*\n\| id \| UInt64 \| tieBreakSeq \|/);
   assert.match(text, /### Rows of LAWS\.md checked at their recorded evidence[^\n]*\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|/);
 });
 

@@ -1018,12 +1018,12 @@ class Printer {
       case "builtin": {
         // UTF-8 aware, as S19 says of `.str`: the lower case is by character, and a prefix or a needle is matched by its bytes,
         // which in UTF-8 is matching by character. NULL is NULL. The server lowers no FixedString, so one is read as its text,
-        // padding and all, first (pinned in test/engine.test.ts).
+        // padding and all, first, and finds no needle in one (pinned in test/engine.test.ts).
         const [hay, needle] = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
         switch (node.name) {
           case "str.lower": return { sql: /FixedString\(/.test(hay!.rt.text) ? ["lowerUTF8(toString(", hay!.sql, "))"] : ["lowerUTF8(", hay!.sql, ")"], rt: nullable(t.String.rt, hay!.rt.nullable) };
           case "str.startsWith": return { sql: ["startsWith(", hay!.sql, ", ", needle!.sql, ")"], rt: nullable(BOOL, hay!.rt.nullable) };
-          case "str.contains": return { sql: ["(position(", hay!.sql, ", ", needle!.sql, ") > 0)"], rt: nullable(BOOL, hay!.rt.nullable) };
+          case "str.contains": return { sql: /FixedString\(/.test(hay!.rt.text) ? ["(position(toString(", hay!.sql, "), ", needle!.sql, ") > 0)"] : ["(position(", hay!.sql, ", ", needle!.sql, ") > 0)"], rt: nullable(BOOL, hay!.rt.nullable) };
           default: return defect(node.name);
         }
       }

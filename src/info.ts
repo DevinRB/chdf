@@ -1,0 +1,142 @@
+// What `info()` reports (spec §4.4): of a frame, one entry per column, from the plan and the catalog; of a catalog, its tables
+// and dictionaries. Nothing is requested (L10): an observation the connection has loaded is the connection's to add (§4.5).
+//
+// A column's origin is traced down the plan as written, by name, verb by verb (§8.1): a column that passes through unchanged
+// keeps the catalog column it came from, and with it that column's comment, key flags and domain. A computed column has none,
+// and the domain of its type.
+
+import type { CatalogInfo, CatalogSnapshot, ColumnOrigin, Domain, Field, FieldRole, FrameInfo, Roles } from "../spec/contracts.ts";
+import type { PlanNode } from "./plan.ts";
+import { sourceKey, type Col } from "./sql.ts";
+import type { RType } from "./types.ts";
+
+type Described = CatalogSnapshot["tables"][number];
+
+/** What a catalog's snapshot says of a table, kept by the columns a frame's sources hold for it. */
+export const described = new WeakMap<readonly Col[], Described>();
+
+/** The catalog column each column of a plan's result passes through from unchanged, by name; undefined where it is computed. */
+function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): Map<string, ColumnOrigin | undefined> {
+  const chain: PlanNode[] = [];
+  let node = root;
+  for (; "source" in node || node.kind === "join"; node = "source" in node ? node.source : node.left) chain.push(node);
+  let at = new Map<string, ColumnOrigin | undefined>();
+  if (node.kind === "scan") for (const col of sources.get(sourceKey(node.database, node.table)) ?? []) at.set(col.name, { database: node.database, table: node.table, column: col.name });
+  // A loop down the chain and back up, so a long chain costs no stack (L13).
+  for (let next = chain.pop(); next; next = chain.pop()) {
+    const was = at;
+    const of = (named: readonly (readonly [string, { readonly kind: string; readonly name?: string; readonly side?: string }])[], into = new Map<string, ColumnOrigin | undefined>()) => {
+      for (const [name, expr] of named) into.set(name, expr.kind === "col" && !expr.side ? was.get(expr.name!) : undefined);
+      return into;
+    };
+    switch (next.kind) {
+      case "project": at = of(next.exprs, next.mode === "assign" ? new Map(was) : undefined); break;
+      case "aggregate": at = of(next.keys); for (const [name] of next.measures) at.set(name, undefined); break;
+      case "drop": at = new Map(was); for (const name of next.names) at.delete(name); break;
+      case "rename": {
+        const to = new Map(next.pairs);
+        at = new Map([...was].map(([name, from]) => [to.get(name) ?? name, from]));
+        break;
+      }
+      case "join": {
+        // The right side's columns under the names the join gives them (S9), its keys the left side's; none past a semi or an anti join.
+        if (next.how === "semi" || next.how === "anti") break;
+        at = new Map(was);
+        for (const [name, from] of origins(next.right, sources)) if (!next.on.includes(name)) at.set(was.has(name) ? name + next.rightSuffix : name, from);
+        break;
+      }
+      case "filter": case "sort": case "limit": case "distinct": case "annotate": case "expect": break;
+      // What is not built has no origin traced through it yet.
+      default: at = new Map([...was.keys()].map((name) => [name, undefined]));
+    }
+  }
+  return at;
+}
+
+/** The domain of a type (§4.2): an Enum's labels and a Bool's two values are closed, and a declared list suggests. */
+function domainOf(rt: RType): Domain {
+  if (rt.kind === "enum" || rt.kind === "bool") return { list: { standing: "closed", sources: ["type"], values: (rt.labels ?? ["true", "false"]).map((value) => ({ value })) } };
+  return rt.hint ? { list: { standing: "declared", sources: ["annotation"], values: rt.hint.map((value) => ({ value })) } } : {};
+}
+
+/** The roles that name a column, in the order of `FieldRole`. */
+function rolesOf(roles: Roles, name: string): FieldRole[] {
+  const has: [FieldRole, boolean][] = [
+    ["entityKey", roles.entityKeys?.includes(name) === true],
+    ["eventTime", roles.eventTime === name],
+    ["tieBreakSeq", roles.tieBreakSeq === name],
+    ["knownAt", roles.knownAt?.column === name],
+    ["dimension", roles.dimensions?.some(([column]) => column === name) === true],
+    ["measure", roles.measures?.some(([column]) => column === name) === true],
+  ];
+  return has.filter(([, yes]) => yes).map(([role]) => role);
+}
+
+/** A domain in a few words: its standing, and its values or its bounds. */
+export function said(domain: Domain): string {
+  const list = domain.list ? `${domain.list.standing}: ${domain.list.values.map((one) => one.value ?? "NULL").join(", ")}` : "";
+  const range = domain.range ? `${domain.range.standing}: ${domain.range.min ?? ""}..${domain.range.max ?? ""}` : "";
+  return [list, range].filter(Boolean).join("; ");
+}
+
+/** Rows as a table of columns padded to their widest cell, for a console. */
+export function tabled(head: readonly string[], rows: readonly (readonly string[])[]): string {
+  const widths = head.map((cell, i) => Math.max(cell.length, ...rows.map((row) => row[i]!.length)));
+  return [head, ...rows].map((row) => row.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd()).join("\n");
+}
+
+/** `frame.info()` (spec §4.4). */
+export function frameInfo(root: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, roles: Roles): FrameInfo {
+  const from = origins(root, sources);
+  const tables = new Set<Described>();
+  const fields = cols.map((col): Field => {
+    const origin = from.get(col.name);
+    const source = origin && sources.get(sourceKey(origin.database, origin.table));
+    const table = source && described.get(source);
+    const column = table?.columns.find((one) => one.name === origin!.column);
+    if (table) tables.add(table);
+    // The catalog's type text and dtype, where the column still has the catalog column's type.
+    const same = column && source!.find((one) => one.name === column.name)?.rt === col.rt;
+    const text = col.rt.nullable && col.rt.kind !== "opaque" ? `Nullable(${col.rt.text})` : col.rt.text;
+    return Object.freeze({
+      name: col.name,
+      typeText: same ? column.typeText : text,
+      ...(same ? { dtype: column.dtype } : {}),
+      nullable: col.rt.nullable,
+      roles: Object.freeze(rolesOf(roles, col.name)),
+      domain: column?.domain ?? domainOf(col.rt),
+      ...(column?.comment ? { comment: column.comment } : {}),
+      ...(origin ? { origin: Object.freeze(origin) } : {}),
+      ...(column ? { keys: column.keys } : {}),
+    });
+  });
+  const constraints = [...tables].flatMap((table) => table.constraints.filter((one) => !one.recognised));
+  const text = tabled(
+    ["column", "type", "roles", "domain", "from", "comment"],
+    fields.map((field) => [field.name, field.typeText ?? "", field.roles.join(", "), said(field.domain), field.origin ? `${field.origin.table}.${field.origin.column}` : "", field.comment ?? ""]),
+  );
+  return Object.freeze({ fields: Object.freeze(fields), constraints: Object.freeze(constraints), text });
+}
+
+/** `chdf.info()` (spec §4.4): every table of the snapshot with its engine, keys, totals and comment, and every dictionary. */
+export function catalogInfo(tables: readonly Described[], dictionaries: CatalogSnapshot["dictionaries"]): CatalogInfo {
+  const summaries = tables.map((table) =>
+    Object.freeze({
+      database: table.database,
+      table: table.table,
+      engine: table.engine,
+      ...(table.comment ? { comment: table.comment } : {}),
+      sortingKey: table.sortingKey,
+      ...(table.partitionKey ? { partitionKey: table.partitionKey } : {}),
+      ...(table.rows === undefined ? {} : { rows: table.rows }),
+      ...(table.bytes === undefined ? {} : { bytes: table.bytes }),
+      opened: true,
+      columns: table.columns.length,
+    }),
+  );
+  const text = tabled(
+    ["table", "engine", "sorting key", "rows", "columns", "comment"],
+    summaries.map((one) => [`${one.database}.${one.table}`, one.engine, one.sortingKey.join(", "), one.rows ?? "", String(one.columns), one.comment ?? ""]),
+  );
+  return Object.freeze({ tables: Object.freeze(summaries), dictionaries: Object.freeze([...dictionaries]), text });
+}

@@ -329,6 +329,7 @@ class Machine {
       case "decimalDiv": return this.#mentionsOmitted(node.num) || this.#mentionsOmitted(node.den);
       case "in": return this.#mentionsOmitted(node.arg) || node.values.some((value) => this.#mentionsOmitted(value));
       case "agg": return node.args.some((arg) => this.#mentionsOmitted(arg)) || (node.where !== null && this.#mentionsOmitted(node.where));
+      case "builtin": return node.args.some((arg) => this.#mentionsOmitted(arg));
       default: return false;
     }
   }
@@ -341,6 +342,7 @@ class Machine {
       case "bin": return this.#loose(node.lhs, cols) || this.#loose(node.rhs, cols);
       case "decimalDiv": return this.#loose(node.num, cols) || this.#loose(node.den, cols);
       case "in": return this.#loose(node.arg, cols);
+      case "builtin": return node.args.some((arg) => this.#loose(arg, cols));
       case "agg": return /^(var|std|cov|corr)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));
       default: return false;
     }
@@ -439,8 +441,11 @@ class Machine {
         const ty = orNull(parseType(node.to), arg.ty.nullable);
         // A decimal widened keeps its places, so its units stand (S13).
         if (ty.kind === "decimal" && (arg.ty.kind !== "decimal" || arg.ty.scale !== ty.scale || ty.bits < arg.ty.bits)) return refuse(`a cast of ${arg.ty.text} to ${node.to}`);
+        // An Enum as a String is its label (spec §4.4: a search matches an Enum's labels).
+        if (ty.kind === "string" && arg.ty.kind !== "enum") return refuse(`a cast of ${arg.ty.text} to ${node.to}`);
         const convert = (v: Value): Value => {
           if (v === null) return null;
+          if (ty.kind === "string") return v;
           if (ty.kind === "float") return toFloat(v, arg.ty);
           if (ty.kind === "int" && typeof v === "bigint" && arg.ty.kind === "int") return wrap(v, ty);
           if (ty.kind === "decimal") return v;
@@ -468,6 +473,27 @@ class Machine {
       }
       case "in": return this.#in(node, cols);
       case "agg": return this.#reduction(node, cols);
+      case "builtin": {
+        // S19, by character: the lower case of each character beyond ASCII, as Unicode gives it and the servers compute it (pinned in
+        // test/engine.test.ts), and a prefix or a needle found by its characters. A FixedString keeps its padding. NULL is NULL.
+        const [hay, needle] = node.args.map((arg) => this.prepare(arg, cols));
+        if (hay!.ty.kind !== "string" || (needle && needle.ty.kind !== "string")) return refuse(`${node.name} of ${hay!.ty.text}`);
+        const reduced = hay!.reduced === true || needle?.reduced === true;
+        const both = (f: (a: string, b: string) => boolean): Prepared => ({
+          ty: orNull(BOOL, hay!.ty.nullable),
+          reduced,
+          at: (row, group) => {
+            const [a, b] = [hay!.at(row, group), needle!.at(row, group)];
+            return a === null || b === null ? null : f(a as string, b as string);
+          },
+        });
+        switch (node.name) {
+          case "str.lower": return { ty: orNull(parseType("String"), hay!.ty.nullable), reduced, at: (row, group) => ((v) => (v === null ? null : (v as string).toLowerCase()))(hay!.at(row, group)) };
+          case "str.startsWith": return both((a, b) => a.startsWith(b));
+          case "str.contains": return both((a, b) => a.includes(b));
+          default: return refuse(`the built-in ${node.name}, which the reference interpreter does not know`);
+        }
+      }
       default: return refuse(`the reference interpreter does not know the expression ${(node as { kind: string }).kind}`);
     }
   }

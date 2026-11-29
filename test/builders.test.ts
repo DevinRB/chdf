@@ -444,10 +444,12 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Frame.advise": [() => probe],
     "Frame.roles": [() => probe],
     "Frame.ledger": [() => probe],
+    "Frame.info": [() => probe],
     "TableHandle.open": [() => model.table("probe", "listed")],
     "Catalog.table": [() => model, "probe", "listed"],
     "Catalog.frame": [() => model, model.db.probe.listed.limit(1).toIR()],
     "Catalog.annotate": [() => model, [{ database: "probe", table: "listed", roles: { appendOnly: true } }]],
+    "Catalog.info": [() => model],
     "Builders.ident": [() => chdf.build, "n"],
     "Builders.fnName": [() => chdf.build, "abs"],
   };

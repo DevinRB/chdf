@@ -12,11 +12,12 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, FixedDuration, FrameRoles, Ledger, Roles, TableRoles } from "../spec/contracts.ts";
+import type { Advisory, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, TableRoles } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, type Node } from "./expr.ts";
+import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
@@ -610,6 +611,11 @@ export class Fr {
   roles(): FrameRoles {
     return report(this.#facts);
   }
+
+  /** One entry per column, from the plan and the catalog: its type, roles, domain, comment, key flags and origin (spec §4.4). No request. */
+  info(): FrameInfo {
+    return frameInfo(this.node, this.cols, this.#sources, report(this.#facts).roles);
+  }
 }
 
 /** A scan of one table, by its name: what `tableRef` and a catalog both start from. */
@@ -658,10 +664,8 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
     },
   });
 }
-// What the contracts specify and this build does not have yet: the causal check, the ledger (§8) and `info` (§4.4).
-for (const name of ["checkCausal", "info"]) {
-  Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
-}
+// What the contracts specify and this build does not have yet: the causal check (§8).
+Object.defineProperty(Fr.prototype, "checkCausal", { value: () => notYet("checkCausal()") });
 // What each verb takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`, `sortBy`
 // and `union` take many: their contracts have a rest parameter.
 strict(Fr.prototype, {
@@ -669,7 +673,7 @@ strict(Fr.prototype, {
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
 });
 strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);

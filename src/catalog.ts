@@ -18,10 +18,11 @@
 // column's `domain`, and becomes the suggestions of its type.
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo, Roles, TableRoles } from "../spec/contracts.ts";
-import { fail, nearest, notYet } from "./errors.ts";
+import { fail, nearest } from "./errors.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
 import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, walk, type Type } from "./load.ts";
+import { catalogInfo, described } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { sourceKey, type Col } from "./sql.ts";
 import { takes } from "./takes.ts";
@@ -166,7 +167,6 @@ function column(c: ColumnInfo, pulled: string): Col {
   return { name: c.name, rt: list ? Object.freeze({ ...rt, hint: Object.freeze(values.filter((value) => value !== null)) }) : rt };
 }
 
-const later = (what: string, meanwhile?: string) => (): never => notYet(`catalog.${what}()`, meanwhile);
 const shown = (value: unknown): string => (typeof value === "string" ? JSON.stringify(value) : `a value of type ${typeof value}`);
 
 /** A table as the snapshot gives it: its columns as a frame has them, and its roles. */
@@ -176,6 +176,8 @@ interface Described {
   readonly cols: readonly Col[];
   readonly names: ReadonlySet<string>;
   readonly roles: TableRoles;
+  /** The table as the snapshot says it, for `info()`. */
+  readonly read: CatalogSnapshot["tables"][number];
 }
 
 /** Roles declared beside a snapshot (contracts: `RoleOverlay`), read as `withRoles` reads them and held to a table the snapshot has. */
@@ -193,6 +195,7 @@ function overlaid(overlays: unknown, tables: readonly Described[]): ReadonlyMap<
 export function catalog(snapshot: unknown, options?: { readonly roles?: unknown }): unknown {
   const tables: Described[] = [];
   let catalogVersion: string;
+  let dictionaries: CatalogSnapshot["dictionaries"];
   try {
     const read = walk<CatalogSnapshot>(snapshot, SNAPSHOT, MAX_ENTRIES, MAX_DEPTH, READ);
     const pulled = read.pulledAt.slice(0, 10);
@@ -214,23 +217,24 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       if (said) refuse(`the table ${JSON.stringify(table.table)} with an inferred ${said}, which is never inferred`);
       const why = declareRoles(cols, names, table.roles);
       if (why) refuse(`the table ${JSON.stringify(table.table)} with ${why}`);
-      tables.push({ database: table.database, table: table.table, cols, names, roles: table.roles });
+      tables.push({ database: table.database, table: table.table, cols, names, roles: table.roles, read: table });
     }
     catalogVersion = read.catalogVersion;
+    dictionaries = read.dictionaries;
     if (catalogVersion !== versionOf(read.tables)) refuse("a catalogVersion that is not the hash of its tables");
   } catch (error) {
     const why = reason(error);
     const size = why.startsWith("more than");
     return fail(size ? "E-CATALOG-SIZE" : "E-IR", `The snapshot was refused: ${why}.`, { suggestion: size ? "Pull fewer databases into the snapshot." : "Write the snapshot again with this version's chdf pull." });
   }
-  return model(tables, catalogVersion, new Map(), options?.roles);
+  return model(tables, catalogVersion, dictionaries, new Map(), options?.roles);
 }
 
 /**
  * The model of the tables, with `more` roles declared over the ones `declared` before (contracts: `Catalog`). A table
  * with roles of its own declared here is made again, so that the catalog it was taken from keeps the roles it had.
  */
-function model(tables: readonly Described[], catalogVersion: string, declared: ReadonlyMap<Described, readonly Roles[]>, more: unknown): unknown {
+function model(tables: readonly Described[], catalogVersion: string, dictionaries: CatalogSnapshot["dictionaries"], declared: ReadonlyMap<Described, readonly Roles[]>, more: unknown): unknown {
   const overlays = new Map(declared);
   if (more !== undefined) for (const [table, roles] of overlaid(more, tables)) overlays.set(table, [...(overlays.get(table) ?? []), ...roles]);
   const db = Object.create(null) as Record<string, Record<string, Table>>;
@@ -244,6 +248,7 @@ function model(tables: readonly Described[], catalogVersion: string, declared: R
       if (why) fail(why.startsWith("a role on") ? "E-NAME" : "E-TYPE", `The roles declared for ${table.database}.${table.table} do not fit it: ${why}.`, why.startsWith("a role on") ? { suggestion: "Name a column of the table." } : { suggestion: "Declare eventTime with it." });
     }
     sources.set(sourceKey(table.database, table.table), cols);
+    described.set(cols, table.read);
     (db[table.database] ??= Object.create(null) as Record<string, Table>)[table.table] = new Table(table.database, table.table, cols);
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).
@@ -265,7 +270,8 @@ function model(tables: readonly Described[], catalogVersion: string, declared: R
       return new Fr(root, bound.cols, sources, new Map(), undefined, quantize ? { quantize } : undefined, bound.facts, bound.proof);
     }),
     /** This catalog with more roles declared: a new one, and this one as it was (spec §8). */
-    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, overlays, more ?? null)),
-    info: later("info"),
+    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, dictionaries, overlays, more ?? null)),
+    /** Every table and dictionary the snapshot describes (spec §4.4). No request. */
+    info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries)),
   });
 }

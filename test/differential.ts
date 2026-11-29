@@ -456,13 +456,20 @@ function expressions(c: Case): X[] {
       for (const arg of x.args) if ("x" in arg) walk(arg);
     }
   };
-  for (const step of c.steps) {
-    if (step.verb === "filter") step.predicates.forEach(walk);
-    if (step.verb === "selectAs" || step.verb === "assign") step.exprs.forEach(([, x]) => walk(x));
-    if (step.verb === "agg") step.measures.forEach(([, x]) => walk(x));
-    if (step.verb === "sortBy") step.keys.forEach((key) => typeof key.by !== "string" && walk(key.by));
-    if (step.verb === "join") step.where.forEach(walk);
-  }
+  // Down the right side of each join too, which is a chain of its own and can be a join.
+  const steps = (list: readonly Case["steps"][number][]): void => {
+    for (const step of list) {
+      if (step.verb === "filter") step.predicates.forEach(walk);
+      if (step.verb === "selectAs" || step.verb === "assign") step.exprs.forEach(([, x]) => walk(x));
+      if (step.verb === "agg") step.measures.forEach(([, x]) => walk(x));
+      if (step.verb === "sortBy") step.keys.forEach((key) => typeof key.by !== "string" && walk(key.by));
+      if (step.verb === "join") {
+        step.where.forEach(walk);
+        steps(step.right);
+      }
+    }
+  };
+  steps(c.steps);
   return out;
 }
 

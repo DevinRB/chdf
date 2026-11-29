@@ -1499,6 +1499,7 @@ test("S19, S25, S26 [fixture]: a search matches text by character, in either cas
     assert.deepEqual(run(words.distinctValues("fx", { search: "AB" }).agg(() => ({ n: count() }))), [{ n: "2" }]);
     assert.deepEqual(run(words.distinctValues("fx", { search: "b", match: "contains" }).agg(() => ({ n: count() }))), [{ n: "3" }]);
     assert.deepEqual(run(words.distinctValues("fx", { search: "ab", ignoreCase: false }).agg(() => ({ n: count() }))), [{ n: "2" }]);
+    assert.deepEqual(run(words.distinctValues("fx", { search: "ab", match: "contains", ignoreCase: false }).agg(() => ({ n: count() }))), [{ n: "3" }]);
     assert.deepEqual(run(words.distinctValues("fx", { search: "ωω", match: "contains" }).agg(() => ({ n: count() }))), [{ n: "1" }]);
     // An Enum is searched by its labels, and listed in its order.
     assert.deepEqual(values(run(words.distinctValues("e", { search: "é" }))), ["Élan", "ÉTÉ"]);
@@ -1512,6 +1513,13 @@ test("S19, S25, S26 [fixture]: a search matches text by character, in either cas
     assert.deepEqual(values(run(typeahead.bind({ q: undefined }))), ["Élan", "ÉTÉ", "beta"]);
     assert.deepEqual(values(run(words.distinctValues("s", { search: param("q") }).bind({ q: "'; DROP TABLE market.words; --" }))), []);
   }
+  // The lower case is Unicode's, as JavaScript gives it, which is what the reference interpreter computes: a final sigma, a dotted I.
+  db.exec("CREATE TABLE market.cased (s String) ENGINE = Memory");
+  const mixed = ["ΟΔΟΣ", "İ", "ẞ", "ǅ", "SPY", "été 日本"];
+  db.load("market.cased", mixed.map((s) => ({ s })));
+  const cased = tableRef("market", "cased", { s: t.String });
+  const lowered = Object.fromEntries(db.run(cased.select((r) => ({ s: r.s, l: r.s.str.lower() }))).map((row) => [row["s"], row["l"]]));
+  assert.deepEqual(lowered, Object.fromEntries(mixed.map((s) => [s, s.toLowerCase()])));
   const code = (make: () => unknown): string => { try { make(); return "compiled"; } catch (error) { return (error as { code: string }).code; } };
   assert.equal(code(() => words.distinctValues("id", { search: "1" })), "E-TYPE");
   assert.equal(code(() => words.distinctValues("s", { search: 1 as never })), "E-TYPE");

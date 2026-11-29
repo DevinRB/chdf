@@ -158,9 +158,10 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
   }
   // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037),
   // and two are computed since decision 0045: the decimal quotients, which waited for a member, and the whole division by zero,
-  // which waited for a lowering. The left join to venues is computed since decision 0050.
-  assert.deepEqual(kinds, { member: 5, lowering: 6, alone: 1 });
-  assert.deepEqual(check(engine, fixtures).alone, ["discovery / a stale snapshot"]);
+  // which waited for a lowering. The left join to venues is computed since decision 0050, and the domains info() reports by the
+  // build alone since decision 0054.
+  assert.deepEqual(kinds, { member: 4, lowering: 6, alone: 2 });
+  assert.deepEqual(check(engine, fixtures).alone, ["discovery / info(): the domains", "discovery / a stale snapshot"]);
 });
 
 test("fixtures: check() passes a source that answers the pinned rows and no other", () => {

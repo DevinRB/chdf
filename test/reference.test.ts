@@ -70,6 +70,7 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   NumericOps: { grain: "row", kinds: /^(int|float|decimal)$/ },
   BoolOps: { grain: "row", kinds: /^bool$/ },
   TimeAccessors: { grain: "row", kinds: /^time$/ },
+  StringAccessors: { grain: "row", kinds: /^string$/ },
   DateAccessors: { grain: "row", kinds: /^date$/ },
   CommonKernels: { grain: "row", kinds: /./ },
   OrderKernels: { grain: "row", kinds: /./ },
@@ -99,6 +100,8 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "TableHandle.open": "returns the frame it is: there is nothing to read",
   "Frame.advise": "reads a plan and adds nothing to it: test/catalog.test.ts holds it to S25",
   "Frame.roles": "reads a plan and adds nothing to it: test/roles.test.ts holds it to §8.1",
+  "Frame.info": "describes a plan's columns and adds nothing to it: test/info.test.ts holds it to §4.4",
+  "Catalog.info": "describes a catalog's tables, not a part of a plan: test/info.test.ts holds it",
   "Frame.ledger": "a report of what a plan proves and relies on, not a part of it: test/evidence.test.ts holds it",
   "Frame.withRoles": "says what the columns mean and writes no SQL: test/roles.test.ts holds every generated plan with one in it to the SQL of the plan without",
   rolesOf: "the roles of a plan that exists already: test/roles.test.ts holds it to the roles of the chain that wrote the plan",
@@ -132,10 +135,9 @@ const NOT_COMPILED: readonly string[] = [
   "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift", "NumericKernels.ewm", "NumericKernels.diff",
   "AggOps.cum", "AggOps.over",
   // What issue #114 ruled (decisions/0037): windows and relative times (M2), and the built-ins, whose printer table is
-  // A8's. `cached` writes a grid that only a relative time reads, and its use resamples.
+  // A8's, but for the three a value list's search writes (A14). `cached` writes a grid that only a relative time reads, and its use resamples.
   "Frame.last", "Frame.cached", "NumericKernels.pctChange", "AggOps.roll",
-  "StringAccessors.str.len", "StringAccessors.str.lower", "StringAccessors.str.upper", "StringAccessors.str.slice",
-  "StringAccessors.str.contains", "StringAccessors.str.startsWith", "StringAccessors.str.endsWith", "StringAccessors.str.like",
+  "StringAccessors.str.len", "StringAccessors.str.upper", "StringAccessors.str.slice", "StringAccessors.str.endsWith", "StringAccessors.str.like",
   "StringAccessors.bytes.len", "StringAccessors.bytes.slice",
   "TimeAccessors.plus", "TimeAccessors.minus", "DateAccessors.plus", "DateAccessors.minus", "DateAccessors.dt.year", "DateAccessors.dt.month", "DateAccessors.dt.day",
   "TimeAccessors.dt.floor", "TimeAccessors.dt.year", "TimeAccessors.dt.month", "TimeAccessors.dt.day", "TimeAccessors.dt.hour", "TimeAccessors.dt.minute", "TimeAccessors.dt.second",
@@ -182,7 +184,8 @@ test("the generator reaches every built verb, expression, reduction, constructor
   const types = new Set(cases.flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
   const called = [...reached].map((entry) => entry.split(":"));
   const reaches = (member: string): boolean => {
-    const [owner, name] = member.split(".") as [string, string | undefined];
+    const [owner, ...rest] = member.split(".") as [string, ...string[]];
+    const name = rest.length ? rest.join(".") : undefined;
     if (CONSTRUCTORS[member]) return reached.has(CONSTRUCTORS[member]);
     if (owner === "TypeSpecs") return types.has(name!);
     if (owner === "Frame" || owner === "Grouped") return reached.has(member);
