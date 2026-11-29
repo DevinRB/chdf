@@ -556,6 +556,9 @@ export class Fr {
     // Pass 1 gives the plan to the verbs again, and refuses what they refuse: an order that is not total, a law that is not proved.
     // `rewrites: false` skips pass 2 and nothing else, so that the two forms can be compared (L3).
     if (options?.rewrites !== undefined && typeof options.rewrites !== "boolean") fail("E-TYPE", "sql({ rewrites }) takes true or false.");
+    // What is not built refuses by name, and is never dropped: a query that ignored them would answer another question.
+    if (options?.now !== undefined) notYet("sql({ now })", "Leave now out: relative times stay unresolved in the SQL, and are bound when the query runs (§11.3).");
+    if (options?.codec !== undefined && options.codec !== "json_compact") notYet(`sql({ codec: ${JSON.stringify(options.codec)} })`, "Leave codec out: the transport projection of each codec is built with the transports.");
     return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), { rewrites: options?.rewrites !== false });
   }
 

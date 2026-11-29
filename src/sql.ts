@@ -21,7 +21,7 @@ import { ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
-import type { Origin, Path } from "./rewrite.ts";
+import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
 import { ANY, BOOL, FLOAT, UINT64, keyCast, nullable, t, type RType } from "./types.ts";
@@ -56,6 +56,17 @@ export interface Bound {
   readonly facts: Facts;
   /** What the plan proves and relied on: its ledger (spec §8.3). */
   readonly proof: Proof;
+  /** What pass 2 asks of the plan as pass 1 bound it. */
+  readonly seen: Seen;
+}
+
+/**
+ * The columns of each plan node and the type of each expression node, as pass 1 bound them. A type is `null` where one node was met
+ * with two, which a node a builder shares could be.
+ */
+export interface Seen {
+  readonly frames: WeakMap<object, readonly Col[]>;
+  readonly types: WeakMap<object, RType | null>;
 }
 
 export interface Compiled {
@@ -441,14 +452,7 @@ class Printer {
   /** The SQL of a plan. */
   build(root: PlanNode): Frag {
     const top = this.#origin.get(root);
-    return this.#print(this.#stage(root, top ? this.#atOf(top.path) : { place: { up: null, key: "root" }, verb: lengthOf(this.#written) - 1 }));
-  }
-
-  /** Where a path of the plan as written leads, as a place, with the position on its chain of the plan node it belongs to. */
-  #atOf(path: Path): At {
-    let place: Place = { up: null, key: path[0]! };
-    for (const key of path.slice(1)) place = { up: place, key };
-    return { place, verb: verbAt(this.#written, path) };
+    return this.#print(this.#stage(root, top ? top.at : { place: { up: null, key: "root" }, verb: lengthOf(this.#written) - 1 }));
   }
 
   /**
@@ -458,9 +462,9 @@ class Printer {
    */
   #down(parent: object, at: At, key: string | number, child: object, field?: string): At {
     const made = this.#origin.get(child);
-    if (made) return this.#atOf(made.path);
+    if (made) return made.at;
     const moved = this.#origin.get(parent)?.below.get(field === undefined ? String(key) : `${field}/${key}`);
-    if (moved) return this.#atOf(moved);
+    if (moved) return moved;
     if (field !== undefined) return below(at, field, key);
     return { place: { up: at.place, key }, verb: key === "right" ? lengthOf(child as PlanNode) - 1 : at.verb - 1 };
   }
@@ -1452,8 +1456,9 @@ export function print(bound: Bound, quantize?: FixedDuration, written?: { readon
     sql,
     wireSql: sql,
     codec: "json_compact" as const,
-    params: Object.freeze([...printer.params, ...bound.params]),
-    unbound: Object.freeze(bound.unbound),
+    // The parameters a user named, in the order of the plan as written: pass 2 changes no more than where they stand (`confirm`).
+    params: Object.freeze([...printer.params, ...(written?.bound ?? bound).params]),
+    unbound: Object.freeze((written?.bound ?? bound).unbound),
     settings: Object.freeze([]),
     opaque: Object.freeze([]),
     // Made when first read: its paths are as long as the plan is deep (`sourceMap`).
@@ -1473,19 +1478,3 @@ function lengthOf(root: PlanNode): number {
   return length;
 }
 
-/** The position on its chain of the plan node a path of `root` belongs to, the scan being 0: a join's right side is a chain of its own. */
-function verbAt(root: PlanNode, path: Path): number {
-  let node = root as unknown as Record<string, unknown>;
-  let chain = root;
-  let steps = 0;
-  for (const key of path.slice(1)) {
-    const joining = node["kind"] === "join" || node["kind"] === "asofJoin";
-    if (key === "source" || (key === "left" && joining)) steps++;
-    else if (key === "right" && joining) {
-      chain = node["right"] as PlanNode;
-      steps = 0;
-    } else break;
-    node = node[key] as Record<string, unknown>;
-  }
-  return lengthOf(chain) - 1 - steps;
-}

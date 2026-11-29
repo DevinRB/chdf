@@ -20,7 +20,7 @@ import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
-import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
+import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type Seen, type UserParam } from "./sql.ts";
 import { ANY, keyCast, nullable, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -163,6 +163,8 @@ class Binder {
   readonly #advice: Advisory[] | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
   #sides: { readonly left: Fr["c"]; readonly right: Fr["c"] } | undefined;
+  /** What pass 2 asks of the plan, as this pass bound it: the columns of each plan node, and the type of each expression node. */
+  readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap() };
 
   constructor(sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[] | undefined) {
     this.#sources = sources;
@@ -212,6 +214,15 @@ class Binder {
    * list says of it; `grain` is the grain of the expression a literal stands beside, which a literal takes.
    */
   ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row"): Ex {
+    const made = this.#ex(node, c, criterion, peer, grain);
+    // A node met twice with two types, which a shared node could be, has none that pass 2 may rely on.
+    const { types } = this.seen;
+    if (!types.has(node)) types.set(node, made.rt);
+    else if (types.get(node)?.text !== made.rt?.text) types.set(node, null);
+    return made;
+  }
+
+  #ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row"): Ex {
     const ex = (part: Node, beside?: Ex): Ex => this.ex(part, c, criterion, beside?.rt, beside?.grain);
     switch (node.kind) {
       case "col": {
@@ -328,7 +339,8 @@ class Binder {
     const cols = this.#sources.get(sourceKey(node.database, node.table));
     if (!cols) return fail("E-NAME", `No schema is known for ${node.database}.${node.table}.`);
     let frame = new Fr(node, cols, this.#sources, NONE);
-    for (let next = chain.pop(); next; next = chain.pop()) frame = this.#step(frame, next);
+    this.seen.frames.set(node, frame.cols);
+    for (let next = chain.pop(); next; next = chain.pop()) this.seen.frames.set(next, (frame = this.#step(frame, next)).cols);
     return frame;
   }
 
@@ -436,7 +448,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
-  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof };
+  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen };
 }
 
 /**
@@ -466,21 +478,22 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
   if (options?.rewrites === false) return print(bound, quantize);
   // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
-  let rewritten: ReturnType<typeof rewrite>;
+  // A rule asks what pass 1 found, and is never answered by binding a part of the plan again: under other rules than the plan's,
+  // that could refuse what the plan allows, and done for each filter it would cost the square of the plan's length (L13).
+  const { frames, types } = bound.seen;
+  const rewritten = rewrite(root, testing.rules ?? RULES, {
+    names: (node) => {
+      const cols = frames.get(node);
+      return cols ? cols.map((col) => col.name) : fail("E-INTERNAL", `Pass 2 asked for the columns of a ${node.kind} that pass 1 did not bind.`, { suggestion: fixFor("E-INTERNAL") });
+    },
+    failable: (predicate) => failable(predicate, (part) => types.get(part)),
+  });
   let again: Bound;
   try {
-    rewritten = rewrite(root, testing.rules ?? RULES, {
-      names: (node) => new Binder(sources, undefined).frame(node).cols.map((col) => col.name),
-      failable: (node, predicate) => {
-        const binder = new Binder(sources, undefined);
-        const { c } = binder.frame(node);
-        return failable(predicate, (part) => binder.ex(part, c, false).rt);
-      },
-    });
     again = rewritten.root === root ? bound : bind(rewritten.root, sources, bindings);
   } catch (error) {
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
-    return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.code}: ${error.message})`, { suggestion: fixFor("E-INTERNAL") });
+    return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.message})`, { suggestion: fixFor("E-INTERNAL") });
   }
   if (again === bound) return print(bound, quantize);
   confirm(bound, again);
@@ -488,18 +501,24 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
 }
 
 /**
- * Whether an expression can make the query fail: decimal arithmetic, which is exact or fails (S13). `typeOf` gives the type of a
- * part of it, as pass 1 binds it. A loop (L13).
+ * Whether an expression can make the query fail, by what the printer writes for it: decimal arithmetic, which is exact or fails
+ * (S13), and a comparison of a decimal of more than 38 digits with one of other places, which the newer servers can fail (spec §17,
+ * S27). `typeOf` gives the type of a part of it, as pass 1 bound it; a part with none that can be relied on is taken to be able to
+ * fail, so it stays where it was written. A loop over each node once (L13).
  */
-function failable(root: Node, typeOf: (part: Node) => RType): boolean {
+function failable(root: Node, typeOf: (part: Node) => RType | null | undefined): boolean {
   const todo: unknown[] = [root];
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
-    const node = value as Node & { kind: string; op?: string };
+    const node = value as Node & { kind: string; op?: string; lhs?: Node; rhs?: Node };
     if (node.kind === "decimalDiv") return true;
     // A sum, a difference or a product with a decimal on either side and no float is a decimal (S13).
-    if (node.kind === "bin" && /^(ADD|SUB|MUL)$/.test(node.op!) && typeOf(node).kind === "decimal") return true;
+    if (node.kind === "bin" && /^(ADD|SUB|MUL)$/.test(node.op!) && (typeOf(node)?.kind ?? "decimal") === "decimal") return true;
+    if (node.kind === "bin" && /^(EQ|NEQ|LT|LTE|GT|GTE)$/.test(node.op!)) {
+      const [a, b] = [typeOf(node.lhs!), typeOf(node.rhs!)];
+      if (!a || !b || (a.kind === "decimal" && b.kind === "decimal" && Math.max(a.bits ?? 0, b.bits ?? 0) > 38 && a.scale !== b.scale)) return true;
+    }
     for (const part of Object.values(value)) todo.push(part);
   }
   return false;
