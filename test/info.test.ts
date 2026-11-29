@@ -1,0 +1,91 @@
+// What info() reports (issue #36; spec §4.4, §8.1): of a frame, each column's type, roles, domain, comment, key flags and the catalog
+// column it came from, traced down the plan; of a catalog, its tables and dictionaries. No request (L10).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { catalog, count, t, tableRef } from "../src/index.ts";
+import { snapshot } from "../fixtures/discovery.ts";
+
+type Any = any;
+const model = catalog(snapshot) as Any;
+const orders = model.db.discovery.orders;
+const venues = model.db.discovery.venues;
+const fields = (frame: Any) => Object.fromEntries(frame.info().fields.map((field: Any) => [field.name, field]));
+const from = (frame: Any) => Object.fromEntries(frame.info().fields.map((field: Any) => [field.name, field.origin ? `${field.origin.table}.${field.origin.column}` : null]));
+
+test("L12, S25 [fixture]: info() of a catalog's table is its catalog: type, dtype, roles, domain, comment, key flags and origin, and the constraints whose shape is not recognised", () => {
+  const info = orders.info();
+  assert.deepEqual(info.fields.map((field: Any) => field.name), ["id", "status", "tier", "region", "venue_id", "qty", "note"]);
+  const by = fields(orders);
+  assert.deepEqual(by.status, {
+    name: "status",
+    typeText: "Enum8('new' = 1, 'filled' = 2, 'cancelled' = 3)",
+    dtype: snapshot.tables[0]!.columns[1]!.dtype,
+    nullable: false,
+    roles: ["dimension"],
+    domain: { list: { standing: "closed", sources: ["type"], values: [{ value: "new" }, { value: "filled" }, { value: "cancelled" }] } },
+    origin: { database: "discovery", table: "orders", column: "status" },
+    keys: { sorting: false, primary: false, partition: false, sampling: false },
+  });
+  // Declared by the recognised CHECK, and suggested, never closed (S25).
+  assert.deepEqual(by.tier.domain, { list: { standing: "declared", sources: ["constraint"], values: [{ value: "gold" }, { value: "silver" }, { value: "bronze" }] } });
+  assert.equal(by.region.typeText, "LowCardinality(String)");
+  assert.deepEqual(info.constraints.map((one: Any) => one.name), ["note_short", "qty_positive"]);
+  assert.match(info.text, /^column +type +roles +domain +from +comment\nid +UInt32 +orders\.id\nstatus +Enum8\('new' = 1, 'filled' = 2, 'cancelled' = 3\) +dimension +closed: new, filled, cancelled +orders\.status/);
+  for (const field of info.fields) assert.ok(Object.isFrozen(field), field.name);
+});
+
+test("L12 [fixture]: through a chain a column keeps its catalog column while it passes through unchanged, under the name it is given, and a computed one has the domain of its type and no origin (§8.1)", () => {
+  const chain = orders
+    .filter((r: Any) => r.qty.gt(0))
+    .select((r: Any) => ({ id: r.id, state: r.status, tier: r.tier, big: r.qty.gt(5), twice: r.qty.mul(2) }))
+    .rename({ tier: "level" })
+    .assign((r: Any) => ({ id: r.id.add(1), copy: r.state }))
+    .sortBy("level")
+    .limit(5);
+  assert.deepEqual(from(chain), { id: null, state: "orders.status", level: "orders.tier", big: null, twice: null, copy: "orders.status" });
+  const by = fields(chain);
+  assert.deepEqual(by.level.domain.list.values.map((one: Any) => one.value), ["gold", "silver", "bronze"]);
+  assert.deepEqual(by.big.domain, { list: { standing: "closed", sources: ["type"], values: [{ value: "true" }, { value: "false" }] } }, "a Bool is closed by its type");
+  assert.deepEqual(by.twice.domain, {});
+  assert.equal(by.twice.dtype, undefined);
+  // A grouping keeps its keys' origins; a measure has none. A value list keeps the column it lists, on `value`.
+  assert.deepEqual(from(orders.groupBy(["region", "status"]).agg((r: Any) => ({ n: count(), total: r.qty.sum() }))), { region: "orders.region", status: "orders.status", n: null, total: null });
+  assert.deepEqual(from(orders.valueCounts("tier")), { value: "orders.tier", count: null });
+  assert.deepEqual(fields(orders.distinctValues("tier", { search: "g" })).value.domain.list.standing, "declared");
+  // A drop, a distinct, a role declared: nothing moves.
+  assert.deepEqual(from(orders.drop("note").distinct().withRoles({ entityKeys: ["id"] }).select("id", "qty")), { id: "orders.id", qty: "orders.qty" });
+  assert.deepEqual(fields(orders.withRoles({ entityKeys: ["id"] })).id.roles, ["entityKey"]);
+});
+
+test("S9, L12 [fixture]: through a join each side keeps its catalog columns, the right side's under the names the join gives them; a left join's right side is nullable and still theirs, and a semi join has the left side alone", () => {
+  const inner = orders.join(venues.rename({ id: "venue_id" }), { on: "venue_id" });
+  assert.deepEqual(from(inner), { id: "orders.id", status: "orders.status", tier: "orders.tier", region: "orders.region", venue_id: "orders.venue_id", qty: "orders.qty", note: "orders.note", name: "venues.name" });
+  const left = orders.join(orders, { on: "id", how: "left", suffix: "_o" });
+  const by = fields(left);
+  assert.equal(by.tier_o.origin.column, "tier");
+  assert.equal(by.tier_o.typeText, "Nullable(String)");
+  assert.equal(by.tier_o.dtype, undefined, "the catalog's type is not the column's");
+  assert.equal(by.tier_o.nullable, true);
+  assert.deepEqual(Object.keys(fields(orders.join(venues, { on: "id", how: "semi" }))), ["id", "status", "tier", "region", "venue_id", "qty", "note"]);
+});
+
+test("L10, L12 [fixture]: an offline frame has the origin its plan gives and the domain of its types, and nothing the catalog alone knows", () => {
+  const offline = tableRef("db", "l", { k: t.UInt32, e: t.Enum("a", "b"), s: t.Nullable(t.String) });
+  const info = offline.info();
+  assert.deepEqual(info.fields.map((field: Any) => [field.name, field.typeText, field.nullable, field.origin?.column, field.keys, field.comment, field.dtype]), [
+    ["k", "UInt32", false, "k", undefined, undefined, undefined],
+    ["e", "Enum8('a' = 1, 'b' = 2)", false, "e", undefined, undefined, undefined],
+    ["s", "Nullable(String)", true, "s", undefined, undefined, undefined],
+  ]);
+  assert.deepEqual(info.fields[1]!.domain.list!.values.map((one: Any) => one.value), ["a", "b"]);
+  assert.deepEqual(info.constraints, []);
+});
+
+test("L10 [fixture]: chdf.info() lists every table with its engine, keys, totals and comment, and every dictionary", () => {
+  const info = model.info();
+  assert.deepEqual(info.tables.map((one: Any) => [one.database, one.table, one.engine, one.columns, one.opened]), [["discovery", "orders", "Memory", 7, true], ["discovery", "venues", "Memory", 2, true]]);
+  assert.deepEqual(info.dictionaries.map((one: Any) => [one.database, one.name, one.keys, one.attributes]), [["discovery", "venue_names", [["id", "UInt8"]], [["name", "String"]]]]);
+  assert.match(info.text, /^table +engine +sorting key +rows +columns +comment\ndiscovery\.orders +Memory +7\ndiscovery\.venues +Memory +2$/);
+  assert.throws(() => model.info("orders"), /E-TYPE/);
+});

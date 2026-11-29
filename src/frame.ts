@@ -12,11 +12,12 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, FixedDuration, FrameRoles, Ledger, Roles, TableRoles } from "../spec/contracts.ts";
+import type { Advisory, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, TableRoles } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, ago, choice, closed, count, list, natural, row, sortKey, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, type Node } from "./expr.ts";
+import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
@@ -368,21 +369,44 @@ export class Fr {
     return this.#make(node, [...(on ? [on] : []), ...keys.map((name) => this.#has(name)), ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);
   }
 
+  /**
+   * The rows whose value of `column` has text that matches `search` (spec §4.4): a prefix of it or inside it, in either case
+   * by default, by character (S19). A string or an Enum, whose text is its label. A placeholder is matched as text, so it is a
+   * `String` with no domain (S25); omitted, it takes the search away (S26). No search, no filter.
+   */
+  #searched(column: string, options: { search?: unknown; match?: unknown; ignoreCase?: unknown }, what: string): Fr {
+    const { search, match = "prefix", ignoreCase = true } = options;
+    if (match !== "prefix" && match !== "contains") fail("E-TYPE", `${what}({ match }) is "prefix" or "contains", not ${String(match)}.`, { suggestion: 'Leave match out for "prefix".' });
+    if (typeof ignoreCase !== "boolean") fail("E-TYPE", `${what}({ ignoreCase }) is true or false.`, { suggestion: "Leave ignoreCase out to match in either case." });
+    if (search === undefined) return this;
+    const value = this.c[this.#has(column).name]!;
+    if (value.rt.kind !== "string" && value.rt.kind !== "enum") fail("E-TYPE", `${what}({ search }) matches text, and ${column} is ${value.rt.text || value.rt.kind}, not a string or an Enum.`, { suggestion: "Search a column of strings or an Enum, or leave search out." });
+    let needle: Ex;
+    if (typeof search === "string") needle = new Ex(lit(search, t.String.rt), "row", t.String.rt, false);
+    else if (search instanceof Placeholder) {
+      const node: Node = Object.freeze({ kind: "param", name: search.name, type: "String", ...(search.required ? {} : { optional: true as const }) });
+      nodeType.set(node, t.String.rt);
+      needle = new Ex(node, "row", t.String.rt, false);
+    } else return fail("E-TYPE", `${what}({ search }) is a string or a parameter written without a type, which is matched as text (S25).`, { suggestion: `Pass the text, or param(name) or param.optional(name).` });
+    const text = value.rt.kind === "enum" ? value.cast(t.String) : value;
+    const lower = (of: Ex): Ex => (of as unknown as { str: { lower(): Ex } }).str.lower();
+    return this.filter(stringTest(match === "prefix" ? "str.startsWith" : "str.contains", ignoreCase ? lower(text) : text, ignoreCase ? lower(needle) : needle));
+  }
+
   /** One row per value with its row count, most frequent first (spec §4.4). */
-  valueCounts(column: string, options: { order?: "count" | "value"; dropNull?: boolean; search?: unknown } = {}): Fr {
-    if (options.search !== undefined) notYet("valueCounts({ search })");
+  valueCounts(column: string, options: { order?: "count" | "value"; dropNull?: boolean; search?: unknown; match?: unknown; ignoreCase?: unknown } = {}): Fr {
     const key = this.#has(column);
-    const counted = this.select(() => ({ value: this.c[key.name]! })).groupBy("value", { dropNull: options.dropNull === true }).agg(() => ({ count: count() }));
+    const counted = this.#searched(column, options, "valueCounts").select(() => ({ value: this.c[key.name]! })).groupBy("value", { dropNull: options.dropNull === true }).agg(() => ({ count: count() }));
     return options.order === "value"
       ? counted.sortBy("value")
       : counted.sortBy({ by: "count", dir: "desc" }, "value");
   }
 
   /** One row per distinct value, ordered by value, with no counts (spec §4.4, §12.2). */
-  distinctValues(column: string, options: { dropNull?: boolean; search?: unknown } = {}): Fr {
-    if (options.search !== undefined) notYet("distinctValues({ search })");
+  distinctValues(column: string, options: { dropNull?: boolean; search?: unknown; match?: unknown; ignoreCase?: unknown } = {}): Fr {
     const key = this.c[this.#has(column).name]!;
-    const kept = options.dropNull ? this.filter(key.notNull()) : this;
+    const searched = this.#searched(column, options, "distinctValues");
+    const kept = options.dropNull ? searched.filter(key.notNull()) : searched;
     return kept.select(() => ({ value: key })).distinct().sortBy("value");
   }
 
@@ -587,6 +611,11 @@ export class Fr {
   roles(): FrameRoles {
     return report(this.#facts);
   }
+
+  /** One entry per column, from the plan and the catalog: its type, roles, domain, comment, key flags and origin (spec §4.4). No request. */
+  info(): FrameInfo {
+    return frameInfo(this.node, this.cols, this.#sources, report(this.#facts).roles);
+  }
 }
 
 /** A scan of one table, by its name: what `tableRef` and a catalog both start from. */
@@ -635,10 +664,8 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
     },
   });
 }
-// What the contracts specify and this build does not have yet: the causal check, the ledger (§8) and `info` (§4.4).
-for (const name of ["checkCausal", "info"]) {
-  Object.defineProperty(Fr.prototype, name, { value: () => notYet(`${name}()`) });
-}
+// What the contracts specify and this build does not have yet: the causal check (§8).
+Object.defineProperty(Fr.prototype, "checkCausal", { value: () => notYet("checkCausal()") });
 // What each verb takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`, `sortBy`
 // and `union` take many: their contracts have a rest parameter.
 strict(Fr.prototype, {
@@ -646,7 +673,7 @@ strict(Fr.prototype, {
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
 });
 strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);

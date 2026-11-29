@@ -110,6 +110,8 @@ type Leaf = (value: unknown) => unknown;
 export interface Shape { readonly f: Readonly<Record<string, Type>>; readonly o?: Readonly<Record<string, Type>> | undefined; readonly n: number; readonly z?: Leaf | undefined }
 /** A list of one type. Its entries count as nodes when they are names. */
 interface List { readonly l: Type; readonly c?: true }
+/** A node as read, as far as a built-in's arguments are checked. */
+interface Written { readonly kind: string; readonly type?: string; readonly name?: string; readonly params?: readonly unknown[]; readonly args?: readonly Written[] }
 interface Tuple { readonly p: readonly Type[] }
 /** The one value `q`, or else what `t` reads. */
 interface Or { readonly q: unknown; readonly t: Type }
@@ -241,14 +243,20 @@ export const TABLES: readonly Record<string, Shape>[] = [
     in: shape({ arg: 1, values: { l: 1 } }),
     at: shape({ base: 1, key: 1 }),
     // chdf's own functions, from a closed list, in safe mode too (L11): what the builder's table says of each (expr.ts).
-    builtin: shape({ name: among(...Object.keys(BUILTINS)), args: { l: 1 }, options: shape({}, { every: DURATION, tz: (value) => tzName(string(value)), length: DURATION }) }, undefined, (made: { name: keyof typeof BUILTINS; args: { kind: string; type?: string; params?: unknown[] }[]; options: object }) => {
+    builtin: shape({ name: among(...Object.keys(BUILTINS)), args: { l: 1 }, options: shape({}, { every: DURATION, tz: (value) => tzName(string(value)), length: DURATION }) }, undefined, (made: { name: keyof typeof BUILTINS; args: Written[]; options: object }) => {
       // Each entry of `args` after the receiver is what the builder's table says it writes there: a literal, of the type
       // the table fixes where it fixes one, or a lambda of one variable. What depends on the receiver or the value (the
-      // element's type, a start of 1 or more) is a plan-compile check (spec §5.1).
+      // element's type, a start of 1 or more) is a plan-compile check (spec §5.1). The text a `search` looks for is also a
+      // `String` parameter, or the `str.lower` of one or of a literal, since `distinctValues` and `valueCounts` write it so.
       const { args, options } = BUILTINS[made.name];
       const given = made.args.slice(1);
-      const fits = (arg: (typeof given)[number], token: string): boolean =>
-        token === "fn" ? arg.kind === "lambda" && arg.params?.length === 1 : arg.kind === "lit" && (token === "lit" || arg.type === token);
+      const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && arg.type === "String";
+      const sought = made.name === "str.startsWith" || made.name === "str.contains";
+      const fits = (arg: Written, token: string): boolean =>
+        token === "fn"
+          ? arg.kind === "lambda" && arg.params?.length === 1
+          : (arg.kind === "lit" && (token === "lit" || arg.type === token)) ||
+            (sought && (text(arg) || (arg.kind === "builtin" && arg.name === "str.lower" && arg.args?.length === 1 && text(arg.args[0]!))));
       if (
         made.args.length === 0 ||
         given.length < args.filter((token) => !token.endsWith("?")).length ||

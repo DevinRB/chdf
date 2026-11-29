@@ -87,6 +87,10 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
     return frame;
   },
   // More roles over the snapshot's: the sum of a column declared additive is an additive measure of the result.
+  "Catalog.info": () => {
+    model.info();
+    return model.db.probe.listed.limit(1);
+  },
   "Catalog.annotate": () => model.annotate([{ database: "probe", table: "listed", roles: { measures: [["n", { kind: "additive", unit: "items" }]] } }]).db.probe.listed.groupBy("e").agg((r) => ({ total: r.n.sum() })),
   count: measure(() => count()),
   lit: criterion((r) => r.x.lt(lit(1.5, t.Float64))),
@@ -137,6 +141,12 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.roles": () => {
     const frame = probe.withRoles({ entityKeys: ["s"], eventTime: "ts", measures: [["n", { kind: "additive" }]] }).groupBy(["s", "ts"]).agg((r) => ({ total: r.n.sum() }));
     frame.roles();
+    return frame;
+  },
+  // What each column of a chain is and where it came from: a key passed through a grouping keeps its catalog column (§4.4).
+  "Frame.info": () => {
+    const frame = model.db.probe.listed.groupBy("e").agg(() => ({ rows: count() }));
+    frame.info();
     return frame;
   },
   "Frame.sql": () => {

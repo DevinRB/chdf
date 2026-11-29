@@ -4,18 +4,18 @@
 // identities and a stale snapshot (L14, S25).
 //
 // The value lists the build can already write as plans are computed. What
-// `values()`, `info()` and `connect()` would answer is stated: none of them is
-// built, and an answer of theirs is not a table, so each is flattened to rows
-// as its case says. `catalog()` is built: what it answers of a stale snapshot is
-// an error and not a table, so the build answers that case alone and the
-// test holds it to the stated rows. README.md lists what the `Fixture` type has
+// `values()` and `connect()` would answer is stated: neither is built, and an
+// answer of theirs is not a table, so each is flattened to rows as its case
+// says. `catalog()` and `info()` are built: what they answer of a stale snapshot
+// and of the domains is an error and a description, not a table, so the build
+// answers those cases alone and the test holds them to the stated rows. README.md lists what the `Fixture` type has
 // no place for.
 //
 // `discovery.snapshot.json` is the catalog snapshot of this database, pulled
 // from the engine the declaration below creates (`node tools/pull.ts`).
 // test/catalog.test.ts holds it to a fresh pull.
 
-import type { CatalogSnapshot, FixtureRow } from "../spec/contracts.ts";
+import type { CatalogSnapshot, FixtureRow, FrameInfo } from "../spec/contracts.ts";
 import { versionOf } from "../src/catalog.ts";
 import { catalog, connect, t, tableRef, type SchemaSpec } from "../src/index.ts";
 import { domainOf, dtypeOf } from "../src/pull.ts";
@@ -83,6 +83,12 @@ export function snapshotAsOf(stale: typeof staleSnapshot): CatalogSnapshot {
     table.table !== stale.table ? table : { ...table, columns: table.columns.map((c) => (c.name !== stale.column ? c : { ...c, typeText: stale.typeText, dtype: dtypeOf(stale.typeText), domain: domainOf(c.name, dtypeOf(stale.typeText)) })) },
   );
   return { ...snapshot, pulledAt: stale.pulledAt, tables, catalogVersion: versionOf(tables) };
+}
+
+/** What `info()` says of the columns, flattened: one row per value of each column's domain list, with its standing and its sources. */
+function domains(build: () => unknown): readonly FixtureRow[] {
+  const { fields } = build() as FrameInfo;
+  return rows(["column", "standing", "source", "value"], fields.flatMap(({ name, domain: { list } }) => (list?.values ?? []).map((one) => [name, list!.standing, list!.sources.join(", "), one.value])));
 }
 
 /** A refusal, flattened: its code, and the day its message names. No rows when nothing was refused. */
@@ -287,8 +293,9 @@ export const discovery: DatabaseFixture = {
       params: {
         rules: ["L14", "S25"],
         asks: "What is known of the values each column can hold, before any row is read.",
-        build: () => orders.info(),
-        waits: { member: "info()" },
+        build: () => catalog(snapshot).db.discovery!.orders!.info(),
+        waits: null,
+        flatten: domains,
         why: "`status` is closed by its type and lists `cancelled`, which no row holds. `tier` is declared by the recognised CHECK and lists `bronze`. No other column has a list: `note_short` is not a recognised shape, and the ASSUME on `qty` declares nothing that is relied on. Flattened: one row per value of each column's `domain.list`.",
         chose: ["That an ASSUME gives no declared range. Spec §4.2 says chdf shows an ASSUME and never relies on it, and does not say whether it shows it as a domain."],
       },

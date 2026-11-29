@@ -175,13 +175,10 @@ test("table() finds a table by name, and a name the catalog lacks is E-NAME with
   }
 });
 
-test("what a catalog does not have yet refuses by name: info", () => {
+test("a catalog's members are the contracts', and it has no guide", () => {
   const model = load(shop()) as unknown as Record<string, () => unknown>;
-  for (const member of ["info"]) {
-    const refused = refusal(() => model[member]!());
-    assert.equal(refused?.code, "E-CAPABILITY", member);
-    assert.ok(refused!.message.includes(`catalog.${member}()`), refused!.message);
-  }
+  // info() is built (decision 0054): test/info.test.ts holds what it says.
+  assert.equal((model["info"]!() as { tables: readonly unknown[] }).tables.length, 1);
   // A catalog has no guide: the guide is the export of `chdf/guide`, which the core does not carry (decisions 0022, 0048).
   assert.deepEqual(Object.keys(model).sort(), ["annotate", "catalogVersion", "db", "frame", "info", "table"]);
 });

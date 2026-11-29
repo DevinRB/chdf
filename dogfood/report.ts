@@ -12,11 +12,13 @@
 
 import { appendFileSync } from "node:fs";
 import { ChdfError } from "../src/index.ts";
+import { said } from "../src/info.ts";
 import { readLaws, runTests, suite } from "../tools/laws.ts";
 import { coverage, type Coverage } from "./coverage.ts";
 import { Engine, type Row } from "./engine.ts";
 import { fetchRows, lawRows, memberRows, type Rows } from "./export.ts";
 import { fixture, NOW } from "./fixture.ts";
+import { db } from "./model.ts";
 import { questions, type Question } from "./queries.ts";
 import { DATABASE, ddl, type TableName } from "./tables.ts";
 
@@ -81,6 +83,22 @@ export function table(rows: readonly Row[], empty = "_Nothing._"): string {
 
 const RUNG = { 1: "written", 2: "compiles", 3: "answers" } as const;
 
+/**
+ * What chdf knows of the tables the questions read before a row is read: `info()` of each (spec §4.4), from the catalog snapshot
+ * the questions are typed by, with no request. Its type, its roles, its domain and its comment, each column as the catalog has it.
+ */
+export function described(names: readonly ("issues" | "pulls" | "runs")[] = ["issues", "pulls", "runs"]): string {
+  return names
+    .map((name) => {
+      const { fields } = db.chdf[name].info();
+      return `### ${name}
+
+${table(fields.map((field) => ({ column: field.name, type: field.typeText ?? "", roles: field.roles.join(", "), domain: said(field.domain), comment: field.comment ?? "" })))}
+`;
+    })
+    .join("\n");
+}
+
 /** One golden file per question: what was asked, what was sent, and what came back on the fixture. */
 export function golden(answer: Answer): string {
   const lines = [`-- ${answer.id}: ${answer.asks}`, `-- rung ${answer.rung}, ${RUNG[answer.rung]}${answer.rung === 1 ? `. Waits for: ${answer.waits}` : ""}`];
@@ -126,6 +144,11 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     section("review", "Pull requests"),
     section("friction", "Friction found by dogfooding"),
     section("laws", "Rows of LAWS.md checked at their recorded evidence, by the milestone that cannot close without them"),
+    "## The data",
+    "",
+    "What chdf knows of the tables the questions read, before it reads a row: `info()` of three of them.",
+    "",
+    described(),
     "## The tool",
     "",
     `**${built.built} of ${built.total}** specified members are built (${percent}%), measured by probing the library against the contracts.`,

@@ -1143,6 +1143,17 @@ function makeParam(required: boolean) {
   };
 }
 
+/**
+ * `str.startsWith` or `str.contains` with an expression for its needle, as `search` writes it (spec §4.4, §5.1): a literal, a
+ * parameter of `String`, or the lower case of either. A builder writes a literal there, from a JavaScript value.
+ */
+export function stringTest(name: "str.startsWith" | "str.contains", hay: Ex, needle: Ex): Ex {
+  if (hay.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
+  if (hay.rt.kind !== "string") fail("E-TYPE", `${name} needs a string, not ${hay.rt.text || hay.rt.kind}.`);
+  if (needle.rt.kind !== "string") fail("E-TYPE", `The text ${name} looks for is a string, not ${needle.rt.text || needle.rt.kind}.`);
+  return new Ex(freeze({ kind: "builtin", name, args: freeze([hay.node, needle.node]), options: freeze({}) }), "row", nullable(BOOL, hay.rt.nullable), false);
+}
+
 /** A placeholder bound later with `frame.bind` (S25, S26). */
 export const param = Object.assign(takes("param", 2, makeParam(true)), { optional: takes("param.optional", 2, makeParam(false)) });
 

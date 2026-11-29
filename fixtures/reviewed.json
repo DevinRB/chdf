@@ -1,7 +1,7 @@
 {
   "by": "@DevinRB",
-  "on": "2026-11-28",
-  "decision": "0044",
+  "on": "2026-11-29",
+  "decision": "0054",
   "tables": {
     "trades and quotes / database": "59fcf67268a07393",
     "trades and quotes / trades": "c638052decd2912a",
@@ -48,7 +48,7 @@
     "discovery / values(): a complete list": "572cf63548ab083b",
     "discovery / values(): a list cut by its limit": "e2d335e8811ca05c",
     "discovery / values(): no counts": "7347cd114bbdef2b",
-    "discovery / info(): the domains": "71b1bbdb61b0a4d5",
+    "discovery / info(): the domains": "a936915979e48d4d",
     "discovery / the constraints, as the catalog shows them": "0f1bfb8a71461a59",
     "discovery / a stale snapshot": "744270d050c46606"
   }

@@ -48,6 +48,9 @@ export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; r
 export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
 type NamedX = readonly [name: string, value: X];
 
+/** A value list's search (spec §4.4): the text, or a parameter written without a type, and how it matches. */
+interface Search { readonly search?: string | { readonly p: string; readonly optional: boolean }; readonly match?: "contains"; readonly ignoreCase?: false }
+
 /** One verb. A plan is replayed from its steps. */
 export type Step =
   | { readonly verb: "filter"; readonly predicates: readonly X[] }
@@ -61,8 +64,8 @@ export type Step =
   | { readonly verb: "distinct" }
   /** `groupBy(keys).agg(...)`, or `agg(...)` when `keys` is null. */
   | { readonly verb: "agg"; readonly keys: readonly string[] | null; readonly dropNull: boolean; readonly measures: readonly NamedX[] }
-  | { readonly verb: "valueCounts"; readonly column: string; readonly order: "count" | "value"; readonly dropNull: boolean }
-  | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
+  | ({ readonly verb: "valueCounts"; readonly column: string; readonly order: "count" | "value"; readonly dropNull: boolean } & Search)
+  | ({ readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean } & Search)
   /** `pipe((f) => f.untyped().typed())`: three verbs that change nothing. */
   | { readonly verb: "pipe" }
   /** A law about the frame: proved, where the algebra or the types prove it, or else assumed (spec §8.3). It writes no SQL. */
@@ -189,6 +192,9 @@ function build(x: X, row: Row, left?: Row): any {
     }
     case "call": {
       const on = build(x.on, row, left) as Ex & Record<string, (...args: unknown[]) => unknown>;
+      // A built-in is a method of a namespace: `str.lower` is `on.str.lower`.
+      const [space, method] = x.method.includes(".") ? (x.method.split(".") as [string, string]) : [undefined, x.method];
+      const target = (space ? (on as unknown as Record<string, Record<string, (...args: unknown[]) => unknown>>)[space] : on)!;
       const args = x.args.map((arg) => {
         if ("x" in arg) return build(arg, row, left);
         if ("v" in arg) return arg.v;
@@ -196,7 +202,7 @@ function build(x: X, row: Row, left?: Row): any {
         reached.add(arg.optional ? "param.optional" : "param");
         return (arg.optional ? param.optional : param)(arg.p);
       });
-      const made = on[x.method]!(...args);
+      const made = target[method]!(...args);
       if (before0045 && refusedBefore(x.method, on, args[0])) throw new ChdfError("E-CAPABILITY", `${x.method} with a decimal was specified and not built before decision 0045`);
       reached.add(`${on.grain}:${on.rt.kind}:${x.method}`);
       return made;
@@ -263,8 +269,8 @@ export function applyStep(frame: Fr, step: Step): Fr {
       const measures = (r: Row): Row => record(r, step.measures);
       return step.keys ? frame.groupBy(step.keys, { dropNull: step.dropNull }).agg(measures) : frame.agg(measures);
     }
-    case "valueCounts": return frame.valueCounts(step.column, { order: step.order, dropNull: step.dropNull });
-    case "distinctValues": return frame.distinctValues(step.column, { dropNull: step.dropNull });
+    case "valueCounts": return frame.valueCounts(step.column, { order: step.order, dropNull: step.dropNull, ...searchOf(step) });
+    case "distinctValues": return frame.distinctValues(step.column, { dropNull: step.dropNull, ...searchOf(step) });
     case "pipe":
       reached.add("Frame.untyped").add("Frame.typed");
       return frame.pipe((f) => f.untyped().typed());
@@ -300,6 +306,14 @@ export const applySteps = (frame: Fr, steps: readonly Step[]): Fr => steps.reduc
 export function tableOf(c: Pick<Case, "table" | "columns">): Fr {
   TABLES.set(c.table, c.columns);
   return tableRef(DATABASE, c.table, Object.fromEntries(c.columns.map(([name, type]) => [name, spec(type)])));
+}
+
+/** The search options of a value list's step, as the builders take them. */
+function searchOf(step: Search): { search?: string | ReturnType<typeof param>; match?: "contains"; ignoreCase?: false } {
+  if (step.search === undefined) return {};
+  const search = typeof step.search === "string" ? step.search : (step.search.optional ? param.optional : param)(step.search.p);
+  if (typeof step.search !== "string") reached.add(step.search.optional ? "param.optional" : "param");
+  return { search, ...(step.match ? { match: step.match } : {}), ...(step.ignoreCase === false ? { ignoreCase: false } : {}) };
 }
 
 /** The case as a frame. Throws where it is not one: a step that names a column an earlier step no longer makes. */
@@ -399,6 +413,8 @@ class Drawing {
   readonly reductions: () => number;
   /** And one for what decision 0045 lowered and no stream drew before: floordiv, mod, and a decimal's wavg. */
   readonly numerics: () => number;
+  /** And one for the text built-ins and a value list's search (A14), which no stream drew before. None, unless given. */
+  readonly texts: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -407,11 +423,12 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1) {
     this.next = next;
     this.side = side;
     this.reductions = reductions;
     this.numerics = numerics;
+    this.texts = texts;
     this.frame = frame;
     this.options = options;
   }
@@ -533,6 +550,9 @@ class Drawing {
 
   /** A boolean: a comparison, a NULL test, a membership, a Bool column, or and/or/not over those. */
   predicate(depth: number): X {
+    // One criterion in ten, where there is text, is a test of it: from the stream of its own, so the other draws are as they were.
+    const text = this.frame.cols.filter((c) => c.rt.kind === "string");
+    if (text.length && this.texts() < 0.1) return this.textTest(text);
     if (depth > 0 && this.chance(0.3)) {
       const how = this.pick(["and", "or", "not"]);
       const first = this.predicate(depth - 1);
@@ -557,6 +577,36 @@ class Drawing {
     }
     if (op === "between" || op === "inRange") return call(op, on, this.operand(rt, true), this.operand(rt, true));
     return call(op, on, this.operand(rt, op !== "eq" && op !== "ne"));
+  }
+
+  /**
+   * `str.startsWith` or `str.contains` of a string column, or of its lower case, with a value of the pool or a piece of one: what a
+   * value list's search writes, and the built-ins themselves (S19). From the texts stream alone.
+   */
+  textTest(text: readonly { readonly name: string }[]): X {
+    const draw = this.texts;
+    const pick = <T>(from: readonly T[]): T => from[Math.floor(draw() * from.length)]!;
+    const column: X = { x: "col", name: pick(text).name };
+    const hay: X = draw() < 0.5 ? { x: "call", method: "str.lower", on: column, args: [] } : column;
+    const whole = [...String(pick(this.options.strings ?? STRINGS))];
+    const start = Math.floor(draw() * (whole.length + 1));
+    const needle = whole.slice(start, start + Math.floor(draw() * 3)).join("");
+    return { x: "call", method: draw() < 0.5 ? "str.startsWith" : "str.contains", on: hay, args: [{ v: needle }] };
+  }
+
+  /** A value list's search (spec §4.4), for a column of text or an Enum: a piece of a value or a label, or a parameter for it. */
+  search(column: string): Pick<Extract<Step, { verb: "distinctValues" }>, "search" | "match" | "ignoreCase"> {
+    const draw = this.texts;
+    const rt = this.frame.cols.find((c) => c.name === column)!.rt;
+    if ((rt.kind !== "string" && rt.kind !== "enum") || draw() >= 0.8) return {};
+    const from = rt.kind === "enum" ? rt.labels ?? [] : this.options.strings ?? STRINGS;
+    const whole = [...String(from[Math.floor(draw() * from.length)] ?? "")];
+    const start = Math.floor(draw() * 2);
+    const piece = whole.slice(start, start + 1 + Math.floor(draw() * 3)).join("");
+    const cased = draw() < 0.5 ? piece.toUpperCase() : piece;
+    const optional = draw() < 0.5;
+    const search = this.options.params !== false && draw() < 0.3 ? { p: this.#param(cased, optional), optional } : cased;
+    return { search, ...(draw() < 0.5 ? { match: "contains" as const } : {}), ...(draw() < 0.3 ? { ignoreCase: false } : {}) };
   }
 
   /**
@@ -680,8 +730,13 @@ class Drawing {
     else if (roll < 0.92) {
       const keys = this.chance(0.4) ? null : [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 2) }, () => this.pick(names)))];
       steps = [{ verb: "agg", keys, dropNull: keys !== null && this.chance(0.3), measures: this.named(() => this.measure(1), false) }];
-    } else if (roll < 0.95) steps = [{ verb: "valueCounts", column: this.pick(names), order: this.pick(["count", "value"] as const), dropNull: this.chance(0.3) }];
-    else if (roll < 0.98) steps = [{ verb: "distinctValues", column: this.pick(names), dropNull: this.chance(0.3) }];
+    } else if (roll < 0.95) {
+      const column = this.pick(names);
+      steps = [{ verb: "valueCounts", column, order: this.pick(["count", "value"] as const), dropNull: this.chance(0.3), ...this.search(column) }];
+    } else if (roll < 0.98) {
+      const column = this.pick(names);
+      steps = [{ verb: "distinctValues", column, dropNull: this.chance(0.3), ...this.search(column) }];
+    }
     else if (roll < 0.99) {
       // Of every column, or one, or two. Where nothing proves it and it is not assumed it is E-LAW, and drawn again.
       const columns = this.chance(0.3) ? names : [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 2) }, () => this.pick(names)))];
@@ -699,7 +754,7 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
   return drawn(options, () => stepsOf(seed, start, length, options));
 }
 function stepsOf(seed: number, start: Fr, length: number, options: Options): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35));
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];
@@ -1165,9 +1220,15 @@ function smallerStep(step: Step): Step[] {
       if (step.offset > 0) out.push({ ...step, offset: 0 }, { ...step, offset: step.offset - 1 });
       if (step.n > 0) out.push({ ...step, n: step.n - 1 });
       break;
-    case "valueCounts": case "distinctValues":
+    case "valueCounts": case "distinctValues": {
       if (step.dropNull) out.push({ ...step, dropNull: false });
+      // No search, or a plainer one.
+      const { search: _search, match: _match, ignoreCase: _ignoreCase, ...plain } = step;
+      if (step.search !== undefined) out.push(plain as Step);
+      if (step.match) out.push({ ...step, match: undefined } as Step);
+      if (step.ignoreCase === false) out.push({ ...step, ignoreCase: undefined } as Step);
       break;
+    }
     case "bind":
       // A parameter bound where the plan is compiled is the plainer case: no flag stands before its criterion.
       step.late?.forEach((_, i) => out.push({ verb: "bind", values: step.values, ...(step.late!.length > 1 ? { late: without(step.late!, i) } : {}) }));
