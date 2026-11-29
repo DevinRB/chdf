@@ -1502,6 +1502,13 @@ test("S19, S25, S26 [fixture]: a search matches text by character, in either cas
     assert.deepEqual(run(words.distinctValues("fx", { search: "ab", ignoreCase: false }).agg(() => ({ n: count() }))), [{ n: "2" }]);
     assert.deepEqual(run(words.distinctValues("fx", { search: "ab", match: "contains", ignoreCase: false }).agg(() => ({ n: count() }))), [{ n: "3" }]);
     assert.deepEqual(run(words.distinctValues("fx", { search: "ωω", match: "contains" }).agg(() => ({ n: count() }))), [{ n: "1" }]);
+    // The padding is zero bytes, and it is text too, which toString would drop (#212). "ab" padded to six bytes begins "ab\0" and
+    // "abc" does not; "q" has five zero bytes after it; three zero bytes are in every value but "ΩΩ", whose four bytes leave two; one
+    // is in all five.
+    assert.deepEqual(run(words.distinctValues("fx", { search: "AB\u0000" }).agg(() => ({ n: count() }))), [{ n: "1" }]);
+    assert.deepEqual(run(words.distinctValues("fx", { search: "Q\u0000\u0000\u0000\u0000\u0000" }).agg(() => ({ n: count() }))), [{ n: "1" }]);
+    assert.deepEqual(run(words.distinctValues("fx", { search: "\u0000\u0000\u0000", match: "contains" }).agg(() => ({ n: count() }))), [{ n: "4" }]);
+    assert.deepEqual(run(words.distinctValues("fx", { search: "\u0000", match: "contains" }).agg(() => ({ n: count() }))), [{ n: "5" }]);
     // An Enum is searched by its labels, and listed in its order.
     assert.deepEqual(values(run(words.distinctValues("e", { search: "é" }))), ["Élan", "ÉTÉ"]);
     assert.deepEqual(run(words.valueCounts("e", { search: "ET", match: "contains" })), [{ value: "beta", count: "3" }]);
