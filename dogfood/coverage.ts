@@ -137,8 +137,10 @@ const WAITS: Waits = [
   [43, "W3", ["Table.toArrow", "Frame.toArrow"]],
   [44, "W4", ["Frame.collect", "Frame.head", "Frame.show", "Frame.scalar", "Frame.stream", "Frame.schema", "Frame.estimate", "Frame.explain"]],
   // A date's `dt.floor` waits for the rule that says at which instant a date begins, as `resample` and `last` on a date do
-  // (spec §5.2). The constructors packs build on arrive with the first pack that needs them.
-  [46, "M2", ["DateAccessors.dt.floor", "Frame.checkCausal", "Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
+  // (spec §5.2). The constructors packs build on arrive with the first pack that needs them, the ts pack.
+  [230, "T2", ["DateAccessors.dt.floor"]],
+  [236, "R2", ["Frame.checkCausal"]],
+  [237, "P2", ["Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
   [47, "M3", ["Frame.values", "Frame.describe", "Connection.observe"]],
   [49, "M5", ["toLocal", "LocalFrame.*"]],
 ];

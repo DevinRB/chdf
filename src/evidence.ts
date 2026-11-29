@@ -215,7 +215,7 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
 function hold(requirement: LawRequirement, unique: readonly Unique[], cols: readonly Col[], verb: number): { result: Stated; refused?: ChdfError; set?: Unique; entry?: LedgerEntry } {
   const { law, atLeast } = requirement;
   const text = lawText(law);
-  if (law.kind === "causal") return { result: { law, verdict: "assumed", verb }, refused: new ChdfError("E-CAPABILITY", "Compiling law.causal() is specified but not implemented yet.", { suggestion: "It is proved by checkCausal, which comes with the time verbs (M2, https://github.com/DevinRB/chdf/issues/46)." }) };
+  if (law.kind === "causal") return { result: { law, verdict: "assumed", verb }, refused: new ChdfError("E-CAPABILITY", "Compiling law.causal() is specified but not implemented yet.", { suggestion: "It is proved by checkCausal, which comes with the time verbs (R2, https://github.com/DevinRB/chdf/issues/236)." }) };
   let proved: boolean;
   let why: string;
   if (law.kind === "unique") {
