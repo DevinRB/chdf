@@ -1,0 +1,217 @@
+# The corpus of the expr grammar (spec §5.4, decision 0059): texts the grammar reads (+) and texts it does not (-).
+# test/expr.test.ts runs spec/expr.ebnf and src/formula.ts on each, and they must agree with the mark and with each other.
+# A line is a mark, a space and the formula to its end. ${} is an interpolation; \t, \n and \\ are a tab, a line feed and a
+# backslash. A text the parser refuses for what it calls (E-NAME) or for null (E-CAPABILITY) is one the grammar does not read.
+
+# ---- names, literals, interpolations
++ price
++ _x
++ x1
++ né
++ Ωmega
++ "it's"
++ "a ""quoted"" name"
++ "with space"
++ "and"
++ ""
++ andy
++ notable
++ order
++ keys
++ plus
++ str
++ 1
++ 0
++ 42
++ 1.5
++ 0.25
++ 1e3
++ 1E+3
++ 2.5e-10
++ 9007199254740993
++ 'text'
++ ''
++ 'it''s'
++ 'a "b" c'
++ true
++ false
++ ${}
++ (${})
+-
+-
+- .5
+- 5.
+- 1.e3
+- 1e
+- 1e+
+- 1.5.3
+- 'open
+- "open
+- 'two''
+- 'a ${} b'
+- "a ${} b"
+- 2x
+- x y
+- and
+- or
+- not
+- null
+- x.y
+- str.lower
+- `x`
+- 1 2
+- ${}${}
+- 'a''
+
+# ---- operators and precedence
++ a + b
++ a - b
++ a * b
++ a / b
++ a % b
++ a ^ b
++ a+b*c
++ a * b + c
++ (a + b) * c
++ -a
++ - a
++ --a
++ a - -b
++ a--b
++ -a ^ 2
++ a ^ -2
++ a ^ b ^ c
++ 2 ^ -3 ^ 2
++ -(a + b)
++ ((a))
++ a=b
++ a = b
++ a != b
++ a < b
++ a <= b
++ a > b
++ a >= b
++ a + 1 >= b * 2
++ -1
++ x + -1
++ ${} * qty
++ price > ${}
++ ${} < ${}
+- a +
+- + a
+- a * * b
+- * a
+- a ^
+- a == b
+- a <> b
+- a < b < c
+- a = b = c
+- a !b
+- !a
+- a && b
+- a || b
+- (a
+- a)
+- ()
+- a b
+- 1 + + 2
+- a - -
+
+# ---- or, and, not
++ a or b
++ a and b
++ not a
++ not not a
++ a and b or c
++ a or b and c
++ not a and b
++ not a = b
++ (not a)
++ (a) or (b)
++ a\tor\nb
++ not\ta
++ a  and  b
++ x > 1 and y < 2 or not z
++ ${} and ${}
+- a or
+- or a
+- a and
+- a and(b)
+- (a)and b
+- a or(b)
+- not(a)
+- nota and
+- a andb
+- a anD b
+- 1or 2
+- x not y
+- a and and b
+- not
+- a = not b
+- - not a
+- ${}or ${}
+- ${} or${}
+- a AND b
+
+# ---- calls
++ str.lower(name)
++ str.lower (name)
++ str.lower( name )
++ str.slice(s, 1, 2)
++ str.contains(s, 'x')
++ str.startsWith(s, ${})
++ str.endsWith(s, 'a')
++ str.like(s, 'a%')
++ str.len(s)
++ str.upper(s)
++ bytes.len(s)
++ bytes.slice(s, 1)
++ dt.floor(ts, '1h')
++ dt.floor(ts, '1d', 'UTC')
++ dt.year(ts)
++ dt.year(ts, 'Europe/Paris')
++ dt.month(ts)
++ dt.day(ts)
++ dt.hour(ts)
++ dt.minute(ts)
++ dt.second(ts)
++ arr.len(xs)
++ arr.at(xs, -1)
++ arr.contains(xs, 2)
++ arr.map(xs)
++ arr.filter(xs)
++ keys(m)
++ keys (m)
++ plus(ts, '5m')
++ minus(ts, '1d')
++ fn.sigmoid(x)
++ fn.round(x, 2)
++ fn.now()
++ fn.and(x)
++ fn.ñ(x)
++ fn.f(fn.g(x), str.lower(s))
++ str.len(str.lower(s)) + 1
++ str.lower(${})
++ fn.f(${}, ${})
++ fn.f(a or b, not c)
++ str.lower()
+- sum(x)
+- abs(x)
+- lower(name)
+- isNull(x)
+- x(1)
+- str.lower
+- str . lower(s)
+- str.lower.x(s)
+- fn.x.y(s)
+- fn(x)
+- fn.(x)
+- fn.1(x)
+- aggFn.sum(x)
+- str.lower(s
+- str.lower(s,)
+- str.lower(,s)
+- str.lower(s t)
+- "str.lower"(s)
+- not(x)
+- (x)(y)

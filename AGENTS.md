@@ -14,7 +14,7 @@ This file is the whole process. It is short on purpose: if something here is unc
 ## Rules
 
 - **Authority.** `LAWS.md`, then `spec/contracts.ts`, then the prose of `spec/spec.md`, then the code. When they disagree, the higher one is right and the lower one has a defect.
-- **The spec is locked.** Changing `spec/spec.md`, `spec/contracts.ts` or `LAWS.md` needs a file in `decisions/` in the same pull request. The gate enforces it. If the spec is wrong, say so in a decision record; do not code around it.
+- **The spec is locked.** Changing `spec/spec.md`, `spec/contracts.ts`, the formula grammar `spec/expr.ebnf` or `LAWS.md` needs a file in `decisions/` in the same pull request. The gate enforces it. If the spec is wrong, say so in a decision record; do not code around it.
 - **When a check fails, the code changes.** Never weaken a test, a rejection or a golden file to get to green. Weakening or removing a law, and the expected values under `fixtures/`, wait for the owner (@DevinRB).
 - **A milestone is closed by a decision record** that moves the line `Last milestone closed` in `LAWS.md`, and in no other way. The `laws` gate is red until every law due by that milestone has its check.
 - **The public types are the contracts.** `src/index.ts` exports values typed by `spec/contracts.ts`. Do not add public surface the contracts lack.
@@ -38,7 +38,7 @@ Open a `kind:decision` issue, labelled `owner` if it needs the owner, and stop w
 
 | Path | Holds |
 | :-- | :-- |
-| `spec/` | The specification, the contracts (the public types), their type tests, and the pinned reasons for each rejection. `spec/data/` holds the normative tables as data: the `xref` gate fails when one disagrees with the spec table or the contracts it mirrors |
+| `spec/` | The specification, the contracts (the public types), their type tests, the formula grammar with its corpus, and the pinned reasons for each rejection. `spec/data/` holds the normative tables as data: the `xref` gate fails when one disagrees with the spec table or the contracts it mirrors |
 | `LAWS.md` | What must always be true, with the check for each |
 | `BUDGETS.md` | What chdf may cost, as measured. The gates read their numbers from it. A ceiling there moves only by a decision record |
 | `decisions/` | Why things are the way they are |
