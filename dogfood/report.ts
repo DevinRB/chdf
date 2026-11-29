@@ -115,6 +115,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     section("doing", "In flight", "_Nothing is in flight._"),
     section("open-pulls", "Open pull requests", "_No pull request is open._"),
     section("closing", "What the open pull requests close", "_No open pull request says which issue it closes._"),
+    section("in-review", "Issues in a milestone with an open pull request", "_No issue in a milestone has an open pull request that closes it._"),
     section("owner", "Waiting on the owner", "_Nothing needs the owner._"),
     section("triage", "Open and not in the plan", "_Everything open has a milestone._"),
     section("kinds", "Open work by kind"),

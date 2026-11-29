@@ -21,6 +21,7 @@ import { ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
+import type { Origin, Path } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
 import { ANY, BOOL, FLOAT, UINT64, keyCast, nullable, t, type RType } from "./types.ts";
@@ -427,28 +428,52 @@ class Printer {
   /** For an `and`, `or` or `not` rebuilt without what is omitted, where each operand it holds sits in the plan. */
   readonly #moved = new WeakMap<Node, Readonly<Record<string, At>>>();
 
-  constructor(bound: Bound) {
+  /** The plan as written, and where each node pass 2 made stands in it: the source map speaks of that plan (spec §10). */
+  readonly #written: PlanNode;
+  readonly #origin: ReadonlyMap<object, Origin>;
+
+  constructor(bound: Bound, written: PlanNode = bound.root, origin: ReadonlyMap<object, Origin> = new Map()) {
     this.bound = bound;
+    this.#written = written;
+    this.#origin = origin;
   }
 
   /** The SQL of a plan. */
   build(root: PlanNode): Frag {
-    return this.#print(this.#stage(root, { up: null, key: "root" }));
+    const top = this.#origin.get(root);
+    return this.#print(this.#stage(root, top ? this.#atOf(top.path) : { place: { up: null, key: "root" }, verb: lengthOf(this.#written) - 1 }));
+  }
+
+  /** Where a path of the plan as written leads, as a place, with the position on its chain of the plan node it belongs to. */
+  #atOf(path: Path): At {
+    let place: Place = { up: null, key: path[0]! };
+    for (const key of path.slice(1)) place = { up: place, key };
+    return { place, verb: verbAt(this.#written, path) };
   }
 
   /**
-   * The stage of a chain, at `top`: the stages from its scan up, in a loop, so a long chain costs no stack. A join is on the chain
-   * of its left side, and numbered with it (spec §10); its right side is a chain of its own, from its own scan.
+   * Where `child`, below `parent` (at `at`) by `key`, stands in the plan as written. A node pass 2 made says so itself, and so
+   * does one for each child it holds that it did not make; any other node is below its parent as written, one position down
+   * its chain, or at the top of a chain of its own on a join's right side.
    */
-  #stage(root: PlanNode, top: Place): Stage {
+  #down(parent: object, at: At, key: string | number, child: object, field?: string): At {
+    const made = this.#origin.get(child);
+    if (made) return this.#atOf(made.path);
+    const moved = this.#origin.get(parent)?.below.get(field === undefined ? String(key) : `${field}/${key}`);
+    if (moved) return this.#atOf(moved);
+    if (field !== undefined) return below(at, field, key);
+    return { place: { up: at.place, key }, verb: key === "right" ? lengthOf(child as PlanNode) - 1 : at.verb - 1 };
+  }
+
+  /**
+   * The stage of a chain whose top is at `top`: the stages from its scan up, in a loop, so a long chain costs no stack. A join is
+   * on the chain of its left side, and numbered with it (spec §10); its right side is a chain of its own, from its own scan.
+   */
+  #stage(root: PlanNode, top: At): Stage {
     const chain: PlanNode[] = [];
     for (let node: PlanNode | undefined = root; node; node = "source" in node ? node.source : node.kind === "join" ? node.left : undefined) chain.push(node);
-    let place = top;
-    const ats = chain.map((node, i) => {
-      const at = { place, verb: chain.length - 1 - i };
-      place = { up: place, key: node.kind === "join" ? "left" : "source" };
-      return at;
-    });
+    const ats: At[] = [top];
+    for (let i = 1; i < chain.length; i++) ats.push(this.#down(chain[i - 1]!, ats[i - 1]!, chain[i - 1]!.kind === "join" ? "left" : "source", chain[i]!));
     let stage: Stage | undefined;
     for (let i = chain.length - 1; i >= 0; i--) stage = this.#verb(chain[i]!, ats[i]!, stage);
     return stage!;
@@ -558,7 +583,7 @@ class Printer {
         // Before a grouping a predicate is in WHERE, after one in HAVING. A filter after a sort joins: filtered and then ordered is the same rows.
         // After a grouping with no key it opens a stage: 26.8 without the analyzer moves a HAVING that names no reduction in front of
         // the aggregation, where the one row of no rows is still made (experiment E16, decision 0039, point 10).
-        return this.#filter(stage, at, node.predicates, "predicates");
+        return this.#filter(stage, at, node.predicates, "predicates", node);
       }
       case "project": {
         // A projection changes neither which rows there are nor their order, so it joins after a sort or a limit.
@@ -633,8 +658,8 @@ class Printer {
   }
 
   /** `predicates`, the field `field` of the node at `at`, as a filter: in WHERE before a grouping and in HAVING after one. */
-  #filter(stage: Stage, at: At, predicates: readonly Node[], field: string): Stage {
-    const kept = predicates.map((predicate, i) => this.#kept(predicate, below(at, field, i))).filter((p): p is readonly [Node, At] => p !== null);
+  #filter(stage: Stage, at: At, predicates: readonly Node[], field: string, node?: PlanNode): Stage {
+    const kept = predicates.map((predicate, i) => this.#kept(predicate, node ? this.#down(node, at, i, predicate, field) : below(at, field, i))).filter((p): p is readonly [Node, At] => p !== null);
     if (!kept.length) return stage;
     stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
     for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
@@ -676,7 +701,7 @@ class Printer {
    */
   #joined(node: Extract<PlanNode, { kind: "join" }>, at: At, left: Stage): Stage {
     const keys = new Set(node.on);
-    let right = this.#stage(node.right, { up: at.place, key: "right" });
+    let right = this.#stage(node.right, this.#down(node, at, "right", node.right));
     // A condition names the columns of the right side by side, which in a join of its own would mean that join's right side.
     if (node.how !== "inner" && node.where.length) right = this.#filter(right.sides ? this.#close(right, at) : right, at, node.where, "where");
     if (node.how === "semi" || node.how === "anti") right = this.#distinct(this.#move(right, at, new Set(right.cols.filter((c) => !keys.has(c.name)).map((c) => c.name)), new Map()), at);
@@ -1410,14 +1435,18 @@ function guard(criteria: readonly (readonly string[])[], is: 0 | 1, joined: " AN
 /** Pass 1 lets nothing through that has no lowering here, so this is a defect of the compiler and never of a plan (spec §10). */
 const defect = (what: string): never => fail("E-INTERNAL", `Pass 1 let ${what} through to the printer.`);
 
-/** Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. */
-export function print(bound: Bound, quantize?: FixedDuration): Compiled {
-  const printer = new Printer(bound);
+/**
+ * Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. Where pass 2 rewrote
+ * it, `written` is the plan as written, as pass 1 bound it: its hash and its ledger are the query's, and the source map speaks of it.
+ */
+export function print(bound: Bound, quantize?: FixedDuration, written?: { readonly bound: Bound; readonly origin: ReadonlyMap<object, Origin> }): Compiled {
+  const printer = new Printer(bound, written?.bound.root, written?.origin);
   const { sql, spans } = render(printer.build(bound.root));
+  const root = written?.bound.root ?? bound.root;
   let map: readonly SourceMapEntry[] | undefined;
   return Object.freeze({
     // The hash of the plan as `toIR()` finishes it: a cached frame's grid is in it (spec §11.3).
-    planHash: planHash(quantize ? { irVersion: IR_VERSION, root: bound.root, quantize } : { irVersion: IR_VERSION, root: bound.root }),
+    planHash: planHash(quantize ? { irVersion: IR_VERSION, root, quantize } : { irVersion: IR_VERSION, root }),
     irVersion: IR_VERSION,
     compilerVersion: COMPILER_VERSION,
     sql,
@@ -1433,6 +1462,30 @@ export function print(bound: Bound, quantize?: FixedDuration): Compiled {
     },
     relative: Object.freeze([]),
     checks: Object.freeze([]),
-    ledger: ledgerOf(bound.proof),
+    ledger: ledgerOf((written?.bound ?? bound).proof),
   });
+}
+
+/** The length of a chain: down its sources, and down the left side of a join, which is on it. A loop (L13). */
+function lengthOf(root: PlanNode): number {
+  let length = 0;
+  for (let node: PlanNode | undefined = root; node; node = "source" in node ? node.source : node.kind === "join" ? node.left : undefined) length++;
+  return length;
+}
+
+/** The position on its chain of the plan node a path of `root` belongs to, the scan being 0: a join's right side is a chain of its own. */
+function verbAt(root: PlanNode, path: Path): number {
+  let node = root as unknown as Record<string, unknown>;
+  let chain = root;
+  let steps = 0;
+  for (const key of path.slice(1)) {
+    const joining = node["kind"] === "join" || node["kind"] === "asofJoin";
+    if (key === "source" || (key === "left" && joining)) steps++;
+    else if (key === "right" && joining) {
+      chain = node["right"] as PlanNode;
+      steps = 0;
+    } else break;
+    node = node[key] as Record<string, unknown>;
+  }
+  return lengthOf(chain) - 1 - steps;
 }

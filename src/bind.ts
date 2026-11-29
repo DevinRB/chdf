@@ -13,11 +13,13 @@
 // bindings make of each (S26).
 
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
-import { fail, fixFor, nearest, notYet } from "./errors.ts";
+import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { Ex, Placeholder, count, noNaN, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
-import { meets } from "./evidence.ts";
+import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
-import type { Named, PlanNode, SortKey } from "./plan.ts";
+import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
+import { RULES, rewrite, testing } from "./rewrite.ts";
+import { report } from "./roles.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
 import { ANY, keyCast, nullable, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
@@ -451,12 +453,76 @@ export function bothZeros(items: readonly string[]): readonly string[] {
   return out;
 }
 
-/** The whole compiler: pass 1, then the SQL of what it bound. Every plan pass 1 binds has a lowering, so nothing refuses between the two. */
-export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration): Compiled {
+/**
+ * The whole compiler: pass 1, pass 2 unless `rewrites` is false, and the SQL of what they give (spec §10). Every plan pass 1 binds
+ * has a lowering, so nothing refuses after it but the kernel, which refuses a rewrite that changed what none may (`confirm`).
+ */
+export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration, options?: { readonly rewrites?: boolean }): Compiled {
   const bound = bind(root, sources, bindings);
   // A law that only a query can check is the plan's, and pass 1 takes it; the query that checks it is not written yet.
   const pending = bound.proof.laws.find((law) => law.pending);
   if (validates(root)) notYet("Compiling join({ validate: true })", "The query that counts the duplicates of a join's right side is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state the join's cardinality with expect.");
   if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
-  return print(bound, quantize);
+  if (options?.rewrites === false) return print(bound, quantize);
+  // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
+  // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
+  let rewritten: ReturnType<typeof rewrite>;
+  let again: Bound;
+  try {
+    rewritten = rewrite(root, testing.rules ?? RULES, {
+      names: (node) => new Binder(sources, undefined).frame(node).cols.map((col) => col.name),
+      failable: (node, predicate) => {
+        const binder = new Binder(sources, undefined);
+        const { c } = binder.frame(node);
+        return failable(predicate, (part) => binder.ex(part, c, false).rt);
+      },
+    });
+    again = rewritten.root === root ? bound : bind(rewritten.root, sources, bindings);
+  } catch (error) {
+    if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
+    return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.code}: ${error.message})`, { suggestion: fixFor("E-INTERNAL") });
+  }
+  if (again === bound) return print(bound, quantize);
+  confirm(bound, again);
+  return print(again, quantize, { bound, origin: rewritten.origin });
+}
+
+/**
+ * Whether an expression can make the query fail: decimal arithmetic, which is exact or fails (S13). `typeOf` gives the type of a
+ * part of it, as pass 1 binds it. A loop (L13).
+ */
+function failable(root: Node, typeOf: (part: Node) => RType): boolean {
+  const todo: unknown[] = [root];
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object") continue;
+    const node = value as Node & { kind: string; op?: string };
+    if (node.kind === "decimalDiv") return true;
+    // A sum, a difference or a product with a decimal on either side and no float is a decimal (S13).
+    if (node.kind === "bin" && /^(ADD|SUB|MUL)$/.test(node.op!) && typeOf(node).kind === "decimal") return true;
+    for (const part of Object.values(value)) todo.push(part);
+  }
+  return false;
+}
+
+/**
+ * The kernel check after pass 2 (spec §10): the schema, the roles, the parameters and the ledger of the plan pass 2 gave are those
+ * of the plan it was given. A position on the chain is not compared, since a rewrite moves verbs: what a role drop or a ledger
+ * entry says is. A difference is a defect of the compiler, `E-INTERNAL`, and never of the chain.
+ */
+export function confirm(before: Bound, after: Bound): void {
+  const same = (what: string, of: (bound: Bound) => unknown): void => {
+    const [was, is] = [canonicalText(of(before)), canonicalText(of(after))];
+    if (was !== is) fail("E-INTERNAL", `Pass 2 changed the ${what} of the plan: ${was} became ${is}.`, { suggestion: fixFor("E-INTERNAL") });
+  };
+  same("schema", (bound) => bound.cols.map((col) => [col.name, col.rt.text, col.rt.nullable === true, col.rt.kind]));
+  same("parameters", (bound) => [bound.params, bound.unbound, [...bound.omitted].sort(), [...bound.flagged].sort()]);
+  same("roles", (bound) => {
+    const { roles, inferred, dropped } = report(bound.facts);
+    return [roles, inferred, dropped.map(({ verb: _verb, ...drop }) => drop)];
+  });
+  same("ledger", (bound) => {
+    const { laws, entries } = ledgerOf(bound.proof);
+    return [laws, entries.map(({ verb: _verb, path: _path, ...entry }) => entry)];
+  });
 }

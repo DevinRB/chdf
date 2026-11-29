@@ -552,9 +552,11 @@ export class Fr {
 
   // ---- inspection, no network ------------------------------------------------
   /** Pure: the same plan, schema and bindings always give the same bytes (L10, L15). */
-  sql(): Compiled {
+  sql(options?: { readonly codec?: unknown; readonly now?: unknown; readonly rewrites?: boolean }): Compiled {
     // Pass 1 gives the plan to the verbs again, and refuses what they refuse: an order that is not total, a law that is not proved.
-    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache));
+    // `rewrites: false` skips pass 2 and nothing else, so that the two forms can be compared (L3).
+    if (options?.rewrites !== undefined && typeof options.rewrites !== "boolean") fail("E-TYPE", "sql({ rewrites }) takes true or false.");
+    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), { rewrites: options?.rewrites !== false });
   }
 
   /** Every law of the plan with its verdict, and everything it relied on without proof (spec §8.3). It refuses what compiling refuses. */

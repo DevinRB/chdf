@@ -4,6 +4,7 @@
 # lost its check: say why in the pull request, as for a golden file.
 L1
 L2
+L3
 L7
 L8
 L10

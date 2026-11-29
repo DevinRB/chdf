@@ -934,14 +934,41 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
       return { verb: "join", how, on, right, where, nullsEqual: !float && next() < 0.25, expect: pick(["m:m", "m:m", "m:m", "m:1", "1:m", "1:1"] as const), suffix: next() < 0.3 ? "_r" : "_right" };
     };
     const steps: Step[] = [...before];
+    const filters = rng(seed ^ 0x510e527f);
     try {
       let frame = applySteps(table, before);
       // One join, and one in five a second: a join whose left side is a join.
       for (let n = 0; n < (next() < 0.2 ? 2 : 1); n++) {
         const join = drawJoin(frame, n);
         if (!join) break;
+        const before = new Set(frame.cols.map((col) => col.name));
         frame = applyStep(frame, join);
         steps.push(join);
+        // Half the time a filter reads the join, with predicates on its left side, its right side or both: what pass 2 moves into
+        // its inputs (L3). A side is drawn from by drawing over its columns alone. From a stream of its own, so that the joins a
+        // seed drew before are the joins it draws.
+        if (filters() < 0.5) {
+          const side = filters();
+          const names = frame.cols.map((col) => col.name).filter((name) => (side < 1 / 3 ? before.has(name) : side < 2 / 3 ? !before.has(name) : true));
+          const over = names.length ? frame.select(...names) : frame;
+          const drawing = new Drawing(rng(seed ^ (0x3c6ef372 + n)), rng(seed ^ (0xa54ff53a + n)), over, quiet);
+          const predicates: X[] = [];
+          for (let k = 1 + Math.floor(filters() * 3); k > 0; k--) {
+            try {
+              predicates.push(drawing.predicate(1));
+            } catch (error) {
+              if (!(error instanceof ChdfError)) throw error;
+            }
+          }
+          if (predicates.length) {
+            try {
+              frame = applyStep(frame, { verb: "filter", predicates });
+              steps.push({ verb: "filter", predicates });
+            } catch (error) {
+              if (!(error instanceof ChdfError)) throw error;
+            }
+          }
+        }
       }
       if (!steps.some((step) => step.verb === "join")) return empty;
       if (next() < 0.5) steps.push(...generateSteps(seed ^ 0x2c1b3c6d, frame, 1 + Math.floor(next() * 2), quiet));
