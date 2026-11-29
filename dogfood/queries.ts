@@ -114,6 +114,18 @@ export const questions: readonly Question[] = [
         .sortBy("pull"),
   },
   {
+    id: "in-review",
+    asks: "Which issues in a milestone have an open pull request that says it closes them?",
+    // Filtered after the join, as the question reads: pass 2 moves the milestone into the issues and the state into the pulls.
+    frame: () =>
+      issues
+        .select((r) => ({ number: r.number, title: r.title, milestone: r.milestone }))
+        .join(pulls.select((r) => ({ number: r.closes, pull: r.number, state: r.state })), { on: "number", expect: "1:m" })
+        .filter((r) => [r.milestone.ne(""), r.state.is.open])
+        .select("milestone", "number", "title", "pull")
+        .sortBy("milestone", "number", "pull"),
+  },
+  {
     id: "closed",
     asks: "What closed in the last seven days?",
     frame: (now) =>

@@ -18,8 +18,9 @@ import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/tables.ts";
 import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
+import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, accepts, allowances, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -57,6 +58,8 @@ function report(seed: number | string, c: Case, verdict: (c: Case) => Verdict): 
 
 reached.clear();
 const cases = Array.from({ length: CASES }, (_, i) => sample(i + 1));
+/** The join seeds within which a wrong rewrite that only changes rows must be found (L3). */
+const REWRITES_FOUND_WITHIN = 1000;
 /** The join case of each seed the comparison accepts (`joinCase`): drawn here too, so that what it reaches is reached. */
 const joins = Array.from({ length: CASES }, (_, i) => [i + 1, joinSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
@@ -390,6 +393,35 @@ test("S6, S7, S8, S9, S27 [property]: on generated tables, a join of the table w
   };
   for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 100, `${what}: ${n} of ${joins.length} join cases`);
   console.log(`joins compared: ${joins.length} of ${CASES}; ${JSON.stringify(drawn)}`);
+});
+
+test("L3 [property]: on generated plans, the SQL with pass 2's rewrites and the SQL without them each give the rows the reference interpreter gives, so each gives the other's", () => {
+  // Pass 2 moves the predicates of a filter that reads a join into its inputs: the join cases are where it has something to do,
+  // and the generator draws a filter after a join half the time, its predicates on one side or both (`joinCase`).
+  let rewritten = 0;
+  for (const [seed, c] of [...cases.map((one, i) => [i + 1, one] as const), ...joins]) {
+    const frame = frameOf(c);
+    if (frame.sql().sql === frame.sql({ rewrites: false }).sql) continue;
+    rewritten++;
+    for (const rewrites of [true, false]) {
+      const verdict = lab.check(c, undefined, { rewrites });
+      if (verdict.kind === "disagree") assert.fail(report(`${seed}, compiled ${rewrites ? "with" : "without"} rewrites`, c, (x) => lab.check(x, undefined, { rewrites })));
+    }
+  }
+  assert.ok(rewritten * 10 >= joins.length, `pass 2 rewrote ${rewritten} of ${joins.length} join cases`);
+  // A wrong rewrite that keeps everything the kernel confirms and changes the rows is found here, within the seeds it takes.
+  let found: number | undefined;
+  testing.rules = [WRONG_REWRITES["into the right side of a left join"]!];
+  try {
+    for (let seed = 1; seed <= REWRITES_FOUND_WITHIN && found === undefined; seed++) {
+      const c = joinSample(seed);
+      if (c && lab.check(c).kind === "disagree") found = seed;
+    }
+  } finally {
+    testing.rules = undefined;
+  }
+  assert.ok(found !== undefined, `a predicate on the right side moved into the right side of a left join was not found within ${REWRITES_FOUND_WITHIN} join seeds`);
+  console.log(`rewritten: ${rewritten} of ${joins.length} join cases; the wrong rewrite found at join seed ${found}`);
 });
 
 test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic and the quotient of decimals, floordiv and mod, a decimal compared with an integer or with a decimal of other places, and the mean and the wavg of a decimal give on the server the rows the reference interpreter gives, or fail as it says they fail", () => {

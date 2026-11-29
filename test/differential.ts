@@ -5,7 +5,9 @@
 // Also here: the compiler mutants a search must find, and the disagreements that are known.
 
 import { Engine, setParams, type Row } from "../dogfood/engine.ts";
-import { canonicalize, type Plan } from "../src/plan.ts";
+import { canonicalize, type Plan, type PlanNode } from "../src/plan.ts";
+import { reads, type Context, type Rule } from "../src/rewrite.ts";
+import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
 import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
@@ -264,9 +266,9 @@ export class Lab {
    * One case, both ways. `mutate` stands in for a compiler bug: it rewrites the SQL before it is sent.
    * Throws where the case is not a plan; a query the server refuses is a disagreement, not an error.
    */
-  check(c: Case, mutate: (sql: string) => string = (sql) => sql): Verdict {
+  check(c: Case, mutate: (sql: string) => string = (sql) => sql, options: { readonly rewrites?: boolean } = {}): Verdict {
     const frame = frameOf(c);
-    const compiled = frame.sql();
+    const compiled = frame.sql(options.rewrites === false ? { rewrites: false } : undefined);
     reached.add("Frame.sql");
     const required = compiled.unbound.filter((p) => p.required);
     if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
@@ -300,6 +302,58 @@ export class Lab {
     return what ? { kind: "disagree", what, sql } : { kind: "agree" };
   }
 }
+
+// ---- wrong rewrites --------------------------------------------------------------------------------
+//
+// Rules of pass 2 that are wrong on purpose (issue #35), for the tests to show that each is caught: by the kernel, where it changes
+// what no result-preserving rewrite can change, or by the differential run (L3), where it changes only the rows.
+
+/** The right side's columns of a join as the join names them, each with its name on the right side (S9). */
+function rightNames(join: Extract<PlanNode, { kind: "join" }>, context: Context): ReadonlyMap<string, string> {
+  const left = new Set(context.names(join.left));
+  return new Map(context.names(join.right).filter((name) => !join.on.includes(name)).map((name) => [left.has(name) ? name + join.rightSuffix : name, name]));
+}
+
+/** A predicate with each column read by the name `names` gives it. */
+function renamedFor(predicate: Node, names: ReadonlyMap<string, string>): Node {
+  const copy = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(copy);
+    const node = value as { kind?: string; name?: string };
+    if (node.kind === "col" && names.has(node.name!)) return { ...node, name: names.get(node.name!) };
+    return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copy(part)]));
+  };
+  return copy(predicate) as Node;
+}
+
+/** The predicates of a filter after a left join that read only the right side, each as it reads there. */
+function rightOfLeft(filter: Extract<PlanNode, { kind: "filter" }>, join: Extract<PlanNode, { kind: "join" }>, context: Context): (readonly [number, Node])[] {
+  if (join.how !== "left") return [];
+  const names = rightNames(join, context);
+  return filter.predicates.flatMap((predicate, i) => {
+    const read = reads(predicate);
+    return read && read.size && [...read].every((name) => names.has(name)) ? [[i, renamedFor(predicate, names)] as const] : [];
+  });
+}
+
+export const WRONG_REWRITES: Readonly<Record<string, Rule>> = {
+  /** Keeps the schema, the roles and the ledger, and changes the rows: a left row whose matches the predicate refused comes back with NULLs. */
+  "into the right side of a left join": (filter, join, context) => {
+    const right = rightOfLeft(filter, join, context);
+    return right.length ? { left: [], right } : undefined;
+  },
+  /** The rows can be right, where the predicate refuses NULL, and the schema is not: the right side's columns are no longer nullable. */
+  "into the right side of a left join, which becomes inner": (filter, join, context) => {
+    const right = rightOfLeft(filter, join, context);
+    return right.length ? { left: [], right, how: "inner" } : undefined;
+  },
+  /** A predicate on the right side moved to the left, where its columns are not: the plan the kernel is given does not bind. */
+  "into the wrong side": (filter, join, context) => {
+    const names = rightNames(join, context);
+    const wrong = filter.predicates.flatMap((predicate, i) => ((read) => (read && read.size && [...read].every((name) => names.has(name)) ? [i] : []))(reads(predicate)));
+    return wrong.length ? { left: wrong, right: [] } : undefined;
+  },
+};
 
 // ---- known limits of a server ----------------------------------------------------------------------
 //
