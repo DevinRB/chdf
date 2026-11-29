@@ -316,10 +316,12 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
   const key = (column: string): boolean => keys.includes(column);
   const maxOf = (column: string): string | undefined => measures.find((r) => r.kernel === "max" && plain(r.of) === column && !r.where)?.name;
   // A measure rolled up against its kind: the sum of a level, and the sum, mean or ewm of a ratio, or its wavg by anything but its denominator.
+  const clock = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
   for (const r of measures) {
     const column = plain(r.of);
     const of = column === undefined ? undefined : measureOf(m, column)?.m;
-    if (of?.kind === "snapshot" && r.kernel === "sum") return { error: "E-ROLE" };
+    // A level is summed only at one instant: with the event time a group key (decision 0057).
+    if (of?.kind === "snapshot" && r.kernel === "sum" && !(clock !== undefined && key(clock))) return { error: "E-ROLE" };
     if (of?.kind === "ratio" && (/^(sum|mean|ewm)$/.test(r.kernel) || (r.kernel === "wavg" && r.weight !== of.denominator))) return { error: "E-ROLE" };
   }
   const eventTime = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
