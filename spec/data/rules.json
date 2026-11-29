@@ -24,7 +24,7 @@
     {"id": "S4", "rule": "Over no rows, `count`, `nunique` and `sum` are 0, `sumOrNull` is NULL, and every other kernel is NULL, whatever the server's settings and the input's nullability."},
     {"id": "S5", "rule": "NULL is a group key and forms a group, unless `dropNull` is set. Every NaN is one key, and −0 is the key 0."},
     {"id": "S6", "rule": "A NULL join key matches nothing, unless `nullsEqual` is set and the server supports it."},
-    {"id": "S7", "rule": "A join whose right side has no uniqueness evidence raises `A-FANOUT`. `ANY` strictness is never emitted implicitly."},
+    {"id": "S7", "rule": "An inner or left join whose right side has no uniqueness evidence for its keys raises `A-FANOUT`. `ANY` strictness is never emitted implicitly."},
     {"id": "S8", "rule": "A right-side column of an outer or as-of join is NULL exactly when no right row matched, under both values of `join_use_nulls`."},
     {"id": "S9", "rule": "Join keys merge. Another duplicate name takes the suffix on the right side. A collision that survives is `E-DUPCOL`."},
     {"id": "S10", "rule": "A row pick takes every attribute from one row. Without uniqueness evidence it is still deterministic, and raises `A-NONUNIQUE-ORDER`."},

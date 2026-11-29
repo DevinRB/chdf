@@ -65,7 +65,7 @@ Each has fixtures, run across the settings matrix (L9): the Evidence column says
 | S4 | Over no rows, `count`, `nunique` and `sum` are 0, `sumOrNull` is NULL, and every other kernel is NULL, whatever the server's settings and the input's nullability. | fixture | `semantics/S04` | M1A |
 | S5 | NULL is a group key and forms a group, unless `dropNull` is set. Every NaN is one key, and −0 is the key 0. | fixture | `semantics/S05` | M1A |
 | S6 | A NULL join key matches nothing, unless `nullsEqual` is set and the server supports it. | fixture | `semantics/S06` | M1A |
-| S7 | A join whose right side has no uniqueness evidence raises `A-FANOUT`. `ANY` strictness is never emitted implicitly. | fixture | `semantics/S07` | M1A |
+| S7 | An inner or left join whose right side has no uniqueness evidence for its keys raises `A-FANOUT`. `ANY` strictness is never emitted implicitly. | fixture | `semantics/S07` | M1A |
 | S8 | A right-side column of an outer or as-of join is NULL exactly when no right row matched, under both values of `join_use_nulls`. | fixture | `semantics/S08` | M1A |
 | S9 | Join keys merge. Another duplicate name takes the suffix on the right side. A collision that survives is `E-DUPCOL`. | fixture | `semantics/S09` | M1A |
 | S10 | A row pick takes every attribute from one row. Without uniqueness evidence it is still deterministic, and raises `A-NONUNIQUE-ORDER`. | fixture | `semantics/S10` | M2 |

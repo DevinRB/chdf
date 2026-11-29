@@ -577,7 +577,7 @@ Each rule has fixtures, and a pandas snippet in CI that keeps the third column h
 | S4 | **Empty reductions.** `count` and `nunique` give 0. `sum` gives 0. `sumOrNull()` gives NULL for no values, and `sum({ minCount: k })` gives NULL below `k`. The empty result is NULL, not NaN, because an integer or decimal sum cannot hold NaN (S3). All others give NULL. Lowerings do not depend on `aggregate_functions_null_for_empty` or on input nullability. | Same. |
 | S5 | **Group keys.** NULL is a key value and forms a group. `{ dropNull: true }` filters first. As a group key, under `distinct`, in `nunique` and in a reduction under `.distinct()`, every NaN is one value, as every NULL is one group, and −0 is 0; `distinctValues` and `valueCounts` are those verbs and follow. The server keeps a float key by its bits, and the bits of NaN depend on the machine and the function, so a float key is written `if(isNaN(x), nan, x + 0)`, inside `toFloat32` for a `Float32`, which keeps the type and `Nullable`. The rule reaches a float key and not a float inside one: an array, a map or a tuple that is a key, under `distinct` or in `nunique`, is kept by its bits (§17). | Drops NULL keys by default. |
 | S6 | **Join keys.** NULL matches nothing. `nullsEqual: true` uses null-safe equality where the server supports it in `JOIN ON`, else `E-CAPABILITY`. | NULL keys match each other. |
-| S7 | **Join cardinality.** `expect: "1:1" \| "m:1" \| "1:m" \| "m:m"`, default `"m:m"` with advisory `A-FANOUT` when the right side's keys have no uniqueness evidence (§8.4). `validate: true` runs a duplicate count first, at stated cost. `ANY` strictness is never emitted implicitly. | `validate=` |
+| S7 | **Join cardinality.** `expect: "1:1" \| "m:1" \| "1:m" \| "m:m"`, default `"m:m"` with advisory `A-FANOUT` when an inner or left join's keys have no uniqueness evidence on its right side (§8.4); a `semi` or `anti` join repeats no row and is not advised. `validate: true` runs a duplicate count first, at stated cost. `ANY` strictness is never emitted implicitly. | `validate=` |
 | S8 | **Outer-join NULLs.** Right inputs of outer and ASOF joins carry `toUInt8(1) AS _chdf_seen`; right columns are projected as `if(_chdf_seen = 1, col, NULL)`. One path for both values of `join_use_nulls`. | — |
 | S9 | **Output names.** Join keys are same-named columns and merge; rename first if the names differ. Other duplicate names take `suffix` on the right side, default `"_right"`. A collision that survives is `E-DUPCOL`. An as-of join keeps both time columns. | Adds `_x`, `_y`. |
 | S10 | **Row selection.** `latestBy` and ASOF right-side de-duplication lower to `argMax(tuple(cols), tuple(order))`, so every attribute comes from one row, NULLs included. The order must be total within the group. Where uniqueness is not declared, the compiler appends the selected columns as a last tie-break, so the pick is at least deterministic, and raises `A-NONUNIQUE-ORDER`. | — |
@@ -722,7 +722,7 @@ An inferred role is never evidence (§8.5).
 **When evidence is missing.**
 - An order-dependent expression is `E-ORDER` (S1).
 - A row pick (`latestBy`, as-of de-duplication) is made deterministic by the fallback tie-break and raises `A-NONUNIQUE-ORDER` (S10).
-- A join raises `A-FANOUT` (S7).
+- An inner or left join raises `A-FANOUT` (S7).
 
 ### 8.5 Model inference
 
@@ -1025,7 +1025,7 @@ Advisories use `A-` codes and never throw.
 | `A-KEY-FILTER`, `A-KEY-WRAPPED` | No filter on the leading sorting-key columns; a key column wrapped in a non-monotonic function | `A-KEY-FILTER`: Filter on the leading sorting-key columns, so the server can skip data.<br>`A-KEY-WRAPPED`: Compare the key column itself with a range, not a function of it. |
 | `A-WIDE-STRING`, `A-EXACT-LARGE` | An unbounded string scan; an exact distinct or quantile over a large estimate | `A-WIDE-STRING`: Bound the scan with a filter on a key column.<br>`A-EXACT-LARGE`: Set approx if an approximate answer will do, or filter first. |
 | `A-RIGHT-UNFILTERED`, `A-FINAL-LARGE` | An unfiltered right join input; `FINAL` on a large table | `A-RIGHT-UNFILTERED`: Filter the right input before the join.<br>`A-FINAL-LARGE`: Filter on the sorting key first, so FINAL reads less. |
-| `A-FANOUT` | A join whose right side has no uniqueness evidence (S7, §8.4) | State the join's cardinality with expect, or give the right side's keys uniqueness evidence. |
+| `A-FANOUT` | An inner or left join whose right side has no uniqueness evidence for its keys (S7, §8.4) | State the join's cardinality with expect, or give the right side's keys uniqueness evidence. |
 | `A-INT-WRAP` | 64-bit arithmetic or an integer sum that can wrap (S14) | Call widen() on an operand to promote it before the arithmetic. |
 | `A-NONUNIQUE-ORDER` | A row pick made deterministic by a fallback tie-break (S10) | Declare a tieBreakSeq or uniqueOrder role, or end the order in a unique column. |
 | `A-ASSUMED-LAG` | A causal result that rests on an assumed publication lag (§8.2) | Annotate a knownAt column in place of the assumed lag, or accept the assumption as listed. |
