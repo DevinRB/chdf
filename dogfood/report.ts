@@ -114,6 +114,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     section("next", "Ready to pick up", "_Nothing is ready: everything open is blocked or in flight._"),
     section("doing", "In flight", "_Nothing is in flight._"),
     section("open-pulls", "Open pull requests", "_No pull request is open._"),
+    section("closing", "What the open pull requests close", "_No open pull request says which issue it closes._"),
     section("owner", "Waiting on the owner", "_Nothing needs the owner._"),
     section("triage", "Open and not in the plan", "_Everything open has a milestone._"),
     section("kinds", "Open work by kind"),

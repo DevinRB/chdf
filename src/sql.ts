@@ -683,7 +683,7 @@ class Printer {
     const seen = node.how === "left" || node.how === "anti";
     const l = this.#side(left, "l", false, at);
     const r = this.#side(right, "r", seen, at);
-    const ons = node.on.map((key, i) => span(below(at, "on", i), this.#equal(l.cols.get(key)!, r.cols.get(key)!, node.nullsEqual)));
+    const ons = node.on.map((key) => this.#equal(l.cols.get(key)!, r.cols.get(key)!, node.nullsEqual));
     const words = node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN";
     const source: Frag = span(at, l.sql, " AS ", l.alias, " ", words, " ", r.sql, " AS ", r.alias, " ON ", ...joined(ons, " AND "));
     // The left side's columns, the keys among them; then, but in a semi or an anti join, the right side's other columns, each under
@@ -693,7 +693,7 @@ class Printer {
       for (const c of r.cols.values()) {
         if (keys.has(c.name) || c.name === SEEN) continue;
         const name = l.cols.has(c.name) ? c.name + node.rightSuffix : c.name;
-        cols.push(node.how === "left" ? { ...c, name, rt: nullable(c.rt), sql: ["if(", r.seen!, " = 1, ", c.sql!, ", NULL)"], size: 2, named: at } : { ...c, name, named: at });
+        cols.push(node.how === "left" ? { ...c, name, rt: nullable(c.rt), sql: span(at, "if(", r.seen!, " = 1, ", c.sql!, ", NULL)"), size: 2, named: at } : { ...c, name, named: at });
       }
     }
     const stage: Stage = {
@@ -939,7 +939,8 @@ class Printer {
   expr(node: Node, at: At, stage: Stage, compared = false): { sql: Frag; rt: RType } {
     if (node.kind === "col") {
       const c = this.#col(stage, node.name, node.side);
-      return { sql: c.sql ?? span(at, new Ref(stage.alias, c.input!)), rt: c.rt };
+      // A column a join moved is read by its side's name: the reference is this node's text, as an input column's is.
+      return { sql: c.sql === undefined ? span(at, new Ref(stage.alias, c.input!)) : c.sql instanceof Ref ? span(at, c.sql) : c.sql, rt: c.rt };
     }
     const { sql, rt } = this.#node(node, at, stage, compared);
     return { sql: span(at, sql), rt };

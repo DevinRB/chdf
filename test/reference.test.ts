@@ -19,7 +19,7 @@ import { uses } from "../dogfood/uses.ts";
 import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, accepts, allowances, compare, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, accepts, allowances, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -57,6 +57,8 @@ function report(seed: number | string, c: Case, verdict: (c: Case) => Verdict): 
 
 reached.clear();
 const cases = Array.from({ length: CASES }, (_, i) => sample(i + 1));
+/** The join case of each seed the comparison accepts (`joinCase`): drawn here too, so that what it reaches is reached. */
+const joins = Array.from({ length: CASES }, (_, i) => [i + 1, joinSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -117,8 +119,8 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  * compiles: the day a lowering lands, its line goes, and the generator and the interpreter take the verb on.
  */
 const NOT_COMPILED: readonly string[] = [
-  // Verbs: joins (A11), time buckets and row picks (M2), roles and laws (A7).
-  "Frame.join", "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull",
+  // Verbs: the as-of join, time buckets and row picks (M2), roles and laws (A7).
+  "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull",
   // Constructors whose nodes wait with them; and the causal law, which checkCausal proves (M2).
   "ago", "when", "law.causal",
   // Operators: the rest of pass 1 (A6).
@@ -355,6 +357,38 @@ test("S3, S4, S5, S11, S12, S14, S21 [property]: on generated tables, one reduct
   // decides (float-sum-order, float-statistic-range): two in three are compared.
   assert.ok(compared * 3 >= CASES * 2, `${compared} of ${CASES} reduction cases were compared`);
   console.log(`reductions compared: ${compared} of ${CASES}`);
+});
+
+test("S6, S7, S8, S9, S27 [property]: on generated tables, a join of the table with itself, each side a chain the generator draws, gives on the server the rows the reference interpreter gives", () => {
+  // The cases above have no join. These are (`joinCase`): each kind, keys that are NULL, NaN, both zeros and repeated, keys of two
+  // integer types, NULL-safe keys, a condition on the right side and in an inner join one on both, a side that is any chain, and a
+  // join of a join.
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  for (const [seed, c] of joins) {
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the joins`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: joins.length, open: 0, disagree: 0 });
+  // A seed gives no case where the two sides share no column whose types compare, or where the answer is one the spec leaves open.
+  assert.ok(joins.length * 2 >= CASES, `${joins.length} of ${CASES} join cases were compared`);
+  const sent = joins.map(([, c]) => frameOf(c).sql().sql);
+  const steps = joins.flatMap(([, c]) => c.steps.filter((step): step is Extract<Case["steps"][number], { verb: "join" }> => step.verb === "join"));
+  const drawn: Readonly<Record<string, number>> = {
+    "an inner join": steps.filter((step) => step.how === "inner").length,
+    "a left join": steps.filter((step) => step.how === "left").length,
+    "a semi join": steps.filter((step) => step.how === "semi").length,
+    "an anti join": steps.filter((step) => step.how === "anti").length,
+    "NULL-safe keys": steps.filter((step) => step.nullsEqual).length,
+    "two keys": steps.filter((step) => step.on.length > 1).length,
+    "a condition": steps.filter((step) => step.where.length).length,
+    "a side that is a chain": steps.filter((step) => step.right.length).length,
+    "a float key": sent.filter((sql) => / ON .*if\(isNaN\(/.test(sql)).length,
+    "keys of two integer types": sent.filter((sql) => / ON .*toU?Int\d+\(/.test(sql)).length,
+    "a join of a join": joins.filter(([, c]) => c.steps.filter((step) => step.verb === "join").length > 1).length,
+  };
+  for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 100, `${what}: ${n} of ${joins.length} join cases`);
+  console.log(`joins compared: ${joins.length} of ${CASES}; ${JSON.stringify(drawn)}`);
 });
 
 test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic and the quotient of decimals, floordiv and mod, a decimal compared with an integer or with a decimal of other places, and the mean and the wavg of a decimal give on the server the rows the reference interpreter gives, or fail as it says they fail", () => {
@@ -810,8 +844,9 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
       // (decision 0039), and one that reduces every row can hide what the chain before it shows, which is not what this measures.
       // Each seed four times: as the generator drew it before decision 0041 added its reductions and decision 0045 its numerics,
       // where every earlier mutant was found; as it draws now; as one reduction of its table by what decision 0041 lowered
-      // (`reductionCase`); and as one step over a table of numbers by what decision 0045 lowered (`numericCase`).
-      for (const c of [sample(seed, { tails: false, reductions: false, numerics: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed), numericSample(seed)]) {
+      // (`reductionCase`); as one step over a table of numbers by what decision 0045 lowered (`numericCase`); and as a join of its
+      // table with itself (`joinCase`, decision 0050).
+      for (const c of [sample(seed, { tails: false, reductions: false, numerics: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed), numericSample(seed), joinSample(seed)]) {
         if (!c) continue;
         // A case the mutation does not touch cannot show it, and is not sent.
         if (!hit && mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") {
@@ -925,11 +960,11 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
   assert.equal(skeleton("SELECT _chdf_0.`x\\`; DROP` AS `{p:String}` FROM `d`.`t` AS _chdf_0 WHERE (_chdf_0.`a` = {p:Enum8('a}' = 1)}) AND reinterpret(unhex({q:String}), 'Float64')"), "SELECT _chdf_0.N AS N FROM N.N AS _chdf_0 WHERE (_chdf_0.N = P) AND reinterpret(unhex(P), T)");
 });
 
-test("§10 source map [property]: on generated plans, ordinary and over hostile names and values, every character of the SQL is in an entry, entries nest, every path resolves to the node that asked for its text, and verb is that node's position on the chain", () => {
+test("§10 source map [property]: on generated plans, ordinary, over hostile names and values, and with joins, every character of the SQL is in an entry, entries nest, every path resolves to the node that asked for its text, and verb is that node's position on the chain", () => {
   let entries = 0;
   let plans = 0;
   const hostile = Array.from({ length: Math.max(60, Math.floor(CASES / 4)) }, (_, i) => sample(i + 1, { names: hostileNames, strings: hostileValues }, "hostile"));
-  for (const [i, c] of [...cases, ...hostile].entries()) {
+  for (const [i, c] of [...cases, ...hostile, ...joins.map(([, one]) => one)].entries()) {
     const frame = frameOf(c);
     const compiled = frame.sql();
     const faults = mapFaults(compiled, frame.toIR());
@@ -937,7 +972,8 @@ test("§10 source map [property]: on generated plans, ordinary and over hostile 
     entries += compiled.map.length;
     plans++;
   }
-  assert.equal(plans, CASES + hostile.length);
+  // And the joins: a join is on the chain of its left side, and its right side is a chain of its own (decision 0050).
+  assert.equal(plans, CASES + hostile.length + joins.length);
   assert.ok(entries > plans * 10, `${entries} entries over ${plans} plans`);
 });
 

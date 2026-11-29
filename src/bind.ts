@@ -365,13 +365,18 @@ class Binder {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
           if (keyCast(mine, theirs) === undefined) notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, "Join on keys of one type: bring one side to the other's type before the join.");
         }
+        // The server makes no array, map or tuple NULL where no row met it: what S8 gives one waits for the owner (#194).
+        const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
+        if (held) notYet(`Compiling a left join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select the columns of the right side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
         // A float key compared NULL-safe would take NaN for NULL, or for itself (S6, S27).
         const float = node.nullsEqual && node.on.find((key) => frame.cols.find((col) => col.name === key)!.rt.kind === "float" || right.cols.find((col) => col.name === key)!.rt.kind === "float");
         if (float) notYet(`Compiling join({ nullsEqual: true }) on the float key ${JSON.stringify(float)}`, "NaN is neither NULL nor equal to itself, and a NULL-safe comparison of floats takes it for one of the two. Join on the key without nullsEqual, or with the NULLs replaced first.");
-        // A row of the left side that meets several of the right is there once for each: where nothing says the right side's keys
-        // tell its rows apart, the join says how many it expects, or is advised to (S7). A semi or an anti join repeats nothing.
-        if (this.#advice && (node.how === "inner" || node.how === "left") && node.expect === "m:m" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
-          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7).`, suggestion: fixFor("A-FANOUT") }));
+        // A join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1, a validation,
+        // or what the right side proves or its roles say (§8.4). A row of the left side that meets several of the right is there once
+        // for each, but in a semi or an anti join, which the advice says (decision 0050).
+        if (this.#advice && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
+          const then = node.how === "semi" || node.how === "anti" ? `; ${node.how === "semi" ? "a semi" : "an anti"} join gives each row of the left side once whatever they are` : ", so a row of the left side can be there once for each that it meets";
+          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart${then} (S7).`, suggestion: fixFor("A-FANOUT") }));
         }
         return joined;
       }

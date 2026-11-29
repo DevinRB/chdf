@@ -29,8 +29,9 @@ export type ServerId = (typeof SERVERS)[number]["id"];
 
 /**
  * The profiles of §14 that a test names (test/engine.test.ts pins each of these settings), and the
- * server's defaults as the control. The rest of §14 waits for tests that name them: `join_use_nulls`
- * (joins), `readonly` (transport), `enable_nullable_tuple_type` and the overflow modes.
+ * server's defaults as the control. The rest of §14 waits for tests that name them: `readonly` (transport),
+ * `enable_nullable_tuple_type` and the overflow modes. The join algorithms and the default strictness are not profiles: the
+ * engine test of joins runs every value of each beside both values of `join_use_nulls` (decision 0050).
  */
 export const PROFILES = [
   "default",
@@ -40,6 +41,9 @@ export const PROFILES = [
   "prefer_column_name_to_alias=1",
   "sql_compatible_division_for_integers=0",
   "sql_compatible_division_for_integers=1",
+  // What the right side of a join is where no row met it: one lowering for both (S8, decision 0050).
+  "join_use_nulls=0",
+  "join_use_nulls=1",
   // The old analyzer, which 26.8 still has: where it differs, the compiled SQL must not (decision 0039, point 10). A server
   // that accepts the setting and ignores it, as 26.9 and later do, runs this cell as it runs the default one.
   "enable_analyzer=0",
