@@ -100,7 +100,8 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
     const text = col.rt.nullable && col.rt.kind !== "opaque" ? `Nullable(${col.rt.text})` : col.rt.text;
     return Object.freeze({
       name: col.name,
-      typeText: same ? column.typeText : text,
+      // What only the server can type has no text offline (§6.2): a call, or a fragment, until `.as(type)` states one.
+      ...(same ? { typeText: column.typeText } : col.rt.text ? { typeText: text } : {}),
       ...(same ? { dtype: column.dtype } : {}),
       nullable: col.rt.nullable,
       roles: Object.freeze(rolesOf(roles, col.name)),

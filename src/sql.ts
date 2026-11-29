@@ -17,9 +17,9 @@
 // the text knows the plan node that asked for it, which is the source map.
 
 import type { FixedDuration, Ledger, SourceMapEntry } from "../spec/contracts.ts";
-import { ident, paramName, typeText } from "./classify.ts";
+import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
-import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
+import { UNKNOWN, absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -79,7 +79,7 @@ export interface Compiled {
   readonly params: readonly BoundParam[];
   readonly unbound: readonly ParamInfo[];
   readonly settings: readonly (readonly [string, string])[];
-  readonly opaque: readonly never[];
+  readonly opaque: readonly (readonly (string | number)[])[];
   readonly map: readonly SourceMapEntry[];
   readonly relative: readonly never[];
   readonly checks: readonly never[];
@@ -121,6 +121,10 @@ export function userName(name: unknown, what: string): string {
 }
 
 
+/** The expressions a built-in, a server call, a raw fragment or a stated type holds. */
+const held = (node: Extract<Node, { kind: "builtin" | "call" | "aggCall" | "raw" | "as" }>): readonly Node[] =>
+  node.kind === "raw" ? node.parts.filter((part): part is Node => typeof part !== "string") : node.kind === "as" ? [node.arg] : node.args;
+
 /** The parameters among `among` that an expression mentions anywhere inside it, in the order they are met. */
 export function mentions(node: Node, among: ReadonlySet<string>, found = new Set<string>()): Set<string> {
   switch (node.kind) {
@@ -130,7 +134,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
     case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) mentions(part, among, found); break;
-    case "builtin": for (const part of node.args) mentions(part, among, found); break;
+    case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) mentions(part, among, found); break;
     default: break;
   }
   return found;
@@ -370,6 +374,7 @@ function decimalIn(node: Node, decimal: (column: string) => boolean): boolean {
     case "unary": return decimalIn(node.arg, decimal);
     case "bin": return decimalIn(node.lhs, decimal) || decimalIn(node.rhs, decimal);
     case "in": case "agg": case "builtin": return false;
+    case "as": return node.type.includes("Decimal");
     default: return true;
   }
 }
@@ -388,7 +393,7 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
       // Each operand once: where a lowering reads one more than once it is handed to a function of its own (`let`).
       case "bin": visit(node.lhs, n); visit(node.rhs, n); break;
       case "decimalDiv": visit(node.num, n); visit(node.den, n); break;
-      case "builtin": for (const part of node.args) visit(part, n); break;
+      case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) visit(part, n); break;
       case "in": {
         const listed = node.values.length === 0 || (node.values[0]!.kind === "param" && node.values[0]!.many === true);
         visit(node.arg, listed ? n : n * (1 + node.values.filter((v) => v.kind !== "lit").length));
@@ -625,7 +630,7 @@ class Printer {
           if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
           const measures = node.measures.map(([name, expr], i): Column => {
             const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
-            return expr.kind === "agg" ? { ...made, measure: true } : made;
+            return expr.kind === "agg" || expr.kind === "aggCall" ? { ...made, measure: true } : made;
           });
           // A float key is grouped by what it means, not by its bits (S5).
           const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
@@ -807,7 +812,7 @@ class Printer {
       case "decimalDiv": return this.#flags(node.num, stage) || this.#flags(node.den, stage);
       case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
       case "agg": return (node.where ? [...node.args, node.where] : node.args).some((part) => this.#flags(part, stage));
-      case "builtin": return node.args.some((part) => this.#flags(part, stage));
+      case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).some((part) => this.#flags(part, stage));
       default: return false;
     }
   }
@@ -844,7 +849,7 @@ class Printer {
       case "decimalDiv": return 1 + this.#size(node.num, stage) + this.#size(node.den, stage);
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
       case "agg": return (node.where ? [...node.args, node.where] : node.args).reduce((n, part) => n + this.#size(part, stage), 1);
-      case "builtin": return node.args.reduce((n, part) => n + this.#size(part, stage), 1);
+      case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
       default: return 1;
     }
   }
@@ -1088,6 +1093,17 @@ class Printer {
       }
       case "agg":
         return this.#agg(node, at, stage);
+      // A type stated is not converted (§5.5): the argument as it is, typed as stated.
+      case "as":
+        return { sql: this.expr(node.arg, below(at, "arg"), stage, compared).sql, rt: nodeType.get(node)! };
+      // A server function by its name, which pass 1 classified (§3.1 rule 8) and the grammar holds here again; an aggregate is one
+      // of the stage it stands in, as a kernel is.
+      case "call":
+      case "aggCall":
+        return { sql: [fnName(node.fn), "(", ...joined(node.args.map((part, i) => this.expr(part, below(at, "args", i), stage).sql), ", "), ")"], rt: UNKNOWN };
+      // The program's own text as written, each interpolation in parentheses, and the whole in parentheses: a fragment is one operand.
+      case "raw":
+        return { sql: ["(", ...node.parts.map((part, i) => (typeof part === "string" ? part : ["(", this.expr(part, below(at, "parts", i), stage).sql, ")"])), ")"], rt: UNKNOWN };
       default:
         return defect(node.kind);
     }
@@ -1478,7 +1494,7 @@ export function print(bound: Bound, quantize?: FixedDuration, written?: { readon
     params: Object.freeze([...printer.params, ...(written?.bound ?? bound).params]),
     unbound: Object.freeze((written?.bound ?? bound).unbound),
     settings: Object.freeze([]),
-    opaque: Object.freeze([]),
+    opaque: opaqueIn(root),
     // Made when first read: its paths are as long as the plan is deep (`sourceMap`).
     get map(): readonly SourceMapEntry[] {
       return (map ??= sourceMap(spans));
@@ -1487,6 +1503,27 @@ export function print(bound: Bound, quantize?: FixedDuration, written?: { readon
     checks: Object.freeze([]),
     ledger: ledgerOf((written?.bound ?? bound).proof),
   });
+}
+
+/**
+ * Where the plan holds a node only the server can type (§6.2): each call of `fn.*` and `aggFn.*`, and each sql fragment, by its path
+ * from the root, in the convention of the source map. A loop, with a path made only for what it finds (L13).
+ */
+function opaqueIn(root: PlanNode): readonly (readonly (string | number)[])[] {
+  const found: (readonly (string | number)[])[] = [];
+  const todo: [unknown, Place][] = [[root, { up: null, key: "root" }]];
+  while (todo.length) {
+    const [value, place] = todo.pop()!;
+    if (value === null || typeof value !== "object") continue;
+    if (/^(call|aggCall|raw)$/.test((value as { kind?: string }).kind ?? "")) {
+      const path: (string | number)[] = [];
+      for (let at: Place | null = place; at; at = at.up) path.push(at.key);
+      found.push(Object.freeze(path.reverse()));
+    }
+    const entries = Array.isArray(value) ? value.map((part, i) => [i, part] as const) : Object.entries(value);
+    for (let i = entries.length; i-- > 0; ) todo.push([entries[i]![1], { up: place, key: entries[i]![0] }]);
+  }
+  return Object.freeze(found);
 }
 
 /** The length of a chain: down its sources, and down the left side of a join, which is on it. A loop (L13). */

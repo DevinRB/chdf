@@ -11,8 +11,8 @@
 // into a browser (tools/browsers.ts).
 
 import * as chdf from "../src/index.ts";
-import { ChdfError, ago, canonicalize, count, law, lit, loadPlan, param, planHash, t, tableRef, when, wireParams, type AnyFrame } from "../src/index.ts";
-import { other, probe, uses } from "../dogfood/uses.ts";
+import { ChdfError, aggFn, ago, canonicalize, count, fn, law, lit, loadPlan, param, planHash, sql, t, tableRef, when, wireParams, type AnyFrame } from "../src/index.ts";
+import { model, other, probe, uses } from "../dogfood/uses.ts";
 
 /** A frame as the implementation makes one: the public type has no `cols`, and a test of L2 needs the order of the columns. */
 interface Built extends AnyFrame {
@@ -127,6 +127,10 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "the last day, cached": () => probe.last("1d", { on: "ts" }).cached("15m"),
   "a list for a parameter": () => probe.filter((r) => [r.e.isIn(param("sides")), r.s.isIn(param.optional("names"))]),
   "a search, in either case": () => probe.distinctValues("s", { search: "ab" }),
+  // The escape hatches (§5.5), over the catalog that lists the server's functions: every field of a call, an aggregate call and a fragment.
+  "a server function, stated": () => model.db.probe.listed.select((r) => ({ low: fn.lower!(r.s).as(t.String), month: fn.plus!(r.n, 1) })),
+  "a server aggregate, with a combinator": () => model.db.probe.listed.groupBy("e").agg((r) => ({ kinds: aggFn.uniqExact!(r.s).as(t.UInt64), some: aggFn.sumIf!(r.n, r.n.gt(1)) })),
+  "a raw fragment": () => model.db.probe.listed.select((r) => ({ next: sql`${r.n} + ${1}`.as(t.UInt16), alone: sql`1` })),
   "a search of an Enum's labels by an optional parameter": () => probe.valueCounts("e", { search: param.optional("q"), match: "contains", order: "value" }),
   "a search by a parameter, case kept": () => probe.distinctValues("s", { search: param("q"), ignoreCase: false, dropNull: true }),
   "a substring by a parameter, case kept": () => probe.valueCounts("s", { search: param("q"), match: "contains", ignoreCase: false }),
@@ -369,7 +373,8 @@ export function exercise(): string[] {
       const frame = built(make());
       const plan = frame.toIR();
       const bytes = canonicalize(plan);
-      const back = loadPlan(bytes, { mode: "safe" });
+      // A plan this program wrote is read back trusted where it holds what safe mode refuses: a raw fragment (L11).
+      const back = loadPlan(bytes, { mode: /"kind":"(raw|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
       if (canonicalize(back) !== bytes) wrong.push(`${name}: the plan does not load back as itself`);
       if (planHash(back) !== planHash(plan) || planHash(plan).length !== 32) wrong.push(`${name}: the plan does not hash as itself`);
       try {

@@ -27,6 +27,39 @@ export function fnName(name: unknown): FnName {
   return name as FnName;
 }
 
+/** The functions a server lists (contracts: `ServerFunctions`), as a catalog snapshot gives them, read for checking. */
+export interface Functions {
+  readonly scalar: ReadonlySet<string>;
+  readonly aggregate: ReadonlySet<string>;
+  readonly combinators: readonly string[];
+}
+
+/** The calls of a plan that `loadPlan` read in safe mode and found in its allow-list. */
+export const allowedCalls = new WeakSet<object>();
+
+/** The functions of the server a catalog's snapshot was pulled from, kept by the columns a frame's sources hold for each of its tables. */
+export const serverFunctions = new WeakMap<object, Functions>();
+
+/** An aggregate by the server's list: one it lists, or one with combinators after it (`sumIf`, `sumOrNull`, `uniqStateIf`). */
+const aggregates = (name: string, functions: Functions, depth = 0): boolean =>
+  functions.aggregate.has(name) || (depth < 8 && functions.combinators.some((one) => name.length > one.length && name.endsWith(one) && aggregates(name.slice(0, -one.length), functions, depth + 1)));
+
+/**
+ * A function name held to each server list known (§3.1 rule 8): a scalar for `fn`, an aggregate for `aggFn`. A server
+ * aggregate called as a scalar would make the whole query an aggregation, so either way round is `E-TYPE`.
+ */
+export function checkFunction(name: string, aggregate: boolean, lists: ReadonlySet<Functions>, allowed = false): void {
+  // A plan that arrived from outside names a function its reader allowed, and that is the check where no list is known (L11).
+  if (!lists.size && !allowed) fail("E-NAME", `${aggregate ? "aggFn" : "fn"}.${name} is held to the server's list of functions, and none is known here.`, { suggestion: "Make the frame from a catalog whose snapshot lists the server's functions: pull it again with chdf pull." });
+  for (const functions of lists) {
+    const scalar = functions.scalar.has(name);
+    const reduces = !scalar && aggregates(name, functions);
+    if (aggregate ? reduces : scalar) continue;
+    if (scalar || reduces) fail("E-TYPE", `${name} is ${scalar ? "not an aggregate" : "an aggregate"} on this server.`, { suggestion: `Call it with ${scalar ? "fn" : "aggFn"}.${name}.` });
+    fail("E-NAME", `The server lists no function ${JSON.stringify(name)}.`, { suggestion: "Call a function the server lists, by the name it lists it under: names are case-sensitive here." });
+  }
+}
+
 /** A query-parameter or lambda-variable name. */
 export function paramName(name: unknown): ParamName {
   if (typeof name !== "string" || !WORD.test(name)) return fail("E-NAME", `${show(name)} is not a parameter name.`);

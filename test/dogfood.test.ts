@@ -16,7 +16,7 @@ import { model } from "../dogfood/model.ts";
 import { daysBefore, questions } from "../dogfood/queries.ts";
 import { ask, golden, load, render } from "../dogfood/report.ts";
 import { DATABASE, annotations, spec } from "../dogfood/tables.ts";
-import { COMMITTED, committed, dogfoodTypes, pull } from "../tools/pull.ts";
+import { COMMITTED, asCommitted, committed, dogfoodTypes, pull } from "../tools/pull.ts";
 
 const dir = new URL("../dogfood/golden/", import.meta.url).pathname;
 const update = process.env["UPDATE_GOLDEN"] === "1";
@@ -51,7 +51,9 @@ test("L11 [fixture]: every question's plan is a permalink: it loads from its byt
     }
     const plan = questions.find((q) => q.id === answer.id)!.frame(NOW).toIR();
     const bytes = canonicalize(plan);
-    const back = loadPlan(bytes, { mode: "safe" });
+    // A question that calls a server function is read with that name allowed, as a page that runs it would (L11).
+    const allowFunctions = [...bytes.matchAll(/"fn":"(\w+)"/g)].map((m) => m[1]!);
+    const back = loadPlan(bytes, { mode: "safe", allowFunctions });
     assert.equal(canonicalize(back), bytes, answer.id);
     assert.equal(planHash(back), answer.planHash, answer.id);
     assert.match(golden(answer), new RegExp(`^-- plan ${planHash(plan)}$`, "m"), answer.id);
@@ -65,7 +67,7 @@ test("the catalog the questions are typed from is what a pull of the engine give
   // snapshot of that model: the same but for the server's version, which says what it was pulled from, and the instant.
   const snapshot = committed(COMMITTED.dogfood);
   const fresh = pull(engine, [DATABASE], { pulledAt: snapshot.pulledAt, stats: false, annotations });
-  assert.deepEqual({ ...fresh, serverVersion: snapshot.serverVersion }, snapshot, "dogfood/catalog.json is stale. Run: node tools/pull.ts");
+  assert.deepEqual(asCommitted(fresh, snapshot), snapshot, "dogfood/catalog.json is stale. Run: node tools/pull.ts");
   assert.equal(readFileSync(COMMITTED.dogfoodTypes, "utf8"), dogfoodTypes(snapshot), "dogfood/catalog.d.ts is stale. Run: node tools/pull.ts");
   // The questions meet the tables through it: `db.chdf.issues`, with the version of what was pulled.
   assert.equal(model.catalogVersion, snapshot.catalogVersion);

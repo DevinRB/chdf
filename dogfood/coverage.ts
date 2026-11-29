@@ -143,8 +143,6 @@ const WAITS: Waits = [
   [46, "M2", ["DateAccessors.dt.floor", "Frame.checkCausal", "Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
   [47, "M3", ["Frame.values", "Frame.describe", "Connection.observe"]],
   [49, "M5", ["toLocal", "LocalFrame.*"]],
-  // The escape hatches, which the owner put in M1A (decision 0048).
-  [188, "A16", ["fn", "aggFn", "sql"]],
 ];
 
 /** Each member with what it waits for, where it is not built. Throws where the table and the library disagree. */
@@ -185,7 +183,8 @@ function proven(group: string, name: string): Status {
   }
   const plan = use().toIR();
   const bytes = canonicalize(plan);
-  const back = loadPlan(bytes, { mode: "safe" });
+  // A plan with a raw fragment or a server call is the program's own, read back as trusted: safe mode refuses what it holds (L11).
+  const back = loadPlan(bytes, { mode: /"kind":"(raw|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
   if (canonicalize(back) !== bytes || planHash(back) !== planHash(plan)) throw new Error(`${name}: the plan its use builds does not load back as itself.`);
   return "built";
 }

@@ -8,7 +8,7 @@
 // A question that measures from "now" is given the instant. Nothing here reads
 // a clock, so the fixture pins the answer and the live report passes the time.
 
-import { count, law, param, type CompiledQuery, type Plan } from "../src/index.ts";
+import { count, fn, law, param, t, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, members, pulls, runs } = db.chdf;
@@ -306,5 +306,17 @@ export const questions: readonly Question[] = [
         .assign((r) => ({ mean_s: r.duration_s.mean().over({ by: "workflow" }) }))
         .filter((r) => r.duration_s.gt(r.mean_s.mul(2)))
         .select("workflow", "created_at", "duration_s"),
+  },
+  {
+    id: "opened-weeks",
+    asks: "How many issues were opened in each week, by the Monday it begins on?",
+    // chdf lists no function for the start of a week, so the question calls the server's own (spec §5.5), which the catalog's
+    // list of the server's functions vouches for, and states the type it gives.
+    frame: () =>
+      issues
+        .assign((r) => ({ week: fn.toMonday!(r.created_at).as(t.Date) }))
+        .groupBy("week")
+        .agg(() => ({ opened: count() }))
+        .sortBy("week"),
   },
 ];

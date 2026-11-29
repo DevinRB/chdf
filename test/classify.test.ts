@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fnName, ident, paramName, typeText } from "../src/classify.ts";
-import { ChdfError, build, param, t, tableRef } from "../src/index.ts";
+import { ChdfError, aggFn, build, fn, param, t, tableRef } from "../src/index.ts";
 import { quote } from "../src/sql.ts";
 import { corpus } from "./corpus.ts";
 import { trades } from "./fixture.ts";
@@ -75,6 +75,9 @@ test("L8 [fixture]: §3.1 rule 8: the corpus cannot enter through the public sur
     // A time-zone name has a grammar of its own, wider than a word. What it lets through is still one type.
     if (code(() => t.DateTime(entry)) !== "E-TYPE") assert.equal(typeText(t.DateTime(entry).text), `DateTime('${entry}')`);
     assert.equal(code(() => build.fnName(entry)), "E-NAME", `build.fnName(${shown})`);
+    // A server function is named by a word: anything else is no property of fn or aggFn (§5.5).
+    assert.equal(code(() => (fn as unknown as Record<string, unknown>)[entry]), "E-NAME", `fn[${shown}]`);
+    assert.equal(code(() => (aggFn as unknown as Record<string, unknown>)[entry]), "E-NAME", `aggFn[${shown}]`);
     // As a value it is a parameter, whatever it holds: the SQL text is the same for every entry.
     if (code(() => trades.filter((r) => r.symbol.eq(entry))) === "no error") {
       const q = trades.filter((r) => r.symbol.eq(entry)).sql();

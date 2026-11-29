@@ -15,7 +15,7 @@ import { Engine } from "../dogfood/engine.ts";
 import { alone, asked, built, check, discovery, fixtures, market, report, type Source } from "../fixtures/index.ts";
 import { ChdfError, canonicalize, loadPlan } from "../src/index.ts";
 import { asRead, keyOf, pinOf, readReviewed, readSources, render, REVIEW, sinceReview } from "../tools/fixtures.ts";
-import { COMMITTED, committed, pull } from "../tools/pull.ts";
+import { COMMITTED, asCommitted, committed, pull } from "../tools/pull.ts";
 import { canonicalRows, engineSource, fromReference, hasAccess, load, referenceSource, toCanonical, toEngine } from "./fixtures.ts";
 import { fromCanonical, parseType } from "./reference.ts";
 
@@ -53,7 +53,7 @@ test("fixtures: the snapshot of the discovery database is what a pull of the eng
   // the server's version, which says what it was pulled from. So the constraints in it are the server's own text.
   const snapshot = committed(COMMITTED.discovery);
   const fresh = pull(db, [discovery.inputs.database], { pulledAt: snapshot.pulledAt, stats: false });
-  assert.deepEqual({ ...fresh, serverVersion: snapshot.serverVersion }, snapshot, "fixtures/discovery.snapshot.json is stale. Run: node tools/pull.ts");
+  assert.deepEqual(asCommitted(fresh, snapshot), snapshot, "fixtures/discovery.snapshot.json is stale. Run: node tools/pull.ts");
 });
 
 test("fixtures: every answer the build can compute is the pinned one, on the engine and under each profile of the case", () => {

@@ -324,7 +324,7 @@ class Machine {
   #mentionsOmitted(node: Node): boolean {
     switch (node.kind) {
       case "param": return this.#omitted(node);
-      case "unary": case "cast": return this.#mentionsOmitted(node.arg);
+      case "unary": case "cast": case "as": return this.#mentionsOmitted(node.arg);
       case "bin": return this.#mentionsOmitted(node.lhs) || this.#mentionsOmitted(node.rhs);
       case "decimalDiv": return this.#mentionsOmitted(node.num) || this.#mentionsOmitted(node.den);
       case "in": return this.#mentionsOmitted(node.arg) || node.values.some((value) => this.#mentionsOmitted(value));
@@ -338,7 +338,7 @@ class Machine {
   #loose(node: Node, cols: readonly Col[]): boolean {
     switch (node.kind) {
       case "col": return cols.find((col) => col.name === node.name)?.loose === true;
-      case "unary": case "cast": return this.#loose(node.arg, cols);
+      case "unary": case "cast": case "as": return this.#loose(node.arg, cols);
       case "bin": return this.#loose(node.lhs, cols) || this.#loose(node.rhs, cols);
       case "decimalDiv": return this.#loose(node.num, cols) || this.#loose(node.den, cols);
       case "in": return this.#loose(node.arg, cols);
@@ -473,6 +473,13 @@ class Machine {
       }
       case "in": return this.#in(node, cols);
       case "agg": return this.#reduction(node, cols);
+      // A type stated is not converted: the values are the argument's, of the stated type, which a generated case states truly (§5.5).
+      case "as": {
+        const arg = this.prepare(node.arg, cols);
+        const ty = parseType(node.type);
+        if (ty.kind !== arg.ty.kind || ty.text !== arg.ty.text) return refuse(`${node.type} stated of ${arg.ty.text}, which only the server could say what it means`);
+        return { ...arg, ty };
+      }
       case "builtin": {
         // S19, by character: the lower case of each character beyond ASCII, as Unicode gives it and the servers compute it (pinned in
         // test/engine.test.ts), and a prefix or a needle found by its characters. A FixedString keeps its padding. NULL is NULL.

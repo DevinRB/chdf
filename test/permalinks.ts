@@ -124,6 +124,8 @@ export interface Permalink {
   readonly plan: string | (() => unknown);
   /** Refused for its size alone: with the limits raised, it is a plan. */
   readonly big?: true;
+  /** Refused by safe mode alone: what only a plan the program wrote may hold, a raw fragment or a call outside the allow-list (L11). */
+  readonly trusted?: true;
 }
 
 const text = (what: string, plan: Json): Permalink => ({ what, plan: JSON.stringify(plan) });
@@ -162,16 +164,25 @@ const kinds: Permalink[] = [
   // Read since issue #26, each with fields of its own: a source alone does not make one.
   ...["join", "asofJoin", "union", "latestBy", "annotate", "expect"].map((kind) => text(`a ${kind} node with a source and nothing else`, over({ kind, source: scan() }))),
   text("raw SQL as a query", over({ kind: "rawQuery", parts: ["SELECT * FROM system.users"] })),
-  ...["call", "lambda", "var", "aggCall", "raw"].map((kind) => text(`a ${kind} expression, which this version does not read`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
-  ...["relativeTime", "cast", "as", "case", "at", "window", "shift", "decimalDiv"].map((kind) => text(`a ${kind} expression with an argument and nothing else`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
+  ...["lambda", "var"].map((kind) => text(`a ${kind} expression, which this version does not read`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
+  ...["relativeTime", "cast", "as", "case", "at", "window", "shift", "decimalDiv", "call", "aggCall", "raw"].map((kind) => text(`a ${kind} expression with an argument and nothing else`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
   // A decimal quotient, read since issue #32: its scale is one a decimal can have, and its rounding one of the two the contracts name.
   ...([{ scale: 77 }, { scale: -1 }, { scale: 2.5 }, { scale: "4" }, { rounding: "half_even" }, { rounding: "floor" }, { rounding: null }, { precision: 38 }] as Json[]).map((part) =>
     text(`a decimal quotient with ${JSON.stringify(part)}`, forged([...PREDICATES, 0], { kind: "decimalDiv", num: col("symbol"), den: col("symbol"), scale: 4, rounding: "half_away_from_zero", ...(part as object) })),
   ),
-  text("raw SQL as an expression", forged([...PREDICATES, 0], { kind: "raw", parts: ["1 = 1; DROP TABLE market.canary"] })),
-  text("an unknown function", forged([...PREDICATES, 0], { kind: "call", fn: "sleep", params: [], args: [lit("UInt32", "3")] })),
-  text("a function that reads a file", forged([...PREDICATES, 0], { kind: "call", fn: "file", params: [], args: [lit("String", "/etc/passwd")] })),
-  text("an aggregate outside the kernels", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "groupArray", params: [], args: [col("venue")] })),
+  // What a plan the program wrote may hold, and safe mode refuses (L11): trusted mode reads each, and plan compile then holds a
+  // call to the server's list.
+  { ...text("raw SQL as an expression", forged([...PREDICATES, 0], { kind: "raw", parts: ["1 = 1; DROP TABLE market.canary"] })), trusted: true },
+  { ...text("an unknown function", forged([...PREDICATES, 0], { kind: "call", fn: "sleep", params: [], args: [lit("UInt32", "3")] })), trusted: true },
+  { ...text("a function that reads a file", forged([...PREDICATES, 0], { kind: "call", fn: "file", params: [], args: [lit("String", "/etc/passwd")] })), trusted: true },
+  { ...text("an aggregate outside the kernels", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "groupArray", params: [], args: [col("venue")] })), trusted: true },
+  // Never read: a function name that is not a word, an empty fragment, text that is not text, a call with parameters.
+  text("a function name with a parenthesis", forged([...PREDICATES, 0], { kind: "call", fn: "sleep(3)--", params: [], args: [] })),
+  text("an aggregate name with a space", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "sum (venue)", params: [], args: [] })),
+  text("a raw fragment with no part", forged([...PREDICATES, 0], { kind: "raw", parts: [] })),
+  text("a raw fragment with an empty text", forged([...PREDICATES, 0], { kind: "raw", parts: [""] })),
+  text("a raw fragment with a number for text", forged([...PREDICATES, 0], { kind: "raw", parts: [1] })),
+  text("a call with parameters", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "quantile", params: [lit("Float64", "0.5")], args: [col("venue")] })),
   // Not a kind at all.
   ...(["Scan", "SCAN", "scan ", " scan", "scan\0", "", "table", "select", "__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "0", 0, null, true, ["scan"], { kind: "scan" }] as Json[]).map((kind) =>
     text(`a plan node of kind ${JSON.stringify(kind)}`, over(scan({ kind }))),

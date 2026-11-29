@@ -129,7 +129,7 @@ test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thr
   const loaded: string[] = [];
   let slowest = 0;
   let big = 0;
-  for (const { what, plan, big: onlyBig } of permalinks) {
+  for (const { what, plan, big: onlyBig, trusted } of permalinks) {
     const value = typeof plan === "function" ? plan() : plan;
     ran.count = 0;
     // Text is finite, so it is also tried with the limits out of the way: what is only too big then loads, and
@@ -140,7 +140,7 @@ test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thr
       const started = performance.now();
       const result = outcome(value, options);
       slowest = Math.max(slowest, performance.now() - started);
-      const expected = onlyBig && options === ANY_SIZE ? "loaded" : "E-IR";
+      const expected = (onlyBig && options === ANY_SIZE) || (trusted && options.mode === "trusted") ? "loaded" : "E-IR";
       if (result !== expected) loaded.push(`${what}: ${result}`);
     }
     if (onlyBig) big++;
@@ -281,11 +281,18 @@ test("L11 [fixture]: an IR version of this major loads as it is written, and a n
 test("L11 [fixture]: loadPlan needs a mode, and both modes refuse what this version does not read", () => {
   for (const options of [null, {}, { mode: "unsafe" }, { mode: true }, { maxNodes: 5 }]) assert.equal(outcome(honest, options as never), "E-TYPE", JSON.stringify(options));
   assert.throws(() => (loadPlan as (json: unknown) => Plan)(honest), /E-TYPE: loadPlan needs a mode/);
+  const call = forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "call", fn: "sleep", params: [], args: [] });
+  const raw = forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "raw", parts: ["1"] });
   for (const mode of ["safe", "trusted"] as const) {
     assert.equal(outcome(honest, { mode }), "loaded");
     assert.equal(outcome({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } }, { mode, allowFunctions: ["sleep"] }), "E-IR");
-    assert.equal(outcome(forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "call", fn: "sleep", params: [], args: [] }), { mode, allowFunctions: ["sleep"] }), "E-IR");
+    // A call is read where its caller allows it, or the plan is trusted; a raw fragment only where the plan is trusted (L11).
+    assert.equal(outcome(call, { mode, allowFunctions: ["sleep"] }), "loaded");
+    assert.equal(outcome(call, { mode, allowFunctions: ["sleepy"] }), mode === "safe" ? "E-IR" : "loaded");
+    assert.equal(outcome(raw, { mode, allowFunctions: ["sleep"] }), mode === "safe" ? "E-IR" : "loaded");
   }
+  // The allow-list is a list of function names, and nothing else is.
+  for (const allowFunctions of ["sleep", [1], ["sleep()"], [""]]) assert.equal(outcome(honest, { mode: "safe", allowFunctions } as never), allowFunctions === "sleep" ? "E-TYPE" : "E-NAME", JSON.stringify(allowFunctions));
 });
 
 test("L11 [fixture]: a name is any text the server can hold, __proto__ and 2024 included, and a value is any text", () => {

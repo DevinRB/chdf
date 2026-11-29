@@ -43,7 +43,7 @@ export type X =
   | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
 
 /** An argument: an expression, a plain value or list of values, `param(name)` with no type, or an options object (`{ ddof: 0 }`). */
-export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, V>> };
+export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, V>> } | { readonly t: string };
 
 export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
 type NamedX = readonly [name: string, value: X];
@@ -199,6 +199,7 @@ function build(x: X, row: Row, left?: Row): any {
         if ("x" in arg) return build(arg, row, left);
         if ("v" in arg) return arg.v;
         if ("o" in arg) return arg.o;
+        if ("t" in arg) return spec(arg.t);
         reached.add(arg.optional ? "param.optional" : "param");
         return (arg.optional ? param.optional : param)(arg.p);
       });
@@ -553,6 +554,11 @@ class Drawing {
     // One criterion in ten, where there is text, is a test of it: from the stream of its own, so the other draws are as they were.
     const text = this.frame.cols.filter((c) => c.rt.kind === "string");
     if (text.length && this.texts() < 0.1) return this.textTest(text);
+    // Now and then a criterion with its own type stated, which `.as` does without converting (§5.5): a type a test can state truly.
+    if (this.texts() < 0.06) {
+      const stated = this.predicate(depth);
+      return { x: "call", method: "as", on: stated, args: [{ t: this.ex(stated).rt.nullable ? "Nullable(Bool)" : "Bool" }] };
+    }
     if (depth > 0 && this.chance(0.3)) {
       const how = this.pick(["and", "or", "not"]);
       const first = this.predicate(depth - 1);

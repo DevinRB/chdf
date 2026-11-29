@@ -124,8 +124,17 @@ test("L11 [fixture]: every plan a builder makes is a permalink: it loads from it
     const frame = make();
     const plan = frame.toIR();
     const text = canonicalize(plan);
+    // Safe mode reads a server function its caller allows, and no raw fragment (L11).
+    const named: string[] = [];
+    let raw = false;
+    everyNode(plan, (node) => ((node["kind"] === "call" || node["kind"] === "aggCall") && named.push(node["fn"] as string), (raw ||= node["kind"] === "raw")));
     for (const mode of ["safe", "trusted"] as const) {
-      const back = loadPlan(text, { mode });
+      if (mode === "safe" && raw) {
+        assert.throws(() => loadPlan(text, { mode, allowFunctions: named }), /^ChdfError: E-IR: The plan was refused: a raw sql fragment, which safe mode refuses/, name);
+        continue;
+      }
+      if (mode === "safe" && named.length) assert.throws(() => loadPlan(text, { mode, allowFunctions: named.slice(1) }), /which is not in allowFunctions/, name);
+      const back = loadPlan(text, { mode, allowFunctions: named });
       assert.equal(canonicalize(back), text, name);
       assert.equal(planHash(back), planHash(plan), name);
       everyNode(back, (node) => assert.ok(Object.isFrozen(node), name));
@@ -212,18 +221,17 @@ test("the loader reads what the builders write and nothing else: every kind, eve
 
 test("what the loader does not read has no builder: the contracts name it, and it refuses by name", () => {
   const read = new Set(Object.keys(Object.assign({}, TABLES[0], TABLES[1])));
-  for (const kind of ["view", "inline", "rawQuery", "call", "aggCall", "raw"]) {
+  for (const kind of ["view", "inline", "rawQuery"]) {
     assert.equal(read.has(kind), false, kind);
     assert.throws(() => loadPlan({ irVersion: "0.5.0", root: { kind } }, { mode: "trusted" }), /E-IR/);
   }
   // What would build one of them refuses by name, so no plan can hold one.
   const library = chdf as unknown as Record<string, (...args: unknown[]) => unknown>;
-  for (const name of ["expr", "sql", "connect"]) assert.equal(code(() => library[name]!()), "E-CAPABILITY", name);
+  for (const name of ["expr", "connect"]) assert.equal(code(() => library[name]!()), "E-CAPABILITY", name);
   // `catalog` is built, and the frames it makes are scans. A frame over a plan reads the plan as `loadPlan` does, which reads no such node.
   assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery" } })), "E-IR");
   assert.equal((model.db.probe.listed.toIR().root as { kind: string }).kind, "scan");
-  assert.equal(code(() => (chdf.fn as unknown as Record<string, () => unknown>)["sleep"]!()), "E-CAPABILITY");
-  assert.equal(code(() => (chdf.aggFn as unknown as Record<string, () => unknown>)["groupArray"]!()), "E-CAPABILITY");
+
   // What issue #114 ruled builds (decisions/0037), and what it ruled still refuses by name: each waits for a role
   // (A7), for the instant a date begins at, or for the fixture of S19.
   assert.equal(code(() => probe.c.n.mod(2)), "no error");
@@ -305,6 +313,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     catalog: [() => lib, snapshot],
     tableRef: [() => lib, "probe", "third", { n: t.UInt8 }],
     loadPlan: [() => lib, canonicalize(plan), { mode: "safe" }],
+    sql: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     canonicalize: [() => lib, plan],
     planHash: [() => lib, plan],
     rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],
@@ -1480,7 +1489,6 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling resample()": probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })),
     "Compiling ago() and last()": probe.filter((r) => r.ts.ge(ago("1h"))),
     "Compiling when() and fillNull()": probe.select((r) => ({ v: r.q.fillNull(0) })),
-    "Compiling as()": probe.select((r) => ({ v: r.s.as(t.UUID) })),
     "Compiling at()": probe.select((r) => ({ v: r.m.at("k") })),
     "Compiling shift()": ordered.select((r) => ({ v: r.n.diff() })),
     "Compiling cum()": ordered.select((r) => ({ v: r.n.sum().cum() })),

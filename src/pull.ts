@@ -25,7 +25,7 @@ import { canonical } from "./value.ts";
 
 // ---- the statements ------------------------------------------------------------
 //
-// All metadata: none scans data (spec §4.1). Each takes `{databases:Array(String)}`
+// All metadata: none scans data (spec §4.1). Each is sent with `{databases:Array(String)}`
 // and answers in text, so a count past 2^53 and a NULL total arrive as they are.
 
 export const STATEMENTS = {
@@ -38,6 +38,9 @@ export const STATEMENTS = {
     "SELECT database, table, name, toString(position) AS ordinal, type, comment, default_kind, toString(is_in_sorting_key) AS sorting, toString(is_in_primary_key) AS `primary`, " +
     "toString(is_in_partition_key) AS `partition`, toString(is_in_sampling_key) AS sampling, toString(data_compressed_bytes) AS compressed " +
     "FROM system.columns WHERE database IN {databases:Array(String)} ORDER BY database, table, position",
+  // What `fn` and `aggFn` are checked against (§5.5). These two do not read the databases: a function is the server's.
+  functions: "SELECT name, toString(is_aggregate) AS aggregate FROM system.functions ORDER BY name",
+  combinators: "SELECT name FROM system.aggregate_function_combinators ORDER BY name",
 } as const;
 
 export type Row = Readonly<Record<string, string | null>>;
@@ -49,6 +52,9 @@ export interface Pulled {
   /** The rows of each of `STATEMENTS`. */
   readonly tables: readonly Row[];
   readonly columns: readonly Row[];
+  /** Left out, the snapshot lists no function, and a frame of it compiles no call. */
+  readonly functions?: readonly Row[];
+  readonly combinators?: readonly Row[];
   /**
    * What a person declares that no schema says (spec §4.3). They are written into the snapshot as
    * `roles.annotated`, and the declared values of a dimension become that column's declared list.
@@ -786,7 +792,9 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     }];
   });
   for (const key of annotations.keys()) if (!used.has(key)) throw new Error(`the annotation of ${key} is of a table the server did not list with a column`);
-  return { snapshotVersion: "0.5", serverVersion: pulled.serverVersion, pulledAt: pulled.pulledAt, catalogVersion: versionOf(tables), tables, dictionaries };
+  const listed = (aggregate: string): string[] => (pulled.functions ?? []).filter((row) => row["aggregate"] === aggregate).map((row) => need(row, "name"));
+  const functions = pulled.functions && { scalar: listed("0"), aggregate: listed("1"), combinators: (pulled.combinators ?? []).map((row) => need(row, "name")) };
+  return { snapshotVersion: "0.5", serverVersion: pulled.serverVersion, pulledAt: pulled.pulledAt, catalogVersion: versionOf(tables), tables, dictionaries, ...(functions ? { functions: functions as never } : {}) };
 }
 
 // ---- the types `chdf pull` writes beside a snapshot (spec §4.6) ------------------------------

@@ -318,8 +318,15 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
     default:
       break;
   }
-  // `.as(type)` states a type nothing checks (§5.5): wherever a verb holds an expression, named by the output it makes where it makes one.
-  for (const [name, expr] of held(node)) for (const stated of typed(expr)) rely({ verdict: "assumed", source: "as", what: `${name === undefined ? "An expression" : `An expression of ${quote(name)}`} is taken to be ${stated}.`, verb });
+  // `.as(type)` states a type nothing checks, and a server function or a sql fragment is a node chdf cannot see into (§5.5):
+  // wherever a verb holds an expression, named by the output it makes where it makes one.
+  for (const [name, expr] of held(node)) {
+    const subject = name === undefined ? "An expression" : `An expression of ${quote(name)}`;
+    for (const part of typed(expr)) {
+      if (part.kind === "as") rely({ verdict: "assumed", source: "as", what: `${subject} is taken to be ${part.type}.`, verb });
+      else rely({ verdict: "opaque", source: part.kind === "call" ? "fn" : part.kind === "aggCall" ? "aggFn" : "sql", what: `${subject} rests on ${part.kind === "raw" ? "a sql fragment" : `the server ${part.kind === "call" ? "function" : "aggregate"} ${part.fn}`}, which chdf cannot see into.`, verb });
+    }
+  }
   return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}) });
 }
 
@@ -336,14 +343,14 @@ function held(node: PlanNode): (readonly [string | undefined, unknown])[] {
   return out;
 }
 
-/** The types `.as(type)` states inside an expression. */
-function typed(root: unknown): string[] {
-  const out: string[] = [];
+/** What an expression rests on that nothing checks: the types `.as(type)` states, the server's functions and the sql fragments. */
+function typed(root: unknown): Extract<Node, { kind: "as" | "call" | "aggCall" | "raw" }>[] {
+  const out: Extract<Node, { kind: "as" | "call" | "aggCall" | "raw" }>[] = [];
   const todo: unknown[] = [root];
   while (todo.length) {
     const part = todo.pop();
     if (part === null || typeof part !== "object") continue;
-    if ((part as Node).kind === "as") out.push((part as Extract<Node, { kind: "as" }>).type);
+    if (/^(as|call|aggCall|raw)$/.test((part as Node).kind)) out.push(part as Extract<Node, { kind: "as" | "call" | "aggCall" | "raw" }>);
     for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
   }
   return out;

@@ -11,7 +11,7 @@ import type * as C from "../spec/contracts.ts";
 import { catalog as catalogImpl } from "./catalog.ts";
 import { fnName, ident } from "./classify.ts";
 import { ChdfError, notYet } from "./errors.ts";
-import { ago as agoImpl, count as countImpl, law as lawImpl, literal, param as paramImpl, when as whenImpl } from "./expr.ts";
+import { ago as agoImpl, count as countImpl, law as lawImpl, literal, param as paramImpl, rawSql, serverCall, when as whenImpl } from "./expr.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
 import { loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
@@ -37,22 +37,26 @@ export const law = lawImpl as unknown as typeof C.law;
 // and refuses by name instead of failing as "not a function". dogfood/coverage.ts
 // counts these, so nothing here is updated by hand when one is built.
 const later = <T>(name: string): T => ((): never => notYet(`${name}()`)) as unknown as T;
-const laterNamespace = <T>(name: string): T =>
-  new Proxy(Object.freeze({}), {
-    // Not thenable (L1), and quiet for symbols so that a console can print it.
-    has: (_, key) => typeof key === "string" && key !== "then",
-    get: (_, key) => (typeof key === "symbol" || key === "then" ? undefined : notYet(`${name}.${key}`)),
-  }) as T;
 
 /** The roles of a plan's output: the plan bound to the snapshot's tables, with the roles each has there (spec §8.1). */
 export const rolesOf = takes("rolesOf", 2, (plan: unknown, snapshot: unknown): unknown => (catalogImpl(snapshot) as { frame(plan: unknown): { roles(): unknown } }).frame(plan).roles()) as unknown as typeof C.rolesOf;
 export const expr = later<typeof C.expr>("expr");
-export const sql = later<typeof C.sql>("sql");
+/** `sql\`...\``: a raw fragment (§5.5). Opaque, and refused in safe mode (L11). */
+export const sql = ((strings: TemplateStringsArray, ...values: unknown[]) => rawSql(strings, values)) as unknown as typeof C.sql;
 export const connect = later<typeof C.connect>("connect");
 export const toSource = later<typeof C.toSource>("toSource");
 export const parseSource = later<typeof C.parseSource>("parseSource");
-export const fn = laterNamespace<C.FnNamespace>("fn");
-export const aggFn = laterNamespace<C.AggFnNamespace>("aggFn");
+/**
+ * `fn.<name>` and `aggFn.<name>` (§5.5): any name that is a function name by its grammar is a property, and its call is a node.
+ * Neither is thenable (L1), and both are quiet for symbols, so that a console can print them.
+ */
+const calls = <T>(aggregate: boolean): T =>
+  new Proxy(Object.freeze(Object.create(null) as object), {
+    has: (_, key) => typeof key === "string" && key !== "then",
+    get: (_, key) => (typeof key === "symbol" || key === "then" ? undefined : (fnName(key), (...args: unknown[]) => serverCall(key, args, aggregate))),
+  }) as T;
+export const fn = calls<C.FnNamespace>(false);
+export const aggFn = calls<C.AggFnNamespace>(true);
 /** The two classifiers are built (spec §3.1 rule 8); the constructors beside them are not yet. */
 export const build: C.Builders = Object.freeze({
   planOf: later<C.Builders["planOf"]>("build.planOf"),

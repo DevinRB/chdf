@@ -10,7 +10,7 @@
 
 import type { CatalogSnapshot, Dimension, FixedDuration, FrameRoles, Measure, RoleDrop, Roles, TableRoles } from "../spec/contracts.ts";
 import { ChdfError } from "../src/errors.ts";
-import { count, lit, param, t } from "../src/index.ts";
+import { count, fn, lit, param, sql, t } from "../src/index.ts";
 import { catalog } from "../src/catalog.ts";
 import type { Fr } from "../src/frame.ts";
 import { snapshotOf, table, type Columns } from "./snapshots.ts";
@@ -34,13 +34,17 @@ const kindOf = (type: string): "string" | "time" | "number" => (type.includes("S
 
 /** The snapshot of the two tables with the roles given. */
 export function snapshot(trades: TableRoles, quotes: TableRoles): CatalogSnapshot {
-  return snapshotOf([{ ...table("m", "trades", TRADES), roles: trades }, { ...table("m", "quotes", QUOTES), roles: quotes }]);
+  // With the one server function the cases call, so that `fn.*` is held to a list (§5.5).
+  return { ...snapshotOf([{ ...table("m", "trades", TRADES), roles: trades }, { ...table("m", "quotes", QUOTES), roles: quotes }]), functions: { scalar: ["identity"], aggregate: [], combinators: [] } as never };
 }
 
 // ---- a case, as data -----------------------------------------------------------------------------
 
-/** A value in a projection: a column as it is, a sum or a difference of two, a float with NaN made NULL, or something of no role. */
-export type Value = { readonly c: string } | { readonly sum: readonly [string, string] } | { readonly diff: readonly [string, string] } | { readonly nan: string } | { readonly twice: string };
+/**
+ * A value in a projection: a column as it is, a sum or a difference of two, a float with NaN made NULL, or something of no role:
+ * twice a number, or a column through a server function or a sql fragment, with its type stated (spec §5.5, verbs.json `fn.*`, `sql`).
+ */
+export type Value = { readonly c: string } | { readonly sum: readonly [string, string] } | { readonly diff: readonly [string, string] } | { readonly nan: string } | { readonly twice: string } | { readonly fn: string } | { readonly raw: string };
 export interface Reduction {
   readonly name: string;
   readonly kernel: "sum" | "mean" | "first" | "last" | "min" | "max" | "count" | "quantile" | "std" | "wavg" | "ewm";
@@ -84,7 +88,11 @@ export interface Case {
 
 // ---- the case as a frame ------------------------------------------------------------------------
 
-const value = (r: Row, v: Value): any => ("c" in v ? r[v.c] : "sum" in v ? r[v.sum[0]].add(r[v.sum[1]]) : "diff" in v ? r[v.diff[0]].sub(r[v.diff[1]]) : "nan" in v ? r[v.nan].nanToNull() : r[v.twice].mul(2));
+/** What a server function or a fragment gives, stated to be the type of the column it was given. */
+const stated = (made: any, like: any): any => made.as({ rt: like.rt, text: like.rt.nullable ? `Nullable(${like.rt.text})` : like.rt.text });
+const value = (r: Row, v: Value): any =>
+  "c" in v ? r[v.c] : "sum" in v ? r[v.sum[0]].add(r[v.sum[1]]) : "diff" in v ? r[v.diff[0]].sub(r[v.diff[1]]) : "nan" in v ? r[v.nan].nanToNull()
+  : "fn" in v ? stated(fn.identity!(r[v.fn]), r[v.fn]) : "raw" in v ? stated(sql`${r[v.raw]}`, r[v.raw]) : r[v.twice].mul(2);
 const record = (r: Row, exprs: readonly (readonly [string, Value])[]): Row => Object.fromEntries(exprs.map(([name, v]) => [name, value(r, v)]));
 function reduction(r: Row, m: Reduction): any {
   const of = value(r, m.of);
@@ -650,10 +658,11 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     const roll = next();
     const two = (): readonly [string, string] => [column(numbers), column(numbers)];
     if (guesses.length && roll < 0.12) return guessed();
+    if (roll >= 0.86) return next() < 0.5 ? { fn: column() } : { raw: column() };
     if (roll < 0.4 || !numbers.length) return { c: next() < 0.5 && names.includes(name) ? name : column() };
     if (roll < 0.62) return { sum: two() };
     if (roll < 0.75) return { diff: two() };
-    if (roll < 0.85 && floats.length) return { nan: names.includes(name) && floats.includes(name) ? name : pick(floats) };
+    if (roll < 0.82 && floats.length) return { nan: names.includes(name) && floats.includes(name) ? name : pick(floats) };
     return { twice: column(numbers) };
   };
   const reductions = (): Reduction[] =>

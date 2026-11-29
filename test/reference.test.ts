@@ -101,6 +101,9 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.advise": "reads a plan and adds nothing to it: test/catalog.test.ts holds it to S25",
   "Frame.roles": "reads a plan and adds nothing to it: test/roles.test.ts holds it to §8.1",
   "Frame.info": "describes a plan's columns and adds nothing to it: test/info.test.ts holds it to §4.4",
+  fn: "a server function, which only the server can evaluate: test/engine.test.ts pins what it lowers to",
+  aggFn: "a server aggregate, which only the server can evaluate: test/engine.test.ts pins what it lowers to",
+  sql: "a raw fragment, which only the server can read: test/engine.test.ts pins what it lowers to",
   "Catalog.info": "describes a catalog's tables, not a part of a plan: test/info.test.ts holds it",
   "Frame.ledger": "a report of what a plan proves and relies on, not a part of it: test/evidence.test.ts holds it",
   "Frame.withRoles": "says what the columns mean and writes no SQL: test/roles.test.ts holds every generated plan with one in it to the SQL of the plan without",
@@ -130,7 +133,7 @@ const NOT_COMPILED: readonly string[] = [
   // Constructors whose nodes wait with them; and the causal law, which checkCausal proves (M2).
   "ago", "when", "law.causal",
   // Operators: the rest of pass 1 (A6).
-  "CoreOps.fillNull", "CoreOps.cast", "CoreOps.as", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
+  "CoreOps.fillNull", "CoreOps.cast", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
   // What needs a total order within the group (A7) or a window (M2): the scopes of decision 0041 that wait.
   "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift", "NumericKernels.ewm", "NumericKernels.diff",
   "AggOps.cum", "AggOps.over",
@@ -700,16 +703,23 @@ test("the interpreter agrees with the server on the dogfood fixture: every quest
   /** The questions whose answer rests on something the spec leaves open, and on what. */
   const open: Record<string, string[]> = {};
   let answered = 0;
+  /** The questions that call a server function, which only the server can evaluate (§5.5): the engine answers them alone. */
+  const server = new Set<string>();
   for (const question of questions) {
     const pinned = pinnedRows(question.id);
     if (!pinned) continue;
     const plan = JSON.parse(JSON.stringify(question.frame(NOW).toIR())) as Plan;
+    if (/"kind":"(call|aggCall|raw)"/.test(JSON.stringify(plan))) {
+      server.add(question.id);
+      continue;
+    }
     const answer = interpret(plan, tables);
     assert.equal(compare(pinned, answer), undefined, question.id);
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
     answered++;
   }
-  assert.equal(answered, questions.filter((q) => pinnedRows(q.id)).length);
+  assert.deepEqual([...server], ["opened-weeks"]);
+  assert.equal(answered + server.size, questions.filter((q) => pinnedRows(q.id)).length);
   assert.ok(answered >= 13, `${answered} questions answer`);
 });
 
