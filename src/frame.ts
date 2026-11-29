@@ -444,11 +444,9 @@ export class Fr {
   }
 
   join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown }): Fr {
-    if (options?.knownAt !== undefined) {
-      if (options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) is "later".');
-      notYet('join({ knownAt: "later" })', "Join without it: the role is dropped and reported, and can be declared again after the join (https://github.com/DevinRB/chdf/issues/208).");
-    }
+    if (options?.knownAt !== undefined && options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) is "later".');
     const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
+    const knownAt = options.knownAt === "later" ? this.#later(other, how) : undefined;
     const where: Node[] = [];
     if (options.where !== undefined) criteria(call(options.where, "where", namespace(this.cols, undefined, "left"), namespace(other.cols, undefined, "right")), where);
     const node: PlanNode = {
@@ -462,8 +460,29 @@ export class Fr {
       expect: choice(options.expect ?? "m:m", "expect", ...CARDINALITIES),
       validate: choice(options.validate ?? false, "validate", ...FLAGS),
       rightSuffix,
+      ...(knownAt ? { knownAt } : {}),
     };
     return this.#make(node, cols, [other]);
+  }
+
+  /**
+   * `join({ knownAt: "later" })` (§8.1, decisions 0057 and 0062): the `knownAt` columns of the two sides, which must both be there
+   * and of one type, NULL or not alike. A semi join's row is known at its earliest match, and an anti join's row has nothing beside
+   * it: neither takes it.
+   */
+  #later(other: Fr, how: string): readonly [string, string] {
+    const meanwhile = "Join without knownAt: the role is dropped and reported, and can be declared again after the join.";
+    if (how !== "inner" && how !== "left") fail("E-ROLE", `join({ knownAt: "later" }) is for an inner or a left join. ${how === "semi" ? "A row of a semi join is known at its earliest match, which takes an aggregation" : "A row of an anti join has nothing beside it, and is known when it was"}.`, { suggestion: meanwhile });
+    const [mine, theirs] = [this.#facts.roles, other.#facts.roles];
+    for (const [side, roles] of [["left", mine], ["right", theirs]] as const) {
+      if (!roles.knownAt) fail("E-ROLE", `join({ knownAt: "later" }) takes the later of the two sides' knownAt columns, and the ${side} side has ${roles.assumedLag ? "only an assumedLag, which says no instant" : "none"}.`, { suggestion: `Declare the ${side} side's with withRoles({ knownAt: { column } }). ${meanwhile}` });
+    }
+    const pair = Object.freeze([mine.knownAt!.column, theirs.knownAt!.column] as const);
+    // Of one type, NULL or not alike: the left side's column keeps its type, which can be NULL where the right side's can.
+    const [a, b] = [this.#has(pair[0]).rt, other.#has(pair[1]).rt];
+    const text = (rt: typeof a): string => (rt.nullable ? `Nullable(${rt.text})` : rt.text);
+    if (text(a) !== text(b)) fail("E-TYPE", `join({ knownAt: "later" }) takes the later of two columns of one type: ${JSON.stringify(pair[0])} is ${text(a)} on the left and ${JSON.stringify(pair[1])} is ${text(b)} on the right.`, { suggestion: "Bring one side's knownAt column to the other's type, NULL or not alike, before the join." });
+    return pair;
   }
 
   asofJoin(

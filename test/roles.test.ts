@@ -63,6 +63,7 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
   const seen = {
     steps: 0,
+    "a join that keeps the later knownAt": 0,
     "a role lost": 0,
     "roles all kept": 0,
     "a pick that folded": 0,
@@ -87,8 +88,9 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
       seen.steps++;
       made = frame;
       if (!after) {
-        // Which refusal: the sum of a level, each roll-up of a ratio, a declaration with no event time, a default with none.
-        const kind = /sums /.exec(refused!.message)?.[0] ?? /takes the (\w+) of/.exec(refused!.message)?.[1] ?? /do not hold together|no event time/.exec(refused!.message)![0];
+        // Which refusal: the sum of a level, each roll-up of a ratio, a join that keeps the later knownAt of sides that cannot, a
+        // declaration with no event time, a default with none.
+        const kind = /join\(\{ knownAt: "later" \}\)/.exec(refused!.message)?.[0] ?? /sums /.exec(refused!.message)?.[0] ?? /takes the (\w+) of/.exec(refused!.message)?.[1] ?? /do not hold together|no event time/.exec(refused!.message)![0];
         return void (refusals[kind] = (refusals[kind] ?? 0) + 1);
       }
       const lost = after.dropped.slice(before.dropped.length);
@@ -98,6 +100,7 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
       // A `knownAt` that was not folded before the pick: folded by it, or held by a filter.
       if (step.verb === "latestBy" && before.roles.knownAt && !before.roles.knownAt.collapsed) seen[after.roles.knownAt?.collapsed ? "a pick that folded" : "a pick a filter held"]++;
       if (step.verb === "union" && after.inferred.length) seen["a union with an inferred role"]++;
+      if (step.verb === "join" && step.knownAt && after.roles.knownAt) seen["a join that keeps the later knownAt"]++;
       // A role one input has by inference and another by annotation: the chain's, or the table's as it is among the others.
       const guessed = (key: string): boolean => before.inferred.includes(key as "eventTime") || (step.verb === "union" && step.others.some((other) => !Object.keys(other).length) && key in c.trades.inferred && !(key in c.trades.annotated));
       if (step.verb === "union" && (["eventTime", "entityKeys"] as const).some((key) => key in after.roles && !after.inferred.includes(key) && guessed(key))) seen["a union of a role inferred and the same annotated"]++;
@@ -144,7 +147,7 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
   const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];
   assert.deepEqual([[...lostRoles].sort(), [...keptRoles].sort()], [ROLES, ROLES]);
-  assert.deepEqual(Object.keys(refusals).sort(), ["do not hold together", "ewm", "mean", "no event time", "sum", "sums ", "wavg"]);
+  assert.deepEqual(Object.keys(refusals).sort(), ["do not hold together", "ewm", "join({ knownAt: \"later\" })", "mean", "no event time", "sum", "sums ", "wavg"]);
   for (const [kind, n] of Object.entries(refusals)) assert.ok(n >= CASES / 1000, `refused for ${kind}: ${n}`);
 
   // The shrinker finds the part that matters: a property that fails on any union shrinks to a union alone, over tables with no role.

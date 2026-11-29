@@ -45,6 +45,8 @@ export type PlanNode =
       readonly expect: JoinCardinality;
       readonly validate: boolean;
       readonly rightSuffix: string;
+      /** `knownAt: "later"`: the two sides' `knownAt` columns, the later of which the left side's column holds (decision 0062). */
+      readonly knownAt?: readonly [left: string, right: string];
     }
   | {
       readonly kind: "asofJoin";

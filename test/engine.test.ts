@@ -661,6 +661,34 @@ test("S6, S8 [fixture]: a condition on the left side of a left, semi or anti joi
   assert.throws(() => l.join(r, { on: "e", how: "left", where: (ll, rr) => ll.d.lt(rr.d) }).sql(), /E-CAPABILITY: Compiling a condition on both sides of a left join/);
 });
 
+test("L12, S8 [fixture]: join({ knownAt: \"later\" }) writes the later of the two sides' knownAt into the left side's column, NULL where either is and the left side's own where the row met nothing, and keeps the role, under both values of join_use_nulls and of the server's NULL in greatest", () => {
+  db.exec("CREATE TABLE market.kal (id UInt8, k Int32, at Nullable(DateTime('UTC'))) ENGINE = Memory");
+  db.exec("INSERT INTO market.kal VALUES (1, 1, '2026-01-01 10:00:00'), (2, 2, '2026-01-01 10:00:00'), (3, 3, '2026-01-01 12:00:00'), (4, 4, '2026-01-01 09:00:00'), (5, 5, NULL)");
+  db.exec("CREATE TABLE market.kar (k Int32, at Nullable(DateTime('UTC')), v String) ENGINE = Memory");
+  db.exec("INSERT INTO market.kar VALUES (1, '2026-01-01 11:00:00', 'a'), (2, '2026-01-01 09:00:00', 'b'), (4, NULL, 'd'), (5, '2026-01-01 08:00:00', 'e')");
+  const l = tableRef("market", "kal", { id: t.UInt8, k: t.Int32, at: t.Nullable(t.DateTime("UTC")) }).withRoles({ knownAt: { column: "at" } });
+  const r = tableRef("market", "kar", { k: t.Int32, at: t.Nullable(t.DateTime("UTC")), v: t.String }).withRoles({ knownAt: { column: "at" } });
+  const legacy = db.query("SELECT count() AS n FROM system.settings WHERE name = 'least_greatest_legacy_null_behavior'")[0]?.["n"] === "1" ? both : [undefined];
+  for (const how of ["inner", "left"] as const) {
+    const joined = l.join(r, { on: "k", how, knownAt: "later" });
+    // The role stays on the left side's column.
+    assert.deepEqual(joined.roles().roles.knownAt, { column: "at" }, how);
+    for (const join_use_nulls of both) {
+      for (const flag of legacy) {
+        const settings = { join_use_nulls, ...(flag === undefined ? {} : { least_greatest_legacy_null_behavior: flag }) };
+        assert.deepEqual(db.run(joined.select("id", "at").sortBy("id"), settings).map((row) => `${row["id"]} ${row["at"]}`), [
+          "1 2026-01-01 11:00:00", "2 2026-01-01 10:00:00", ...(how === "left" ? ["3 2026-01-01 12:00:00"] : []), "4 null", "5 null",
+        ], `${how} ${JSON.stringify(settings)}`);
+      }
+    }
+  }
+  // The control: the server's own greatest skips NULL unless told otherwise, so it alone is not the later of the two.
+  if (legacy.length === 2) assert.deepEqual(db.query("SELECT greatest(toDateTime('2026-01-01 09:00:00', 'UTC'), CAST(NULL AS Nullable(DateTime('UTC')))) AS g SETTINGS least_greatest_legacy_null_behavior = 0")[0], { g: "2026-01-01 09:00:00" });
+  // Two columns that are not of one type, NULL or not alike, do not make one.
+  const plain = tableRef("market", "kal", { id: t.UInt8, k: t.Int32, at: t.DateTime("UTC") }).withRoles({ knownAt: { column: "at" } });
+  assert.throws(() => plain.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) takes the later of two columns of one type: "at" is DateTime\('UTC'\) on the left and "at" is Nullable\(DateTime\('UTC'\)\) on the right/);
+});
+
 test("S2 [fixture]: NULLs sort last in both directions", () => {
   const venues = (dir: "asc" | "desc") => db.run(trades.select("venue").sortBy({ by: "venue", dir })).map((row) => row["venue"]);
   assert.deepEqual(venues("asc"), ["ARCA", "NYSE", null, null]);

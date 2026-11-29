@@ -746,8 +746,16 @@ class Printer {
       return [equal, " AND (", tag(mine, x, 0, l.seen), " = ", tag(theirs, y, 2, r.seen), ")"];
     });
     // The left side's columns, the keys among them; then, but in a semi or an anti join, the right side's other columns, each under
-    // its own name or with the suffix where the left side has the name (S9), and NULL where the row met nothing (S8).
-    const cols: Column[] = [...l.cols.values()];
+    // its own name or with the suffix where the left side has the name (S9), and NULL where the row met nothing (S8). With
+    // `knownAt: "later"` the left side's knownAt column is the later of the two: NULL where either is, whatever the server does
+    // with NULL in `greatest`, and its own where the row met nothing (decision 0062).
+    const cols: Column[] = [...l.cols.values()].map((c) => {
+      if (!node.knownAt || c.name !== node.knownAt[0]) return c;
+      const theirs = r.cols.get(node.knownAt[1])!;
+      const both: Frag = ["greatest(", c.sql!, ", ", theirs.sql!, ")"];
+      const later: Frag = c.rt.nullable || theirs.rt.nullable ? ["if(isNull(", c.sql!, ") OR isNull(", theirs.sql!, "), NULL, ", both, ")"] : both;
+      return { ...c, sql: span(at, ...(node.how === "left" ? ["if(", r.seen!, " = 1, ", later, ", ", c.sql!, ")"] : [later])), size: 3, named: at };
+    });
     if (node.how === "inner" || node.how === "left") {
       for (const c of r.cols.values()) {
         if (keys.has(c.name) || c.name === SEEN) continue;

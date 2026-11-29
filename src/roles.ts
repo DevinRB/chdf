@@ -375,7 +375,9 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   // The row is known when both halves are, which is a column of neither side: and a row of a semi join is there once a
   // match is known. A row of an anti join has nothing beside it, and was there from when it was known.
   // `assumedLag` stands in for a `knownAt`, on either side.
-  if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) go(key, "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.");
+  // With `knownAt: "later"` the join writes the later of the two into the left side's column, and the role stays on it (decision 0062).
+  const later = node.kind === "join" && node.knownAt !== undefined;
+  if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) if (!(later && key === "knownAt")) go(key, "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.");
   go("lateness", "A row of the right side that arrives adds to the rows of any event time, or changes them.");
   // A row that meets several of the other side is there once for each: nothing tells its copies apart, and what it adds
   // up to is counted once for each. An as-of join gives a left row one match at most, and a right row to any number; and a
@@ -416,8 +418,8 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     }
     (out as Record<string, unknown>)[key] = listOf(list);
   }
-  // Revisions folded on either side are folded in what is joined of them.
-  return after(left, verb, out, inferred, drops, left.bounded, left.folded || right.folded);
+  // Revisions folded on either side are folded in what is joined of them. The later of two instants is held to one where both are.
+  return after(left, verb, out, inferred, drops, left.bounded && (!later || right.bounded), left.folded || right.folded);
 }
 
 /** The roles of a union: each where every input has it, and the same (§8.1). */
