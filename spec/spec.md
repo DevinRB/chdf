@@ -113,7 +113,7 @@ Each test is labelled with the strength of its evidence (§14): *property* means
 5. **No generated identifiers.** Node identity is structural, so the same chain built twice hashes the same. A lambda's variable is named by its level, `v` and the number of lambda variables already in scope where it is bound: the parameter of an outermost lambda is `v0`, a lambda inside it goes on counting, and two lambdas side by side each start from the same number. A name that follows from the structure is not a generated one, and `loadPlan` reads a lambda with exactly those names and a variable only where one of them is in scope.
 6. **No lowering decisions.** Clause placement, sentinel injection, codec wrappers and `FINAL` resolution belong to the compiler.
 7. **Core nodes only.** Sugar verbs (`last`, `valueCounts`, `distinctValues`, `nanToNull`, `agg`) and packs (§5.6) expand when called, before a plan exists. Core includes a `lambda` expression, so an iterative solver expands to `arrayFold`, and `arr.map` and `arr.filter` take a function.
-8. **Every string that reaches SQL text is classified:** identifier (quoted), function name (checked against the server's list, or an allow-list in safe mode), or type string (checked against the type grammar). Everything else is a bound value (L8). A built-in is named by chdf's own name, from a closed list (§5.1), and that name never reaches SQL text: the printer owns the server function, as it does a kernel's.
+8. **Every string that reaches SQL text is classified:** identifier (quoted), function name (checked against the server's list, or an allow-list in safe mode), type string (checked against the type grammar), or the text of a `sql` fragment, which is the program's own, only a trusted plan holds, and is written as it is (§5.5). Everything else is a bound value (L8). A built-in is named by chdf's own name, from a closed list (§5.1), and that name never reaches SQL text: the printer owns the server function, as it does a kernel's.
 
 **What a plan holds, and what it leaves out.** A plan holds everything that can change a result, a verdict or an error, and nothing else.
 - *In the plan:* verbs, expressions, and the three declarations the compiler acts on. A stated type (`.as(type)`) is an `as` node, stated roles (`withRoles`) an `annotate` node, and stated laws (`expect`) an `expect` node. A declaration is about the frame at the point where it is made, so each is a node and none is a field of the plan. Every consumer must meet the laws a plan carries before compiling (§8.3).
@@ -215,7 +215,7 @@ The catalog is what a user meets first and what chdf leans on most (I1). Before 
 
 Tables outside the eager scope are name-only handles. `await table.open()` reads that table's columns and returns the full frame. Until then the handle's `c` is empty and its verbs throw `E-UNOPENED`. A table described by a `chdf pull` snapshot is always open. The memoised promise is cleared on rejection, so one network failure does not poison later calls.
 
-**Introspection.** Two metadata statements read the eager scope: one of `system.tables`, with each definition, and one of `system.columns`. All of it is metadata: none of it scans data.
+**Introspection.** Two metadata statements read the eager scope: one of `system.tables`, with each definition, and one of `system.columns`. Two more read the server's functions, which belong to no database: `system.functions` and `system.aggregate_function_combinators`, against which `fn.*` and `aggFn.*` are checked (§5.5). All of it is metadata: none of it scans data.
 
 | Read | From | Used for |
 | :-- | :-- | :-- |
@@ -485,6 +485,15 @@ There is no assignment, member access or statement syntax. The grammar is publis
 
 - **`fn.<name>(...args)`** calls any scalar function the server lists, and **`aggFn.<name>(...args)`** any aggregate. Arguments are expressions or parameters. The return type comes from the type table if known, else from the server (§6.2).
 - **`sql`** is a tagged template producing a raw fragment. Interpolations become parameters or spliced expressions. ``chdf.query(sql`SELECT ...`)`` is a frame source whose schema comes from `DESCRIBE`.
+
+What each takes and gives (decision 0055):
+
+- **Arguments.** An expression is a node. A plain value is a literal of its own type, so it travels as a parameter: an integer `Int64`, any other number `Float64`, a `bigint` `Int64`, else `UInt64`, else `Int256`, a string `String`, a boolean `Bool`, a `Date` `DateTime64(3, 'UTC')`. A parameter needs a type of its own, `param(name, type)`: nothing beside it gives one (S25). `null` waits for `lit(null, type)`.
+- **Grain.** A call or a fragment is a reduction where what it holds is, and else a row expression; it may not hold both (`E-COMBO`). An aggregate holds row expressions and is a reduction. A fragment whose own text reduces, such as ``sql`sum(${x})` ``, is still a row expression: a server aggregate is called with `aggFn`.
+- **Type.** The type table knows no server function yet, so what a call or a fragment gives has no type offline: it can be selected, grouped by and tested for NULL, and takes no other operator until `.as(type)` states one (`E-TYPE`).
+- **The name.** A call is held at plan compile to the list of functions of the server that the catalog snapshot of the plan's tables was pulled from: a name it does not list is `E-NAME`, a scalar called with `aggFn` or an aggregate with `fn` is `E-TYPE`, since an aggregate in a row expression would make the whole query an aggregation. An aggregate is one the server lists, or one followed by combinators the server lists (`sumIf`, `uniqStateIf`). A frame whose tables are in no such list, a `tableRef` among them, compiles no call, unless the plan was read in safe mode with the name in `allowFunctions`, which is then the check. Names are matched as written.
+- **The text.** A fragment's text is written as it is, the whole in parentheses and each interpolation in parentheses of its own, so a fragment is one operand. Its text names no column: a column goes in as an interpolation, since the stage it is read in names it.
+- **Parameters of a call.** `params`, the parameters of a parametric aggregate such as `quantile(0.5)(x)`, are empty: no builder writes them yet, and `loadPlan` refuses a call that has some.
 
 Both mark their output **opaque**: roles are dropped (L12), `checkCausal` reports the node, pruning does not look inside it, and safe mode and `seal` refuse it unless allow-listed.
 
@@ -1122,7 +1131,7 @@ Milestones are ordered by risk. The first answers questions. `docs/history/imple
 | O-5 | Exact quantiles of `Decimal` columns. | M1 |
 | O-6 | Checked 64-bit arithmetic. | M1 |
 | O-7 | Which deployments accept bearer tokens. | M0 |
-| O-8 | The `fn` namespace: a generated static list, or built at connect? A static list also lets `fn.<name>` type-check under `noUncheckedIndexedAccess`, which an index signature does not. | M1 |
+| O-8 | The `fn` namespace: a generated static list, or built at connect? A static list also lets `fn.<name>` type-check under `noUncheckedIndexedAccess`, which an index signature does not. **Closed by decision 0055:** neither. The namespace keeps the contracts' index signature, and is checked rather than typed: against the server's list in the catalog snapshot at plan compile. | M1 |
 | O-9 | When framing's base64 cost is worth paying. | M0 |
 | O-11 | Can a time window that excludes later same-timestamp rows be expressed without switching to a `rows:` frame? | M2 |
 | O-14 | Rounding modes beyond half-away and truncation need a remainder-aware division. Specify them or drop them. | M1 |

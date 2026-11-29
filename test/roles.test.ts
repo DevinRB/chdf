@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, count, fn, loadPlan, rolesOf, sql as rawSql, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, count, loadPlan, rolesOf, t, tableRef } from "../src/index.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
 import { applySteps, generateCase, rng, tableOf } from "./generate.ts";
@@ -38,7 +38,8 @@ function refusal(run: () => unknown): { code: string; message: string } | undefi
 }
 /** A plan as its canonical bytes, and read back from them. */
 const bytes = (frame: { toIR(): unknown }): string => canonicalize(frame.toIR() as never);
-const read = (text: string): any => loadPlan(text, { mode: "safe" });
+// A plan with a server call or a fragment is one this program wrote, and read back trusted: safe mode refuses what it holds (L11).
+const read = (text: string): any => loadPlan(text, { mode: /"kind":"(raw|call|aggCall)"/.test(text) ? "trusted" : "safe" });
 /** The trades with these roles annotated, as a catalog gives them. */
 const trades = (annotated: Roles, inferred: Roles = {}): any => tablesOf({ trades: { inferred, annotated }, quotes: NONE }).trades;
 const dropped = (roles: FrameRoles): string[] => roles.dropped.map((drop) => `${drop.role}${drop.column === undefined ? "" : ` ${drop.column}`} @${drop.verb}`);
@@ -51,8 +52,6 @@ const TIME = ["resample().agg()"];
 const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
   // A scan with FINAL is not a plan this version loads.
   FINAL: () => read(bytes(tableRef("m", "t", { x: t.UInt8 })).replace('"final":false', '"final":true')),
-  "fn.*": () => (fn as unknown as Record<string, () => unknown>)["abs"]!(),
-  sql: () => (rawSql as unknown as (text: string) => unknown)("1"),
 };
 
 test("L12 [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
@@ -83,6 +82,8 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
     let made: Fr | undefined;
     const wrong = violates(c, (step, before, after, refused, frame) => {
       reached[ROW_OF[step.verb]] = (reached[ROW_OF[step.verb]] ?? 0) + 1;
+      // A server function's output and a fragment's are the rows `fn.*` and `sql` of verbs.json, wherever a projection makes one.
+      if (step.verb === "assign" || step.verb === "selectAs") for (const [, v] of step.exprs) for (const row of ["fn" in v ? "fn.*" : "raw" in v ? "sql" : ""].filter(Boolean)) reached[row] = (reached[row] ?? 0) + 1;
       seen.steps++;
       made = frame;
       if (!after) {

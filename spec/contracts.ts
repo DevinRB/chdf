@@ -344,8 +344,21 @@ export interface CatalogSnapshot {
   readonly catalogVersion: string;
   readonly tables: readonly TableInfo[];
   readonly dictionaries: readonly DictionaryInfo[];
+  /**
+   * The functions the server lists, against which `fn.*` and `aggFn.*` are checked at plan compile (§3.1 rule 8, §5.5).
+   * Absent from a snapshot pulled without them: a frame of its tables then compiles no call.
+   */
+  readonly functions?: ServerFunctions;
   /** From `chdf pull --profile`. Absent in any snapshot meant for a public build unless allow-listed. */
   readonly observations?: readonly Observations[];
+}
+
+/** What `system.functions` and `system.aggregate_function_combinators` list, each in name order. */
+export interface ServerFunctions {
+  readonly scalar: readonly FnName[];
+  readonly aggregate: readonly FnName[];
+  /** What may follow an aggregate's name and make another (`If`, `State`). */
+  readonly combinators: readonly string[];
 }
 
 /** Names a table. A catalog table handle is one, so it can be passed directly. */

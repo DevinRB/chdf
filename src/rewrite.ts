@@ -8,6 +8,7 @@
 // in the plan as written it stands (`Origin`), so that the source map still speaks of the chain the user wrote: a predicate
 // moved into a join's input maps to the filter that holds it there, at that filter's position.
 
+import { allowedCalls } from "./classify.ts";
 import { nodeType, type Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 
@@ -94,6 +95,7 @@ function renamed(root: Node, names: ReadonlyMap<string, string>): Node {
     const made = Object.freeze(node.kind === "col" && names.has(node.name!) ? { ...node, name: names.get(node.name!)! } : Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copy(part)])));
     const type = nodeType.get(value as Node);
     if (type) nodeType.set(made as Node, type);
+    if (allowedCalls.has(value)) allowedCalls.add(made);
     return made;
   };
   return copy(root) as Node;

@@ -14,7 +14,7 @@
 // in both directions.
 
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
-import { ident, illFormed } from "./classify.ts";
+import { allowedCalls, fnName, ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { BINARY, BUILTINS, KERNELS, ROUNDINGS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
@@ -51,35 +51,54 @@ const MEMBER = /'((?:[^'\\]|\\[^])*)' = (-?\d+)(?:, |$)/y;
  * grammar and is spelt otherwise, or is not modelled, is an opaque type, which takes no literal.
  */
 export function typeOf(text: unknown): RType {
-  const m = typeof text === "string" && !illFormed(text) ? /^(\w+)(?:\((.+)\))?$/s.exec(text) : refuse("a type with no UTF-8 encoding");
-  let made: unknown;
-  if (m) {
-    const name = m[1]!;
-    const make = Object.hasOwn(t, name) ? (t as unknown as Record<string, unknown>)[name] : undefined;
-    const inside = m[2];
-    if (inside === undefined) made = name === "DateTime" ? t.DateTime() : make;
-    else if (/^Enum(8|16)$/.test(name)) {
-      const members: [string, number][] = [];
-      MEMBER.lastIndex = 0;
-      for (let a; MEMBER.lastIndex < inside.length && (a = MEMBER.exec(inside)); ) members.push([a[1]!.replace(/\\([^])/g, "$1"), Number(a[2])]);
-      try {
-        if (MEMBER.lastIndex === inside.length) made = enumOf(members, name === "Enum8" ? 8 : 16);
-      } catch {
-        // A label or a number twice, numbers out of order or past the width: no Enum the server writes.
-      }
-    } else if (/^(Decimal|FixedString|DateTime(64)?)$/.test(name)) {
-      const args: unknown[] = [];
-      ARGUMENT.lastIndex = 0;
-      for (let a; ARGUMENT.lastIndex < inside.length && (a = ARGUMENT.exec(inside)); ) args.push(a[2] ? Number(a[2]) : a[1]!.replace(/\\([^])/g, "$1"));
-      try {
-        // Where the arguments did not parse to the end, the index is back at 0.
-        if (ARGUMENT.lastIndex === inside.length) made = (make as (...args: unknown[]) => TypeSpecImpl)(...args);
-      } catch {
-        // Not something `t` builds: opaque, if it is a type at all.
-      }
+  if (typeof text !== "string" || illFormed(text)) return refuse("a type with no UTF-8 encoding");
+  const made = specOfText(text);
+  return made?.text === text ? made.rt : t.opaque(text).rt;
+}
+
+/** The type `t` builds with exactly this text, wrappers and all: `Nullable`, `LowCardinality`, `Array` and `Map` around the rest. */
+function specOfText(text: string): TypeSpecImpl | undefined {
+  const m = /^(\w+)(?:\((.+)\))?$/s.exec(text);
+  if (!m) return undefined;
+  const name = m[1]!;
+  const make = Object.hasOwn(t, name) ? (t as unknown as Record<string, unknown>)[name] : undefined;
+  const inside = m[2];
+  const call = (...args: unknown[]): TypeSpecImpl | undefined => {
+    try {
+      return (make as (...args: unknown[]) => TypeSpecImpl)(...args);
+    } catch {
+      // Not something `t` builds: opaque, if it is a type at all.
+      return undefined;
+    }
+  };
+  if (inside === undefined) return (name === "DateTime" ? t.DateTime() : make) as TypeSpecImpl | undefined;
+  if (/^(Nullable|LowCardinality|Array)$/.test(name)) {
+    const of = specOfText(inside);
+    return of && call(of);
+  }
+  if (name === "Map") {
+    // The comma between key and value is the first one at the top level: a key is a scalar, with no comma in it.
+    const at = inside.indexOf(", ");
+    const [key, value] = at < 0 ? [] : [specOfText(inside.slice(0, at)), specOfText(inside.slice(at + 2))];
+    return key && value && call(key, value);
+  }
+  if (/^Enum(8|16)$/.test(name)) {
+    const members: [string, number][] = [];
+    MEMBER.lastIndex = 0;
+    for (let a; MEMBER.lastIndex < inside.length && (a = MEMBER.exec(inside)); ) members.push([a[1]!.replace(/\\([^])/g, "$1"), Number(a[2])]);
+    try {
+      // A label or a number twice, numbers out of order or past the width: no Enum the server writes.
+      return MEMBER.lastIndex === inside.length ? enumOf(members, name === "Enum8" ? 8 : 16) : undefined;
+    } catch {
+      return undefined;
     }
   }
-  return made !== null && typeof made === "object" && (made as TypeSpecImpl).text === text ? (made as TypeSpecImpl).rt : t.opaque(text as string).rt;
+  if (!/^(Decimal|FixedString|DateTime(64)?)$/.test(name)) return undefined;
+  const args: unknown[] = [];
+  ARGUMENT.lastIndex = 0;
+  for (let a; ARGUMENT.lastIndex < inside.length && (a = ARGUMENT.exec(inside)); ) args.push(a[2] ? Number(a[2]) : a[1]!.replace(/\\([^])/g, "$1"));
+  // Where the arguments did not parse to the end, the index is back at 0.
+  return ARGUMENT.lastIndex === inside.length ? call(...args) : undefined;
 }
 
 /**
@@ -113,8 +132,9 @@ interface List { readonly l: Type; readonly c?: true }
 /** A node as read, as far as a built-in's arguments are checked. */
 interface Written { readonly kind: string; readonly type?: string; readonly name?: string; readonly params?: readonly unknown[]; readonly args?: readonly Written[] }
 interface Tuple { readonly p: readonly Type[] }
-/** The one value `q`, or else what `t` reads. */
+/** The one value `q`, or else what `t` reads. `TEXT` for `q` is any text that is not empty. */
 interface Or { readonly q: unknown; readonly t: Type }
+const TEXT = Symbol("text");
 /** A number is a node of that table of `TABLES`: 0 a plan node, 1 an expression, 2 a measure, 3 a law, 4 a scope. 5 is a server type, in the tables a catalog snapshot is read against (catalog.ts). */
 export type Type = Leaf | Shape | List | Tuple | Or | 0 | 1 | 2 | 3 | 4 | 5;
 
@@ -187,6 +207,8 @@ const ROLES = shape({}, ROLE, (made: Roles) => (some(Object.keys(made), "roles")
 export const ANY_ROLES = shape({}, ROLE, apart);
 
 /** The closed set: plan nodes, expressions, measures, laws and scopes, each with the fields it must and may have. */
+const CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefined, (made: { params: unknown[] }) => void (made.params.length && refuse("a call with parameters, which no builder writes")));
+
 export const TABLES: readonly Record<string, Shape>[] = [
   nodes({
     scan: shape({ database: name, table: name, final: among(false) }),
@@ -228,6 +250,8 @@ export const TABLES: readonly Record<string, Shape>[] = [
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),
     lit: shape({ type: string, value: string }, undefined, (made: { type: string; value: string }) => {
+      // A literal is of a type with no wrapper: what is NULL is a type, and `LowCardinality` is an encoding (S23).
+      if (/^(Nullable|LowCardinality)\(/.test(made.type)) refuse(`a literal of ${made.type}`);
       const rt = nullable(typeOf(made.type), false);
       if (canonical(read(made.value, rt), rt) !== made.value) refuse(`${show(made.value)} is not how a ${made.type} is written`);
       nodeType.set(made as never, rt);
@@ -238,7 +262,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     decimalDiv: shape({ num: 1, den: 1, scale: (value) => ((natural(value) as number) <= 76 ? value : wrong(value, "a scale of at most 76")), rounding: among(...ROUNDINGS) }),
     // What `cast()` and `widen()` write: a type, which is read as every other type text is. `as` states one.
     cast: shape({ arg: 1, to: string }, undefined, (made: { to: string }) => void typeOf(made.to)),
-    as: shape({ arg: 1, type: string }, undefined, (made: { type: string }) => void typeOf(made.type)),
+    as: shape({ arg: 1, type: string }, undefined, (made: { type: string }) => void nodeType.set(made as never, typeOf(made.type))),
     case: shape({ branches: { l: { p: [1, 1] } }, otherwise: orNull(1) }, undefined, (made: { branches: unknown[] }) => void some(made.branches, "a case")),
     in: shape({ arg: 1, values: { l: 1 } }),
     at: shape({ base: 1, key: 1 }),
@@ -268,6 +292,12 @@ export const TABLES: readonly Record<string, Shape>[] = [
         refuse(`a ${made.name} with those arguments or options`);
       }
     }),
+    // A server function (§5.5): its name by the grammar here, by the allow-list in safe mode, by the server's list at plan compile.
+    // No builder writes parameters to one.
+    call: CALL,
+    aggCall: CALL,
+    // The `sql` template: the program's text, and expressions. Safe mode refuses it whole (L11).
+    raw: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "a sql fragment")),
     // Where each stands, and what each is named, is read once the plan is made: `misplaced` (expr.ts).
     lambda: shape({ params: { l: (value) => checkParamName(string(value)) }, body: 1 }, undefined, (made: { params: unknown[] }) => void (some(made.params, "a lambda"), (scoped = true))),
     var: shape({ name: (value) => checkParamName(string(value)) }, undefined, () => void (scoped = true)),
@@ -350,7 +380,7 @@ export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: n
     let type = todo.pop() as Type;
     const value = todo.pop();
     if (typeof type === "object" && "q" in type) {
-      if (value === type.q) {
+      if (value === type.q || (type.q === TEXT && typeof value === "string" && value !== "" && !illFormed(value))) {
         into[key] = value;
         continue;
       }
@@ -404,20 +434,40 @@ export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: n
  * set, and returns a new plan. Throws `E-IR`, and nothing else, for whatever is not a plan
  * this version reads. Never executes (L11).
  *
- * This version reads no `raw`, `rawQuery`, `call` or `aggCall` node, so the two modes agree
- * and `allowFunctions` has nothing to allow yet. A `builtin` is chdf's own, from a closed list,
- * and is read in both modes.
+ * Safe mode, for a plan from a URL, a file or a message (L11), refuses a raw fragment and a call of a function not in
+ * `allowFunctions`; a call it allows needs no server list at plan compile. Trusted mode reads both, and a call is then held to
+ * the server's list where the plan compiles. A `builtin` is chdf's own, from a closed list, and is read in both modes.
  */
 export function loadPlan(json: unknown, options: LoadOptions): Plan {
-  const { mode, maxNodes = MAX_NODES, maxDepth = MAX_DEPTH } = options ?? {};
+  const { mode, allowFunctions = [], maxNodes = MAX_NODES, maxDepth = MAX_DEPTH } = options ?? {};
   if (mode !== "trusted" && mode !== "safe") fail("E-TYPE", "loadPlan needs a mode.", { suggestion: 'Use { mode: "safe" } for a plan from outside the program (L11).' });
+  if (!Array.isArray(allowFunctions)) fail("E-TYPE", "allowFunctions is a list of function names.");
+  const allowed = new Set<string>(allowFunctions.map((name) => fnName(name)));
   try {
     scoped = false;
     const plan = walk<Plan>(typeof json === "string" ? JSON.parse(json) : json, PLAN, maxNodes, maxDepth);
     const wrong = scoped ? misplaced(plan) : undefined;
-    return wrong ? refuse(wrong) : known(plan);
+    if (wrong) refuse(wrong);
+    if (mode === "safe") held(plan, allowed);
+    return known(plan);
   } catch (error) {
     return fail("E-IR", `The plan was refused: ${reason(error)}.`);
+  }
+}
+
+/** What safe mode refuses in a plan that was read (L11): a raw fragment, and a call outside `allowed`. The calls it allows are marked. A loop. */
+function held(plan: Plan, allowed: ReadonlySet<string>): void {
+  const todo: unknown[] = [plan.root];
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object") continue;
+    const node = value as { kind?: unknown; fn?: string };
+    if (node.kind === "raw") refuse("a raw sql fragment, which safe mode refuses");
+    if (node.kind === "call" || node.kind === "aggCall") {
+      if (!allowed.has(node.fn!)) refuse(`a call of ${node.fn}, which is not in allowFunctions`);
+      allowedCalls.add(value);
+    }
+    for (const part of Object.values(value)) todo.push(part);
   }
 }
 

@@ -228,7 +228,7 @@ test("a dictionary whose definition the identity is not shown is left out, a tab
 });
 
 test("dictionaries are read from their definitions and from nowhere else: no statement of the pull, and no code in src/ or in tools/pull.ts, names the system table of dictionaries", () => {
-  assert.deepEqual(Object.keys(STATEMENTS), ["tables", "columns"]);
+  assert.deepEqual(Object.keys(STATEMENTS), ["tables", "columns", "functions", "combinators"]);
   for (const statement of Object.values(STATEMENTS)) assert.equal(/system\.dictionaries/i.test(statement), false);
   // The first statement no longer leaves dictionaries out.
   assert.doesNotMatch(STATEMENTS.tables, /Dictionary/);

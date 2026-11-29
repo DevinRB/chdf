@@ -83,3 +83,5 @@ _chdf_x
 _chdf_y
 # Normative data files and repository files
 create_table_query
+sumIf
+uniqStateIf

@@ -3,7 +3,7 @@
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
-import { ident, paramName } from "./classify.ts";
+import { fnName, ident, illFormed, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
 import { given, strict, takes } from "./takes.ts";
 import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -140,7 +140,11 @@ export type Node =
   | { readonly kind: "var"; readonly name: string }
   | { readonly kind: "agg"; readonly kernel: Kernel; readonly args: readonly Node[]; readonly options: Options; readonly where: Node | null; readonly distinct: boolean }
   | { readonly kind: "window"; readonly body: Node; readonly scope: Scope }
-  | { readonly kind: "shift"; readonly arg: Node; readonly n: number; readonly by: readonly Node[]; readonly orderBy: readonly SortKey[] };
+  | { readonly kind: "shift"; readonly arg: Node; readonly n: number; readonly by: readonly Node[]; readonly orderBy: readonly SortKey[] }
+  /** A server function chdf does not list (§5.5): `fn.<name>`, and `aggFn.<name>` as `aggCall`. No builder writes `params`. */
+  | { readonly kind: "call" | "aggCall"; readonly fn: string; readonly params: readonly Node[]; readonly args: readonly Node[] }
+  /** The `sql` template: the program's own text, and an expression wherever it interpolated one (§5.5). */
+  | { readonly kind: "raw"; readonly parts: readonly (string | Node)[] };
 
 /** `param("side")`: a parameter that takes its type from the column beside it (S25). */
 export class Placeholder {
@@ -623,7 +627,9 @@ export class Ex {
   /** States a type without converting. A node of the plan, and a ledger entry (spec §5.5). */
   as(type: unknown): Ex {
     const stated = typeSpec(type, "as");
-    return this.#derive(freeze({ kind: "as", arg: this.node, type: stated.text }), stated.rt);
+    const node: Node = freeze({ kind: "as", arg: this.node, type: stated.text });
+    nodeType.set(node, stated.rt);
+    return this.#derive(node, stated.rt);
   }
 
   // ---- booleans --------------------------------------------------------------
@@ -911,6 +917,7 @@ export class Ex {
 
   /** An expression of the same grain, or a literal of this expression's type. */
   #operand(other: unknown): Ex {
+    if (this.rt === UNKNOWN) fail("E-TYPE", "What a server function or a sql fragment gives has no type until it is stated (§5.5, §6.2).", { suggestion: "State it with .as(type)." });
     if (other instanceof Ex) {
       if (other.grain !== this.grain) fail("E-COMBO", "A reduction and a row expression do not mix; give the reduction a scope first.");
       return other;
@@ -1067,6 +1074,70 @@ export function lit(value: unknown, rt: RType): Node {
   const node: Node = freeze({ kind: "lit", type: rt.text, value: canonical(value, rt.text ? rt : ANY) });
   nodeType.set(node, nullable(rt, false));
   return node;
+}
+
+/** The type of what a server function or a raw fragment gives, which only the server knows: opaque until `.as(type)` (§5.5, §6.2). */
+export const UNKNOWN: RType = freeze({ kind: "opaque", nullable: true, text: "" });
+
+/**
+ * What `fn.*`, `aggFn.*` and `sql` take (contracts: `Interpolation`): an expression as it is, and a plain value as a literal of its
+ * own type, so it travels as a parameter (L8). A parameter takes no type from a function, so it needs its own.
+ */
+function interpolated(value: unknown, what: string): Ex {
+  if (value instanceof Ex) return value;
+  if (value instanceof Placeholder) return fail("E-PARAM", `The parameter ${JSON.stringify(value.name)} in ${what} needs a type: nothing beside it gives one.`, { suggestion: "Write param(name, type)." });
+  if (value === null) return notYet("lit(null, type)");
+  const n = typeof value === "bigint" ? value : 0n;
+  const type =
+    typeof value === "number" ? (Number.isSafeInteger(value) ? t.Int64 : t.Float64)
+    : typeof value === "bigint" ? (BigInt.asIntN(64, n) === n ? t.Int64 : BigInt.asUintN(64, n) === n ? t.UInt64 : t.Int256)
+    : typeof value === "string" ? t.String
+    : typeof value === "boolean" ? t.Bool
+    : value instanceof Date ? t.DateTime64(3, "UTC")
+    : undefined;
+  if (!type) return fail("E-TYPE", `${what} takes expressions and plain values, not ${typeof value}.`);
+  return new Ex(lit(value, type.rt), "row", nullable(type.rt, false), false);
+}
+
+/** The grain of what holds these, given that a literal takes the grain beside it: one grain, or `E-COMBO`. */
+function grainOf(parts: readonly Ex[], what: string): Grain {
+  const grains = new Set(parts.filter((part) => part.node.kind !== "lit").map((part) => part.grain));
+  if (grains.size > 1) fail("E-COMBO", `${what} holds a reduction beside a row expression; give the reduction a scope first.`);
+  return [...grains][0] ?? "row";
+}
+
+/**
+ * `fn.<name>(...)`, or with `aggregate` `aggFn.<name>(...)`: a call of a server function chdf does not list (§5.5). Its name is
+ * classified (§3.1 rule 8) here by its grammar, and at plan compile by the server's list where the catalog has one. What it gives
+ * is opaque. An aggregate reduces row expressions.
+ */
+export function serverCall(name: string, values: readonly unknown[], aggregate: boolean): Ex {
+  const what = `${aggregate ? "aggFn" : "fn"}.${name}`;
+  const args = values.map((value) => interpolated(value, what));
+  const grain = grainOf(args, what);
+  if (aggregate && grain !== "row") fail("E-COMBO", `${what} reduces row expressions: a reduction inside it is not one.`);
+  return new Ex(freeze({ kind: aggregate ? "aggCall" : "call", fn: fnName(name), params: freeze([]), args: freeze(args.map((arg) => arg.node)) }), aggregate ? "agg" : grain, UNKNOWN, false);
+}
+
+/** `sql\`...\``: a raw fragment, opaque (§5.5). Its text is the program's own and is written as it is; each interpolation is a node. */
+export class Raw extends Ex {
+  get raw(): true {
+    return true;
+  }
+}
+export function rawSql(strings: unknown, values: readonly unknown[]): Ex {
+  const texts = strings as readonly unknown[];
+  if (!Array.isArray(texts) || !Array.isArray((texts as unknown as { raw?: unknown }).raw) || texts.length !== values.length + 1 || texts.some((text) => typeof text !== "string" || illFormed(text))) {
+    return fail("E-TYPE", "sql is a tagged template: sql`...`, with its text written in the program.");
+  }
+  return rawFrom(texts.flatMap((text, i) => [text as string, ...(i < values.length ? [interpolated(values[i], "sql")] : [])]));
+}
+/** A raw fragment of its parts: text, and expressions where it interpolated them. Empty text is left out. */
+export function rawFrom(written: readonly (string | Ex)[]): Ex {
+  const parts = written.filter((part) => part !== "");
+  if (!parts.length) fail("E-TYPE", "An empty sql fragment is no expression.");
+  const args = parts.filter((part): part is Ex => part instanceof Ex);
+  return new Raw(freeze({ kind: "raw", parts: freeze(parts.map((part) => (part instanceof Ex ? part.node : part))) }), grainOf(args, "A sql fragment"), UNKNOWN, false);
 }
 
 /** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`. */

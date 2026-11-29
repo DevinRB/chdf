@@ -14,7 +14,8 @@
 
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
-import { Ex, Placeholder, count, noNaN, nodeType, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
+import { allowedCalls, checkFunction, serverFunctions, type Functions } from "./classify.ts";
+import { Ex, Placeholder, count, noNaN, nodeType, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
@@ -35,7 +36,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
+const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|unary|bin|decimalDiv|cast|as|in|agg|call|aggCall|raw)$/;
 /** The built-ins the printer lowers: what `search` writes (spec §4.4). Every other one refuses by name. */
 const BUILT = /^(str\.lower|str\.startsWith|str\.contains)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
@@ -169,9 +170,13 @@ class Binder {
   /** What pass 2 asks of the plan, as this pass bound it: the columns of each plan node, and the type of each expression node. */
   readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap() };
 
+  /** The server's functions, as each catalog the plan's tables come from lists them (§3.1 rule 8). */
+  readonly #functions: ReadonlySet<Functions>;
+
   constructor(sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[] | undefined) {
     this.#sources = sources;
     this.#advice = advice;
+    this.#functions = new Set([...sources.values()].flatMap((cols) => serverFunctions.get(cols) ?? []));
   }
 
   /**
@@ -257,6 +262,19 @@ class Binder {
         if (!/int|float|decimal/.test(arg.rt.kind) || widenedType(arg.rt).text !== node.to) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`);
         return arg.widen();
       }
+      case "as": {
+        // A type stated, not converted: the argument as it is, typed as the plan says (§5.5). A ledger entry.
+        const arg = ex(node.arg);
+        return new Ex(node, arg.grain, nodeType.get(node)!, false);
+      }
+      case "call":
+      case "aggCall":
+        // A server function, held to the server's list that the catalog of the plan's tables has, or to the allow-list it was read
+        // under (§3.1 rule 8, §5.5).
+        checkFunction(node.fn, node.kind === "aggCall", this.#functions, allowedCalls.has(node));
+        return serverCall(node.fn, node.args.map((arg) => ex(arg)), node.kind === "aggCall");
+      case "raw":
+        return rawFrom(node.parts.map((part) => (typeof part === "string" ? part : ex(part))));
       case "builtin": {
         // The lower case of a string, and a string's prefix or needle: a literal, or what `search` writes, a parameter of
         // String or the lower case of one (spec §5.1). A parameter there is matched as text and has no domain (S25).

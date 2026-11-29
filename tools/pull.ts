@@ -28,10 +28,10 @@ export interface PullOptions {
   readonly stats?: boolean;
 }
 
-/** A snapshot of `databases` on `engine`: two metadata statements, and no row of data read (spec §4.1). */
+/** A snapshot of `databases` on `engine`, with the server's functions: four metadata statements, and no row of data read (spec §4.1). */
 export function pull(engine: Queryable, databases: readonly string[], options: PullOptions): CatalogSnapshot {
   const rows = (statement: string): Row[] => engine.query(statement, { databases });
-  return snapshotOf({ serverVersion: engine.version(), tables: rows(STATEMENTS.tables), columns: rows(STATEMENTS.columns), ...options });
+  return snapshotOf({ serverVersion: engine.version(), tables: rows(STATEMENTS.tables), columns: rows(STATEMENTS.columns), functions: rows(STATEMENTS.functions), combinators: rows(STATEMENTS.combinators), ...options });
 }
 
 const root = new URL("../", import.meta.url);
@@ -58,6 +58,15 @@ export const dogfoodTypes = (snapshot: CatalogSnapshot): string => typesOf(snaps
 
 /** A snapshot with the two things a fresh pull of the same model may differ in set aside: the server's version and the instant. */
 export const model = (snapshot: CatalogSnapshot): CatalogSnapshot => ({ ...snapshot, serverVersion: "", pulledAt: "" });
+
+/**
+ * A fresh pull as the committed snapshot would hold it: of the server the committed one was pulled from, the same; of another, with
+ * the committed list of functions, which is the server's and not the model's (§5.5).
+ */
+export const asCommitted = (fresh: CatalogSnapshot, committed: CatalogSnapshot): CatalogSnapshot => {
+  const { functions: _functions, ...rest } = fresh;
+  return { ...(fresh.serverVersion === committed.serverVersion ? fresh : { ...rest, ...(committed.functions ? { functions: committed.functions } : {}) }), serverVersion: committed.serverVersion };
+};
 
 if (import.meta.main) {
   const { Engine } = await import("../dogfood/engine.ts");

@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { catalog, count, lit, loadPlan, param, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { aggFn, canonicalize, catalog, count, fn, lit, loadPlan, param, sql, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
@@ -1527,6 +1528,49 @@ test("S19, S25, S26 [fixture]: a search matches text by character, in either cas
   assert.equal(code(() => words.valueCounts("s", { search: "a", match: "suffix" as never })), "E-TYPE");
   assert.equal(code(() => words.valueCounts("s", { ignoreCase: "yes" as never })), "E-TYPE");
   assert.equal(code(() => words.distinctValues("s", { search: param("q") }).bind({ q: 3 }).sql()), "E-TYPE");
+});
+
+test("L8, L11 [fixture]: fn, aggFn and sql lower to the server function they name and to the program's text, every value in them a parameter, held to the server's list, whatever the analyzer (§5.5)", () => {
+  // The catalog of the trades, pulled from this engine with its functions: what a call is checked against (§3.1 rule 8).
+  const model = catalog(pull(db, ["market"], { pulledAt: "2026-11-29T00:00:00Z", stats: false })) as any;
+  const ours = model.db.market.trades;
+  const values = (rows: readonly Record<string, unknown>[], column: string) => rows.map((row) => row[column]);
+  for (const settings of [{}, { enable_analyzer: 0 }] as Record<string, number>[]) {
+    const run = (frame: Parameters<typeof db.run>[0]) => db.run(frame, settings);
+    const scalar = ours.select((r: any) => ({ m: fn.toYYYYMM!(r.ts).as(t.UInt32), low: fn.lower!(r.symbol), next: fn.plus!(r.qty, param("k", t.UInt32)).as(t.UInt64) })).bind({ k: 1 });
+    assert.match(scalar.sql().sql, /^SELECT toYYYYMM\(_chdf_0\.`ts`\) AS `m`, lower\(_chdf_0\.`symbol`\) AS `low`, plus\(_chdf_0\.`qty`, \{k:UInt32\}\) AS `next` FROM /);
+    assert.deepEqual(run(scalar.sortBy("next")).map((row) => [row["m"], row["low"], row["next"]]), [["202610", "spy", "2"], ["202610", "qqq", "3"], ["202610", "qqq", "4"], ["202610", "spy", "6"]]);
+    // A stated Bool filters, and a stated number takes the operators of its type.
+    assert.deepEqual(values(run(ours.filter((r: any) => fn.startsWith!(r.symbol, "Q").as(t.Bool)).select((r: any) => ({ twice: fn.toYYYYMM!(r.ts).as(t.UInt32).mul(2) }))), "twice"), ["405220", "405220"]);
+    // A server aggregate, with combinators after it; and a fragment over a reduction, which is one.
+    const reduced = ours.groupBy("symbol").agg((r: any) => ({ venues: aggFn.uniqExact!(r.venue).as(t.UInt64), big: aggFn.sumIf!(r.qty, r.qty.gt(2)), none: aggFn.sumOrNull!(r.price), half: sql`${r.qty.sum()} / 2`.as(t.Float64) })).sortBy("symbol");
+    assert.deepEqual(run(reduced), [{ symbol: "QQQ", venues: "0", big: "3", none: "70", half: "2.5" }, { symbol: "SPY", venues: "2", big: "5", none: "30", half: "3" }]);
+    // A fragment is the program's text; what it interpolates is a node, and a value a parameter: no value is in the text (L8).
+    // A lone surrogate has no UTF-8 encoding, and is refused as a value anywhere: the rest arrive as they are.
+    for (const hostile of corpus.filter((one) => !/\p{Surrogate}/u.test(one))) {
+      const made = ours.select((r: any) => ({ s: sql`concat(${r.symbol}, ${hostile})`, f: fn.concat!(r.symbol, hostile) })).limit(1);
+      assert.doesNotMatch(made.sql().sql, /DROP|canary/, JSON.stringify(hostile));
+      const [row] = run(ours.filter((r: any) => r.symbol.eq("QQQ")).select((r: any) => ({ s: sql`concat(${r.symbol}, ${hostile})`, f: fn.concat!(r.symbol, hostile) })).limit(1));
+      assert.deepEqual([row!["s"], row!["f"]], [`QQQ${hostile}`, `QQQ${hostile}`], JSON.stringify(hostile));
+    }
+  }
+  // Held to the server's list: an aggregate called as a scalar would make the query an aggregation, and a scalar is no aggregate.
+  const code = (make: () => unknown): string => { try { (make() as { sql(): unknown }).sql(); return "compiled"; } catch (error) { return (error as { code: string }).code; } };
+  assert.equal(code(() => ours.select((r: any) => ({ s: fn.sum!(r.price) }))), "E-TYPE");
+  assert.equal(code(() => ours.groupBy("symbol").agg((r: any) => ({ s: aggFn.lower!(r.symbol) }))), "E-TYPE");
+  assert.equal(code(() => ours.select((r: any) => ({ s: fn.toYYYMM!(r.ts) }))), "E-NAME");
+  assert.equal(code(() => ours.groupBy("symbol").agg((r: any) => ({ s: aggFn.uniqExactStateIf!(r.venue, r.qty.gt(1)) }))), "compiled");
+  // A frame with no catalog has no list to hold a call to: it compiles none.
+  assert.equal(code(() => trades.select((r: any) => ({ s: fn.lower!(r.symbol) }))), "E-NAME");
+  // Each call and fragment is listed where only the server can type it, and is a ledger entry chdf cannot see into.
+  const opaque = ours.select((r: any) => ({ m: fn.toYYYYMM!(r.ts).as(t.UInt32), q: sql`${r.price} + 1` }));
+  assert.deepEqual(opaque.sql().opaque, [["root", "exprs", 0, 1, "arg"], ["root", "exprs", 1, 1]]);
+  assert.deepEqual(opaque.ledger().entries.map((entry: { verdict: string; source: string }) => `${entry.verdict} ${entry.source}`), ["assumed as", "opaque fn", "opaque sql"]);
+  // Read back: safe mode refuses the fragment, and the call where it is not allowed; a call it allows compiles on the catalog (L11).
+  const plan = canonicalize(ours.select((r: any) => ({ m: fn.toYYYYMM!(r.ts).as(t.UInt32) })).toIR());
+  assert.throws(() => loadPlan(canonicalize(opaque.toIR()), { mode: "safe", allowFunctions: ["toYYYYMM"] }), /a raw sql fragment, which safe mode refuses/);
+  assert.throws(() => loadPlan(plan, { mode: "safe" }), /a call of toYYYYMM, which is not in allowFunctions/);
+  assert.deepEqual(values(db.run(model.frame(loadPlan(plan, { mode: "safe", allowFunctions: ["toYYYYMM"] }))), "m"), ["202610", "202610", "202610", "202610"]);
 });
 
 test("L8 [fixture]: hostile values and hostile names reach the server intact", () => {

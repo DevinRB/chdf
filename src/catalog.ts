@@ -18,6 +18,7 @@
 // column's `domain`, and becomes the suggestions of its type.
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo, Roles, TableRoles } from "../spec/contracts.ts";
+import { fnName, serverFunctions, type Functions } from "./classify.ts";
 import { fail, nearest } from "./errors.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
@@ -104,6 +105,8 @@ const SNAPSHOT = shape(
     dictionaries: many(shape({ database: text, name: text, keys: PAIRS, attributes: PAIRS }, { elements: text, comment: text })),
   },
   {
+    // What `fn` and `aggFn` are checked against: each name a function name by its grammar (§3.1 rule 8).
+    functions: shape({ scalar: many(fnName), aggregate: many(fnName), combinators: many(fnName) }),
     // Read, and kept beside the model: they are data, and no type is made from them (L14).
     observations: many(
       shape({ database: text, table: text, column: text, observed: STAMP }, { values: many(VALUE), range: shape({}, BOUNDS), distinct: shape({ count: text, exact: flag }), nulls: text, mapKeys: many(text), jsonPaths: PAIRS }),
@@ -196,6 +199,7 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
   const tables: Described[] = [];
   let catalogVersion: string;
   let dictionaries: CatalogSnapshot["dictionaries"];
+  let functions: Functions | undefined;
   try {
     const read = walk<CatalogSnapshot>(snapshot, SNAPSHOT, MAX_ENTRIES, MAX_DEPTH, READ);
     const pulled = read.pulledAt.slice(0, 10);
@@ -221,20 +225,22 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     }
     catalogVersion = read.catalogVersion;
     dictionaries = read.dictionaries;
+    const listed = read.functions;
+    functions = listed && Object.freeze({ scalar: new Set<string>(listed.scalar), aggregate: new Set<string>(listed.aggregate), combinators: Object.freeze([...listed.combinators]) });
     if (catalogVersion !== versionOf(read.tables)) refuse("a catalogVersion that is not the hash of its tables");
   } catch (error) {
     const why = reason(error);
     const size = why.startsWith("more than");
     return fail(size ? "E-CATALOG-SIZE" : "E-IR", `The snapshot was refused: ${why}.`, { suggestion: size ? "Pull fewer databases into the snapshot." : "Write the snapshot again with this version's chdf pull." });
   }
-  return model(tables, catalogVersion, dictionaries, new Map(), options?.roles);
+  return model(tables, catalogVersion, dictionaries, functions, new Map(), options?.roles);
 }
 
 /**
  * The model of the tables, with `more` roles declared over the ones `declared` before (contracts: `Catalog`). A table
  * with roles of its own declared here is made again, so that the catalog it was taken from keeps the roles it had.
  */
-function model(tables: readonly Described[], catalogVersion: string, dictionaries: CatalogSnapshot["dictionaries"], declared: ReadonlyMap<Described, readonly Roles[]>, more: unknown): unknown {
+function model(tables: readonly Described[], catalogVersion: string, dictionaries: CatalogSnapshot["dictionaries"], functions: Functions | undefined, declared: ReadonlyMap<Described, readonly Roles[]>, more: unknown): unknown {
   const overlays = new Map(declared);
   if (more !== undefined) for (const [table, roles] of overlaid(more, tables)) overlays.set(table, [...(overlays.get(table) ?? []), ...roles]);
   const db = Object.create(null) as Record<string, Record<string, Table>>;
@@ -249,6 +255,7 @@ function model(tables: readonly Described[], catalogVersion: string, dictionarie
     }
     sources.set(sourceKey(table.database, table.table), cols);
     described.set(cols, table.read);
+    if (functions) serverFunctions.set(cols, functions);
     (db[table.database] ??= Object.create(null) as Record<string, Table>)[table.table] = new Table(table.database, table.table, cols);
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).
@@ -270,7 +277,7 @@ function model(tables: readonly Described[], catalogVersion: string, dictionarie
       return new Fr(root, bound.cols, sources, new Map(), undefined, quantize ? { quantize } : undefined, bound.facts, bound.proof);
     }),
     /** This catalog with more roles declared: a new one, and this one as it was (spec §8). */
-    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, dictionaries, overlays, more ?? null)),
+    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, dictionaries, functions, overlays, more ?? null)),
     /** Every table and dictionary the snapshot describes (spec §4.4). No request. */
     info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries)),
   });

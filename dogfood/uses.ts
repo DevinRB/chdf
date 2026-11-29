@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { ago, catalog, count, law, lit, param, rolesOf, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, catalog, count, fn, law, lit, param, rolesOf, sql, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -54,6 +54,8 @@ export const snapshot: CatalogSnapshot = {
     },
   ],
   dictionaries: [],
+  // A few of what the server lists, for `fn` and `aggFn` to be checked against (§5.5).
+  functions: { scalar: ["lower", "toYYYYMM", "plus"], aggregate: ["sum", "uniqExact", "argMax"], combinators: ["If", "OrNull"] } as never,
 };
 
 /** Its static types, as `chdf pull` writes them beside it (spec §4.6). */
@@ -87,6 +89,10 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
     return frame;
   },
   // More roles over the snapshot's: the sum of a column declared additive is an additive measure of the result.
+  // The escape hatches (§5.5): a server function chdf does not list, an aggregate, and a raw fragment, each opaque until stated.
+  fn: () => model.db.probe.listed.select((r) => ({ low: fn.lower!(r.s).as(t.String) })),
+  aggFn: () => model.db.probe.listed.groupBy("e").agg((r) => ({ kinds: aggFn.uniqExact!(r.s).as(t.UInt64) })),
+  sql: () => model.db.probe.listed.select((r) => ({ next: sql`${r.n} + 1`.as(t.UInt16) })),
   "Catalog.info": () => {
     model.info();
     return model.db.probe.listed.limit(1);

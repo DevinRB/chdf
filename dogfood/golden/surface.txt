@@ -8,9 +8,9 @@ built     param
 built     ago
 built     when
 specified expr                         S1 #38
-specified fn                           A16 #188
-specified aggFn                        A16 #188
-specified sql                          A16 #188
+built     fn
+built     aggFn
+built     sql
 built     catalog
 specified connect                      W1 #41
 built     tableRef
