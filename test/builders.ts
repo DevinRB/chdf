@@ -126,6 +126,10 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "a grid that is the ttl, under buckets of a month": () => probe.cached("1h").resample("1mo", { on: "ts", tz: "UTC" }).agg(() => ({ rows: count() })),
   "the last day, cached": () => probe.last("1d", { on: "ts" }).cached("15m"),
   "a list for a parameter": () => probe.filter((r) => [r.e.isIn(param("sides")), r.s.isIn(param.optional("names"))]),
+  "a search, in either case": () => probe.distinctValues("s", { search: "ab" }),
+  "a search of an Enum's labels by an optional parameter": () => probe.valueCounts("e", { search: param.optional("q"), match: "contains", order: "value" }),
+  "a search by a parameter, case kept": () => probe.distinctValues("s", { search: param("q"), ignoreCase: false, dropNull: true }),
+  "a substring by a parameter, case kept": () => probe.valueCounts("s", { search: param("q"), match: "contains", ignoreCase: false }),
   "names that are not identifiers": () => odd().assign((r) => ({ "2025": r["2024"].add(1) })).rename({ c: "see" } as never).nanToNull(),
 };
 

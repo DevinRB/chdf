@@ -14,14 +14,14 @@
 
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
-import { Ex, Placeholder, count, noNaN, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, Placeholder, count, noNaN, nodeType, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type Seen, type UserParam } from "./sql.ts";
-import { ANY, keyCast, nullable, type RType } from "./types.ts";
+import { ANY, keyCast, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -36,6 +36,8 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
+/** The built-ins the printer lowers: what `search` writes (spec §4.4). Every other one refuses by name. */
+const BUILT = /^(str\.lower|str\.startsWith|str\.contains)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
 const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg)$/;
 /** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
@@ -91,7 +93,8 @@ function compiles(root: PlanNode, first = false): void {
     const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && /^(first|last|ewm)$/.test(node.kernel!)));
     const waits =
       node.kind === undefined || Array.isArray(value) || ordered ? undefined
-      : !LOWERED.test(node.kind) ? written(node.kind === "builtin" ? node.name! : node.scope?.kind ?? node.kind)
+      : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
+      : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
       : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).has("left")) ? `a condition on the left side of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
       : node.bucket ? "resample()"
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
@@ -247,10 +250,24 @@ class Binder {
       case "unary":
         return (ex(node.arg) as unknown as Call)[METHOD[node.op]!]!();
       case "cast": {
-        // What is pinned on the engine is what `widen()` writes: the next size up. Any other cast waits for its own lowering.
+        // What is pinned on the engine is what `widen()` writes, the next size up, and the text of an Enum, which `search`
+        // writes (spec §4.4). Any other cast waits for its own lowering.
         const arg = ex(node.arg);
+        if (arg.rt.kind === "enum" && node.to === "String") return arg.cast(t.String);
         if (!/int|float|decimal/.test(arg.rt.kind) || widenedType(arg.rt).text !== node.to) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`);
         return arg.widen();
+      }
+      case "builtin": {
+        // The lower case of a string, and a string's prefix or needle: a literal, or what `search` writes, a parameter of
+        // String or the lower case of one (spec §5.1). A parameter there is matched as text and has no domain (S25).
+        const hay = ex(node.args[0]!);
+        if (node.name === "str.lower") return (hay as unknown as { str: { lower(): Ex } }).str.lower();
+        let needle = node.args[1]!;
+        if (needle.kind === "param" && needle.type === undefined) {
+          needle = Object.freeze({ ...needle, type: "String" });
+          nodeType.set(needle, t.String.rt);
+        }
+        return stringTest(node.name as "str.startsWith" | "str.contains", hay, ex(needle));
       }
       case "decimalDiv": {
         // The node states what `div` works out from the types: a quotient the builders did not write, at another scale or

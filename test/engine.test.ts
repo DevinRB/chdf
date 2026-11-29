@@ -1470,6 +1470,57 @@ test("§4.4: value lists are ordinary plans", () => {
   assert.deepEqual(db.run(trades.distinctValues("venue", { dropNull: true })), [{ value: "ARCA" }, { value: "NYSE" }]);
 });
 
+test("S19, S25, S26 [fixture]: a search matches text by character, in either case unless told, on a String, a LowCardinality, a FixedString and an Enum's labels, and an omitted parameter takes it away", () => {
+  db.exec("CREATE TABLE market.words (id UInt8, s String, lc LowCardinality(Nullable(String)), fx FixedString(6), e Enum8('Élan' = 1, 'ÉTÉ' = 2, 'beta' = 3)) ENGINE = Memory");
+  db.load("market.words", [
+    { id: 1, s: "Éclair", lc: "Straße", fx: "ab", e: "Élan" },
+    { id: 2, s: "éCOLE", lc: null, fx: "abc", e: "ÉTÉ" },
+    { id: 3, s: "eclat", lc: "STRASSE", fx: "xab", e: "beta" },
+    { id: 4, s: "Ωmega", lc: "ωmega", fx: "ΩΩ", e: "beta" },
+    { id: 5, s: "50%_off", lc: "x", fx: "q", e: "beta" },
+  ]);
+  const words = tableRef("market", "words", { id: t.UInt8, s: t.String, lc: t.LowCardinality(t.Nullable(t.String)), fx: t.FixedString(6), e: t.Enum("Élan", "ÉTÉ", "beta") });
+  const values = (rows: readonly Record<string, unknown>[]) => rows.map((row) => row["value"]);
+  for (const settings of [{}, { enable_analyzer: 0 }] as Record<string, number>[]) {
+    const run = (frame: Parameters<typeof db.run>[0]) => db.run(frame, settings);
+    // Lower case beyond ASCII, on both sides: É and é are one letter, and e is another. Bytewise order, so É before é.
+    assert.deepEqual(values(run(words.distinctValues("s", { search: "ÉC" }))), ["Éclair", "éCOLE"]);
+    assert.deepEqual(values(run(words.distinctValues("s", { search: "éC", ignoreCase: false }))), ["éCOLE"]);
+    assert.deepEqual(values(run(words.distinctValues("s", { search: "LA", match: "contains" }))), ["eclat", "Éclair"]);
+    assert.deepEqual(values(run(words.distinctValues("s", { search: "ωM" }))), ["Ωmega"]);
+    // A needle is text, never a pattern: % and _ are themselves (L8).
+    assert.deepEqual(values(run(words.distinctValues("s", { search: "%_", match: "contains" }))), ["50%_off"]);
+    assert.deepEqual(values(run(words.distinctValues("s", { search: "_" }))), []);
+    // NULL has no text, so a search leaves it out, and the empty search keeps every other value.
+    assert.deepEqual(values(run(words.distinctValues("lc", { search: "str" }))), ["STRASSE", "Straße"]);
+    assert.deepEqual(values(run(words.distinctValues("lc", { search: "" }))), ["STRASSE", "Straße", "x", "ωmega"]);
+    assert.deepEqual(run(words.valueCounts("lc", { search: "ΩM" })), [{ value: "ωmega", count: "1" }]);
+    // A FixedString is matched with its padding, which is after the text: a prefix and a substring are found as written.
+    assert.deepEqual(run(words.distinctValues("fx", { search: "AB" }).agg(() => ({ n: count() }))), [{ n: "2" }]);
+    assert.deepEqual(run(words.distinctValues("fx", { search: "b", match: "contains" }).agg(() => ({ n: count() }))), [{ n: "3" }]);
+    assert.deepEqual(run(words.distinctValues("fx", { search: "ab", ignoreCase: false }).agg(() => ({ n: count() }))), [{ n: "2" }]);
+    assert.deepEqual(run(words.distinctValues("fx", { search: "ωω", match: "contains" }).agg(() => ({ n: count() }))), [{ n: "1" }]);
+    // An Enum is searched by its labels, and listed in its order.
+    assert.deepEqual(values(run(words.distinctValues("e", { search: "é" }))), ["Élan", "ÉTÉ"]);
+    assert.deepEqual(run(words.valueCounts("e", { search: "ET", match: "contains" })), [{ value: "beta", count: "3" }]);
+    assert.deepEqual(run(words.valueCounts("e", { search: "tÉ", match: "contains" })), [{ value: "ÉTÉ", count: "1" }]);
+    // A parameter is text, of type String, with no domain. Omitted, the search goes; bound, it is the search.
+    const typeahead = words.distinctValues("e", { search: param.optional("q") });
+    assert.deepEqual(typeahead.sql().unbound.map((p) => [p.name, p.type, p.required]), [["q", "String", false]]);
+    assert.deepEqual(values(run(typeahead)), ["Élan", "ÉTÉ", "beta"]);
+    assert.deepEqual(values(run(typeahead.bind({ q: "B" }))), ["beta"]);
+    assert.deepEqual(values(run(typeahead.bind({ q: undefined }))), ["Élan", "ÉTÉ", "beta"]);
+    assert.deepEqual(values(run(words.distinctValues("s", { search: param("q") }).bind({ q: "'; DROP TABLE market.words; --" }))), []);
+  }
+  const code = (make: () => unknown): string => { try { make(); return "compiled"; } catch (error) { return (error as { code: string }).code; } };
+  assert.equal(code(() => words.distinctValues("id", { search: "1" })), "E-TYPE");
+  assert.equal(code(() => words.distinctValues("s", { search: 1 as never })), "E-TYPE");
+  assert.equal(code(() => words.distinctValues("s", { search: param("q", t.String) as never })), "E-TYPE");
+  assert.equal(code(() => words.valueCounts("s", { search: "a", match: "suffix" as never })), "E-TYPE");
+  assert.equal(code(() => words.valueCounts("s", { ignoreCase: "yes" as never })), "E-TYPE");
+  assert.equal(code(() => words.distinctValues("s", { search: param("q") }).bind({ q: 3 }).sql()), "E-TYPE");
+});
+
 test("L8 [fixture]: hostile values and hostile names reach the server intact", () => {
   const hostile = ["it's", 'say "hi"', "back\\slash", "tab\there", "line\nbreak", "\\N", "naïve ☃", "`tick`", "'; DROP TABLE market.trades; --", "{x:String}"];
   db.exec("CREATE TABLE market.notes (id UInt32, note String) ENGINE = Memory");

@@ -130,6 +130,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
     case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) mentions(part, among, found); break;
+    case "builtin": for (const part of node.args) mentions(part, among, found); break;
     default: break;
   }
   return found;
@@ -368,7 +369,7 @@ function decimalIn(node: Node, decimal: (column: string) => boolean): boolean {
     case "cast": return node.to.includes("Decimal") || decimalIn(node.arg, decimal);
     case "unary": return decimalIn(node.arg, decimal);
     case "bin": return decimalIn(node.lhs, decimal) || decimalIn(node.rhs, decimal);
-    case "in": case "agg": return false;
+    case "in": case "agg": case "builtin": return false;
     default: return true;
   }
 }
@@ -387,6 +388,7 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
       // Each operand once: where a lowering reads one more than once it is handed to a function of its own (`let`).
       case "bin": visit(node.lhs, n); visit(node.rhs, n); break;
       case "decimalDiv": visit(node.num, n); visit(node.den, n); break;
+      case "builtin": for (const part of node.args) visit(part, n); break;
       case "in": {
         const listed = node.values.length === 0 || (node.values[0]!.kind === "param" && node.values[0]!.many === true);
         visit(node.arg, listed ? n : n * (1 + node.values.filter((v) => v.kind !== "lit").length));
@@ -805,6 +807,7 @@ class Printer {
       case "decimalDiv": return this.#flags(node.num, stage) || this.#flags(node.den, stage);
       case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
       case "agg": return (node.where ? [...node.args, node.where] : node.args).some((part) => this.#flags(part, stage));
+      case "builtin": return node.args.some((part) => this.#flags(part, stage));
       default: return false;
     }
   }
@@ -841,6 +844,7 @@ class Printer {
       case "decimalDiv": return 1 + this.#size(node.num, stage) + this.#size(node.den, stage);
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
       case "agg": return (node.where ? [...node.args, node.where] : node.args).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "builtin": return node.args.reduce((n, part) => n + this.#size(part, stage), 1);
       default: return 1;
     }
   }
@@ -1011,10 +1015,24 @@ class Printer {
           default: return defect(node.op);
         }
       }
+      case "builtin": {
+        // UTF-8 aware, as S19 says of `.str`: the lower case is by character, and a prefix or a needle is matched by its bytes,
+        // which in UTF-8 is matching by character. NULL is NULL. The server lowers no FixedString, so one is read as its text,
+        // padding and all, first (pinned in test/engine.test.ts).
+        const [hay, needle] = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
+        switch (node.name) {
+          case "str.lower": return { sql: /FixedString\(/.test(hay!.rt.text) ? ["lowerUTF8(toString(", hay!.sql, "))"] : ["lowerUTF8(", hay!.sql, ")"], rt: nullable(t.String.rt, hay!.rt.nullable) };
+          case "str.startsWith": return { sql: ["startsWith(", hay!.sql, ", ", needle!.sql, ")"], rt: nullable(BOOL, hay!.rt.nullable) };
+          case "str.contains": return { sql: ["(position(", hay!.sql, ", ", needle!.sql, ") > 0)"], rt: nullable(BOOL, hay!.rt.nullable) };
+          default: return defect(node.name);
+        }
+      }
       case "cast": {
         // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
-        // What is pinned on the engine is what `widen()` writes: the next size up, and pass 1 lets no other cast through.
+        // What is pinned on the engine is what `widen()` writes: the next size up, and the text of an Enum, its label; pass 1
+        // lets no other cast through.
         const arg = this.expr(node.arg, below(at, "arg"), stage);
+        if (arg.rt.kind === "enum") return { sql: ["toString(", arg.sql, ")"], rt: nullable(t.String.rt, arg.rt.nullable) };
         if (arg.rt.kind === "decimal") {
           // The next size at the same scale: a conversion that multiplies nothing, so it cannot leave the wider type.
           const rt = widenedType(arg.rt);

@@ -194,7 +194,9 @@ test("the loader reads what the builders write and nothing else: every kind, eve
     });
     // Where the type is the element's (`lit`), any literal type is the table's: the plans here have arrays of several.
     const seenHere = new Set([...(seen.builtins.get(name) ?? [])].map((entry) => entry.replace(/^(\d+): lit .*$/, (whole, at: string) => (row.args[Number(at) - 1]?.replace("?", "") === "lit" ? `${at}: lit` : whole))));
-    const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...row.options.map((option) => option.replace("!", ""))]);
+    // The text a `search` looks for is a parameter, or the lower case of one or of a literal, as well (spec §5.1).
+    const searched = name === "str.startsWith" || name === "str.contains" ? ["1: param", "1: builtin"] : [];
+    const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...searched, ...row.options.map((option) => option.replace("!", ""))]);
     assert.deepEqual(sorted(seenHere), sorted(expected), `the built-in ${name}: its arguments, their kinds and types, and every option it may carry`);
   }
   assert.deepEqual(sorted(seen.builtins.keys()), sorted(Object.keys(BUILTINS)));
