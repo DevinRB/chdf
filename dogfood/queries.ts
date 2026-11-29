@@ -114,6 +114,18 @@ export const questions: readonly Question[] = [
         .sortBy("pull"),
   },
   {
+    id: "landed",
+    asks: "Which pull requests say which issue they close, and in which milestone did each merged one land?",
+    // A left join whose condition reads its left side (S6): a pull request that is open or was closed unmerged keeps its row, and
+    // meets no issue, so it has no milestone.
+    frame: () =>
+      pulls
+        .filter((r) => r.closes.notNull())
+        .select((r) => ({ pull: r.number, state: r.state, number: r.closes }))
+        .join(issues.select((r) => ({ number: r.number, milestone: r.milestone })), { on: "number", how: "left", expect: "m:1", where: (p) => p.state.is.merged })
+        .sortBy("pull"),
+  },
+  {
     id: "in-review",
     asks: "Which issues in a milestone have an open pull request that says it closes them?",
     // Filtered after the join, as the question reads: pass 2 moves the milestone into the issues and the state into the pulls.

@@ -1483,7 +1483,7 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
   // What depends on the order of rows is held to the frame's order first (S1): here the order is total, so what refuses is the lowering.
   const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
   const waiting: Record<string, AnyFrame> = {
-    "Compiling a condition on the left side of a left join": probe.join(other, { on: "n", how: "left", where: (l) => l.b }),
+    "Compiling a condition on both sides of a left join": probe.join(other, { on: "n", how: "left", where: (l, r) => l.n.lt(r.n) }),
     "Compiling join({ validate: true })": probe.join(other, { on: "n", validate: true }),
     "Compiling asofJoin()": probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique" }),
     "Compiling union()": probe.union(probe),

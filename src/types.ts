@@ -167,21 +167,92 @@ export function comparable(a: RType, b: RType): boolean {
 const KEY_KINDS = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
 
 /**
- * The type both keys of a join are brought to before they are compared, where their types differ (S6, S27): "" where they need
- * nothing, two floats included, which the printer writes as `Float64`; and nothing where no lowering is built yet. Two integers are
- * brought to the narrowest type that holds every value of both, which is exact; an unsigned integer of 256 bits beside a signed
- * one has none.
+ * The narrowest integer type that holds every value of two integer types, which is exact; nothing for an unsigned integer of 256
+ * bits beside a signed one, which has none.
  */
-export function keyCast(a: RType, b: RType): string | undefined {
-  // A server joins an array, a map or a tuple by its bits, where eq compares what it holds: 0 and -0, NaN (S27).
-  if (!KEY_KINDS.test(a.kind) || !KEY_KINDS.test(b.kind)) return undefined;
-  if (a.text === b.text || (a.kind === "float" && b.kind === "float")) return "";
-  if (a.kind !== "int" || b.kind !== "int") return undefined;
+function intCast(a: RType, b: RType): string | undefined {
   const bits = Math.max(a.bits!, b.bits!);
   if (a.signed === b.signed) return `${a.signed ? "Int" : "UInt"}${bits}`;
   const unsigned = a.signed ? b : a;
   const wide = Math.max(bits, unsigned.bits! * 2);
   return wide <= 256 ? `Int${wide}` : undefined;
+}
+
+/**
+ * How one key of a join is written so that the server, comparing it with the other's by its bits, compares the two as `eq` does
+ * (S6, S27). Each is exact.
+ *   - `it`: the value; `cast`: brought to an integer type that holds every value of both.
+ *   - `float`: NaN as NULL, and -0 as 0.
+ *   - `whole`: a float beside an integer, as that integer's type where it is one of its values, and NULL where it is none.
+ *   - `units`: a decimal beside an integer, as the integer type of `to` where it is a whole number, and NULL where it is not.
+ *   - `decimal`: a decimal of 76 digits at `scale` places, the most of the two, each of at most 38 digits.
+ *   - `date32`: a `Date` as a `Date32`.
+ *   - `instant`: a time as its seconds since the epoch, a decimal of `precision` places, the finer of the two: the instant, whatever
+ *     its zone. `seconds`: a `DateTime`, whose number is its seconds.
+ *   - `label`: an Enum as its label.
+ * `float`, `whole` and `units` make NULL of a value that meets nothing, which `nullsEqual` must tell from NULL (`meetsNothing`).
+ */
+export type KeyForm =
+  | { readonly as: "it" }
+  | { readonly as: "cast"; readonly to: string }
+  | { readonly as: "float" }
+  | { readonly as: "whole"; readonly to: string }
+  | { readonly as: "units"; readonly to: string }
+  | { readonly as: "decimal"; readonly scale: number }
+  | { readonly as: "date32" }
+  | { readonly as: "instant"; readonly precision: number; readonly seconds: boolean }
+  | { readonly as: "label" };
+
+/** Whether a key in this form can be a value that is not NULL and meets nothing: NaN, or a fraction beside an integer. */
+export const meetsNothing = (form: KeyForm): boolean => form.as === "float" || form.as === "whole" || form.as === "units";
+
+const IT: KeyForm = Object.freeze({ as: "it" });
+/** The integer type of a decimal's whole part: what holds every whole number it has. */
+const wholeOf = (decimal: RType): RType => (decimal.bits! <= 9 ? t.Int32 : decimal.bits! <= 18 ? t.Int64 : decimal.bits! <= 38 ? t.Int128 : t.Int256).rt;
+const fixed = (rt: RType): boolean => rt.text.startsWith("FixedString");
+
+/**
+ * How the two keys of a join are written, the left's first (`KeyForm`), where both sides' types compare (`comparable`); or, where
+ * no lowering is built, what to do meanwhile, for the refusal by name.
+ */
+export function joinKeys(a: RType, b: RType): readonly [KeyForm, KeyForm] | string {
+  const ONE_TYPE = "Join on keys of one type: bring one side to the other's type before the join.";
+  const FIXED = `Whether a FixedString meets the text it pads is the owner's to rule (https://github.com/DevinRB/chdf/issues/221). ${ONE_TYPE}`;
+  // A server joins an array, a map or a tuple by its bits, where eq compares what it holds: 0 and -0, NaN (S27).
+  if (!KEY_KINDS.test(a.kind) || !KEY_KINDS.test(b.kind)) return a.text === b.text ? "A server joins an array, a map or a tuple by its bits, where eq compares what it holds (S27): join on scalar keys." : ONE_TYPE;
+  if (a.kind === "float" && b.kind === "float") return [{ as: "float" }, { as: "float" }];
+  if (a.text === b.text) return [IT, IT];
+  const flip = (made: readonly [KeyForm, KeyForm] | string): readonly [KeyForm, KeyForm] | string => (typeof made === "string" ? made : [made[1], made[0]]);
+  const kinds = `${a.kind} ${b.kind}`;
+  switch (kinds) {
+    case "string string": return FIXED;
+    case "int int": {
+      const to = intCast(a, b);
+      return to === undefined ? ONE_TYPE : [a.text === to ? IT : { as: "cast", to }, b.text === to ? IT : { as: "cast", to }];
+    }
+    // ClickHouse 26.8 brings a float to an integer of more than 64 bits inexactly, and to one of 64 or fewer exactly.
+    case "int float": return a.bits! > 64 ? ONE_TYPE : [IT, { as: "whole", to: a.text }];
+    case "float int": return flip(joinKeys(b, a));
+    case "decimal int": {
+      const to = intCast(wholeOf(a), b);
+      return to === undefined ? ONE_TYPE : [{ as: "units", to }, b.text === to ? IT : { as: "cast", to }];
+    }
+    case "int decimal": return flip(joinKeys(b, a));
+    // Decimals of other places are compared as decimals of 76 digits, each of at most 38; a wider one as the server compares it, which
+    // is not exact on every server (§17).
+    case "decimal decimal": return a.bits! > 38 || b.bits! > 38 ? ONE_TYPE : [{ as: "decimal", scale: Math.max(a.scale!, b.scale!) }, { as: "decimal", scale: Math.max(a.scale!, b.scale!) }];
+    case "enum string": return fixed(b) ? FIXED : [{ as: "label" }, IT];
+    case "string enum": return flip(joinKeys(b, a));
+    case "date date": return [a.text === "Date" ? { as: "date32" } : IT, b.text === "Date" ? { as: "date32" } : IT];
+    case "time time": {
+      const precision = Math.max(a.precision!, b.precision!);
+      const seconds = (rt: RType): boolean => !rt.text.startsWith("DateTime64");
+      return [{ as: "instant", precision, seconds: seconds(a) }, { as: "instant", precision, seconds: seconds(b) }];
+    }
+    // What eq means of a String beside a FixedString waits for the owner (#221), and of two Enums of other labels and of an IPv4
+    // beside an IPv6 for its lowering (#222).
+    default: return ONE_TYPE;
+  }
 }
 
 /** The fix for one of the two pairs S27 says do not compare, inside an array or a map too, and nothing for any other pair. */

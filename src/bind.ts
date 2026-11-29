@@ -21,8 +21,8 @@ import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
-import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type Seen, type UserParam } from "./sql.ts";
-import { ANY, keyCast, nullable, t, type RType } from "./types.ts";
+import { print, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type Seen, type UserParam } from "./sql.ts";
+import { ANY, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -104,7 +104,7 @@ function compiles(root: PlanNode, first = false): void {
       node.kind === undefined || Array.isArray(value) || ordered ? undefined
       : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
       : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
-      : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).has("left")) ? `a condition on the left side of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
+      : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).size === 2) ? `a condition on both sides of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
       : node.bucket ? "resample()"
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
       : node.kind !== "agg" ? undefined
@@ -133,19 +133,6 @@ function validates(root: PlanNode): boolean {
   return false;
 }
 
-/** The sides of a join an expression reads (spec §5.1). A loop, so depth costs no stack (L13). */
-function sidesOf(root: Node): ReadonlySet<string> {
-  const found = new Set<string>();
-  const todo: unknown[] = [root];
-  while (todo.length) {
-    const value = todo.pop();
-    if (value === null || typeof value !== "object") continue;
-    const side = (value as { kind?: string; side?: string }).kind === "col" ? (value as { side?: string }).side : undefined;
-    if (side) found.add(side);
-    for (const part of Object.values(value)) todo.push(part);
-  }
-  return found;
-}
 
 // ---- the plan, given again to the builders ------------------------------------------
 
@@ -423,19 +410,15 @@ class Binder {
           }
         };
         const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate });
-        // Keys of two types are compared once each is brought to one type that holds both, which is built for two integers (S27).
+        // Keys of two types are compared once each is written as a key both share, which compares as eq does (S27).
         for (const key of node.on) {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
-          if (keyCast(mine, theirs) !== undefined) continue;
-          if (mine.text === theirs.text) notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text}`, "A server joins an array, a map or a tuple by its bits, where eq compares what it holds (S27): join on scalar keys.");
-          notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, "Join on keys of one type: bring one side to the other's type before the join.");
+          const meanwhile = joinKeys(mine, theirs);
+          if (typeof meanwhile === "string") notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
         }
         // The server makes no array, map or tuple NULL where no row met it: what S8 gives one waits for the owner (#194).
         const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
         if (held) notYet(`Compiling a left join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select the columns of the right side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
-        // A float key compared NULL-safe would take NaN for NULL, or for itself (S6, S27).
-        const float = node.nullsEqual && node.on.find((key) => frame.cols.find((col) => col.name === key)!.rt.kind === "float" || right.cols.find((col) => col.name === key)!.rt.kind === "float");
-        if (float) notYet(`Compiling join({ nullsEqual: true }) on the float key ${JSON.stringify(float)}`, "NaN is neither NULL nor equal to itself, and a NULL-safe comparison of floats takes it for one of the two. Join on the key without nullsEqual, or with the NULLs replaced first.");
         // An inner or left join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
         // a validation, or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
         if (this.#advice && (node.how === "inner" || node.how === "left") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
