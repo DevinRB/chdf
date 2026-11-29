@@ -129,7 +129,6 @@ function status(receiver: unknown, path: string): Status {
  */
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
 const WAITS: Waits = [
-  [38, "S1", ["expr"]],
   [39, "S2", ["toSource", "parseSource"]],
   // A frame built offline runs once it is attached. So does a dynamic one, `tableRef` with no columns, whose every
   // column is of no known type until a server says: it compiles next to nothing before that.

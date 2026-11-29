@@ -472,14 +472,18 @@ Mixing scoped and unscoped leaves in one expression is `E-COMBO`.
 
 ### 5.4 `expr`
 
-`expr` is a tagged template that parses a formula into the same expression tree the fluent methods build.
-- Bare identifiers are column references by name (§5.1).
-- Interpolated JavaScript values become bound parameters. Interpolated expressions splice in as trees.
-- Function calls resolve against the built-in list or `fn.<name>` (§5.5). Anything else is `E-NAME`.
-- Precedence, low to high: `or`, `and`, `not`, comparisons, `+ -`, `* / %`, unary minus, `^` (right-associative).
+`expr` is a tagged template that parses a formula into the same expression tree the fluent methods build (decision 0059).
+- Bare identifiers are column references by name (§5.1): a word that is no keyword, or any name in double quotes, with `""` for one quote.
+  - Written in a verb's callback, a name is that frame's column, with its type, so a literal beside it takes that type (S23). A name the frame lacks is `E-NAME`.
+  - Written outside one, a name has no type until the frame that uses it gives it one, so a literal beside it is `E-TYPE`.
+  - In a join's condition a name says no side, and is `E-NAME`: interpolate the column from its side.
+- Interpolated JavaScript values become bound parameters. Interpolated expressions splice in as trees. A value is given to its method as a JavaScript value is, so `x + ${1}` is `x.add(1)`.
+- Literals are numbers, strings in single quotes with `''` for one quote, `true` and `false`. A number is given to its method as written: as its exact text beside a decimal, except as an exponent, and as a `bigint` past $2^{53}$. A minus before a number makes it a negative number. A value on the left of an operator takes the type of the expression on its right (S23), and two values each take their own type, as the arguments of `fn` do (§5.5). `null` waits for `lit(null, type)`.
+- Function calls resolve against the built-in list or `fn.<name>` (§5.5). Anything else is `E-NAME`. A built-in takes its receiver first, and its zone last where it takes one: `str.lower(name)`, `dt.year(ts, 'UTC')`. `arr.map` and `arr.filter` take a function, which a formula does not write (`E-TYPE`).
+- Precedence, low to high: `or`, `and`, `not`, comparisons, `+ -`, `* / %`, unary minus, `^` (right-associative). Each operator is the method it stands for. The comparisons are `=`, `!=`, `<`, `<=`, `>` and `>=`, and do not chain. A keyword stands between spaces.
 - `/` follows S13 and S14.
 
-There is no assignment, member access or statement syntax. The grammar is published as EBNF with the parser's test corpus.
+There is no assignment, member access or statement syntax. The grammar is published as EBNF, `spec/expr.ebnf`, with the parser's test corpus, `spec/expr.corpus`. On every text of the corpus the parser and the grammar agree. A formula the grammar does not read is `E-TYPE`, and the error says at which character.
 
 **Canonical source.** `toSource(plan)` prints a plan as one canonical chain, and `parseSource(source, options)` parses that text back to the same plan without `eval`. A permalink carries this text, which a person or a model can read, instead of JSON. The chain grammar is published as EBNF beside the `expr` grammar and frozen with the IR version; where the version travels is **[OPEN O-24]**. Fixtures and golden tests are written in this form, so it is built at M1B, before the console (§15).
 

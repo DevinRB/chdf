@@ -8,7 +8,9 @@
 
 import { ChdfError } from "../src/errors.ts";
 import { Ex, count, law, literal, param } from "../src/expr.ts";
+import { formula, within } from "../src/formula.ts";
 import { proofOf, tableRef, type Fr } from "../src/frame.ts";
+import { canonicalize } from "../src/plan.ts";
 import { comparable, t, type RType, type TypeSpecImpl } from "../src/types.ts";
 import { stagesOf } from "./sourcemap.ts";
 
@@ -193,24 +195,101 @@ function build(x: X, row: Row, left?: Row): any {
       return made;
     }
     case "call": {
+      if (x.method === "expr") return written(x.on, row, left);
       const on = build(x.on, row, left) as Ex & Record<string, (...args: unknown[]) => unknown>;
       // A built-in is a method of a namespace: `str.lower` is `on.str.lower`.
       const [space, method] = x.method.includes(".") ? (x.method.split(".") as [string, string]) : [undefined, x.method];
       const target = (space ? (on as unknown as Record<string, Record<string, (...args: unknown[]) => unknown>>)[space] : on)!;
-      const args = x.args.map((arg) => {
-        if ("x" in arg) return build(arg, row, left);
-        if ("v" in arg) return arg.v;
-        if ("o" in arg) return arg.o;
-        if ("t" in arg) return spec(arg.t);
-        reached.add(arg.optional ? "param.optional" : "param");
-        return (arg.optional ? param.optional : param)(arg.p);
-      });
+      const args = x.args.map((arg) => argument(arg, row, left));
       const made = target[method]!(...args);
       if (before0045 && refusedBefore(x.method, on, args[0])) throw new ChdfError("E-CAPABILITY", `${x.method} with a decimal was specified and not built before decision 0045`);
       reached.add(`${on.grain}:${on.rt.kind}:${x.method}`);
       return made;
     }
   }
+}
+
+/** What an argument is given to its method as. */
+function argument(arg: Arg, row: Row, left?: Row): unknown {
+  if ("x" in arg) return build(arg, row, left);
+  if ("v" in arg) return arg.v;
+  if ("o" in arg) return arg.o;
+  if ("t" in arg) return spec(arg.t);
+  reached.add(arg.optional ? "param.optional" : "param");
+  return (arg.optional ? param.optional : param)(arg.p);
+}
+
+/** The methods a formula writes as operators (spec §5.4). */
+const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
+/** The built-ins a formula calls with their receiver first, where their arguments are values. */
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "keys", "plus", "minus"]);
+
+/**
+ * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
+ * for each method that is one, a call for each built-in, a name for each column, a literal for a plain value the formula spells
+ * exactly as the method is given it, and an interpolation for everything else, the subtree built fluently. In a join's condition
+ * a name says no side, so there each column is interpolated.
+ */
+function written(x: X, row: Row, left?: Row): Ex {
+  reached.add("expr");
+  const strings: string[] = [""];
+  const values: unknown[] = [];
+  const text = (more: string): void => {
+    strings[strings.length - 1] += more;
+  };
+  const value = (made: unknown): void => {
+    values.push(made);
+    strings.push("");
+  };
+  const literal = (v: V | readonly V[]): void => {
+    if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0)) text(String(v));
+    else if (typeof v === "string") text(`'${v.replace(/'/g, "''")}'`);
+    else if (typeof v === "boolean") text(String(v));
+    else value(v);
+  };
+  const plain = (arg: Arg): boolean => "x" in arg || ("v" in arg && !Array.isArray(arg.v));
+  const write = (part: X): void => {
+    if (part.x === "col" && left === undefined) return text(`"${part.name.replace(/"/g, '""')}"`);
+    if (part.x === "call" && OPERATORS[part.method] && part.args.length === 1 && plain(part.args[0]!)) {
+      text("(");
+      write(part.on);
+      text(` ${OPERATORS[part.method]} `);
+      const [arg] = part.args as [Arg];
+      "x" in arg ? write(arg) : literal((arg as { v: V }).v);
+      return text(")");
+    }
+    if (part.x === "call" && (part.method === "neg" || part.method === "not") && part.args.length === 0) {
+      text(part.method === "neg" ? "(-" : "(not ");
+      write(part.on);
+      return text(")");
+    }
+    if (part.x === "call" && CALLED.has(part.method) && part.args.every((arg) => "v" in arg && !Array.isArray(arg.v))) {
+      text(`${part.method}(`);
+      write(part.on);
+      for (const arg of part.args) text(", "), literal((arg as { v: V }).v);
+      return text(")");
+    }
+    value(build(part, row, left));
+  };
+  write(x);
+  const shown = JSON.stringify(strings.join("${}"));
+  let made: Ex;
+  try {
+    made = within(left === undefined ? [row] : [left, row], () => formula(strings, ...values));
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    // What the formula refuses, its fluent form refuses with the same code; anything else is a defect of one of them.
+    try {
+      build(x, row, left);
+    } catch (fluent) {
+      if (fluent instanceof ChdfError && fluent.code === error.code) throw fluent;
+    }
+    throw new Error(`The formula ${shown} is refused (${error.message}), and its fluent form is not refused so`);
+  }
+  const fluent = build(x, row, left) as Ex;
+  const [a, b] = [made, fluent].map((one) => canonicalize({ irVersion: "0", root: { kind: "project", source: { kind: "scan", database: "d", table: "t", final: false }, mode: "select", exprs: [["v", one.node]] } } as never));
+  if (a !== b) throw new Error(`The formula ${shown} builds another tree than its fluent form:\n  ${a}\n  ${b}`);
+  return made;
 }
 
 /**
@@ -368,6 +447,11 @@ export interface Options {
    * own. Default true. Without them a seed draws what it drew before.
    */
   readonly orders?: boolean;
+  /**
+   * Whether to write an expression now and then as a formula, read by expr and held to its fluent form (decision 0059), from a
+   * stream of its own. Default true. Without it a seed draws what it drew before.
+   */
+  readonly formulas?: boolean;
   /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
   readonly types?: readonly string[];
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
@@ -425,6 +509,8 @@ class Drawing {
   readonly texts: () => number;
   /** And one for first, last and ewm (decision 0058). None, unless given. */
   readonly orders: () => number;
+  /** And one for the expressions written as formulas (decision 0059). None, unless given. */
+  readonly formulas: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -433,13 +519,14 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1, formulas: () => number = () => 1) {
     this.next = next;
     this.side = side;
     this.reductions = reductions;
     this.numerics = numerics;
     this.texts = texts;
     this.orders = orders;
+    this.formulas = formulas;
     this.frame = frame;
     this.options = options;
   }
@@ -733,8 +820,13 @@ class Drawing {
 
   named(make: () => X, replace: boolean): NamedX[] {
     const out = new Map<string, X>();
-    for (let i = 1 + Math.floor(this.next() * 3); i > 0; i--) out.set(replace && this.chance(0.3) ? this.pick(this.frame.cols).name : this.name(), make());
+    for (let i = 1 + Math.floor(this.next() * 3); i > 0; i--) out.set(replace && this.chance(0.3) ? this.pick(this.frame.cols).name : this.name(), this.written(make()));
     return [...out];
+  }
+
+  /** Now and then, from a stream of its own, an expression written as a formula (decision 0059). */
+  written(x: X): X {
+    return this.formulas() < 0.25 ? call("expr", x) : x;
   }
 
   /** One verb for the frame as it stands, with the `bind` that goes with it. A limit usually brings the sort that decides it. */
@@ -746,7 +838,7 @@ class Drawing {
     this.late = [];
     let steps: Step[];
     if (roll < 0.2) {
-      const predicates = Array.from({ length: this.chance(0.75) ? 1 : 2 }, () => this.predicate(2));
+      const predicates = Array.from({ length: this.chance(0.75) ? 1 : 2 }, () => this.written(this.predicate(2)));
       // One filter in three has a predicate more, whose every operand may be omitted.
       if (this.options.params !== false && this.side() < 1 / 3) predicates.push(this.everyOperandOptional());
       steps = [{ verb: "filter", predicates }];
@@ -795,7 +887,7 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
   return drawn(options, () => stepsOf(seed, start, length, options));
 }
 function stepsOf(seed: number, start: Fr, length: number, options: Options): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b));
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b), options.formulas === false ? () => 1 : rng(seed ^ 0x27d4eb2f));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];

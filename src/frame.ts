@@ -17,6 +17,7 @@ import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
+import { within } from "./formula.ts";
 import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
@@ -76,7 +77,8 @@ function criteria(made: unknown, into: Node[]): void {
   }
 }
 
-const call = (fn: unknown, what: string, ...rows: readonly Namespace[]): unknown => (typeof fn === "function" ? (fn as Builder<unknown>)(...rows) : fail("E-TYPE", `${what} takes a function of the row.`));
+/** A callback, with the names of its frame in scope for a formula written in it (spec §5.4). */
+const call = (fn: unknown, what: string, ...rows: readonly Namespace[]): unknown => (typeof fn === "function" ? within(rows, () => (fn as Builder<unknown>)(...rows)) : fail("E-TYPE", `${what} takes a function of the row.`));
 
 function unique(names: readonly string[], what: string): void {
   const seen = new Set<string>();

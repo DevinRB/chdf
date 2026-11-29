@@ -1148,7 +1148,7 @@ export const UNKNOWN: RType = freeze({ kind: "opaque", nullable: true, text: "" 
  * What `fn.*`, `aggFn.*` and `sql` take (contracts: `Interpolation`): an expression as it is, and a plain value as a literal of its
  * own type, so it travels as a parameter (L8). A parameter takes no type from a function, so it needs its own.
  */
-function interpolated(value: unknown, what: string): Ex {
+export function interpolated(value: unknown, what: string): Ex {
   if (value instanceof Ex) return value;
   if (value instanceof Placeholder) return fail("E-PARAM", `The parameter ${JSON.stringify(value.name)} in ${what} needs a type: nothing beside it gives one.`, { suggestion: "Write param(name, type)." });
   if (value === null) return notYet("lit(null, type)");

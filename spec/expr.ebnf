@@ -1,0 +1,57 @@
+(* The grammar of an expr formula (spec §5.4, decision 0059).
+
+   ISO/IEC 14977 EBNF: "," is a sequence, "|" a choice, [ ] optional, { } any number of times, ( ) a group, and
+   A - B what A reads that B does not read. Terminals are quoted and case matters. A special sequence ? ... ?
+   says in words what it reads; test/ebnf.ts reads each of the five below. An interpolation is one symbol, which no
+   other reads: a string or a quoted name does not hold one.
+
+   A formula is the text of a tagged template. Each interpolation stands where "${}" stands here; spec/expr.corpus
+   writes it so. The parser (src/formula.ts) and this grammar read the same texts of spec/expr.corpus
+   (test/expr.test.ts). What the grammar does not say: a formula is nested no deeper than loadPlan's default depth,
+   and what a call or an operator may take is its method's to say. *)
+
+formula        = ws, disjunction, ws ;
+
+(* Low to high: or, and, not, comparisons, + -, * / %, a minus, ^. A keyword stands between spaces. *)
+disjunction    = conjunction, { sep, "or", sep, conjunction } ;
+conjunction    = negation, { sep, "and", sep, negation } ;
+negation       = "not", sep, negation | comparison ;
+(* Comparisons do not chain. *)
+comparison     = sum, [ ws, comparator, ws, sum ] ;
+comparator     = "<=" | ">=" | "!=" | "=" | "<" | ">" ;
+sum            = product, { ws, ( "+" | "-" ), ws, product } ;
+product        = unary, { ws, ( "*" | "/" | "%" ), ws, unary } ;
+unary          = "-", ws, unary | power ;
+(* ^ is right-associative, and binds more tightly than a minus before it: -x ^ 2 is -(x ^ 2). *)
+power          = primary, [ ws, "^", ws, unary ] ;
+
+primary        = number | string | boolean | interpolation | call | identifier
+               | "(", ws, disjunction, ws, ")" ;
+
+(* A call is a built-in, its receiver first, or a server function. Anything else is E-NAME. *)
+call           = function, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
+function       = builtin | "fn.", name ;
+builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
+               | "str.endsWith" | "str.like" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.year" | "dt.month"
+               | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "arr.len" | "arr.at" | "arr.contains"
+               | "arr.map" | "arr.filter" | "keys" | "plus" | "minus" ;
+
+(* A column, by its name: a word that is no keyword, or any name in double quotes, "" for one quote. *)
+identifier     = name - keyword | quoted ;
+keyword        = "and" | "or" | "not" | "true" | "false" | "null" ;
+name           = ( letter | "_" ), { letter | digit | "_" } ;
+quoted         = '"', { character - '"' | '""' }, '"' ;
+
+number         = digits, [ ".", digits ], [ ( "e" | "E" ), [ "+" | "-" ], digits ] ;
+digits         = digit, { digit } ;
+string         = "'", { character - "'" | "''" }, "'" ;
+boolean        = "true" | "false" ;
+
+ws             = { white } ;
+sep            = white, ws ;
+
+interpolation  = ? an interpolated value, written ${} ? ;
+letter         = ? a Unicode letter, of the category L ? ;
+digit          = ? a decimal digit, 0 to 9 ? ;
+white          = ? a space, a tab, a line feed or a carriage return ? ;
+character      = ? any character but an interpolation ? ;

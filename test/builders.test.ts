@@ -227,7 +227,7 @@ test("what the loader does not read has no builder: the contracts name it, and i
   }
   // What would build one of them refuses by name, so no plan can hold one.
   const library = chdf as unknown as Record<string, (...args: unknown[]) => unknown>;
-  for (const name of ["expr", "connect"]) assert.equal(code(() => library[name]!()), "E-CAPABILITY", name);
+  assert.equal(code(() => library["connect"]!()), "E-CAPABILITY", "connect");
   // `catalog` is built, and the frames it makes are scans. A frame over a plan reads the plan as `loadPlan` does, which reads no such node.
   assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery" } })), "E-IR");
   assert.equal((model.db.probe.listed.toIR().root as { kind: string }).kind, "scan");
@@ -314,6 +314,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     tableRef: [() => lib, "probe", "third", { n: t.UInt8 }],
     loadPlan: [() => lib, canonicalize(plan), { mode: "safe" }],
     sql: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
+    expr: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     canonicalize: [() => lib, plan],
     planHash: [() => lib, plan],
     rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],

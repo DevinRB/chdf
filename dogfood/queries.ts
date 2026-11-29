@@ -8,7 +8,7 @@
 // A question that measures from "now" is given the instant. Nothing here reads
 // a clock, so the fixture pins the answer and the live report passes the time.
 
-import { count, fn, law, param, t, type CompiledQuery, type Plan } from "../src/index.ts";
+import { count, expr, fn, law, param, t, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, members, pulls, runs } = db.chdf;
@@ -222,12 +222,12 @@ export const questions: readonly Question[] = [
     id: "slowest",
     asks: "How long was each workflow's slowest run, in whole minutes and the seconds left over?",
     // floordiv and mod of an integer (S14): the UInt32 seconds by 60, which takes their type. Both refused until decision 0045
-    // lowered them (issue #32).
+    // lowered them (issue #32). The seconds are a formula (spec §5.4): % is mod, and 60 takes the column's type, as in the fluent form.
     frame: () =>
       runs
         .groupBy("workflow")
         .agg((r) => ({ slowest_s: r.duration_s.max() }))
-        .select((r) => ({ workflow: r.workflow, minutes: r.slowest_s.floordiv(60), seconds: r.slowest_s.mod(60) }))
+        .select((r) => ({ workflow: r.workflow, minutes: r.slowest_s.floordiv(60), seconds: expr`slowest_s % 60` }))
         .sortBy("workflow"),
   },
   {
