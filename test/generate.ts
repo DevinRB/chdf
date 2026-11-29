@@ -1089,8 +1089,11 @@ const PARTNERS: ReadonlyMap<string, readonly TypeSpecImpl[]> = (() => {
   return made;
 })();
 
-/** `v`, a value of the type `from`, as a value of `to` that `eq` finds equal to it where there is one, and otherwise none. */
-function partnerValue(v: V, from: RType, to: RType): V | undefined {
+/**
+ * `v`, a value of the type `from`, as a value of `to` that `eq` finds equal to it where there is one, and otherwise none. `near`: an
+ * integer as the float or the decimal half above it, which meets nothing, and truncated would meet it.
+ */
+function partnerValue(v: V, from: RType, to: RType, near = false): V | undefined {
   const whole = (n: number | bigint | string): bigint | undefined => {
     if (typeof n === "string") return /^-?\d+(\.0*)?$/.test(n) ? BigInt(n.split(".")[0]!) : undefined;
     return typeof n === "bigint" ? n : Number.isInteger(n) ? BigInt(n) : undefined;
@@ -1104,9 +1107,9 @@ function partnerValue(v: V, from: RType, to: RType): V | undefined {
       return n < min || n > max ? undefined : Number.isSafeInteger(Number(n)) ? Number(n) : n;
     }
     // A float rounds an integer past its mantissa: the value it is drawn as is the one eq meets, or none.
-    case "float": return from.kind === "int" ? Number(v) : undefined;
+    case "float": return from.kind === "int" ? Number(v) + (near ? 0.5 : 0) : undefined;
     case "decimal": {
-      const text = from.kind === "int" ? String(v) : from.kind === "decimal" ? (v as string) : undefined;
+      const text = from.kind === "int" ? `${String(v)}${near ? ".5" : ""}` : from.kind === "decimal" ? (v as string) : undefined;
       if (text === undefined) return undefined;
       const [int, frac = ""] = text.replace(/^-/, "").split(".");
       return int!.replace(/^0+(?=\d)/, "").length <= to.bits! - to.scale! && frac.replace(/0+$/, "").length <= to.scale! ? text : undefined;
@@ -1150,7 +1153,7 @@ function partnered(drawn: Pick<Case, "table" | "columns" | "rows">, next: () => 
   const rows = data.rows.map((row) => {
     const v = row[i] ?? null;
     if (v === null && made.rt.nullable && next() < 0.8) return [...row, null];
-    const same = v === null || next() < 0.2 ? undefined : partnerValue(v, rt, made.rt);
+    const same = v === null || next() < 0.2 ? undefined : partnerValue(v, rt, made.rt, next() < 0.25);
     return [...row, same !== undefined ? same : next() < 0.75 ? pick(values.common) : pick(values.edge.length ? values.edge : values.common)];
   });
   const to = pick(free);
