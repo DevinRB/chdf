@@ -347,6 +347,16 @@ export const WRONG_REWRITES: Readonly<Record<string, Rule>> = {
     const right = rightOfLeft(filter, join, context);
     return right.length ? { left: [], right, how: "inner" } : undefined;
   },
+  /**
+   * Moves what reads the left side into it whether or not it can fail (S13): the rows are the same, and the kernel lets it through,
+   * but a predicate that can fail now meets rows the join removes, and a query that answered can fail (test/rewrite.test.ts).
+   */
+  "a predicate that can fail, into the left side of an inner join": (filter, join, context) => {
+    if (join.how !== "inner") return undefined;
+    const left = new Set(context.names(join.left));
+    const moved = filter.predicates.flatMap((predicate, i) => ((read) => (read && [...read].every((name) => left.has(name)) ? [i] : []))(reads(predicate)));
+    return moved.length ? { left: moved, right: [] } : undefined;
+  },
   /** A predicate on the right side moved to the left, where its columns are not: the plan the kernel is given does not bind. */
   "into the wrong side": (filter, join, context) => {
     const names = rightNames(join, context);

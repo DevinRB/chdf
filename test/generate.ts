@@ -329,6 +329,8 @@ export interface Options {
   readonly strings?: readonly string[];
   /** Whether to draw parameters. Default true. */
   readonly params?: boolean;
+  /** What the names of the parameters drawn begin with, so that two drawings of one case name none twice. Default "p". */
+  readonly prefix?: string;
   /** Whether to leave optional parameters unbound where the plan is compiled, for whoever runs it to send. Default true. */
   readonly late?: boolean;
   /** Whether to draw a tail after the chain (`tailSteps`). Default true. The chain before it is what the generator draws without one. */
@@ -431,7 +433,7 @@ class Drawing {
   col(test: (rt: RType) => boolean = () => true): X { return { x: "col", name: this.pick(this.frame.cols.filter((c) => test(c.rt))).name }; }
 
   #param(value: V | readonly V[], optional: boolean): string {
-    const name = `p${this.#params++}`;
+    const name = `${this.options.prefix ?? "p"}${this.#params++}`;
     this.bound[name] = optional && this.chance(0.5) ? undefined : value;
     // Two optional parameters in three, so that both sides of an or can be, are left to whoever runs the plan. Nothing is drawn for it, so a seed gives the plan it gave before.
     if (optional && this.options.late !== false && this.#params % 3) this.late.push(name);
@@ -570,7 +572,7 @@ class Drawing {
       const criterion = (): X => {
         const on = this.col();
         const rt = this.ex(on).rt;
-        const name = `p${this.#params++}`;
+        const name = `${this.options.prefix ?? "p"}${this.#params++}`;
         this.bound[name] = this.chance(0.5) ? undefined : this.value(rt, true);
         if (this.options.late !== false) this.late.push(name);
         return call(this.pick(["eq", "ne", ...(ranked(rt) ? ["lt", "ge"] : [])]), on, { p: name, optional: true });
@@ -887,8 +889,16 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
         const inner = drawJoin(rightFrame, n + 2);
         if (inner) {
           try {
+            const before = new Set(rightFrame.cols.map((col) => col.name));
             rightFrame = applyStep(rightFrame, inner);
             right.push(inner);
+            // And half of those are read by a filter, which pass 2 moves into the inputs of a join on a right side (L3). Without
+            // parameters, which a right side cannot bind, and from streams of its own: a filter keeps the columns the draws after see.
+            const filter = readingJoin(rightFrame, before, n + 2, quiet);
+            if (filter) {
+              rightFrame = applyStep(rightFrame, filter);
+              right.push(filter);
+            }
           } catch (error) {
             if (!(error instanceof ChdfError)) throw error;
           }
@@ -933,8 +943,37 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
       }
       return { verb: "join", how, on, right, where, nullsEqual: !float && next() < 0.25, expect: pick(["m:m", "m:m", "m:m", "m:1", "1:m", "1:1"] as const), suffix: next() < 0.3 ? "_r" : "_right" };
     };
-    const steps: Step[] = [...before];
+    /**
+     * Half the time, a filter that reads the join just made, with predicates on its left side, its right side or both: what pass 2
+     * moves into its inputs (L3). A side is drawn from by drawing over its columns alone. From streams of their own, numbered `n`,
+     * so that the joins a seed drew before are the joins it draws.
+     */
     const filters = rng(seed ^ 0x510e527f);
+    const readingJoin = (frame: Fr, before: ReadonlySet<string>, n: number, drawn: Options): Extract<Step, { verb: "filter" }> | undefined => {
+      const streams = n < 2 ? [filters, filters] : [rng(seed ^ (0x9b05688c + n)), rng(seed ^ (0x1f83d9ab + n))];
+      if (streams[0]!() >= 0.5) return undefined;
+      const side = streams[1]!();
+      const names = frame.cols.map((col) => col.name).filter((name) => (side < 1 / 3 ? before.has(name) : side < 2 / 3 ? !before.has(name) : true));
+      const over = names.length ? frame.select(...names) : frame;
+      const drawing = new Drawing(rng(seed ^ (0x3c6ef372 + n)), rng(seed ^ (0xa54ff53a + n)), over, drawn);
+      const predicates: X[] = [];
+      for (let k = 1 + Math.floor(streams[1]!() * 3); k > 0; k--) {
+        try {
+          predicates.push(drawing.predicate(1));
+        } catch (error) {
+          if (!(error instanceof ChdfError)) throw error;
+        }
+      }
+      if (!predicates.length) return undefined;
+      try {
+        applyStep(frame, { verb: "filter", predicates });
+        return { verb: "filter", predicates };
+      } catch (error) {
+        if (!(error instanceof ChdfError)) throw error;
+        return undefined;
+      }
+    };
+    const steps: Step[] = [...before];
     try {
       let frame = applySteps(table, before);
       // One join, and one in five a second: a join whose left side is a join.
@@ -944,29 +983,29 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
         const before = new Set(frame.cols.map((col) => col.name));
         frame = applyStep(frame, join);
         steps.push(join);
-        // Half the time a filter reads the join, with predicates on its left side, its right side or both: what pass 2 moves into
-        // its inputs (L3). A side is drawn from by drawing over its columns alone. From a stream of its own, so that the joins a
-        // seed drew before are the joins it draws.
-        if (filters() < 0.5) {
-          const side = filters();
-          const names = frame.cols.map((col) => col.name).filter((name) => (side < 1 / 3 ? before.has(name) : side < 2 / 3 ? !before.has(name) : true));
-          const over = names.length ? frame.select(...names) : frame;
-          const drawing = new Drawing(rng(seed ^ (0x3c6ef372 + n)), rng(seed ^ (0xa54ff53a + n)), over, quiet);
-          const predicates: X[] = [];
-          for (let k = 1 + Math.floor(filters() * 3); k > 0; k--) {
+        const filter = readingJoin(frame, before, n, quiet);
+        if (filter) {
+          // One filter in three also has a predicate with parameters, required, optional, omitted or left for whoever runs it, on
+          // either side: what a moved predicate carries with it (S26). From streams of its own, with names of its own.
+          const extra = rng(seed ^ (0x5be0cd19 + n));
+          const names = frame.cols.map((col) => col.name).filter((name) => (extra() < 0.5 ? before.has(name) : !before.has(name)));
+          if (extra() < 1 / 3 && names.length) {
+            const drawing = new Drawing(rng(seed ^ (0x6a09e667 + n)), rng(seed ^ (0xbb67ae85 + n)), frame.select(...names), { ...options, tails: false, prefix: `j${n}p` });
             try {
-              predicates.push(drawing.predicate(1));
+              const predicate = extra() < 0.5 ? drawing.everyOperandOptional() : drawing.predicate(1);
+              const bind: Step[] = Object.keys(drawing.bound).length ? [{ verb: "bind", values: drawing.bound, ...(drawing.late.length ? { late: drawing.late } : {}) }] : [];
+              const withParams: Step[] = [{ ...filter, predicates: [...filter.predicates, predicate] }, ...bind];
+              applySteps(frame, withParams);
+              steps.push(...withParams);
+              frame = applyStep(frame, filter);
             } catch (error) {
               if (!(error instanceof ChdfError)) throw error;
+              frame = applyStep(frame, filter);
+              steps.push(filter);
             }
-          }
-          if (predicates.length) {
-            try {
-              frame = applyStep(frame, { verb: "filter", predicates });
-              steps.push({ verb: "filter", predicates });
-            } catch (error) {
-              if (!(error instanceof ChdfError)) throw error;
-            }
+          } else {
+            frame = applyStep(frame, filter);
+            steps.push(filter);
           }
         }
       }

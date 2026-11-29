@@ -11,8 +11,17 @@
 import { nodeType, type Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 
-/** A path from the plan's root, in the convention of `loadPlan` and the source map. */
-export type Path = readonly (string | number)[];
+/** Where a node stands in the plan as written: its key below its parent, linked to its parent's place, so each costs one cell. */
+export interface Place {
+  readonly up: Place | null;
+  readonly key: string | number;
+}
+
+/** A place, with the position on its chain of the plan node it belongs to, the scan being 0 (spec §10). */
+export interface At {
+  readonly place: Place;
+  readonly verb: number;
+}
 
 /**
  * Where a node pass 2 moved stands in the plan as written: the node it stands for, and, below it, where each child it holds stands
@@ -20,8 +29,8 @@ export type Path = readonly (string | number)[];
  * rewritten child is where it was, and is not recorded.
  */
 export interface Origin {
-  readonly path: Path;
-  readonly below: ReadonlyMap<string, Path>;
+  readonly at: At;
+  readonly below: ReadonlyMap<string, At>;
 }
 
 export interface Rewritten {
@@ -30,12 +39,15 @@ export interface Rewritten {
   readonly origin: ReadonlyMap<object, Origin>;
 }
 
-/** What a rule may ask of the plan, as pass 1 gives it. */
+/**
+ * What a rule may ask of the plan, as pass 1 bound it. A rule may ask of a part pass 2 made: it is asked of the part of the plan as
+ * written that has the same columns.
+ */
 export interface Context {
   /** The names of the columns of a part of the plan. */
   names(node: PlanNode): readonly string[];
-  /** Whether a predicate over the columns of a part of the plan can make the query fail: decimal arithmetic, which S13 lets fail. */
-  failable(node: PlanNode, predicate: Node): boolean;
+  /** Whether a predicate of a filter as written can make the query fail: decimal arithmetic, which S13 lets fail. */
+  failable(predicate: Node): boolean;
 }
 
 type Join = Extract<PlanNode, { kind: "join" }>;
@@ -107,10 +119,10 @@ export const pushIntoJoin: Rule = (filter, join, context) => {
     const names = reads(predicate);
     if (!names) return;
     if ([...names].every((name) => left.has(name))) {
-      if (join.how === "left" || !context.failable(join.left, predicate)) push.left.push(i);
+      if (join.how === "left" || !context.failable(predicate)) push.left.push(i);
     } else if (join.how === "inner" && names.size && [...names].every((name) => outOfRight.has(name))) {
-      const there = renamed(predicate, outOfRight);
-      if (!context.failable(join.right, there)) push.right.push([i, there]);
+      // Renamed, a predicate has the types it had: an inner join changes no column's type.
+      if (!context.failable(predicate)) push.right.push([i, renamed(predicate, outOfRight)]);
     }
   });
   return push.left.length || push.right.length ? push : undefined;
@@ -129,81 +141,94 @@ export const testing: { rules: readonly Rule[] | undefined } = { rules: undefine
 const next = (node: PlanNode): "source" | "left" | undefined => ("source" in node ? "source" : node.kind === "join" ? "left" : undefined);
 const child = (node: PlanNode, key: "source" | "left"): PlanNode => (node as unknown as Record<string, PlanNode>)[key]!;
 
-/** Where a node sits in the plan as written, linked to its parent's place, so that each costs one cell however deep (L13). */
-interface Place {
-  readonly up: Place | null;
-  readonly key: string | number;
-}
-const pathOf = (place: Place): Path => {
-  const keys: (string | number)[] = [];
-  for (let at: Place | null = place; at; at = at.up) keys.push(at.key);
-  return Object.freeze(keys.reverse());
-};
+const at = (up: Place | null, key: string | number, verb: number): At => ({ place: { up, key }, verb });
 
 /**
  * Pass 2 over a plan. A chain is walked as a loop, from its scan up, so its length costs no stack (L13); the right side of a
  * join is a chain of its own. A node that only holds a rewritten child is copied and recorded nowhere: it is where it was. A node
- * that is not where it was, or whose predicates are not, records its origin, so a path is made only for what a rule moved.
+ * that is not where it was, or whose predicates are not, records its origin as a place, which costs one cell (L13).
  */
 export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context): Rewritten {
   const origin = new Map<object, Origin>();
-  const record = <T extends PlanNode>(node: T, path: Path, below: ReadonlyMap<string, Path> = new Map()): T => {
-    const made = Object.freeze(node);
-    origin.set(made, Object.freeze({ path, below }));
-    return made;
+  // For each node pass 2 made, the node of the plan as written with the same columns, which is what pass 1 bound.
+  const stands = new Map<object, PlanNode>();
+  const written = (node: PlanNode): PlanNode => stands.get(node) ?? node;
+  const made = <T extends PlanNode>(node: T, like: PlanNode): T => {
+    const frozen = Object.freeze(node);
+    stands.set(frozen, written(like));
+    return frozen;
   };
+  const record = <T extends PlanNode>(node: T, like: PlanNode, where: At, below: ReadonlyMap<string, At> = new Map()): T => {
+    const frozen = made(node, like);
+    origin.set(frozen, Object.freeze({ at: where, below }));
+    return frozen;
+  };
+  const ask: Context = { names: (node) => context.names(written(node)), failable: (predicate) => context.failable(predicate) };
+  // The position of the top of each chain as written: a join's right side is numbered from its own scan.
+  const tops = new Map<PlanNode, number>();
   const chain = (top: PlanNode, place: Place): PlanNode => {
     const nodes: PlanNode[] = [];
     const places: Place[] = [];
-    for (let node: PlanNode | undefined = top, at = place; node; ) {
+    for (let node: PlanNode | undefined = top, here = place; node; ) {
       nodes.push(node);
-      places.push(at);
+      places.push(here);
       const key = next(node);
       if (!key) break;
       node = child(node, key);
-      at = { up: at, key };
+      here = { up: here, key };
     }
+    tops.set(top, nodes.length - 1);
     let below: PlanNode | undefined;
     for (let i = nodes.length - 1; i >= 0; i--) {
       const node = nodes[i]!;
       const key = next(node);
       const was = key ? child(node, key) : undefined;
-      let made: PlanNode = node;
+      const verb = nodes.length - 1 - i;
+      let now: PlanNode = node;
       if (node.kind === "join") {
         const right = chain(node.right, { up: places[i]!, key: "right" });
-        if (below !== was || right !== node.right) made = Object.freeze({ ...node, left: below!, right });
-      } else if (key && below !== was) made = Object.freeze({ ...node, [key]: below! } as PlanNode);
-      // A filter that reads a join, as pass 2 left it, and the rules on it.
-      if (made.kind === "filter" && made.source.kind === "join") made = pushed(made, places[i]!, made.source);
-      below = made;
+        if (below !== was || right !== node.right) now = made({ ...node, left: below!, right }, node);
+        // A right side pass 2 made longer is still numbered as written: the join says where its top stands, unless the top says so.
+        if (right !== node.right && !origin.has(right)) origin.set(now, Object.freeze({ at: { place: places[i]!, verb }, below: new Map([["right", at(places[i]!, "right", tops.get(node.right)!)]]) }));
+      } else if (key && below !== was) now = made({ ...node, [key]: below! } as PlanNode, node);
+      // A filter that reads a join, as pass 2 left it, and the rules on it. The join as written is the next node down the chain.
+      if (now.kind === "filter" && now.source.kind === "join") now = pushed(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
+      below = now;
     }
     return below!;
   };
-  /** The rules on a filter at `place` that reads `join`, which stands just below it in the plan as written unless a rule moved it. */
-  const pushed = (filter: Filter, place: Place, join: Join): PlanNode => {
-    let path: Path | undefined;
+  /**
+   * The rules on a filter at `here` that reads `join`, at `joinAt` unless a rule moved it. Each predicate is placed where it stands
+   * in the filter as written, through what an earlier rule recorded of it.
+   */
+  const pushed = (filter: Filter, here: At, join: Join, joinAt: At): PlanNode => {
+    const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
     for (const rule of rules) {
-      const push = rule(filter, join, context);
+      const push = rule(filter, join, ask);
       if (!push) continue;
-      path ??= pathOf(place);
-      const joinAt = origin.get(join)?.path ?? [...path, "source"];
+      const of = filter;
+      const placed = (i: number): At => origin.get(of)?.below.get(`predicates/${i}`) ?? at(predicatesAt.place, i, here.verb);
+      const where = origin.get(join)?.at ?? joinAt;
       const moved = new Set([...push.left, ...push.right.map(([i]) => i)]);
       const into = (side: "left" | "right", predicates: readonly (readonly [number, Node])[]): PlanNode => {
         const input = join[side];
         if (!predicates.length) return input;
-        // The filter on the input stands for the filter as written, each predicate for itself there, and the input for the join's side.
-        const steps = new Map<string, Path>(predicates.map(([i], j) => [`predicates/${j}`, [...path!, "predicates", i]]));
-        if (!origin.has(input)) steps.set("source", [...joinAt, side]);
-        return record({ kind: "filter", source: input, predicates: Object.freeze(predicates.map(([, predicate]) => predicate)) }, path!, steps);
+        // The filter on the input stands for the filter as written, each predicate for itself there, and the input for the join's side:
+        // its left side is one down the join's chain, and its right side the top of a chain of its own.
+        const steps = new Map<string, At>(predicates.map(([i], j) => [`predicates/${j}`, placed(i)]));
+        if (!origin.has(input)) steps.set("source", at(where.place, side, side === "left" ? where.verb - 1 : tops.get((written(join) as Join).right)!));
+        return record({ kind: "filter", source: input, predicates: Object.freeze(predicates.map(([, predicate]) => predicate)) }, input, here, steps);
       };
       const left = into("left", push.left.map((i) => [i, filter.predicates[i]!] as const));
       const right = into("right", push.right);
       const joined: Join = { ...join, left, right, ...(push.how ? { how: push.how } : {}) };
       const kept = filter.predicates.map((predicate, i) => [i, predicate] as const).filter(([i]) => !moved.has(i));
-      if (!kept.length) return record(joined, joinAt);
+      // What the join recorded of its right side holds of the join after, whose right side says so itself if a rule changed it.
+      const carried = origin.get(join)?.below;
+      if (!kept.length) return record(joined, join, where, carried);
       // The join stays where it was, below the filter; the filter's predicates that are left keep the places they had.
-      join = origin.has(join) ? record(joined, joinAt) : Object.freeze(joined);
-      filter = record({ ...filter, source: join, predicates: Object.freeze(kept.map(([, predicate]) => predicate)) }, path, new Map(kept.map(([i], j) => [`predicates/${j}`, [...path!, "predicates", i]])));
+      join = origin.has(join) ? record(joined, join, where, carried) : made(joined, join);
+      filter = record({ ...filter, source: join, predicates: Object.freeze(kept.map(([, predicate]) => predicate)) }, filter, here, new Map(kept.map(([i], j) => [`predicates/${j}`, placed(i)])));
     }
     return filter;
   };

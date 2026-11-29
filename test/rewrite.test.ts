@@ -12,12 +12,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChdfError, law, param, t, tableRef } from "../src/index.ts";
 import { bind, confirm } from "../src/bind.ts";
-import { testing } from "../src/rewrite.ts";
+import { pushIntoJoin, reads, testing, type Rule } from "../src/rewrite.ts";
 import { sourceKey } from "../src/sql.ts";
 import { WRONG_REWRITES } from "./differential.ts";
+import { engine } from "./fixture.ts";
 
-const l = tableRef("db", "l", { k: t.UInt32, a: t.String, x: t.Float64, d: t.Decimal(9, 2) });
+const l = tableRef("db", "l", { k: t.UInt32, a: t.String, x: t.Float64, d: t.Decimal(9, 2), w: t.Decimal(40, 3) });
 const r = tableRef("db", "r", { k: t.UInt32, a: t.String, y: t.UInt8 });
+const s = tableRef("db", "s", { k: t.UInt32, z: t.UInt8 });
 type Row = any;
 
 function refusal(run: () => unknown): ChdfError | undefined {
@@ -67,6 +69,10 @@ test("L3 [fixture]: pass 2 moves a predicate that reads one side of a join into 
   const failing = (row: Row) => [row.d.mul(row.d).gt(1)];
   assert.equal(JSON.parse(placed(l.join(r, { on: "k" }).filter(failing))).left, "");
   assert.notEqual(JSON.parse(placed(l.join(r, { on: "k", how: "left" }).filter(failing))).left, "");
+  // So can a decimal of more than 38 digits compared with one of other places (spec §17); one of the same places cannot.
+  assert.equal(JSON.parse(placed(l.join(r, { on: "k" }).filter((row: Row) => row.w.gt(row.d)))).left, "");
+  assert.notEqual(JSON.parse(placed(l.join(r, { on: "k" }).filter((row: Row) => row.w.gt(row.w)))).left, "");
+  assert.notEqual(JSON.parse(placed(l.join(r, { on: "k" }).filter((row: Row) => row.d.widen().gt(row.d)))).left, "", "nor one of 38 digits or fewer");
 });
 
 test("L3 [fixture]: in the source map (§10) a moved predicate maps to its filter, at its filter's position, and the plan's hash is the plan as written", () => {
@@ -84,8 +90,155 @@ test("L3 [fixture]: in the source map (§10) a moved predicate maps to its filte
   // The join is at position 1 and its left table at 0, as written.
   assert.equal(at(["root", "source"]).verb, 1);
   assert.ok(on.map.some((entry) => JSON.stringify(entry.path) === '["root","source","left"]' && entry.verb === 0 && on.sql.slice(...entry.range) === "`db`.`l`"));
-  // `rewrites` is true or false.
-  assert.equal(refusal(() => (frame as unknown as { sql(o: unknown): unknown }).sql({ rewrites: "no" }))?.code, "E-TYPE");
+  // `rewrites` is true or false; `now` and a codec other than the one reported are not built, and refuse by name (#202, finding 6).
+  const sql = (options: unknown) => refusal(() => (frame as unknown as { sql(o: unknown): unknown }).sql(options));
+  assert.equal(sql({ rewrites: "no" })?.code, "E-TYPE");
+  assert.match(sql({ now: "2026-01-01T00:00:00Z" })?.message ?? "", /^E-CAPABILITY: sql\(\{ now \}\) is specified but not implemented yet/);
+  assert.match(sql({ codec: "arrow_uncompressed" })?.message ?? "", /^E-CAPABILITY: sql\(\{ codec: "arrow_uncompressed" \}\)/);
+  assert.equal(sql({ codec: 42 })?.code, "E-CAPABILITY");
+  assert.equal(sql({ codec: "json_compact" }), undefined);
+});
+
+/** Every entry of the source map with pass 2 has the position, as written, of the entry at its path without it. */
+function sameVerbs(frame: { sql(options?: { rewrites?: boolean }): { map: readonly { path: readonly (string | number)[]; verb: number }[] } }, what: string): void {
+  const written = new Map(frame.sql({ rewrites: false }).map.map((entry) => [JSON.stringify(entry.path), entry.verb]));
+  const moved = frame.sql().map;
+  assert.ok(moved.length > 0, what);
+  for (const entry of moved) assert.equal(entry.verb, written.get(JSON.stringify(entry.path)), `${what}: ${JSON.stringify(entry.path)}`);
+}
+
+test("L3 [fixture]: a chain pass 2 made longer or shorter keeps its positions as written, on a join's right side and down a left one (#202, finding 2)", () => {
+  const rs = r.join(s, { on: "k", suffix: "_s" });
+  // A right side whose filter moves into its own join's left input: the sort on top is still at 3, and the right side at its top.
+  sameVerbs(l.join(rs.filter((w: Row) => [w.y.gt(1), w.z.gt(w.y)]).sortBy("k"), { on: "k" }), "a right side made longer");
+  // The same right side wholly moved: shorter by one.
+  sameVerbs(l.join(rs.filter((w: Row) => [w.y.gt(1)]).sortBy("k"), { on: "k" }), "a right side made shorter");
+  // Two filters in a row over a join, the lower one moved whole, and the upper one moved into both sides.
+  sameVerbs(l.join(r, { on: "k" }).filter((w: Row) => w.x.gt(1)).filter((w: Row) => [w.y.lt(3), w.x.lt(9)]).sortBy("k"), "two filters over one join");
+  // A join on the left side of a join, each read by a filter, and a left join on the right side read by one.
+  sameVerbs(l.join(r, { on: "k" }).filter((w: Row) => w.y.gt(0)).join(s, { on: "k" }).filter((w: Row) => [w.z.gt(1), w.x.gt(0)]), "joins down a chain");
+  sameVerbs(l.join(r.join(s, { on: "k", how: "left" }).filter((w: Row) => w.y.gt(1)), { on: "k", how: "left" }).filter((w: Row) => w.x.gt(0)), "left joins");
+});
+
+test("L3, S26 [fixture]: an optional parameter inside arithmetic in a predicate after a join compiles with pass 2 as without it, bound, omitted or left for whoever runs it, and moves (#202, finding 1)", () => {
+  const optional = { lhs: param.optional("p", t.UInt32), rhs: param.optional("q", t.UInt8) };
+  for (const how of ["inner", "left", "semi", "anti"] as const) {
+    const left = l.join(r, { on: "k", how }).filter((w: Row) => w.k.add(optional.lhs).gt(1));
+    for (const [what, frame] of [["unbound", left], ["bound", left.bind({ p: 2 })], ["omitted", left.bind({ p: undefined })]] as const) {
+      assert.equal(refusal(() => frame.sql()), undefined, `${how}, ${what}`);
+      assert.equal(JSON.parse(placed(frame)).left === "", what === "omitted", `${how}, ${what}: the criterion moves, or is removed`);
+    }
+  }
+  // On the right side of an inner join, read there under its own name.
+  const right = l.join(r, { on: "k" }).filter((w: Row) => w.y.add(optional.rhs).gt(1)).bind({ q: 1 });
+  assert.match(JSON.parse(placed(right)).right, /_chdf_1\.`y` \+ \{q:UInt8\}/);
+  // What the kernel refuses says its code once.
+  testing.rules = [WRONG_REWRITES["into the wrong side"]!];
+  try {
+    assert.doesNotMatch(refusal(() => l.join(r, { on: "k", how: "left" }).filter((w: Row) => [w.y.lt(3)]).sql())!.message, /E-NAME: E-NAME/);
+  } finally {
+    testing.rules = undefined;
+  }
+});
+
+test("L3 [fixture]: under several rules, each predicate a later rule moves maps to its place in the filter as written (#202, finding 4)", () => {
+  // A rule that is right on its own: what reads the left side alone, into it.
+  const leftOnly: Rule = (filter, join, context) => {
+    const left = new Set(context.names(join.left));
+    const moved = filter.predicates.flatMap((predicate, i) => ((read) => (read && [...read].every((name) => left.has(name)) && (join.how === "left" || !context.failable(predicate)) ? [i] : []))(reads(predicate)));
+    return moved.length ? { left: moved, right: [] } : undefined;
+  };
+  testing.rules = [leftOnly, pushIntoJoin];
+  try {
+    const frame = l.join(r, { on: "k" }).filter((w: Row) => [w.x.gt(1), w.a.eq(w.a_right), w.y.lt(2)]);
+    const { sql, map } = frame.sql();
+    const text = (i: number) => map.filter((entry) => JSON.stringify(entry.path) === JSON.stringify(["root", "predicates", i])).map((entry) => sql.slice(...entry.range));
+    assert.deepEqual([text(0), text(1), text(2)], [["(_chdf_0.`x` > {_chdf_p0:Float64})"], ["(_chdf_2.`_chdf_l1` = _chdf_3.`_chdf_r1`)"], ["(_chdf_1.`y` < {_chdf_p1:UInt8})"]]);
+    sameVerbs(frame, "two rules");
+  } finally {
+    testing.rules = undefined;
+  }
+});
+
+test("L3 [fixture]: the parameters a query reports are in the order of the plan as written, with pass 2 as without it (#202, finding 5)", () => {
+  const frame = l.join(r, { on: "k", where: (_ll: Row, rr: Row) => rr.y.gt(param("late", t.UInt8)) }).filter((w: Row) => [w.x.add(w.y.widen()).gt(param("q", t.Float64)), w.x.gt(param("early", t.Float64))]);
+  for (const bound of [frame, frame.bind({ late: 1, q: 2, early: 3 })]) {
+    const [on, off] = [bound.sql(), bound.sql({ rewrites: false })];
+    assert.match(JSON.parse(placed(bound)).left, /\{early:Float64\}/);
+    assert.deepEqual(on.params.map((p) => p.name), off.params.map((p) => p.name));
+    assert.deepEqual(on.unbound.map((p) => p.name), off.unbound.map((p) => p.name));
+  }
+  assert.deepEqual(frame.sql().unbound.map((p) => p.name), ["late", "q", "early"]);
+});
+
+test("L3, S13 [fixture]: a predicate that can fail stays after an inner join, where the plan as written answers when the server keeps filters where they are written; a rule that moved it would make that query fail", () => {
+  const db = engine();
+  db.exec("CREATE TABLE market.dl (k UInt32, d Decimal(38, 2)) ENGINE = Memory");
+  db.exec("CREATE TABLE market.dr (k UInt32) ENGINE = Memory");
+  db.load("market.dl", [{ k: 1, d: "1.50" }, { k: 2, d: "99999999999999999999.99" }]);
+  db.load("market.dr", [{ k: 1 }]);
+  const dl = tableRef("market", "dl", { k: t.UInt32, d: t.Decimal(38, 2) });
+  const dr = tableRef("market", "dr", { k: t.UInt32 });
+  // The square of the second row's d is too big for its type: it fails there, and only there, and the join removes that row.
+  const frame = dl.join(dr, { on: "k", expect: "m:1" }).filter((w: Row) => w.d.mul(w.d).gt(1));
+  const kept = { query_plan_filter_push_down: 0 };
+  const run = (settings: Record<string, number>): string => {
+    try {
+      return JSON.stringify(db.run(frame, settings));
+    } catch (error) {
+      return (error as Error).message.slice(0, 80);
+    }
+  };
+  assert.equal(JSON.parse(placed(frame)).left, "");
+  assert.equal(run(kept), '[{"k":"1","d":"1.5"}]');
+  // By default the server moves the filter itself and the query fails as written: spec §17 says so.
+  assert.match(run({}), /Decimal convert overflow/);
+  testing.rules = [WRONG_REWRITES["a predicate that can fail, into the left side of an inner join"]!];
+  try {
+    assert.notEqual(JSON.parse(placed(frame)).left, "");
+    assert.match(run(kept), /Decimal convert overflow/);
+  } finally {
+    testing.rules = undefined;
+  }
+});
+
+test("L13 [fixture]: pass 2 costs what pass 1 does, a constant for each node: doubling the joins and filters, or the depth of a predicate, doubles the work (#202, finding 3)", () => {
+  // The work is counted as the lookups of maps, which every pass makes for each node it meets: a count, so no clock can make it flaky.
+  const work = (run: () => unknown): number => {
+    const [weak, plain] = [WeakMap.prototype.get, Map.prototype.get];
+    let n = 0;
+    WeakMap.prototype.get = function (this: WeakMap<object, unknown>, key: object) {
+      n++;
+      return weak.call(this, key);
+    };
+    Map.prototype.get = function (this: Map<unknown, unknown>, key: unknown) {
+      n++;
+      return plain.call(this, key);
+    };
+    try {
+      run();
+    } finally {
+      [WeakMap.prototype.get, Map.prototype.get] = [weak, plain];
+    }
+    return n;
+  };
+  const pairs = (n: number): { sql(options?: { rewrites?: boolean }): unknown } => {
+    let frame: Row = l;
+    for (let j = 0; j < n; j++) frame = frame.join(r, { on: "k", how: "semi" }).filter((w: Row) => w.x.gt(j));
+    return frame;
+  };
+  const deep = (n: number) =>
+    l.join(r, { on: "k" }).filter((w: Row) => {
+      let sum = w.k;
+      for (let j = 0; j < n; j++) sum = sum.add(1);
+      return sum.gt(0);
+    });
+  for (const [what, make] of [["joins and filters", pairs], ["a deep predicate", deep]] as const) {
+    const [small, large] = [make(100), make(200)];
+    const [on, off, doubled] = [work(() => small.sql()), work(() => small.sql({ rewrites: false })), work(() => large.sql())];
+    assert.ok(doubled < 2.2 * on, `${what}: ${on} became ${doubled}`);
+    assert.ok(on < 2.5 * off, `${what}: ${on} with pass 2, ${off} without`);
+  }
 });
 
 test("L3 [fixture]: a deliberately wrong rewrite is caught as E-INTERNAL where it changes what no rewrite may change; one that changes only the rows is the differential run's to catch", () => {
