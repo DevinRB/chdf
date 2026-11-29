@@ -156,8 +156,23 @@ function projected(node: Extract<PlanNode, { kind: "project" }>, unique: readonl
   return through(unique, (column) => to.get(column));
 }
 
+/**
+ * The evidence that the keys of a join tell the rows of its right side apart (S7, §8.4): the strongest key set among its keys
+ * that the right side proves, checks or assumes, its roles included. Where there is one, the join repeats no row of its left side.
+ */
+export function meets(node: Extract<PlanNode, { kind: "join" }>, right: Proof, facts: Facts): (Unique & { source?: "role" | "uniqueOrder"; what?: string }) | undefined {
+  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>([...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))], new Set(node.on));
+}
+
+/** How surely a join repeats no row of its left side: what its `expect` says, or what the right side's keys are, the stronger. */
+function once(node: Extract<PlanNode, { kind: "join" }>, inputs: readonly Proof[], facts: readonly Facts[]): Strength | undefined {
+  const stated: Strength | undefined = node.expect === "1:1" || node.expect === "m:1" ? (node.validate ? "checked" : "assumed") : undefined;
+  const found = inputs[1] && facts[1] ? meets(node, inputs[1], facts[1])?.verdict : undefined;
+  return !stated ? found : !found ? stated : RANK[found] < RANK[stated] ? found : stated;
+}
+
 /** What the algebra proves of a node's output, before laws: the key sets that tell its rows apart (§8.4). */
-function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[]): readonly Unique[] {
+function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], facts: readonly Facts[]): readonly Unique[] {
   const from = inputs[0]?.unique ?? [];
   switch (node.kind) {
     case "filter": case "sort": case "limit": case "annotate": case "expect": return from;
@@ -178,12 +193,13 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[]):
       return keys.every((key) => key !== undefined) ? [...from, { keys: keys as string[], verdict: "proved" }] : from;
     }
     // A left row that a join cannot repeat is there once still, under its own names: a semi or an anti join and an as-of join
-    // give each left row once by what they are. A join that expects 1:1 or m:1 says so, and a row is once only as surely as
-    // that is: assumed, or checked where the join validates it (§8.4).
-    case "join":
+    // give each left row once by what they are. A join that expects 1:1 or m:1 says so, and so do keys that tell the rows of
+    // the right side apart; a row is once only as surely as the stronger of the two is (§8.4).
+    case "join": {
       if (node.how === "semi" || node.how === "anti") return from;
-      if (node.expect !== "1:1" && node.expect !== "m:1") return [];
-      return from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, node.validate ? "checked" : "assumed") }));
+      const verdict = once(node, inputs, facts);
+      return verdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, verdict) })) : [];
+    }
     case "asofJoin": return from;
     default: return [];
   }
@@ -267,7 +283,7 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
     }
   }
 
-  let set = unique(node, inputs, cols);
+  let set = unique(node, inputs, cols, facts);
   let before: Proof | undefined;
   switch (node.kind) {
     case "expect": {
@@ -283,9 +299,13 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
       set = [...set, ...more];
       break;
     }
-    case "join":
+    case "join": {
       if (node.expect !== "m:m" && !node.validate) rely({ verdict: "assumed", source: "joinExpect", what: `The join on ${listed(node.on)} expects ${node.expect}, and nothing validates it.`, verb });
+      // Where the right side's roles are what say its keys tell its rows apart, the join relies on them, as an order does (S7).
+      const found = node.how === "inner" || node.how === "left" ? (inputs[1] && facts[1] ? meets(node, inputs[1], facts[1]) : undefined) : undefined;
+      if (found?.source && node.expect !== "1:1" && node.expect !== "m:1") rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
       break;
+    }
     case "asofJoin":
       if (node.tieBreak === "unique") rely({ verdict: "assumed", source: "tieBreak", what: `The as-of join on ${listed(node.on)} says no two right rows share its keys and time (tieBreak: "unique").`, verb });
       break;

@@ -15,6 +15,7 @@
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { fail, fixFor, nearest, notYet } from "./errors.ts";
 import { Ex, Placeholder, count, noNaN, nodeType, widenedType, type Grain, type Node } from "./expr.ts";
+import { meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import type { Named, PlanNode, SortKey } from "./plan.ts";
 import { print, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type UserParam } from "./sql.ts";
@@ -32,7 +33,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
+const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|unary|bin|decimalDiv|cast|in|agg)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
 const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg)$/;
 /** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
@@ -84,12 +85,12 @@ function compiles(root: PlanNode, first = false): void {
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
-    const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean };
+    const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean; how?: string; where?: readonly Node[] };
     const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && /^(first|last|ewm)$/.test(node.kernel!)));
     const waits =
       node.kind === undefined || Array.isArray(value) || ordered ? undefined
       : !LOWERED.test(node.kind) ? written(node.kind === "builtin" ? node.name! : node.scope?.kind ?? node.kind)
-      : node.side ? "a reference to one side of a join"
+      : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).has("left")) ? `a condition on the left side of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
       : node.bucket ? "resample()"
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
       : node.kind !== "agg" ? undefined
@@ -102,6 +103,33 @@ function compiles(root: PlanNode, first = false): void {
     // Pushed one by one: a list may be longer than a call takes arguments.
     else for (const part of Object.values(value)) todo.push(part);
   }
+}
+
+/** Whether a join of the plan validates its cardinality (S7), which is a query of its own. A loop (L13). */
+function validates(root: PlanNode): boolean {
+  const todo: PlanNode[] = [root];
+  while (todo.length) {
+    const node = todo.pop()!;
+    if (node.kind === "join" && node.validate) return true;
+    if ("source" in node) todo.push(node.source);
+    else if (node.kind === "join" || node.kind === "asofJoin") todo.push(node.left, node.right);
+    else if (node.kind === "union") todo.push(...node.inputs);
+  }
+  return false;
+}
+
+/** The sides of a join an expression reads (spec §5.1). A loop, so depth costs no stack (L13). */
+function sidesOf(root: Node): ReadonlySet<string> {
+  const found = new Set<string>();
+  const todo: unknown[] = [root];
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object") continue;
+    const side = (value as { kind?: string; side?: string }).kind === "col" ? (value as { side?: string }).side : undefined;
+    if (side) found.add(side);
+    for (const part of Object.values(value)) todo.push(part);
+  }
+  return found;
 }
 
 // ---- the plan, given again to the builders ------------------------------------------
@@ -131,6 +159,8 @@ class Binder {
   readonly compared = new Set<string>();
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
+  /** The columns of each side of the join whose condition is being bound (spec §5.1). */
+  #sides: { readonly left: Fr["c"]; readonly right: Fr["c"] } | undefined;
 
   constructor(sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[] | undefined) {
     this.#sources = sources;
@@ -183,9 +213,12 @@ class Binder {
     const ex = (part: Node, beside?: Ex): Ex => this.ex(part, c, criterion, beside?.rt, beside?.grain);
     switch (node.kind) {
       case "col": {
-        const col = node.name in c ? c[node.name] : undefined;
+        // A reference taken from one side of a join reads that side, and stands only in that join's condition (spec §5.1).
+        if (node.side && !this.#sides) fail("E-NAME", `The reference to ${JSON.stringify(node.name)} was taken from one side of a join, and stands only in that join's where (spec §5.1).`);
+        const named = node.side ? this.#sides![node.side] : c;
+        const col = node.name in named ? named[node.name] : undefined;
         if (col) return col;
-        const near = nearest(node.name, Object.keys(c));
+        const near = nearest(node.name, Object.keys(named));
         return fail("E-NAME", `There is no column ${JSON.stringify(node.name)} here.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
       }
       case "lit": {
@@ -285,7 +318,8 @@ class Binder {
   frame(root: PlanNode): Fr {
     const chain: PlanNode[] = [];
     let node = root;
-    for (; "source" in node; node = node.source) chain.push(node);
+    // A join is on the chain of its left side, as the printer reads it; its right side is a chain of its own.
+    for (; "source" in node || node.kind === "join"; node = "source" in node ? node.source : node.left) chain.push(node);
     if (node.kind !== "scan") return notYet(`Compiling ${node.kind}()`);
     const cols = this.#sources.get(sourceKey(node.database, node.table));
     if (!cols) return fail("E-NAME", `No schema is known for ${node.database}.${node.table}.`);
@@ -315,6 +349,27 @@ class Binder {
       case "annotate": return frame.withRoles(node.roles);
       // Laws, stated again in their order: one node, held to the frame they were stated on.
       case "expect": return node.laws.reduce((made, { law, atLeast }) => made.expect({ law }, atLeast === "checked" ? { check: true } : atLeast === "assumed" ? { assume: true } : undefined), frame);
+      case "join": {
+        const right = this.frame(node.right);
+        const where = (): Ex[] => {
+          this.#sides = { left: frame.c, right: right.c };
+          try {
+            return node.where.map((one) => this.ex(one, frame.c, true));
+          } finally {
+            this.#sides = undefined;
+          }
+        };
+        const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate });
+        // A float key compared NULL-safe would take NaN for NULL, or for itself (S6, S27).
+        const float = node.nullsEqual && node.on.find((key) => frame.cols.find((col) => col.name === key)!.rt.kind === "float" || right.cols.find((col) => col.name === key)!.rt.kind === "float");
+        if (float) notYet(`Compiling join({ nullsEqual: true }) on the float key ${JSON.stringify(float)}`, "NaN is neither NULL nor equal to itself, and a NULL-safe comparison of floats takes it for one of the two. Join on the key without nullsEqual, or with the NULLs replaced first.");
+        // A row of the left side that meets several of the right is there once for each: where nothing says the right side's keys
+        // tell its rows apart, the join says how many it expects, or is advised to (S7). A semi or an anti join repeats nothing.
+        if (this.#advice && (node.how === "inner" || node.how === "left") && node.expect === "m:m" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
+          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7).`, suggestion: fixFor("A-FANOUT") }));
+        }
+        return joined;
+      }
       default: return notYet(`Compiling ${node.kind}()`);
     }
   }
@@ -389,6 +444,7 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
   const bound = bind(root, sources, bindings);
   // A law that only a query can check is the plan's, and pass 1 takes it; the query that checks it is not written yet.
   const pending = bound.proof.laws.find((law) => law.pending);
+  if (validates(root)) notYet("Compiling join({ validate: true })", "The query that counts the duplicates of a join's right side is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state the join's cardinality with expect.");
   if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
   return print(bound, quantize);
 }

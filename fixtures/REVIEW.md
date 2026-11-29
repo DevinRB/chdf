@@ -16,7 +16,7 @@ The table is the pinned answer, in order, as canonical text (contracts: `Canonic
 
 The sources are the embedded engine, ClickHouse 26.8 and the newest release over HTTP, and the reference interpreter (`test/reference.ts`). A source that declines a case has not agreed with it.
 
-**Every source agrees: 25 of 26 computed cases.**
+**Every source agrees: 26 of 27 computed cases.**
 
 - trades and quotes / group by venue
 - trades and quotes / group by venue, dropping NULL
@@ -33,6 +33,7 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - trades and quotes / decimal sums
 - trades and quotes / the sides, counted
 - trades and quotes / the venues, listed
+- trades and quotes / left join to venues
 - trades and quotes / decimal quotients
 - trades and quotes / whole division by zero
 - discovery / status, counted
@@ -52,13 +53,12 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 
 - discovery / a stale snapshot
 
-**Stated by the spec, computed by no source: 12.**
+**Stated by the spec, computed by no source: 11.**
 
 - trades and quotes / as-of join, exact matches allowed: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / as-of join, strictly before: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / as-of join, matched trades only: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / the latest quote of each symbol: the chain builds a plan; compiling `latestBy()` is not built
-- trades and quotes / left join to venues: the chain builds a plan; compiling `join()` is not built
 - trades and quotes / one-second buckets: the chain builds a plan; compiling `resample()` is not built
 - trades and quotes / a rolling quantity: the chain builds a plan; compiling `roll()` is not built
 - discovery / values(): a complete list: `values()` refuses when called, so the chain builds no plan
@@ -136,7 +136,7 @@ Why each row is here:
 | `IEX` | `US` | `0` |
 | NULL | `ZZ` | `9` |
 
-### Cases: 17 computed, 7 stated
+### Cases: 18 computed, 6 stated
 
 #### group by venue
 
@@ -614,7 +614,7 @@ quotes.latestBy({ key: "symbol", orderBy: ["ts", "seq"] }).sortBy("symbol")
 trades.join(venues, { on: "venue", how: "left" }).select("name", "venue", "country", "fee", "fee_right").sortBy("name")
 ```
 
-**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `join()` is not built.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.49.6); newest: agreed (26.11.4.11); reference interpreter: agreed.
 The same rows under each of: `join_use_nulls = 0`; `join_use_nulls = 1`.
 
 | name | venue | country | fee | fee_right |

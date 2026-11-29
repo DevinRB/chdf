@@ -288,8 +288,9 @@ test("what is specified and not built says so, and a terminal with no connection
   // A verb the contracts specify and nothing builds refuses where it is called.
   assert.equal(code(() => trades.checkCausal()), "E-CAPABILITY");
   // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
-  assert.equal(trades.join(trades, { on: "symbol", how: "semi" }).toIR().root.kind, "join");
-  assert.equal(code(() => trades.join(trades, { on: "symbol", how: "semi" }).sql()), "E-CAPABILITY");
+  const asof = trades.asofJoin(trades, { on: "symbol", time: ["ts", "ts"], tieBreak: "unique" });
+  assert.equal(asof.toIR().root.kind, "asofJoin");
+  assert.equal(code(() => asof.sql()), "E-CAPABILITY");
   // What depends on the order of rows, in an order that is total (S1): what refuses it is the lowering.
   const ordered = trades.expect(law.unique("ts"), { assume: true }).withRoles({ eventTime: "ts" });
   assert.equal(code(() => ordered.agg((r) => ({ s: r.price.first() })).sql()), "E-CAPABILITY");

@@ -979,7 +979,8 @@ test("the plan hash of a join or a union is a hash of both its inputs, and is re
   let deep = probe.select("n", "x");
   for (let i = 0; i < 20_000; i++) deep = deep.filter((r) => r.n.gt(i));
   assert.equal(planHash(deep.join(deep, { on: "n", how: "semi" }).toIR()).length, 32);
-  assert.equal(code(() => (deep.join(deep, { on: "n", how: "semi" }) as unknown as { sql(): unknown }).sql()), "E-CAPABILITY");
+  // And compiling one: pass 1 and the printer read the left side as the chain it is on, and the right side as a chain of its own.
+  assert.match((deep.join(deep, { on: "n", how: "semi" }) as unknown as { sql(): { sql: string } }).sql().sql, /^SELECT .* ALL INNER JOIN \(SELECT DISTINCT /);
 });
 
 // ---- what a builder refuses ------------------------------------------------------------
@@ -1466,7 +1467,8 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
   // What depends on the order of rows is held to the frame's order first (S1): here the order is total, so what refuses is the lowering.
   const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
   const waiting: Record<string, AnyFrame> = {
-    "Compiling join()": probe.join(other, { on: "n" }),
+    "Compiling a condition on the left side of a left join": probe.join(other, { on: "n", how: "left", where: (l) => l.b }),
+    "Compiling join({ validate: true })": probe.join(other, { on: "n", validate: true }),
     "Compiling asofJoin()": probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique" }),
     "Compiling union()": probe.union(probe),
     "Compiling latestBy()": probe.latestBy({ key: "s", orderBy: "ts" }),
@@ -1509,7 +1511,7 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
   // A reference taken from one side of a join means nothing outside the join, and is not read as a plain column.
   let side: unknown;
   probe.join(other, { on: "n", where: (l, r) => ((side = l.b), l.x.lt(r.x)) });
-  assert.equal(sqlOf(probe.filter(side as never)), "E-CAPABILITY: Compiling a reference to one side of a join");
+  assert.match(sqlOf(probe.filter(side as never)), /^E-NAME: The reference to "b" was taken from one side of a join/);
 });
 
 test("the one cast that has a lowering is the one widen() writes: the next size up, pinned on the engine in the type table", () => {

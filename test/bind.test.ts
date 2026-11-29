@@ -198,7 +198,8 @@ const NEGATIVE: readonly Negative[] = [
   // Two arrays compare when what they hold compares.
   { what: "S27: an array of decimals beside an array of floats", code: "E-TYPE", says: /\(S27\).*cast/, built: () => m.ad.eq(m.af), loaded: filter(bin("EQ", col("ad"), col("af")), scan("mixed")) },
   { what: "S27: an array of dates beside an array of times", code: "E-TYPE", says: /zone/, built: () => m.aday.ne(m.aat), loaded: filter(bin("NEQ", col("aday"), col("aat")), scan("mixed")) },
-  // A join has no lowering yet, so from data these meet E-CAPABILITY first (decision 0032, point 4): they are held through the builders.
+  // An as-of join has no lowering yet, so from data it meets E-CAPABILITY first (decision 0032, point 4); a join's keys are checked
+  // where it is built, so no plan a chain writes holds keys of two kinds. Both are held through the builders.
   { what: "S27: a Date beside a DateTime as the time pair of asofJoin", code: "E-TYPE", built: () => mixedFrame.asofJoin(mixed, { time: ["day", "at"], tieBreak: "unique" }) },
   { what: "S27: join keys of a decimal and a float", code: "E-TYPE", says: /The key d is Decimal\(18, 4\) on the left and Float64 on the right \(S27\)\. Cast one side/, built: () => mixedFrame.join(tableRef("market", "floats", { d: t.Float64 }), { on: "d" }) },
   { what: "S27: join keys of an array of decimals and an array of floats", code: "E-TYPE", says: /\(S27\)/, built: () => mixedFrame.join(tableRef("market", "floats", { ad: t.Array(t.Float64) }), { on: "ad" }) },
@@ -268,7 +269,21 @@ const NEGATIVE: readonly Negative[] = [
   { what: "a typed parameter marked as a list", code: "E-PARAM", loaded: filter(isIn(col("symbol"), par("s", { type: "String", many: true }))) },
 
   // E-CAPABILITY: what is built and has no lowering yet refuses by name, in pass 1, so no SQL is half written.
-  { what: "a join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling join\(\)/, built: () => frame.join(trades, { on: "symbol", how: "semi" }), loaded: (frame.join(trades, { on: "symbol", how: "semi" }) as Frame).toIR().root },
+  { what: "S6: a condition on the left side of a left join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling a condition on the left side of a left join/, built: () => frame.join(trades, { on: "symbol", how: "left", where: (l: Row) => l.qty.gt(1) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: (l: Row) => l.qty.gt(1) }) as Frame).toIR().root },
+  { what: "S6, S27: nullsEqual on a float key, which a NULL-safe comparison would take NaN for NULL in", code: "E-CAPABILITY", says: /nullsEqual: true \}\) on the float key "price"/, built: () => frame.join(trades, { on: "price", nullsEqual: true }), loaded: (frame.join(trades, { on: "price", nullsEqual: true }) as Frame).toIR().root },
+  // Pass 1 takes it, as it takes a law with { check: true }: what refuses it is the printer's caller, which has no query to count with.
+  { what: "S7: a join that validates its cardinality", code: "E-CAPABILITY", says: /Compiling join\(\{ validate: true \}\)/, built: () => frame.join(trades, { on: "symbol", validate: true }) },
+  // A reference taken from one side of a join stands in that join's condition, and nowhere else (spec §5.1).
+  {
+    what: "a reference taken from one side of a join, outside it",
+    code: "E-NAME",
+    says: /taken from one side of a join/,
+    built: () => {
+      let side: Row | undefined;
+      frame.join(trades, { on: "symbol", where: (l: Row, r: Row) => ((side = l.qty), r.qty.gt(1)) });
+      return frame.filter(side!.gt(1));
+    },
+  },
   { what: "a conversion that is not a widening", code: "E-CAPABILITY", says: /Compiling a cast to String from UInt32/, built: () => frame.select((row: Row) => ({ x: row.qty.cast(t.String) })), loaded: project("select", [["x", { kind: "cast", arg: col("qty"), to: "String" }]]) },
   { what: "a reduction with no lowering yet, in an order that is total", code: "E-CAPABILITY", says: /Compiling first\(\)/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
   // Pass 1 takes it: what refuses it is the printer's caller, which has no query to check it with (test/evidence.test.ts holds the plan as data).
@@ -339,8 +354,8 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
     if (c.built && c.loaded !== undefined) twice++;
   }
   // The table, as it is reported: so a case added or lost shows.
-  assert.deepEqual(byCode, { "E-NAME": 18, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 4, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [160, 121, 21]);
+  assert.deepEqual(byCode, { "E-NAME": 19, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 6, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [163, 122, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
@@ -614,6 +629,7 @@ test("L11 [fixture]: catalog.frame gives a plan that arrived as data the frame i
     grouped: frame.groupBy("symbol", { dropNull: true }).agg((row: Row) => ({ n: count(), volume: row.qty.sum(), vwap: row.price.mul(row.qty).sum().div(row.qty.sum()), buys: count().where(row.side.is.BUY) })).sortBy({ by: "volume", dir: "desc" }, "symbol").limit(3),
     reshaped: frame.assign((row: Row) => ({ notional: row.price.mul(row.qty), wide: row.qty.widen() })).rename({ fee: "cost" }).drop("venue").select("symbol", "notional", "cost", "wide").distinct(),
     values: frame.valueCounts("side"),
+    joined: frame.filter((row: Row) => row.side.is.BUY).join(frame.groupBy("symbol").agg((row: Row) => ({ n: count() })), { on: "symbol", how: "left", where: (_l: Row, r: Row) => r.n.gt(1) }),
   } as unknown as Record<string, Frame>;
   for (const [name, built] of Object.entries(chains)) {
     const made = model.frame(loadPlan(canonicalize(built.toIR() as never), SAFE));
@@ -632,7 +648,7 @@ test("L11 [fixture]: catalog.frame gives a plan that arrived as data the frame i
   // Names resolve against this catalog: a table it lacks, a column the table lacks, and a node with no lowering yet, each by its code.
   assert.equal(refusal(() => model.frame(JSON.parse(plan(scan("nope")))))?.code, "E-NAME");
   assert.equal(refusal(() => model.frame(JSON.parse(plan(filter(bin("GT", col("size"), number(1)))))))?.code, "E-NAME");
-  assert.match(refusal(() => model.frame((frame.join(trades, { on: "symbol" }) as Frame).toIR()))!.message, /^E-CAPABILITY: Compiling join\(\)/);
+  assert.match(refusal(() => model.frame((frame.join(trades, { on: "symbol", how: "anti", where: (l: Row) => l.qty.gt(1) }) as Frame).toIR()))!.message, /^E-CAPABILITY: Compiling a condition on the left side of an? anti join/);
 });
 
 test("two tables whose names differ only in where the dot stands have a schema each (issue #120)", () => {

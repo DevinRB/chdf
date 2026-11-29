@@ -305,6 +305,8 @@ class Machine {
   readonly #watch: Watch | undefined;
   /** Carry a decimal sum exactly past its type, where S13 lets the query fail: what a server that answers must give. */
   readonly #exact: boolean;
+  /** The columns of each side of the join whose condition is being prepared, read one after the other (spec §5.1). */
+  #sides: { readonly left: readonly Col[]; readonly right: readonly Col[] } | undefined;
 
   constructor(tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown>, watch?: Watch, exact = false) {
     this.#tables = tables;
@@ -414,8 +416,10 @@ class Machine {
   prepare(node: Node, cols: readonly Col[], peer?: Ty): Prepared {
     switch (node.kind) {
       case "col": {
-        const at = cols.findIndex((col) => col.name === node.name);
-        if (at < 0) return refuse(`there is no column ${JSON.stringify(node.name)}`);
+        // A reference taken from one side of a join reads that side of the pair of rows (spec §5.1).
+        const sides = this.#sides;
+        const at = node.side && sides ? (node.side === "left" ? sides.left.findIndex((col) => col.name === node.name) : sides.right.findIndex((col) => col.name === node.name) + sides.left.length) : node.side ? -1 : cols.findIndex((col) => col.name === node.name);
+        if (at < 0 || (node.side === "right" && at < sides!.left.length)) return refuse(`there is no column ${JSON.stringify(node.name)}`);
         return { ty: cols[at]!.ty, reduced: cols[at]!.reduced === true, at: (row) => (row ? row[at]! : refuse(`the column ${JSON.stringify(node.name)} stands outside a reduction`)) };
       }
       case "lit": {
@@ -1067,8 +1071,48 @@ class Machine {
         }
         return { cols: source.cols, rows: source.rows.slice(from, to), ranks: source.ranks && source.ranks.slice(from, to) };
       }
+      case "join": return this.#join(node);
       default: return refuse(`the reference interpreter does not know the verb ${(node as { kind: string }).kind}`);
     }
+  }
+
+  /**
+   * A join, as S6 to S9 say. A left row meets a right row when each key is equal as `eq` says (S27), NULL meeting nothing
+   * unless `nullsEqual` (S6), and every condition holds. Inner: each pair that meets. Left: those, and a left row that met
+   * nothing with NULL for each right column (S8). Semi and anti: each left row that met one, or none, once. The keys are one
+   * column, the left side's; another right column the left has the name of takes the suffix (S9). No order.
+   */
+  #join(node: Extract<PlanNode, { kind: "join" }>): Rel {
+    const left = this.run(node.left);
+    const right = this.run(node.right);
+    this.#sides = { left: left.cols, right: right.cols };
+    let tests: Prepared[];
+    try {
+      const both = [...left.cols, ...right.cols];
+      const keys = node.on.map((key): Node => ({ kind: "bin", op: "EQ", lhs: { kind: "col", name: key, side: "left" }, rhs: { kind: "col", name: key, side: "right" } }) as Node);
+      tests = [...keys, ...node.where.map((one) => this.#criteria(one)).filter((one) => one !== null)].map((one) => this.prepare(one, both));
+    } finally {
+      this.#sides = undefined;
+    }
+    const at = (cols: readonly Col[], name: string): number => cols.findIndex((col) => col.name === name);
+    const nulls = node.on.map((key) => [at(left.cols, key), at(right.cols, key)] as const);
+    const meets = (l: Row, r: Row): boolean => {
+      const pair = [...l, ...r];
+      return tests.every((test, i) => test.at(pair, null) === true || (i < nulls.length && node.nullsEqual && l[nulls[i]![0]] === null && r[nulls[i]![1]] === null));
+    };
+    const added = node.how === "semi" || node.how === "anti" ? [] : right.cols.map((col, i) => ({ col, i })).filter(({ col }) => !node.on.includes(col.name));
+    const cols: Col[] = [...left.cols, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" ? orNull(col.ty) : col.ty }))];
+    const rows: Row[] = [];
+    for (const l of left.rows) {
+      const met = right.rows.filter((r) => meets(l, r));
+      if (node.how === "semi" || node.how === "anti") {
+        if ((met.length > 0) === (node.how === "semi")) rows.push(l);
+        continue;
+      }
+      for (const r of met) rows.push([...l, ...added.map(({ i }) => r[i]!)]);
+      if (!met.length && node.how === "left") rows.push([...l, ...added.map(() => null)]);
+    }
+    return { cols, rows, ranks: null };
   }
 
   /**

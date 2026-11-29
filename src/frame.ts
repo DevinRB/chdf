@@ -20,7 +20,7 @@ import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES,
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
-import { NO_PROOF, ledgerOf, prove, type Proof } from "./evidence.ts";
+import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
@@ -190,7 +190,9 @@ export class Fr {
     }
     const same = cols === this.cols;
     if (!cols.length) fail("E-TYPE", "A frame needs at least one column.");
-    facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c);
+    // Where the right side's keys tell its rows apart, a join repeats no row of its left side (S7, §8.4).
+    const once = node.kind === "join" && meets(node, others[0]!.#proof, others[0]!.#facts) !== undefined;
+    facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c, once);
     // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
     const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb);
     return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts, proof);

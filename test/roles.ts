@@ -338,6 +338,20 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
   return next(m, [...kept.filter((claim) => !gone(claim)), ...carried], [...lost, ...kept.filter(gone), ...measuresLost]);
 }
 
+/**
+ * Whether the join's keys tell the rows of the right side apart (S7, §8.4): they hold the right side's entity keys and its event
+ * time, each annotated, which `uniqueOrder` says no two rows share, or those and its annotated tie-break. An inferred role is
+ * never evidence (§8.5). The quotes the generator joins prove no key set of their own.
+ */
+function tellsApart(right: Model, on: readonly string[]): boolean {
+  const claim = (role: Key): Claim | undefined => right.claims.find((one) => one.role === role);
+  const [time, entity, unique, tie] = [claim("eventTime"), claim("entityKeys"), claim("uniqueOrder"), claim("tieBreakSeq")];
+  if (!time || time.inferred || entity?.inferred) return false;
+  const keys = [...(entity?.names ?? []), ...time.names];
+  const covered = (names: readonly string[]): boolean => names.every((name) => on.includes(name));
+  return (unique?.say(unique.names) === true && covered(keys)) || (tie !== undefined && !tie.inferred && covered([...keys, ...tie.names]));
+}
+
 /** A join or an as-of join with the quotes: the clocks of the left side, the measures and dimensions of each (spec §8.1). */
 function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "asofJoin" }>, leftColumns: readonly string[]): Outcome {
   const asof = step.verb === "asofJoin";
@@ -345,7 +359,8 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   const has = (model: Model, role: Key): boolean => model.claims.some((claim) => claim.role === role);
   const expect = step.verb === "join" ? step.expect : undefined;
   // A join can repeat a left row unless it gives it one match at most, and a right row unless one left row at most meets it.
-  const repeats = !asof && !none && expect !== "1:1" && expect !== "m:1";
+  // A left row meets one right row at most where the join expects as much, or where the right side's keys tell its rows apart.
+  const repeats = !asof && !none && expect !== "1:1" && expect !== "m:1" && !tellsApart(right, step.on);
   const repeatsRight = asof || (expect !== "1:1" && expect !== "1:m");
   /** A row that is there twice is counted twice: what its side said adds up no longer does. */
   const counted = (claim: Claim, twice: boolean): boolean => twice && measureIn(claim)?.kind === "additive";
