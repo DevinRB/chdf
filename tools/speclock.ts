@@ -5,7 +5,7 @@
 import { spawn } from "node:child_process";
 
 /** What only a decision record may change (AGENTS.md). */
-export const PROTECTED: readonly string[] = ["spec/spec.md", "spec/contracts.ts", "spec/expr.ebnf", "LAWS.md"];
+export const PROTECTED: readonly string[] = ["spec/spec.md", "spec/contracts.ts", "spec/expr.ebnf", "spec/source.ebnf", "LAWS.md"];
 
 export interface LockResult {
   readonly ok: boolean;

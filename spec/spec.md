@@ -485,7 +485,7 @@ Mixing scoped and unscoped leaves in one expression is `E-COMBO`.
 
 There is no assignment, member access or statement syntax. The grammar is published as EBNF, `spec/expr.ebnf`, with the parser's test corpus, `spec/expr.corpus`. On every text of the corpus the parser and the grammar agree. A formula the grammar does not read is `E-TYPE`, and the error says at which character.
 
-**Canonical source.** `toSource(plan)` prints a plan as one canonical chain, and `parseSource(source, options)` parses that text back to the same plan without `eval`. A permalink carries this text, which a person or a model can read, instead of JSON. The chain grammar is published as EBNF beside the `expr` grammar and frozen with the IR version. Fixtures and golden tests are written in this form, so it is built at M1B, before the console (§15).
+**Canonical source.** `toSource(plan)` prints a plan as one canonical chain, and `parseSource(source, options)` parses that text back to the same plan without `eval`. A permalink carries this text, which a person or a model can read, instead of JSON. The chain grammar is published as EBNF beside the `expr` grammar, `spec/source.ebnf`, with the reader's test corpus, `spec/source.corpus`, and frozen with the IR version. The grammar reads every text `toSource` writes, and on every text of the corpus, and on texts made by changing texts `toSource` writes, the grammar and `parseSource` agree (decision 0061). Fixtures and golden tests are written in this form, so it is built at M1B, before the console (§15).
 
 The owner chose its form (decision 0060, O-24):
 - *A fluent chain.* The first line is `chdf` and the IR version, `chdf 0.5.0`. The plan's grid, where it has one, follows: `chdf 0.5.0 grid 1m`. Then `scan(database, table)` and one verb a line: `.filter(...)`, `.select(name: expr)`, `.groupBy(key: expr).agg(name: expr)`, `.sortBy(expr.desc())`, `.limit(10, offset: 5)`, `.join(plan, on: ['k'])`.
@@ -493,7 +493,7 @@ The owner chose its form (decision 0060, O-24):
 - *Every literal carries its type*, `10:Float64` and `'SPY':String`, so the text reads without a catalog.
 - *Names.* A column is a bare name, or one in backquotes, and `price@left` on a side of a join. A parameter is `$name`, with `[]` for a list, `?` where it may be omitted, and `:Type` where it has one.
 - *Durations and the rest.* A duration is `5m`, and a sort key `expr.asc()` with `.nullsFirst()` where its NULLs come first. Everything else is written as the plan holds it, in records `{ k: v }` with sorted keys and lists `[a, b]`, strings in single quotes.
-- *Reading it.* What `parseSource` reads is handed to `loadPlan`, so it is refused, safe mode and limits included, as that plan would be: `E-IR`, with where.
+- *Reading it.* What `parseSource` reads is handed to `loadPlan`, so it is refused, safe mode and limits included, as that plan would be: `E-IR`, with where. A text the grammar reads can still be the loader's to refuse, such as `limit(-1)` or a literal without its type: the grammar says how a plan is spelt, and the loader what a plan may be.
 
 ### 5.5 Escape hatches
 

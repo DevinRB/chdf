@@ -1,5 +1,6 @@
-// A recognizer for the EBNF of spec/expr.ebnf (ISO/IEC 14977, the parts that file uses), so that the published grammar is
-// run and not only read: test/expr.test.ts holds src/formula.ts to it, text by text (spec §5.4, decision 0059).
+// A recognizer for the EBNF of spec/expr.ebnf and spec/source.ebnf (ISO/IEC 14977, the parts those files use), so that the
+// published grammars are run and not only read: test/expr.test.ts holds src/formula.ts to the first and test/source.test.ts
+// holds src/source.ts to the second, text by text (spec §5.4, decisions 0059 and 0061).
 //
 // A text is a list of code points, with each interpolation one symbol of its own (INTERPOLATION). Each rule gives the set
 // of places a match from a place can end at, so a choice is a union and not the first that fits: what the grammar means,
@@ -14,17 +15,19 @@ type Expr =
   | { readonly kind: "except"; readonly part: Expr; readonly not: Expr }
   | { readonly kind: "terminal" | "special" | "rule"; readonly text: string };
 
-/** What each special sequence of spec/expr.ebnf reads, one symbol. */
+/** What each special sequence of the two grammars reads, one symbol. */
 const SPECIAL: Readonly<Record<string, (symbol: string) => boolean>> = {
   "an interpolated value, written ${}": (symbol) => symbol === INTERPOLATION,
   "a Unicode letter, of the category L": (symbol) => /^\p{L}$/u.test(symbol),
   "a decimal digit, 0 to 9": (symbol) => /^[0-9]$/.test(symbol),
   "a space, a tab, a line feed or a carriage return": (symbol) => /^[ \t\n\r]$/.test(symbol),
   "any character but an interpolation": (symbol) => symbol !== INTERPOLATION,
+  "a character that is white space": (symbol) => /^\s$/u.test(symbol),
+  "any character": () => true,
 };
 
 /** The rules of a grammar, by name, from its text. */
-export function grammar(text: string): ReadonlyMap<string, Expr> {
+export function grammar(text: string, file = "spec/expr.ebnf"): ReadonlyMap<string, Expr> {
   const source = text.replace(/\(\*[^]*?\*\)/g, " ");
   let i = 0;
   const skip = (): void => {
@@ -32,7 +35,7 @@ export function grammar(text: string): ReadonlyMap<string, Expr> {
   };
   const expect = (c: string): void => {
     skip();
-    if (source[i] !== c) throw new Error(`spec/expr.ebnf: ${c} expected at ${i}: ${source.slice(i, i + 30)}`);
+    if (source[i] !== c) throw new Error(`${file}: ${c} expected at ${i}: ${source.slice(i, i + 30)}`);
     i++;
   };
   const choice = (): Expr => {
@@ -64,7 +67,7 @@ export function grammar(text: string): ReadonlyMap<string, Expr> {
     if (c === "?") {
       const end = source.indexOf("?", i + 1);
       const text = source.slice(i + 1, end).trim();
-      if (!SPECIAL[text]) throw new Error(`spec/expr.ebnf: no reading for the special sequence ? ${text} ?`);
+      if (!SPECIAL[text]) throw new Error(`${file}: no reading for the special sequence ? ${text} ?`);
       i = end + 1;
       return { kind: "special", text };
     }
@@ -76,7 +79,7 @@ export function grammar(text: string): ReadonlyMap<string, Expr> {
       return c === "[" ? { kind: "optional", part } : c === "{" ? { kind: "repeat", part } : part;
     }
     const name = /^[a-z][a-z-]*/.exec(source.slice(i))?.[0];
-    if (!name) throw new Error(`spec/expr.ebnf: a factor expected at ${i}: ${source.slice(i, i + 30)}`);
+    if (!name) throw new Error(`${file}: a factor expected at ${i}: ${source.slice(i, i + 30)}`);
     i += name.length;
     return { kind: "rule", text: name };
   };
@@ -89,7 +92,7 @@ export function grammar(text: string): ReadonlyMap<string, Expr> {
     expect(";");
   }
   for (const [, name] of JSON.stringify([...rules.values()]).matchAll(/"rule","text":"([a-z-]+)"/g)) {
-    if (!rules.has(name!)) throw new Error(`spec/expr.ebnf: the rule ${name} is used and not defined`);
+    if (!rules.has(name!)) throw new Error(`${file}: the rule ${name} is used and not defined`);
   }
   return rules;
 }

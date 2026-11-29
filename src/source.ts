@@ -336,7 +336,8 @@ export function parseSource(source: string, options: LoadOptions): Plan {
       const fn = word() ?? refuse("a function's name expected");
       need("(");
       const given = list(")");
-      const params = given.find((arg) => arg.name === "params");
+      // Its parameters, where it has them, come last.
+      const params = given[given.length - 1]?.name === "params" ? given[given.length - 1] : undefined;
       return { kind: text === "fn" ? "call" : "aggCall", fn, params: params ? (json(params.value) as Json[]) : [], args: positional(given.filter((arg) => arg !== params), fn).map(json) };
     }
     if (source[i] === "(") {
@@ -344,13 +345,17 @@ export function parseSource(source: string, options: LoadOptions): Plan {
       const given = list(")");
       switch (text) {
         case "scan": {
-          const [database, table] = positional(given, "scan").map(columnName);
-          return { kind: "scan", database: database ?? refuse("a database expected"), table: table ?? refuse("a table expected"), final: false };
+          const names = positional(given, "scan").map(columnName);
+          return names.length === 2 ? { kind: "scan", database: names[0]!, table: names[1]!, final: false } : refuse("scan takes a database and a table");
         }
         case "count": return { kind: "agg", kernel: "count", args: [], options: record(given, "count"), where: null, distinct: false };
-        case "ago": return { kind: "relativeTime", back: json(positional(given, "ago")[0] ?? refuse("a duration expected")) };
+        case "ago": {
+          const back = positional(given, "ago");
+          return back.length === 1 ? { kind: "relativeTime", back: json(back[0]!) } : refuse("ago takes a duration");
+        }
         case "case": {
-          const otherwise = given.find((arg) => arg.name === "else");
+          // What it is otherwise, where it says, comes last.
+          const otherwise = given[given.length - 1]?.name === "else" ? given[given.length - 1] : undefined;
           return { kind: "case", branches: positional(given.filter((arg) => arg !== otherwise), "case").map(json), otherwise: otherwise ? json(otherwise.value) : null };
         }
         case "sql": return { kind: "raw", parts: positional(given, "sql").map(json) };
@@ -367,11 +372,14 @@ export function parseSource(source: string, options: LoadOptions): Plan {
   }
 
   function apply(on: Read, method: string, given: readonly Arg[]): Read {
-    const one = (): Json => json((given.find((arg) => arg.name === undefined) ?? refuse(`${method} takes a value`)).value);
+    const one = (): Json => (given.length === 1 && given[0]!.name === undefined ? json(given[0]!.value) : refuse(`${method} takes one value`));
+    const none = (): void => void (given.length && refuse(`${method} takes nothing`));
+    /** A value, then named options: what decimalDiv and shift take. */
+    const leading = (): readonly [Json, Obj] => (given[0] !== undefined && given[0].name === undefined ? [json(given[0].value), record(given.slice(1), method)] : refuse(`${method} takes a value, then named options`));
     if (isObj(on) && (on as { grouping?: true }).grouping) {
       const g = on as unknown as Grouping;
       if (method === "groupBy") return { ...g, keys: pairs(given, method) };
-      if (method === "dropNull") return { ...g, dropNullKeys: true };
+      if (method === "dropNull") return none(), { ...g, dropNullKeys: true };
       if (method === "agg") return { kind: "aggregate", source: g.source, keys: g.keys, bucket: g.bucket, measures: pairs(given, method), dropNullKeys: g.dropNullKeys };
       return refuse(`${method} after a grouping that agg() does not finish`);
     }
@@ -384,13 +392,15 @@ export function parseSource(source: string, options: LoadOptions): Plan {
         case "rename": return { kind: "rename", source, pairs: given.map((arg) => [arg.name ?? refuse("rename takes from: to"), columnName(arg.value)]) };
         case "resample": return { grouping: true, source, bucket: record(given, method), keys: [], dropNullKeys: false };
         case "groupBy": return { grouping: true, source, bucket: null, keys: pairs(given, method), dropNullKeys: false };
-        case "dropNull": return { grouping: true, source, bucket: null, keys: [], dropNullKeys: true };
+        case "dropNull": return none(), { grouping: true, source, bucket: null, keys: [], dropNullKeys: true };
         case "agg": return { kind: "aggregate", source, keys: [], bucket: null, measures: pairs(given, method), dropNullKeys: false };
-        case "distinct": return { kind: "distinct", source };
+        case "distinct": return none(), { kind: "distinct", source };
         case "sortBy": return { kind: "sort", source, keys: positional(given, method).map(json) };
         case "limit": {
-          const offset = given.find((arg) => arg.name === "offset");
-          return { kind: "limit", source, n: json(positional(given.filter((arg) => arg !== offset), method)[0] ?? refuse("limit takes a number")), offset: offset ? json(offset.value) : 0 };
+          // A number, then its offset where it has one.
+          const [n, offset, ...more] = given;
+          if (!n || n.name !== undefined || (offset && offset.name !== "offset") || more.length) refuse("limit takes a number, then offset");
+          return { kind: "limit", source, n: json(n!.value), offset: offset ? json(offset.value) : 0 };
         }
         case "latestBy": return { kind: "latestBy", source, ...record(given, method) };
         case "withRoles": return { kind: "annotate", source, roles: one() };
@@ -408,7 +418,7 @@ export function parseSource(source: string, options: LoadOptions): Plan {
     }
     const node = json(on);
     if (isObj(node) && node["kind"] === undefined && "dir" in node) {
-      if (method === "nullsFirst" || method === "nullsLast") return { ...node, nulls: method === "nullsFirst" ? "first" : "last" };
+      if (method === "nullsFirst" || method === "nullsLast") return none(), { ...node, nulls: method === "nullsFirst" ? "first" : "last" };
       return refuse(`${method} on a sort key`);
     }
     if (OP[method]) {
@@ -421,20 +431,20 @@ export function parseSource(source: string, options: LoadOptions): Plan {
     }
     switch (method) {
       case "where": return isObj(node) && node["kind"] === "agg" ? { ...node, where: one() } : refuse("where on a reduction");
-      case "distinct": return isObj(node) && node["kind"] === "agg" ? { ...node, distinct: true } : refuse("distinct on a reduction");
-      case "asc": case "desc": return { expr: node, dir: method, nulls: "last" };
+      case "distinct": return none(), isObj(node) && node["kind"] === "agg" ? { ...node, distinct: true } : refuse("distinct on a reduction");
+      case "asc": case "desc": return none(), { expr: node, dir: method, nulls: "last" };
       case "cast": return { kind: "cast", arg: node, to: one() };
       case "as": return { kind: "as", arg: node, type: one() };
       case "isIn": return { kind: "in", arg: node, values: positional(given, method).map(json) };
       case "at": return { kind: "at", base: node, key: one() };
       case "decimalDiv": {
-        const extra = record(given.filter((arg) => arg.name !== undefined), method);
-        return { kind: "decimalDiv", num: node, den: one(), ...extra };
+        const [den, extra] = leading();
+        return { kind: "decimalDiv", num: node, den, ...extra };
       }
       case "window": return { kind: "window", body: node, scope: one() };
       case "shift": {
-        const extra = record(given.filter((arg) => arg.name !== undefined), method);
-        return { kind: "shift", arg: node, n: one(), ...extra };
+        const [n, extra] = leading();
+        return { kind: "shift", arg: node, n, ...extra };
       }
       default: {
         if (!/^(str|dt|arr|bytes)\.|^(keys|plus|minus)$/.test(method)) return refuse(`no method ${method}`);
