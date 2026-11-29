@@ -69,5 +69,5 @@
 
 **Consequences.**
 
-- A formula's static type is `TOpaque` unless given, as the contracts say. So a formula in a filter is written `expr<TBool>\`...\``. That is friction, recorded as an issue.
+- A formula's static type is `TOpaque` unless given, as the contracts say. So a formula in a filter is written `expr<TBool>\`...\``. That is friction, recorded as #216.
 - Canonical source, `toSource` and `parseSource` (#39), is the other half of M1B. Its chain grammar will stand beside this one, and a formula is how it will write an expression.
