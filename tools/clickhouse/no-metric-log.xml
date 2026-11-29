@@ -1,0 +1,8 @@
+<!--
+  A local test server without system.metric_log (#215). Its table is more than a thousand columns wide, in a file per column per
+  part, and each background merge opens every one: on a container that has run for days the server holds past 19 000 descriptors
+  for seconds at a time, and the tests' queries fail with "Too many open files". Mounted by the docker command in AGENTS.md.
+-->
+<clickhouse>
+  <metric_log remove="1"/>
+</clickhouse>
