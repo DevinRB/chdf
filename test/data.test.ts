@@ -113,10 +113,13 @@ test("§5.3: reductions.json holds every cell of the contracts once: those of sc
   assert.deepEqual(reductionsProblems(spec, contracts, reductions), []);
   assert.equal(reductionCells(contracts).length, 15 * 4 * 5);
   // Established by tools/reductions.ts on the reference servers (decision 0041), not by hand: test/reductions.test.ts derives them again.
-  assert.equal(reductions.cells.length, 48);
-  assert.equal(reductions.unknown.length, 252);
-  assert.ok(reductions.cells.every((cell) => cell.scope === "none" && cell.result === "ok"));
-  assert.deepEqual([...new Set(reductions.unknown.filter((cell) => cell.scope === "none").map((cell) => cell.kernel))], ["first", "last", "ewm"]);
+  assert.equal(reductions.cells.length, 60);
+  assert.equal(reductions.unknown.length, 240);
+  assert.ok(reductions.cells.every((cell) => cell.scope === "none"));
+  // Every cell of scope none is established. A distinct value has no one place in an order: first, last and ewm under distinct are
+  // E-COMBO (decision 0058), and every other cell is ok.
+  assert.deepEqual(reductions.cells.filter((cell) => cell.result !== "ok").map((cell) => `${cell.kernel} [${cell.combinators.join(", ")}] ${JSON.stringify(cell.result)}`), ["first", "last", "ewm"].flatMap((kernel) => [`${kernel} [distinct] {"error":"E-COMBO"}`, `${kernel} [where, distinct] {"error":"E-COMBO"}`]));
+  assert.deepEqual(reductions.unknown.filter((cell) => cell.scope === "none"), []);
 
   const [first, ...rest] = reductions.unknown;
   assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: rest }).join("\n"), new RegExp(`no cell for ${first!.kernel} \\[\\] ${first!.scope.replace(".", "\\.")}`));

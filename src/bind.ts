@@ -15,7 +15,7 @@
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, serverFunctions, type Functions } from "./classify.ts";
-import { Ex, Placeholder, count, noNaN, nodeType, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, ORDERED, Placeholder, count, noNaN, nodeType, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
@@ -40,9 +40,9 @@ const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit
 /** The built-ins the printer lowers: what `search` writes (spec §4.4). Every other one refuses by name. */
 const BUILT = /^(str\.lower|str\.startsWith|str\.contains)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
-const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg)$/;
+const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm)$/;
 /** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
-const OPTIONS = /^(p|ddof|minCount)$/;
+const OPTIONS = /^(p|ddof|minCount|orderBy|halflife)$/;
 /**
  * The established cells of scope `none` (spec §5.3): `ok`, or an error with its code, from spec/data/cells.json, which is generated
  * from reductions.json. A reduction whose cell is not established refuses by name, whatever the printer could write, until a run of
@@ -65,8 +65,16 @@ export function establish<T>(run: () => T): T {
 }
 
 /** Why a reduction does not compile, or nothing: its kernel has no lowering, its cell is not `ok`, or it carries an option with none. */
-function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean; options?: object }): string | undefined {
+function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean; options?: { orderBy?: readonly SortKey[] } }): string | undefined {
   if (!KERNELS.test(node.kernel!)) return `${node.kernel}()`;
+  if (ORDERED.test(node.kernel!)) {
+    const keys = node.options!.orderBy;
+    // A builder writes the order into the plan, the frame's event time and tie-break where none is given (spec §8.5). A plan that
+    // arrived as data with none says nothing of its order, and a role writes no SQL, so the frame's roles do not supply one.
+    if (!keys?.length) fail("E-ORDER", `${node.kernel}() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).`, { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
+    // One direction for every key: the printer compares the keys as one tuple, which has one direction (decision 0058).
+    if (new Set(keys!.map((key) => key.dir)).size > 1) return `${node.kernel}() over an order whose keys go in both directions`;
+  }
   const combinators = [...(node.where ? ["where"] : []), ...(node.distinct ? ["distinct"] : [])];
   const result = establishing ? "ok" : CELLS.get(`${node.kernel} [${combinators.join(", ")}]`);
   if (result === undefined) return `${node.kernel}()${combinators.length ? ` with ${combinators.join(" and ")}` : ""}, whose cell of reductions.json is not established`;
@@ -91,7 +99,7 @@ function compiles(root: PlanNode, first = false): void {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean; how?: string; where?: readonly Node[] };
-    const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && /^(first|last|ewm)$/.test(node.kernel!)));
+    const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && ORDERED.test(node.kernel!)));
     const waits =
       node.kind === undefined || Array.isArray(value) || ordered ? undefined
       : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
@@ -104,8 +112,9 @@ function compiles(root: PlanNode, first = false): void {
     if (waits) notYet(`Compiling ${waits}`);
     // The roles a declaration holds and the laws an `expect` states are data: a measure has a kind and so has a law, and neither is a node.
     if (node.kind === "annotate" || node.kind === "expect") todo.push((value as { source: unknown }).source);
-    // Passed over now, what depends on the order of rows has its expressions looked into, and not its scope or its options, which are data.
-    else if (ordered) todo.push(...expressionsOf(value as Node));
+    // What depends on the order of rows, passed over now, and every reduction have their expressions looked into, and not their scope
+    // or their options, which are data.
+    else if (ordered || node.kind === "agg") todo.push(...expressionsOf(value as Node));
     // Pushed one by one: a list may be longer than a call takes arguments.
     else for (const part of Object.values(value)) todo.push(part);
   }

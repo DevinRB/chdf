@@ -134,8 +134,8 @@ const NOT_COMPILED: readonly string[] = [
   "ago", "when", "law.causal",
   // Operators: the rest of pass 1 (A6).
   "CoreOps.fillNull", "CoreOps.cast", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
-  // What needs a total order within the group (A7) or a window (M2): the scopes of decision 0041 that wait.
-  "CommonKernels.first", "CommonKernels.last", "CommonKernels.shift", "NumericKernels.ewm", "NumericKernels.diff",
+  // What needs a window (M2): the scopes of decision 0041 that wait.
+  "CommonKernels.shift", "NumericKernels.diff",
   "AggOps.cum", "AggOps.over",
   // What issue #114 ruled (decisions/0037): windows and relative times (M2), and the built-ins, whose printer table is
   // A8's, but for the three a value list's search writes (A14). `cached` writes a grid that only a relative time reads, and its use resamples.
@@ -563,6 +563,10 @@ const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINAT
   "float-mod-range": { columns: [["a", "Float64"]], rows: [[1e300]], steps: [{ verb: "selectAs", exprs: [["m", one("mod", "a", 1001)]] }] },
   // The variance of 1 and 2 is 0.5 as far as a server's last digits go, and how many halves are in it is a step exactly there.
   "float-statistic-step": { columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("var", "a"), { verb: "assign", exprs: [["w", one("floordiv", "m", 0.5)]] }] },
+  // Two rows of one place in the order, with two values: the first is either.
+  "order-ties": { columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [2, 1]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "first", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
+  // An infinity thirty years before the last row, at a halflife of a second: its weight is 2^-946080000.
+  "ewm-underflow": { columns: [["a", "Float64"], ["d", "DateTime('UTC')"]], rows: [[Infinity, "1970-01-01T00:00:00Z"], [1, "2000-01-01T00:00:00Z"]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "ewm", on: on("a"), args: [{ o: { halflife: "1s", orderBy: "d" } }] }]] }] },
 };
 
 test("what the spec leaves open is named, case by case, and nothing else is: every entry of the lists has a smallest case, and each plain neighbour of one is decided", () => {
@@ -584,6 +588,10 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
     // The whole part of a mean, which is no statistic of decision 0041, and a statistic compared, which is no step of its quotient.
     { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("mean", "a"), { verb: "assign", exprs: [["w", one("floordiv", "m", 0.5)]] }] },
     { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("var", "a"), { verb: "assign", exprs: [["w", one("add", "m", 0.5)]] }] },
+    // Rows that tie with one value, or that tie where it does not matter; and an infinity whose weight a Float64 holds.
+    { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [1, 1], [2, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "first", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
+    { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [2, 1], [3, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "last", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
+    { table: "open", columns: [["a", "Float64"], ["d", "DateTime('UTC')"]], rows: [[Infinity, "2000-01-01T00:00:00Z"], [1, "2000-01-01T00:16:40Z"]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "ewm", on: on("a"), args: [{ o: { halflife: "1s", orderBy: "d" } }] }]] }] },
   ];
   for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
 });
@@ -1025,7 +1033,7 @@ test("§10 source map [property]: on generated plans, ordinary, over hostile nam
 
 /**
  * The nodes of a plan and its depth, as src/load.ts counts them (L13), counted here from plain data:
- * a plan node, an expression node, a name of a drop and a pair of a rename are each a node, and depth
+ * a plan node, an expression node (one in the order of a reduction too), a name of a drop and a pair of a rename are each a node, and depth
  * is the number of plan and expression nodes on the longest path from the root.
  */
 function measure(plan: Plan): { nodes: number; depth: number } {
@@ -1043,7 +1051,9 @@ function measure(plan: Plan): { nodes: number; depth: number } {
     for (const [key, child] of Object.entries(node)) {
       // A name in a list counts as a node, as the loader counts it: of what a drop or a rename names, and of the columns of a law.
       if ((node["kind"] === "drop" && key === "names") || (node["kind"] === "rename" && key === "pairs") || (node["kind"] === "unique" && key === "keys") || (node["kind"] === "notNull" && key === "columns")) nodes += (child as unknown[]).length;
+      // Of a reduction's options only its order holds expressions: a duration or a halflife is data.
       else if (key !== "options") visit(child, here);
+      else visit((child as { orderBy?: unknown }).orderBy, here);
     }
   };
   visit(plan.root, 0);

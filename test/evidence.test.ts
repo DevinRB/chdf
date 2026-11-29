@@ -29,7 +29,7 @@ function refusal(run: () => unknown): ChdfError | undefined {
   }
   return undefined;
 }
-/** What compiling a frame meets: its code, or SQL. Before a lowering, an order that is total meets the lowering. */
+/** What compiling a frame meets: its code, or SQL. An order that is total compiles where its operation has a lowering, and meets the lowering where it has none. */
 const compiled = (frame: { sql(): unknown }): string => refusal(() => frame.sql())?.code ?? "SQL";
 const read = (frame: { toIR(): unknown }): unknown => loadPlan(canonicalize(frame.toIR() as never), { mode: "safe" });
 
@@ -38,12 +38,13 @@ const read = (frame: { toIR(): unknown }): unknown => loadPlan(canonicalize(fram
 test("L7 [fixture]: an order-dependent operation compiles only where its order is total, and an order that is not total is E-ORDER before anything refuses by name", () => {
   const { trades } = tables(SEQUENCED);
   // The event time and the tie-break are the order where none is given, and with the entity keys they tell rows apart.
-  assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ f: r.px.first() }))), "E-CAPABILITY");
-  assert.match(refusal(() => trades.groupBy("sym").agg((r: any) => ({ f: r.px.first() })).sql())!.message, /^E-CAPABILITY: Compiling first\(\)/);
+  assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ f: r.px.first() }))), "SQL");
+  // The builder wrote them into the plan (§8.5, decision 0058).
+  assert.deepEqual(trades.groupBy("sym").agg((r: any) => ({ f: r.px.first() })).toIR().root.measures[0][1].options.orderBy, [{ expr: { kind: "col", name: "ts" }, dir: "asc", nulls: "last" }, { expr: { kind: "col", name: "seq" }, dir: "asc", nulls: "last" }]);
   // Across symbols the same time and tie-break can come twice: E-ORDER, and it says what is missing.
   const across = refusal(() => trades.agg((r: any) => ({ f: r.px.first() })).sql())!;
   assert.equal(across.code, "E-ORDER");
-  assert.match(across.message, /^E-ORDER: The first of "px" depends on the order of rows, and its order by "ts", "seq", the frame's event time and tie-break as no orderBy is given, covers no key set with uniqueness evidence/);
+  assert.match(across.message, /^E-ORDER: The first of "px" depends on the order of rows, and its order by "ts", "seq", the frame's event time and tie-break, covers no key set with uniqueness evidence/);
 
   // Each operation that depends on the order of rows, in a partition that the keys cover and in one they do not.
   const cases: [string, (r: any) => unknown, (r: any) => unknown][] = [
@@ -51,7 +52,7 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
     ["ewm", (r) => r.px.ewm({ halflife: { rows: 3 }, orderBy: ["ts", "seq"] }), (r) => r.px.ewm({ halflife: "1h", orderBy: "ts" })],
   ];
   for (const [kernel, total, partial] of cases) {
-    assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ m: total(r) }))), "E-CAPABILITY", kernel);
+    assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ m: total(r) }))), "SQL", kernel);
     assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ m: partial(r) }))), "E-ORDER", kernel);
   }
   // What would make it total is said: the column of the nearest key set that the partition and the order lack.
@@ -84,7 +85,13 @@ test("S1 [fixture]: with no orderBy and no event time there is no order at all, 
   // A plan as data is held to the catalog it is given to: its roles decide, and so the same plan can compile over one and not another.
   const plan = tables(SEQUENCED).trades.groupBy("sym").agg((r: any) => ({ f: r.px.first() }));
   const over = (roles: TableRoles): string => refusal(() => (catalog(snapshot(roles, NONE)) as any).frame(read(plan)).sql())?.code ?? "SQL";
-  assert.deepEqual([over({ inferred: {}, annotated: SEQUENCED }), over(NONE)], ["E-CAPABILITY", "E-ORDER"]);
+  assert.deepEqual([over({ inferred: {}, annotated: SEQUENCED }), over(NONE)], ["SQL", "E-ORDER"]);
+  // The plan names its order, which the builder wrote in (§8.5). One that names none, which no builder writes, is refused, whatever
+  // the catalog's roles: a role writes no SQL, so they do not supply one.
+  const bare = JSON.parse(canonicalize(plan.toIR() as never));
+  delete bare.root.measures[0][1].options.orderBy;
+  const unordered = refusal(() => (catalog(snapshot({ inferred: {}, annotated: SEQUENCED }, NONE)) as any).frame(loadPlan(JSON.stringify(bare), { mode: "safe" })).sql())!;
+  assert.equal(unordered.message, "E-ORDER: first() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5). Give it orderBy, or build the chain again: the builder writes the order in.");
   // The chain and the plan it wrote say the same, with the same words.
   const chain = tables(SEQUENCED).trades.agg((r: any) => ({ f: r.px.first() }));
   assert.equal(refusal(() => (catalog(snapshot({ inferred: {}, annotated: SEQUENCED }, NONE)) as any).frame(read(chain)).sql())?.message, refusal(() => chain.sql())?.message);
@@ -105,7 +112,7 @@ test("§8.4: an annotated tieBreakSeq or uniqueOrder is evidence, an inferred ro
   // An inferred event time is the default order (§8.5), and not evidence: the same chain is E-ORDER.
   const guessed = tables({ tieBreakSeq: "seq" }, { eventTime: "ts", entityKeys: ["sym"] }).trades;
   assert.equal(compiled(guessed.groupBy("sym").agg((r: any) => ({ f: r.px.first() }))), "E-ORDER");
-  assert.equal(compiled(guessed.withRoles({ eventTime: "ts", entityKeys: ["sym"] }).groupBy("sym").agg((r: any) => ({ f: r.px.first() }))), "E-CAPABILITY");
+  assert.equal(compiled(guessed.withRoles({ eventTime: "ts", entityKeys: ["sym"] }).groupBy("sym").agg((r: any) => ({ f: r.px.first() }))), "SQL");
   // What the algebra proves needs no assumption: a group is one row.
   const proved = tables().trades.groupBy(["sym", "ts"]).agg((r: any) => ({ q: r.qty.sum() })).select((r: any) => ({ d: r.q.shift(1, { by: "sym", orderBy: "ts" }) }));
   assert.deepEqual(ledger(proved), { laws: [], entries: [] });
@@ -180,7 +187,7 @@ test("§8.3: a law is proved, or checked, or assumed, or it is E-LAW; a proved o
   assert.match(refusal(() => plain.expect(law.causal()).sql())!.message, /^E-CAPABILITY: Compiling law\.causal\(\)/);
   // No law writes SQL, and an assumed uniqueness is evidence for an order later in the chain.
   assert.equal(plain.expect(law.notNull("qty")).expect(law.unique("sym", "ts"), { assume: true }).sql().sql, plain.sql().sql);
-  assert.equal(compiled(plain.expect(law.unique("sym", "ts"), { assume: true }).groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: "ts" }) }))), "E-CAPABILITY");
+  assert.equal(compiled(plain.expect(law.unique("sym", "ts"), { assume: true }).groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: "ts" }) }))), "SQL");
   assert.equal(compiled(plain.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: "ts" }) }))), "E-ORDER");
 });
 

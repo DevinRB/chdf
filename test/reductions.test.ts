@@ -17,12 +17,12 @@ test("§5.3 [property]: every cell of reductions.json is what running the SQL ch
   assert.deepEqual(derived.problems, [], `on ${derived.server}`);
   assert.deepEqual(derived.cells.map((cell) => [id(cell), cell.result]), file.cells.map((cell) => [id(cell), cell.result]), `on ${derived.server}: the cells derived here are not the cells reductions.json holds`);
   assert.deepEqual(derived.unknown.map((cell) => [id(cell), cell.waits]), file.unknown.map((cell) => [id(cell), cell.waits]));
-  assert.equal(file.cells.length, 48);
+  assert.equal(file.cells.length, 60);
   assert.ok(file.servers.length >= 3, `established on ${file.servers.join(", ")}`);
 });
 
 test("§5.3 [fixture]: pass 1 compiles a reduction of scope none exactly where its cell is ok, and refuses it by name where the cell is not established", () => {
-  // An event time and a tie-break, so that first, last and ewm have a total order (S1) and what refuses them is the lowering.
+  // An event time and a tie-break, so that first, last and ewm have a total order (S1), which the builder writes into the plan.
   const table = tableRef(DATABASE, "reductions", { x: t.Nullable(t.Float64), y: t.Float64, k: t.UInt8, ts: t.DateTime64(3, "UTC"), seq: t.UInt64 }).withRoles({ eventTime: "ts", tieBreakSeq: "seq" });
   const kernel = (name: string, r: any): any => {
     switch (name) {
@@ -37,16 +37,18 @@ test("§5.3 [fixture]: pass 1 compiles a reduction of scope none exactly where i
   for (const [cell, result] of results) {
     const [name, combinators = "", scope] = /^(\w+) \[(.*)\] (\S+)$/.exec(cell)!.slice(1);
     if (scope !== "none") continue;
-    const frame = table.agg((r: any) => {
-      let m = kernel(name!, r);
-      if (combinators.includes("where")) m = m.where(r.k.eq(1));
-      if (combinators.includes("distinct")) m = m.distinct();
-      return { m };
-    });
     asked++;
     let refused: ChdfError | undefined;
     try {
-      frame.sql();
+      // A combination that means nothing is refused where it is built, as first under distinct is (E-COMBO).
+      table
+        .agg((r: any) => {
+          let m = kernel(name!, r);
+          if (combinators.includes("where")) m = m.where(r.k.eq(1));
+          if (combinators.includes("distinct")) m = m.distinct();
+          return { m };
+        })
+        .sql();
     } catch (error) {
       if (!(error instanceof ChdfError)) throw error;
       refused = error;

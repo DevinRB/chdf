@@ -46,5 +46,29 @@
   "wavg []": "ok",
   "wavg [where]": "ok",
   "wavg [distinct]": "ok",
-  "wavg [where, distinct]": "ok"
+  "wavg [where, distinct]": "ok",
+  "first []": "ok",
+  "first [where]": "ok",
+  "first [distinct]": {
+    "error": "E-COMBO"
+  },
+  "first [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "last []": "ok",
+  "last [where]": "ok",
+  "last [distinct]": {
+    "error": "E-COMBO"
+  },
+  "last [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "ewm []": "ok",
+  "ewm [where]": "ok",
+  "ewm [distinct]": {
+    "error": "E-COMBO"
+  },
+  "ewm [where, distinct]": {
+    "error": "E-COMBO"
+  }
 }

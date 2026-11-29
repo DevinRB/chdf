@@ -272,7 +272,11 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
         continue;
       }
       const columns = new Set([...site.partition, ...order]);
-      const ordered = !order.length ? "its order, by expressions alone, which name no column," : `its order by ${listed(order)}${site.orderBy.length ? "" : `, the frame's event time${own.roles.tieBreakSeq !== undefined ? " and tie-break" : ""} as no orderBy is given,`}`;
+      // The order a builder wrote where none was given is the frame's event time and tie-break (§8.5), and is named so.
+      const clock = own.roles.eventTime !== undefined ? [own.roles.eventTime, ...(own.roles.tieBreakSeq !== undefined ? [own.roles.tieBreakSeq] : [])] : [];
+      const theirs = clock.length > 0 && site.orderBy.length === clock.length && site.orderBy.every((key, i) => key.expr.kind === "col" && key.expr.name === clock[i] && key.dir === "asc" && key.nulls === "last");
+      const named = `, the frame's event time${clock.length > 1 ? " and tie-break" : ""}${site.orderBy.length ? "" : " as no orderBy is given"},`;
+      const ordered = !order.length ? "its order, by expressions alone, which name no column," : `its order by ${listed(order)}${!site.orderBy.length || theirs ? named : ""}`;
       const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
       const evidence = [...from.unique, ...roles];
       const best = cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(evidence, columns);

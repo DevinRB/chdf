@@ -125,6 +125,9 @@ export function userName(name: unknown, what: string): string {
 const held = (node: Extract<Node, { kind: "builtin" | "call" | "aggCall" | "raw" | "as" }>): readonly Node[] =>
   node.kind === "raw" ? node.parts.filter((part): part is Node => typeof part !== "string") : node.kind === "as" ? [node.arg] : node.args;
 
+/** The expressions a reduction holds: its arguments, its condition and the keys of its order. */
+const parts = (node: Extract<Node, { kind: "agg" }>): readonly Node[] => [...node.args, ...(node.where ? [node.where] : []), ...(node.options.orderBy ?? []).map((key) => key.expr)];
+
 /** The parameters among `among` that an expression mentions anywhere inside it, in the order they are met. */
 export function mentions(node: Node, among: ReadonlySet<string>, found = new Set<string>()): Set<string> {
   switch (node.kind) {
@@ -133,7 +136,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "bin": mentions(node.lhs, among, found); mentions(node.rhs, among, found); break;
     case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
-    case "agg": for (const part of node.where ? [...node.args, node.where] : node.args) mentions(part, among, found); break;
+    case "agg": for (const part of parts(node)) mentions(part, among, found); break;
     case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) mentions(part, among, found); break;
     default: break;
   }
@@ -405,6 +408,8 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
         const times = writes(node, node.args.some((part) => decimalIn(part, decimal)));
         for (const part of node.args) visit(part, n * times);
         if (node.where) visit(node.where, n * times);
+        // A key of the order: its NULL test, its NaN test and itself (`#ordering`), and for ewm its ticks and its NULL test once more.
+        for (const key of node.options.orderBy ?? []) visit(key.expr, n * (node.kernel === "ewm" ? 5 : 3));
         break;
       }
       default: break;
@@ -433,6 +438,8 @@ function writes(node: Extract<Node, { kind: "agg" }>, decimal: boolean): number 
     case "wavg": return decimal ? 3 : keyed;
     case "var": case "std": case "cov": return keyed * (node.options.ddof === 0 ? 3 : 2);
     case "corr": return keyed * 2;
+    // The value, and the test that skips a row without one.
+    case "ewm": return 2;
     default: return keyed;
   }
 }
@@ -811,7 +818,7 @@ class Printer {
       case "bin": return this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
       case "decimalDiv": return this.#flags(node.num, stage) || this.#flags(node.den, stage);
       case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
-      case "agg": return (node.where ? [...node.args, node.where] : node.args).some((part) => this.#flags(part, stage));
+      case "agg": return parts(node).some((part) => this.#flags(part, stage));
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).some((part) => this.#flags(part, stage));
       default: return false;
     }
@@ -848,7 +855,7 @@ class Printer {
       case "bin": return 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
       case "decimalDiv": return 1 + this.#size(node.num, stage) + this.#size(node.den, stage);
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
-      case "agg": return (node.where ? [...node.args, node.where] : node.args).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
       default: return 1;
     }
@@ -1220,9 +1227,70 @@ class Printer {
         const out = Math.max(magnitude(x.rt), magnitude(w.rt)) > 128 ? 256 : 128;
         return { sql: quotient(total(exact("*", x, w, product), product), total(weight, w.rt), x.rt.scale ?? 0, false, out), rt: nullable(t.Decimal(out === 256 ? 76 : 38, x.rt.scale ?? 0).rt) };
       }
+      case "first": case "last": {
+        // The value of the first or the last row in the order that has one (S1, S3): argMin or argMax over a tuple that sorts as the
+        // order does. A row whose argument is NULL is skipped, NaN is a value, and no row gives NULL (S4) (decision 0058).
+        const { tuple, reversed } = this.#ordering(node, at, stage);
+        const least = (node.kernel === "first") !== reversed;
+        return { sql: [least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")"], rt: nullable(input.rt) };
+      }
+      case "ewm": return { sql: this.#ewm(node, at, stage, arg, input.rt, canBeNull[0]!), rt: nullable(FLOAT) };
       default:
         return defect(node.kernel);
     }
+  }
+
+  /**
+   * The order of a `first`, `last` or `ewm` as one tuple, compared as the order compares its rows (S2): for each key, whether it is
+   * NULL where it can be, whether it is NaN where it is a float, and the key, so that NULL and NaN stand where S2 puts them and two
+   * NaNs, two NULLs and the two zeros tie as S5 has them. Every key goes in one direction (pass 1 refuses two), so the tuple is
+   * compared ascending, or descending where `reversed`; NULLs placed first where the order is ascending, or last where it is not,
+   * are tested the other way round.
+   */
+  #ordering(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage): { tuple: Frag; reversed: boolean; keys: readonly Typed[] } {
+    const order = node.options.orderBy!;
+    const reversed = order[0]!.dir === "desc";
+    const keys = order.map((key, i) => this.expr(key.expr, below(at, "options", "orderBy", i, "expr"), stage));
+    const parts = keys.flatMap((key, i): Frag[] => {
+      const plain = order[i]!.nulls === (reversed ? "first" : "last");
+      return [
+        ...(key.rt.nullable ? [[plain ? "isNull(" : "isNotNull(", key.sql, ")"] as Frag] : []),
+        ...(key.rt.kind === "float" ? [[plain ? "isNaN(" : "NOT isNaN(", key.sql, ")"] as Frag] : []),
+        key.sql,
+      ];
+    });
+    return { tuple: ["tuple(", ...parts.flatMap((part, i) => [i ? ", " : "", part]), ")"], reversed, keys };
+  }
+
+  /**
+   * `ewm` (decision 0058): Σ wᵢxᵢ / Σ wᵢ over the rows where the value is present, in Float64, with wᵢ = 2^(−dᵢ / h). dᵢ is the
+   * number of such rows after row i in the order, for a halflife in rows; for a halflife in time it is the time between row i and
+   * the last such row, on the first key of the order, and a row whose time is NULL is skipped. NULL where no row has a value (S4).
+   * The rows are gathered with their place in the order and sorted, so the state is as large as the group (§17).
+   */
+  #ewm(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage, arg: Frag, rt: RType, canBeNull: boolean): Frag {
+    const { tuple, reversed, keys } = this.#ordering(node, at, stage);
+    const halflife = node.options.halflife!;
+    const timed = !("rows" in halflife);
+    const name = `${RESERVED}p${this.#literals++}`;
+    this.params.push({ name, type: "Float64", value: String(timed ? halflife.ns : halflife.rows) as Canonical });
+    const h = slot(name, "Float64");
+    const time = timed ? keys[0]! : undefined;
+    // The value, and the time as a count of its ticks, at the end of each row's tuple: a NULL under them is never read, as the row is skipped.
+    const value: Frag = canBeNull ? ["assumeNotNull(", float(arg, rt), ")"] : float(arg, rt);
+    const ticks: Frag | undefined = time && (time.rt.nullable ? ["assumeNotNull(reinterpretAsInt64(", time.sql, "))"] : ["reinterpretAsInt64(", time.sql, ")"]);
+    const tests = [...(canBeNull ? [["isNotNull(", arg, ")"] as Frag] : []), ...(time?.rt.nullable ? [["isNotNull(", time.sql, ")"] as Frag] : [])];
+    const row: Frag = ["(", tuple, ", ", value, ...(ticks ? [", ", ticks] : []), ")"];
+    const gathered: Frag = tests.length ? ["groupArrayIf(", row, ", ", tests.length === 1 ? tests[0]! : ["and(", tests[0]!, ", ", tests[1]!, ")"], ")"] : ["groupArray(", row, ")"];
+    const sorted: Frag = [reversed ? "arrayReverseSort(" : "arraySort(", gathered, ")"];
+    const [W, J, V] = [`${RESERVED}w`, `${RESERVED}j`, `${RESERVED}v`];
+    // The elements of a row: its order tuple, its value, its ticks. A time of precision p counts 10^(9 − p) nanoseconds a tick.
+    const element = (row: string, i: 2 | 3): string => `tupleElement(${row}, ${i})`;
+    const weight: Frag = timed
+      ? [`arrayMap(${Y} -> exp2(-(toFloat64(abs(toInt128(${element(`${X}[-1]`, 3)}) - toInt128(${element(Y, 3)})) * ${10 ** (9 - (time!.rt.precision ?? 0))}) / `, h, `)), ${X})`]
+      : [`arrayMap(${J} -> exp2((${J} - length(${X})) / `, h, `), arrayEnumerate(${X}))`];
+    const mean: Frag = [`arrayMap(${W} -> arraySum(arrayMap((${Y}, ${V}) -> ${element(Y, 2)} * ${V}, ${X}, ${W})) / arraySum(${W}), [`, weight, "])[1]"];
+    return [`arrayMap(${X} -> if(empty(${X}), NULL, `, mean, "), [", sorted, "])[1]"];
   }
 
   /**

@@ -16,7 +16,7 @@ import type { Advisory, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Tab
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
 import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
@@ -358,12 +358,19 @@ export class Fr {
     for (const [name, ex] of made) {
       if (!(ex instanceof Ex) || ex.grain !== "agg") fail("E-COMBO", `The measure ${name} is not a reduction.`);
     }
+    // A first, last or ewm given no order takes the frame's event time and tie-break, written into the plan here (spec §8.5).
+    // With no event time it has none, which is E-ORDER where the plan compiles (S1).
+    const { eventTime, tieBreakSeq } = this.#facts.roles;
+    const order = eventTime === undefined ? [] : [eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" }));
     const node: PlanNode = {
       kind: "aggregate",
       source: this.node,
       keys: Object.freeze(keys.map((name): Named => [name, this.c[name]!.node])),
       bucket,
-      measures: Object.freeze(made.map(([name, ex]): Named => [name, closed(ex.node, `The measure ${name}`)])),
+      measures: Object.freeze(made.map(([name, ex]): Named => {
+        const measure = closed(ex.node, `The measure ${name}`);
+        return [name, order.length ? withOrder(measure, Object.freeze(order)) : measure];
+      })),
       dropNullKeys,
     };
     return this.#make(node, [...(on ? [on] : []), ...keys.map((name) => this.#has(name)), ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);

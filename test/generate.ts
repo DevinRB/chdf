@@ -8,7 +8,7 @@
 
 import { ChdfError } from "../src/errors.ts";
 import { Ex, count, law, literal, param } from "../src/expr.ts";
-import { tableRef, type Fr } from "../src/frame.ts";
+import { proofOf, tableRef, type Fr } from "../src/frame.ts";
 import { comparable, t, type RType, type TypeSpecImpl } from "../src/types.ts";
 import { stagesOf } from "./sourcemap.ts";
 
@@ -43,7 +43,9 @@ export type X =
   | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
 
 /** An argument: an expression, a plain value or list of values, `param(name)` with no type, or an options object (`{ ddof: 0 }`). */
-export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, V>> } | { readonly t: string };
+/** An option's value: a value, or a record of them, as a halflife in rows is, or a list of records, as an order is. */
+export type OptionValue = V | Readonly<Record<string, V>> | readonly Readonly<Record<string, V>>[];
+export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, OptionValue>> } | { readonly t: string };
 
 export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
 type NamedX = readonly [name: string, value: X];
@@ -361,6 +363,11 @@ export interface Options {
    * true. Without them a seed draws what it drew before, from the same streams.
    */
   readonly numerics?: boolean;
+  /**
+   * Whether to draw what decision 0058 lowered: first, last and ewm, ordered by a key set the frame proves unique, from a stream of its
+   * own. Default true. Without them a seed draws what it drew before.
+   */
+  readonly orders?: boolean;
   /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
   readonly types?: readonly string[];
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
@@ -416,6 +423,8 @@ class Drawing {
   readonly numerics: () => number;
   /** And one for the text built-ins and a value list's search (A14), which no stream drew before. None, unless given. */
   readonly texts: () => number;
+  /** And one for first, last and ewm (decision 0058). None, unless given. */
+  readonly orders: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -424,12 +433,13 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1) {
     this.next = next;
     this.side = side;
     this.reductions = reductions;
     this.numerics = numerics;
     this.texts = texts;
+    this.orders = orders;
     this.frame = frame;
     this.options = options;
   }
@@ -654,6 +664,7 @@ class Drawing {
       if (this.options.reductions !== false) x = this.reduction(x, kernel, on);
       // Where the reduction stands as it was drawn: what decision 0041 put in its place stays.
       if (this.options.numerics !== false && x === plain) x = this.decimalAverage(x, on);
+      if (this.options.orders !== false && x === plain) x = this.ordered(x, on);
     }
     // A decimal's wavg has no lowering under distinct (decision 0045): it is drawn, and not given it.
     const exactAverage = x.x === "call" && x.method === "wavg" && this.ex(x).rt.kind === "decimal";
@@ -694,6 +705,30 @@ class Drawing {
     if (!second.length || (choice === "wavg" && this.ex(first).rt.kind === "decimal")) return x;
     const other: X = { x: "col", name: pick(second).name };
     return choice === "cov" ? call("cov", first, other, ddof()) : call(choice, first, other);
+  }
+
+  /**
+   * In place of a reduction now and then, from a stream of its own: first, last or ewm, ordered by a key set the frame proves unique,
+   * which makes the order total whatever the partition (S1, decision 0058). Every key in one direction, each with its NULLs placed;
+   * an ewm of a number, with a halflife in rows, or in time where the first key is a time.
+   */
+  ordered(x: X, on: X): X {
+    const roll = this.orders();
+    if (roll >= 0.3) return x;
+    const pick = <T>(from: readonly T[]): T => from[Math.floor(this.orders() * from.length)]!;
+    const sortable = (name: string): boolean => this.frame.cols.some((c) => c.name === name && /^(int|float|decimal|string|date|time|bool|enum|uuid|ipv4|ipv6)$/.test(c.rt.kind));
+    const sets = proofOf(this.frame).unique.filter((set) => set.verdict === "proved" && set.keys.length > 0 && set.keys.every(sortable));
+    if (!sets.length) return x;
+    const keys = pick(sets).keys;
+    const dir = pick(["asc", "desc"] as const);
+    const orderBy = keys.map((by) => ({ by, dir, nulls: pick(["first", "last"] as const) }));
+    const kernel = pick(["first", "last", "ewm"] as const);
+    const rt = this.ex(on).rt;
+    if (kernel !== "ewm") return call(kernel, on, { o: { orderBy } });
+    if (!numericKind(rt)) return call(pick(["first", "last"] as const), on, { o: { orderBy } });
+    const time = this.frame.cols.find((c) => c.name === keys[0])?.rt.kind === "time";
+    const halflife = time && this.orders() < 0.5 ? pick(["1s", "90s", "1h", "1d"]) : { rows: 1 + Math.floor(this.orders() * 3) };
+    return call("ewm", on, { o: { halflife, orderBy } });
   }
 
   named(make: () => X, replace: boolean): NamedX[] {
@@ -760,7 +795,7 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
   return drawn(options, () => stepsOf(seed, start, length, options));
 }
 function stepsOf(seed: number, start: Fr, length: number, options: Options): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15));
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];

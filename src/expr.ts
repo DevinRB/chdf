@@ -218,8 +218,63 @@ export function sortKey(key: unknown, resolve: (by: unknown) => Node = ref): Sor
 
 const keys = (by: unknown): readonly Node[] => freeze(list(by).map(ref));
 const order = (spec: unknown): readonly SortKey[] => freeze(list(spec).map((key) => sortKey(key)));
-/** `orderBy` has no default a plan could hold: without one the order is the frame's event time and tie-break (S1), found where the plan compiles. */
-const ordered = (options: { orderBy?: unknown } | undefined): Options => (options?.orderBy === undefined ? {} : { orderBy: order(options.orderBy) });
+/**
+ * An order given, or none: then the verb that takes the reduction writes the frame's event time and tie-break into the plan
+ * (`withOrder`, spec §8.5). An empty list gives none.
+ */
+const ordered = (options: { orderBy?: unknown } | undefined): Options => {
+  const keys = options?.orderBy === undefined ? [] : order(options.orderBy);
+  return keys.length ? { orderBy: keys } : {};
+};
+/** The kernels whose answer depends on the order of rows (S1). */
+export const ORDERED = /^(first|last|ewm)$/;
+
+/**
+ * `root` with every `first`, `last` and `ewm` that has no order given the order `keys`: what a verb that takes reductions writes
+ * into the plan when it is called, the frame's event time and tie-break, so the plan says which columns it used (spec §8.5,
+ * decision 0058). A reduction holds no reduction, so the walk stops at each one; it does not enter a lambda, which holds row
+ * expressions. A node is made again only where something below it changed. A loop over an explicit stack (L13).
+ */
+export function withOrder(root: Node, keys: readonly SortKey[]): Node {
+  interface Frame {
+    readonly value: object;
+    readonly names: readonly string[] | null;
+    readonly parts: readonly unknown[];
+    readonly out: unknown[];
+    i: number;
+    readonly set: (made: unknown) => void;
+  }
+  let result: unknown = root;
+  const stack: Frame[] = [];
+  const enter = (value: unknown, set: (made: unknown) => void): void => {
+    if (value === null || typeof value !== "object") return set(value);
+    const node = value as { kind?: string; kernel?: string; options?: Options };
+    if (node.kind === "lambda") return set(value);
+    if (node.kind === "agg") return set(ORDERED.test(node.kernel!) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
+    const names = Array.isArray(value) ? null : Object.keys(value);
+    stack.push({ value, names, parts: names ? names.map((name) => (value as Record<string, unknown>)[name]) : (value as unknown[]), out: [], i: 0, set });
+  };
+  enter(root, (made) => (result = made));
+  while (stack.length) {
+    const top = stack[stack.length - 1]!;
+    if (top.i < top.parts.length) {
+      const index = top.i++;
+      enter(top.parts[index], (made) => (top.out[index] = made));
+      continue;
+    }
+    stack.pop();
+    if (top.out.every((made, i) => made === top.parts[i])) {
+      top.set(top.value);
+      continue;
+    }
+    const made = top.names ? freeze(Object.fromEntries(top.names.map((name, i) => [name, top.out[i]]))) : freeze([...top.out]);
+    // What a node states of its type travels with it (`as`).
+    const rt = nodeType.get(top.value as Node);
+    if (rt) nodeType.set(made as Node, rt);
+    top.set(made);
+  }
+  return result as Node;
+}
 const approx = (options: { approx?: unknown } | undefined): Options => (options?.approx === true ? { approx: true } : {});
 /** Sample statistics by default (S12), written out. */
 const ddof = (options: { ddof?: unknown } | undefined): Options => ({ ddof: choice(options?.ddof ?? 1, "ddof", 0, 1) });
@@ -859,6 +914,14 @@ export class Ex {
   ewm(options: { halflife?: unknown; orderBy?: unknown }): Ex {
     const half = options?.halflife as { rows?: unknown } | undefined;
     const halflife = half !== null && typeof half === "object" && !Array.isArray(half) ? freeze({ rows: natural(given(half, "A halflife in rows", "rows")["rows"], "A halflife in rows", 1) }) : fixedDuration(half);
+    // A halflife in time is measured on the first key of the order, which is a time (decision 0058). A key given by name has its
+    // type where the plan compiles, and pass 1 gives this method the key again as an expression.
+    const key = list(options?.orderBy)[0];
+    const by = key instanceof Ex ? key : key !== null && typeof key === "object" && (key as { by?: unknown }).by instanceof Ex ? ((key as { by: Ex }).by) : undefined;
+    if (!("rows" in halflife) && by) {
+      if (by.rt.kind === "date") notYet("ewm() with a halflife in time over a Date");
+      if (by.rt.kind !== "time" && by.rt.kind !== "any") fail("E-TYPE", `ewm with a halflife in time measures it on the first key of its order, and that key is ${name(by.rt)}, not a time.`, { suggestion: "Order by a time column first, or give the halflife in rows: { rows: n }." });
+    }
     return this.#stat("ewm", { halflife, ...ordered(options) });
   }
 
@@ -875,6 +938,8 @@ export class Ex {
     if (this.node.kind !== "agg") return fail("E-COMBO", "distinct applies to a single reduction.");
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
     if (this.node.args.length === 0) return fail("E-COMBO", "count() has no argument, so it has no distinct values.", { suggestion: "Count the distinct values of a column: r.x.count().distinct(), which is r.x.nunique()." });
+    // A distinct value stands in many rows, so it has no one place in an order (decision 0058).
+    if (ORDERED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} depends on where each value stands in the order of rows, and a distinct value stands in many rows (spec §5.3).`, { suggestion: `Take ${this.node.kernel} without distinct, or of the distinct rows: frame.distinct() before the aggregation.` });
     // Over distinct pairs the exact sums have no lowering yet: the server's sums take distinct values, not distinct pairs.
     if (this.node.kernel === "wavg" && this.rt.kind === "decimal") notYet("wavg of a Decimal under distinct (S13)");
     return this.#derive(freeze({ ...this.node, distinct: true }), this.rt);

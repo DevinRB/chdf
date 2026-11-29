@@ -291,9 +291,10 @@ test("what is specified and not built says so, and a terminal with no connection
   const asof = trades.asofJoin(trades, { on: "symbol", time: ["ts", "ts"], tieBreak: "unique" });
   assert.equal(asof.toIR().root.kind, "asofJoin");
   assert.equal(code(() => asof.sql()), "E-CAPABILITY");
-  // What depends on the order of rows, in an order that is total (S1): what refuses it is the lowering.
+  // What depends on the order of rows, in an order that is total (S1): what refuses it is the lowering. first has one (decision
+  // 0058), and a window of rows has none yet.
   const ordered = trades.expect(law.unique("ts"), { assume: true }).withRoles({ eventTime: "ts" });
-  assert.equal(code(() => ordered.agg((r) => ({ s: r.price.first() })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => ordered.agg((r) => ({ s: r.price.first() })).sql()), "no error");
   assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "E-CAPABILITY");
   assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "E-CAPABILITY");
   assert.equal(code(() => trades.last("1h", { on: "ts" }).sql()), "E-CAPABILITY");

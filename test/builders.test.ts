@@ -1498,8 +1498,9 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     // The whole quotient of a decimal waits for the owner (decisions/0045 point 7): of an integer and of a float it is lowered.
     "Compiling floordiv() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).floordiv(r.n) })),
     "Compiling mod() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).mod(2) })),
-    "Compiling first()": ordered.agg((r) => ({ v: r.s.first() })),
-    "Compiling ewm()": ordered.agg((r) => ({ v: r.x.ewm({ halflife: "1h" }) })),
+    // One tuple compares the keys of an order, in one direction (decision 0058).
+    "Compiling first() over an order whose keys go in both directions": ordered.agg((r) => ({ v: r.s.first({ orderBy: [{ by: "ts" }, { by: "n", dir: "desc" }] }) })),
+    "Compiling ewm() over an order whose keys go in both directions": ordered.agg((r) => ({ v: r.x.ewm({ halflife: "1h", orderBy: [{ by: "ts", dir: "desc" }, "n"] }) })),
     "Compiling nunique({ approx })": probe.agg((r) => ({ v: r.s.nunique({ approx: true }) })),
     "Compiling quantile({ approx })": probe.agg((r) => ({ v: r.x.median({ approx: true }) })),
     "Compiling a cast to Float32 from Float64": probe.select((r) => ({ v: r.x.cast(t.Float32) })),
