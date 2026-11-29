@@ -731,20 +731,34 @@ class Printer {
       const made = joinKeys(mine, theirs);
       return typeof made === "string" ? defect(`the keys ${mine.text} and ${theirs.text}`) : made;
     });
+    // A key not compared as it is, a tag and a condition on the left side are each a column of its side, computed in that side's own
+    // SELECT: the old analyzer computes an expression in ON as a column of its side's block, so a constant in it, such as a scale,
+    // is a column again where the SELECT above writes the same constant where a constant must be (error 44).
+    const lx: ((s: Stage) => Frag)[] = [];
+    const rx: ((s: Stage) => Frag)[] = [];
+    const valueOf = (s: Stage, key: string): Frag => this.#value(this.#col(s, key), s);
+    const add = (into: ((s: Stage) => Frag)[], make: (s: Stage) => Frag): number => into.push(make) - 1;
     // NULL-safe, a key that can be a value meeting nothing is NULL there, and one more key tells it from NULL: 1 for a value or NULL,
     // 0 where the left side's meets nothing, and 2 where the right side's does. A side whose key cannot reads its column of 1s.
-    const tagged = node.nullsEqual ? forms.filter(([mine, theirs]) => meetsNothing(mine) || meetsNothing(theirs)) : [];
-    const l = this.#side(left, "l", tagged.some(([mine]) => !meetsNothing(mine)), at);
-    const r = this.#side(right, "r", node.how === "left" || node.how === "anti" || lefts.length > 0 || tagged.some(([, theirs]) => !meetsNothing(theirs)), at);
-    const ons: Frag[] = node.on.map((key, i) => {
+    const plan = node.on.map((key, i) => {
       const [mine, theirs] = forms[i]!;
-      const [x, y] = [l.cols.get(key)!.sql!, r.cols.get(key)!.sql!];
-      const [lk, rk] = [keyed(mine, x), keyed(theirs, y)];
-      const equal: Frag = node.nullsEqual ? ["isNotDistinctFrom(", lk, ", ", rk, ")"] : ["(", lk, " = ", rk, ")"];
-      if (!node.nullsEqual || !(meetsNothing(mine) || meetsNothing(theirs))) return equal;
-      const tag = (form: KeyForm, v: Frag, nothing: 0 | 2, seen: Frag | undefined): Frag => (meetsNothing(form) ? ["if(", voidOf(form, v), `, ${nothing}, 1)`] : seen!);
-      return [equal, " AND (", tag(mine, x, 0, l.seen), " = ", tag(theirs, y, 2, r.seen), ")"];
+      const tag = node.nullsEqual && (meetsNothing(mine) || meetsNothing(theirs));
+      return {
+        key: [mine.as === "it" ? undefined : add(lx, (s) => keyed(mine, valueOf(s, key))), theirs.as === "it" ? undefined : add(rx, (s) => keyed(theirs, valueOf(s, key)))] as const,
+        tag: tag ? ([meetsNothing(mine) ? add(lx, (s) => ["if(", voidOf(mine, valueOf(s, key)), ", 0, 1)"]) : -1, meetsNothing(theirs) ? add(rx, (s) => ["if(", voidOf(theirs, valueOf(s, key)), ", 2, 1)"]) : -1] as const) : undefined,
+      };
     });
+    // A condition on the left side holds or it does not: NULL does not.
+    const conditions = lefts.map((kept) => add(lx, (s) => ["toUInt8(ifNull(", this.#restrict(kept, s), ", 0))"]));
+    const l = this.#side(left, "l", plan.some((one) => one.tag?.[0] === -1), at, lx);
+    const r = this.#side(right, "r", node.how === "left" || node.how === "anti" || conditions.length > 0 || plan.some((one) => one.tag?.[1] === -1), at, rx);
+    const ons: Frag[] = node.on.map((key, i) => {
+      const { key: [mk, tk], tag } = plan[i]!;
+      const [lk, rk] = [mk === undefined ? l.cols.get(key)!.sql! : l.extra[mk]!, tk === undefined ? r.cols.get(key)!.sql! : r.extra[tk]!];
+      const equal: Frag = node.nullsEqual ? ["isNotDistinctFrom(", lk, ", ", rk, ")"] : ["(", lk, " = ", rk, ")"];
+      return tag ? [equal, " AND (", tag[0] === -1 ? l.seen! : l.extra[tag[0]]!, " = ", tag[1] === -1 ? r.seen! : r.extra[tag[1]]!, ")"] : equal;
+    });
+    for (const j of conditions) ons.push(["(", l.extra[j]!, " = ", r.seen!, ")"]);
     // The left side's columns, the keys among them; then, but in a semi or an anti join, the right side's other columns, each under
     // its own name or with the suffix where the left side has the name (S9), and NULL where the row met nothing (S8). With
     // `knownAt: "later"` the left side's knownAt column is the later of the two: NULL where either is, whatever the server does
@@ -778,8 +792,6 @@ class Printer {
       limit: null,
       verbs: 1,
     };
-    // A condition on the left side, read where the join is, holds or it does not: NULL does not.
-    for (const kept of lefts) ons.push(["(toUInt8(ifNull(", this.#restrict(kept, stage), ", 0)) = ", r.seen!, ")"]);
     (stage as { source: Frag }).source = span(at, l.sql, " AS ", l.alias, " ", node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN", " ", r.sql, " AS ", r.alias, " ON ", ...joined(ons, " AND "));
     if (node.how === "inner") for (const criterion of node.where.map((one, i) => this.#kept(one, below(at, "where", i)))) if (criterion) stage.where.push({ at, sql: this.#restrict(criterion, stage) });
     // The rows of an anti join are those that met nothing.
@@ -788,19 +800,21 @@ class Printer {
   }
 
   /**
-   * A side of a join, as a subquery whose outputs are named `_chdf_l0`, `_chdf_l1`… on the left and `_chdf_r…` on the right, and
-   * the column that is 1 in each of its rows (S8) where `seen`. A side that is itself a join reads names of that kind, so it is read
-   * through a stage of its own first: no output of a stage has the name of a column it reads (decision 0039, point 2).
+   * A side of a join, as a subquery whose outputs are named `_chdf_l0`, `_chdf_l1`… on the left and `_chdf_r…` on the right; then
+   * each of `extra`, a column computed over the side's own, named `_chdf_lk0`…; and the column that is 1 in each of its rows (S8)
+   * where `seen`. A side that is itself a join reads names of that kind, so it is read through a stage of its own first: no output of a
+   * stage has the name of a column it reads (decision 0039, point 2).
    */
-  #side(stage: Stage, letter: "l" | "r", seen: boolean, at: At): { sql: Frag; alias: string; cols: ReadonlyMap<string, Column>; names: readonly string[]; seen?: Frag } {
-    const s = stage.sides || (seen && stage.sealed) ? this.#close(stage, at) : stage;
+  #side(stage: Stage, letter: "l" | "r", seen: boolean, at: At, extra: readonly ((s: Stage) => Frag)[] = []): { sql: Frag; alias: string; cols: ReadonlyMap<string, Column>; names: readonly string[]; seen?: Frag; extra: readonly Frag[] } {
+    const s = stage.sides || ((seen || extra.length) && stage.sealed) ? this.#close(stage, at) : stage;
     const own = s.cols;
-    if (seen) s.cols = [...own, { name: SEEN, rt: t.UInt8.rt, sql: span(at, "toUInt8(1)"), size: 1, named: at }];
+    const computed = extra.map((make, j): Column => ({ name: `${RESERVED}${letter}k${j}`, rt: UNKNOWN, sql: span(at, make(s)), size: 2, named: at }));
+    s.cols = [...own, ...computed, ...(seen ? [{ name: SEEN, rt: t.UInt8.rt, sql: span(at, "toUInt8(1)"), size: 1, named: at }] : [])];
     const alias = `${RESERVED}${this.#stages++}`;
-    const names = s.cols.map((_, i) => (i === own.length ? SEEN : `${RESERVED}${letter}${i}`));
+    const names = s.cols.map((c, i) => (i < own.length ? `${RESERVED}${letter}${i}` : c.name));
     const sql: Frag = ["(", this.#print(s, true, (i) => names[i]!), ")"];
     const cols = new Map(own.map((c, i): [string, Column] => [c.name, { name: c.name, rt: c.rt, sql: new Ref(alias, names[i]!), size: 1, named: c.named }]));
-    return { sql, alias, cols, names, ...(seen ? { seen: new Ref(alias, SEEN) } : {}) };
+    return { sql, alias, cols, names, ...(seen ? { seen: new Ref(alias, SEEN) } : {}), extra: computed.map((c) => new Ref(alias, c.name)) };
   }
 
   /** A column of a stage by its name; in a condition of a join, by the side it is of and its name there. */

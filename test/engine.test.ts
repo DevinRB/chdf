@@ -610,6 +610,7 @@ const pairTables = (() => {
 
 test("S6, S27 [fixture]: keys of two types meet as eq compares them, an integer beside a float or a decimal, decimals of other places, an Enum beside text, a Date beside a Date32, times of other precisions and zones, under every join algorithm, default strictness and join_use_nulls", () => {
   const { l, r } = pairTables();
+  const oldAnalyzer = db.query("SELECT is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0]?.["is_obsolete"] === "0";
   // Each pair of rows that meets, as the left row's id and the right row's letter, or - where the left row met nothing.
   const pairs = (frame: any, settings: Record<string, string | number>): string[] => db.run(frame.select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}`);
   for (const settings of JOIN_SETTINGS) {
@@ -636,6 +637,12 @@ test("S6, S27 [fixture]: keys of two types meet as eq compares them, an integer 
     assert.deepEqual(pairs(l.join(r.select("v", "f"), { on: "f", nullsEqual: true }), settings), ["1d", "3c", "4a", "4e"], said);
     assert.deepEqual(pairs(l.join(r.select("v", "f"), { on: "f", how: "left", nullsEqual: true }), settings), ["1d", "2-", "3c", "4a", "4e"], said);
     assert.deepEqual(db.run(l.join(r.select("f"), { on: "f", how: "anti", nullsEqual: true }).select("id"), settings), [{ id: "2" }], said);
+  }
+  // A key not compared as it is is a column its side computes, and not an expression of ON: the old analyzer computes one in ON as a
+  // column of its side's block, so the same constant where the SELECT needs a constant is a column there (error 44). Here the scale
+  // 4 of the key beside a Decimal(18, 4) is the scale of the product the weighted mean of a Decimal(9, 2) sums.
+  for (const enable_analyzer of oldAnalyzer ? both : [1]) {
+    assert.deepEqual(db.run(l.join(r.select("v", "p"), { on: "p" }).agg((row) => ({ w: row.p.wavg(row.p) })), { enable_analyzer }), [{ w: "-8.5" }], `analyzer ${enable_analyzer}`);
   }
   // The controls: the server's own conversion of the keys to one type. A Date and a Date32 meet as eq says, but an Int64 or a
   // UInt64 has no supertype with a float (error 386, and 53 with the old analyzer).
