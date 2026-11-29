@@ -251,6 +251,24 @@ export const questions: readonly Question[] = [
         .sortBy("issue"),
   },
 
+  {
+    id: "ci-last",
+    asks: "How did the last run of each workflow end, when was it, and how long do its runs take, weighted to the recent ones?",
+    // The order is the time a run started and its id, which the model says tell a workflow's runs apart (dogfood/tables.ts): the
+    // verb writes them into the plan (spec §8.5). The smoothed time halves its weight every five runs back.
+    frame: () =>
+      runs
+        .groupBy("workflow")
+        .agg((r) => ({
+          conclusion: r.conclusion.last(),
+          at: r.created_at.last(),
+          duration_s: r.duration_s.last(),
+          smoothed_s: r.duration_s.ewm({ halflife: { rows: 5 } }),
+          runs: count(),
+        }))
+        .sortBy("workflow"),
+  },
+
   // ---- Not compiled yet. The report says what each waits for. ------------------
   {
     id: "throughput",

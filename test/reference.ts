@@ -43,6 +43,8 @@ export const INDETERMINATE = {
   "decimal-past-256": "Decimal arithmetic with an operand of more than 128 bits, a decimal of more than 38 digits or an integer of 256 bits, at the end of what 256 bits or 76 digits hold: a sum, a difference or a product that leaves 256 bits wraps or fails, a quotient whose guard digit passes 76 digits fails, one by a divisor of 76 digits can be wrong, and a comparison rescales past the width (§17, decision 0045).",
   "float-mod-range": "A float's mod where the whole quotient is past 2^53: the product it is taken from is not exact, and what the multiplication loses decides the result (S14, decision 0045).",
   "float-statistic-step": "A floordiv or a mod of a float made of a var, std, cov or corr: the statistic is the server's own to its last digits (§17, decision 0041), and the whole part of a quotient steps where those digits decide it (S14, decision 0045).",
+  "order-ties": "A first, last or ewm over rows that tie in its order where it matters: the order rested on an assumption these rows break, and the server takes them in any order (S1).",
+  "ewm-underflow": "An ewm with an infinite value whose weight is at the bottom of what a Float64 holds, where the server's exp2 and the reference's can give 0 and the smallest double: the infinity times the one is NaN, and times the other an infinity (decision 0058).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -890,6 +892,66 @@ class Machine {
             const h = (seen.length - 1) * p;
             const low = Math.floor(h);
             return low + 1 >= seen.length ? seen[seen.length - 1]! : seen[low]! + (h - low) * (seen[low + 1]! - seen[low]!);
+          },
+        };
+      }
+      case "first": case "last": case "ewm": {
+        // The rows with a value, in the order of the reduction (S1, S2): NULL skipped, NaN a value (S3), nothing NULL (S4).
+        const order = (node.options.orderBy ?? refuse(`${node.kernel} with no order, which does not compile (spec §8.5)`)).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
+        const halflife = node.options.halflife;
+        const timed = node.kernel === "ewm" && halflife !== undefined && !("rows" in halflife);
+        if (node.kernel === "ewm" && !numeric(ty)) return refuse(`ewm of ${ty.text}`);
+        const compare = (a: readonly Value[], b: readonly Value[]): number => {
+          for (let i = 0; i < order.length; i++) {
+            const c = this.#sortKey(a[i]!, b[i]!, order[i]!.key, order[i]!.by.ty);
+            if (c !== 0) return c;
+          }
+          return 0;
+        };
+        const sorted = (group: readonly Row[] | null): { keys: Value[]; value: Exclude<Value, null> }[] =>
+          matching(group)
+            .map((row) => ({ keys: order.map(({ by }) => by.at(row, null)), value: arg.at(row, null) }))
+            .filter((r): r is { keys: Value[]; value: Exclude<Value, null> } => r.value !== null && !(timed && r.keys[0] === null))
+            .sort((a, b) => compare(a.keys, b.keys));
+        /** Rows next to each other that tie in the order, with values that differ: which comes first is the server's to say. */
+        const ties = (seen: readonly { keys: Value[]; value: Value }[], at: number): boolean =>
+          [at - 1, at + 1].some((other) => other >= 0 && other < seen.length && compare(seen[other]!.keys, seen[at]!.keys) === 0 && this.#identity(seen[other]!.value) !== this.#identity(seen[at]!.value));
+        if (node.kernel !== "ewm") {
+          return {
+            ty: orNull(ty),
+            at: (_, group) => {
+              const seen = sorted(group);
+              if (!seen.length) return null;
+              const at = node.kernel === "first" ? 0 : seen.length - 1;
+              if (ties(seen, at)) this.indeterminate.add("order-ties");
+              return seen[at]!.value;
+            },
+          };
+        }
+        // Σ wᵢxᵢ / Σ wᵢ in Float64, wᵢ = 2^(−dᵢ / h): dᵢ the rows with a value after row i, or the time from row i to the last of them
+        // on the first key of the order, in nanoseconds (decision 0058). Summed in the order of the rows, as the server sums them.
+        const scale = timed ? 10n ** BigInt(9 - (order[0]!.by.ty.scale ?? 0)) : 1n;
+        return {
+          ty: orNull(FLOAT64),
+          at: (_, group) => {
+            const seen = sorted(group);
+            const n = seen.length;
+            if (!n) return null;
+            // Over a halflife in time rows that tie have one time, and so one weight: their order changes nothing.
+            if (!timed && seen.some((_, i) => ties(seen, i))) this.indeterminate.add("order-ties");
+            const last = seen[n - 1]!.keys[0] as bigint;
+            const exponents = seen.map((r, i) => (timed ? Number((last > (r.keys[0] as bigint) ? last - (r.keys[0] as bigint) : (r.keys[0] as bigint) - last) * scale) / Number(halflife!.ns) : (n - 1 - i) / (halflife as { rows: number }).rows));
+            const xs = seen.map((r) => toFloat(r.value, ty)!);
+            const ws = exponents.map((e) => 2 ** -e);
+            if (xs.some((x, i) => !Number.isFinite(x) && !Number.isNaN(x) && exponents[i]! > 1000)) this.indeterminate.add("ewm-underflow");
+            let [top, bottom, size] = [0, 0, 0];
+            xs.forEach((x, i) => {
+              top += x * ws[i]!;
+              bottom += ws[i]!;
+              size += Math.abs(x * ws[i]!);
+            });
+            const v = top / bottom;
+            return Number.isFinite(v) ? this.#rounded(v, (n + 1) * (size / bottom)) : v;
           },
         };
       }

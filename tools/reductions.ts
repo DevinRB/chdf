@@ -12,7 +12,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Engine } from "../dogfood/engine.ts";
 import { establish } from "../src/bind.ts";
-import { ChdfError, count, t, tableRef } from "../src/index.ts";
+import { ChdfError, count, law, t, tableRef } from "../src/index.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { wireParams } from "../src/wire.ts";
 import { cellSql, compare, tableData } from "../test/differential.ts";
@@ -20,25 +20,26 @@ import { interpret, parseType } from "../test/reference.ts";
 import { cellsTable, reductionCells, render, waitsFor, type Cell, type ReductionsFile } from "./data.ts";
 
 export const DATABASE = "chdf_reductions";
-const COLUMNS = { g: t.String, k: t.UInt8, x: t.Nullable(t.Float64), y: t.Nullable(t.Float64), i: t.Int64, w: t.Nullable(t.Int32) };
-const TYPES: readonly (readonly [string, string])[] = [["g", "String"], ["k", "UInt8"], ["x", "Nullable(Float64)"], ["y", "Nullable(Float64)"], ["i", "Int64"], ["w", "Nullable(Int32)"]];
+const COLUMNS = { g: t.String, k: t.UInt8, x: t.Nullable(t.Float64), y: t.Nullable(t.Float64), i: t.Int64, w: t.Nullable(t.Int32), n: t.UInt8, ts: t.Nullable(t.DateTime64(3, "UTC")) };
+const TYPES: readonly (readonly [string, string])[] = [["g", "String"], ["k", "UInt8"], ["x", "Nullable(Float64)"], ["y", "Nullable(Float64)"], ["i", "Int64"], ["w", "Nullable(Int32)"], ["n", "UInt8"], ["ts", "Nullable(DateTime64(3, 'UTC'))"]];
 /**
  * Rows that meet every rule a cell is held to: a repeat, which distinct takes once; both zeros, which distinct takes as one; a NULL
  * in one argument and not the other, which the joint sample skips; a NaN; a group with no value of x, and one with a single value;
  * and rows the condition of `where` removes (k = 0), which would change every answer. Every float sum here is exact, so no answer
- * depends on the order of addition.
+ * depends on the order of addition. `n` tells the rows apart, so an order by it is total (S1), and the times tie, are NULL, and come
+ * in another order than `n`, for first, last and ewm (decision 0058).
  */
 const ROWS: readonly (readonly (string | number | null)[])[] = [
-  ["a", 1, 1, 2, 3, 1],
-  ["a", 1, 1, 2, 3, 1],
-  ["a", 1, -0, 4, -5, 2],
-  ["a", 1, 0, null, 7, null],
-  ["a", 0, 1000, 1000, 1000, 9],
-  ["b", 1, NaN, 1, 2, 3],
-  ["b", 1, null, 5, 4, 2],
-  ["b", 0, null, null, 100, null],
-  ["c", 1, null, null, 9, null],
-  ["d", 1, 2.5, 3, 1, 4],
+  ["a", 1, 1, 2, 3, 1, 1, "2026-01-01T03:00:00Z"],
+  ["a", 1, 1, 2, 3, 1, 2, "2026-01-01T01:00:00Z"],
+  ["a", 1, -0, 4, -5, 2, 3, "2026-01-01T01:00:00Z"],
+  ["a", 1, 0, null, 7, null, 4, null],
+  ["a", 0, 1000, 1000, 1000, 9, 5, "2026-01-01T00:00:00Z"],
+  ["b", 1, NaN, 1, 2, 3, 6, "2026-01-01T00:00:00Z"],
+  ["b", 1, null, 5, 4, 2, 7, "2026-01-01T02:00:00Z"],
+  ["b", 0, null, null, 100, null, 8, null],
+  ["c", 1, null, null, 9, null, 9, "2026-01-01T00:00:00Z"],
+  ["d", 1, 2.5, 3, 1, 4, 10, "2026-01-01T00:00:01Z"],
 ];
 
 type Row = typeof COLUMNS extends infer C ? { readonly [K in keyof C]: any } : never;
@@ -56,9 +57,10 @@ const MEASURES: Readonly<Record<string, (r: Row) => readonly any[]>> = {
   cov: (r) => [r.x.cov(r.y), r.x.cov(r.y, { ddof: 0 }), r.i.cov(r.w), r.w.cov(r.x, { ddof: 0 })],
   corr: (r) => [r.x.corr(r.y), r.i.corr(r.w)],
   wavg: (r) => [r.x.wavg(r.y), r.i.wavg(r.w), r.x.wavg(r.w)],
-  first: (r) => [r.x.first()],
-  last: (r) => [r.x.last()],
-  ewm: (r) => [r.x.ewm({ halflife: { rows: 2 } })],
+  // Ordered by n, which tells the rows apart, in each direction, and by the time with n to break its ties, its NULLs first.
+  first: (r) => [r.x.first({ orderBy: "n" }), r.w.first({ orderBy: { by: "n", dir: "desc" } }), r.i.first({ orderBy: [{ by: "ts", nulls: "first" }, "n"] })],
+  last: (r) => [r.x.last({ orderBy: "n" }), r.w.last({ orderBy: { by: "n", dir: "desc" } }), r.i.last({ orderBy: [{ by: "ts", nulls: "first" }, "n"] })],
+  ewm: (r) => [r.x.ewm({ halflife: { rows: 2 }, orderBy: "n" }), r.i.ewm({ halflife: { rows: 1 }, orderBy: { by: "n", dir: "desc" } }), r.w.ewm({ halflife: "1h", orderBy: ["ts", "n"] })],
 };
 
 const label = (db: Engine): string => `${db.target.url ? "ClickHouse" : "embedded"} ${db.version()}`;
@@ -80,7 +82,8 @@ export function derive(db: Engine = new Engine()): Derived {
   const types = TYPES.map(([, type]) => parseType(type));
   db.exec(`INSERT INTO \`${DATABASE}\`.\`reductions\` VALUES ${data.rows.map((row) => `(${row.map((cell, i) => cellSql(cell, types[i]!)).join(", ")})`).join(", ")}`);
   const tables = new Map([[`${DATABASE}.reductions`, data]]);
-  const table = tableRef(DATABASE, "reductions", COLUMNS);
+  // n tells the rows apart: stated, so that an order by it is total (S1, §8.3).
+  const table = tableRef(DATABASE, "reductions", COLUMNS).expect(law.unique("n"), { assume: true });
   const cells: { -readonly [K in keyof ReductionsFile["cells"][number]]: ReductionsFile["cells"][number][K] }[] = [];
   const unknown: Cell[] = [];
   const problems: string[] = [];
@@ -111,9 +114,7 @@ export function derive(db: Engine = new Engine()): Derived {
       }
     } catch (error) {
       if (!(error instanceof ChdfError)) throw error;
-      // The rows repeat on purpose, so no order of them is total, and an order-dependent kernel is E-ORDER here (S1). That is
-      // not the cell's answer: the cell waits for the lowering of the kernel, and for a table with a column that orders it.
-      if (error.code === "E-CAPABILITY" || (error.code === "E-ORDER" && /^(first|last|ewm)$/.test(cell.kernel))) {
+      if (error.code === "E-CAPABILITY") {
         unknown.push({ ...cell, waits: waitsFor(cell) });
         continue;
       }

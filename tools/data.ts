@@ -192,7 +192,6 @@ export interface Cell {
  */
 export function waitsFor(cell: Pick<Cell, "kernel" | "scope">): string {
   if (cell.scope !== "none") return `the window lowering of scope ${cell.scope} (M2)`;
-  if (/^(first|last|ewm)$/.test(cell.kernel)) return "A7: the check that an order is total within each group (S1, L7)";
   return "tools/reductions.ts: a run on the reference servers";
 }
 

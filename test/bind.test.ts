@@ -59,6 +59,11 @@ const project = (mode: "select" | "assign", exprs: [string, Json][], source: Jso
 const aggregate = (keys: [string, Json][], measures: [string, Json][], source: Json = scan()): Json => ({ kind: "aggregate", source, keys, bucket: null, measures, dropNullKeys: false });
 const sort = (expr: Json, source: Json = scan()): Json => ({ kind: "sort", source, keys: [{ expr, dir: "asc", nulls: "last" }] });
 const rows = reduce("count", []);
+/** An aggregation's plan with its one measure under distinct. */
+const distinctly = (root: unknown): Json => {
+  const node = root as { measures: [string, object][] };
+  return { ...node, measures: node.measures.map(([name, m]) => [name, { ...m, distinct: true }]) } as unknown as Json;
+};
 const plan = (root: unknown): string => JSON.stringify({ irVersion: "0.5.0", root });
 const SAFE = { mode: "safe" } as const;
 
@@ -287,7 +292,11 @@ const NEGATIVE: readonly Negative[] = [
     },
   },
   { what: "a conversion that is not a widening", code: "E-CAPABILITY", says: /Compiling a cast to String from UInt32/, built: () => frame.select((row: Row) => ({ x: row.qty.cast(t.String) })), loaded: project("select", [["x", { kind: "cast", arg: col("qty"), to: "String" }]]) },
-  { what: "a reduction with no lowering yet, in an order that is total", code: "E-CAPABILITY", says: /Compiling first\(\)/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
+  { what: "first over an order whose keys go both ways, which has no lowering yet, in an order that is total", code: "E-CAPABILITY", says: /Compiling first\(\) over an order whose keys go in both directions/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "qty", dir: "desc" }] }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "qty", dir: "desc" }] }) })) as Frame).toIR().root },
+  // A distinct value stands in many rows, and so in no one place of an order (decision 0058).
+  { what: "§5.3: first under distinct", code: "E-COMBO", says: /a distinct value stands in many rows/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }).distinct() })), loaded: distinctly((sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root) },
+  // A halflife in time is measured on the first key of the order (decision 0058).
+  { what: "ewm with a halflife in time, ordered first by a key that is not a time", code: "E-TYPE", says: /measures it on the first key of its order, and that key is UInt32, not a time/, built: () => sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })) as Frame).toIR().root },
   // Pass 1 takes it: what refuses it is the printer's caller, which has no query to check it with (test/evidence.test.ts holds the plan as data).
   { what: "a law that only a query can check", code: "E-CAPABILITY", says: /\{ check: true \}/, built: () => frame.expect(law.unique("symbol"), { check: true }) },
 
@@ -356,8 +365,8 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
     if (c.built && c.loaded !== undefined) twice++;
   }
   // The table, as it is reported: so a case added or lost shows.
-  assert.deepEqual(byCode, { "E-NAME": 20, "E-DUPCOL": 9, "E-TYPE": 76, "E-COMBO": 12, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 6, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [164, 123, 21]);
+  assert.deepEqual(byCode, { "E-NAME": 20, "E-DUPCOL": 9, "E-TYPE": 77, "E-COMBO": 13, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 6, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [166, 125, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {

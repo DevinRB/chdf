@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { aggFn, canonicalize, catalog, count, fn, lit, loadPlan, param, sql, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { aggFn, canonicalize, catalog, count, fn, law, lit, loadPlan, param, sql, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams } from "../dogfood/engine.ts";
@@ -1956,4 +1956,112 @@ test("§10 staging [fixture]: a measure decision 0041 lowered stands in HAVING, 
     near(db.run(kept, settings), [{ v: 500 / 3, twice: 1000 / 3 }], `a projection that keeps the measure, ${JSON.stringify(settings)}`);
     near(db.run(moved, settings), [{ twice: 1000 / 3 }], `a projection that does not, ${JSON.stringify(settings)}`);
   }
+});
+
+// ---- first, last and ewm (decision 0058) ----------------------------------------------------------------------------------------
+
+/**
+ * Six rows that `n` tells apart, with keys of every kind S2 orders its own way: a float with NULL, NaN, both zeros and an infinity, an
+ * Enum whose numbers are not the order of its labels, UUIDs that sort by their second half, addresses, and text with NULLs; and a
+ * value that is NULL in two rows, and a time that is NULL in one and ties in two.
+ */
+const orderedTable = (() => {
+  let made = false;
+  const columns = { g: t.String, n: t.UInt8, k: t.Nullable(t.Float64), e: t.Enum("b", "a", "c"), u: t.UUID, i: t.IPv6, s: t.Nullable(t.String), x: t.Nullable(t.Int32), ts: t.Nullable(t.DateTime64(3, "UTC")) };
+  return () => {
+    if (!made) {
+      db.exec("CREATE TABLE market.ordered (g String, n UInt8, k Nullable(Float64), e Enum8('b' = 1, 'a' = 2, 'c' = -3), u UUID, i IPv6, s Nullable(String), x Nullable(Int32), ts Nullable(DateTime64(3, 'UTC'))) ENGINE = Memory");
+      db.exec(`INSERT INTO market.ordered VALUES
+        ('a', 1, NULL, 'a', '00000000-0000-0001-0000-000000000000', '::1', 'b', NULL, '2026-01-01 00:00:00'),
+        ('a', 2, nan, 'b', '00000000-0000-0000-0000-000000000002', 'ffff::', NULL, 20, '2026-01-01 01:00:00'),
+        ('a', 3, 1, 'c', '00000001-0000-0000-0000-000000000000', '::ffff:1.2.3.4', 'a', 30, NULL),
+        ('a', 4, -0., 'a', '00000000-0000-0000-0000-000000000001', '2001::', 'c', 40, '2026-01-01 02:30:00'),
+        ('a', 5, 0, 'b', '00000000-0000-0000-0000-000000000003', '::2', NULL, NULL, '2026-01-01 03:00:00'),
+        ('a', 6, -inf, 'c', '00000002-0000-0000-0000-000000000000', '::', 'b', 60, '2026-01-01 03:00:00')`);
+      made = true;
+    }
+    // n tells the rows apart: stated, so that an order with n in it is total (S1, §8.3). The Enum is declared with its labels
+    // alone, which number them 1 to 3: the order is the server's, by the numbers the table has.
+    return tableRef("market", "ordered", columns).expect(law.unique("n"), { assume: true });
+  };
+})();
+
+test("S1, S2, S3, S4 [fixture]: first and last are the value of the first and the last row in the order that has one: NULL skipped, NaN a value, NULL and NaN where S2 places them in each direction, an Enum, a UUID and an address in the server's order, every key in one tuple; nothing gives NULL; whatever the settings (decision 0058)", () => {
+  const table = orderedTable();
+  // n identifies the row a pick came from. By hand, from the rows above:
+  //   k asc, NULLs last:   -inf (6), -0 and 0 (4, 5: one value, by n), 1 (3), NaN (2), NULL (1)
+  //   k asc, NULLs first:  NULL (1), NaN (2), -inf (6), 4, 5, 1 (3)
+  //   k desc, NULLs last:  1 (3), 0 and -0 (5, 4: by n desc), -inf (6), NaN (2), NULL (1)
+  //   k desc, NULLs first: NULL (1), NaN (2), 1 (3), 5, 4, -inf (6)
+  //   e: c = -3 (3, 6), b = 1 (2, 5), a = 2 (1, 4)
+  //   u by its second eight bytes, then its first: 1, 3, 6, 4, 2, 5
+  //   i by its number: :: (6), ::1 (1), ::2 (5), ::ffff:1.2.3.4 (3), 2001:: (4), ffff:: (2)
+  //   s desc, NULLs last, n desc: 'c' (4), 'b' (6, 1), 'a' (3), NULL (5, 2)
+  //   x by n, skipping NULL: 20 first, 60 last; from n = 3, 30; up to n = 4, 40.
+  const by = (...keys: unknown[]) => ({ orderBy: keys });
+  const measures = (r: any) => ({
+    x0: r.x.first(by("n")), x1: r.x.last(by("n")), x2: r.x.first(by("n")).where(r.n.ge(3)), x3: r.x.last(by("n")).where(r.n.le(4)),
+    ka0: r.n.first(by("k", "n")), ka1: r.n.last(by("k", "n")),
+    kf0: r.n.first(by({ by: "k", nulls: "first" }, "n")), kf1: r.n.last(by({ by: "k", nulls: "first" }, "n")),
+    kd0: r.n.first(by({ by: "k", dir: "desc" }, { by: "n", dir: "desc" })), kd1: r.n.last(by({ by: "k", dir: "desc" }, { by: "n", dir: "desc" })),
+    kdf0: r.n.first(by({ by: "k", dir: "desc", nulls: "first" }, { by: "n", dir: "desc" })), kdf1: r.n.last(by({ by: "k", dir: "desc", nulls: "first" }, { by: "n", dir: "desc" })),
+    e0: r.n.first(by("e", "n")), e1: r.n.last(by("e", "n")),
+    u0: r.n.first(by("u", "n")), u1: r.n.last(by("u", "n")),
+    i0: r.n.first(by("i", "n")), i1: r.n.last(by("i", "n")),
+    s0: r.n.first(by({ by: "s", dir: "desc" }, { by: "n", dir: "desc" })), s1: r.n.last(by({ by: "s", dir: "desc" }, { by: "n", dir: "desc" })),
+    // NaN is a value, and the value of the first row that has one (S3).
+    k0: r.k.first(by("n")), k1: r.k.last(by({ by: "n", dir: "desc" })),
+  });
+  const due = { x0: "20", x1: "60", x2: "30", x3: "40", ka0: "6", ka1: "1", kf0: "1", kf1: "3", kd0: "3", kd1: "1", kdf0: "1", kdf1: "6", e0: "3", e1: "4", u0: "1", u1: "5", i0: "6", i1: "2", s0: "4", s1: "2", k0: "nan", k1: "nan" };
+  const none = Object.fromEntries(Object.keys(due).map((name) => [name, null]));
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(table.groupBy("g").agg(measures as never), settings), [{ g: "a", ...due }], JSON.stringify(settings));
+    // Over no rows a reduction of every row still makes its row, and every pick in it is NULL (S4).
+    assert.deepEqual(db.run(table.filter((r: any) => r.n.gt(9)).agg(measures as never), settings), [none], `over no rows, ${JSON.stringify(settings)}`);
+  }
+  // A pick has the type of what it picks, and can be NULL (contracts: first and last).
+  const compiled = table.agg((r: any) => ({ n: r.n.first(by("n")), u: r.u.last(by("n")), k: r.k.first(by("n")) })).sql();
+  assert.deepEqual(db.typed(compiled.sql, wireParams(compiled)).types, { n: "Nullable(UInt8)", u: "Nullable(UUID)", k: "Nullable(Float64)" });
+});
+
+test("S1, S3, S4 [fixture]: ewm is Σ wᵢxᵢ / Σ wᵢ over the rows with a value, wᵢ = 2^(−dᵢ/h), with dᵢ the rows with a value after row i, or the time from row i to the last of them on the first key of the order, a row with no time skipped; NaN carries; nothing gives NULL; whatever the settings (decision 0058)", () => {
+  const table = orderedTable();
+  const ewm = (xs: readonly number[], ds: readonly number[], h: number): number => {
+    const ws = ds.map((d) => 2 ** (-d / h));
+    return xs.reduce((sum, x, i) => sum + x * ws[i]!, 0) / ws.reduce((sum, w) => sum + w, 0);
+  };
+  // The values by n are 20 (2), 30 (3), 40 (4), 60 (6). In rows, by n: 3, 2, 1 and 0 rows after; by n desc: 60, 40, 30, 20.
+  // In time by ts and n: row 3 has no time, so 20 at 1:00, 40 at 2:30 and 60 at 3:00, 2 h, 30 min and nothing before the last.
+  // NaN at n = 2 carries into every weighted sum it is in.
+  const measures = (r: any) => ({
+    r1: r.x.ewm({ halflife: { rows: 1 }, orderBy: "n" }),
+    r2: r.x.ewm({ halflife: { rows: 2 }, orderBy: { by: "n", dir: "desc" } }),
+    t1: r.x.ewm({ halflife: "1h", orderBy: ["ts", "n"] }),
+    w: r.x.ewm({ halflife: { rows: 1 }, orderBy: "n" }).where(r.n.ge(3)),
+    nan: r.k.ewm({ halflife: { rows: 1 }, orderBy: "n" }),
+  });
+  const due: Record<string, Due> = { r1: ewm([20, 30, 40, 60], [3, 2, 1, 0], 1), r2: ewm([60, 40, 30, 20], [3, 2, 1, 0], 2), t1: ewm([20, 40, 60], [2, 0.5, 0], 1), w: ewm([30, 40, 60], [2, 1, 0], 1), nan: "nan" };
+  assert.equal(due["r1"], 48);
+  for (const settings of REDUCTION_SETTINGS) {
+    near(db.run(table.groupBy("g").agg(measures as never).select("r1", "r2", "t1", "w", "nan"), settings), [due], JSON.stringify(settings));
+    near(db.run(table.filter((r: any) => r.n.gt(9)).agg(measures as never), settings), [{ r1: null, r2: null, t1: null, w: null, nan: null }], `over no rows, ${JSON.stringify(settings)}`);
+  }
+  const compiled = table.agg(measures as never).sql();
+  assert.deepEqual(Object.values(db.typed(compiled.sql, wireParams(compiled)).types), Array(5).fill("Nullable(Float64)"));
+});
+
+test("S1, S5 [fixture]: an order by a float key that grouping proved unique is total on the engine: the zeros are one group and the NaNs another, which the order's tuple places as S2 does, NULL apart, whatever the settings (decision 0058)", () => {
+  const floats = floatsTable();
+  // Of x: NaN in three bit patterns (k 1 to 3, max 3), 0 and -0 (4, 5: max 5), 1 (6, 7: max 7). Of n: NaN (1, 3: 3), NULL (2, 7: 7), 0 and -0 (4, 5: 5), 1 (6).
+  const of = (key: "x" | "n") => floats.groupBy(key).agg((r: any) => ({ m: r.k.max() }));
+  const picks = (key: "x" | "n") => (r: any) => ({
+    a0: r.m.first({ orderBy: key }), a1: r.m.last({ orderBy: key }),
+    d0: r.m.first({ orderBy: { by: key, dir: "desc" } }), f0: r.m.first({ orderBy: { by: key, nulls: "first" } }),
+  });
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(of("x").agg(picks("x") as never), settings), [{ a0: "5", a1: "3", d0: "7", f0: "3" }], `x, ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(of("n").agg(picks("n") as never), settings), [{ a0: "5", a1: "7", d0: "6", f0: "7" }], `n, ${JSON.stringify(settings)}`);
+  }
+  // Proved by the algebra: the order rested on nothing assumed.
+  assert.deepEqual(of("x").agg(picks("x") as never).ledger(), { laws: [], entries: [] });
 });
