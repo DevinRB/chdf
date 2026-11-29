@@ -1,0 +1,119 @@
+(* The grammar of canonical source (spec §5.4, decision 0060): the text toSource writes and parseSource reads.
+
+   ISO/IEC 14977 EBNF, as spec/expr.ebnf writes it: "," is a sequence, "|" a choice, [ ] optional, { } any number of
+   times, ( ) a group, and A - B what A reads that B does not read. Terminals are quoted and case matters. A special
+   sequence ? ... ? says in words what it reads; test/ebnf.ts reads each.
+
+   A source is a header and one plan, written as a chain of calls. The reader (src/source.ts) and this grammar read the
+   same texts of spec/source.corpus, and the grammar reads every text toSource writes (test/source.test.ts). What the
+   grammar does not say is the loader's: what reads here is plain data, handed to loadPlan, which refuses what it
+   refuses (a negative limit, an operator over a value that is not an expression, a call off the allow-list), and no
+   source is nested deeper than four times loadPlan's depth. *)
+
+(* The header: the IR version the text spells, and the plan's grid where it has one. *)
+source         = ws, "chdf", sep, version, [ ws, "grid", ws, duration, sep ], ws, plan, ws ;
+version        = digits, ".", digits, ".", digits ;
+
+(* ---- a plan: a table, then one verb a step *)
+
+plan           = "scan(", ws, name, ws, ",", ws, name, ws, ")", { ws, ".", ws, step } ;
+step           = "filter", ws, values
+               | ( "select" | "assign" | "agg" ), ws, named
+               | grouping
+               | "drop", ws, "(", ws, [ name, { ws, ",", ws, name } ], ws, ")"
+               | "rename", ws, "(", ws, [ renamed, { ws, ",", ws, renamed } ], ws, ")"
+               | "distinct", ws, none
+               | "sortBy", ws, values
+               | "limit", ws, "(", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
+               | "latestBy", ws, named
+               | ( "withRoles" | "expect" ), ws, one
+               | "union", ws, "(", ws, [ plan, { ws, ",", ws, plan } ], ws, ")"
+               | ( "join" | "asofJoin" ), ws, "(", ws, plan, { ws, ",", ws, option }, ws, ")" ;
+(* A grouping is finished by agg: a bucket, keys, and dropping the NULL keys, in that order as toSource writes them. *)
+grouping       = ( "resample", ws, named | "groupBy", ws, named | dropnull ),
+                 { ws, ".", ws, ( "groupBy", ws, named | dropnull ) }, ws, ".", ws, "agg", ws, named ;
+dropnull       = "dropNull", ws, none ;
+renamed        = key, ws, ":", ws, name ;
+
+(* ---- what a call takes *)
+
+values         = "(", ws, [ value, { ws, ",", ws, value } ], ws, ")" ;
+named          = "(", ws, [ option, { ws, ",", ws, option } ], ws, ")" ;
+arguments      = "(", ws, [ ( option | value ), { ws, ",", ws, ( option | value ) } ], ws, ")" ;
+option         = key, ws, ":", ws, value ;
+key            = word | backquoted ;
+
+(* ---- a value: a plan, or an operand and the methods called on it, left to right, and an order where it is a sort key *)
+
+value          = plan | operand, { ws, ".", ws, method }, [ ws, ".", ws, order ] ;
+operand        = typed | column | parameter | lambda | call | list | record
+               | duration | number | string | "true" | "false" | "null" ;
+(* Where its NULLs go, the last said. *)
+order          = ( "asc" | "desc" ), ws, none, { ws, ".", ws, ( "nullsFirst" | "nullsLast" ), ws, none } ;
+
+(* A literal is its canonical text and its type, which the server writes: 10:Float64, 'SPY':String. *)
+typed          = ( number | string ), ws, ":", ws, type ;
+(* A column by its name, and on one side of a join by its side. A name that is a keyword is in backquotes. *)
+column         = ( word - keyword | backquoted ), [ "@", ( "left" | "right" ) ] ;
+keyword        = "true" | "false" | "null" ;
+(* A parameter: [] for a list, ? where it may be omitted, and its type where it has one. *)
+parameter      = "$", ws, word, [ "[]" ], [ "?" ], [ ":", ws, type ] ;
+lambda         = "(", ws, [ word, { ws, ",", ws, word } ], ws, ")", ws, "=>", ws, value ;
+
+call           = "count(", ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
+               | "ago(", ws, value, ws, ")"
+               | "case(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, otherwise ] | otherwise ], ws, ")"
+               | "sql(", ws, [ value, { ws, ",", ws, value } ], ws, ")"
+               | ( "fn" | "aggFn" ), ws, ".", ws, word, ws, "(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, given ] | given ], ws, ")" ;
+otherwise      = "else", ws, ":", ws, value ;
+given          = "params", ws, ":", ws, value ;
+
+(* What a plan holds that is no expression: a list, and a record whose keys are names or text. *)
+list           = "[", ws, [ value, { ws, ",", ws, value } ], ws, "]" ;
+record         = "{", ws, [ entry, { ws, ",", ws, entry } ], ws, "}" ;
+entry          = ( word | backquoted | string ), ws, ":", ws, value ;
+
+(* ---- the methods of an expression *)
+
+method         = binary, ws, one
+               | unary, ws, none
+               | reduction, ws, arguments, reduced
+               | "isIn", ws, values
+               | ( "at" | "window" ), ws, one
+               | ( "decimalDiv" | "shift" ), ws, "(", ws, value, { ws, ",", ws, option }, ws, ")"
+               | ( "cast" | "as" ), ws, "(", ws, type, ws, ")"
+               | builtin, ws, arguments ;
+binary         = "add" | "sub" | "mul" | "div" | "floordiv" | "mod" | "pow" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
+               | "and" | "or" ;
+unary          = "not" | "isNull" | "neg" | "abs" | "isNaN" | "nanToNull" ;
+reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantile" | "std" | "var" | "cov" | "corr"
+               | "wavg" | "first" | "last" | "ewm" ;
+(* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
+reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "keys" | "plus" | "minus" ;
+one            = "(", ws, value, ws, ")" ;
+none           = "(", ws, ")" ;
+
+(* ---- the words *)
+
+(* A type as the server writes it: a word, then brackets that may hold more and text in quotes. *)
+type           = word, [ "(", typebody, ")" ] ;
+typebody       = { character - ( "(" | ")" | "'" ) | quotedtype | "(", typebody, ")" } ;
+quotedtype     = "'", { character - ( "'" | "\" ) | "\", character }, "'" ;
+
+name           = word - keyword | backquoted ;
+word           = ( letter | "_" ), { letter | digit | "_" } ;
+backquoted     = "`", { character - "`" | "``" }, "`" ;
+string         = "'", { character - "'" | "''" }, "'" ;
+number         = [ "-" ], digits, [ ".", digits ], [ ( "e" | "E" ), [ "+" | "-" ], digits ] ;
+digits         = digit, { digit } ;
+(* A fixed duration in nanoseconds to weeks, or a calendar one in months, quarters and years. *)
+duration       = digits, ( "ns" | "us" | "ms" | "mo" | "s" | "m" | "h" | "d" | "w" | "q" | "y" ) ;
+
+ws             = { white } ;
+sep            = white, ws ;
+
+letter         = ? a Unicode letter, of the category L ? ;
+digit          = ? a decimal digit, 0 to 9 ? ;
+white          = ? a character that is white space ? ;
+character      = ? any character ? ;
