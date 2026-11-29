@@ -516,7 +516,9 @@ export function confirm(before: Bound, after: Bound): void {
     if (was !== is) fail("E-INTERNAL", `Pass 2 changed the ${what} of the plan: ${was} became ${is}.`, { suggestion: fixFor("E-INTERNAL") });
   };
   same("schema", (bound) => bound.cols.map((col) => [col.name, col.rt.text, col.rt.nullable === true, col.rt.kind]));
-  same("parameters", (bound) => [bound.params, bound.unbound, [...bound.omitted].sort(), [...bound.flagged].sort()]);
+  // By name: a parameter is listed where pass 1 first meets it, which a rewrite that moves a predicate earlier changes.
+  const byName = <T extends { readonly name: string }>(list: readonly T[]): T[] => [...list].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  same("parameters", (bound) => [byName(bound.params), byName(bound.unbound), [...bound.omitted].sort(), [...bound.flagged].sort()]);
   same("roles", (bound) => {
     const { roles, inferred, dropped } = report(bound.facts);
     return [roles, inferred, dropped.map(({ verb: _verb, ...drop }) => drop)];

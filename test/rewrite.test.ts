@@ -57,6 +57,9 @@ test("L3 [fixture]: pass 2 moves a predicate that reads one side of a join into 
     // What is left after an anti join is its own condition: the rows that met nothing.
     assert.equal(moved.after, how === "semi" ? "" : "(NOT ifNull(_chdf_3.`_chdf_seen` = 1, 0))", how);
   }
+  // A parameter is met earlier once its predicate moves: the kernel compares the parameters by name, not by where they are met.
+  const twice = l.join(r, { on: "k", where: (_ll: Row, rr: Row) => rr.y.gt(param("late", t.UInt8)) }).filter((row: Row) => row.x.gt(param("early", t.Float64))).bind({ late: 1, early: 2 });
+  assert.match(JSON.parse(placed(twice)).left, /\{early:Float64\}/);
   // A key is the left side's column; a predicate on parameters alone moves too, and keeps its parameter.
   const keyed = l.join(r, { on: "k" }).filter((row: Row) => [row.k.eq(param("p", t.UInt32))]).bind({ p: 3 });
   assert.match(JSON.parse(placed(keyed)).left, /_chdf_0\.`k` = \{p:UInt32\}/);
