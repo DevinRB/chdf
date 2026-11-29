@@ -576,6 +576,91 @@ test("S6, S7, S8, S9 [fixture]: a join gives each pair of rows whose keys are eq
   assert.deepEqual(cut(db.query("SELECT L.id, R.v FROM market.jl AS L ANY LEFT JOIN market.jr AS R ON L.k = R.k WHERE L.id = 1")).length, 1);
 });
 
+/**
+ * Two tables whose columns of one name are of two types that compare (S27), the pairs A11b lowers (#196). Each pair holds a value
+ * the server's own conversion of the two keys to one type would meet wrongly, or not at all: an Int64 past 2^53 beside the float
+ * it rounds to, the largest UInt64 beside a Float32, a decimal with a fraction beside an integer, an Enum's label beside text that
+ * differs only in case, a Date32 before 1970, one instant in two zones and two precisions; and NaN, NULL and -0.
+ */
+const pairTables = (() => {
+  let made = false;
+  return () => {
+    if (!made) {
+      db.exec("CREATE TABLE market.kl (id UInt8, i Nullable(Int64), u UInt64, d Decimal(9, 2), p Decimal(9, 2), e Enum8('open' = 1, 'paid' = 2), day Date, at DateTime('UTC'), f Nullable(Float64)) ENGINE = Memory");
+      db.exec(`INSERT INTO market.kl VALUES
+        (1, 3, 3, 3.00, 1.50, 'open', '2026-01-01', '2026-01-01 00:00:00', 1.),
+        (2, 9007199254740993, 18446744073709551615, 3.50, 2.25, 'paid', '2149-06-06', '2026-01-01 00:00:01', nan),
+        (3, NULL, 0, -12.00, 0.00, 'open', '1970-01-01', '1970-01-01 00:00:00', NULL),
+        (4, -1, 16777217, 0.01, -1.00, 'paid', '2024-02-29', '2106-02-07 06:28:15', -0.)`);
+      db.exec("CREATE TABLE market.kr (v String, i Nullable(Float64), u Float32, d Nullable(Int64), p Decimal(18, 4), e String, day Date32, at DateTime64(3, 'Asia/Tokyo'), f Nullable(Float64)) ENGINE = Memory");
+      db.exec(`INSERT INTO market.kr VALUES
+        ('a', 3., 3., 3, 1.5, 'open', '2026-01-01', '2026-01-01 09:00:00.000', 0.),
+        ('b', 9007199254740992., 18446744073709551616., NULL, 2.2501, 'Open', '1969-12-31', '2026-01-01 09:00:01.001', nan),
+        ('c', nan, nan, -12, 0, 'x', '2149-06-06', '1970-01-01 09:00:00.000', NULL),
+        ('d', -1., 16777216., 0, -1, 'paid', '2024-02-29', '2106-02-07 15:28:15.000', 1.),
+        ('e', NULL, 0.5, 4, -1, 'open', '2026-01-01', '2026-01-01 09:00:01.000', -0.)`);
+      made = true;
+    }
+    return {
+      l: tableRef("market", "kl", { id: t.UInt8, i: t.Nullable(t.Int64), u: t.UInt64, d: t.Decimal(9, 2), p: t.Decimal(9, 2), e: t.Enum("open", "paid"), day: t.Date, at: t.DateTime("UTC"), f: t.Nullable(t.Float64) }),
+      r: tableRef("market", "kr", { v: t.String, i: t.Nullable(t.Float64), u: t.Float32, d: t.Nullable(t.Int64), p: t.Decimal(18, 4), e: t.String, day: t.Date32, at: t.DateTime64(3, "Asia/Tokyo"), f: t.Nullable(t.Float64) }),
+    };
+  };
+})();
+
+test("S6, S27 [fixture]: keys of two types meet as eq compares them, an integer beside a float or a decimal, decimals of other places, an Enum beside text, a Date beside a Date32, times of other precisions and zones, under every join algorithm, default strictness and join_use_nulls", () => {
+  const { l, r } = pairTables();
+  // Each pair of rows that meets, as the left row's id and the right row's letter, or - where the left row met nothing.
+  const pairs = (frame: any, settings: Record<string, string | number>): string[] => db.run(frame.select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}`);
+  for (const settings of JOIN_SETTINGS) {
+    const said = JSON.stringify(settings);
+    const on = (key: "i" | "u" | "d" | "p" | "e" | "day" | "at", nullsEqual = false): string[] => pairs(l.join(r.select("v", key), { on: key, nullsEqual }), settings);
+    // An Int64 meets the float that is its value: not 2^53 + 1 beside 2^53, nor NaN; NULL-safe, NULL meets NULL and NaN still nothing.
+    assert.deepEqual(on("i"), ["1a", "4d"], said);
+    assert.deepEqual(on("i", true), ["1a", "3e", "4d"], said);
+    // A UInt64 beside a Float32: not 2^64 - 1 beside 2^64, 2^24 + 1 beside 2^24, 0 beside 0.5.
+    assert.deepEqual(on("u"), ["1a"], said);
+    // A decimal meets the integer that is its value, and one with a fraction meets nothing, NULL-safe not even NULL.
+    assert.deepEqual(on("d"), ["1a", "3c"], said);
+    assert.deepEqual(on("d", true), ["1a", "3c"], said);
+    // Decimals of other places by their value: 1.50 is 1.5000, and 2.25 is not 2.2501.
+    assert.deepEqual(on("p"), ["1a", "3c", "4d", "4e"], said);
+    // An Enum by its label, which "Open" is not.
+    assert.deepEqual(on("e"), ["1a", "1e", "2d", "3a", "3e", "4d"], said);
+    // A Date beside a Date32 by its day: the last Date there is meets it, and 1969-12-31 meets nothing.
+    assert.deepEqual(on("day"), ["1a", "1e", "2c", "4d"], said);
+    // A DateTime in UTC beside a DateTime64(3) in Tokyo by the instant: one second is not a second and a millisecond, and the last
+    // second a DateTime holds meets.
+    assert.deepEqual(on("at"), ["1a", "2e", "3c", "4d"], said);
+    // A float key, NULL-safe: NULL meets NULL, -0 meets both zeros, and NaN meets nothing, in a left join and an anti join too.
+    assert.deepEqual(pairs(l.join(r.select("v", "f"), { on: "f", nullsEqual: true }), settings), ["1d", "3c", "4a", "4e"], said);
+    assert.deepEqual(pairs(l.join(r.select("v", "f"), { on: "f", how: "left", nullsEqual: true }), settings), ["1d", "2-", "3c", "4a", "4e"], said);
+    assert.deepEqual(db.run(l.join(r.select("f"), { on: "f", how: "anti", nullsEqual: true }).select("id"), settings), [{ id: "2" }], said);
+  }
+  // The controls: the server's own conversion of the keys to one type. A Date and a Date32 meet as eq says, but an Int64 or a
+  // UInt64 has no supertype with a float (error 386, and 53 with the old analyzer).
+  assert.deepEqual(db.query("SELECT L.id, R.v FROM market.kl AS L INNER JOIN market.kr AS R ON L.day = R.day ORDER BY L.id, R.v").map((row) => `${row["id"]}${row["v"]}`), ["1a", "1e", "2c", "4d"]);
+  for (const key of ["i", "u"]) assert.throws(() => db.query(`SELECT L.id FROM market.kl AS L INNER JOIN market.kr AS R ON L.${key} = R.${key}`), /Code: (386|53)\b/, key);
+});
+
+test("S6, S8 [fixture]: a condition on the left side of a left, semi or anti join decides which rows meet, NULL as false, beside one on the right side, under every join algorithm, default strictness and join_use_nulls", () => {
+  const { l, r } = pairTables();
+  for (const settings of JOIN_SETTINGS) {
+    const said = JSON.stringify(settings);
+    const ids = (frame: any): string[] => db.run(frame.select("id").sortBy("id"), settings).map((row) => String(row["id"]));
+    // On the label, where the left row's id is past 2: the first two meet nothing, and keep their row with NULL beside it.
+    assert.deepEqual(db.run(l.join(r.select("v", "e"), { on: "e", how: "left", where: (ll) => ll.id.gt(2) }).select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}`), ["1-", "2-", "3a", "3e", "4d"], said);
+    assert.deepEqual(ids(l.join(r.select("e"), { on: "e", how: "semi", where: (ll) => ll.id.gt(2) })), ["3", "4"], said);
+    assert.deepEqual(ids(l.join(r.select("e"), { on: "e", how: "anti", where: (ll) => ll.id.gt(2) })), ["1", "2"], said);
+    // A condition that is NULL holds no more than one that is false: f is NULL in the third row, NaN in the second and -0 in the fourth.
+    assert.deepEqual(ids(l.join(r.select("day"), { on: "day", how: "anti", where: (ll) => ll.f.gt(0) })), ["2", "3", "4"], said);
+    // Beside a condition on the right side, each in its place.
+    assert.deepEqual(db.run(l.join(r.select("v", "e"), { on: "e", how: "left", where: (ll, rr) => [ll.id.gt(1), rr.v.ne("e")] }).select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}`), ["1-", "2d", "3a", "4d"], said);
+  }
+  // One that reads both sides waits.
+  assert.throws(() => l.join(r, { on: "e", how: "left", where: (ll, rr) => ll.d.lt(rr.d) }).sql(), /E-CAPABILITY: Compiling a condition on both sides of a left join/);
+});
+
 test("S2 [fixture]: NULLs sort last in both directions", () => {
   const venues = (dir: "asc" | "desc") => db.run(trades.select("venue").sortBy({ by: "venue", dir })).map((row) => row["venue"]);
   assert.deepEqual(venues("asc"), ["ARCA", "NYSE", null, null]);

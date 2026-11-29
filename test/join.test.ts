@@ -11,7 +11,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Roles, TableRoles } from "../spec/contracts.ts";
+import type { Roles, TableRoles, TypeSpec } from "../spec/contracts.ts";
 import { ChdfError, count, law, t, tableRef } from "../src/index.ts";
 import { tablesOf } from "./roles.ts";
 
@@ -116,15 +116,19 @@ test("S9 [fixture]: the keys are one column, the left side's; another name both 
 });
 
 test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in pass 1, and no SQL is written", () => {
-  const l = tableRef("db", "l", { k: t.UInt32, s: t.Int64, f: t.Float64, d: t.Decimal(9, 2), x: t.UInt8 });
-  const r = tableRef("db", "r", { k: t.UInt64, s: t.Float64, f: t.Float64, d: t.Int32, y: t.UInt8 });
+  const l = tableRef("db", "l", { k: t.UInt32, s: t.Int128, d: t.Decimal(76, 2), x: t.UInt8, fx: t.String, e: t.Enum("open", "paid"), ip: t.IPv4 });
+  const r = tableRef("db", "r", { k: t.UInt64, s: t.Float64, d: t.Decimal(9, 4), y: t.UInt8, fx: t.FixedString(3), e: t.Enum("paid", "open"), ip: t.IPv6 });
   const message = (run: () => unknown): string | undefined => refusal(run)?.message;
-  // A condition on the left side of a join that keeps the rows of its left side.
-  assert.match(message(() => l.join(r, { on: "k", how: "left", where: (ll: any) => ll.x.gt(1) }).sql())!, /^E-CAPABILITY: Compiling a condition on the left side of a left join/);
-  assert.match(message(() => l.join(r, { on: "k", how: "semi", where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql())!, /^E-CAPABILITY: Compiling a condition on the left side of a semi join/);
-  // Keys of two types that are not two integers.
-  assert.match(message(() => l.join(r, { on: "s" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "s", which is Int64 on the left and Float64 on the right/);
-  assert.match(message(() => l.join(r, { on: "d" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "d", which is Decimal\(9, 2\) on the left and Int32 on the right/);
+  // A condition on both sides of a join that keeps the rows of its left side.
+  assert.match(message(() => l.join(r, { on: "k", how: "left", where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql())!, /^E-CAPABILITY: Compiling a condition on both sides of a left join/);
+  assert.match(message(() => l.join(r, { on: "k", how: "semi", where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql())!, /^E-CAPABILITY: Compiling a condition on both sides of a semi join/);
+  // Keys of two types with no lowering: an integer of more than 64 bits beside a float, which 26.8 brings to it inexactly; a decimal
+  // of more than 38 digits beside one of other places (§17); a String beside a FixedString (#221); two Enums of other labels and an
+  // IPv4 beside an IPv6 (#222).
+  assert.match(message(() => l.join(r, { on: "s" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "s", which is Int128 on the left and Float64 on the right/);
+  assert.match(message(() => l.join(r, { on: "d" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "d", which is Decimal\(76, 2\) on the left and Decimal\(9, 4\) on the right/);
+  assert.match(message(() => l.join(r, { on: "fx" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "fx", which is String on the left and FixedString\(3\) on the right is specified but not implemented yet\. Whether a FixedString meets the text it pads is the owner's to rule/);
+  for (const key of ["e", "ip"] as const) assert.match(message(() => l.join(r, { on: key }).sql())!, new RegExp(`^E-CAPABILITY: Compiling a join on the key "${key}", which is `));
   // An array, a map or a tuple as a key, which a server joins by its bits where eq compares what it holds: [0] is [-0] (S27).
   const listed = tableRef("db", "a", { k: t.Array(t.Float64) });
   assert.match(message(() => listed.join(listed, { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is Array\(Float64\) is specified but not implemented yet\. A server joins an array/);
@@ -133,11 +137,45 @@ test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in 
   assert.match(message(() => l.join(arrays, { on: "k", how: "left" }).sql())!, /^E-CAPABILITY: Compiling a left join that carries Array\(String\) from its right side, as the column "tags"/);
   assert.match(l.join(arrays.select("k"), { on: "k", how: "left" }).sql().sql, / ALL LEFT JOIN /);
   assert.match(l.join(arrays, { on: "k" }).sql().sql, / ALL INNER JOIN /);
-  // NULL-safe float keys, and a validation, which is a query of its own.
-  assert.match(message(() => l.join(r, { on: "f", nullsEqual: true }).sql())!, /^E-CAPABILITY: Compiling join\(\{ nullsEqual: true \}\) on the float key "f"/);
+  // A validation, which is a query of its own.
   assert.match(message(() => l.join(r, { on: "k", validate: true }).sql())!, /^E-CAPABILITY: Compiling join\(\{ validate: true \}\)/);
-  // Two integers of other widths are built: each is brought to one type that holds both.
-  assert.match(l.join(r, { on: "k" }).sql().sql, / ON \(toUInt64\(_chdf_\d+\.`_chdf_l0`\) = _chdf_\d+\.`_chdf_r0`\)$/);
-  assert.match(tableRef("db", "a", { k: t.UInt64 }).join(tableRef("db", "b", { k: t.Int8 }), { on: "k" }).sql().sql, / ON \(toInt128\(_chdf_\d+\.`_chdf_l0`\) = toInt128\(_chdf_\d+\.`_chdf_r0`\)\)$/);
+  // An unsigned integer of 256 bits has no type with a signed one.
   assert.match(message(() => tableRef("db", "a", { k: t.UInt256 }).join(tableRef("db", "b", { k: t.Int8 }), { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is UInt256 on the left and Int8 on the right/);
+});
+
+test("S6, S27 [fixture]: keys of two types are each written as a key both share, which the server compares by its bits as eq compares the two", () => {
+  const on = (left: TypeSpec<any, boolean>, right: TypeSpec<any, boolean>, nullsEqual = false): string => / ON (.*)$/.exec(tableRef("db", "l", { k: left }).join(tableRef("db", "r", { k: right }), { on: "k", nullsEqual }).sql().sql)![1]!.replace(/_chdf_\d+\.`_chdf_([lr])0`/g, "$1");
+  // Two integers, each brought to one type that holds both.
+  assert.equal(on(t.UInt32, t.UInt64), "(toUInt64(l) = r)");
+  assert.equal(on(t.UInt64, t.Int8), "(toInt128(l) = toInt128(r))");
+  // A float as the integer it is, and NULL where it is none: NaN, an infinity, a fraction, past the type.
+  assert.equal(on(t.Int64, t.Float64), "(l = accurateCastOrNull(r, 'Int64'))");
+  assert.equal(on(t.Float32, t.UInt8), "(accurateCastOrNull(l, 'UInt8') = r)");
+  // A decimal as the integer it is, in a type that holds both, where it is a whole number.
+  assert.equal(on(t.Decimal(9, 2), t.Int64), "(if(trunc(l) = l, toInt64(l), NULL) = r)");
+  assert.equal(on(t.UInt64, t.Decimal(18, 4)), "(toInt128(l) = if(trunc(r) = r, toInt128(r), NULL))");
+  // Decimals of other places, each of at most 38 digits, as decimals of 76 at the more places of the two.
+  assert.equal(on(t.Decimal(9, 2), t.Decimal(38, 10)), "(toDecimal256(l, toUInt8(10)) = toDecimal256(r, toUInt8(10)))");
+  // An Enum by its label, a Date as a Date32, and a time as its seconds since the epoch at the finer precision of the two.
+  assert.equal(on(t.Enum("open", "paid"), t.String), "(toString(l) = r)");
+  assert.equal(on(t.Date32, t.Date), "(l = toDate32(r))");
+  assert.equal(on(t.DateTime("UTC"), t.DateTime64(6, "Asia/Tokyo")), "(toDecimal128(toUInt32(l), toUInt8(6)) = toDecimal128(r, toUInt8(6)))");
+  assert.equal(on(t.DateTime64(0, "UTC"), t.DateTime("Asia/Tokyo")), "(toDecimal128(l, toUInt8(0)) = toDecimal128(toUInt32(r), toUInt8(0)))");
+  // NULL-safe, one more key tells a value that meets nothing from NULL: 1 for a value or NULL, 0 and 2 for one that meets nothing on
+  // the left and the right. A side that has none reads its column of 1s.
+  assert.equal(on(t.Float64, t.Float64, true), "isNotDistinctFrom(if(isNaN(l), NULL, l + 0), if(isNaN(r), NULL, r + 0)) AND (if(isNaN(l), 0, 1) = if(isNaN(r), 2, 1))");
+  assert.match(on(t.Int32, t.Float64, true), /^isNotDistinctFrom\(l, accurateCastOrNull\(r, 'Int32'\)\) AND \(_chdf_\d+\.`_chdf_seen` = if\(\(isNotNull\(r\) AND isNull\(accurateCastOrNull\(r, 'Int32'\)\)\), 2, 1\)\)$/);
+  assert.match(on(t.Decimal(9, 2), t.Int32, true), /^isNotDistinctFrom\(if\(trunc\(l\) = l, toInt32\(l\), NULL\), r\) AND \(if\(\(trunc\(l\) != l\), 0, 1\) = _chdf_\d+\.`_chdf_seen`\)$/);
+  // A key of one type with nothing that meets nothing takes no more.
+  assert.equal(on(t.Int32, t.Int32, true), "isNotDistinctFrom(l, r)");
+});
+
+test("S6 [fixture]: a condition on the left side of a left, semi or anti join is one more key, 1 where it holds, beside the right side's column of 1s; one on the right side filters it", () => {
+  const l = tableRef("db", "l", { k: t.UInt32, x: t.Nullable(t.UInt8) });
+  const r = tableRef("db", "r", { k: t.UInt32, y: t.UInt8 });
+  for (const how of ["left", "semi", "anti"] as const) {
+    const { sql } = l.join(r, { on: "k", how, where: (ll: any, rr: any) => [ll.x.gt(1), rr.y.lt(5)] }).sql();
+    assert.match(sql, / ON \(_chdf_\d+\.`_chdf_l0` = _chdf_\d+\.`_chdf_r0`\) AND \(toUInt8\(ifNull\(\(_chdf_\d+\.`_chdf_l1` > \{_chdf_p\d:UInt8\}\), 0\)\) = _chdf_\d+\.`_chdf_seen`\)/, how);
+    assert.match(sql, /WHERE \(_chdf_\d+\.`y` < \{_chdf_p\d:UInt8\}\)/, how);
+  }
 });

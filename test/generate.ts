@@ -1053,9 +1053,118 @@ export function numericCase(seed: number, options: Omit<Options, "accept" | "typ
  * generated tables hold NULLs, both zeros, NaN and repeated rows, which are what the keys of a join are held to. Only the left
  * chain draws parameters, so that no name is drawn twice.
  */
+/** `x` read on the left side of a join: each column it names, the left side's (spec §5.1). */
+function onTheLeft(x: X): X {
+  const copy = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(copy);
+    const made = Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copy(part)]));
+    return (value as { x?: string }).x === "col" ? { ...made, left: true } : made;
+  };
+  return copy(x) as X;
+}
+
+/**
+ * The types a column of each type is drawn beside, as the other key of a join of two types (S27, #196): each a pair that compares and
+ * that `joinKeys` lowers. An integer of more than 64 bits has no float beside it, which waits, and a String no FixedString (#221).
+ */
+const PARTNERS: ReadonlyMap<string, readonly TypeSpecImpl[]> = (() => {
+  const enumType = BASE.find((one) => one.rt.kind === "enum")!;
+  const [dt, dt3, dt6] = [t.DateTime("UTC"), t.DateTime64(3, "UTC"), t.DateTime64(6, "UTC")];
+  const [d9, d18, d38] = [t.Decimal(9, 2), t.Decimal(18, 4), t.Decimal(38, 10)];
+  const made = new Map<string, readonly TypeSpecImpl[]>();
+  for (const one of BASE) {
+    const rt = one.rt;
+    const of: TypeSpecImpl[] =
+      rt.kind === "int" ? (rt.bits! > 64 ? [d38, d9] : [t.Float64, t.Float32, d9, d18])
+      : rt.kind === "float" ? [t.Int32, t.Int64, t.UInt64, t.UInt8]
+      : rt.kind === "decimal" ? [...[d9, d18, d38].filter((d) => d.text !== one.text), rt.bits! > 18 ? t.Int128 : t.Int64]
+      : rt.kind === "enum" ? [t.String]
+      : one.text === "String" ? [enumType]
+      : rt.kind === "date" ? [one.text === "Date" ? t.Date32 : t.Date]
+      : rt.kind === "time" ? [dt, dt3, dt6].filter((time) => time.text !== one.text)
+      : [];
+    if (of.length) made.set(one.text, of);
+  }
+  return made;
+})();
+
+/** `v`, a value of the type `from`, as a value of `to` that `eq` finds equal to it where there is one, and otherwise none. */
+function partnerValue(v: V, from: RType, to: RType): V | undefined {
+  const whole = (n: number | bigint | string): bigint | undefined => {
+    if (typeof n === "string") return /^-?\d+(\.0*)?$/.test(n) ? BigInt(n.split(".")[0]!) : undefined;
+    return typeof n === "bigint" ? n : Number.isInteger(n) ? BigInt(n) : undefined;
+  };
+  switch (to.kind) {
+    case "int": {
+      const n = from.kind === "int" || from.kind === "float" || from.kind === "decimal" ? whole(v as number | bigint | string) : undefined;
+      if (n === undefined) return undefined;
+      const bits = BigInt(to.bits!);
+      const [min, max] = to.signed === false ? [0n, (1n << bits) - 1n] : [-(1n << (bits - 1n)), (1n << (bits - 1n)) - 1n];
+      return n < min || n > max ? undefined : Number.isSafeInteger(Number(n)) ? Number(n) : n;
+    }
+    // A float rounds an integer past its mantissa: the value it is drawn as is the one eq meets, or none.
+    case "float": return from.kind === "int" ? Number(v) : undefined;
+    case "decimal": {
+      const text = from.kind === "int" ? String(v) : from.kind === "decimal" ? (v as string) : undefined;
+      if (text === undefined) return undefined;
+      const [int, frac = ""] = text.replace(/^-/, "").split(".");
+      return int!.replace(/^0+(?=\d)/, "").length <= to.bits! - to.scale! && frac.replace(/0+$/, "").length <= to.scale! ? text : undefined;
+    }
+    case "string": return v as string;
+    case "enum": return to.labels!.includes(v as string) ? v : undefined;
+    case "date": return to.text === "Date" && ((v as string) < "1970-01-01" || (v as string) > "2149-06-06") ? undefined : v;
+    case "time": {
+      const text = v as string;
+      const digits = /\.(\d+)Z$/.exec(text)?.[1]?.replace(/0+$/, "") ?? "";
+      if (digits.length > to.precision!) return undefined;
+      return to.precision === 0 && (text < "1970-01-01T00:00:00Z" || text > "2106-02-07T06:28:15Z") ? undefined : text;
+    }
+    default: return undefined;
+  }
+}
+
+/**
+ * A column of a type drawn beside one of the table's (`PARTNERS`), at the end of its columns: each row holds the value the other
+ * column holds, as its own type has it, where there is one, so that the two meet, and otherwise a value of its own; and now and
+ * then a value of its own anyway. Nothing where no column has a type to draw beside.
+ */
+function partnered(drawn: Pick<Case, "table" | "columns" | "rows">, next: () => number): { readonly data: Pick<Case, "table" | "columns" | "rows">; readonly from: string; readonly to: string } | undefined {
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const freeIn = (columns: Case["columns"]): string[] => NAMES.filter((name) => !columns.some(([taken]) => taken === name));
+  // Half the time a column of its own first, of any type that has a partner, so that each pair is drawn as often as the next.
+  let data = drawn;
+  if (next() < 0.5 && freeIn(data.columns).length) {
+    const made = spec(pick([...PARTNERS.keys()]));
+    const values = pool(made.rt);
+    data = { ...data, columns: [...data.columns, [pick(freeIn(data.columns)), made.text]], rows: data.rows.map((row) => [...row, next() < 0.75 ? pick(values.common) : pick(values.edge.length ? values.edge : values.common)]) };
+  }
+  const can = data.columns.map((column, i) => [column, i] as const).filter(([[, type]]) => PARTNERS.has(spec(type).rt.text));
+  const free = freeIn(data.columns);
+  if (!can.length || !free.length) return undefined;
+  const [[from, type], i] = data === drawn ? pick(can) : can[can.length - 1]!;
+  const rt = spec(type).rt;
+  const base = pick(PARTNERS.get(rt.text)!);
+  const made = next() < 0.4 ? t.Nullable(base) : base;
+  const values = pool(made.rt);
+  const rows = data.rows.map((row) => {
+    const v = row[i] ?? null;
+    if (v === null && made.rt.nullable && next() < 0.8) return [...row, null];
+    const same = v === null || next() < 0.2 ? undefined : partnerValue(v, rt, made.rt);
+    return [...row, same !== undefined ? same : next() < 0.75 ? pick(values.common) : pick(values.edge.length ? values.edge : values.common)];
+  });
+  const to = pick(free);
+  return { data: { table: data.table, columns: [...data.columns, [to, made.text]], rows }, from, to };
+}
+
 export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): Case {
   return drawn(options, () => {
-    const data = generateData(seed, `t${seed}`, options);
+    // One table in three has a column of a type drawn beside one of its own: the keys of two types a join compares (S27). From a
+    // stream of its own, so that the seeds that draw none draw what they drew before.
+    const pairs = rng(seed ^ 0x2f8f9f17);
+    const drawnData = generateData(seed, `t${seed}`, options);
+    const partner = pairs() < 1 / 3 ? partnered(drawnData, pairs) : undefined;
+    const data = partner?.data ?? drawnData;
     const next = rng(seed ^ 0x165667b1);
     const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
     const table = tableOf(data);
@@ -1092,10 +1201,25 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
           }
         }
       }
+      // Half the time, where both sides still have the partnered column and the one it was drawn beside, the right side has the one
+      // under the other's name: the key is of a type on each side, either way round.
+      let paired: string | undefined;
+      const has = (frame: Fr, name: string): boolean => frame.cols.some((c) => c.name === name);
+      if (partner && pairs() < 0.5 && [partner.from, partner.to].every((name) => has(leftFrame, name) && has(rightFrame, name))) {
+        const [key, other] = pairs() < 0.5 ? [partner.from, partner.to] : [partner.to, partner.from];
+        const swapped: Step[] = [...right, { verb: "drop", names: [key] }, { verb: "rename", pairs: [[other, key]] }];
+        try {
+          rightFrame = applySteps(table, swapped);
+          right.splice(0, right.length, ...swapped);
+          paired = key;
+        } catch (error) {
+          if (!(error instanceof ChdfError)) throw error;
+        }
+      }
       const other = (name: string): RType | undefined => rightFrame.cols.find((c) => c.name === name)?.rt;
       const shared = leftFrame.cols.filter((c) => other(c.name) && comparable(c.rt, other(c.name)!));
       if (!shared.length) return undefined;
-      const first = pick(shared).name;
+      const first = paired ?? pick(shared).name;
       const second = next() < 0.25 ? pick(shared).name : first;
       const on = [...new Set([first, second])];
       // Now and then a key of another width or sign on the right: what the two keys are brought to before they meet (S27).
@@ -1129,7 +1253,18 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
           where.push(call(pick(["lt", "le", "eq", "ne", "gt", "ge"]), { x: "col", name: l, left: true }, { x: "col", name: r }));
         }
       }
-      return { verb: "join", how, on, right, where, nullsEqual: !float && next() < 0.25, expect: pick(["m:m", "m:m", "m:m", "m:1", "1:m", "1:1"] as const), suffix: next() < 0.3 ? "_r" : "_right" };
+      // A condition on the left side of a left, semi or anti join: one more key, 1 where it holds (S6). From a stream of its own.
+      if (how !== "inner" && pairs() < 0.35) {
+        const drawing = new Drawing(rng(seed ^ (0x71374491 + n)), rng(seed ^ (0xb5c0fbcf + n)), leftFrame, quiet);
+        try {
+          where.push(onTheLeft(drawing.predicate(1)));
+        } catch (error) {
+          if (!(error instanceof ChdfError)) throw error;
+        }
+      }
+      // NULL-safe on a float key, where NaN is neither NULL nor itself, from that stream too: a seed without one draws as before.
+      const nullsEqual = float ? pairs() < 0.25 : next() < 0.25;
+      return { verb: "join", how, on, right, where, nullsEqual, expect: pick(["m:m", "m:m", "m:m", "m:1", "1:m", "1:1"] as const), suffix: next() < 0.3 ? "_r" : "_right" };
     };
     /**
      * Half the time, a filter that reads the join just made, with predicates on its left side, its right side or both: what pass 2

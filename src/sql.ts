@@ -24,7 +24,7 @@ import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, keyCast, nullable, t, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, joinKeys, meetsNothing, nullable, t, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 export interface Col {
@@ -675,9 +675,9 @@ class Printer {
     }
   }
 
-  /** `predicates`, the field `field` of the node at `at`, as a filter: in WHERE before a grouping and in HAVING after one. */
-  #filter(stage: Stage, at: At, predicates: readonly Node[], field: string, node?: PlanNode): Stage {
-    const kept = predicates.map((predicate, i) => this.#kept(predicate, node ? this.#down(node, at, i, predicate, field) : below(at, field, i))).filter((p): p is readonly [Node, At] => p !== null);
+  /** `predicates`, the field `field` of the node at `at`, as a filter: in WHERE before a grouping and in HAVING after one. `only`: those it keeps. */
+  #filter(stage: Stage, at: At, predicates: readonly Node[], field: string, node?: PlanNode, only: (predicate: Node) => boolean = () => true): Stage {
+    const kept = predicates.map((predicate, i) => (only(predicate) ? this.#kept(predicate, node ? this.#down(node, at, i, predicate, field) : below(at, field, i)) : null)).filter((p): p is readonly [Node, At] => p !== null);
     if (!kept.length) return stage;
     stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
     for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
@@ -709,26 +709,42 @@ class Printer {
 
   /**
    * A join (S6 to S9), as a stage of its own over two subqueries: its sides. Its keys are equal where neither is NULL (S6), or
-   * either way NULL with `nullsEqual`, and a float key is compared as a comparison compares it: NaN meets nothing and -0 is 0
-   * (S27). `ALL` is always written, whatever `join_default_strictness` says (S7). A semi join is an inner join with the distinct
-   * keys of its right side, and an anti join a left join with them that keeps the rows that met none: a server runs both with
-   * every join algorithm, which it does not do for `SEMI` and `ANTI`. The right side of a left or anti join carries a column
-   * that is 1 in each of its rows, and where it is not 1 the row met nothing, under either value of `join_use_nulls` (S8). A
-   * condition of an inner join is in its WHERE; that of any other names its right side alone (pass 1 refuses the rest), and
-   * filters that side first, which is the same rows.
+   * either way NULL with `nullsEqual`, and each is compared as `eq` compares it (S27): written as a key both sides share
+   * (`joinKeys`), where NaN, and a fraction beside an integer, meet nothing, and -0 is 0. `ALL` is always written, whatever
+   * `join_default_strictness` says (S7). A semi join is an inner join with the distinct keys of its right side, and an anti join a
+   * left join with them that keeps the rows that met none: a server runs both with every join algorithm, which it does not do for
+   * `SEMI` and `ANTI`. The right side of a left or anti join carries a column that is 1 in each of its rows, and where it is not 1
+   * the row met nothing, under either value of `join_use_nulls` (S8). A condition of an inner join is in its WHERE. In any other,
+   * one on the right side filters that side first, which is the same rows, and one on the left side is one more key: 1 where it
+   * holds, beside the right side's column of 1s (pass 1 refuses one on both sides).
    */
   #joined(node: Extract<PlanNode, { kind: "join" }>, at: At, left: Stage): Stage {
     const keys = new Set(node.on);
+    const onLeft = (one: Node): boolean => sidesOf(one).has("left");
     let right = this.#stage(node.right, this.#down(node, at, "right", node.right));
     // A condition names the columns of the right side by side, which in a join of its own would mean that join's right side.
-    if (node.how !== "inner" && node.where.length) right = this.#filter(right.sides ? this.#close(right, at) : right, at, node.where, "where");
+    if (node.how !== "inner" && node.where.some((one) => !onLeft(one))) right = this.#filter(right.sides ? this.#close(right, at) : right, at, node.where, "where", undefined, (one) => !onLeft(one));
     if (node.how === "semi" || node.how === "anti") right = this.#distinct(this.#move(right, at, new Set(right.cols.filter((c) => !keys.has(c.name)).map((c) => c.name)), new Map()), at);
-    const seen = node.how === "left" || node.how === "anti";
-    const l = this.#side(left, "l", false, at);
-    const r = this.#side(right, "r", seen, at);
-    const ons = node.on.map((key) => this.#equal(l.cols.get(key)!, r.cols.get(key)!, node.nullsEqual));
-    const words = node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN";
-    const source: Frag = span(at, l.sql, " AS ", l.alias, " ", words, " ", r.sql, " AS ", r.alias, " ON ", ...joined(ons, " AND "));
+    const lefts = node.how === "inner" ? [] : node.where.flatMap((one, i) => (onLeft(one) ? [this.#kept(one, below(at, "where", i))] : [])).filter((kept) => kept !== null);
+    const forms = node.on.map((key) => {
+      const [mine, theirs] = [this.#col(left, key).rt, this.#col(right, key).rt];
+      const made = joinKeys(mine, theirs);
+      return typeof made === "string" ? defect(`the keys ${mine.text} and ${theirs.text}`) : made;
+    });
+    // NULL-safe, a key that can be a value meeting nothing is NULL there, and one more key tells it from NULL: 1 for a value or NULL,
+    // 0 where the left side's meets nothing, and 2 where the right side's does. A side whose key cannot reads its column of 1s.
+    const tagged = node.nullsEqual ? forms.filter(([mine, theirs]) => meetsNothing(mine) || meetsNothing(theirs)) : [];
+    const l = this.#side(left, "l", tagged.some(([mine]) => !meetsNothing(mine)), at);
+    const r = this.#side(right, "r", node.how === "left" || node.how === "anti" || lefts.length > 0 || tagged.some(([, theirs]) => !meetsNothing(theirs)), at);
+    const ons: Frag[] = node.on.map((key, i) => {
+      const [mine, theirs] = forms[i]!;
+      const [x, y] = [l.cols.get(key)!.sql!, r.cols.get(key)!.sql!];
+      const [lk, rk] = [keyed(mine, x), keyed(theirs, y)];
+      const equal: Frag = node.nullsEqual ? ["isNotDistinctFrom(", lk, ", ", rk, ")"] : ["(", lk, " = ", rk, ")"];
+      if (!node.nullsEqual || !(meetsNothing(mine) || meetsNothing(theirs))) return equal;
+      const tag = (form: KeyForm, v: Frag, nothing: 0 | 2, seen: Frag | undefined): Frag => (meetsNothing(form) ? ["if(", voidOf(form, v), `, ${nothing}, 1)`] : seen!);
+      return [equal, " AND (", tag(mine, x, 0, l.seen), " = ", tag(theirs, y, 2, r.seen), ")"];
+    });
     // The left side's columns, the keys among them; then, but in a semi or an anti join, the right side's other columns, each under
     // its own name or with the suffix where the left side has the name (S9), and NULL where the row met nothing (S8).
     const cols: Column[] = [...l.cols.values()];
@@ -740,7 +756,7 @@ class Printer {
       }
     }
     const stage: Stage = {
-      source,
+      source: [],
       alias: `${RESERVED}${this.#stages++}`,
       last: at,
       inputs: new Set([...l.names, ...r.names]),
@@ -754,6 +770,9 @@ class Printer {
       limit: null,
       verbs: 1,
     };
+    // A condition on the left side, read where the join is, holds or it does not: NULL does not.
+    for (const kept of lefts) ons.push(["(toUInt8(ifNull(", this.#restrict(kept, stage), ", 0)) = ", r.seen!, ")"]);
+    (stage as { source: Frag }).source = span(at, l.sql, " AS ", l.alias, " ", node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN", " ", r.sql, " AS ", r.alias, " ON ", ...joined(ons, " AND "));
     if (node.how === "inner") for (const criterion of node.where.map((one, i) => this.#kept(one, below(at, "where", i)))) if (criterion) stage.where.push({ at, sql: this.#restrict(criterion, stage) });
     // The rows of an anti join are those that met nothing.
     if (node.how === "anti") stage.where.push({ at, sql: span(at, "(NOT ifNull(", r.seen!, " = 1, 0))") });
@@ -762,7 +781,7 @@ class Printer {
 
   /**
    * A side of a join, as a subquery whose outputs are named `_chdf_l0`, `_chdf_l1`… on the left and `_chdf_r…` on the right, and
-   * the column that says a row is there (S8) where `seen`. A side that is itself a join reads names of that kind, so it is read
+   * the column that is 1 in each of its rows (S8) where `seen`. A side that is itself a join reads names of that kind, so it is read
    * through a stage of its own first: no output of a stage has the name of a column it reads (decision 0039, point 2).
    */
   #side(stage: Stage, letter: "l" | "r", seen: boolean, at: At): { sql: Frag; alias: string; cols: ReadonlyMap<string, Column>; names: readonly string[]; seen?: Frag } {
@@ -774,16 +793,6 @@ class Printer {
     const sql: Frag = ["(", this.#print(s, true, (i) => names[i]!), ")"];
     const cols = new Map(own.map((c, i): [string, Column] => [c.name, { name: c.name, rt: c.rt, sql: new Ref(alias, names[i]!), size: 1, named: c.named }]));
     return { sql, alias, cols, names, ...(seen ? { seen: new Ref(alias, SEEN) } : {}) };
-  }
-
-  /**
-   * A key of a join: equal where neither is NULL, or either way NULL with `nullsEqual` (S6). A float is compared as S27 compares
-   * it: NaN meets nothing, and -0 is 0. Two integers of different types are each brought to one that holds both (`keyCast`).
-   */
-  #equal(left: Column, right: Column, nullsEqual: boolean): Frag {
-    const cast = keyCast(left.rt, right.rt) ?? defect(`the keys ${left.rt.text} and ${right.rt.text}`);
-    const key = (c: Column): Frag => (c.rt.kind === "float" ? ["if(isNaN(", c.sql!, "), NULL, ", c.sql!, " + 0)"] : cast && c.rt.text !== cast ? [`to${cast}(`, c.sql!, ")"] : c.sql!);
-    return nullsEqual ? ["isNotDistinctFrom(", key(left), ", ", key(right), ")"] : ["(", key(left), " = ", key(right), ")"];
   }
 
   /** A column of a stage by its name; in a condition of a join, by the side it is of and its name there. */
@@ -1387,6 +1396,28 @@ const anyOf = (tests: readonly Frag[]): Frag => (tests.length === 1 ? tests[0]! 
  * a number nobody stored (experiment E20, `collide.ts`). The conversion is right whichever constant the literal was bound to.
  */
 const u8 = (n: number): string => `toUInt8(${n})`;
+
+/** A key of a join, `x`, in its form (`KeyForm`): what the server compares by its bits as `eq` compares the two keys (S6, S27). */
+function keyed(form: KeyForm, x: Frag): Frag {
+  switch (form.as) {
+    case "it": return x;
+    case "cast": return [`to${form.to}(`, x, ")"];
+    case "float": return ["if(isNaN(", x, "), NULL, ", x, " + 0)"];
+    // Exact on every server for an integer of 64 bits or fewer, and NULL for NaN, an infinity, a fraction or what is out of range.
+    case "whole": return ["accurateCastOrNull(", x, `, '${form.to}')`];
+    case "units": return ["if(trunc(", x, ") = ", x, `, to${form.to}(`, x, "), NULL)"];
+    case "decimal": return ["toDecimal256(", x, `, ${u8(form.scale)})`];
+    case "date32": return ["toDate32(", x, ")"];
+    // The seconds since the epoch, exactly: a DateTime64 is a decimal of its precision, and a DateTime its seconds as a number.
+    case "instant": return ["toDecimal128(", form.seconds ? ["toUInt32(", x, ")"] : x, `, ${u8(form.precision)})`];
+    case "label": return ["toString(", x, ")"];
+  }
+}
+
+/** Where a key that can (`meetsNothing`) is a value that meets nothing: false or NULL where it is NULL. */
+function voidOf(form: KeyForm, x: Frag): Frag {
+  return form.as === "float" ? ["isNaN(", x, ")"] : form.as === "units" ? ["(trunc(", x, ") != ", x, ")"] : ["(isNotNull(", x, ") AND isNull(", keyed(form, x), "))"];
+}
 /** 0 or 1 as a decimal of a type: a constant of the operand's own type, so that standing in for one changes no type. */
 const constant = (value: 0 | 1, rt: RType): string => `toDecimal${magnitude(rt) + 1}(${value}, ${u8(rt.scale ?? 0)})`;
 /**
@@ -1593,6 +1624,20 @@ function opaqueIn(root: PlanNode): readonly (readonly (string | number)[])[] {
     for (let i = entries.length; i-- > 0; ) todo.push([entries[i]![1], { up: place, key: entries[i]![0] }]);
   }
   return Object.freeze(found);
+}
+
+/** The sides of a join an expression reads (spec §5.1). A loop, so depth costs no stack (L13). */
+export function sidesOf(root: Node): ReadonlySet<string> {
+  const found = new Set<string>();
+  const todo: unknown[] = [root];
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object") continue;
+    const side = (value as { kind?: string; side?: string }).kind === "col" ? (value as { side?: string }).side : undefined;
+    if (side) found.add(side);
+    for (const part of Object.values(value)) todo.push(part);
+  }
+  return found;
 }
 
 /** The length of a chain: down its sources, and down the left side of a join, which is on it. A loop (L13). */

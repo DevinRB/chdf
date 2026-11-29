@@ -1,0 +1,19 @@
+-- landed: Which pull requests say which issue they close, and in which milestone did each merged one land?
+-- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(closes.isNull().not())
+--     .select(pull: number, state: state, number: closes)
+--     .join(scan(chdf, issues).select(number: number, milestone: milestone), on: ['number'], expect: 'm:1', how: 'left', where: [state@left.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3))])
+--     .sortBy(pull.asc())
+-- plan 0e708ddd3cabe03c62a6c6a101c09cd0
+SELECT _chdf_2.`_chdf_l0` AS `pull`, _chdf_2.`_chdf_l1` AS `state`, _chdf_2.`_chdf_l2` AS `number`, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) AS `milestone` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`state` AS `_chdf_l1`, _chdf_0.`closes` AS `_chdf_l2` FROM `chdf`.`pulls` AS _chdf_0 WHERE (NOT (_chdf_0.`closes` IS NULL))) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`milestone` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l2` = _chdf_3.`_chdf_r0`) AND (toUInt8(ifNull((_chdf_2.`_chdf_l1` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}), 0)) = _chdf_3.`_chdf_seen`) ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "merged"
+-- on the fixture:
+--   pull	state	number	milestone
+--   12	merged	1	M0
+--   13	merged	2	M0
+--   14	open	3	\N
+--   15	closed	5	\N
+--   23	open	4	\N

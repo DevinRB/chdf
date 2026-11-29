@@ -274,8 +274,8 @@ const NEGATIVE: readonly Negative[] = [
   { what: "a typed parameter marked as a list", code: "E-PARAM", loaded: filter(isIn(col("symbol"), par("s", { type: "String", many: true }))) },
 
   // E-CAPABILITY: what is built and has no lowering yet refuses by name, in pass 1, so no SQL is half written.
-  { what: "S6: a condition on the left side of a left join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling a condition on the left side of a left join/, built: () => frame.join(trades, { on: "symbol", how: "left", where: (l: Row) => l.qty.gt(1) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: (l: Row) => l.qty.gt(1) }) as Frame).toIR().root },
-  { what: "S6, S27: nullsEqual on a float key, which a NULL-safe comparison would take NaN for NULL in", code: "E-CAPABILITY", says: /nullsEqual: true \}\) on the float key "price"/, built: () => frame.join(trades, { on: "price", nullsEqual: true }), loaded: (frame.join(trades, { on: "price", nullsEqual: true }) as Frame).toIR().root },
+  { what: "S6, S27: a join on a String key beside a FixedString one, whose meaning waits for the owner (#221)", code: "E-CAPABILITY", says: /Compiling a join on the key "s", which is String on the left and FixedString\(3\) on the right/, built: () => tableRef("market", "shapes", { s: t.String }).join(tableRef("market", "fixed", { s: t.FixedString(3) }), { on: "s" }) },
+  { what: "S6: a condition on both sides of a left join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling a condition on both sides of a left join/, built: () => frame.join(trades, { on: "symbol", how: "left", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }) as Frame).toIR().root },
   // Pass 1 takes it, as it takes a law with { check: true }: what refuses it is the printer's caller, which has no query to count with.
   { what: "S7: a join that validates its cardinality", code: "E-CAPABILITY", says: /Compiling join\(\{ validate: true \}\)/, built: () => frame.join(trades, { on: "symbol", validate: true }) },
   // A column in a join's condition says which side it reads: one taken from a frame and not from the callback's rows names neither.
@@ -366,7 +366,7 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
   }
   // The table, as it is reported: so a case added or lost shows.
   assert.deepEqual(byCode, { "E-NAME": 20, "E-DUPCOL": 9, "E-TYPE": 77, "E-COMBO": 13, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 6, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [166, 125, 21]);
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [166, 124, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
@@ -659,7 +659,7 @@ test("L11 [fixture]: catalog.frame gives a plan that arrived as data the frame i
   // Names resolve against this catalog: a table it lacks, a column the table lacks, and a node with no lowering yet, each by its code.
   assert.equal(refusal(() => model.frame(JSON.parse(plan(scan("nope")))))?.code, "E-NAME");
   assert.equal(refusal(() => model.frame(JSON.parse(plan(filter(bin("GT", col("size"), number(1)))))))?.code, "E-NAME");
-  assert.match(refusal(() => model.frame((frame.join(trades, { on: "symbol", how: "anti", where: (l: Row) => l.qty.gt(1) }) as Frame).toIR()))!.message, /^E-CAPABILITY: Compiling a condition on the left side of an? anti join/);
+  assert.match(refusal(() => model.frame((frame.join(trades, { on: "symbol", how: "anti", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }) as Frame).toIR()))!.message, /^E-CAPABILITY: Compiling a condition on both sides of an anti join/);
 });
 
 test("two tables whose names differ only in where the dot stands have a schema each (issue #120)", () => {
