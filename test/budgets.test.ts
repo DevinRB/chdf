@@ -62,8 +62,9 @@ test("budgets §3.2: chdf/guide is held like the core: grown past its margin it 
   assert.match(verdict(stated, { ...asPinned(), "guide.gzip": Math.floor(pinned * (1 - margin)) - 1 }).problems.join("\n"), /^guide\.gzip: .* under the .* pinned in BUDGETS\.md/);
   const { "guide.gzip": _dropped, ...unmeasured } = asPinned();
   assert.match(verdict(stated, unmeasured).problems.join("\n"), /^guide\.gzip: BUDGETS\.md states it, and no gate measures it/);
-  // Moving the guide out did not move the core's ceiling (decision 0022). A ruling did, from 30 kB: a ceiling moves by a decision record and in no other way (decision 0032).
-  assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 60_000, margin: "ceiling" });
+  // Moving the guide out did not move the core's ceiling (decision 0022). Rulings did, from 30 kB: a ceiling moves by a decision record and in no other way
+  // (decisions 0032, 0043 and 0056).
+  assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 75_000, margin: "ceiling" });
 });
 
 test("budgets §3.2: both entry points are measured by one method, and the core's ceiling reads the core alone", async () => {
