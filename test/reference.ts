@@ -1167,6 +1167,8 @@ class Machine {
         return { cols: source.cols, rows: source.rows.slice(from, to), ranks: source.ranks && source.ranks.slice(from, to) };
       }
       case "join": return this.#join(node);
+      // Roles write no SQL, and change no row.
+      case "annotate": return this.run(node.source);
       default: return refuse(`the reference interpreter does not know the verb ${(node as { kind: string }).kind}`);
     }
   }
@@ -1196,7 +1198,16 @@ class Machine {
       return tests.every((test, i) => test.at(pair, null) === true || (i < nulls.length && node.nullsEqual && l[nulls[i]![0]] === null && r[nulls[i]![1]] === null));
     };
     const added = node.how === "semi" || node.how === "anti" ? [] : right.cols.map((col, i) => ({ col, i })).filter(({ col }) => !node.on.includes(col.name));
+    // knownAt: "later": the left side's knownAt column is the later of the two, NULL where either is (§8.1, decision 0062).
+    const later = node.knownAt ? ([at(left.cols, node.knownAt[0]), at(right.cols, node.knownAt[1])] as const) : undefined;
     const cols: Col[] = [...left.cols, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" ? orNull(col.ty) : col.ty }))];
+    const joinedLeft = (l: Row, r: Row): Row => {
+      if (!later) return l;
+      const [a, b] = [l[later[0]]!, r[later[1]]!];
+      const out = [...l];
+      out[later[0]] = a === null || b === null ? null : this.#order(a, b, left.cols[later[0]]!.ty) >= 0 ? a : b;
+      return out;
+    };
     const rows: Row[] = [];
     for (const l of left.rows) {
       const met = right.rows.filter((r) => meets(l, r));
@@ -1204,7 +1215,7 @@ class Machine {
         if ((met.length > 0) === (node.how === "semi")) rows.push(l);
         continue;
       }
-      for (const r of met) rows.push([...l, ...added.map(({ i }) => r[i]!)]);
+      for (const r of met) rows.push([...joinedLeft(l, r), ...added.map(({ i }) => r[i]!)]);
       if (!met.length && node.how === "left") rows.push([...l, ...added.map(() => null)]);
     }
     return { cols, rows, ranks: null };

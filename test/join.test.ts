@@ -143,8 +143,30 @@ test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in 
   assert.match(message(() => tableRef("db", "a", { k: t.UInt256 }).join(tableRef("db", "b", { k: t.Int8 }), { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is UInt256 on the left and Int8 on the right/);
 });
 
+/**
+ * The ON of a join's SQL with each column a side computes for it (`_chdf_lk0`…) written out where ON reads it, and each side's key
+ * as l or r: what the server compares, wherever it is computed.
+ */
+function written(sql: string): string {
+  let text = / ON (.*)$/.exec(sql)![1]!;
+  for (const [, name] of text.matchAll(/_chdf_\d+\.`(_chdf_[lr]k\d+)`/g)) {
+    // The expression a side's SELECT names so: back from its alias to the comma or the SELECT that begins it, outside any bracket.
+    const end = sql.indexOf(` AS \`${name}\``);
+    let depth = 0;
+    let at = end - 1;
+    for (; at >= 0; at--) {
+      const c = sql[at]!;
+      if (c === ")") depth++;
+      else if (c === "(") depth--;
+      if (depth === 0 && (sql.startsWith(", ", at - 1) || sql.startsWith("SELECT ", at - 6))) break;
+    }
+    text = text.replace(new RegExp(`_chdf_\\d+\\.\`${name}\``), sql.slice(at + 1, end).trim());
+  }
+  return text.replace(/_chdf_\d+\.`_chdf_([lr])0`/g, "$1").replace(/_chdf_0\.`k`/g, "l").replace(/_chdf_1\.`k`/g, "r");
+}
+
 test("S6, S27 [fixture]: keys of two types are each written as a key both share, which the server compares by its bits as eq compares the two", () => {
-  const on = (left: TypeSpec<any, boolean>, right: TypeSpec<any, boolean>, nullsEqual = false): string => / ON (.*)$/.exec(tableRef("db", "l", { k: left }).join(tableRef("db", "r", { k: right }), { on: "k", nullsEqual }).sql().sql)![1]!.replace(/_chdf_\d+\.`_chdf_([lr])0`/g, "$1");
+  const on = (left: TypeSpec<any, boolean>, right: TypeSpec<any, boolean>, nullsEqual = false): string => written(tableRef("db", "l", { k: left }).join(tableRef("db", "r", { k: right }), { on: "k", nullsEqual }).sql().sql);
   // Two integers, each brought to one type that holds both.
   assert.equal(on(t.UInt32, t.UInt64), "(toUInt64(l) = r)");
   assert.equal(on(t.UInt64, t.Int8), "(toInt128(l) = toInt128(r))");
@@ -170,12 +192,12 @@ test("S6, S27 [fixture]: keys of two types are each written as a key both share,
   assert.equal(on(t.Int32, t.Int32, true), "isNotDistinctFrom(l, r)");
 });
 
-test("S6 [fixture]: a condition on the left side of a left, semi or anti join is one more key, 1 where it holds, beside the right side's column of 1s; one on the right side filters it", () => {
+test("S6 [fixture]: a condition on the left side of a left, semi or anti join is one more key, 1 where it holds, computed in the left side, beside the right side's column of 1s; one on the right side filters it", () => {
   const l = tableRef("db", "l", { k: t.UInt32, x: t.Nullable(t.UInt8) });
   const r = tableRef("db", "r", { k: t.UInt32, y: t.UInt8 });
   for (const how of ["left", "semi", "anti"] as const) {
     const { sql } = l.join(r, { on: "k", how, where: (ll: any, rr: any) => [ll.x.gt(1), rr.y.lt(5)] }).sql();
-    assert.match(sql, / ON \(_chdf_\d+\.`_chdf_l0` = _chdf_\d+\.`_chdf_r0`\) AND \(toUInt8\(ifNull\(\(_chdf_\d+\.`_chdf_l1` > \{_chdf_p\d:UInt8\}\), 0\)\) = _chdf_\d+\.`_chdf_seen`\)/, how);
+    assert.match(written(sql), /^\(l = r\) AND \(toUInt8\(ifNull\(\(_chdf_0\.`x` > \{_chdf_p\d:UInt8\}\), 0\)\) = _chdf_\d+\.`_chdf_seen`\)( WHERE .*)?$/, how);
     assert.match(sql, /WHERE \(_chdf_\d+\.`y` < \{_chdf_p\d:UInt8\}\)/, how);
   }
 });

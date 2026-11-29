@@ -126,6 +126,20 @@ export const questions: readonly Question[] = [
         .sortBy("pull"),
   },
   {
+    id: "done-when",
+    asks: "When was each closed issue done: the later of its closing and the merge of the pull request that closes it?",
+    // Each side says when its rows are known, and the join keeps the later of the two (§8.1, decision 0062): an issue closed by
+    // hand, with no pull request merged for it, keeps its own.
+    frame: () =>
+      issues
+        .filter((r) => r.state.is.closed)
+        .select((r) => ({ number: r.number, title: r.title, done: r.closed_at }))
+        .withRoles({ knownAt: { column: "done" } })
+        .join(pulls.filter((r) => r.state.is.merged).select((r) => ({ number: r.closes, pull: r.number, done: r.merged_at })).withRoles({ knownAt: { column: "done" } }), { on: "number", how: "left", knownAt: "later" })
+        .select("number", "title", "pull", "done")
+        .sortBy("number", "pull"),
+  },
+  {
     id: "in-review",
     asks: "Which issues in a milestone have an open pull request that says it closes them?",
     // Filtered after the join, as the question reads: pass 2 moves the milestone into the issues and the state into the pulls.

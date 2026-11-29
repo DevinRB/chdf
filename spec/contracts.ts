@@ -844,6 +844,11 @@ export type PlanNode =
       readonly expect: JoinCardinality;
       readonly validate: boolean;
       readonly rightSuffix: string;
+      /**
+       * `knownAt: "later"` (§8.1): the `knownAt` columns of the two sides, which an inner or a left join writes the later of into
+       * the left side's column. Absent where the join does not say so (decision 0062).
+       */
+      readonly knownAt?: readonly [left: Ident, right: Ident];
     }
   | {
       readonly kind: "asofJoin";
@@ -1853,7 +1858,8 @@ export interface JoinOptions<
   readonly validate?: boolean;
   /**
    * Where both sides have `knownAt`, an inner or a left join writes the later of the two into the left side's column, and keeps the
-   * role (§8.1). Without it the role is dropped and reported.
+   * role (§8.1): NULL where either is NULL, and the left side's own where the row met nothing. Without it the role is dropped and
+   * reported.
    */
   readonly knownAt?: "later";
 }

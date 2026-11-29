@@ -72,6 +72,8 @@ export type Step =
   | ({ readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean } & Search)
   /** `pipe((f) => f.untyped().typed())`: three verbs that change nothing. */
   | { readonly verb: "pipe" }
+  /** `withRoles({ knownAt: { column } })`: when each row is known, which a join may keep (§8.1). It writes no SQL. */
+  | { readonly verb: "knownAt"; readonly column: string }
   /** A law about the frame: proved, where the algebra or the types prove it, or else assumed (spec §8.3). It writes no SQL. */
   | { readonly verb: "expect"; readonly law: "unique" | "notNull"; readonly columns: readonly string[]; readonly assume: boolean }
   /**
@@ -93,6 +95,8 @@ export type Step =
       readonly nullsEqual: boolean;
       readonly expect: "1:1" | "m:1" | "1:m" | "m:m";
       readonly suffix: string;
+      /** `knownAt: "later"`, where both sides say when a row is known (decision 0062). */
+      readonly knownAt?: true;
     };
 
 export interface Case {
@@ -356,6 +360,7 @@ export function applyStep(frame: Fr, step: Step): Fr {
     case "pipe":
       reached.add("Frame.untyped").add("Frame.typed");
       return frame.pipe((f) => f.untyped().typed());
+    case "knownAt": return frame.withRoles({ knownAt: { column: step.column } });
     case "expect":
       reached.add(`law.${step.law}`);
       return frame.expect(step.law === "unique" ? law.unique(...(step.columns as [string])) : law.notNull(...(step.columns as [string])), step.assume ? { assume: true } : undefined);
@@ -368,6 +373,7 @@ export function applyStep(frame: Fr, step: Step): Fr {
         ...(step.nullsEqual ? { nullsEqual: true } : {}),
         ...(step.expect !== "m:m" ? { expect: step.expect } : {}),
         ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
+        ...(step.knownAt ? { knownAt: "later" as const } : {}),
       });
   }
 }
@@ -1053,6 +1059,16 @@ export function numericCase(seed: number, options: Omit<Options, "accept" | "typ
  * generated tables hold NULLs, both zeros, NaN and repeated rows, which are what the keys of a join are held to. Only the left
  * chain draws parameters, so that no name is drawn twice.
  */
+/** The table with a column of a time at its end, of values its type holds: what a `knownAt` is said by. */
+function timed(data: Pick<Case, "table" | "columns" | "rows">, next: () => number): Pick<Case, "table" | "columns" | "rows"> {
+  const free = NAMES.filter((name) => !data.columns.some(([taken]) => taken === name));
+  if (!free.length) return data;
+  const type = [t.DateTime("UTC"), t.Nullable(t.DateTime64(3, "UTC")), t.Date, t.Nullable(t.DateTime("UTC"))][Math.floor(next() * 4)]!;
+  const values = pool(type.rt);
+  const value = (): V | null => (type.rt.nullable && next() < 0.2 ? null : next() < 0.8 ? values.common[Math.floor(next() * values.common.length)]! : values.edge[Math.floor(next() * values.edge.length)]!);
+  return { ...data, columns: [...data.columns, [free[Math.floor(next() * free.length)]!, type.text]], rows: data.rows.map((row) => [...row, value()]) };
+}
+
 /** `x` read on the left side of a join: each column it names, the left side's (spec §5.1). */
 function onTheLeft(x: X): X {
   const copy = (value: unknown): unknown => {
@@ -1165,7 +1181,12 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
     // One table in three has a column of a type drawn beside one of its own: the keys of two types a join compares (S27). From a
     // stream of its own, so that the seeds that draw none draw what they drew before.
     const pairs = rng(seed ^ 0x2f8f9f17);
-    const drawnData = generateData(seed, `t${seed}`, options);
+    // And one for when rows are known (decision 0062).
+    const clocks = rng(seed ^ 0x4a7484aa);
+
+    const generated = generateData(seed, `t${seed}`, options);
+    // A table in four with no time gets one, so that when its rows are known has a column to say it by.
+    const drawnData = !generated.columns.some(([, type]) => /^(Nullable\()?(Date|DateTime)/.test(type)) && clocks() < 0.25 ? timed(generated, clocks) : generated;
     const partner = pairs() < 1 / 3 ? partnered(drawnData, pairs) : undefined;
     const data = partner?.data ?? drawnData;
     const next = rng(seed ^ 0x165667b1);
@@ -1267,7 +1288,21 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
       }
       // NULL-safe on a float key, where NaN is neither NULL nor itself, from that stream too: a seed without one draws as before.
       const nullsEqual = float ? pairs() < 0.25 : next() < 0.25;
-      return { verb: "join", how, on, right, where, nullsEqual, expect: pick(["m:m", "m:m", "m:m", "m:1", "1:m", "1:1"] as const), suffix: next() < 0.3 ? "_r" : "_right" };
+      // Where the left side says when its rows are known and the right side has that column of that type, the right side says so too,
+      // and the join keeps the later of the two (decision 0062). From a stream of its own.
+      const knownAt = leftFrame.roles().roles.knownAt?.column;
+      let later: { knownAt: true } | undefined;
+      const typeOf = (rt: RType | undefined): string | undefined => rt && `${rt.nullable ? "?" : ""}${rt.text}`;
+      if (knownAt && (how === "inner" || how === "left") && typeOf(other(knownAt)) === typeOf(leftFrame.cols.find((c) => c.name === knownAt)!.rt) && clocks() < 0.8) {
+        try {
+          rightFrame = applySteps(table, [...right, { verb: "knownAt", column: knownAt }]);
+          right.push({ verb: "knownAt", column: knownAt });
+          later = { knownAt: true };
+        } catch (error) {
+          if (!(error instanceof ChdfError)) throw error;
+        }
+      }
+      return { verb: "join", how, on, right, where, nullsEqual, expect: pick(["m:m", "m:m", "m:m", "m:1", "1:m", "1:1"] as const), suffix: next() < 0.3 ? "_r" : "_right", ...later };
     };
     /**
      * Half the time, a filter that reads the join just made, with predicates on its left side, its right side or both: what pass 2
@@ -1304,6 +1339,17 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
       let frame = applySteps(table, before);
       // One join, and one in five a second: a join whose left side is a join.
       for (let n = 0; n < (next() < 0.2 ? 2 : 1); n++) {
+        // Now and then the left side says when its rows are known, by a column of a time: what a join may keep (§8.1).
+        const times = frame.cols.filter((c) => c.rt.kind === "time" || c.rt.kind === "date");
+        if (times.length && clocks() < 0.5) {
+          const step: Step = { verb: "knownAt", column: times[Math.floor(clocks() * times.length)]!.name };
+          try {
+            frame = applyStep(frame, step);
+            steps.push(step);
+          } catch (error) {
+            if (!(error instanceof ChdfError)) throw error;
+          }
+        }
         const join = drawJoin(frame, n);
         if (!join) break;
         const before = new Set(frame.cols.map((col) => col.name));

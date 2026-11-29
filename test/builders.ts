@@ -43,6 +43,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
         return [l.x.lt(r.x), r.y.ne("")];
       },
     }),
+  "a join that keeps the later knownAt": () => probe.withRoles({ knownAt: { column: "ts" } }).join(other.withRoles({ knownAt: { column: "ts" } }), { on: "n", how: "left", knownAt: "later" }),
   "a semi join": () => probe.join(other, { on: "n", how: "semi" }),
   "an anti join": () => probe.join(other, { on: "n", how: "anti" }),
   "an as-of join with everything said": () =>

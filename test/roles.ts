@@ -72,7 +72,7 @@ export type Step =
   | { readonly verb: "valueCounts"; readonly column: string }
   | { readonly verb: "groupBy"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "agg"; readonly measures: readonly Reduction[] }
-  | { readonly verb: "join"; readonly how: "inner" | "left" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string }
+  | { readonly verb: "join"; readonly how: "inner" | "left" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true }
   | { readonly verb: "asofJoin"; readonly how: "left" | "inner"; readonly on: readonly string[]; readonly suffix: string }
   | { readonly verb: "union"; readonly others: readonly Roles[] }
   | { readonly verb: "latestBy"; readonly key: readonly string[]; readonly orderBy: readonly string[] }
@@ -153,7 +153,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "valueCounts": return f.valueCounts(step.column);
     case "groupBy": return f.groupBy(step.keys).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "agg": return f.agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
-    case "join": return f.join(quotes, { on: step.on, how: step.how, expect: step.expect, suffix: step.suffix });
+    case "join": return f.join(quotes, { on: step.on, how: step.how, expect: step.expect, suffix: step.suffix, ...(step.knownAt ? { knownAt: "later" as const } : {}) });
     case "asofJoin": return f.asofJoin(quotes, { on: step.on, time: ["ts", "ts"], how: step.how, tieBreak: "unique", suffix: step.suffix });
     // The other inputs are the first table again, with the columns this frame has, and roles of their own.
     case "union": return f.union(...step.others.map((roles) => (Object.keys(roles).length ? (base as any).withRoles(roles) : base)));
@@ -366,6 +366,10 @@ function tellsApart(right: Model, on: readonly string[]): boolean {
 function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "asofJoin" }>, leftColumns: readonly string[]): Outcome {
   const asof = step.verb === "asofJoin";
   const none = step.how === "semi" || step.how === "anti";
+  // `knownAt: "later"`: an inner or a left join of two sides that each say when a row is known keeps the role on the left side's
+  // column, which holds the later of the two (decision 0062). Anything else that asks for it is refused.
+  const later = step.verb === "join" && step.knownAt === true;
+  if (later && (none || !m.claims.some((claim) => claim.role === "knownAt") || !right.claims.some((claim) => claim.role === "knownAt"))) return { error: "E-ROLE" };
   const has = (model: Model, role: Key): boolean => model.claims.some((claim) => claim.role === role);
   const expect = step.verb === "join" ? step.expect : undefined;
   // A join can repeat a left row unless it gives it one match at most, and a right row unless one left row at most meets it.
@@ -378,7 +382,7 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   // A row is known when both halves are, and a row of a semi join when a match is: no column says when. An anti join's rows have nothing beside them.
   // When a row is known: its `knownAt`, or the `assumedLag` that stands in for one. Where both sides say, the joined row is known at the later.
   const knows = (model: Model): boolean => has(model, "knownAt") || has(model, "assumedLag");
-  const known = (claim: Claim): boolean => (claim.role === "knownAt" || claim.role === "assumedLag") && knows(right) && step.how !== "anti";
+  const known = (claim: Claim): boolean => (claim.role === "knownAt" || claim.role === "assumedLag") && knows(right) && step.how !== "anti" && !(later && claim.role === "knownAt");
   // A row of the right side that arrives adds to the rows of any event time or changes them: no join keeps `lateness`.
   const goes = (claim: Claim): boolean => known(claim) || claim.role === "lateness" || (TELL_APART.includes(claim.role) && repeats) || (claim.role === "appendOnly" && !append) || counted(claim, repeats);
   // The right side's columns as the join names them (S9): one the left has too takes the suffix. A key is the left side's column, with the left side's roles.
@@ -389,7 +393,7 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   const clocks = right.claims.filter((claim) => claim.role !== "measures" && claim.role !== "dimensions" && claim.role !== "appendOnly");
   const appendLost = !append && !has(m, "appendOnly") ? right.claims.filter((claim) => claim.role === "appendOnly") : [];
   // What either side folded is folded in what is joined of them.
-  return next(m, [...m.claims.filter((claim) => !goes(claim)), ...mine.kept], [...m.claims.filter(goes), ...clocks, ...twice, ...mine.lost, ...appendLost], m.bounded, m.folded || right.folded);
+  return next(m, [...m.claims.filter((claim) => !goes(claim)), ...mine.kept], [...m.claims.filter(goes), ...clocks, ...twice, ...mine.lost, ...appendLost], m.bounded && (!later || right.bounded), m.folded || right.folded);
 }
 
 const canon = (value: unknown): unknown => (Array.isArray(value) ? value.map(canon) : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, canon(v)])) : value);
@@ -752,7 +756,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, keys: keys.filter((name, i, all) => all.indexOf(name) === i), measures: reductions() };
     }
     case "agg": return { verb, measures: reductions() };
-    case "join": return { verb, how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q" };
+    case "join": return { verb, how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.3 ? { knownAt: true as const } : {}) };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
     case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };

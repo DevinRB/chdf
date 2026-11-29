@@ -409,7 +409,10 @@ class Binder {
             this.#sides = undefined;
           }
         };
-        const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate });
+        const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate, ...(node.knownAt ? { knownAt: "later" } : {}) });
+        // The columns a plan that arrived as data names are the ones the two sides' roles say (decision 0062).
+        const said = (joined.node as { knownAt?: readonly string[] }).knownAt;
+        if (node.knownAt && (said?.[0] !== node.knownAt[0] || said?.[1] !== node.knownAt[1])) fail("E-ROLE", `The join says it takes the later of ${JSON.stringify(node.knownAt[0])} and ${JSON.stringify(node.knownAt[1])}, and the sides' knownAt columns are ${JSON.stringify(said?.[0])} and ${JSON.stringify(said?.[1])}.`, { suggestion: 'Name the two sides\' knownAt columns, as join({ knownAt: "later" }) writes them.' });
         // Keys of two types are compared once each is written as a key both share, which compares as eq does (S27).
         for (const key of node.on) {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];

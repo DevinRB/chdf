@@ -610,6 +610,7 @@ const pairTables = (() => {
 
 test("S6, S27 [fixture]: keys of two types meet as eq compares them, an integer beside a float or a decimal, decimals of other places, an Enum beside text, a Date beside a Date32, times of other precisions and zones, under every join algorithm, default strictness and join_use_nulls", () => {
   const { l, r } = pairTables();
+  const oldAnalyzer = db.query("SELECT is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0]?.["is_obsolete"] === "0";
   // Each pair of rows that meets, as the left row's id and the right row's letter, or - where the left row met nothing.
   const pairs = (frame: any, settings: Record<string, string | number>): string[] => db.run(frame.select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}`);
   for (const settings of JOIN_SETTINGS) {
@@ -637,6 +638,12 @@ test("S6, S27 [fixture]: keys of two types meet as eq compares them, an integer 
     assert.deepEqual(pairs(l.join(r.select("v", "f"), { on: "f", how: "left", nullsEqual: true }), settings), ["1d", "2-", "3c", "4a", "4e"], said);
     assert.deepEqual(db.run(l.join(r.select("f"), { on: "f", how: "anti", nullsEqual: true }).select("id"), settings), [{ id: "2" }], said);
   }
+  // A key not compared as it is is a column its side computes, and not an expression of ON: the old analyzer computes one in ON as a
+  // column of its side's block, so the same constant where the SELECT needs a constant is a column there (error 44). Here the scale
+  // 4 of the key beside a Decimal(18, 4) is the scale of the product the weighted mean of a Decimal(9, 2) sums.
+  for (const enable_analyzer of oldAnalyzer ? both : [1]) {
+    assert.deepEqual(db.run(l.join(r.select("v", "p"), { on: "p" }).agg((row) => ({ w: row.p.wavg(row.p) })), { enable_analyzer }), [{ w: "-8.5" }], `analyzer ${enable_analyzer}`);
+  }
   // The controls: the server's own conversion of the keys to one type. A Date and a Date32 meet as eq says, but an Int64 or a
   // UInt64 has no supertype with a float (error 386, and 53 with the old analyzer).
   assert.deepEqual(db.query("SELECT L.id, R.v FROM market.kl AS L INNER JOIN market.kr AS R ON L.day = R.day ORDER BY L.id, R.v").map((row) => `${row["id"]}${row["v"]}`), ["1a", "1e", "2c", "4d"]);
@@ -659,6 +666,34 @@ test("S6, S8 [fixture]: a condition on the left side of a left, semi or anti joi
   }
   // One that reads both sides waits.
   assert.throws(() => l.join(r, { on: "e", how: "left", where: (ll, rr) => ll.d.lt(rr.d) }).sql(), /E-CAPABILITY: Compiling a condition on both sides of a left join/);
+});
+
+test("L12, S8 [fixture]: join({ knownAt: \"later\" }) writes the later of the two sides' knownAt into the left side's column, NULL where either is and the left side's own where the row met nothing, and keeps the role, under both values of join_use_nulls and of the server's NULL in greatest", () => {
+  db.exec("CREATE TABLE market.kal (id UInt8, k Int32, at Nullable(DateTime('UTC'))) ENGINE = Memory");
+  db.exec("INSERT INTO market.kal VALUES (1, 1, '2026-01-01 10:00:00'), (2, 2, '2026-01-01 10:00:00'), (3, 3, '2026-01-01 12:00:00'), (4, 4, '2026-01-01 09:00:00'), (5, 5, NULL)");
+  db.exec("CREATE TABLE market.kar (k Int32, at Nullable(DateTime('UTC')), v String) ENGINE = Memory");
+  db.exec("INSERT INTO market.kar VALUES (1, '2026-01-01 11:00:00', 'a'), (2, '2026-01-01 09:00:00', 'b'), (4, NULL, 'd'), (5, '2026-01-01 08:00:00', 'e')");
+  const l = tableRef("market", "kal", { id: t.UInt8, k: t.Int32, at: t.Nullable(t.DateTime("UTC")) }).withRoles({ knownAt: { column: "at" } });
+  const r = tableRef("market", "kar", { k: t.Int32, at: t.Nullable(t.DateTime("UTC")), v: t.String }).withRoles({ knownAt: { column: "at" } });
+  const legacy = db.query("SELECT count() AS n FROM system.settings WHERE name = 'least_greatest_legacy_null_behavior'")[0]?.["n"] === "1" ? both : [undefined];
+  for (const how of ["inner", "left"] as const) {
+    const joined = l.join(r, { on: "k", how, knownAt: "later" });
+    // The role stays on the left side's column.
+    assert.deepEqual(joined.roles().roles.knownAt, { column: "at" }, how);
+    for (const join_use_nulls of both) {
+      for (const flag of legacy) {
+        const settings = { join_use_nulls, ...(flag === undefined ? {} : { least_greatest_legacy_null_behavior: flag }) };
+        assert.deepEqual(db.run(joined.select("id", "at").sortBy("id"), settings).map((row) => `${row["id"]} ${row["at"]}`), [
+          "1 2026-01-01 11:00:00", "2 2026-01-01 10:00:00", ...(how === "left" ? ["3 2026-01-01 12:00:00"] : []), "4 null", "5 null",
+        ], `${how} ${JSON.stringify(settings)}`);
+      }
+    }
+  }
+  // The control: the server's own greatest skips NULL unless told otherwise, so it alone is not the later of the two.
+  if (legacy.length === 2) assert.deepEqual(db.query("SELECT greatest(toDateTime('2026-01-01 09:00:00', 'UTC'), CAST(NULL AS Nullable(DateTime('UTC')))) AS g SETTINGS least_greatest_legacy_null_behavior = 0")[0], { g: "2026-01-01 09:00:00" });
+  // Two columns that are not of one type, NULL or not alike, do not make one.
+  const plain = tableRef("market", "kal", { id: t.UInt8, k: t.Int32, at: t.DateTime("UTC") }).withRoles({ knownAt: { column: "at" } });
+  assert.throws(() => plain.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) takes the later of two columns of one type: "at" is DateTime\('UTC'\) on the left and "at" is Nullable\(DateTime\('UTC'\)\) on the right/);
 });
 
 test("S2 [fixture]: NULLs sort last in both directions", () => {
