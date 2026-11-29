@@ -391,7 +391,10 @@ class Binder {
       case "aggregate": {
         // The keys are row expressions and the measures reductions, each named once among them all.
         const keys = node.keys.length ? frame.select(record(node.keys)).cols : [];
-        const measures = node.measures.length || !keys.length ? frame.agg(record(node.measures)).cols : [];
+        // Typed in their groups where the keys are columns, as a builder writes them: what a measure may be rests on the keys, a level
+        // summed at one instant among them (decision 0057). The roles of the result are `after`'s.
+        const grouped = node.keys.length > 0 && !node.bucket && node.keys.every(([name, expr]) => expr.kind === "col" && expr.name === name && !expr.side);
+        const measures = !node.measures.length && keys.length ? [] : grouped ? frame.groupBy(node.keys.map(([name]) => name)).agg(record(node.measures)).cols.slice(node.keys.length) : frame.agg(record(node.measures)).cols;
         return after(frame, node, [...keys, ...measures]);
       }
       case "distinct": return frame.distinct();

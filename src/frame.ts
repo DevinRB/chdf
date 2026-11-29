@@ -434,7 +434,11 @@ export class Fr {
     return { other: right, on: Object.freeze(on), how, rightSuffix, cols: added.length ? [...this.cols, ...added] : this.cols };
   }
 
-  join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown }): Fr {
+  join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown }): Fr {
+    if (options?.knownAt !== undefined) {
+      if (options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) is "later".');
+      notYet('join({ knownAt: "later" })', "Join without it: the role is dropped and reported, and can be declared again after the join (https://github.com/DevinRB/chdf/issues/208).");
+    }
     const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
     const where: Node[] = [];
     if (options.where !== undefined) criteria(call(options.where, "where", namespace(this.cols, undefined, "left"), namespace(other.cols, undefined, "right")), where);
@@ -671,7 +675,7 @@ Object.defineProperty(Fr.prototype, "checkCausal", { value: () => notYet("checkC
 strict(Fr.prototype, {
   col: 1, rename: 1, assign: 1, limit: "2 offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on", groupBy: "2 dropNull", agg: 1,
-  resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate",
+  resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
 });

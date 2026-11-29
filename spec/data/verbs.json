@@ -116,7 +116,7 @@
       "order": "none",
       "notes": "S4, S5",
       "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. What is about the event time is kept only where the event time is a group key, and `appendOnly` never. Otherwise dropped.",
-      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, and `sum` only at one instant, with the event time a group key, which carries no role; its `sum` elsewhere is `E-ROLE`. A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -125,7 +125,7 @@
       "order": "one row",
       "notes": "The whole frame as one group: `groupBy` with no keys (S4).",
       "clocks": "Kept where every column it names is a group key. `eventTime` and `knownAt` are also kept as the output that is the `max` of their column. What is about the event time is kept only where the event time is a group key, and `appendOnly` never. Otherwise dropped.",
-      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, but not `sum` (`E-ROLE`). A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of additive stays additive. A snapshot admits `first`, `last` and `mean`, each a snapshot still where its entity key is among the group keys, and `sum` only at one instant, with the event time a group key, which carries no role; its `sum` elsewhere is `E-ROLE`. A ratio must aggregate numerator and denominator separately: its `sum`, `mean` and `ewm` are `E-ROLE`, and its `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -142,7 +142,7 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "The left side's, but for `tieBreakSeq` and `uniqueOrder` where the join can repeat a left row, for `lateness`, and for `appendOnly` unless the join is `inner` or `semi` and both sides have it. With `knownAt` on both sides, or the `assumedLag` that stands in for it, the row is known at the later of the two, which is a column of neither: the role is dropped, but by an `anti` join, whose rows have nothing beside them. `knownAt` is `collapsed` where either side's is.",
+      "clocks": "The left side's, but for `tieBreakSeq` and `uniqueOrder` where the join can repeat a left row, for `lateness`, and for `appendOnly` unless the join is `inner` or `semi` and both sides have it. With `knownAt` on both sides, or the `assumedLag` that stands in for it, the row is known at the later of the two, which is a column of neither: the role is dropped, but by an `anti` join, whose rows have nothing beside them, and by an `inner` or `left` join with `knownAt: \"later\"`, which writes the later of the two into the left side's column. `knownAt` is `collapsed` where either side's is.",
       "measures": "Each side's, the right side's under the names the join gives its columns (S9), but for an additive measure of a side whose rows the join can repeat. A key of the join has the left side's alone.",
       "staging": null
     },

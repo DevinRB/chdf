@@ -1851,6 +1851,11 @@ export interface JoinOptions<
   readonly expect?: JoinCardinality;
   /** Runs a duplicate count first. Costs one extra query. */
   readonly validate?: boolean;
+  /**
+   * Where both sides have `knownAt`, an inner or a left join writes the later of the two into the left side's column, and keeps the
+   * role (§8.1). Without it the role is dropped and reported.
+   */
+  readonly knownAt?: "later";
 }
 
 export type MatchStatus = TEnum<"valid" | "invalid" | "unmatched">;

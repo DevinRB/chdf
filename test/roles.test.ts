@@ -57,7 +57,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
 test("L12 [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, read the oracle against it, and then pin the new hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "b9077e43270c48cb0b9c220221d52a65", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "add653b0d887f80c9065d101a66a05f5", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -258,7 +258,12 @@ test("§8.1: an aggregation keeps a clock and a dimension on a group key, the ev
 test("§8.1: E-ROLE: the sum of a snapshot, and the sum, mean and ewm of a ratio and its wavg by anything but its denominator, do not build; what picks or counts a value does", () => {
   const frame = trades(DECLARED);
   const refused = (measure: (r: any) => unknown): string | undefined => refusal(() => frame.groupBy("acct").agg((r: any) => ({ m: measure(r) })))?.message;
-  assert.equal(refused((r) => r.bal.sum()), 'E-ROLE: The measure "m" sums "bal", which is a snapshot: a level is not added up. Aggregate the column as its measure allows: sum an additive, take first, last or mean of a snapshot, and aggregate a ratio\'s numerator and denominator separately.');
+  assert.equal(refused((r) => r.bal.sum()), 'E-ROLE: The measure "m" sums "bal", which is a snapshot: a level is added up only at one instant, with the event time a group key. Aggregate the column as its measure allows: sum an additive, take first, last or mean of a snapshot, and aggregate a ratio\'s numerator and denominator separately.');
+  // At one instant, the event time a group key, a level summed across its entities is a total, and carries no role (decision 0057).
+  const total = frame.groupBy(["ts"]).agg((r: any) => ({ total: r.bal.sum() }));
+  assert.equal(total.roles().roles.measures, undefined);
+  assert.ok(total.roles().dropped.some((drop: { role: string; column?: string }) => drop.role === "measures" && drop.column === "bal"));
+  assert.match(refusal(() => frame.groupBy(["acct"]).agg((r: any) => ({ total: r.bal.sum() })))!.message, /^E-ROLE/);
   assert.match(refused((r) => r.bal.sum().where(r.qty.gt(1)))!, /^E-ROLE/);
   for (const kernel of ["sum", "mean"]) assert.match(refused((r) => r.px[kernel]())!, new RegExp(`^E-ROLE: The measure "m" takes the ${kernel} of "px", which is the ratio of "fee" to "qty"\\.`));
   assert.match(refused((r) => r.px.ewm({ halflife: "1h" }))!, /^E-ROLE/);

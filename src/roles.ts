@@ -256,8 +256,9 @@ const latest = (measures: readonly Named[], column: string): string | undefined 
   measures.find(([, m]) => m.kind === "agg" && m.kernel === "max" && !m.where && columnOf(m.args[0]) === column)?.[0];
 
 /** A measure aggregated against its kind does not compile (§8.1, `E-ROLE`). */
-function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure): void {
-  if (measure.kind === "snapshot" && kernel === "sum") fail("E-ROLE", `The measure ${quote(name)} sums ${quote(column)}, which is a snapshot: a level is not added up.`);
+function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure, instant: boolean): void {
+  // A level summed at one instant, the event time a group key, is a total across entities, and carries no role (decision 0057).
+  if (measure.kind === "snapshot" && kernel === "sum" && !instant) fail("E-ROLE", `The measure ${quote(name)} sums ${quote(column)}, which is a snapshot: a level is added up only at one instant, with the event time a group key.`);
   if (measure.kind !== "ratio" || !/^(sum|mean|ewm|wavg)$/.test(kernel)) return;
   // Weighted by its denominator, the average of a ratio is the sum of its numerator over the sum of its denominator.
   if (kernel === "wavg" && columnOf(weight) === measure.denominator) return;
@@ -304,7 +305,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     const [arg, weight] = m.args;
     const column = columnOf(arg);
     const of = column === undefined ? undefined : before.get(column);
-    if (of) admit(name, m.kernel, weight, column!, of);
+    if (of) admit(name, m.kernel, weight, column!, of, asKey);
     const leaves: string[] = [];
     const sum = m.kernel === "sum" && !m.distinct && arg ? additive(arg, before, leaves) : undefined;
     const level = of?.kind === "snapshot" && /^(mean|first|last)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? moved(of, of.entityKey.map((key) => kept.get(key)!)) : undefined;
