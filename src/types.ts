@@ -163,6 +163,27 @@ export function comparable(a: RType, b: RType): boolean {
   return /^(int (float|decimal)|(float|decimal) int|string enum|enum string)$/.test(`${a.kind} ${b.kind}`);
 }
 
+/** The kinds a key of a join may have: those a server compares, as a key, as `eq` does, a float once it is normalized. */
+const KEY_KINDS = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
+
+/**
+ * The type both keys of a join are brought to before they are compared, where their types differ (S6, S27): "" where they need
+ * nothing, two floats included, which the printer writes as `Float64`; and nothing where no lowering is built yet. Two integers are
+ * brought to the narrowest type that holds every value of both, which is exact; an unsigned integer of 256 bits beside a signed
+ * one has none.
+ */
+export function keyCast(a: RType, b: RType): string | undefined {
+  // A server joins an array, a map or a tuple by its bits, where eq compares what it holds: 0 and -0, NaN (S27).
+  if (!KEY_KINDS.test(a.kind) || !KEY_KINDS.test(b.kind)) return undefined;
+  if (a.text === b.text || (a.kind === "float" && b.kind === "float")) return "";
+  if (a.kind !== "int" || b.kind !== "int") return undefined;
+  const bits = Math.max(a.bits!, b.bits!);
+  if (a.signed === b.signed) return `${a.signed ? "Int" : "UInt"}${bits}`;
+  const unsigned = a.signed ? b : a;
+  const wide = Math.max(bits, unsigned.bits! * 2);
+  return wide <= 256 ? `Int${wide}` : undefined;
+}
+
 /** The fix for one of the two pairs S27 says do not compare, inside an array or a map too, and nothing for any other pair. */
 export function castOneSide(a: RType, b: RType): string | undefined {
   if (a.kind === b.kind && (a.kind === "array" || a.kind === "map")) {

@@ -8,7 +8,7 @@ import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -397,6 +397,7 @@ function expressions(c: Case): X[] {
     if (step.verb === "selectAs" || step.verb === "assign") step.exprs.forEach(([, x]) => walk(x));
     if (step.verb === "agg") step.measures.forEach(([, x]) => walk(x));
     if (step.verb === "sortBy") step.keys.forEach((key) => typeof key.by !== "string" && walk(key.by));
+    if (step.verb === "join") step.where.forEach(walk);
   }
   return out;
 }
@@ -461,6 +462,8 @@ export const KNOWN: readonly Known[] = [
 /** What the differential sample is drawn with: nothing the spec leaves open, and nothing that is known to disagree. */
 export function accepts(c: Case): boolean {
   if (KNOWN.some((known) => known.avoid(c))) return false;
+  // The right side of a join is a chain over the same table: what is avoided in a chain is avoided there too.
+  for (const step of c.steps) if (step.verb === "join" && step.right.length && KNOWN.some((known) => known.avoid({ ...c, steps: step.right }))) return false;
   const answer = reference(c);
   // Where the reference fails, a server may still answer, and is held to the exact answer (S13), which can reach what the failing
   // run never reached: so that is asked too, and a case open there is drawn again like any other.
@@ -479,6 +482,14 @@ export function reductionSample(seed: number): Case | undefined {
   const id = `reductions:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = reductionCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The join case of a seed (`joinCase`), as the comparison accepts it, or none. */
+export function joinSample(seed: number): Case | undefined {
+  const id = `joins:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = joinCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 
@@ -681,4 +692,11 @@ export const MUTANTS: readonly Mutant[] = [
   { id: "under-null-converted", rule: "S13", bug: "a result that can be NULL brought back to 128 bits as it stands: the server converts what it computed under the NULL, and a NULL operand fails the query where that is past them", mutate: unmasked },
   // One mutant for every conversion, because the SQL does not say which is which: `x.widen().neg()` and `neg` of a UInt64 are both negate(toInt128(x)).
   { id: "conversion-dropped", rule: "S14", bug: "a conversion not emitted: widen(), so the arithmetic wraps, and the one before a float, under pow and before neg (decisions/0026), so the server refuses or wraps", mutate: (sql) => sql.replace(/\bto(U?Int(16|32|64|128|256)|Float64)\(/g, "(") },
+  // Decision 0050's lowering of a join.
+  { id: "join-any", rule: "S7", bug: "a join with ANY strictness: a left row that meets a repeated key is there once", mutate: (sql) => sql.replaceAll(" ALL INNER JOIN ", " ANY INNER JOIN ").replaceAll(" ALL LEFT JOIN ", " ANY LEFT JOIN ") },
+  { id: "join-sentinel-dropped", rule: "S8", bug: "the right columns of a left join as the server gives them: a row that met nothing has the type's default, not NULL, where join_use_nulls is 0", mutate: (sql) => sql.replace(/if\((_chdf_\d+\.`_chdf_seen`) = 1, (_chdf_\d+\.`_chdf_r\d+`), NULL\)/g, "$2"), harmlessUnder: { join_use_nulls: "1" } },
+  { id: "join-float-bits", rule: "S6, S27", bug: "a float key compared by its bits: NaN meets NaN, and -0 does not meet 0", mutate: (sql) => sql.replace(/if\(isNaN\(([^()]+)\), NULL, \1 \+ 0\)/g, "$1") },
+  { id: "join-null-safe-dropped", rule: "S6", bug: "nullsEqual not emitted: a NULL key meets nothing", mutate: (sql) => rewriteCalls(sql, "isNotDistinctFrom", (args) => `(${args.slice(0, firstComma(args))} = ${args.slice(firstComma(args) + 2)})`) },
+  { id: "semi-keys-repeated", rule: "§5.2 join", bug: "a semi join with the right side's keys as they are, not distinct: a left row is there once for each match", mutate: (sql) => sql.replaceAll(" ALL INNER JOIN (SELECT DISTINCT ", " ALL INNER JOIN (SELECT ") },
+  { id: "anti-sentinel-zero", rule: "S8", bug: "an anti join that keeps the rows whose mark is 0: where join_use_nulls is 1 a row that met nothing has NULL there, and is lost", mutate: (sql) => sql.replace(/\(NOT ifNull\((_chdf_\d+\.`_chdf_seen`) = 1, 0\)\)/g, "($1 = 0)"), harmlessUnder: { join_use_nulls: "0" } },
 ];

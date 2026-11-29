@@ -502,6 +502,79 @@ test("§10 lowering [fixture]: a filter that tests what cannot be NULL, or an em
   for (const enable_analyzer of both) assert.deepEqual(db.run(removed, { enable_analyzer }), [{ n: oldAnalyzerHere && enable_analyzer === 0 ? "2" : "0" }], `the criterion removed, analyzer ${enable_analyzer}`);
 });
 
+/**
+ * Two tables a join is checked on (S6 to S9). The left: a key that can be NULL, a float key with 0, -0, NaN and NULL, and the
+ * largest UInt64. The right: the key 1 twice, a NULL key, a float key with -0, 0, NaN and 1.5, and an Int64 with -1, which is the
+ * largest UInt64 where a key is brought to one of the two types and wraps.
+ */
+const joinTables = (() => {
+  let made = false;
+  return () => {
+    if (!made) {
+      db.exec("CREATE TABLE market.jl (id UInt8, k Nullable(Int32), f Nullable(Float64), u UInt64) ENGINE = Memory");
+      db.exec("INSERT INTO market.jl VALUES (1, 1, 0., 18446744073709551615), (2, 2, -0., 1), (3, NULL, nan, 2), (4, 4, NULL, 3)");
+      db.exec("CREATE TABLE market.jr (k Nullable(Int32), f Nullable(Float64), i Int64, v String, n UInt8) ENGINE = Memory");
+      db.exec("INSERT INTO market.jr VALUES (1, -0., -1, 'one', 1), (1, 0., 1, 'uno', 2), (NULL, nan, 2, 'none', 3), (5, 1.5, 3, 'five', 4)");
+      made = true;
+    }
+    return {
+      l: tableRef("market", "jl", { id: t.UInt8, k: t.Nullable(t.Int32), f: t.Nullable(t.Float64), u: t.UInt64 }),
+      r: tableRef("market", "jr", { k: t.Nullable(t.Int32), f: t.Nullable(t.Float64), i: t.Int64, v: t.String, n: t.UInt8 }),
+    };
+  };
+})();
+
+/** Every way a server may be told to join: each algorithm, each default strictness, each value of join_use_nulls. */
+const JOIN_SETTINGS = ["default", "hash", "parallel_hash", "partial_merge", "full_sorting_merge", "grace_hash"].flatMap((join_algorithm) =>
+  ["ALL", "ANY"].flatMap((join_default_strictness) => both.map((join_use_nulls) => ({ join_algorithm, join_default_strictness, join_use_nulls }))),
+);
+
+test("S6, S7, S8, S9 [fixture]: a join gives each pair of rows whose keys are equal, NULL meeting nothing, every match of a repeated key, and NULL for the right side of a left row that met nothing, under every join algorithm, default strictness and join_use_nulls", () => {
+  const { l, r } = joinTables();
+  const cut = (rows: Record<string, unknown>[]) => rows.map((row) => Object.values(row).join(" "));
+  for (const settings of JOIN_SETTINGS) {
+    const said = JSON.stringify(settings);
+    // The key 1 is twice on the right, so the left row with it is there twice (S7: ALL, whatever the default); 2, NULL and 4 meet
+    // nothing (S6), and their right columns are NULL, not an empty string or 0 (S8). The keys are one column, the left's (S9).
+    assert.deepEqual(db.run(l.join(r, { on: "k", how: "left" }).select("id", "k", "v", "n", "f_right").sortBy("id", "n"), settings), [
+      { id: "1", k: "1", v: "one", n: "1", f_right: "-0" }, { id: "1", k: "1", v: "uno", n: "2", f_right: "0" },
+      { id: "2", k: "2", v: null, n: null, f_right: null }, { id: "3", k: null, v: null, n: null, f_right: null }, { id: "4", k: "4", v: null, n: null, f_right: null },
+    ], said);
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k" }).select("id", "v").sortBy("id", "v"), settings)), ["1 one", "1 uno"], said);
+    // NULL-safe, the NULL keys meet.
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k", nullsEqual: true }).select("id", "v").sortBy("id", "v"), settings)), ["1 one", "1 uno", "3 none"], said);
+    // A float key is compared as eq compares it (S27): 0 and -0 meet both zeros, and NaN and NULL meet nothing.
+    assert.deepEqual(cut(db.run(l.join(r, { on: "f" }).select("id", "v").sortBy("id", "v"), settings)), ["1 one", "1 uno", "2 one", "2 uno"], said);
+    // A semi join gives a left row that met one once, and an anti join those that met none, the NULL key among them.
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k", how: "semi" }).select("id").sortBy("id"), settings)), ["1"], said);
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k", how: "anti" }).select("id").sortBy("id"), settings)), ["2", "3", "4"], said);
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k", how: "anti", nullsEqual: true }).select("id").sortBy("id"), settings)), ["2", "4"], said);
+    assert.deepEqual(cut(db.run(l.join(r, { on: "f", how: "semi" }).select("id").sortBy("id"), settings)), ["1", "2"], said);
+    // A condition on the right side is part of what meets: a left row whose matches it refuses keeps its NULLs, or is in the anti join.
+    assert.deepEqual(db.run(l.join(r, { on: "k", how: "left", where: (_l, rr) => rr.n.gt(1) }).select("id", "v").sortBy("id"), settings), [
+      { id: "1", v: "uno" }, { id: "2", v: null }, { id: "3", v: null }, { id: "4", v: null },
+    ], said);
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k", how: "semi", where: (_l, rr) => rr.n.gt(2) }).select("id"), settings)), [], said);
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k", how: "anti", where: (_l, rr) => rr.n.gt(2) }).select("id").sortBy("id"), settings)), ["1", "2", "3", "4"], said);
+    // In an inner join a condition may read both sides.
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k", where: (ll, rr) => ll.id.lt(rr.n) }).select("id", "v"), settings)), ["1 uno"], said);
+    // Keys of two integer types are each brought to one that holds both: the largest UInt64 is not the Int64 -1.
+    assert.deepEqual(cut(db.run(l.join(r.select("i", "v").rename({ i: "u" }), { on: "u" }).select("id", "v").sortBy("id"), settings)), ["2 uno", "3 none", "4 five"], said);
+    // A side that is a reduction, and a join of a join: each side is a subquery of its own, and the names are as S9 gives them.
+    assert.deepEqual(db.run(l.join(r.groupBy("k").agg(() => ({ c: count() })), { on: "k", how: "left", expect: "m:1" }).select("id", "c").sortBy("id"), settings), [
+      { id: "1", c: "2" }, { id: "2", c: null }, { id: "3", c: null }, { id: "4", c: null },
+    ], said);
+    assert.deepEqual(cut(db.run(l.join(r, { on: "k" }).join(r.select("v", "n"), { on: "v" }).select("id", "v", "n", "n_right").sortBy("id", "n"), settings)), ["1 one 1 1", "1 uno 2 2"], said);
+  }
+  // The right columns of a left join can be NULL, and say so; the keys are the left's.
+  const typed = db.typed(l.join(r, { on: "k", how: "left" }).sql().sql);
+  assert.deepEqual(typed.types, { id: "UInt8", k: "Nullable(Int32)", f: "Nullable(Float64)", u: "UInt64", f_right: "Nullable(Float64)", i: "Nullable(Int64)", v: "Nullable(String)", n: "Nullable(UInt8)" });
+  // The controls: what the server does with a float key and with strictness as it comes. Compared by its bits, 0 meets 0, -0 meets
+  // -0, and NaN meets NaN; and ANY gives the left row with the key 1 once.
+  assert.deepEqual(cut(db.query("SELECT L.id, R.v FROM market.jl AS L INNER JOIN market.jr AS R ON L.f = R.f ORDER BY L.id SETTINGS join_algorithm = 'hash'")), ["1 uno", "2 one", "3 none"]);
+  assert.deepEqual(cut(db.query("SELECT L.id, R.v FROM market.jl AS L ANY LEFT JOIN market.jr AS R ON L.k = R.k WHERE L.id = 1")).length, 1);
+});
+
 test("S2 [fixture]: NULLs sort last in both directions", () => {
   const venues = (dir: "asc" | "desc") => db.run(trades.select("venue").sortBy({ by: "venue", dir })).map((row) => row["venue"]);
   assert.deepEqual(venues("asc"), ["ARCA", "NYSE", null, null]);

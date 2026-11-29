@@ -355,8 +355,12 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
   return after(from, verb, out, inferred, drops);
 }
 
-/** The roles of a join: the clocks of the left side, and the measures and dimensions of each (§8.1). `taken` says whether the left has a column of a name. */
-function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Facts, right: Facts, verb: number, taken: (name: string) => boolean): Facts {
+/**
+ * The roles of a join: the clocks of the left side, and the measures and dimensions of each (§8.1). `taken` says whether the
+ * left has a column of a name; `once`, that the right side's keys tell its rows apart or the join validates that they do (S7,
+ * §8.4), so no left row meets two.
+ */
+function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Facts, right: Facts, verb: number, taken: (name: string) => boolean, once: boolean): Facts {
   const out: Out = { ...left.roles };
   const inferred = new Set(left.inferred);
   const drops: RoleDrop[] = [];
@@ -373,8 +377,9 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) go(key, "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.");
   go("lateness", "A row of the right side that arrives adds to the rows of any event time, or changes them.");
   // A row that meets several of the other side is there once for each: nothing tells its copies apart, and what it adds
-  // up to is counted once for each. An as-of join gives a left row one match at most, and a right row to any number.
-  const again = { left: !asof && !none && node.expect !== "1:1" && node.expect !== "m:1", right: asof || (node.expect !== "1:1" && node.expect !== "1:m") };
+  // up to is counted once for each. An as-of join gives a left row one match at most, and a right row to any number; and a
+  // left row meets one right row at most where the join expects as much, or the right side's keys tell its rows apart.
+  const again = { left: !asof && !none && !once && node.expect !== "1:1" && node.expect !== "m:1", right: asof || (node.expect !== "1:1" && node.expect !== "1:m") };
   if (again.left) for (const key of IDENTIFY) go(key, "The join can repeat a row of its left side.");
   const counted = (side: "left" | "right", list: Roles["measures"]): readonly (readonly [string, Measure])[] | undefined =>
     list?.filter(([column, measure]) => {
@@ -463,9 +468,10 @@ function union(inputs: readonly Facts[], verb: number): Facts {
 /**
  * The roles of the frame a node makes, from those of the frames it reads: its source, the two sides of a join, the
  * inputs of a union. `taken` says whether the left side of a join has a column of a name, which decides what the
- * right side's columns are called (S9). Throws `E-ROLE` for a measure aggregated against its kind.
+ * right side's columns are called (S9), and `once` that the right side's keys tell its rows apart (S7). Throws `E-ROLE` for a
+ * measure aggregated against its kind.
  */
-export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: string) => boolean = () => false): Facts {
+export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: string) => boolean = () => false, once = false): Facts {
   const from = inputs[0]!;
   const verb = from.verb + 1;
   // Nothing in, nothing out: only a declaration and a bucket make a role where there was none. A frame with no role is
@@ -516,7 +522,7 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
     }
     case "join":
     case "asofJoin":
-      return join(node, from, inputs[1]!, verb, taken);
+      return join(node, from, inputs[1]!, verb, taken, once);
     case "union":
       return union(inputs, verb);
     case "annotate":

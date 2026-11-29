@@ -614,6 +614,31 @@
       "profiles": []
     }
   },
+  "trades and quotes / left join to venues": {
+    "pin": "bcba29b41e7bfab2",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.49.6",
+      "profiles": [
+        "default"
+      ]
+    },
+    "newest": {
+      "version": "26.11.4.11",
+      "profiles": [
+        "default"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    }
+  },
   "trades and quotes / decimal quotients": {
     "pin": "155b17d3463015de",
     "interpreter": {

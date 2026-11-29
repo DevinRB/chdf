@@ -494,7 +494,7 @@ export const market: DatabaseFixture = {
         rules: ["S6", "S8", "S9", "L9"],
         asks: "Each trade with the country and the fee of its venue.",
         build: () => trades.join(venues, { on: "venue", how: "left" }).select("name", "venue", "country", "fee", "fee_right").sortBy("name"),
-        waits: { lowering: "join()" },
+        waits: null,
         under: [{ join_use_nulls: 0 }, { join_use_nulls: 1 }],
         why: "The two trades with a NULL venue match nothing, and not the NULL row of venues (S6). `dup_quote` is at DARK, which venues does not have. In all three the right columns are NULL, under both values of `join_use_nulls`, and not an empty string or 0 (S8). The key appears once, and the venue's `fee` takes the suffix (S9). A trade's own NULL or NaN fee is untouched.",
       },

@@ -4,10 +4,12 @@
 //   - every character of `sql` lies inside at least one entry;
 //   - two entries are nested or disjoint;
 //   - every path resolves, from the root of the plan `toIR()` gives, to a plan node or to an expression node inside one,
-//     and `verb` is the position on the chain of the plan node the path belongs to, the scan being 0;
+//     and `verb` is the position on the chain of the plan node the path belongs to, the scan being 0: a join is on the chain of
+//     its left side, and its right side is a chain of its own (decision 0050);
 //   - the innermost entry at a piece of text names what asked for it: a slot its literal or parameter, the table its
-//     scan, LIMIT its limit, ORDER BY and the direction of a key their sort, GROUP BY its aggregate, HAVING a filter,
-//     WHERE a filter or an aggregate, DISTINCT its distinct, the words of a stage and the alias of an output a plan node,
+//     scan, LIMIT its limit, ORDER BY and the direction of a key their sort, GROUP BY its aggregate, HAVING a filter or a join,
+//     WHERE a filter, an aggregate or a join, DISTINCT its distinct or a semi or anti join, the words of a join its join,
+//     the words of a stage and the alias of an output a plan node,
 //     and a qualified column a column node or a plan node;
 //   - an expression is only ever inside the text of its own verb or a later one: a verb writes again only what an
 //     earlier verb defined. `seen.rewritten` counts the expressions written again: a path at two places or more, one in a later verb's text.
@@ -26,6 +28,8 @@ interface Resolved {
   readonly isPlan: boolean;
   /** The position on the chain of that plan node, counted from the scan. */
   readonly verb: number;
+  /** Which chain: the path to the right side of the join that begins it, or the root's. Positions compare on one chain only. */
+  readonly chain: string;
 }
 
 /** The faults of a compiled query's map against its plan: none when it keeps every promise. */
@@ -34,9 +38,12 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   const faults: string[] = [];
   const fault = (what: string): void => void (faults.length < 5 && faults.push(what));
 
-  // The chain from the root, for the position of each plan node.
-  let length = 0;
-  for (let node = plan.root as Obj | undefined; node; node = node["source"] as Obj | undefined) length++;
+  /** The length of the chain from `root`: down its sources, and down the left side of a join, which is on it. */
+  const lengthOf = (root: unknown): number => {
+    let length = 0;
+    for (let node = root as Obj | undefined; node && typeof node === "object"; node = (node["source"] ?? (node["kind"] === "join" || node["kind"] === "asofJoin" ? node["left"] : undefined)) as Obj | undefined) length++;
+    return length;
+  };
 
   const resolved = new Map<SourceMapEntry, Resolved>();
   for (const entry of map) {
@@ -48,14 +55,23 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
     }
     let at: unknown = plan.root;
     let owner = at as Obj;
+    // The chain the path is on, and how far down it the path goes: the right side of a join begins a chain of its own.
+    let chain: unknown = plan.root;
+    let chainKey = "root";
     let sources = 0;
     let inPlan = true;
-    for (const key of path.slice(1)) {
-      if (inPlan && key === "source") sources++;
-      else inPlan = false;
+    for (const [i, key] of path.slice(1).entries()) {
+      const joining = inPlan && (owner["kind"] === "join" || owner["kind"] === "asofJoin");
+      if (inPlan && (key === "source" || (key === "left" && joining))) sources++;
+      else if (inPlan && key === "right" && joining) {
+        chain = owner["right"];
+        chainKey = JSON.stringify(path.slice(0, i + 2));
+        sources = 0;
+      } else inPlan = false;
       at = at !== null && typeof at === "object" ? (at as Obj)[key] : undefined;
       if (inPlan) owner = at as Obj;
     }
+    const length = lengthOf(chain);
     const node = at as Obj | undefined;
     if (!node || typeof node !== "object" || typeof node["kind"] !== "string") {
       fault(`a path that resolves to no node: ${JSON.stringify(path)}`);
@@ -66,7 +82,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
     if (isPlan !== PLAN_NODES.has(node["kind"] as string)) fault(`a path that ends at a ${String(node["kind"])} where ${isPlan ? "a plan node" : "an expression"} belongs: ${JSON.stringify(path)}`);
     const verb = length - 1 - sources;
     if (entry.verb !== verb) fault(`verb ${entry.verb} for a path whose plan node is at position ${verb}: ${JSON.stringify(path)}`);
-    resolved.set(entry, { node, plan: owner, isPlan, verb });
+    resolved.set(entry, { node, plan: owner, isPlan, verb, chain: chainKey });
   }
 
   // Coverage, and nesting: a sweep in order of start, longest first, with the entries open at each point on a stack.
@@ -91,11 +107,14 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   const occurrences = new Map<string, number>();
   for (const entry of map) occurrences.set(JSON.stringify(entry.path), (occurrences.get(JSON.stringify(entry.path)) ?? 0) + 1);
   // An expression is inside the text of its own verb or a later one. Where it is inside a later one's, it was written again there.
+  // Positions compare on one chain: the text of a join holds its right side, every verb of which comes before it.
   for (const entry of map) {
     const r = resolved.get(entry);
     const c = clause.get(entry);
-    if (r && !r.isPlan && c && resolved.get(c) && resolved.get(c)!.verb > r.verb && (occurrences.get(JSON.stringify(entry.path)) ?? 0) > 1) seen.rewritten++;
-    if (r && !r.isPlan && c && resolved.get(c) && resolved.get(c)!.verb < r.verb) fault(`an expression of verb ${r.verb} inside the text of verb ${resolved.get(c)!.verb}: ${JSON.stringify(entry.path)}`);
+    const around = c && resolved.get(c);
+    if (!r || r.isPlan || !around || around.chain !== r.chain) continue;
+    if (around.verb > r.verb && (occurrences.get(JSON.stringify(entry.path)) ?? 0) > 1) seen.rewritten++;
+    if (around.verb < r.verb) fault(`an expression of verb ${r.verb} inside the text of verb ${resolved.get(c)!.verb}: ${JSON.stringify(entry.path)}`);
   }
 
   // The innermost entry at a piece of text names what asked for it.
@@ -117,10 +136,12 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\{(?!_chdf_)[A-Za-z_][A-Za-z0-9_]*:/, (r) => !r.isPlan && r.node["kind"] === "param", "a parameter's slot");
   scan(/\bSELECT\b/, (r) => r.isPlan, "SELECT");
   scan(/\bFROM\b/, (r) => r.isPlan, "FROM");
-  scan(/\bDISTINCT\b/, planKind("distinct"), "DISTINCT");
-  scan(/\bWHERE\b/, planKind("filter", "aggregate"), "WHERE");
+  scan(/\bDISTINCT\b/, planKind("distinct", "join"), "DISTINCT");
+  scan(/\bWHERE\b/, planKind("filter", "aggregate", "join"), "WHERE");
+  scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
+  scan(/ ON \(/, planKind("join"), "the keys of a join");
   scan(/\bGROUP BY\b/, planKind("aggregate"), "GROUP BY");
-  scan(/\bHAVING\b/, planKind("filter"), "HAVING");
+  scan(/\bHAVING\b/, planKind("filter", "join"), "HAVING");
   scan(/\bORDER BY\b/, planKind("sort"), "ORDER BY");
   scan(/ (?:ASC|DESC) NULLS (?:FIRST|LAST)\b/, planKind("sort"), "the direction of a sort key", 1);
   scan(/\bLIMIT\b/, planKind("limit"), "LIMIT");

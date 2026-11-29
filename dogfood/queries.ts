@@ -102,6 +102,18 @@ export const questions: readonly Question[] = [
     frame: () => pulls.filter((r) => r.state.is.open).select("number", "title", "closes", "hours_open", "ci").sortBy("number"),
   },
   {
+    id: "closing",
+    asks: "Which open pull requests say which issue they close, and where does that issue stand?",
+    // A pull request names the issue it closes; issues are told apart by their number, which no two share. The model says that of
+    // the number and the time an issue was opened together (dogfood/tables.ts), so the join states it of the number alone.
+    frame: () =>
+      pulls
+        .filter((r) => [r.state.is.open, r.closes.notNull()])
+        .select((r) => ({ pull: r.number, title: r.title, number: r.closes }))
+        .join(issues.select((r) => ({ number: r.number, closes_title: r.title, status: r.status, milestone: r.milestone })), { on: "number", how: "left", expect: "m:1" })
+        .sortBy("pull"),
+  },
+  {
     id: "closed",
     asks: "What closed in the last seven days?",
     frame: (now) =>

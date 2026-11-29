@@ -69,7 +69,7 @@ What to notice:
   ```
   E-VALUE: "HOLD" is not a label of the column: BUY, SELL (S25).
   E-NAME: There is no column "prise". Did you mean "price"?
-  E-CAPABILITY: Compiling join() is specified but not implemented yet.
+  E-CAPABILITY: Compiling asofJoin() is specified but not implemented yet.
   ```
 
 The line breaks in the SQL above are added for reading. `sql()` returns one line.
@@ -106,6 +106,8 @@ The engine tests, the dogfood tests, the type table and the differential test of
 | `prefer_column_name_to_alias=1` | not run | pass | pass |
 | `sql_compatible_division_for_integers=0` | not run | no such setting | pass |
 | `sql_compatible_division_for_integers=1` | not run | no such setting | pass |
+| `join_use_nulls=0` | not run | not run | not run |
+| `join_use_nulls=1` | not run | not run | not run |
 | `enable_analyzer=0` | not run | pass | pass |
 | `min_count_to_compile_expression=0` | not run | pass | pass |
 | `min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0` | not run | pass | pass |

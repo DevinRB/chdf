@@ -20,13 +20,13 @@ test("README: the example compiles to the SQL shown", async () => {
 });
 
 test("README: the errors shown are the errors raised", () => {
-  const trades = tableRef("market", "trades", { side: t.Enum("BUY", "SELL"), price: t.Float64 });
+  const trades = tableRef("market", "trades", { side: t.Enum("BUY", "SELL"), price: t.Float64, ts: t.DateTime64(3, "UTC") });
   const shown = /```\n\s*(E-VALUE[\s\S]*?)```/.exec(readme)?.[1]?.trim().split("\n").map((line) => line.trim()) ?? [];
   const raised = [
     () => trades.filter((r) => r.side.eq("HOLD" as never)),
     () => trades.select("prise" as never),
-    // The join is built: it has a plan, a schema and a hash. Its lowering is what is missing.
-    () => trades.join(trades, { on: "side", how: "semi" }).sql(),
+    // The as-of join is built: it has a plan, a schema and a hash. Its lowering is what is missing.
+    () => trades.asofJoin(trades, { on: "side", time: ["ts", "ts"], tieBreak: "unique" }).sql(),
   ].map((attempt) => {
     try {
       attempt();

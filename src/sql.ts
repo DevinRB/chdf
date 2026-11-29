@@ -23,7 +23,7 @@ import { absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerTy
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, keyCast, nullable, t, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 export interface Col {
@@ -76,6 +76,8 @@ export interface Compiled {
 
 export const COMPILER_VERSION = "0.0.0";
 const RESERVED = "_chdf_";
+/** The column of the right side of a left or an anti join that is 1 in each of its rows (S8). */
+const SEEN = `${RESERVED}seen`;
 
 /** An identifier, always quoted (L8). */
 export function quote(name: string): string {
@@ -280,6 +282,11 @@ interface Stage {
   readonly inputs: ReadonlySet<string>;
   /** A table read under a name an expression could have: the stage only moves its columns, and no verb joins it (point 10). */
   sealed?: true;
+  /**
+   * A join (S6 to S9): `source` is its whole FROM, both sides and what they are joined on, and `alias` names nothing in it. Its
+   * columns are each a side's, read by the names that side was given, and a condition of the join reads them by side (`sides`).
+   */
+  sides?: { readonly left: ReadonlyMap<string, Column>; readonly right: ReadonlyMap<string, Column> };
   cols: readonly Column[];
   readonly where: Clause[];
   group: { readonly at: At; readonly keys: readonly Frag[] } | null;
@@ -424,19 +431,27 @@ class Printer {
     this.bound = bound;
   }
 
-  /** The SQL of a chain: the stages from its scan up, in a loop, so a long chain costs no stack. */
+  /** The SQL of a plan. */
   build(root: PlanNode): Frag {
+    return this.#print(this.#stage(root, { up: null, key: "root" }));
+  }
+
+  /**
+   * The stage of a chain, at `top`: the stages from its scan up, in a loop, so a long chain costs no stack. A join is on the chain
+   * of its left side, and numbered with it (spec §10); its right side is a chain of its own, from its own scan.
+   */
+  #stage(root: PlanNode, top: Place): Stage {
     const chain: PlanNode[] = [];
-    for (let node: PlanNode | undefined = root; node; node = "source" in node ? node.source : undefined) chain.push(node);
-    let place: Place = { up: null, key: "root" };
-    const ats = chain.map((_, i) => {
+    for (let node: PlanNode | undefined = root; node; node = "source" in node ? node.source : node.kind === "join" ? node.left : undefined) chain.push(node);
+    let place = top;
+    const ats = chain.map((node, i) => {
       const at = { place, verb: chain.length - 1 - i };
-      place = { up: place, key: "source" };
+      place = { up: place, key: node.kind === "join" ? "left" : "source" };
       return at;
     });
     let stage: Stage | undefined;
     for (let i = chain.length - 1; i >= 0; i--) stage = this.#verb(chain[i]!, ats[i]!, stage);
-    return this.#print(stage!);
+    return stage!;
   }
 
   /** A stage over `source`, whose columns are `input`, each read by the name `as` gives it there: its own, for a table. */
@@ -543,10 +558,7 @@ class Printer {
         // Before a grouping a predicate is in WHERE, after one in HAVING. A filter after a sort joins: filtered and then ordered is the same rows.
         // After a grouping with no key it opens a stage: 26.8 without the analyzer moves a HAVING that names no reduction in front of
         // the aggregation, where the one row of no rows is still made (experiment E16, decision 0039, point 10).
-        const kept = node.predicates.map((predicate, i) => this.#kept(predicate, below(at, "predicates", i))).filter((p): p is readonly [Node, At] => p !== null);
-        stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
-        for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
-        return stage;
+        return this.#filter(stage, at, node.predicates, "predicates");
       }
       case "project": {
         // A projection changes neither which rows there are nor their order, so it joins after a sort or a limit.
@@ -567,15 +579,8 @@ class Printer {
         });
       }
       case "drop":
-      case "rename": {
-        const renamed = new Map(node.kind === "rename" ? node.pairs : []);
-        const dropped = new Set(node.kind === "drop" ? node.names : []);
-        const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
-        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))));
-        return this.#naming(joined, before, mark, at, (s) => {
-          s.cols = s.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
-        });
-      }
+      case "rename":
+        return this.#move(stage, at, new Set(node.kind === "drop" ? node.names : []), new Map(node.kind === "rename" ? node.pairs : []));
       case "aggregate": {
         // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped and it can be NULL.
         const s1 = stage;
@@ -597,18 +602,8 @@ class Printer {
           s.cols = [...grouped, ...measures];
         });
       }
-      case "distinct": {
-        // The S5 key writes a float three times, so a computed float past the bound, or one that holds a presence flag, is not
-        // wrapped in place: the stage closes and the key is over a column read by name.
-        const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
-        const joined = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
-        // Rows are one row when their values are one value: every NaN is one, and -0 is 0 (S5). The key makes a moved float column
-        // a computed one, which can hide an input column as a projection can, so distinct is held to the same rule (point 9).
-        return this.#naming(joined, before, mark, at, (s) => {
-          s.cols = s.cols.map((c) => this.#keyed(c, s, at));
-          s.distinct = at;
-        });
-      }
+      case "distinct":
+        return this.#distinct(stage, at);
       case "sort": {
         // A sort after a sort replaces it: the order among ties is arbitrary (S1, S2), so the earlier order cannot show.
         // It joins a stage that holds DISTINCT only when every output is a scalar. With ORDER BY beside it, 26.8 tells the rows
@@ -630,12 +625,127 @@ class Printer {
       case "annotate":
       case "expect":
         return stage;
+      case "join":
+        return this.#joined(node, at, stage);
       default:
         return defect(node.kind);
     }
   }
 
-  #col(stage: Stage, name: string): Column {
+  /** `predicates`, the field `field` of the node at `at`, as a filter: in WHERE before a grouping and in HAVING after one. */
+  #filter(stage: Stage, at: At, predicates: readonly Node[], field: string): Stage {
+    const kept = predicates.map((predicate, i) => this.#kept(predicate, below(at, field, i))).filter((p): p is readonly [Node, At] => p !== null);
+    if (!kept.length) return stage;
+    stage = this.#join(stage, at, !stage.distinct && !stage.limit && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
+    for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
+    return stage;
+  }
+
+  /** The columns of a stage but those `dropped`, each under the name `renamed` gives it, if any. */
+  #move(stage: Stage, at: At, dropped: ReadonlySet<string>, renamed: ReadonlyMap<string, string>): Stage {
+    const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
+    const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))));
+    return this.#naming(joined, before, mark, at, (s) => {
+      s.cols = s.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
+    });
+  }
+
+  /** One row for each set of rows whose values are one value: every NaN is one, and -0 is 0 (S5). */
+  #distinct(stage: Stage, at: At): Stage {
+    // The S5 key writes a float three times, so a computed float past the bound, or one that holds a presence flag, is not
+    // wrapped in place: the stage closes and the key is over a column read by name.
+    const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
+    const joined = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
+    // The key makes a moved float column a computed one, which can hide an input column as a projection can, so distinct is held
+    // to the same rule (point 9).
+    return this.#naming(joined, before, mark, at, (s) => {
+      s.cols = s.cols.map((c) => this.#keyed(c, s, at));
+      s.distinct = at;
+    });
+  }
+
+  /**
+   * A join (S6 to S9), as a stage of its own over two subqueries: its sides. Its keys are equal where neither is NULL (S6), or
+   * either way NULL with `nullsEqual`, and a float key is compared as a comparison compares it: NaN meets nothing and -0 is 0
+   * (S27). `ALL` is always written, whatever `join_default_strictness` says (S7). A semi join is an inner join with the distinct
+   * keys of its right side, and an anti join a left join with them that keeps the rows that met none: a server runs both with
+   * every join algorithm, which it does not do for `SEMI` and `ANTI`. The right side of a left or anti join carries a column
+   * that is 1 in each of its rows, and where it is not 1 the row met nothing, under either value of `join_use_nulls` (S8). A
+   * condition of an inner join is in its WHERE; that of any other names its right side alone (pass 1 refuses the rest), and
+   * filters that side first, which is the same rows.
+   */
+  #joined(node: Extract<PlanNode, { kind: "join" }>, at: At, left: Stage): Stage {
+    const keys = new Set(node.on);
+    let right = this.#stage(node.right, { up: at.place, key: "right" });
+    // A condition names the columns of the right side by side, which in a join of its own would mean that join's right side.
+    if (node.how !== "inner" && node.where.length) right = this.#filter(right.sides ? this.#close(right, at) : right, at, node.where, "where");
+    if (node.how === "semi" || node.how === "anti") right = this.#distinct(this.#move(right, at, new Set(right.cols.filter((c) => !keys.has(c.name)).map((c) => c.name)), new Map()), at);
+    const seen = node.how === "left" || node.how === "anti";
+    const l = this.#side(left, "l", false, at);
+    const r = this.#side(right, "r", seen, at);
+    const ons = node.on.map((key) => this.#equal(l.cols.get(key)!, r.cols.get(key)!, node.nullsEqual));
+    const words = node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN";
+    const source: Frag = span(at, l.sql, " AS ", l.alias, " ", words, " ", r.sql, " AS ", r.alias, " ON ", ...joined(ons, " AND "));
+    // The left side's columns, the keys among them; then, but in a semi or an anti join, the right side's other columns, each under
+    // its own name or with the suffix where the left side has the name (S9), and NULL where the row met nothing (S8).
+    const cols: Column[] = [...l.cols.values()];
+    if (node.how === "inner" || node.how === "left") {
+      for (const c of r.cols.values()) {
+        if (keys.has(c.name) || c.name === SEEN) continue;
+        const name = l.cols.has(c.name) ? c.name + node.rightSuffix : c.name;
+        cols.push(node.how === "left" ? { ...c, name, rt: nullable(c.rt), sql: span(at, "if(", r.seen!, " = 1, ", c.sql!, ", NULL)"), size: 2, named: at } : { ...c, name, named: at });
+      }
+    }
+    const stage: Stage = {
+      source,
+      alias: `${RESERVED}${this.#stages++}`,
+      last: at,
+      inputs: new Set([...l.names, ...r.names]),
+      sides: { left: l.cols, right: r.cols },
+      cols,
+      where: [],
+      group: null,
+      having: [],
+      distinct: null,
+      order: null,
+      limit: null,
+      verbs: 1,
+    };
+    if (node.how === "inner") for (const criterion of node.where.map((one, i) => this.#kept(one, below(at, "where", i)))) if (criterion) stage.where.push({ at, sql: this.#restrict(criterion, stage) });
+    // The rows of an anti join are those that met nothing.
+    if (node.how === "anti") stage.where.push({ at, sql: span(at, "(NOT ifNull(", r.seen!, " = 1, 0))") });
+    return stage;
+  }
+
+  /**
+   * A side of a join, as a subquery whose outputs are named `_chdf_l0`, `_chdf_l1`… on the left and `_chdf_r…` on the right, and
+   * the column that says a row is there (S8) where `seen`. A side that is itself a join reads names of that kind, so it is read
+   * through a stage of its own first: no output of a stage has the name of a column it reads (decision 0039, point 2).
+   */
+  #side(stage: Stage, letter: "l" | "r", seen: boolean, at: At): { sql: Frag; alias: string; cols: ReadonlyMap<string, Column>; names: readonly string[]; seen?: Frag } {
+    const s = stage.sides || (seen && stage.sealed) ? this.#close(stage, at) : stage;
+    const own = s.cols;
+    if (seen) s.cols = [...own, { name: SEEN, rt: t.UInt8.rt, sql: span(at, "toUInt8(1)"), size: 1, named: at }];
+    const alias = `${RESERVED}${this.#stages++}`;
+    const names = s.cols.map((_, i) => (i === own.length ? SEEN : `${RESERVED}${letter}${i}`));
+    const sql: Frag = ["(", this.#print(s, true, (i) => names[i]!), ")"];
+    const cols = new Map(own.map((c, i): [string, Column] => [c.name, { name: c.name, rt: c.rt, sql: new Ref(alias, names[i]!), size: 1, named: c.named }]));
+    return { sql, alias, cols, names, ...(seen ? { seen: new Ref(alias, SEEN) } : {}) };
+  }
+
+  /**
+   * A key of a join: equal where neither is NULL, or either way NULL with `nullsEqual` (S6). A float is compared as S27 compares
+   * it: NaN meets nothing, and -0 is 0. Two integers of different types are each brought to one that holds both (`keyCast`).
+   */
+  #equal(left: Column, right: Column, nullsEqual: boolean): Frag {
+    const cast = keyCast(left.rt, right.rt) ?? defect(`the keys ${left.rt.text} and ${right.rt.text}`);
+    const key = (c: Column): Frag => (c.rt.kind === "float" ? ["if(isNaN(", c.sql!, "), NULL, ", c.sql!, " + 0)"] : cast && c.rt.text !== cast ? [`to${cast}(`, c.sql!, ")"] : c.sql!);
+    return nullsEqual ? ["isNotDistinctFrom(", key(left), ", ", key(right), ")"] : ["(", key(left), " = ", key(right), ")"];
+  }
+
+  /** A column of a stage by its name; in a condition of a join, by the side it is of and its name there. */
+  #col(stage: Stage, name: string, side?: "left" | "right"): Column {
+    if (side && stage.sides) return stage.sides[side].get(name) ?? defect(name);
     return stage.cols.find((c) => c.name === name) ?? defect(name);
   }
 
@@ -660,7 +770,7 @@ class Printer {
   #flags(node: Node, stage: Stage): boolean {
     switch (node.kind) {
       case "param": return this.bound.flagged.has(node.name);
-      case "col": return this.#col(stage, node.name).flagged === true;
+      case "col": return this.#col(stage, node.name, node.side).flagged === true;
       case "unary": case "cast": return this.#flags(node.arg, stage);
       case "bin": return this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
       case "decimalDiv": return this.#flags(node.num, stage) || this.#flags(node.den, stage);
@@ -695,7 +805,7 @@ class Printer {
   /** Expression nodes with every column written out. */
   #size(node: Node, stage: Stage): number {
     switch (node.kind) {
-      case "col": return this.#col(stage, node.name).size;
+      case "col": return this.#col(stage, node.name, node.side).size;
       case "param": return 1;
       case "unary": case "cast": return 1 + this.#size(node.arg, stage);
       case "bin": return 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
@@ -707,7 +817,7 @@ class Printer {
   }
 
   /** A stage's SQL. Inside another stage (`within`) its outputs leave under internal names (`inner`), and only the outermost gives the user's. */
-  #print(s: Stage, within = false): Span {
+  #print(s: Stage, within = false, names?: (i: number) => string): Span {
     // Where the outputs leave under the user's names, none hides an input column the stage reads: `#naming` decided that.
     const hiding = within ? undefined : this.#hidden(s);
     if (hiding !== undefined) fail("E-INTERNAL", `The output ${JSON.stringify(hiding)} hides an input column its stage reads (decision 0039, point 9).`);
@@ -716,8 +826,8 @@ class Printer {
     if (s.group && s.group.keys.length === 0 && s.having.length) fail("E-INTERNAL", "A HAVING after a grouping with no key (decision 0039, point 10).");
     const parts: Frag[] = ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
-    s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(within ? inner(s, i) : c.name))));
-    parts.push(" FROM ", s.source, " AS ", s.alias);
+    s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(names ? names(i) : within ? inner(s, i) : c.name))));
+    parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias]));
     const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
     if (s.where.length) clause(s.where.at(-1)!.at, "WHERE ", s.where.map((w) => w.sql), " AND ");
     if (s.group?.keys.length) clause(s.group.at, "GROUP BY ", s.group.keys, ", ");
@@ -828,8 +938,9 @@ class Printer {
    */
   expr(node: Node, at: At, stage: Stage, compared = false): { sql: Frag; rt: RType } {
     if (node.kind === "col") {
-      const c = this.#col(stage, node.name);
-      return { sql: c.sql ?? span(at, new Ref(stage.alias, c.input!)), rt: c.rt };
+      const c = this.#col(stage, node.name, node.side);
+      // A column a join moved is read by its side's name: the reference is this node's text, as an input column's is.
+      return { sql: c.sql === undefined ? span(at, new Ref(stage.alias, c.input!)) : c.sql instanceof Ref ? span(at, c.sql) : c.sql, rt: c.rt };
     }
     const { sql, rt } = this.#node(node, at, stage, compared);
     return { sql: span(at, sql), rt };

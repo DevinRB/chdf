@@ -117,7 +117,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.agg": () => probe.agg((r) => ({ total: r.n.sum() })),
   "Frame.resample": () => probe.resample("5m", { on: "ts" }).agg(() => ({ rows: count() })),
   "Resampled.agg": () => probe.resample("1mo", { on: "ts", by: ["s"], tz: "Europe/Paris", label: "right", fill: { policy: "locf", stalenessCap: "1d" } }).agg((r) => ({ total: r.n.sum() })),
-  "Frame.join": () => probe.join(other, { on: "n", how: "left", where: (l, r) => l.x.lt(r.x) }),
+  "Frame.join": () => probe.join(other, { on: "n", where: (l, r) => l.x.lt(r.x) }),
   "Frame.asofJoin": () => probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq" }),
   "Frame.union": () => probe.union(probe.filter((r) => r.b), probe.limit(1)),
   "Frame.latestBy": () => probe.latestBy({ key: ["s", "e"], orderBy: ["ts", { by: "n", dir: "desc" }] }),

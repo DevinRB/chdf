@@ -79,7 +79,8 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
     { what: "discovery / region, counted by the restricted identity", why: "no identities" },
   ]);
   // 29 until decision 0045 lowered the numerics: the decimal quotients, with the one just below a tie, and the whole division by zero.
-  assert.equal(verdict.agreed.length, 31);
+  // 31 until the join was lowered (decision 0050): the left join to venues, asked under each value of join_use_nulls.
+  assert.equal(verdict.agreed.length, 33);
   // What is recorded of it is what it does now.
   const sources = readSources();
   for (const fixture of fixtures) {
@@ -157,8 +158,8 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
   }
   // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037),
   // and two are computed since decision 0045: the decimal quotients, which waited for a member, and the whole division by zero,
-  // which waited for a lowering.
-  assert.deepEqual(kinds, { member: 5, lowering: 7, alone: 1 });
+  // which waited for a lowering. The left join to venues is computed since decision 0050.
+  assert.deepEqual(kinds, { member: 5, lowering: 6, alone: 1 });
   assert.deepEqual(check(engine, fixtures).alone, ["discovery / a stale snapshot"]);
 });
 
