@@ -1,5 +1,11 @@
 -- off-budget: Which runs were furthest from a one-minute run, either way?
 -- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .select(id: id, workflow: workflow, off_s: duration_s.sub(60:UInt32).abs())
+--     .sortBy(off_s.desc(), id.asc())
+--     .limit(3)
 -- plan e59fd77fe1821b96526d823ca60b9c8a
 SELECT _chdf_0.`id` AS `id`, _chdf_0.`workflow` AS `workflow`, abs((_chdf_0.`duration_s` - {_chdf_p0:UInt32})) AS `off_s` FROM `chdf`.`runs` AS _chdf_0 ORDER BY abs((_chdf_0.`duration_s` - {_chdf_p0:UInt32})) DESC NULLS LAST, _chdf_0.`id` ASC NULLS LAST LIMIT 3
 -- _chdf_p0 UInt32 = "60"

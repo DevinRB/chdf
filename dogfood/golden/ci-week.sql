@@ -1,2 +1,7 @@
 -- ci-week: How has CI behaved over the last seven days?
 -- rung 1, written. Waits for: Compiling ago() and last()
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(created_at.ge(ago(1w)).and(created_at.lt(ago(0ns))))
+--     .groupBy(conclusion: conclusion).agg(runs: count())

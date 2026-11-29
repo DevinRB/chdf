@@ -87,6 +87,8 @@ const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", lit: "l
 const NOT_A_PLAN: Readonly<Record<string, string>> = {
   loadPlan: "reads a plan; the L15 property in test/load.test.ts loads every generated plan",
   canonicalize: "writes a plan; the interpreter is handed every plan as these bytes",
+  toSource: "writes a plan as text; test/source.test.ts reads every generated plan back from it",
+  parseSource: "reads a plan from its text; test/source.test.ts and the L15 property read every generated plan with it",
   planHash: "a fingerprint, not a meaning",
   tableRef: "the source of every generated plan, not a verb",
   catalog: "a source of frames, as tableRef is: test/catalog.test.ts holds its frames to the ones tableRef makes",

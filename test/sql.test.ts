@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, count, law, lit, loadPlan, param, t, tableRef, wireParams } from "../src/index.ts";
+import { ChdfError, count, law, lit, loadPlan, param, parseSource, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
@@ -18,12 +18,19 @@ const code = (fn: () => unknown): string => {
   return "no error";
 };
 
+/** The fixture's trades, as a plan's table: what a golden case written as source compiles over. */
+const SOURCES = new Map([[sourceKey("market", "trades"), (trades as unknown as { cols: readonly Col[] }).cols]]);
+/**
+ * A golden case written as canonical source (spec §5.4): the chain is the text, read without eval and compiled over the
+ * fixture's trades. The header is the same for every case, and written once here.
+ */
+function fromSource(text: string): { toIR(): Plan; sql(): Compiled } {
+  const plan = parseSource(`chdf 0.5.0\n${text}`, { mode: "safe" });
+  return { toIR: () => plan, sql: () => compile(plan.root as never, SOURCES, new Map()) as unknown as Compiled };
+}
+
 test("golden: filter, group, reduce", () => {
-  const q = trades
-    .filter((r) => [r.symbol.eq("SPY"), r.side.is.BUY])
-    .groupBy("symbol")
-    .agg((r) => ({ n: count(), volume: r.qty.sum(), mean_px: r.price.mean() }))
-    .sql();
+  const q = fromSource("scan(market, trades).filter(symbol.eq('SPY':String), side.eq('BUY':Enum8('BUY' = 1, 'SELL' = 2))).groupBy(symbol: symbol).agg(n: count(), volume: qty.sum(), mean_px: price.mean())").sql();
   assert.equal(
     q.sql,
     "SELECT _chdf_0.`symbol` AS `symbol`, count() AS `n`, ifNull(sum(_chdf_0.`qty`), 0) AS `volume`, avgOrNull(_chdf_0.`price`) AS `mean_px` " +
@@ -38,7 +45,7 @@ test("golden: filter, group, reduce", () => {
 });
 
 test("golden: sort is explicit about NULLs, last by default in both directions (S2)", () => {
-  const q = trades.select("symbol", "fee").sortBy({ by: "fee", dir: "desc" }, "symbol").limit(3, { offset: 1 }).sql();
+  const q = fromSource("scan(market, trades).select(symbol: symbol, fee: fee).sortBy(fee.desc(), symbol.asc()).limit(3, offset: 1)").sql();
   assert.match(q.sql, /ORDER BY _chdf_0\.`fee` DESC NULLS LAST, _chdf_0\.`symbol` ASC NULLS LAST LIMIT 3 OFFSET 1$/);
 });
 
@@ -307,43 +314,43 @@ test("what is specified and not built says so, and a terminal with no connection
 /** The single-stage chains of decision 0039: each verb joins the stage it follows where SQL evaluates what it adds after what the stage holds. */
 const staged = {
   "a filter and a sort after a grouping are HAVING and ORDER BY, over the reductions written again": [
-    trades.groupBy("symbol").agg((r) => ({ n: count(), qty: r.qty.sum() })).filter((r) => r.qty.gt(5)).sortBy({ by: "n", dir: "desc" }),
+    fromSource(`scan(market, trades).groupBy(symbol: symbol).agg(n: count(), qty: qty.sum()).filter(qty.gt(5:UInt64)).sortBy(n.desc())`),
     "SELECT _chdf_0.`symbol` AS `symbol`, count() AS `n`, ifNull(sum(_chdf_0.`qty`), 0) AS `qty` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`symbol` HAVING (ifNull(sum(_chdf_0.`qty`), 0) > {_chdf_p0:UInt64}) ORDER BY count() DESC NULLS LAST",
   ],
   "a filter after a reduction of every row opens a stage: no HAVING follows a grouping with no key (point 10)": [
-    trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(3)),
+    fromSource(`scan(market, trades).agg(n: count()).filter(n.gt(3:UInt64))`),
     "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
   ],
   "a projection after a projection, and a filter on what the second made, are one stage": [
-    trades.assign((r) => ({ notional: r.price.mul(r.qty) })).select((r) => ({ symbol: r.symbol, double: r.notional.mul(2) })).filter((r) => r.double.gt(10)),
+    fromSource(`scan(market, trades).assign(notional: price.mul(qty)).select(symbol: symbol, double: notional.mul(2:Float64)).filter(double.gt(10:Float64))`),
     "SELECT _chdf_0.`symbol` AS `symbol`, ((_chdf_0.`price` * _chdf_0.`qty`) * {_chdf_p0:Float64}) AS `double` FROM `market`.`trades` AS _chdf_0 WHERE (((_chdf_0.`price` * _chdf_0.`qty`) * {_chdf_p0:Float64}) > {_chdf_p1:Float64})",
   ],
   "a grouping after a filter and a projection reduces the expression the projection made": [
-    trades.filter((r) => r.side.is.BUY).assign((r) => ({ notional: r.price.mul(r.qty) })).groupBy("symbol").agg((r) => ({ total: r.notional.sum() })),
+    fromSource(`scan(market, trades).filter(side.eq('BUY':Enum8('BUY' = 1, 'SELL' = 2))).assign(notional: price.mul(qty)).groupBy(symbol: symbol).agg(total: notional.sum())`),
     "SELECT _chdf_0.`symbol` AS `symbol`, ifNull(sum((_chdf_0.`price` * _chdf_0.`qty`)), 0) AS `total` FROM `market`.`trades` AS _chdf_0 WHERE (_chdf_0.`side` = {_chdf_p0:Enum8('BUY' = 1, 'SELL' = 2)}) GROUP BY _chdf_0.`symbol`",
   ],
   "a sort and a limit after distinct join it, the sort over the float key as distinct wrote it (S5)": [
-    trades.select("symbol", "price").distinct().sortBy("price").limit(2),
+    fromSource(`scan(market, trades).select(symbol: symbol, price: price).distinct().sortBy(price.asc()).limit(2)`),
     "SELECT DISTINCT _chdf_0.`symbol` AS `symbol`, if(isNaN(_chdf_0.`price`), nan, _chdf_0.`price` + 0) AS `price` FROM `market`.`trades` AS _chdf_0 ORDER BY if(isNaN(_chdf_0.`price`), nan, _chdf_0.`price` + 0) ASC NULLS LAST LIMIT 2",
   ],
   "a sort after a sort replaces it (S1, S2)": [
-    trades.select("price", "qty").sortBy("price").sortBy({ by: "qty", dir: "desc" }),
+    fromSource(`scan(market, trades).select(price: price, qty: qty).sortBy(price.asc()).sortBy(qty.desc())`),
     "SELECT _chdf_0.`price` AS `price`, _chdf_0.`qty` AS `qty` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` DESC NULLS LAST",
   ],
   "a projection after a sort and a limit joins them, and the sort key is the input column whatever the output is called": [
-    trades.sortBy("price").limit(2).select((r) => ({ qty: r.price, price: r.qty })),
+    fromSource(`scan(market, trades).sortBy(price.asc()).limit(2).select(qty: price, price: qty)`),
     "SELECT _chdf_0.`price` AS `qty`, _chdf_0.`qty` AS `price` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`price` ASC NULLS LAST LIMIT 2",
   ],
   "a renamed column is its input column where it is used": [
-    trades.select("symbol", "qty").rename({ qty: "q" }).filter((r) => r.q.gt(1)).sortBy("q"),
+    fromSource(`scan(market, trades).select(symbol: symbol, qty: qty).rename(qty: q).filter(q.gt(1:UInt32)).sortBy(q.asc())`),
     "SELECT _chdf_0.`symbol` AS `symbol`, _chdf_0.`qty` AS `q` FROM `market`.`trades` AS _chdf_0 WHERE (_chdf_0.`qty` > {_chdf_p0:UInt32}) ORDER BY _chdf_0.`qty` ASC NULLS LAST",
   ],
   "a filter after a limit opens a stage": [
-    trades.select("qty").sortBy("qty").limit(2).filter((r) => r.qty.gt(1)),
+    fromSource(`scan(market, trades).select(qty: qty).sortBy(qty.asc()).limit(2).filter(qty.gt(1:UInt32))`),
     "SELECT _chdf_1.`_chdf_a0` AS `qty` FROM (SELECT _chdf_0.`qty` AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` ASC NULLS LAST LIMIT 2) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt32})",
   ],
   "a reduction with a presence flag is read by name from the next stage, never written again: it could stand under a not (§10, pass 3)": [
-    trades.agg((r) => ({ n: count().where(r.symbol.eq(param.optional("s"))) })).filter((r) => r.n.gt(1)),
+    fromSource(`scan(market, trades).agg(n: count().where(symbol.eq($s?))).filter(n.gt(1:UInt64))`),
     "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT countIf(({_chdf_set_s:UInt8} = 0 OR (_chdf_0.`symbol` = {s:String}))) AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
   ],
 } as const;

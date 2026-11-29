@@ -1,0 +1,462 @@
+// Canonical source (spec §5.4, decision 0060): `toSource` prints a plan as one fluent chain, and `parseSource` reads that
+// text back without eval. What it reads is plain data handed to `loadPlan`, which refuses what it refuses (L11, L13): the
+// source is a spelling of the plan, one to one, and checks nothing the loader does not.
+//
+//   chdf 0.5.0
+//   scan(market, trades)
+//     .filter(price.gt(10:Float64), symbol.eq('SPY':String))
+//     .groupBy(symbol: symbol).agg(v: price.mul(qty).sum())
+//
+// A column is a bare name, or one in backquotes; a literal is its canonical text and its type, `10:Float64`; a parameter
+// is `$name`, with `[]` for a list, `?` where it may be omitted and `:Type` where it has one; an operator is the method
+// that writes it; a duration is `5m`; anything else is written as the plan holds it, in records `{ k: v }` and lists `[a]`.
+
+import type { LoadOptions } from "../spec/contracts.ts";
+import { fail } from "./errors.ts";
+import { BINARY, UNARY, KERNELS } from "./expr.ts";
+import { MAX_DEPTH, loadPlan } from "./load.ts";
+import type { Plan } from "./plan.ts";
+
+type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
+type Obj = { readonly [key: string]: Json };
+
+const WORD = /^[\p{L}_][\p{L}0-9_]*$/u;
+/** Words a bare name cannot be: they begin something else. */
+const RESERVED = new Set(["true", "false", "null", "fn", "aggFn"]);
+const BIN: Readonly<Record<string, string>> = { ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
+const UN: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
+const OP = Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>;
+const NAMESPACES = new Set(["str", "dt", "arr", "bytes"]);
+const PLAN_KINDS = new Set(["scan", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
+const FIXED: readonly (readonly [string, bigint])[] = [["w", 604_800_000_000_000n], ["d", 86_400_000_000_000n], ["h", 3_600_000_000_000n], ["m", 60_000_000_000n], ["s", 1_000_000_000n], ["ms", 1_000_000n], ["us", 1000n], ["ns", 1n]];
+const NUMBER_LIKE = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+/** Deeper than this the printer stops rather than run out of stack; no plan the loader reads is near it. */
+const PRINT_DEPTH = 4096;
+
+// ---- printing --------------------------------------------------------------------------------------------------------
+
+const quote = (text: string): string => `'${text.replace(/'/g, "''")}'`;
+const isObj = (value: unknown): value is Obj => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function duration(value: Obj): string {
+  if (value["kind"] === "calendar") {
+    const months = value["months"] as number;
+    return months % 12 === 0 ? `${months / 12}y` : months % 3 === 0 ? `${months / 3}q` : `${months}mo`;
+  }
+  const ns = BigInt(value["ns"] as string);
+  const [unit, size] = ns === 0n ? ["ns", 1n] : FIXED.find(([, one]) => ns % one === 0n)!;
+  return `${ns / size}${unit}`;
+}
+const isDuration = (value: Obj): boolean => {
+  const keys = Object.keys(value).sort().join();
+  return (value["kind"] === "fixed" && keys === "kind,ns") || (value["kind"] === "calendar" && keys === "kind,months");
+};
+
+/** The text of a plan (contracts: `toSource`). */
+export function toSource(plan: Plan): string {
+  if (!isObj(plan) || !isObj((plan as unknown as Obj)["root"])) return fail("E-TYPE", "toSource takes a plan: what toIR() or loadPlan gives.");
+  const grid = plan.quantize ? ` grid ${duration(plan.quantize as unknown as Obj)}` : "";
+  return `chdf ${plan.irVersion}${grid}\n${chain(plan.root as unknown as Obj, true, 0)}\n`;
+}
+
+function chain(root: Obj, top: boolean, depth: number): string {
+  const steps: string[] = [];
+  let node = root;
+  for (;;) {
+    const kind = node["kind"] as string;
+    if (kind === "scan") break;
+    if (kind === "union") {
+      const [first, ...rest] = node["inputs"] as Obj[];
+      steps.push(`.union(${rest.map((input) => chain(input, false, depth + 1)).join(", ")})`);
+      node = first!;
+    } else if (kind === "join" || kind === "asofJoin") {
+      steps.push(join(node, depth));
+      node = node["left"] as Obj;
+    } else {
+      steps.push(verb(node, depth));
+      node = node["source"] as Obj;
+    }
+  }
+  const scan = `scan(${name(node["database"] as string)}, ${name(node["table"] as string)})`;
+  return scan + steps.reverse().map((step) => (top ? `\n  ${step}` : step)).join("");
+}
+
+function name(text: string, scope: ReadonlySet<string> = new Set()): string {
+  return WORD.test(text) && !RESERVED.has(text) && !scope.has(text) ? text : `\`${text.replace(/`/g, "``")}\``;
+}
+const named = (pairs: readonly Json[], depth: number): string => (pairs as readonly (readonly [string, Json])[]).map(([key, value]) => `${name(key)}: ${val(value, depth)}`).join(", ");
+const args = (...parts: readonly (string | undefined)[]): string => parts.filter((part) => part !== undefined && part !== "").join(", ");
+/** Named values in their one order, the keys sorted as canonical JSON sorts them, so a plan however made has one text. */
+const options = (record: Obj, depth: number, omit: Readonly<Record<string, Json>> = {}): string =>
+  Object.keys(record)
+    .sort()
+    .filter((key) => !(key in omit && JSON.stringify(omit[key]) === JSON.stringify(record[key])))
+    .map((key) => `${WORD.test(key) ? key : quote(key)}: ${val(record[key]!, depth)}`)
+    .join(", ");
+
+function verb(node: Obj, depth: number): string {
+  const d = depth + 1;
+  switch (node["kind"]) {
+    case "filter": return `.filter(${(node["predicates"] as Json[]).map((p) => val(p, d)).join(", ")})`;
+    case "project": return `.${node["mode"]}(${named(node["exprs"] as Json[], d)})`;
+    case "drop": return `.drop(${(node["names"] as string[]).map((n) => name(n)).join(", ")})`;
+    case "rename": return `.rename(${(node["pairs"] as [string, string][]).map(([from, to]) => `${name(from)}: ${name(to)}`).join(", ")})`;
+    case "aggregate": {
+      const bucket = node["bucket"] as Obj | null;
+      const keys = node["keys"] as Json[];
+      return `${bucket ? `.resample(${options(bucket, d)})` : ""}${keys.length ? `.groupBy(${named(keys, d)})` : ""}${node["dropNullKeys"] ? ".dropNull()" : ""}.agg(${named(node["measures"] as Json[], d)})`;
+    }
+    case "distinct": return ".distinct()";
+    case "sort": return `.sortBy(${(node["keys"] as Json[]).map((k) => val(k, d)).join(", ")})`;
+    case "limit": return `.limit(${args(String(node["n"]), node["offset"] ? `offset: ${node["offset"]}` : undefined)})`;
+    case "latestBy": return `.latestBy(key: ${val(node["key"]!, d)}, orderBy: ${val(node["orderBy"]!, d)})`;
+    case "annotate": return `.withRoles(${val(node["roles"]!, d)})`;
+    case "expect": return `.expect(${val(node["laws"]!, d)})`;
+    default: return fail("E-IR", `toSource has no spelling for a plan node of kind ${JSON.stringify(node["kind"])}.`);
+  }
+}
+
+function join(node: Obj, depth: number): string {
+  const { kind, left: _left, right, rightSuffix, ...rest } = node as Record<string, Json>;
+  const fields = { ...rest, suffix: rightSuffix! } as Obj;
+  const omit: Obj = kind === "join" ? { how: "inner", where: [], nullsEqual: false, expect: "m:m", validate: false, suffix: "_right" } : { suffix: "_right" };
+  // `on` first, as the builder takes it; then the rest in the plan's order.
+  const { on, ...after } = fields;
+  return `.${kind}(${args(chain(right as Obj, false, depth + 1), `on: ${val(on!, depth + 1)}`, options(after, depth + 1, omit))})`;
+}
+
+/** A value of the plan: an expression, a sort key, a duration, a plan, or plain data. */
+function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set()): string {
+  if (depth > PRINT_DEPTH) return fail("E-IR", `toSource stops at a plan nested deeper than ${PRINT_DEPTH}.`);
+  if (value === null || typeof value === "boolean") return String(value);
+  if (typeof value === "number") return JSON.stringify(value);
+  if (typeof value === "string") return quote(value);
+  if (Array.isArray(value)) return `[${value.map((item) => val(item, depth + 1, scope)).join(", ")}]`;
+  const node = value as Obj;
+  const d = depth + 1;
+  const ex = (part: Json, inner: ReadonlySet<string> = scope): string => val(part, d, inner);
+  const kind = node["kind"];
+  if (typeof kind === "string" && PLAN_KINDS.has(kind)) return chain(node, false, d);
+  if (isDuration(node)) return duration(node);
+  if (kind === undefined && Object.keys(node).sort().join() === "dir,expr,nulls") return `${ex(node["expr"]!)}.${node["dir"]}()${node["nulls"] === "first" ? ".nullsFirst()" : ""}`;
+  switch (kind) {
+    case "col": return `${name(node["name"] as string, scope)}${node["side"] ? `@${node["side"]}` : ""}`;
+    case "var": return node["name"] as string;
+    case "lit": return `${NUMBER_LIKE.test(node["value"] as string) ? node["value"] : quote(node["value"] as string)}:${node["type"]}`;
+    case "param": return `$${node["name"]}${node["many"] ? "[]" : ""}${node["optional"] ? "?" : ""}${node["type"] !== undefined ? `:${node["type"]}` : ""}`;
+    case "relativeTime": return `ago(${duration(node["back"] as Obj)})`;
+    case "unary": return `${ex(node["arg"]!)}.${UN[node["op"] as string]}()`;
+    case "bin": return `${ex(node["lhs"]!)}.${BIN[node["op"] as string]}(${ex(node["rhs"]!)})`;
+    case "decimalDiv": return `${ex(node["num"]!)}.decimalDiv(${ex(node["den"]!)}, scale: ${node["scale"]}, rounding: ${quote(node["rounding"] as string)})`;
+    case "cast": return `${ex(node["arg"]!)}.cast(${node["to"]})`;
+    case "as": return `${ex(node["arg"]!)}.as(${node["type"]})`;
+    case "case": return `case(${args(...(node["branches"] as Json[]).map((branch) => ex(branch)), node["otherwise"] === null ? undefined : `else: ${ex(node["otherwise"]!)}`)})`;
+    case "in": return `${ex(node["arg"]!)}.isIn(${(node["values"] as Json[]).map((v) => ex(v)).join(", ")})`;
+    case "at": return `${ex(node["base"]!)}.at(${ex(node["key"]!)})`;
+    case "builtin": {
+      const [receiver, ...rest] = node["args"] as Json[];
+      return `${ex(receiver!)}.${node["name"]}(${args(...rest.map((part) => ex(part)), options(node["options"] as Obj, d))})`;
+    }
+    case "call": case "aggCall": {
+      const params = node["params"] as Json[];
+      return `${kind === "call" ? "fn" : "aggFn"}.${node["fn"]}(${args(...(node["args"] as Json[]).map((part) => ex(part)), params.length ? `params: ${ex(params)}` : undefined)})`;
+    }
+    case "raw": return `sql(${(node["parts"] as Json[]).map((part) => (typeof part === "string" ? quote(part) : ex(part))).join(", ")})`;
+    case "lambda": {
+      const params = node["params"] as string[];
+      return `(${params.join(", ")}) => ${ex(node["body"]!, new Set([...scope, ...params]))}`;
+    }
+    case "agg": {
+      const [receiver, ...rest] = node["args"] as Json[];
+      const made = receiver === undefined ? `${node["kernel"]}(${options(node["options"] as Obj, d)})` : `${ex(receiver)}.${node["kernel"]}(${args(...rest.map((part) => ex(part)), options(node["options"] as Obj, d))})`;
+      return `${made}${node["where"] !== null ? `.where(${ex(node["where"]!)})` : ""}${node["distinct"] ? ".distinct()" : ""}`;
+    }
+    case "window": return `${ex(node["body"]!)}.window(${ex(node["scope"]!)})`;
+    case "shift": return `${ex(node["arg"]!)}.shift(${node["n"]}, by: ${ex(node["by"]!)}, orderBy: ${ex(node["orderBy"]!)})`;
+    default: return `{ ${options(node, d)} }`;
+  }
+}
+
+// ---- reading ---------------------------------------------------------------------------------------------------------
+
+/** A grouping not yet finished: `.resample()`, `.groupBy()` and `.dropNull()` wait for `.agg()`. */
+interface Grouping {
+  readonly grouping: true;
+  readonly source: Obj;
+  readonly bucket: Json;
+  readonly keys: readonly Json[];
+  readonly dropNullKeys: boolean;
+}
+type Read = Json | Grouping;
+type Arg = { readonly name?: string; readonly value: Read };
+
+/** The plan a source text spells, read without eval and loaded (contracts: `parseSource`). */
+export function parseSource(source: string, options: LoadOptions): Plan {
+  if (typeof source !== "string") return fail("E-TYPE", "parseSource takes the text toSource gives.");
+  const limit = 4 * (options?.maxDepth ?? MAX_DEPTH) + 16;
+  let i = 0;
+  let depth = 0;
+  const refuse = (why: string): never => fail("E-IR", `The source was refused: ${why}, at character ${i + 1}.`, { suggestion: "Pass the text toSource gives, which is the plan as one chain (spec §5.4)." });
+  const space = (): void => {
+    while (i < source.length && /\s/.test(source[i]!)) i++;
+  };
+  const at = (text: string): boolean => (space(), source.startsWith(text, i));
+  const eat = (text: string): boolean => (at(text) ? ((i += text.length), true) : false);
+  const need = (text: string): void => void (eat(text) || refuse(`${text} expected`));
+  const word = (): string | undefined => {
+    space();
+    const found = /^[\p{L}_][\p{L}0-9_]*/u.exec(source.slice(i))?.[0];
+    if (found) i += found.length;
+    return found;
+  };
+  const quoted = (mark: string): string => {
+    let text = "";
+    for (i++; ; ) {
+      if (i >= source.length) refuse(`a ${mark === "'" ? "string" : "name"} that is not closed`);
+      if (source[i] === mark && source[i + 1] === mark) (text += mark), (i += 2);
+      else if (source[i] === mark) return i++, text;
+      else text += source[i++];
+    }
+  };
+  /** A type, as the server writes it: a word, then brackets that may hold quoted text. Taken as it is written. */
+  const type = (): string => {
+    space();
+    const from = i;
+    if (!word()) refuse("a type expected");
+    if (source[i] === "(") {
+      for (let open = 0; ; i++) {
+        if (i >= source.length) refuse("a type whose bracket is not closed");
+        const c = source[i]!;
+        if (c === "'") {
+          for (i++; i < source.length && source[i] !== "'"; i++) if (source[i] === "\\") i++;
+          continue;
+        }
+        if (c === "(") open++;
+        if (c === ")" && --open === 0) {
+          i++;
+          break;
+        }
+      }
+    }
+    return source.slice(from, i);
+  };
+  const durationAt = (): Obj | undefined => {
+    const m = /^([0-9]+)(ns|us|ms|mo|s|m|h|d|w|q|y)(?![\p{L}0-9_])/u.exec(source.slice(i));
+    if (!m) return undefined;
+    i += m[0].length;
+    const n = BigInt(m[1]!);
+    const months = { mo: 1n, q: 3n, y: 12n }[m[2]!];
+    return months ? { kind: "calendar", months: Number(n * months) } : { kind: "fixed", ns: String(n * FIXED.find(([unit]) => unit === m[2])![1]) };
+  };
+  const typed = (value: string): Obj => (eat(":") ? { kind: "lit", type: type(), value } : refuse("a literal needs its type: 10:Int64"));
+
+  function list(close: string): Arg[] {
+    const out: Arg[] = [];
+    if (eat(close)) return out;
+    do {
+      space();
+      const from = i;
+      // A name then a colon is a named argument; anything else is a value.
+      const key = source[i] === "`" ? quoted("`") : source[i] === "'" && close === "}" ? quoted("'") : word();
+      if (key !== undefined && eat(":")) out.push({ name: key, value: value() });
+      else {
+        i = from;
+        out.push({ value: value() });
+      }
+    } while (eat(","));
+    need(close);
+    return out;
+  }
+  const positional = (list: readonly Arg[], what: string): Read[] => list.map((arg) => (arg.name === undefined ? arg.value : refuse(`${what} takes no ${arg.name}`)));
+  const record = (list: readonly Arg[], what: string): Obj => Object.fromEntries(list.map((arg) => [arg.name ?? refuse(`${what} takes named values`), json(arg.value)]));
+  const pairs = (list: readonly Arg[], what: string): [string, Json][] => list.map((arg) => [arg.name ?? refuse(`${what} takes name: value`), json(arg.value)]);
+  const json = (value: Read): Json => (isObj(value) && (value as { grouping?: true }).grouping ? refuse("a grouping that agg() does not finish") : (value as Json));
+  const columnName = (value: Read): string => (isObj(value) && value["kind"] === "col" && value["side"] === undefined ? (value["name"] as string) : refuse("a name expected"));
+  const plan = (value: Read): Obj => (isObj(value) && PLAN_KINDS.has(value["kind"] as string) ? (value as Obj) : refuse("a plan expected"));
+
+  function value(scope: ReadonlySet<string> = vars): Read {
+    if (++depth > limit) refuse(`a source nested deeper than ${limit}`);
+    space();
+    let made = primary(scope);
+    while (at(".")) {
+      i++;
+      let method = word() ?? refuse("a method expected");
+      if (NAMESPACES.has(method) && at(".")) method = `${method}.${(i++, word() ?? refuse("a method expected"))}`;
+      need("(");
+      made = method === "cast" || method === "as" ? apply(made, method, [{ value: (() => { const t = type(); need(")"); return t; })() }]) : apply(made, method, list(")"));
+    }
+    depth--;
+    return made;
+  }
+  let vars: ReadonlySet<string> = new Set();
+
+  function primary(scope: ReadonlySet<string>): Read {
+    const c = source[i];
+    if (c === "'") {
+      const text = quoted("'");
+      return at(":") ? typed(text) : text;
+    }
+    if (c === "`") return column(quoted("`"));
+    if (c === "$") {
+      i++;
+      const name = word() ?? refuse("a parameter's name expected");
+      const many = source.startsWith("[]", i) ? ((i += 2), true) : false;
+      const optional = source[i] === "?" ? (i++, true) : false;
+      return { kind: "param", name, ...(source[i] === ":" ? (i++, { type: type() }) : {}), ...(many ? { many: true } : {}), ...(optional ? { optional: true } : {}) };
+    }
+    if (c === "[") return i++, positional(list("]"), "a list").map(json);
+    if (c === "{") return i++, record(list("}"), "a record");
+    if (c === "(") {
+      i++;
+      const params: string[] = [];
+      if (!eat(")")) {
+        do params.push(word() ?? refuse("a variable expected"));
+        while (eat(","));
+        need(")");
+      }
+      need("=>");
+      const outer = vars;
+      vars = new Set([...scope, ...params]);
+      const body = json(value(vars));
+      vars = outer;
+      return { kind: "lambda", params, body };
+    }
+    if (c !== undefined && /[-0-9]/.test(c)) {
+      const span = durationAt();
+      if (span) return span;
+      const number = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(source.slice(i))?.[0] ?? refuse("a number expected");
+      i += number.length;
+      return at(":") ? typed(number) : Number(number);
+    }
+    const text = word() ?? refuse(c === undefined ? "the source ends where a value goes" : `${JSON.stringify(c)} where a value goes`);
+    if (text === "true" || text === "false") return text === "true";
+    if (text === "null") return null;
+    if ((text === "fn" || text === "aggFn") && at(".")) {
+      i++;
+      const fn = word() ?? refuse("a function's name expected");
+      need("(");
+      const given = list(")");
+      const params = given.find((arg) => arg.name === "params");
+      return { kind: text === "fn" ? "call" : "aggCall", fn, params: params ? (json(params.value) as Json[]) : [], args: positional(given.filter((arg) => arg !== params), fn).map(json) };
+    }
+    if (source[i] === "(") {
+      i++;
+      const given = list(")");
+      switch (text) {
+        case "scan": {
+          const [database, table] = positional(given, "scan").map(columnName);
+          return { kind: "scan", database: database ?? refuse("a database expected"), table: table ?? refuse("a table expected"), final: false };
+        }
+        case "count": return { kind: "agg", kernel: "count", args: [], options: record(given, "count"), where: null, distinct: false };
+        case "ago": return { kind: "relativeTime", back: json(positional(given, "ago")[0] ?? refuse("a duration expected")) };
+        case "case": {
+          const otherwise = given.find((arg) => arg.name === "else");
+          return { kind: "case", branches: positional(given.filter((arg) => arg !== otherwise), "case").map(json), otherwise: otherwise ? json(otherwise.value) : null };
+        }
+        case "sql": return { kind: "raw", parts: positional(given, "sql").map(json) };
+        default: return refuse(`no function ${text}`);
+      }
+    }
+    return scope.has(text) ? { kind: "var", name: text } : column(text);
+  }
+  function column(text: string): Obj {
+    if (source[i] !== "@") return { kind: "col", name: text };
+    i++;
+    const side = word();
+    return side === "left" || side === "right" ? { kind: "col", name: text, side } : refuse("@left or @right expected");
+  }
+
+  function apply(on: Read, method: string, given: readonly Arg[]): Read {
+    const one = (): Json => json((given.find((arg) => arg.name === undefined) ?? refuse(`${method} takes a value`)).value);
+    if (isObj(on) && (on as { grouping?: true }).grouping) {
+      const g = on as unknown as Grouping;
+      if (method === "groupBy") return { ...g, keys: pairs(given, method) };
+      if (method === "dropNull") return { ...g, dropNullKeys: true };
+      if (method === "agg") return { kind: "aggregate", source: g.source, keys: g.keys, bucket: g.bucket, measures: pairs(given, method), dropNullKeys: g.dropNullKeys };
+      return refuse(`${method} after a grouping that agg() does not finish`);
+    }
+    if (isObj(on) && PLAN_KINDS.has(on["kind"] as string)) {
+      const source = on;
+      switch (method) {
+        case "filter": return { kind: "filter", source, predicates: positional(given, method).map(json) };
+        case "select": case "assign": return { kind: "project", source, mode: method, exprs: pairs(given, method) };
+        case "drop": return { kind: "drop", source, names: positional(given, method).map(columnName) };
+        case "rename": return { kind: "rename", source, pairs: given.map((arg) => [arg.name ?? refuse("rename takes from: to"), columnName(arg.value)]) };
+        case "resample": return { grouping: true, source, bucket: record(given, method), keys: [], dropNullKeys: false };
+        case "groupBy": return { grouping: true, source, bucket: null, keys: pairs(given, method), dropNullKeys: false };
+        case "dropNull": return { grouping: true, source, bucket: null, keys: [], dropNullKeys: true };
+        case "agg": return { kind: "aggregate", source, keys: [], bucket: null, measures: pairs(given, method), dropNullKeys: false };
+        case "distinct": return { kind: "distinct", source };
+        case "sortBy": return { kind: "sort", source, keys: positional(given, method).map(json) };
+        case "limit": {
+          const offset = given.find((arg) => arg.name === "offset");
+          return { kind: "limit", source, n: json(positional(given.filter((arg) => arg !== offset), method)[0] ?? refuse("limit takes a number")), offset: offset ? json(offset.value) : 0 };
+        }
+        case "latestBy": return { kind: "latestBy", source, ...record(given, method) };
+        case "withRoles": return { kind: "annotate", source, roles: one() };
+        case "expect": return { kind: "expect", source, laws: one() };
+        case "union": return { kind: "union", inputs: [source, ...positional(given, method).map(plan)] };
+        case "join": case "asofJoin": {
+          const [right, ...more] = given;
+          if (!right || right.name !== undefined || more.some((arg) => arg.name === undefined)) refuse(`${method} takes a plan, then named options`);
+          const { suffix, ...rest } = record(more, method);
+          const defaults = method === "join" ? { how: "inner", where: [], nullsEqual: false, expect: "m:m", validate: false } : {};
+          return { kind: method, left: source, right: plan(right!.value), ...defaults, ...rest, rightSuffix: suffix ?? "_right" } as Obj;
+        }
+        default: return refuse(`no verb ${method}`);
+      }
+    }
+    const node = json(on);
+    if (isObj(node) && node["kind"] === undefined && "dir" in node) {
+      if (method === "nullsFirst" || method === "nullsLast") return { ...node, nulls: method === "nullsFirst" ? "first" : "last" };
+      return refuse(`${method} on a sort key`);
+    }
+    if (OP[method]) {
+      const [kind, op] = OP[method]!;
+      return kind === "bin" ? { kind, op, lhs: node, rhs: one() } : (positional(given, method).length ? refuse(`${method} takes nothing`) : { kind, op, arg: node });
+    }
+    if (Object.hasOwn(KERNELS, method)) {
+      const positionals = given.filter((arg) => arg.name === undefined);
+      return { kind: "agg", kernel: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method), where: null, distinct: false };
+    }
+    switch (method) {
+      case "where": return isObj(node) && node["kind"] === "agg" ? { ...node, where: one() } : refuse("where on a reduction");
+      case "distinct": return isObj(node) && node["kind"] === "agg" ? { ...node, distinct: true } : refuse("distinct on a reduction");
+      case "asc": case "desc": return { expr: node, dir: method, nulls: "last" };
+      case "cast": return { kind: "cast", arg: node, to: one() };
+      case "as": return { kind: "as", arg: node, type: one() };
+      case "isIn": return { kind: "in", arg: node, values: positional(given, method).map(json) };
+      case "at": return { kind: "at", base: node, key: one() };
+      case "decimalDiv": {
+        const extra = record(given.filter((arg) => arg.name !== undefined), method);
+        return { kind: "decimalDiv", num: node, den: one(), ...extra };
+      }
+      case "window": return { kind: "window", body: node, scope: one() };
+      case "shift": {
+        const extra = record(given.filter((arg) => arg.name !== undefined), method);
+        return { kind: "shift", arg: node, n: one(), ...extra };
+      }
+      default: {
+        if (!/^(str|dt|arr|bytes)\.|^(keys|plus|minus)$/.test(method)) return refuse(`no method ${method}`);
+        const positionals = given.filter((arg) => arg.name === undefined);
+        return { kind: "builtin", name: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method) };
+      }
+    }
+  }
+
+  // The header: what version of the IR the text spells, and the plan's grid where it has one.
+  if (word() !== "chdf") refuse("the source begins with chdf and the IR version");
+  space();
+  const version = /^[0-9]+\.[0-9]+\.[0-9]+/.exec(source.slice(i))?.[0] ?? refuse("the IR version expected");
+  i += version.length;
+  let quantize: Obj | undefined;
+  if (at("grid")) {
+    i += 4;
+    space();
+    quantize = durationAt() ?? refuse("a duration expected after grid");
+  }
+  const root = plan(value());
+  space();
+  if (i < source.length) refuse("text after the plan");
+  return loadPlan({ irVersion: version, root, ...(quantize ? { quantize } : {}) }, options);
+}

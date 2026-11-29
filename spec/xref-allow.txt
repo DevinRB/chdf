@@ -85,3 +85,5 @@ _chdf_y
 create_table_query
 sumIf
 uniqStateIf
+# Canonical source's own spelling of a sort key's NULLs first (spec §5.4, decision 0060).
+nullsFirst

@@ -1,2 +1,7 @@
 -- throughput: How many issues close each week?
 -- rung 1, written. Waits for: Compiling resample()
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('closed':Enum8('open' = 1, 'closed' = 2)))
+--     .resample(every: 1w, fill: { policy: 'none' }, label: 'left', on: closed_at, tz: 'UTC').agg(closed: count())

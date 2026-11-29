@@ -13,6 +13,7 @@ import { fnName, ident } from "./classify.ts";
 import { ChdfError, notYet } from "./errors.ts";
 import { ago as agoImpl, count as countImpl, law as lawImpl, literal, param as paramImpl, rawSql, serverCall, when as whenImpl } from "./expr.ts";
 import { formula } from "./formula.ts";
+import { parseSource as parseSourceImpl, toSource as toSourceImpl } from "./source.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
 import { loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
@@ -45,8 +46,8 @@ export const expr = formula as unknown as typeof C.expr;
 /** `sql\`...\``: a raw fragment (§5.5). Opaque, and refused in safe mode (L11). */
 export const sql = ((strings: TemplateStringsArray, ...values: unknown[]) => rawSql(strings, values)) as unknown as typeof C.sql;
 export const connect = later<typeof C.connect>("connect");
-export const toSource = later<typeof C.toSource>("toSource");
-export const parseSource = later<typeof C.parseSource>("parseSource");
+export const toSource = takes("toSource", 1, toSourceImpl) as unknown as typeof C.toSource;
+export const parseSource = takes("parseSource", "2 mode allowFunctions maxNodes maxDepth", parseSourceImpl) as unknown as typeof C.parseSource;
 /**
  * `fn.<name>` and `aggFn.<name>` (§5.5): any name that is a function name by its grammar is a property, and its call is a node.
  * Neither is thenable (L1), and both are quiet for symbols, so that a console can print them.

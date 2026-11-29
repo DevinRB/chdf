@@ -1,5 +1,12 @@
 -- kinds: What kinds of work are open?
 -- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
+--     .select(value: kind)
+--     .groupBy(value: value).agg(count: count())
+--     .sortBy(count.desc(), value.asc())
 -- plan 6e9eddbb49c2f8f1038f512c56c52131
 SELECT _chdf_0.`kind` AS `value`, count() AS `count` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) GROUP BY _chdf_0.`kind` ORDER BY count() DESC NULLS LAST, _chdf_0.`kind` ASC NULLS LAST
 -- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"

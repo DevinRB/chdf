@@ -1,5 +1,10 @@
 -- laws: How many rows of LAWS.md are checked at their recorded evidence, by the milestone that needs them?
 -- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, laws)
+--     .groupBy(due: due).agg(checked: count().where(checked), rows: count())
+--     .sortBy(due.asc())
 -- plan dc9b60bd7179f7c1ec6d8e64c0b15894
 SELECT _chdf_0.`due` AS `due`, countIf(_chdf_0.`checked`) AS `checked`, count() AS `rows` FROM `chdf`.`laws` AS _chdf_0 GROUP BY _chdf_0.`due` ORDER BY _chdf_0.`due` ASC NULLS LAST
 -- on the fixture:
