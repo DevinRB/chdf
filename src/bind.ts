@@ -375,12 +375,10 @@ class Binder {
         // A float key compared NULL-safe would take NaN for NULL, or for itself (S6, S27).
         const float = node.nullsEqual && node.on.find((key) => frame.cols.find((col) => col.name === key)!.rt.kind === "float" || right.cols.find((col) => col.name === key)!.rt.kind === "float");
         if (float) notYet(`Compiling join({ nullsEqual: true }) on the float key ${JSON.stringify(float)}`, "NaN is neither NULL nor equal to itself, and a NULL-safe comparison of floats takes it for one of the two. Join on the key without nullsEqual, or with the NULLs replaced first.");
-        // A join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1, a validation,
-        // or what the right side proves or its roles say (§8.4). A row of the left side that meets several of the right is there once
-        // for each, but in a semi or an anti join, which the advice says (decision 0050).
-        if (this.#advice && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
-          const then = node.how === "semi" || node.how === "anti" ? `; ${node.how === "semi" ? "a semi" : "an anti"} join gives each row of the left side once whatever they are` : ", so a row of the left side can be there once for each that it meets";
-          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart${then} (S7).`, suggestion: fixFor("A-FANOUT") }));
+        // An inner or left join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
+        // a validation, or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
+        if (this.#advice && (node.how === "inner" || node.how === "left") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
+          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7).`, suggestion: fixFor("A-FANOUT") }));
         }
         return joined;
       }

@@ -115,7 +115,7 @@
       "fix": "Filter on the sorting key first, so FINAL reads less."
     },
     "A-FANOUT": {
-      "when": "A join whose right side has no uniqueness evidence (S7, §8.4)",
+      "when": "An inner or left join whose right side has no uniqueness evidence for its keys (S7, §8.4)",
       "fix": "State the join's cardinality with expect, or give the right side's keys uniqueness evidence."
     },
     "A-INT-WRAP": {

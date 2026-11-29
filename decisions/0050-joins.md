@@ -1,6 +1,6 @@
 # 0050: A join, lowered so that no setting changes what it means
 
-2026-11-28 · accepted with issue #33 (A11) · the points marked *ruling* are the coordinator's and provisional: the owner's to confirm or change (issue #197, questions 1 to 8)
+2026-11-28 · accepted with issue #33 (A11) · the points marked *ruling* were the coordinator's and provisional (issue #197, questions 1 to 8). The owner confirmed them in decision 0051, which narrows point 8 to inner and left joins
 
 **Context.** S6 to S9 state a join's NULLs, its key equality, its row count and its names, and LAWS.md holds each. `join()` built its plan and its schema, and compiling it refused by name. A server decides much of a join by settings: `join_use_nulls` decides what the right side of a row that met nothing holds, `join_default_strictness` whether a repeated key repeats a row, and `join_algorithm` which joins run at all. The probes behind this record ran on 26.8.49.6 and 26.11.4.11, under the default profile, the old analyzer, both values of `join_use_nulls`, `join_default_strictness = 'ANY'`, and the `partial_merge`, `full_sorting_merge` and `grace_hash` algorithms:
 

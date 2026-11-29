@@ -28,7 +28,7 @@ function refusal(run: () => unknown): ChdfError | undefined {
   return undefined;
 }
 
-test("S7 [fixture]: a join whose right side's keys have no uniqueness evidence raises A-FANOUT, and one whose keys have it raises none; ANY is never written", () => {
+test("S7 [fixture]: an inner or left join whose right side's keys have no uniqueness evidence raises A-FANOUT, one whose keys have it and a semi or an anti join raise none; ANY is never written", () => {
   const { trades, quotes } = tables();
   // Nothing says sym tells the quotes apart: a trade can be there once for each quote of its symbol.
   assert.deepEqual(fanout(trades.join(quotes, { on: "sym", suffix: "_q" })), ["Nothing says the keys sym tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7)."]);
@@ -37,9 +37,9 @@ test("S7 [fixture]: a join whose right side's keys have no uniqueness evidence r
   // A stated 1:m says the left side's keys are unique, and nothing of the right side's; so does m:m, which is the default.
   assert.equal(fanout(trades.join(quotes, { on: "sym", expect: "1:m", suffix: "_q" })).length, 1);
   assert.equal(fanout(trades.join(quotes, { on: "sym", expect: "m:m", suffix: "_q" })).length, 1);
-  // A semi or an anti join repeats nothing, and the advice says so (decision 0050).
-  assert.deepEqual(fanout(trades.join(quotes, { on: "sym", how: "semi" })), ["Nothing says the keys sym tell the rows of the right side apart; a semi join gives each row of the left side once whatever they are (S7)."]);
-  assert.deepEqual(fanout(trades.join(quotes, { on: "sym", how: "anti" })), ["Nothing says the keys sym tell the rows of the right side apart; an anti join gives each row of the left side once whatever they are (S7)."]);
+  // A semi or an anti join repeats no row, and is not advised (decision 0051).
+  assert.deepEqual(fanout(trades.join(quotes, { on: "sym", how: "semi" })), []);
+  assert.deepEqual(fanout(trades.join(quotes, { on: "sym", how: "anti" })), []);
   // Evidence, each kind (§8.4): stated, proved by a grouping on the keys or a distinct beneath, a law of the right side, and its roles.
   assert.deepEqual(fanout(trades.join(quotes, { on: "sym", expect: "m:1", suffix: "_q" })), []);
   assert.deepEqual(fanout(trades.join(quotes, { on: "sym", expect: "1:1", suffix: "_q" })), []);
