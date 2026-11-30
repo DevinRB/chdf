@@ -16,7 +16,7 @@ import type {
 import { getArrowCodec } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
-import { civilDate, instantISO } from "./wire.ts";
+import { civilDate, instantISO } from "./dtype.ts";
 
 const MAX_SAFE = 9_007_199_254_740_991n;
 const MIN_SAFE = -9_007_199_254_740_991n;

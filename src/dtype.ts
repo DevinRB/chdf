@@ -1,0 +1,229 @@
+// ClickHouse type-text parser and IP/UUID text formatters shared by core (RowBinary) and chdf/arrow.
+// Kept in a leaf module with zero compiler imports so `chdf/arrow` stays lean.
+
+import type { ChDtype, DateTimePrecision } from "../spec/contracts.ts";
+
+/** Split `a, b(c, d), e` at top-level commas, respecting single quotes and parentheses. */
+function splitTopLevel(args: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quoted = false;
+  let from = 0;
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i]!;
+    if (c === "\\") i++;
+    else if (c === "'") quoted = !quoted;
+    else if (quoted) continue;
+    else if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(args.slice(from, i).trim());
+      from = i + 1;
+    }
+  }
+  const tail = args.slice(from).trim();
+  if (tail || parts.length) parts.push(tail);
+  return parts;
+}
+
+const unquoteSqlString = (raw: string): string => {
+  const inner = raw.slice(1, -1);
+  return inner.replace(/\\(.)|''/g, (_, esc: string | undefined) => {
+    if (esc === undefined) return "'";
+    switch (esc) {
+      case "n": return "\n";
+      case "t": return "\t";
+      case "r": return "\r";
+      case "0": return "\0";
+      case "b": return "\b";
+      case "f": return "\f";
+      default: return esc;
+    }
+  });
+};
+
+/** Parse ClickHouse type text into `ChDtype`. */
+export function parseDtype(text: string): ChDtype {
+  const trimmed = text.trim();
+  const m = /^(\w+)(?:\((.*)\))?$/s.exec(trimmed);
+  if (!m) return { kind: "opaque", text: trimmed };
+  const head = m[1]!;
+  const args = m[2] ?? "";
+  switch (head) {
+    case "Bool": return { kind: "bool" };
+    case "Int8": return { kind: "int", bits: 8, signed: true };
+    case "Int16": return { kind: "int", bits: 16, signed: true };
+    case "Int32": return { kind: "int", bits: 32, signed: true };
+    case "Int64": return { kind: "int", bits: 64, signed: true };
+    case "Int128": return { kind: "int", bits: 128, signed: true };
+    case "Int256": return { kind: "int", bits: 256, signed: true };
+    case "UInt8": return { kind: "int", bits: 8, signed: false };
+    case "UInt16": return { kind: "int", bits: 16, signed: false };
+    case "UInt32": return { kind: "int", bits: 32, signed: false };
+    case "UInt64": return { kind: "int", bits: 64, signed: false };
+    case "UInt128": return { kind: "int", bits: 128, signed: false };
+    case "UInt256": return { kind: "int", bits: 256, signed: false };
+    case "Float32": return { kind: "float", bits: 32 };
+    case "Float64": return { kind: "float", bits: 64 };
+    case "String": return { kind: "string" };
+    case "FixedString": return { kind: "string", fixed: Number(args) };
+    case "Date": return { kind: "date", wide: false };
+    case "Date32": return { kind: "date", wide: true };
+    case "DateTime": {
+      const tz = args.trim();
+      return tz ? { kind: "datetime", timezone: unquoteSqlString(tz) } : { kind: "datetime" };
+    }
+    case "DateTime64": {
+      const parts = splitTopLevel(args);
+      const precision = Number(parts[0]) as DateTimePrecision;
+      return parts[1] ? { kind: "datetime64", precision, timezone: unquoteSqlString(parts[1]) } : { kind: "datetime64", precision };
+    }
+    case "Decimal": {
+      const [p, s] = splitTopLevel(args);
+      return { kind: "decimal", precision: Number(p), scale: Number(s) };
+    }
+    case "Decimal32": return { kind: "decimal", precision: 9, scale: Number(args) };
+    case "Decimal64": return { kind: "decimal", precision: 18, scale: Number(args) };
+    case "Decimal128": return { kind: "decimal", precision: 38, scale: Number(args) };
+    case "Decimal256": return { kind: "decimal", precision: 76, scale: Number(args) };
+    case "Enum8":
+    case "Enum16": {
+      const bits = head === "Enum8" ? 8 : 16;
+      const members = splitTopLevel(args).map((part) => {
+        const em = /^('(?:\\.|''|[^'\\])*')\s*=\s*(-?\d+)$/s.exec(part);
+        return [em ? unquoteSqlString(em[1]!) : part, em ? Number(em[2]) : 0] as const;
+      });
+      return { kind: "enum", bits, members };
+    }
+    case "UUID": return { kind: "uuid" };
+    case "IPv4": return { kind: "ipv4" };
+    case "IPv6": return { kind: "ipv6" };
+    case "Nullable": return { kind: "nullable", inner: parseDtype(args) };
+    case "LowCardinality": return { kind: "lowCardinality", inner: parseDtype(args) };
+    case "Array": return { kind: "array", item: parseDtype(args) };
+    case "Map": {
+      const [k, v] = splitTopLevel(args);
+      return { kind: "map", key: parseDtype(k!), value: parseDtype(v!) };
+    }
+    case "Tuple": {
+      const elements = splitTopLevel(args).map((part) => {
+        const named = /^(`(?:``|[^`])*`|[A-Za-z_]\w*)\s+(.+)$/s.exec(part);
+        if (named && !/^(Int|UInt|Float|Decimal|String|FixedString|Date|DateTime|Enum|Nullable|LowCardinality|Array|Map|Tuple|Bool|UUID|IPv4|IPv6)\b/.test(named[1]!)) {
+          const rawName = named[1]!;
+          const cleanName = rawName.startsWith("`") ? rawName.slice(1, -1).replace(/``/g, "`") : rawName;
+          return { name: cleanName, dtype: parseDtype(named[2]!) };
+        }
+        return { dtype: parseDtype(part) };
+      });
+      return { kind: "tuple", elements };
+    }
+    default:
+      return { kind: "opaque", text: trimmed };
+  }
+}
+
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+/**
+ * ClickHouse RowBinary UUID layout (verified on 26.11.6.4):
+ * First 8 bytes are reversed (bytes 7..0), then second 8 bytes are reversed (bytes 15..8).
+ */
+export function formatUuidBytes(buf: Uint8Array, offset: number): string {
+  const b = (i: number): string => HEX[buf[offset + i]!]!;
+  return `${b(7)}${b(6)}${b(5)}${b(4)}-${b(3)}${b(2)}-${b(1)}${b(0)}-${b(15)}${b(14)}-${b(13)}${b(12)}${b(11)}${b(10)}${b(9)}${b(8)}`;
+}
+
+/** Format a ClickHouse IPv4 UInt32 (little-endian on wire) as dotted quad. */
+export function formatIpv4(v: number): string {
+  return `${(v >>> 24) & 255}.${(v >>> 16) & 255}.${(v >>> 8) & 255}.${v & 255}`;
+}
+
+/** Format 16 big-endian bytes as canonical RFC 5952 IPv6 string matching ClickHouse `toString(IPv6)`. */
+export function formatIpv6Bytes(buf: Uint8Array, offset: number): string {
+  const groups = new Array<number>(8);
+  for (let i = 0; i < 8; i++) {
+    groups[i] = (buf[offset + i * 2]! << 8) | buf[offset + i * 2 + 1]!;
+  }
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) bestStart = -1;
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+    return `::ffff:${(groups[6]! >> 8) & 255}.${groups[6]! & 255}.${(groups[7]! >> 8) & 255}.${groups[7]! & 255}`;
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    if (i === bestStart) {
+      parts.push("::");
+      i += bestLen - 1;
+      continue;
+    }
+    const needColon = parts.length > 0 && parts[parts.length - 1] !== "::";
+    parts.push((needColon ? ":" : "") + groups[i]!.toString(16));
+  }
+  return parts.join("");
+}
+
+const pad = (n: bigint, width: number): string => {
+  const neg = n < 0n;
+  const s = (neg ? -n : n).toString().padStart(width, "0");
+  return neg ? `-${s}` : s;
+};
+
+/**
+ * Days since 1970-01-01 to civil `YYYY-MM-DD`, in pure integers (Howard Hinnant's
+ * days-to-civil arithmetic), so no clock and no `Date` is asked (L10) and nothing rounds (L5).
+ */
+export function civilDate(days: bigint): { readonly year: bigint; readonly month: bigint; readonly day: bigint; readonly text: string } {
+  const z = days + 719_468n;
+  const era = (z >= 0n ? z : z - 146_096n) / 146_097n;
+  const doe = z - era * 146_097n;
+  const yoe = (doe - doe / 1460n + doe / 36_524n - doe / 146_096n) / 365n;
+  const doy = doe - (365n * yoe + yoe / 4n - yoe / 100n);
+  const mp = (5n * doy + 2n) / 153n;
+  const day = doy - (153n * mp + 2n) / 5n + 1n;
+  const month = mp < 10n ? mp + 3n : mp - 9n;
+  const year = yoe + era * 400n + (month <= 2n ? 1n : 0n);
+  return { year, month, day, text: `${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}` };
+}
+
+/** Inverse of `civilDate`: civil date back to days since 1970-01-01, for calendar round-trip validation (§9.2). */
+export function daysFromCivil(year: bigint, month: bigint, day: bigint): bigint {
+  const y = month <= 2n ? year - 1n : year;
+  const era = (y >= 0n ? y : y - 399n) / 400n;
+  const yoe = y - era * 400n;
+  const doy = (153n * (month > 2n ? month - 3n : month + 9n) + 2n) / 5n + day - 1n;
+  const doe = yoe * 365n + yoe / 4n - yoe / 100n + doy;
+  return era * 146_097n + doe - 719_468n;
+}
+
+/** Format an instant as `YYYY-MM-DD hh:mm:ss(.frac)?` in UTC with calendar round-trip check (§9.2). */
+export function instantWire(ticks: bigint, precision: number): string {
+  const unit = 10n ** BigInt(precision);
+  let seconds = ticks / unit;
+  let fraction = ticks % unit;
+  if (fraction < 0n) { fraction += unit; seconds -= 1n; }
+  let days = seconds / 86_400n;
+  let rest = seconds % 86_400n;
+  if (rest < 0n) { rest += 86_400n; days -= 1n; }
+  const d = civilDate(days);
+  if (daysFromCivil(d.year, d.month, d.day) !== days) throw new RangeError(`Bound instant ${ticks} failed calendar round-trip.`);
+  const text = `${d.text} ${pad(rest / 3600n, 2)}:${pad((rest / 60n) % 60n, 2)}:${pad(rest % 60n, 2)}`;
+  return precision ? `${text}.${pad(fraction, precision)}` : text;
+}
+
+/** Format an instant as strict ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`), pure integers (L5, L10). */
+export function instantISO(ticks: bigint, precision: number): string {
+  return `${instantWire(ticks, precision).replace(" ", "T")}Z`;
+}

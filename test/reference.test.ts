@@ -131,6 +131,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Table.meta": "a result table metadata record, not a part of a plan",
   "Table.col": "a result table column lookup, not a part of a plan: test/wire.test.ts holds it to L5",
   "Table.rows": "a result table row iterator, not a part of a plan: test/wire.test.ts holds it to L5",
+  "Table.toArrow": "encodes a result table to ArrowStream IPC bytes (§9.3): test/arrow.test.ts holds it to L4",
   "Table.detach": "transfers result buffers and invalidates the table (§9.7): test/wire.test.ts holds it",
   "Column.info": "a result column descriptor, not a part of a plan",
   "Column.length": "a result column length, not a part of a plan",

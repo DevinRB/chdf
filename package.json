@@ -11,7 +11,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./guide": "./src/guide.ts",
-    "./source": "./src/source.ts"
+    "./source": "./src/source.ts",
+    "./arrow": "./src/arrow.ts"
   },
   "scripts": {
     "gates": "node tools/gates.ts",
@@ -27,6 +28,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.10",
+    "@uwdata/flechette": "^2.8.1",
     "chdb": "^3.6.0",
     "esbuild": "^0.28.2",
     "ts-floor": "npm:typescript@5.0.4",

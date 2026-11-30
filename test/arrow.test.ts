@@ -1,0 +1,606 @@
+// Optional `chdf/arrow` entry point tests (spec §3.2, §9.3, §9.4 rule 6; L4, L5; decisions 0011, 0029, 0078).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Session } from "chdb";
+import type {
+  CatalogSnapshot,
+  Codec,
+  ResultColumn,
+  ResultMeta,
+  Table,
+  Transport,
+} from "../spec/contracts.ts";
+import {
+  checkArrowFraming,
+  decodeArrowStream,
+  walkArrowStream,
+} from "../src/arrow.ts";
+import { versionOf } from "../src/catalog.ts";
+import { getArrowCodec } from "../src/codec.ts";
+import { buildConnection } from "../src/connect.ts";
+import {
+  ChdfError,
+  connect,
+  t,
+  tableRef,
+  wireParams,
+} from "../src/index.ts";
+import { buildCapabilities } from "../src/probe.ts";
+import { decodeRowBinary } from "../src/rowbinary.ts";
+import { bundleEntry } from "../tools/budgets.ts";
+import { asked, built, fixtures } from "../fixtures/index.ts";
+import { ddl } from "../fixtures/shape.ts";
+import { toEngine } from "./fixtures.ts";
+import { cellSql, joinSample, sample, tableData, underNull } from "./differential.ts";
+import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf } from "./generate.ts";
+import { parseType } from "./reference.ts";
+
+const META: ResultMeta = {
+  queryId: "test-arrow",
+  planHash: "test-plan",
+  complete: true,
+  order: "arbitrary",
+  approximate: [],
+  cache: "none",
+  advice: [],
+  ledger: { laws: [], entries: [] },
+};
+
+/** Exact L4 cell equality: floats compared with Object.is (NaN === NaN, -0 !== 0). */
+function cellsEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((x, i) => cellsEqual(x, b[i]));
+  }
+  if (a instanceof Map && b instanceof Map) {
+    if (a.size !== b.size) return false;
+    for (const [k, v] of a) {
+      if (!b.has(k) || !cellsEqual(v, b.get(k))) return false;
+    }
+    return true;
+  }
+  if ("unscaled" in a && "unscaled" in b) {
+    const da = a as { unscaled: bigint; scale: number };
+    const db = b as { unscaled: bigint; scale: number };
+    return da.unscaled === db.unscaled && da.scale === db.scale;
+  }
+  if ("ticks" in a && "ticks" in b) {
+    const ia = a as { ticks: bigint; precision: number; tz?: string };
+    const ib = b as { ticks: bigint; precision: number; tz?: string };
+    return ia.ticks === ib.ticks && ia.precision === ib.precision && ia.tz === ib.tz;
+  }
+  if ("days" in a && "days" in b) {
+    return (a as { days: number }).days === (b as { days: number }).days;
+  }
+  return false;
+}
+
+function cellKey(v: unknown): string {
+  if (v === null) return "N";
+  if (typeof v === "number") return Number.isNaN(v) ? "F:NaN" : Object.is(v, -0) ? "F:-0" : `F:${v}`;
+  if (typeof v === "bigint") return `B:${v}`;
+  if (typeof v === "boolean") return v ? "T" : "F";
+  if (typeof v === "string") return `S:${JSON.stringify(v)}`;
+  if (Array.isArray(v)) return `[${v.map(cellKey).join(",")}]`;
+  if (v instanceof Map) return `{${[...v.entries()].map(([k, val]) => `${cellKey(k)}=>${cellKey(val)}`).sort().join(",")}}`;
+  if (typeof v === "object") {
+    if ("unscaled" in v) {
+      const d = v as { unscaled: bigint; scale: number };
+      return `D:${d.unscaled}/${d.scale}`;
+    }
+    if ("ticks" in v) {
+      const inst = v as { ticks: bigint; precision: number; tz?: string };
+      return `I:${inst.ticks}/${inst.precision}/${inst.tz ?? ""}`;
+    }
+    if ("days" in v) return `DT:${(v as { days: number }).days}`;
+  }
+  return String(v);
+}
+
+/** Assert L4 equality of two Tables (columns name/order/typeText, numRows, every cell via get). */
+function assertTablesEqual(label: string, expected: Table, actual: Table, ordered = true): void {
+  assert.equal(actual.numRows, expected.numRows, `${label}: numRows`);
+  assert.equal(actual.columns.length, expected.columns.length, `${label}: column count`);
+  for (let c = 0; c < expected.columns.length; c++) {
+    assert.equal(actual.columns[c]!.name, expected.columns[c]!.name, `${label}: col ${c} name`);
+    assert.equal(actual.columns[c]!.typeText, expected.columns[c]!.typeText, `${label}: col ${expected.columns[c]!.name} typeText`);
+  }
+  if (ordered) {
+    for (let c = 0; c < expected.columns.length; c++) {
+      const name = expected.columns[c]!.name;
+      const colA = expected.col(name);
+      const colB = actual.col(name);
+      for (let r = 0; r < expected.numRows; r++) {
+        const va = colA.get(r);
+        const vb = colB.get(r);
+        if (!cellsEqual(va, vb)) {
+          assert.fail(`${label}: col ${name} row ${r}: expected ${cellKey(va)}, got ${cellKey(vb)}`);
+        }
+      }
+    }
+    return;
+  }
+  // Unordered multiset comparison.
+  const rowsOf = (tbl: Table): string[] => {
+    const out: string[] = [];
+    for (let r = 0; r < tbl.numRows; r++) {
+      out.push(tbl.columns.map((c) => cellKey(tbl.col(c.name).get(r))).join("\x1f"));
+    }
+    return out.sort();
+  };
+  assert.deepEqual(rowsOf(actual), rowsOf(expected), `${label}: multiset rows differ`);
+}
+
+// ---- Binary query runner (embedded chdb, or HTTP when CHDF_ENGINE_URL is set)
+
+const LIVE_URL = process.env["CHDF_ENGINE_URL"];
+const tick = (name: string): string => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+
+class BinaryRunner {
+  readonly #session?: Session;
+  readonly #url?: string;
+
+  constructor(url?: string) {
+    if (url) this.#url = url;
+    else this.#session = new Session();
+  }
+
+  async exec(sql: string): Promise<void> {
+    if (this.#url) {
+      const res = await fetch(this.#url, { method: "POST", body: sql });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+      return;
+    }
+    this.#session!.query(sql, "Null");
+  }
+
+  async queryBytes(
+    sql: string,
+    format: "RowBinaryWithNamesAndTypes" | "ArrowStream",
+    params: Record<string, unknown> = {},
+    settings: Record<string, string> = {},
+  ): Promise<Uint8Array> {
+    if (this.#url) {
+      const u = new URL(this.#url);
+      for (const [k, v] of Object.entries(settings)) u.searchParams.set(k, v);
+      for (const [k, v] of Object.entries(params)) {
+        const txt = Array.isArray(v)
+          ? `[${v.map((x) => (x === null ? "NULL" : `'${String(x).replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!)}'`)).join(",")}]`
+          : v === null
+            ? "\\N"
+            : String(v).replace(/[\\\t\n\r\0\b\f]/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f" })[c]!);
+        u.searchParams.set(`param_${k}`, txt);
+      }
+      const res = await fetch(u.toString(), { method: "POST", body: `${sql} FORMAT ${format}` });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+      return new Uint8Array(await res.arrayBuffer());
+    }
+    const entries = Object.entries(settings);
+    const tail = entries.length
+      ? ` SETTINGS ${entries.map(([k, v]) => `${k} = ${/^-?\d+$/.test(v) ? v : `'${v}'`}`).join(", ")}`
+      : "";
+    const full = `${sql}${tail}`;
+    const res = Object.keys(params).length
+      ? await this.#session!.queryBindAsync(full, params, { format })
+      : await this.#session!.queryAsync(full, { format });
+    return res.bytes();
+  }
+}
+
+const ALL_43_TYPES: readonly (readonly [string, string])[] = [
+  ["u8", "toUInt8(number % 256)"],
+  ["i8", "toInt8((number % 255) - 128)"],
+  ["u16", "toUInt16(number * 13)"],
+  ["i16", "toInt16(number * 13 - 1000)"],
+  ["u32", "toUInt32(cityHash64(number, 1))"],
+  ["i32", "toInt32(cityHash64(number, 2))"],
+  ["u64", "if(number = 0, toUInt64(18446744073709551615), cityHash64(number, 3))"],
+  ["i64", "if(number = 0, toInt64(-9223372036854775808), reinterpretAsInt64(cityHash64(number, 4)))"],
+  ["i128", "toInt128(reinterpretAsInt64(cityHash64(number, 5))) * toInt128(cityHash64(number, 6))"],
+  ["u128", "toUInt128(cityHash64(number, 7)) * toUInt128(cityHash64(number, 8))"],
+  ["i256", "toInt256(reinterpretAsInt64(cityHash64(number, 9))) * toInt256(cityHash64(number, 10)) * toInt256(cityHash64(number, 11))"],
+  ["u256", "toUInt256(cityHash64(number, 12)) * toUInt256(cityHash64(number, 13)) * toUInt256(cityHash64(number, 14))"],
+  ["f32", "multiIf(number = 0, toFloat32(nan), number = 1, toFloat32(inf), number = 2, toFloat32(-inf), toFloat32(number) / 3)"],
+  ["f64", "multiIf(number = 0, toFloat64(nan), number = 1, toFloat64(inf), number = 2, toFloat64(-inf), number = 3, toFloat64(-0.), toFloat64(number) / 3)"],
+  ["d9", "reinterpret(toInt32(cityHash64(number, 15) % 1999999999) - 999999999, 'Decimal(9, 2)')"],
+  ["d18", "reinterpret(toInt64(cityHash64(number, 16) % 1999999999999999999) - 999999999999999999, 'Decimal(18, 6)')"],
+  ["d38", "reinterpret(toInt128(reinterpretAsInt64(cityHash64(number, 17))) * toInt128(cityHash64(number, 18) % 1000000000000000000), 'Decimal(38, 10)')"],
+  ["d76", "reinterpret(toInt256(reinterpretAsInt64(cityHash64(number, 19))) * toInt256(cityHash64(number, 20)) * toInt256(cityHash64(number, 21)), 'Decimal(76, 20)')"],
+  ["s", "multiIf(number = 0, '', number = 1, 'tab\\there\\nline', number = 2, 'nul\\0in', number = 3, '😀 δ', concat('s-', toString(number)))"],
+  ["fs", "toFixedString(substring(toString(cityHash64(number, 22)), 1, number % 6), 5)"],
+  ["uuid", "reinterpretAsUUID(concat(reinterpretAsString(cityHash64(number, 23)), reinterpretAsString(cityHash64(number, 24))))"],
+  ["ip4", "toIPv4(toUInt32(cityHash64(number, 25)))"],
+  ["ip6", "toIPv6(concat('2001:db8::', lower(hex(toUInt16(cityHash64(number, 26))))))"],
+  ["date", "toDate(number % 60000)"],
+  ["date32", "toDate32(toInt32(number * 100) - 25000)"],
+  ["dt", "toDateTime(toUInt32(cityHash64(number, 27) % 4000000000), 'UTC')"],
+  ["dt64ms", "fromUnixTimestamp64Milli(toInt64(cityHash64(number, 28) % 4000000000000) - 1000000000000, 'UTC')"],
+  ["dt64ns", "fromUnixTimestamp64Nano(toInt64(cityHash64(number, 29) % 4000000000000000000), 'Europe/Berlin')"],
+  ["dt64p2", "toDateTime64('2024-06-15 12:34:56.12', 2, 'UTC')"],
+  ["e8", "CAST([-2, 0, 100][number % 3 + 1], 'Enum8(''a'' = -2, ''it\\\\''s, b'' = 0, ''c)'' = 100)')"],
+  ["e16", "CAST([-1000, 1000][number % 2 + 1], 'Enum16(''x'' = -1000, ''y'' = 1000)')"],
+  ["b", "CAST(number % 2, 'Bool')"],
+  ["n_i32", "if(number % 3 = 0, NULL, toInt32(number))"],
+  ["n_s", "if(number % 3 = 0, NULL, toString(number))"],
+  ["n_d38", "if(number % 3 = 0, NULL, reinterpret(toInt128(cityHash64(number, 30)), 'Decimal(38, 10)'))"],
+  ["lc", "toLowCardinality(concat('lc-', toString(number % 9)))"],
+  ["lc_n", "toLowCardinality(if(number % 4 = 0, NULL, concat('lc-', toString(number % 9))))"],
+  ["a_i32", "arrayMap(i -> toInt32(cityHash64(number, i)), range(number % 5))"],
+  ["a_n_i64", "arrayMap(i -> if(i % 2 = 1, NULL, reinterpretAsInt64(cityHash64(number, i))), range(number % 5))"],
+  ["a_a_i16", "arrayMap(i -> arrayMap(j -> toInt16(cityHash64(number, i, j)), range(i)), range(number % 4))"],
+  ["t_named", "CAST((toInt32(number), toString(number), if(number % 2 = 0, NULL, toUInt8(number))), 'Tuple(a Int32, b String, c Nullable(UInt8))')"],
+  ["t_anon", "(toInt32(number), toString(number))"],
+  ["m", "CAST(arrayMap(i -> (toString(i), cityHash64(number, i)), range(number % 4)), 'Map(String, UInt64)')"],
+];
+
+const runner = new BinaryRunner(LIVE_URL);
+
+// ---- L4 [property]: Codec transparency --------------------------------------
+
+test("L4 [property]: codec transparency (§9.3): row_binary, arrow_uncompressed, arrow_lz4_worker, and Table.toArrow() produce equal Tables on generated plans, every computable fixture, and the 43-type matrix", async () => {
+  // 1. 43-type matrix: multi-batch (55 rows, block size 13), LZ4 frame, dict=0, and 0 rows.
+  for (const rowCount of [55, 0]) {
+    const sql = `SELECT ${ALL_43_TYPES.map(([n, e]) => `${e} AS ${n}`).join(", ")} FROM numbers(${rowCount})`;
+    const rbBytes = await runner.queryBytes(sql, "RowBinaryWithNamesAndTypes");
+    const rbTable = decodeRowBinary(rbBytes, META);
+    assert.equal(rbTable.numRows, rowCount);
+
+    for (const [label, settings] of [
+      ["arrow_uncompressed", { output_format_arrow_compression_method: "none", output_format_arrow_low_cardinality_as_dictionary: "1", max_block_size: "13" }],
+      ["arrow_lz4_worker", { output_format_arrow_compression_method: "lz4_frame", output_format_arrow_low_cardinality_as_dictionary: "1", max_block_size: "13" }],
+      ["arrow_no_dict", { output_format_arrow_compression_method: "none", output_format_arrow_low_cardinality_as_dictionary: "0" }],
+    ] as const) {
+      const arBytes = await runner.queryBytes(sql, "ArrowStream", {}, settings);
+      assert.equal(checkArrowFraming(arBytes), null, `${label} (${rowCount} rows) framing`);
+      const arTable = decodeArrowStream(arBytes, META, rbTable.columns);
+      assertTablesEqual(`43-types/${rowCount}/${label}`, rbTable, arTable, true);
+
+      // Table.toArrow() round-trip without passing expected columns.
+      const rtFromArrow = decodeArrowStream(arTable.toArrow(), META);
+      assertTablesEqual(`43-types/${rowCount}/${label}/toArrow`, rbTable, rtFromArrow, true);
+    }
+    const rtFromRb = decodeArrowStream(rbTable.toArrow(), META);
+    assertTablesEqual(`43-types/${rowCount}/rb->toArrow`, rbTable, rtFromRb, true);
+  }
+
+  // 2. Every computable fixture in fixtures/.
+  let fixtureCases = 0;
+  for (const fixture of fixtures) {
+    const dbName = fixture.inputs.database;
+    if (LIVE_URL) await runner.exec(`DROP DATABASE IF EXISTS ${tick(dbName)} SYNC`);
+    await runner.exec(`CREATE DATABASE IF NOT EXISTS ${tick(dbName)}`);
+    for (const stmt of ddl(fixture.inputs)) await runner.exec(stmt);
+    for (const [tblName, declared] of Object.entries(fixture.inputs.tables)) {
+      if (!declared.rows.length) continue;
+      const jsonLines = declared.rows
+        .map((row) =>
+          JSON.stringify(
+            Object.fromEntries(
+              Object.entries(declared.columns).map(([col, spec]) => [col, toEngine(row[col] ?? null, spec.text)]),
+            ),
+          ),
+        )
+        .join("\n");
+      await runner.exec(`INSERT INTO ${tick(dbName)}.${tick(tblName)} FORMAT JSONEachRow\n${jsonLines}`);
+    }
+
+    for (const one of fixture.cases.filter(asked)) {
+      if (one.params.as !== undefined) continue;
+      const made = built(one.params);
+      if ("refused" in made) continue;
+      const compiled = made.frame.sql();
+      const params = wireParams(compiled as never);
+      const rbBytes = await runner.queryBytes(compiled.sql, "RowBinaryWithNamesAndTypes", params);
+      const rbTable = decodeRowBinary(rbBytes, META);
+      const arBytes = await runner.queryBytes(compiled.sql, "ArrowStream", params, {
+        output_format_arrow_compression_method: "none",
+        output_format_arrow_low_cardinality_as_dictionary: "1",
+      });
+      const arLz4Bytes = await runner.queryBytes(compiled.sql, "ArrowStream", params, {
+        output_format_arrow_compression_method: "lz4_frame",
+        output_format_arrow_low_cardinality_as_dictionary: "1",
+      });
+      const arTable = decodeArrowStream(arBytes, META, rbTable.columns);
+      const arLz4Table = decodeArrowStream(arLz4Bytes, META, rbTable.columns);
+      const ordered = compiled.sql.includes("ORDER BY");
+      assertTablesEqual(`fixture/${fixture.name}/${one.name}/arrow`, rbTable, arTable, ordered);
+      assertTablesEqual(`fixture/${fixture.name}/${one.name}/lz4`, rbTable, arLz4Table, ordered);
+      assertTablesEqual(`fixture/${fixture.name}/${one.name}/toArrow`, rbTable, decodeArrowStream(arTable.toArrow(), META), ordered);
+      fixtureCases++;
+    }
+  }
+  assert.ok(fixtureCases >= 25, `checked ${fixtureCases} fixture cases across codecs`);
+
+  // 3. Generated plans (single-table + joins) across 40 seeds.
+  if (LIVE_URL) await runner.exec(`DROP DATABASE IF EXISTS ${tick(DATABASE)} SYNC`);
+  await runner.exec(`CREATE DATABASE IF NOT EXISTS ${tick(DATABASE)}`);
+  const loadGenTable = async (c: { readonly table: string; readonly columns: readonly (readonly [string, string])[]; readonly rows: readonly (readonly unknown[])[] }) => {
+    const fullName = `${tick(DATABASE)}.${tick(c.table)}`;
+    await runner.exec(`DROP TABLE IF EXISTS ${fullName}`);
+    await runner.exec(`CREATE TABLE ${fullName} (${c.columns.map(([n, ty]) => `${tick(n)} ${ty}`).join(", ")}) ENGINE = Memory`);
+    if (!c.rows.length) return;
+    const types = c.columns.map(([, ty]) => parseType(ty));
+    const data = tableData(c as never);
+    const selects = data.rows.map((row) =>
+      `SELECT ${row.map((cell, i) => {
+        const fullTy = c.columns[i]![1];
+        const under = underNull(types[i]!);
+        const expr = cell === null && under !== null
+          ? `if(toUInt8(1) = 1, CAST(NULL AS ${fullTy}), ${cellSql(under, types[i]!)})`
+          : cell === null
+            ? `CAST(NULL AS ${fullTy})`
+            : types[i]!.nullable
+              ? `toNullable(${cellSql(cell, types[i]!)})`
+              : cellSql(cell, types[i]!);
+        return `${expr} AS _c${i}`;
+      }).join(", ")}`,
+    );
+    await runner.exec(`INSERT INTO ${fullName} ${selects.join(" UNION ALL ")}`);
+  };
+
+  let generatedChecked = 0;
+  for (let seed = 1; seed <= 40; seed++) {
+    for (const c of [sample(seed), joinSample(seed)]) {
+      if (!c) continue;
+      await loadGenTable(c);
+      if ("right" in c && c.right) await loadGenTable(c.right as never);
+      const frame = frameOf(c);
+      const bound = bindingsOf(c);
+      const boundFrame = bound.size ? frame.bind(Object.fromEntries(bound) as never) : frame;
+      let compiled;
+      try {
+        compiled = boundFrame.sql({ now: REFERENCE_NOW });
+      } catch {
+        continue;
+      }
+      if (compiled.unbound.some((p) => p.required)) continue;
+      const params = wireParams(compiled as never);
+      let rbBytes: Uint8Array;
+      let arBytes: Uint8Array;
+      try {
+        rbBytes = await runner.queryBytes(compiled.wireSql, "RowBinaryWithNamesAndTypes", params);
+        arBytes = await runner.queryBytes(compiled.wireSql, "ArrowStream", params, {
+          output_format_arrow_compression_method: "none",
+          output_format_arrow_low_cardinality_as_dictionary: "1",
+        });
+      } catch {
+        // Expected runtime overflow/div-by-zero in generated stress plan; both codecs reject the query.
+        continue;
+      }
+      const rbTable = decodeRowBinary(rbBytes, META);
+      const arTable = decodeArrowStream(arBytes, META, rbTable.columns);
+      const isOrdered = compiled.sql.includes("ORDER BY");
+      assertTablesEqual(`gen/seed=${seed}/arrow`, rbTable, arTable, isOrdered);
+      assertTablesEqual(`gen/seed=${seed}/toArrow`, rbTable, decodeArrowStream(arTable.toArrow(), META), isOrdered);
+      generatedChecked++;
+    }
+  }
+  assert.ok(generatedChecked >= 50, `checked ${generatedChecked} generated plans across codecs`);
+});
+
+// ---- §9.4 rule 6: ArrowStream framing walk & truncation detection -----------
+
+test("arrow §9.4 rule 6: framing walk detects missing EOS, partial messages, trailing junk, bare EOS, and spoofed 0xFFFFFFFF00000000", async () => {
+  const full = await runner.queryBytes(
+    "SELECT number AS n, toUInt64(4294967295) AS spoof, toString(number) AS s FROM numbers(40)",
+    "ArrowStream",
+    {},
+    { output_format_arrow_compression_method: "none", max_block_size: "12" },
+  );
+
+  const walk = walkArrowStream(full);
+  assert.equal(walk.end, "eos");
+  assert.ok(walk.messages.length >= 4, `expected schema + >=3 batches, got ${walk.messages.length}`);
+  assert.equal(walk.messages[0]!.kind, "schema");
+  assert.equal(checkArrowFraming(full), null);
+
+  // Cut right before EOS marker (exact message boundary) -> "boundary", E-STREAM-TRUNCATED.
+  const withoutEos = full.subarray(0, full.length - 8);
+  assert.equal(walkArrowStream(withoutEos).end, "boundary");
+  assert.throws(() => decodeArrowStream(withoutEos, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+
+  // Cut right after every message boundary -> "boundary", E-STREAM-TRUNCATED.
+  for (const msg of walk.messages) {
+    const cut = full.subarray(0, msg.next);
+    assert.equal(walkArrowStream(cut).end, "boundary");
+    assert.throws(() => decodeArrowStream(cut, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+  }
+
+  // Cut inside message headers, metadata, bodies, and EOS marker -> "partial", E-STREAM-TRUNCATED.
+  for (const cutAt of [1, 4, 7, 12, walk.messages[0]!.next + 4, walk.messages[1]!.next - 10, full.length - 4, full.length - 1]) {
+    const cut = full.subarray(0, cutAt);
+    const w = walkArrowStream(cut);
+    assert.equal(w.end, "partial", `cut at ${cutAt}`);
+    assert.throws(() => decodeArrowStream(cut, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+  }
+
+  // Trailing junk after EOS -> "invalid", E-STREAM-TRUNCATED.
+  const trailing = new Uint8Array(full.length + 1);
+  trailing.set(full);
+  trailing[full.length] = 0x20;
+  assert.equal(walkArrowStream(trailing).end, "invalid");
+  assert.throws(() => decodeArrowStream(trailing, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+
+  // Empty payload and bare 8-byte EOS marker with no schema -> E-STREAM-TRUNCATED.
+  assert.throws(() => decodeArrowStream(new Uint8Array(0), META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+  const bareEos = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+  assert.match(checkArrowFraming(bareEos) ?? "", /schema/);
+  assert.throws(() => decodeArrowStream(bareEos, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+
+  // Decision 0011 spoof: locate 0xFFFFFFFF 0x00000000 inside the UInt64(4294967295) column body and cut right after it.
+  let spoofEnd = -1;
+  for (let i = walk.messages[0]!.next; i < full.length - 16; i++) {
+    if (
+      full[i] === 0xff && full[i + 1] === 0xff && full[i + 2] === 0xff && full[i + 3] === 0xff &&
+      full[i + 4] === 0 && full[i + 5] === 0 && full[i + 6] === 0 && full[i + 7] === 0
+    ) {
+      spoofEnd = i + 8;
+      break;
+    }
+  }
+  assert.ok(spoofEnd > 0, "found 4294967295n bytes inside batch body");
+  const spoofedCut = full.subarray(0, spoofEnd);
+  assert.equal(walkArrowStream(spoofedCut).end, "partial");
+  assert.throws(() => decodeArrowStream(spoofedCut, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+});
+
+// ---- §3.2 Bundle isolation --------------------------------------------------
+
+test("arrow §3.2: core bundle contains zero bytes of chdf/arrow or Flechette, and chdf/arrow pulls zero compiler/rowbinary code", async () => {
+  const coreBundle = await bundleEntry("core");
+  const coreInputs = Object.keys(coreBundle.metafile.inputs);
+  assert.equal(coreInputs.some((p) => p.includes("src/arrow.ts") || p.includes("flechette") || p.includes("wk-geojson")), false, `core pulled arrow: ${coreInputs.join(", ")}`);
+
+  const arrowBundle = await bundleEntry("arrow");
+  const arrowInputs = Object.keys(arrowBundle.metafile.inputs);
+  assert.equal(arrowInputs.some((p) => /src\/(sql|expr|load|rowbinary|evidence|plan|wire)\.ts$/.test(p)), false, `arrow pulled compiler/rowbinary: ${arrowInputs.join(", ")}`);
+  assert.ok(arrowInputs.some((p) => p.includes("flechette")), "arrow bundles Flechette");
+});
+
+// ---- Codec selection, schemaDrift, detach, L5, and Frame.toArrow ------------
+
+test("arrow §9.1, §9.3, §6.2, L5: probe codec selection (uncompressed / lz4 / zstd fallback), schemaDrift, detach, Frame.toArrow, and exact numerics", async () => {
+  assert.ok(getArrowCodec(), "chdf/arrow registered its ArrowCodec on import");
+
+  // 1. Probe codec selection under different output_format_arrow_compression_method states.
+  const probeBytesFor = async (compVal: string, readonlyFlag: number) =>
+    runner.queryBytes(
+      `SELECT '26.8.0' AS server_version, 'UTC' AS server_timezone, [('output_format_arrow_compression_method', '${compVal}', toUInt8(${readonlyFlag})), ('output_format_arrow_low_cardinality_as_dictionary', '0', toUInt8(${readonlyFlag}))] AS settings_list`,
+      "RowBinaryWithNamesAndTypes",
+    );
+
+  const capsUncomp = buildCapabilities(await probeBytesFor("lz4_frame", 0), { headersReadable: true, exceptionTag: true, summaryReadable: true });
+  assert.equal(capsUncomp.codec, "arrow_uncompressed");
+
+  const capsLz4 = buildCapabilities(await probeBytesFor("lz4_frame", 1), { headersReadable: true, exceptionTag: true, summaryReadable: true });
+  assert.equal(capsLz4.codec, "arrow_lz4_worker");
+
+  const capsZstd = buildCapabilities(await probeBytesFor("zstd", 1), { headersReadable: true, exceptionTag: true, summaryReadable: true });
+  assert.equal(capsZstd.codec, "row_binary");
+
+  // 2. Schema drift detection on ArrowStream (Int32 -> Int64, Int32 -> Nullable(Int32)), while LowCardinality(String) vs String is NOT drift.
+  const driftBytes = await runner.queryBytes(
+    "SELECT toInt64(9007199254740993) AS id, toLowCardinality('ok') AS tag, CAST(42, 'Nullable(Int32)') AS score",
+    "ArrowStream",
+    {},
+    { output_format_arrow_compression_method: "none", output_format_arrow_low_cardinality_as_dictionary: "1" },
+  );
+  const expected: readonly ResultColumn[] = [
+    { name: "id", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } },
+    { name: "tag", typeText: "String", dtype: { kind: "string" } },
+    { name: "score", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } },
+  ];
+  const drifted = decodeArrowStream(driftBytes, META, expected);
+  assert.deepEqual(drifted.meta.schemaDrift, [
+    { column: "id", expected: "Int32", actual: "Int64" },
+    { column: "score", expected: "Int32", actual: "Nullable(Int32)" },
+  ]);
+  // L5: exact Int64 above 2^53 preserved as bigint; toFloat64Array throws E-CODEC-LOSSY without opt-in.
+  assert.equal(drifted.col("id").get(0), 9007199254740993n);
+  assert.throws(() => drifted.col("id").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.equal(drifted.col("id").toFloat64Array({ allowPrecisionLoss: true })[0], 9007199254740992);
+
+  // 3. detach() transfers underlying buffers and invalidates table.
+  const bufs = drifted.detach();
+  assert.ok(bufs.length >= 1);
+  assert.throws(() => drifted.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+
+  // 4. End-to-end Connection.attach + collect() + Frame.toArrow() over an ArrowStream transport.
+  const tables: CatalogSnapshot["tables"] = [{
+    database: "arrow_demo",
+    table: "items",
+    engine: "Memory",
+    sortingKey: [],
+    primaryKey: [],
+    rows: "3",
+    bytes: "100",
+    columns: [
+      { name: "id", position: 1, typeText: "Int64", dtype: { kind: "int", bits: 64, signed: true }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+      { name: "state", position: 2, typeText: "Enum8('open' = 1, 'closed' = 2)", dtype: { kind: "enum", bits: 8, members: [["open", 1], ["closed", 2]] }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: { list: { standing: "closed", sources: ["type"], values: [{ value: "open" }, { value: "closed" }] } } },
+      { name: "price", position: 3, typeText: "Decimal(18, 4)", dtype: { kind: "decimal", precision: 18, scale: 4 }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+    ],
+    constraints: [],
+    roles: { inferred: {}, annotated: {} },
+  }];
+  const snapshot: CatalogSnapshot = {
+    snapshotVersion: "0.5",
+    serverVersion: "26.8.0",
+    pulledAt: "2026-11-30T00:00:00Z",
+    catalogVersion: versionOf(tables),
+    tables,
+    dictionaries: [],
+  };
+  await runner.exec("CREATE DATABASE IF NOT EXISTS arrow_demo");
+  await runner.exec("DROP TABLE IF EXISTS arrow_demo.items");
+  await runner.exec("CREATE TABLE arrow_demo.items (id Int64, state Enum8('open' = 1, 'closed' = 2), price Decimal(18, 4)) ENGINE = Memory");
+  await runner.exec("INSERT INTO arrow_demo.items VALUES (9007199254740995, 'open', 12.3456), (-42, 'closed', -0.0001)");
+
+  const seenCodecs: Codec[] = [];
+  const transport: Transport = {
+    kind: "mock",
+    probe: async () => ({ capabilities: capsUncomp, catalog: snapshot }),
+    execute: async (req) => {
+      const q = req.query as { wireSql: string; codec: Codec; params: readonly { name: string; type: string; value: unknown }[]; unbound: readonly { name: string; type: string; required: boolean }[] };
+      seenCodecs.push(q.codec);
+      const isArrow = q.codec !== "row_binary" && q.codec !== "json_compact";
+      const bytes = await runner.queryBytes(
+        q.wireSql,
+        isArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes",
+        wireParams(q as never),
+        isArrow ? { output_format_arrow_compression_method: "none", output_format_arrow_low_cardinality_as_dictionary: "1" } : {},
+      );
+      return {
+        codec: q.codec,
+        batches: (async function* () { yield bytes; })(),
+      };
+    },
+  };
+  const conn = buildConnection(snapshot, capsUncomp, transport);
+  const frame = conn.attach(
+    tableRef("arrow_demo", "items", {
+      id: t.Int64,
+      state: t.Enum("open", "closed"),
+      price: t.Decimal(18, 4),
+    }).sortBy("id"),
+  );
+  const tbl = await frame.collect();
+  assert.equal(seenCodecs[0], "arrow_uncompressed");
+  assert.equal(tbl.numRows, 2);
+  assert.equal(tbl.col("id").get(0), -42n);
+  assert.equal(tbl.col("id").get(1), 9007199254740995n);
+  assert.equal(tbl.col("state").get(0), "closed");
+  assert.equal(tbl.col("state").get(1), "open");
+  assert.equal(tbl.col("price").get(1).toString(), "12.3456");
+
+  const arrowBytes = await frame.toArrow();
+  assert.equal(checkArrowFraming(arrowBytes), null);
+  const decodedDirect = decodeArrowStream(arrowBytes, META, tbl.columns);
+  assertTablesEqual("Frame.toArrow", tbl, decodedDirect, true);
+  await conn.disconnect();
+});
+
+// ---- Live ClickHouse HTTP server test (when CHDF_ENGINE_URL is set) ---------
+
+test("arrow live HTTP: connect() uses arrow_uncompressed over direct transport including multi-block >100k row unbuffered results", { skip: !LIVE_URL }, async () => {
+  const conn = await connect({ url: LIVE_URL! });
+  assert.equal(conn.capabilities.codec, "arrow_uncompressed");
+
+  const big = await conn.query(
+    (await import("../src/index.ts")).sql`SELECT number AS n, concat('v', toString(number % 7)) AS s FROM numbers(100000)`,
+  ).collect();
+  assert.equal(big.numRows, 100000);
+  assert.equal(big.col("n").get(0), 0n);
+  assert.equal(big.col("n").get(99999), 99999n);
+  assert.equal(big.col("s").get(99999), `v${99999 % 7}`);
+
+  const rawArrow = await conn.inline([{ a: 1, b: "hello" }, { a: 2, b: "world" }], { a: t.Int32, b: t.String }).toArrow();
+  assert.equal(checkArrowFraming(rawArrow), null);
+  const decoded = decodeArrowStream(rawArrow, META);
+  assert.equal(decoded.numRows, 2);
+  assert.equal(decoded.col("a").get(1), 2);
+  assert.equal(decoded.col("b").get(1), "world");
+
+  await conn.disconnect();
+});
