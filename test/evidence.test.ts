@@ -72,8 +72,10 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
     assert.equal(compiled(trades.select((r: any) => ({ v: make(r, "sym") }))), "E-CAPABILITY", what);
     assert.equal(compiled(trades.select((r: any) => ({ v: make(r, []) }))), "E-ORDER", what);
   }
-  // A reduction in a window is evaluated in the window's partition; a window over time has no order of rows to need.
-  assert.equal(compiled(trades.select((r: any) => ({ v: r.px.first().over({ by: "sym" }) }))), "E-CAPABILITY");
+  // A reduction in a window is evaluated in the window's partition, which compiles under over (#253), and its order is written by
+  // the projection that takes it, as an aggregation writes it (§8.5); a window over time has no order of rows to need.
+  assert.equal(compiled(trades.select((r: any) => ({ v: r.px.first().over({ by: "sym" }) }))), "SQL");
+  assert.deepEqual(trades.select((r: any) => ({ v: r.px.first().over({ by: "sym" }) })).toIR().root.exprs[0][1].body.options.orderBy.map((key: any) => key.expr.name), ["ts", "seq"]);
   assert.equal(compiled(trades.select((r: any) => ({ v: r.px.first().over() }))), "E-ORDER");
   assert.equal(refusal(() => trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", on: "ts", by: [] }) })).sql())?.code, "E-CAPABILITY");
 });

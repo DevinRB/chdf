@@ -2368,6 +2368,41 @@ test("S1, S2, S5 [fixture]: first, last and ewm over an order whose keys go in b
   }
 });
 
+test("S5, S18, S21 [fixture]: over a partition, a reduction is its kernel over the rows of the row's partition, a NULL key one partition and a float key by what it means; a composite's sample is joint unless said; a filter before restricts the window's input and one after its output; whatever the settings (#253)", () => {
+  db.exec("CREATE TABLE market.windowed (n UInt8, g Nullable(String), f Nullable(Float64), x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
+  db.exec("INSERT INTO market.windowed VALUES (1, 'a', 0, 1, 10), (2, 'a', -0., 2, NULL), (3, NULL, nan, 3, 30), (4, NULL, nan, NULL, 40), (5, 'b', 0, 5, 50)");
+  const w = tableRef("market", "windowed", { n: t.UInt8, g: t.Nullable(t.String), f: t.Nullable(t.Float64), x: t.Nullable(t.Float64), y: t.Nullable(t.Float64) });
+  // By hand. By g: 'a' is rows 1 and 2, NULL rows 3 and 4, 'b' row 5. By f: 0 and -0 are one value, rows 1, 2 and 5, and the two
+  // NaNs one, rows 3 and 4. The ratio of sums over g: of 'a' over the rows where both x and y are, row 1, 1/10, and leaf by leaf
+  // (1 + 2)/10; of NULL 3/30, and 3/(30 + 40); of 'b' 5/50.
+  const measures = w
+    .assign((r) => ({
+      s_g: r.x.sum().over({ by: "g" }),
+      s_f: r.x.sum().over({ by: "f" }),
+      c: count().over(),
+      m: r.x.max().over({ by: ["g", "f"] }),
+      joint: r.x.sum().div(r.y.sum()).over({ by: "g" }),
+      leaf: r.x.sum().div(r.y.sum()).over({ by: "g", support: "perLeaf" }),
+    }))
+    .select("n", "s_g", "s_f", "c", "m", "joint", "leaf")
+    .sortBy("n");
+  // A filter before the window restricts what it reads, and one after it what it gives: row 2 out, before and after.
+  const before = w.filter((r) => r.n.ne(2)).assign((r) => ({ s: r.x.sum().over({ by: "g" }) })).select("n", "s").sortBy("n");
+  const after = w.assign((r) => ({ s: r.x.sum().over({ by: "g" }) })).filter((r) => r.n.ne(2)).select("n", "s").sortBy("n");
+  for (const settings of REDUCTION_SETTINGS) {
+    const which = JSON.stringify(settings);
+    near(db.run(measures, settings), [
+      { n: 1, s_g: 3, s_f: 8, c: 5, m: 2, joint: 0.1, leaf: 0.3 },
+      { n: 2, s_g: 3, s_f: 8, c: 5, m: 2, joint: 0.1, leaf: 0.3 },
+      { n: 3, s_g: 3, s_f: 3, c: 5, m: 3, joint: 0.1, leaf: 3 / 70 },
+      { n: 4, s_g: 3, s_f: 3, c: 5, m: 3, joint: 0.1, leaf: 3 / 70 },
+      { n: 5, s_g: 5, s_f: 8, c: 5, m: 5, joint: 0.1, leaf: 0.1 },
+    ], which);
+    assert.deepEqual(db.run(before, settings).map((row) => row["s"]), ["1", "3", "3", "5"], which);
+    assert.deepEqual(db.run(after, settings).map((row) => row["s"]), ["3", "3", "3", "5"], which);
+  }
+});
+
 test("S1, S5 [fixture]: an order by a float key that grouping proved unique is total on the engine: the zeros are one group and the NaNs another, which the order's tuple places as S2 does, NULL apart, whatever the settings (decision 0058)", () => {
   const floats = floatsTable();
   // Of x: NaN in three bit patterns (k 1 to 3, max 3), 0 and -0 (4, 5: max 5), 1 (6, 7: max 7). Of n: NaN (1, 3: 3), NULL (2, 7: 7), 0 and -0 (4, 5: 5), 1 (6).

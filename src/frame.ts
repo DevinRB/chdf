@@ -244,7 +244,7 @@ export class Fr {
       // The form with a function takes it alone (contracts: `select(build)`); the form with names takes many.
       atMost("select with a function", 1, args.length);
       const made = this.#record(args[0], "select");
-      const exprs: Named[] = made.map(([name, ex]) => [name, closed(row(ex, `The column ${name}`).node, `The column ${name}`)]);
+      const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(row(ex, `The column ${name}`).node, `The column ${name}`))]);
       return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
     }
     if (args.length === 0) fail("E-TYPE", "select needs at least one name.");
@@ -274,7 +274,7 @@ export class Fr {
   #assign(made: readonly (readonly [string, Ex])[]): Fr {
     if (made.length === 0) return this;
     unique(made.map(([name]) => name), "assign");
-    const exprs: Named[] = made.map(([name, ex]) => [name, closed(row(ex, `The column ${name}`).node, `The column ${name}`)]);
+    const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(row(ex, `The column ${name}`).node, `The column ${name}`))]);
     const replaced = new Map(made.map(([name, ex]) => [name, ex.rt]));
     const cols = [
       ...this.cols.map((c) => (replaced.has(c.name) ? { name: c.name, rt: replaced.get(c.name)! } : c)),
@@ -360,6 +360,17 @@ export class Fr {
     });
     const names = this.#names(options.by, "resample", 0);
     return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(names, build, false, bucket, { name: on.name, rt: nullable(on.rt, false) })) });
+  }
+
+  /**
+   * A first, last or ewm given no order takes the frame's event time and tie-break, written into the plan by the verb that takes
+   * it (spec §8.5): an aggregation, and a projection, where it stands under a window. With no event time it has none, which is
+   * E-ORDER where the plan compiles (S1).
+   */
+  #ordered(node: Node): Node {
+    const { eventTime, tieBreakSeq } = this.#facts.roles;
+    if (eventTime === undefined) return node;
+    return withOrder(node, Object.freeze([eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" }))));
   }
 
   #aggregate(keys: readonly string[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {

@@ -1495,7 +1495,10 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling at()": probe.select((r) => ({ v: r.m.at("k") })),
     "Compiling shift()": ordered.select((r) => ({ v: r.n.diff() })),
     "Compiling cum()": ordered.select((r) => ({ v: r.n.sum().cum() })),
-    "Compiling over()": probe.select((r) => ({ v: r.n.sum().over() })),
+    // A window is over the rows of a projection's stage (#253): elsewhere it waits to be staged.
+    "Compiling a window in a filter": probe.filter((r) => r.n.gt(r.n.sum().over() as never)),
+    "Compiling a window in an aggregation": probe.agg((r) => ({ v: (r.n.sum().over() as any).max() })),
+    "Compiling a window in a reduction over a window": probe.select((r) => ({ v: (r.n.sum().over() as any).sum().over() })),
     "Compiling isNaN()": probe.filter((r) => r.x.isNaN()),
     "Compiling nanToNull()": probe.nanToNull(),
     // The whole quotient of a decimal waits for the owner (decisions/0045 point 7): of an integer and of a float it is lowered.

@@ -336,6 +336,8 @@ class Machine {
 
   /** The instant relative times are measured from, in nanoseconds since the epoch: none, and a relative time is not evaluated. */
   readonly #now: bigint | undefined;
+  /** The rows a projection is over, which a window reads its partition from (S17). */
+  #relation: readonly Row[] | null = null;
 
   constructor(tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown>, watch?: Watch, exact = false, now?: bigint) {
     this.#tables = tables;
@@ -360,6 +362,7 @@ class Machine {
       case "in": return this.#mentionsOmitted(node.arg) || node.values.some((value) => this.#mentionsOmitted(value));
       case "agg": return node.args.some((arg) => this.#mentionsOmitted(arg)) || (node.where !== null && this.#mentionsOmitted(node.where));
       case "builtin": return node.args.some((arg) => this.#mentionsOmitted(arg));
+      case "window": return this.#mentionsOmitted(node.body) || node.scope.by.some((key) => this.#mentionsOmitted(key));
       default: return false;
     }
   }
@@ -374,6 +377,7 @@ class Machine {
       case "in": return this.#loose(node.arg, cols);
       case "builtin": return node.args.some((arg) => this.#loose(arg, cols));
       case "agg": return /^(var|std|cov|corr)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));
+      case "window": return this.#loose(node.body, cols);
       default: return false;
     }
   }
@@ -523,6 +527,7 @@ class Machine {
       }
       case "in": return this.#in(node, cols);
       case "agg": return this.#reduction(node, cols);
+      case "window": return this.#window(node, cols);
       // A type stated is not converted: the values are the argument's, of the stated type, which a generated case states truly (§5.5).
       case "as": {
         const arg = this.prepare(node.arg, cols);
@@ -765,6 +770,43 @@ class Machine {
   }
 
   // ---- reductions (S3, S4, S11) -----------------------------------------------------
+
+  /**
+   * A window (S17): the body's reductions over the rows of the row's partition in the relation the projection is over, a NULL key one
+   * partition and a float key by what it means (S5). Over a composite whose sample is joint, the rows where every argument of every
+   * leaf has a value (S21). Only `over` yet.
+   */
+  #window(node: Extract<Node, { kind: "window" }>, cols: readonly Col[]): Prepared {
+    const { scope } = node;
+    if (scope.kind !== "over") return refuse(`the reference interpreter does not know ${scope.kind}() yet`);
+    const by = scope.by.map((key) => this.prepare(key, cols));
+    const body = this.prepare(node.body, cols);
+    const leaves: Extract<Node, { kind: "agg" }>[] = [];
+    const todo: unknown[] = [node.body];
+    while (todo.length) {
+      const value = todo.pop();
+      if (value === null || typeof value !== "object") continue;
+      if ((value as Node).kind === "agg") leaves.push(value as Extract<Node, { kind: "agg" }>);
+      else todo.push(...Object.values(value));
+    }
+    const joint = scope.support === "joint" && leaves.length > 1 ? leaves.flatMap((leaf) => leaf.args.map((arg) => this.prepare(arg, cols))) : [];
+    const relation = this.#relation;
+    if (!relation) return refuse("a window outside a projection");
+    const id = (row: Row): string => by.map((key) => this.#identity(key.at(row, null))).join("\u0000");
+    const values = new Map<string, Value>();
+    return {
+      ty: body.ty,
+      at: (row) => {
+        const key = id(row!);
+        if (!values.has(key)) {
+          const partition = relation.filter((other) => id(other) === key);
+          const sample = joint.length ? partition.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : partition;
+          values.set(key, body.at(row, sample));
+        }
+        return values.get(key)!;
+      },
+    };
+  }
 
   #reduction(node: Extract<Node, { kind: "agg" }>, cols: readonly Col[]): Prepared {
     const kept = node.where ? this.#criteria(node.where) : null;
@@ -1134,8 +1176,15 @@ class Machine {
       }
       case "project": {
         const source = this.run(node.source);
-        // Every expression reads the input: one assign cannot see what it is itself assigning.
-        const made = node.exprs.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
+        // Every expression reads the input: one assign cannot see what it is itself assigning. A window reads every row of it.
+        const was = this.#relation;
+        this.#relation = source.rows;
+        let made: { name: string; ty: Ty; reduced?: boolean; loose: boolean; at: Prepared["at"] }[];
+        try {
+          made = node.exprs.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
+        } finally {
+          this.#relation = was;
+        }
         const out: { name: string; ty: Ty; reduced?: boolean; loose?: boolean; at: Prepared["at"] }[] = [];
         if (node.mode === "select") out.push(...made);
         else {

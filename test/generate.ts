@@ -48,7 +48,7 @@ export type X =
 
 /** An argument: an expression, a plain value or list of values, `param(name)` with no type, or an options object (`{ ddof: 0 }`). */
 /** An option's value: a value, or a record of them, as a halflife in rows is, or a list of records, as an order is. */
-export type OptionValue = V | Readonly<Record<string, V>> | readonly Readonly<Record<string, V>>[];
+export type OptionValue = V | readonly string[] | Readonly<Record<string, V>> | readonly Readonly<Record<string, V>>[];
 export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, OptionValue>> } | { readonly t: string };
 
 export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
@@ -480,6 +480,8 @@ export interface Options {
   readonly formulas?: boolean;
   /** Draw relative times, `ago()` and `last`, from a stream of their own (#229). Default: yes. */
   readonly relatives?: boolean;
+  /** Draw windows, reductions `over` a partition, from a stream of their own (#253). Default: yes. */
+  readonly windows?: boolean;
   /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
   readonly types?: readonly string[];
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
@@ -543,6 +545,10 @@ class Drawing {
   readonly turns: () => number;
   /** And one for relative times, `ago()` beside a time and the verb `last` (#229). None, unless given. */
   readonly relatives: () => number;
+  /** And one for windows, a reduction `over` a partition in an assignment (#253). None, unless given. */
+  readonly windows: () => number;
+  /** What draws the windows, over their stream alone. */
+  #windowing: Drawing | undefined;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -551,7 +557,7 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1, formulas: () => number = () => 1, turns: () => number = () => 1, relatives: () => number = () => 1) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1, formulas: () => number = () => 1, turns: () => number = () => 1, relatives: () => number = () => 1, windows: () => number = () => 1) {
     this.next = next;
     this.side = side;
     this.reductions = reductions;
@@ -561,6 +567,7 @@ class Drawing {
     this.formulas = formulas;
     this.turns = turns;
     this.relatives = relatives;
+    this.windows = windows;
     this.frame = frame;
     this.options = options;
   }
@@ -875,12 +882,30 @@ class Drawing {
   step(): Step[] {
     const cols = this.frame.cols;
     const names = cols.map((c) => c.name);
+    // Now and then, from the stream of windows, an assignment of reductions over a partition, before what this step draws: a key or
+    // two, or none, and a composite's sample joint or leaf by leaf (S17, S21). Drawn by a drawing of its own, over that stream
+    // alone, so that a seed draws from every other stream what it drew before, and under new names, so that the columns the rest of
+    // the step reads are there as they were.
+    const windowed: Step[] = [];
+    if (this.windows() < 0.12) {
+      const sub = (this.#windowing ??= new Drawing(this.windows, this.windows, this.frame, { ...this.options, prefix: `${this.options.prefix ?? "p"}w` }, this.windows, this.windows));
+      sub.frame = this.frame;
+      sub.bound = {};
+      sub.late = [];
+      const draw = <T>(from: readonly T[]): T => from[Math.floor(this.windows() * from.length)]!;
+      const over = (): X => {
+        const by = [...new Set(Array.from({ length: Math.floor(this.windows() * 3) }, () => draw(names)))];
+        return call("over", sub.measure(1), { o: { ...(by.length ? { by } : {}), ...(this.windows() < 0.2 ? { support: "perLeaf" } : {}) } });
+      };
+      windowed.push({ verb: "assign", exprs: sub.named(over, false) });
+      if (Object.keys(sub.bound).length) windowed.push({ verb: "bind", values: sub.bound, ...(sub.late.length ? { late: sub.late } : {}) });
+    }
     // Now and then, from the stream of relative times, the last stretch of time on a time column, or on a date, where a date
     // stands for the instant it begins at in UTC (§11.3, decision 0069).
     const times = cols.filter((c) => c.rt.kind === "time" || c.rt.kind === "date");
     if (times.length && this.relatives() < 0.12) {
       const draw = <T>(from: readonly T[]): T => from[Math.floor(this.relatives() * from.length)]!;
-      return [{ verb: "last", back: draw(BACKS), on: draw(times).name }];
+      return [...windowed, { verb: "last", back: draw(BACKS), on: draw(times).name }];
     }
     const roll = this.next();
     this.bound = {};
@@ -924,7 +949,7 @@ class Drawing {
       const columns = this.chance(0.3) ? names : [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 2) }, () => this.pick(names)))];
       steps = [{ verb: "expect", law: this.chance(0.5) ? "unique" : "notNull", columns, assume: this.chance(0.3) }];
     } else steps = [{ verb: "pipe" }];
-    return Object.keys(this.bound).length ? [...steps, { verb: "bind", values: this.bound, ...(this.late.length ? { late: this.late } : {}) }] : steps;
+    return [...windowed, ...(Object.keys(this.bound).length ? [...steps, { verb: "bind" as const, values: this.bound, ...(this.late.length ? { late: this.late } : {}) }] : steps)];
   }
 }
 
@@ -936,7 +961,7 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
   return drawn(options, () => stepsOf(seed, start, length, options));
 }
 function stepsOf(seed: number, start: Fr, length: number, options: Options): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b), options.formulas === false ? () => 1 : rng(seed ^ 0x27d4eb2f), rng(seed ^ 0x165667b1), options.relatives === false ? () => 1 : rng(seed ^ 0xd3a2646c));
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b), options.formulas === false ? () => 1 : rng(seed ^ 0x27d4eb2f), rng(seed ^ 0x165667b1), options.relatives === false ? () => 1 : rng(seed ^ 0xd3a2646c), options.windows === false ? () => 1 : rng(seed ^ 0xfd7046c5));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];

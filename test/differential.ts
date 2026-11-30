@@ -481,7 +481,8 @@ function quantileOfWide(c: Case): boolean {
   if (calls(c, "quantile").length + calls(c, "median").length === 0) return false;
   let frame = tableOf(c);
   for (const step of c.steps) {
-    if (step.verb === "agg") {
+    // In an aggregation, and in an assignment, where a window holds it (#253).
+    if (step.verb === "agg" || step.verb === "assign") {
       const found: X[] = [];
       const walk = (x: X): void => {
         if (x.x === "is") walk(x.on);
@@ -490,7 +491,7 @@ function quantileOfWide(c: Case): boolean {
         walk(x.on);
         for (const arg of x.args) if ("x" in arg) walk(arg);
       };
-      step.measures.forEach(([, x]) => walk(x));
+      (step.verb === "agg" ? step.measures : step.exprs).forEach(([, x]) => walk(x));
       if (found.some((on) => {
         const rt = typeOf(on, frame);
         return rt.kind === "int" && (rt.bits ?? 0) >= 128;
@@ -612,6 +613,9 @@ function rewriteCalls(sql: string, name: string, rewrite: (args: string) => stri
     const made = /[A-Za-z0-9_]/.test(sql[found - 1] ?? "") ? undefined : rewrite(sql.slice(open, end));
     out += sql.slice(at, found) + (made ?? sql.slice(found, open));
     at = made === undefined ? open : end + 1;
+    // A call a window closes (#253): what takes its place is no aggregate unless it is a call itself, and then the window
+    // closes that.
+    if (made !== undefined && sql.startsWith(" OVER (", at) && !/\)$/.test(made)) at = closing(sql, at + " OVER (".length) + 1;
   }
 }
 
@@ -718,6 +722,15 @@ export const MUTANTS: readonly Mutant[] = [
     return first === undefined ? undefined : `count(${first})`;
   }) },
   { id: "single-value-term-dropped", rule: "S3, S12", bug: "the population variance of one NaN or infinity as the server's own, which 26.8 gives as 0", mutate: (sql) => rewriteCalls(sql, "any", (args) => (/ \* 0$/.test(args) ? "0" : undefined)), harmlessFrom: [26, 11] },
+  { id: "window-partition-dropped", rule: "S17", bug: "a window over every row of its stage, its partition left out", mutate: (sql) => {
+    let out = "";
+    let at = 0;
+    for (let found = sql.indexOf(" OVER (PARTITION BY ", at); found >= 0; found = sql.indexOf(" OVER (PARTITION BY ", at)) {
+      out += `${sql.slice(at, found)} OVER ()`;
+      at = closing(sql, found + " OVER (".length) + 1;
+    }
+    return out + sql.slice(at);
+  } },
   { id: "min-count-strict", rule: "S4", bug: "sum({ minCount: k }) NULL at k values, not below them", mutate: (sql) => sql.replace(/ >= (\{_chdf_p\d+:UInt64\})/g, " > $1") },
   { id: "distinct-key-dropped", rule: "S5", bug: "a reduction under distinct over the bits of a float: -0 and 0, or two NaNs, are two values", rows: { least: 3, why: "both zeros and a value besides: over 0 and -0 alone every kernel under distinct gives one answer by the key and by the bits" }, mutate: (sql) => DISTINCT_ONE.reduce((text, name) => unkeyedIn(text, name), sql) },
   { id: "pair-key-dropped", rule: "S5", bug: "a reduction of two arguments under distinct over the bits of their floats", mutate: (sql) => unkeyedIn(DISTINCT_PAIRS.reduce((text, name) => unkeyedIn(text, name), sql), "uniqExact", true) },

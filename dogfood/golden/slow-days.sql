@@ -1,8 +1,13 @@
 -- slow-days: Which days had CI runs slower than twice the mean?
--- rung 1, written. Waits for: Compiling over()
+-- rung 3, answers
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .assign(mean_s: duration_s.mean().window({ by: [workflow], kind: 'over', support: 'joint' }))
 --     .filter(duration_s.gt(mean_s.mul(2:Float64)))
 --     .select(workflow: workflow, created_at: created_at, duration_s: duration_s)
+-- plan 9abcf9c7484b08b1bbeb3bf4072b4bda
+SELECT _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a4` AS `created_at`, _chdf_1.`_chdf_a5` AS `duration_s` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`event` AS `_chdf_a2`, _chdf_0.`conclusion` AS `_chdf_a3`, _chdf_0.`created_at` AS `_chdf_a4`, _chdf_0.`duration_s` AS `_chdf_a5`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow`) AS `_chdf_a6` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a5` > (_chdf_1.`_chdf_a6` * {_chdf_p0:Float64}))
+-- _chdf_p0 Float64 = "2"
+-- on the fixture:
+--   (no rows)
