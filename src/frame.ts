@@ -12,7 +12,7 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, TableRoles } from "../spec/contracts.ts";
+import type { Advisory, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
@@ -25,7 +25,7 @@ import { NONE, incoherent, named, report, scanned, step, type Facts } from "./ro
 import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
+import { ANY, castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
 
 type Namespace = Readonly<Record<string, Ex>>;
@@ -137,10 +137,20 @@ export function declareRoles(cols: readonly Col[], names: ReadonlySet<string>, t
 }
 /** What a frame knows of its roles, for pass 1 and for a catalog, which make frames of plans. */
 export let factsOf: (frame: Fr) => Facts;
+/** Execution hook supplied by a Connection when a frame is attached (spec §4.1). */
+export interface FrameExecutor {
+  readonly collect: (frame: Fr, options?: ExecOptions) => Promise<ResultTable>;
+  readonly terminal?: (name: string, frame: Fr, args: readonly unknown[]) => unknown;
+}
+
 /** What a frame proves, and what it relied on: its uniqueness evidence, its laws, its ledger, and a refusal to raise where it compiles. */
 export let proofOf: (frame: Fr) => Proof;
 /** The frame `node` makes over `source`, with the columns given: for pass 1, which types the keys and the measures of an aggregation itself. */
 export let after: (source: Fr, node: PlanNode, cols: readonly Col[]) => Fr;
+/** Attach an offline frame to a connection, keeping its bindings, cache, roles and proof (§4.1). */
+export let attachFrame: (frame: Fr, exec: FrameExecutor) => Fr;
+/** Read the attached executor of a frame, if any. */
+export let execOf: (frame: Fr) => FrameExecutor | undefined;
 
 export class Fr {
   readonly node: PlanNode;
@@ -151,15 +161,18 @@ export class Fr {
   readonly #cache: Cache | undefined;
   readonly #facts: Facts;
   readonly #proof: Proof;
+  readonly #exec: FrameExecutor | undefined;
 
   static {
     factsOf = (frame) => frame.#facts;
     proofOf = (frame) => frame.#proof;
     after = (source, node, cols) => source.#make(node, cols);
+    attachFrame = (frame, exec) => new Fr(frame.node, frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, exec);
+    execOf = (frame) => frame.#exec;
   }
 
   /** Without `facts` the frame is a scan, and its roles are the ones a catalog declared for its columns, or none. */
-  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts, proof?: Proof) {
+  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts, proof?: Proof, exec?: FrameExecutor) {
     this.node = node;
     this.cols = cols;
     this.c = c ?? namespace(cols);
@@ -168,6 +181,7 @@ export class Fr {
     this.#cache = cache;
     this.#facts = facts ?? DECLARED.get(cols) ?? NONE;
     this.#proof = proof ?? NO_PROOF;
+    this.#exec = exec;
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
   }
@@ -181,10 +195,12 @@ export class Fr {
   #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = [], facts?: Facts, proofs?: readonly Proof[]): Fr {
     let sources = this.#sources;
     let bindings = this.#bindings;
-    // The cache travels as bindings do. Of two frames that meet, this one's, and else the first of the others that has one.
+    // The cache and executor travel as bindings do. Of two frames that meet, this one's, and else the first of the others that has one.
     let cache = this.#cache;
+    let exec = this.#exec;
     for (const other of others) {
       cache ??= other.#cache;
+      exec ??= other.#exec;
       for (const [name, value] of other.#bindings) {
         if (bindings.has(name) && !Object.is(bindings.get(name), value)) fail("E-PARAM", `The parameter ${JSON.stringify(name)} is bound to one value on each side.`);
       }
@@ -192,16 +208,19 @@ export class Fr {
       bindings = new Map([...other.#bindings, ...bindings]);
     }
     const same = cols === this.cols;
-    if (!cols.length) fail("E-TYPE", "A frame needs at least one column.");
+    if (!cols.length && this.cols.length) fail("E-TYPE", "A frame needs at least one column.");
     // Where the right side's keys tell its rows apart, a join repeats no row of its left side (S7, §8.4).
     const once = node.kind === "join" && (node.validate || meets(node, others[0]!.#proof, others[0]!.#facts) !== undefined);
     facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c, once);
     // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
     const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb);
-    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts, proof);
+    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts, proof, exec);
   }
 
   #has(name: unknown): Col {
+    if (this.cols.length === 0) {
+      return Object.freeze({ name: userName(name, "A column"), rt: ANY });
+    }
     const col = typeof name === "string" ? this.cols.find((c) => c.name === name) : undefined;
     if (!col) {
       const near = typeof name === "string" ? nearest(name, this.cols.map((c) => c.name)) : undefined;
@@ -224,12 +243,13 @@ export class Fr {
 
   /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
   #order(keys: readonly unknown[]): readonly SortKey[] {
-    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.c[this.#has(by).name]!.node : closed(row(by, "A sort key").node, "A sort key")))));
+    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.col(this.#has(by).name).node : closed(row(by, "A sort key").node, "A sort key")))));
   }
 
-  /** For names that are not identifiers. */
+  /** For names that are not identifiers, and for dynamic frames whose schema is not known offline. */
   col(name: string): Ex {
-    return this.c[this.#has(name).name]!;
+    const col = this.#has(name);
+    return this.c[col.name] ?? new Ex(Object.freeze({ kind: "col", name: col.name }), "row", col.rt);
   }
 
   // ---- verbs -----------------------------------------------------------------
@@ -249,7 +269,7 @@ export class Fr {
     }
     if (args.length === 0) fail("E-TYPE", "select needs at least one name.");
     const cols = args.map((name) => this.#has(name));
-    const exprs: Named[] = cols.map((c) => [c.name, this.c[c.name]!.node]);
+    const exprs: Named[] = cols.map((c) => [c.name, this.col(c.name).node]);
     return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, cols);
   }
 
@@ -612,7 +632,7 @@ export class Fr {
   bind(values: Record<string, unknown>): Fr {
     const next = new Map(this.#bindings);
     for (const [name, value] of entries(values, "bind")) next.set(name, value);
-    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts, this.#proof);
+    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts, this.#proof, this.#exec);
   }
 
   /**
@@ -622,7 +642,7 @@ export class Fr {
   cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
     const quantize = options?.quantize;
     const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(quantize === undefined ? {} : { quantize: fixedDuration(quantize) }) });
-    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts, this.#proof);
+    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts, this.#proof, this.#exec);
   }
 
   // ---- inspection, no network ------------------------------------------------
@@ -631,11 +651,16 @@ export class Fr {
     // Pass 1 gives the plan to the verbs again, and refuses what they refuse: an order that is not total, a law that is not proved.
     // `rewrites: false` skips pass 2 and nothing else, so that the two forms can be compared (L3).
     if (options?.rewrites !== undefined && typeof options.rewrites !== "boolean") fail("E-TYPE", "sql({ rewrites }) takes true or false.");
-    // What is not built refuses by name, and is never dropped: a query that ignored them would answer another question.
     // Now is an instant with a zone designator, as a literal beside a time is (S15); the relative times are resolved to it (§11.3).
     const now = options?.now === undefined ? undefined : BigInt(canonical(options.now, INSTANT, "sql({ now })"));
-    if (options?.codec !== undefined && options.codec !== "json_compact") notYet(`sql({ codec: ${JSON.stringify(options.codec)} })`, "Leave codec out: the transport projection of each codec is built with the transports.");
-    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), { rewrites: options?.rewrites !== false, ...(now === undefined ? {} : { now }) });
+    const codec = options?.codec === undefined
+      ? "row_binary"
+      : choice(options.codec, "codec", "row_binary", "arrow_uncompressed", "arrow_lz4_worker", "arrow_zstd_worker", "json_compact") as Codec;
+    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), {
+      rewrites: options?.rewrites !== false,
+      ...(now === undefined ? {} : { now }),
+      codec,
+    });
   }
 
   /** Every law of the plan with its verdict, and everything it relied on without proof (spec §8.3). It refuses what compiling refuses. */
@@ -684,8 +709,8 @@ export class Table extends Fr {
   readonly table: string;
   readonly opened = true;
 
-  constructor(database: string, table: string, cols: readonly Col[]) {
-    super(scan(database, table), cols, new Map([[sourceKey(database, table), cols]]), new Map());
+  constructor(database: string, table: string, cols: readonly Col[], exec?: FrameExecutor) {
+    super(scan(database, table), cols, new Map([[sourceKey(database, table), cols]]), new Map(), undefined, undefined, undefined, undefined, exec);
     this.database = database;
     this.table = table;
     Object.freeze(this);
@@ -696,10 +721,58 @@ export class Table extends Fr {
   }
 }
 
-/** An offline frame (L10). */
+/**
+ * A name-only handle for a table outside the eager scope (§4.1). Before `open()`, `c` is empty
+ * and every verb and terminal throws `E-UNOPENED`. The memoised promise is cleared on rejection.
+ */
+export class UnopenedTable {
+  readonly database: string;
+  readonly table: string;
+  readonly opened = false;
+  readonly c: Namespace = Object.freeze(Object.create(null) as Record<string, Ex>);
+  readonly #load: () => Promise<Fr>;
+  #pending: Promise<Fr> | undefined;
+
+  constructor(database: string, table: string, load: () => Promise<Fr>) {
+    this.database = database;
+    this.table = table;
+    this.#load = load;
+  }
+
+  open(): Promise<Fr> {
+    if (!this.#pending) {
+      this.#pending = this.#load().catch((err) => {
+        this.#pending = undefined;
+        throw err;
+      });
+    }
+    return this.#pending;
+  }
+}
+
+for (const name of [
+  "col", "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "distinctValues",
+  "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "asofJoin", "union", "latestBy",
+  "pipe", "untyped", "typed", "cached", "bind", "expect", "withRoles", "checkCausal", "sql", "toIR",
+  "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar", "stream", "toArrow", "schema",
+  "estimate", "explain", "values", "describe",
+]) {
+  Object.defineProperty(UnopenedTable.prototype, name, {
+    value(this: UnopenedTable) {
+      throw new ChdfError("E-UNOPENED", `${this.database}.${this.table} is outside the eager scope; call await open() before ${name}().`);
+    },
+  });
+}
+strict(UnopenedTable.prototype, { open: 0 });
+Object.freeze(UnopenedTable.prototype);
+
+/** An offline frame (L10). Without a column spec, returns a dynamic frame whose columns are `TAny` (§6.2). */
 export function tableRef(database: string, table: string, columns?: Record<string, TypeSpecImpl>): Fr {
   const node = scan(database, table);
-  if (columns === undefined) return notYet("tableRef without a column spec (dynamic frames)");
+  if (columns === undefined) {
+    const empty = Object.freeze([] as Col[]);
+    return new Fr(node, empty, new Map([[sourceKey(database, table), empty]]), new Map());
+  }
   const cols: Col[] = entries(columns, "A column spec").map(([name, spec]) => {
     if (!spec || typeof spec !== "object" || !("rt" in spec)) fail("E-TYPE", `The column ${JSON.stringify(name)} needs a type from t.`);
     return Object.freeze({ name: userName(name, "A column"), rt: (spec as TypeSpecImpl).rt });
@@ -708,11 +781,23 @@ export function tableRef(database: string, table: string, columns?: Record<strin
   return new Fr(node, Object.freeze(cols), new Map([[sourceKey(database, table), cols]]), new Map());
 }
 
-// A terminal on a frame with no connection is E-OFFLINE (spec §4.1). There is no transport yet.
+/** Build a source frame for connection.view, connection.inline, or connection.query. */
+export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor): Fr {
+  return new Fr(Object.freeze(node), Object.freeze([...cols]), new Map(), bindings, undefined, undefined, undefined, undefined, exec);
+}
+
+// A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
+// On an attached frame, `collect` executes via the connection's transport; other terminals delegate or wait for W4/M3.
 for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
   Object.defineProperty(Fr.prototype, name, {
-    value: () => {
-      throw new ChdfError("E-OFFLINE", `${name}() needs a connection, and this frame has none.`, { suggestion: "Use sql() to compile it, and run the result with any ClickHouse client." });
+    value(this: Fr, ...args: unknown[]) {
+      const exec = execOf(this);
+      if (!exec) {
+        throw new ChdfError("E-OFFLINE", `${name}() needs a connection, and this frame has none.`, { suggestion: "Use sql() to compile it, or attach it with connection.attach(frame)." });
+      }
+      if (name === "collect") return exec.collect(this, args[0] as ExecOptions | undefined);
+      if (exec.terminal) return exec.terminal(name, this, args);
+      return notYet(`Frame.${name}()`);
     },
   });
 }

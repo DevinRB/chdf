@@ -111,7 +111,6 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
   for (const fixture of fixtures) {
     for (const one of fixture.cases) {
       const what = keyOf(fixture, one);
-      const made = built(one.params);
       const waits = one.params.waits;
       if (alone(one)) {
         // Its answer is not a table: the build gives it with no engine, and it is held to the stated rows here.
@@ -119,37 +118,40 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
         kinds.alone++;
         assert.deepEqual(one.params.flatten!(one.params.build), one.expected, what);
         assert.equal(readSources()[what], undefined, `${what} is answered by the build alone, and fixtures/sources.json records a source for it`);
-      } else if (waits === null) {
-        assert.ok("frame" in made, `${what} does not build: ${"refused" in made ? made.refused : ""}`);
-        // The plan is all a second source is given: it is data, and loads as itself (L11).
-        const plan = made.frame.toIR();
-        loads(what, plan);
-        // Ordered rows are compared in order, so every computed case of more than one row ends in a sort.
-        if (one.expected.length > 1) assert.equal((plan.root as { kind: string }).kind, "sort", `${what} has no order`);
-      } else if ("member" in waits) {
-        // The member refuses when called, so there is no plan. When it is built this fails, and the case is restated:
-        // as waiting for a lowering if `sql()` then refuses, or as computed.
-        kinds.member++;
-        assert.ok("refused" in made, `${what} waits for ${waits.member}, and its chain now builds: restate what it waits for, or set \`waits: null\`, record the sources and regenerate REVIEW.md`);
-        assert.match(made.code, /^E-(CAPABILITY|OFFLINE)$/, `${what}: ${made.refused}`);
-        assert.ok(made.refused.includes(waits.member), `${what} waits for ${waits.member}, and the refusal is: ${made.refused}`);
       } else {
-        // The chain builds a plan, which is data like any other, and `sql()` refuses it by name (decision 0025).
-        // The moment `sql()` answers, the case can be computed and this fails until it is.
-        kinds.lowering++;
-        assert.ok("frame" in made, `${what} is recorded as building a plan, and its chain refuses: ${"refused" in made ? made.refused : ""}`);
-        loads(what, made.frame.toIR());
-        let refusal: unknown;
-        try {
-          made.frame.sql();
-        } catch (error) {
-          refusal = error;
+        const made = built(one.params);
+        if (waits === null) {
+          assert.ok("frame" in made, `${what} does not build: ${"refused" in made ? made.refused : ""}`);
+          // The plan is all a second source is given: it is data, and loads as itself (L11).
+          const plan = made.frame.toIR();
+          loads(what, plan);
+          // Ordered rows are compared in order, so every computed case of more than one row ends in a sort.
+          if (one.expected.length > 1) assert.equal((plan.root as { kind: string }).kind, "sort", `${what} has no order`);
+        } else if ("member" in waits) {
+          // The member refuses when called, so there is no plan. When it is built this fails, and the case is restated:
+          // as waiting for a lowering if `sql()` then refuses, or as computed.
+          kinds.member++;
+          assert.ok("refused" in made, `${what} waits for ${waits.member}, and its chain now builds: restate what it waits for, or set \`waits: null\`, record the sources and regenerate REVIEW.md`);
+          assert.match(made.code, /^E-(CAPABILITY|OFFLINE)$/, `${what}: ${made.refused}`);
+          assert.ok(made.refused.includes(waits.member), `${what} waits for ${waits.member}, and the refusal is: ${made.refused}`);
+        } else {
+          // The chain builds a plan, which is data like any other, and `sql()` refuses it by name (decision 0025).
+          // The moment `sql()` answers, the case can be computed and this fails until it is.
+          kinds.lowering++;
+          assert.ok("frame" in made, `${what} is recorded as building a plan, and its chain refuses: ${"refused" in made ? made.refused : ""}`);
+          loads(what, made.frame.toIR());
+          let refusal: unknown;
+          try {
+            made.frame.sql();
+          } catch (error) {
+            refusal = error;
+          }
+          assert.ok(refusal instanceof ChdfError, `${what} waits for the lowering of ${waits.lowering}, and sql() now compiles it: set \`waits: null\`, hold every source to its rows (node tools/fixtures.ts record) and regenerate REVIEW.md`);
+          assert.equal(refusal.code, "E-CAPABILITY", `${what}: ${refusal.message}`);
+          assert.ok(refusal.message.includes(`Compiling ${waits.lowering}`), `${what} waits for the lowering of ${waits.lowering}, and the refusal is: ${refusal.message}`);
+          // No other source answers it either: the interpreter does not know the verb, and says so.
+          assert.throws(() => referenceSource.rows(fixture.inputs, made.frame.toIR(), { fixture, case: one, plan: made.frame.toIR(), frame: made.frame, settings: {} }), /the reference interpreter does not know/, what);
         }
-        assert.ok(refusal instanceof ChdfError, `${what} waits for the lowering of ${waits.lowering}, and sql() now compiles it: set \`waits: null\`, hold every source to its rows (node tools/fixtures.ts record) and regenerate REVIEW.md`);
-        assert.equal(refusal.code, "E-CAPABILITY", `${what}: ${refusal.message}`);
-        assert.ok(refusal.message.includes(`Compiling ${waits.lowering}`), `${what} waits for the lowering of ${waits.lowering}, and the refusal is: ${refusal.message}`);
-        // No other source answers it either: the interpreter does not know the verb, and says so.
-        assert.throws(() => referenceSource.rows(fixture.inputs, made.frame.toIR(), { fixture, case: one, plan: made.frame.toIR(), frame: made.frame, settings: {} }), /the reference interpreter does not know/, what);
       }
       assert.ok(one.params.rules.length > 0 && one.params.rules.every((rule) => /^[LS]\d+$/.test(rule)), `${what} names the laws and rules it is here for`);
       for (const row of one.expected) for (const value of Object.values(row)) assert.ok(value === null || typeof value === "string", `${what}: an expected cell is canonical text or NULL`);
@@ -158,10 +160,10 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
   }
   // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037),
   // and two are computed since decision 0045: the decimal quotients, which waited for a member, and the whole division by zero,
-  // which waited for a lowering. The left join to venues is computed since decision 0050, and the domains info() reports by the
-  // build alone since decision 0054.
-  assert.deepEqual(kinds, { member: 4, lowering: 6, alone: 2 });
-  assert.deepEqual(check(engine, fixtures).alone, ["discovery / info(): the domains", "discovery / a stale snapshot"]);
+  // which waited for a lowering. The left join to venues is computed since decision 0050, the domains info() reports by the
+  // build alone since decision 0054, and the constraints since decision 0077 (connect() built).
+  assert.deepEqual(kinds, { member: 3, lowering: 6, alone: 3 });
+  assert.deepEqual(check(engine, fixtures).alone, ["discovery / info(): the domains", "discovery / the constraints, as the catalog shows them", "discovery / a stale snapshot"]);
 });
 
 test("fixtures: check() passes a source that answers the pinned rows and no other", () => {

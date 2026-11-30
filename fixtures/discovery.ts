@@ -91,6 +91,16 @@ function domains(build: () => unknown): readonly FixtureRow[] {
   return rows(["column", "standing", "source", "value"], fields.flatMap(({ name, domain: { list } }) => (list?.values ?? []).map((one) => [name, list!.standing, list!.sources.join(", "), one.value])));
 }
 
+/** The constraints of `orders` as pulled into the catalog snapshot, flattened to rows. */
+function constraints(): readonly FixtureRow[] {
+  const table = snapshot.tables.find((t) => t.table === "orders")!;
+  // Verify the catalog keeps the unrecognised constraints on info() and turns the recognised one into a declared domain.
+  const info = catalog(snapshot).db.discovery!.orders!.info();
+  const tierDomain = info.fields.find((f) => f.name === "tier")?.domain.list;
+  if (!tierDomain || tierDomain.standing !== "declared") throw new Error("tier_known constraint did not become a declared domain");
+  return rows(["name", "kind", "expression", "recognised"], table.constraints.map((c) => [c.name, c.kind, c.expression, String(c.recognised)]));
+}
+
 /** A refusal, flattened: its code, and the day its message names. No rows when nothing was refused. */
 function refusal(build: () => unknown): readonly FixtureRow[] {
   try {
@@ -314,7 +324,8 @@ export const discovery: DatabaseFixture = {
         rules: ["L14"],
         asks: "Each constraint of orders: its kind, its text, and whether it becomes a declared domain.",
         build: () => connect({ url: "http://localhost:8123" }),
-        waits: { member: "connect()" },
+        waits: null,
+        flatten: constraints,
         why: "One CHECK has a recognised shape, `col IN (literals)`; the other is kept as text; the ASSUME is shown (spec §4.2). The rows are `ConstraintInfo` values of the contracts. The engine test reads the three expressions back from the server, so the text is the server's.",
       },
       expected: rows(["name", "kind", "expression", "recognised"], [

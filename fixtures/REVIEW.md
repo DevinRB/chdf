@@ -49,12 +49,13 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 
 - discovery / region, counted by the restricted identity: agreed: 26.8, newest; embedded declined: no identities; reference interpreter declined: no identities
 
-**Computed by the build alone, where the answer is not a table: 2.**
+**Computed by the build alone, where the answer is not a table: 3.**
 
 - discovery / info(): the domains
+- discovery / the constraints, as the catalog shows them
 - discovery / a stale snapshot
 
-**Stated by the spec, computed by no source: 10.**
+**Stated by the spec, computed by no source: 9.**
 
 - trades and quotes / as-of join, exact matches allowed: the chain builds a plan; compiling `asofJoin()` is not built
 - trades and quotes / as-of join, strictly before: the chain builds a plan; compiling `asofJoin()` is not built
@@ -65,7 +66,6 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - discovery / values(): a complete list: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): a list cut by its limit: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): no counts: `values()` refuses when called, so the chain builds no plan
-- discovery / the constraints, as the catalog shows them: `connect()` refuses when called, so the chain builds no plan
 
 What a declined reason means: `no identities` is a source that cannot ask as another identity, which is the embedded engine and the interpreter. The interpreter also declines a case in which it meets something it holds the spec not to decide (`UNSPECIFIED` and `INDETERMINATE` in `test/reference.ts`), and names it; none does today.
 
@@ -801,7 +801,7 @@ Row policy `eu_only` on `orders`: the identity `chdf_fixture_eu` sees the rows w
 
 Fact `staleSnapshot`: `{"pulledAt":"2026-09-01T00:00:00Z","table":"orders","column":"status","typeText":"Enum8('new' = 1, 'filled' = 2)"}`
 
-### Cases: 11 computed (2 by the build alone), 4 stated
+### Cases: 12 computed (3 by the build alone), 3 stated
 
 #### status, counted
 
@@ -1073,7 +1073,7 @@ catalog(snapshot).db.discovery .orders .info()
 connect({ url: "http://localhost:8123" })
 ```
 
-**Stated by the spec, not computed by any source.** Waits: `connect()` refuses when called, so the chain builds no plan.
+**Computed by the build alone.** The answer is not a table, so there is no plan to hand an engine or the interpreter: the library answers the chain below with no connection, and `test/fixtures.test.ts` holds what it answers to these rows on every commit.
 
 | name | kind | expression | recognised |
 | :-- | :-- | :-- | :-- |

@@ -24,9 +24,11 @@
 import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
+import { syncMockConnection } from "../src/connect.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import * as sourceEntry from "../src/source.ts";
 import { surface } from "../tools/surface.ts";
-import { model, probe, uses } from "./uses.ts";
+import { model, probe, snapshot, uses } from "./uses.ts";
 
 export type Status = "built" | "specified" | "missing";
 export interface Member {
@@ -46,6 +48,13 @@ export interface Coverage {
 
 const offline = probe as unknown as Record<string, (...args: unknown[]) => unknown>;
 const lib = chdf as unknown as Record<string, unknown>;
+const mockConn = () => syncMockConnection(snapshot);
+const sampleTable = () =>
+  new TableImpl(
+    1,
+    [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }],
+    { queryId: "probe", planHash: "probe", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } },
+  );
 
 /** Where to find something that implements each interface. A receiver that refuses makes its members specified. */
 const receivers: Record<string, readonly [group: string, receiver: () => unknown]> = {
@@ -73,15 +82,13 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   law: ["Types and constructors", () => lib["law"]],
   Builders: ["Types and constructors", () => lib["build"]],
   Catalog: ["Catalog and connection", () => model],
-  Connection: ["Catalog and connection", () => (lib["connect"] as () => unknown)()],
+  Connection: ["Catalog and connection", mockConn],
   TableHandle: ["Catalog and connection", () => model.table("probe", "listed")],
-  // Results come from a terminal. When a transport exists, these receivers
-  // become a frame attached to the embedded engine.
-  Table: ["Results", () => offline["collect"]!()],
-  Column: ["Results", () => offline["collect"]!()],
-  DecimalValue: ["Results", () => offline["collect"]!()],
-  InstantValue: ["Results", () => offline["collect"]!()],
-  DateValue: ["Results", () => offline["collect"]!()],
+  Table: ["Results", sampleTable],
+  Column: ["Results", () => sampleTable().col("n")],
+  DecimalValue: ["Results", () => new DecimalValueImpl(1234n, 2)],
+  InstantValue: ["Results", () => new InstantValueImpl(1_700_000_000_000n, 3, "UTC")],
+  DateValue: ["Results", () => new DateValueImpl(20_000)],
   LocalFrame: ["Local frames", () => offline["collect"]!()],
 };
 
@@ -132,11 +139,6 @@ function status(receiver: unknown, path: string): Status {
  */
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
 const WAITS: Waits = [
-  // A frame built offline runs once it is attached. So does a dynamic one, `tableRef` with no columns, whose every
-  // column is of no known type until a server says: it compiles next to nothing before that.
-  // `connection.query` is the fourth escape hatch, a whole statement as a frame: its schema is the server's (decision 0048).
-  [41, "W1", ["connect", "Connection.capabilities", "Connection.attach", "Connection.view", "Connection.inline", "Connection.query", "Connection.doctor", "Connection.disconnect", "DynamicAccessors.*"]],
-  [42, "W2", ["Table.numRows", "Table.columns", "Table.meta", "Table.col", "Table.rows", "Table.detach", "Column.*", "DecimalValue.*", "InstantValue.*", "DateValue.*"]],
   [43, "W3", ["Table.toArrow", "Frame.toArrow"]],
   [44, "W4", ["Frame.collect", "Frame.head", "Frame.show", "Frame.scalar", "Frame.stream", "Frame.schema", "Frame.estimate", "Frame.explain"]],
   // A date's `dt.floor` waits for the rule that says at which instant a date begins, as `resample` and `last` on a date do
@@ -187,7 +189,7 @@ function proven(group: string, name: string): Status {
   const plan = use().toIR();
   const bytes = canonicalize(plan);
   // A plan with a raw fragment or a server call is the program's own, read back as trusted: safe mode refuses what it holds (L11).
-  const back = loadPlan(bytes, { mode: /"kind":"(raw|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
+  const back = loadPlan(bytes, { mode: /"kind":"(raw|rawQuery|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
   if (canonicalize(back) !== bytes || planHash(back) !== planHash(plan)) throw new Error(`${name}: the plan its use builds does not load back as itself.`);
   return "built";
 }

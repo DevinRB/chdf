@@ -109,8 +109,9 @@ test("L3 [fixture]: in the source map (§10) a moved predicate maps to its filte
   assert.equal(sql({ rewrites: "no" })?.code, "E-TYPE");
   assert.equal(sql({ now: "2026-01-01T00:00:00Z" }), undefined);
   assert.match(sql({ now: "2026-01-01 00:00:00" })?.message ?? "", /^E-TYPE: "2026-01-01 00:00:00" has no zone designator/);
-  assert.match(sql({ codec: "arrow_uncompressed" })?.message ?? "", /^E-CAPABILITY: sql\(\{ codec: "arrow_uncompressed" \}\)/);
-  assert.equal(sql({ codec: 42 })?.code, "E-CAPABILITY");
+  assert.equal(sql({ codec: "arrow_uncompressed" }), undefined);
+  assert.equal(sql({ codec: "row_binary" }), undefined);
+  assert.equal(sql({ codec: 42 })?.code, "E-TYPE");
   assert.equal(sql({ codec: "json_compact" }), undefined);
 });
 

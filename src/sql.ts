@@ -16,7 +16,7 @@
 // A chain is printed in the fewest stages these allow (pass 4), and every piece of
 // the text knows the plan node that asked for it, which is the source map.
 
-import type { FixedDuration, Ledger, SourceMapEntry } from "../spec/contracts.ts";
+import type { Codec, FixedDuration, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
@@ -75,7 +75,7 @@ export interface Compiled {
   readonly compilerVersion: string;
   readonly sql: string;
   readonly wireSql: string;
-  readonly codec: "json_compact";
+  readonly codec: Codec;
   readonly params: readonly BoundParam[];
   readonly unbound: readonly ParamInfo[];
   readonly settings: readonly (readonly [string, string])[];
@@ -427,6 +427,8 @@ interface Stage {
   readonly inputs: ReadonlySet<string>;
   /** A table read under a name an expression could have: the stage only moves its columns, and no verb joins it (point 10). */
   sealed?: true;
+  /** Unknown offline schema (dynamic tableRef, view, or rawQuery): emits `*` until a select narrows columns. */
+  dynamic?: true;
   /**
    * A join (S6 to S9): `source` is its whole FROM, both sides and what they are joined on, and `alias` names nothing in it. Its
    * columns are each a side's, read by the names that side was given, and a condition of the join reads them by side (`sides`).
@@ -755,12 +757,41 @@ class Printer {
   #verb(node: PlanNode, at: At, stage: Stage | undefined): Stage {
     if (node.kind === "scan") {
       const name = sourceKey(node.database, node.table);
-      const stage = this.#open(span(at, name), this.bound.sources.get(name)!, at);
+      const cols = this.bound.sources.get(name) ?? [];
+      const opened = this.#open(span(at, name), cols, at);
+      if (cols.length === 0) opened.dynamic = true;
       // On 26.8 without the analyzer, a filter that folds to a constant is named by its text (`0`, `false`, `_CAST(0, 'UInt8')`),
       // and a column of the table with that name is taken for it: wrong rows (experiment E16). A table with a column named as an
       // expression could be is read in a stage that only moves its columns to internal names (decision 0039, point 10).
-      if (stage.cols.some((c) => !SAFE.test(c.input!) || LITERAL.test(c.input!))) stage.sealed = true;
-      return stage;
+      if (opened.cols.some((c) => !SAFE.test(c.input!) || LITERAL.test(c.input!))) opened.sealed = true;
+      return opened;
+    }
+    if (node.kind === "view") {
+      const empty = this.#open("", [], at);
+      const argsFrag: Frag[] = [];
+      node.args.forEach(([k, expr], i) => {
+        if (i) argsFrag.push(", ");
+        argsFrag.push(paramName(k), " = ", this.expr(expr, below(at, "args", i), empty).sql);
+      });
+      const opened = this.#open([span(at, sourceKey(node.database, node.name)), "(", ...argsFrag, ")"], [], at);
+      opened.dynamic = true;
+      return opened;
+    }
+    if (node.kind === "inline") {
+      const cols = this.bound.seen.frames.get(node) ?? [];
+      const tupleType = `Array(Tuple(${node.columns.map(([, typeStr]) => typeText(typeStr)).join(", ")}))`;
+      const selectCols = node.columns.map(([colName], i) => `${i ? ", " : ""}_r.${i + 1} AS ${quote(colName)}`).join("");
+      const source = span(at, `(SELECT ${selectCols} FROM (SELECT arrayJoin(${slot(node.param, tupleType)}) AS _r))`);
+      return this.#open(source, cols, at);
+    }
+    if (node.kind === "rawQuery") {
+      const empty = this.#open("", [], at);
+      const parts: Frag[] = node.parts.map((part, i) =>
+        typeof part === "string" ? part : this.expr(part, below(at, "parts", i), empty).sql,
+      );
+      const opened = this.#open(["(", span(at, parts), ")"], [], at);
+      opened.dynamic = true;
+      return opened;
     }
     if (!stage) return defect(node.kind);
     switch (node.kind) {
@@ -787,7 +818,7 @@ class Printer {
           : this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
         return this.#naming(joined, s0, mark, at, (s) => {
           const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
-          if (node.mode === "select") s.cols = made;
+          if (node.mode === "select") { s.cols = made; delete s.dynamic; }
           else {
             const byName = new Map(made.map((c) => [c.name, c]));
             s.cols = [...s.cols.map((c) => byName.get(c.name) ?? c), ...made.filter((c) => !s.cols.some((old) => old.name === c.name))];
@@ -816,6 +847,7 @@ class Printer {
           const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
           s.group = { at, keys: grouped.map((key) => this.#value(key, s)) };
           s.cols = [...grouped, ...measures];
+          delete s.dynamic;
         });
       }
       case "distinct":
@@ -997,7 +1029,10 @@ class Printer {
   /** A column of a stage by its name; in a condition of a join, by the side it is of and its name there. */
   #col(stage: Stage, name: string, side?: "left" | "right"): Column {
     if (side && stage.sides) return stage.sides[side].get(name) ?? defect(name);
-    return stage.cols.find((c) => c.name === name) ?? defect(name);
+    const found = stage.cols.find((c) => c.name === name);
+    if (found) return found;
+    if (stage.dynamic) return { name, rt: ANY, input: name, size: 1, named: stage.last };
+    return defect(name);
   }
 
   /** A column as its text where it is written: an input column by the stage's alias, and a computed one as its expression. */
@@ -1092,7 +1127,12 @@ class Printer {
     if (s.group && s.group.keys.length === 0 && s.having.length) fail("E-INTERNAL", "A HAVING after a grouping with no key (decision 0039, point 10).");
     const parts: Frag[] = ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
-    s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(names ? names(i) : within ? inner(s, i) : c.name))));
+    if (s.cols.length === 0) {
+      parts.push("*");
+    } else {
+      if (s.dynamic) parts.push("*, ");
+      s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(names ? names(i) : within ? inner(s, i) : c.name))));
+    }
     parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias]));
     const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
     if (s.where.length) clause(s.where.at(-1)!.at, "WHERE ", s.where.map((w) => w.sql), " AND ");
@@ -1882,10 +1922,18 @@ const defect = (what: string): never => fail("E-INTERNAL", `Pass 1 let ${what} t
  * Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. Where pass 2 rewrote
  * it, `written` is the plan as written, as pass 1 bound it: its hash and its ledger are the query's, and the source map speaks of it.
  */
-export function print(bound: Bound, quantize?: FixedDuration, written?: { readonly bound: Bound; readonly origin: ReadonlyMap<object, Origin> }, now?: bigint): Compiled {
+export function print(bound: Bound, quantize?: FixedDuration, written?: { readonly bound: Bound; readonly origin: ReadonlyMap<object, Origin> }, now?: bigint, codec: Codec = "row_binary"): Compiled {
   const printer = new Printer(bound, written?.bound.root, written?.origin);
   const { sql, spans } = render(printer.build(bound.root));
   const root = written?.bound.root ?? bound.root;
+  // Stage 5 transport projection (§9.3): cast opaque output columns to text; identical to `sql` when none is opaque.
+  const hasOpaque = bound.cols.some((c) => c.rt.kind === "opaque");
+  const wireSql = hasOpaque
+    ? `SELECT ${bound.cols.map((c) => {
+        const ref = `${RESERVED}w.${quote(c.name)}`;
+        return c.rt.kind === "opaque" ? `toString(${ref}) AS ${quote(c.name)}` : `${ref} AS ${quote(c.name)}`;
+      }).join(", ")} FROM (${sql}) AS ${RESERVED}w`
+    : sql;
   let map: readonly SourceMapEntry[] | undefined;
   // Ordered by name, so that the bytes depend on the plan and not on the order the printer met its parts in (L15).
   const relative = [...printer.relative.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
@@ -1896,8 +1944,8 @@ export function print(bound: Bound, quantize?: FixedDuration, written?: { readon
     irVersion: IR_VERSION,
     compilerVersion: COMPILER_VERSION,
     sql,
-    wireSql: sql,
-    codec: "json_compact" as const,
+    wireSql,
+    codec,
     // The parameters a user named, in the order of the plan as written: pass 2 changes no more than where they stand (`confirm`).
     params: Object.freeze([...printer.params, ...(written?.bound ?? bound).params, ...(asOf === undefined ? [] : relative.map((one) => resolved(one, asOf)))]),
     unbound: Object.freeze((written?.bound ?? bound).unbound),
@@ -1963,7 +2011,7 @@ function opaqueIn(root: PlanNode): readonly (readonly (string | number)[])[] {
   while (todo.length) {
     const [value, place] = todo.pop()!;
     if (value === null || typeof value !== "object") continue;
-    if (/^(call|aggCall|raw)$/.test((value as { kind?: string }).kind ?? "")) {
+    if (/^(call|aggCall|raw|rawQuery)$/.test((value as { kind?: string }).kind ?? "")) {
       const path: (string | number)[] = [];
       for (let at: Place | null = place; at; at = at.up) path.push(at.key);
       found.push(Object.freeze(path.reverse()));

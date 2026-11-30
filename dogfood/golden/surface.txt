@@ -15,21 +15,21 @@ built     fn
 built     aggFn
 built     sql
 built     catalog
-specified connect                      W1 #41
+built     connect
 built     tableRef
 specified toLocal                      M5 #49
 built     toSource (chdf/source)
 built     parseSource (chdf/source)
 built     guide (chdf/guide)
-specified DecimalValue.unscaled        W2 #42
-specified DecimalValue.scale           W2 #42
-specified DecimalValue.toString        W2 #42
-specified InstantValue.ticks           W2 #42
-specified InstantValue.precision       W2 #42
-specified InstantValue.tz              W2 #42
-specified InstantValue.toISOString     W2 #42
-specified DateValue.days               W2 #42
-specified DateValue.toISOString        W2 #42
+built     DecimalValue.unscaled
+built     DecimalValue.scale
+built     DecimalValue.toString
+built     InstantValue.ticks
+built     InstantValue.precision
+built     InstantValue.tz
+built     InstantValue.toISOString
+built     DateValue.days
+built     DateValue.toISOString
 built     TypeSpecs.Bool
 built     TypeSpecs.Int8
 built     TypeSpecs.Int16
@@ -150,10 +150,10 @@ built     ArrayAccessors.arr.at
 built     ArrayAccessors.arr.contains
 built     ArrayAccessors.arr.map
 built     ArrayAccessors.arr.filter
-specified DynamicAccessors.is          W1 #41
-specified DynamicAccessors.inRange     W1 #41
-specified DynamicAccessors.at          W1 #41
-specified DynamicAccessors.dt          W1 #41
+built     DynamicAccessors.is
+built     DynamicAccessors.inRange
+built     DynamicAccessors.at
+built     DynamicAccessors.dt
 built     law.unique
 built     law.notNull
 built     law.causal
@@ -206,20 +206,20 @@ specified Frame.show                   W4 #44
 specified Frame.scalar                 W4 #44
 specified Frame.stream                 W4 #44
 specified Frame.toArrow                W3 #43
-specified Column.info                  W2 #42
-specified Column.length                W2 #42
-specified Column.nullCount             W2 #42
-specified Column.storage               W2 #42
-specified Column.validity              W2 #42
-specified Column.get                   W2 #42
-specified Column.toFloat64Array        W2 #42
-specified Table.numRows                W2 #42
-specified Table.columns                W2 #42
-specified Table.meta                   W2 #42
-specified Table.col                    W2 #42
-specified Table.rows                   W2 #42
+built     Column.info
+built     Column.length
+built     Column.nullCount
+built     Column.storage
+built     Column.validity
+built     Column.get
+built     Column.toFloat64Array
+built     Table.numRows
+built     Table.columns
+built     Table.meta
+built     Table.col
+built     Table.rows
 specified Table.toArrow                W3 #43
-specified Table.detach                 W2 #42
+built     Table.detach
 built     TableHandle.database
 built     TableHandle.table
 built     TableHandle.opened
@@ -230,14 +230,14 @@ built     Catalog.table
 built     Catalog.frame
 built     Catalog.annotate
 built     Catalog.info
-specified Connection.capabilities      W1 #41
-specified Connection.attach            W1 #41
-specified Connection.view              W1 #41
-specified Connection.query             W1 #41
-specified Connection.inline            W1 #41
+built     Connection.capabilities
+built     Connection.attach
+built     Connection.view
+built     Connection.query
+built     Connection.inline
 specified Connection.observe           M3 #47
-specified Connection.doctor            W1 #41
-specified Connection.disconnect        W1 #41
+built     Connection.doctor
+built     Connection.disconnect
 specified Builders.planOf              P2 #237
 specified Builders.exprOf              P2 #237
 specified Builders.frame               P2 #237

@@ -29,7 +29,7 @@ const BIN: Readonly<Record<string, string>> = { ADD: "add", SUB: "sub", MUL: "mu
 const UN: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
 const OP = Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>;
 const NAMESPACES = new Set(["str", "dt", "arr", "bytes"]);
-const PLAN_KINDS = new Set(["scan", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
+const PLAN_KINDS = new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
 const FIXED: readonly (readonly [string, bigint])[] = [["w", 604_800_000_000_000n], ["d", 86_400_000_000_000n], ["h", 3_600_000_000_000n], ["m", 60_000_000_000n], ["s", 1_000_000_000n], ["ms", 1_000_000n], ["us", 1000n], ["ns", 1n]];
 const NUMBER_LIKE = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 /** Deeper than this the printer stops rather than run out of stack; no plan the loader reads is near it. */
@@ -66,7 +66,7 @@ function chain(root: Obj, top: boolean, depth: number): string {
   let node = root;
   for (;;) {
     const kind = node["kind"] as string;
-    if (kind === "scan") break;
+    if (kind === "scan" || kind === "view" || kind === "inline" || kind === "rawQuery") break;
     if (kind === "union") {
       const [first, ...rest] = node["inputs"] as Obj[];
       steps.push(`.union(${rest.map((input) => chain(input, false, depth + 1)).join(", ")})`);
@@ -79,8 +79,15 @@ function chain(root: Obj, top: boolean, depth: number): string {
       node = node["source"] as Obj;
     }
   }
-  const scan = `scan(${name(node["database"] as string)}, ${name(node["table"] as string)})`;
-  return scan + steps.reverse().map((step) => (top ? `\n  ${step}` : step)).join("");
+  const leaf =
+    node["kind"] === "scan"
+      ? `scan(${name(node["database"] as string)}, ${name(node["table"] as string)})`
+      : node["kind"] === "view"
+        ? `view(${args(name(node["database"] as string), name(node["name"] as string), named(node["args"] as readonly Json[], depth))})`
+        : node["kind"] === "inline"
+          ? `inline(${args(name(node["param"] as string), (node["columns"] as readonly (readonly [string, string])[]).map(([k, v]) => `${name(k)}: ${quote(v)}`).join(", "))})`
+          : `rawQuery(${(node["parts"] as readonly Json[]).map((part) => val(part, depth)).join(", ")})`;
+  return leaf + steps.reverse().map((step) => (top ? `\n  ${step}` : step)).join("");
 }
 
 function name(text: string, scope: ReadonlySet<string> = new Set()): string {
@@ -350,6 +357,24 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           const names = positional(given, "scan").map(columnName);
           return names.length === 2 ? { kind: "scan", database: names[0]!, table: names[1]!, final: false } : refuse("scan takes a database and a table");
         }
+        case "view": {
+          if (given.length < 2 || given[0]!.name !== undefined || given[1]!.name !== undefined) return refuse("view takes a database and a name");
+          const db = columnName(given[0]!.value);
+          const viewName = columnName(given[1]!.value);
+          const viewArgs = given.slice(2).map((arg) => (arg.name === undefined ? refuse("view argument must be named") : [arg.name, json(arg.value)]));
+          return { kind: "view", database: db, name: viewName, args: viewArgs };
+        }
+        case "inline": {
+          if (given.length < 1 || given[0]!.name !== undefined) return refuse("inline takes a parameter name");
+          const pName = columnName(given[0]!.value);
+          const cols = given.slice(1).map((arg) => {
+            if (arg.name === undefined || typeof arg.value !== "string") return refuse("inline columns are name: 'Type'");
+            return [arg.name, arg.value];
+          });
+          return { kind: "inline", param: pName, columns: cols };
+        }
+        case "rawQuery":
+          return { kind: "rawQuery", parts: positional(given, "rawQuery").map(json) };
         case "count": case "rowNumber": case "rank": case "denseRank": return { kind: "agg", kernel: text, args: [], options: record(given, text), where: null, distinct: false };
         case "ago": {
           // A date in a zone, where it says: the first that begins at or after the instant (decision 0069).

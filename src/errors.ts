@@ -6,28 +6,45 @@
 // errors.json (tools/data.ts), and the `xref` gate fails when the two differ.
 // When each code is raised is the guide's to say, in `chdf/guide` (decision 0022).
 
-import type { AdvisoryCode, ErrorCode } from "../spec/contracts.ts";
+import type { AdvisoryCode, ErrorCode, Estimate, NodePath } from "../spec/contracts.ts";
 import fixes from "../spec/data/fixes.json" with { type: "json" };
 
 /** The fix `errors.json` gives for a code. */
 export const fixFor = (code: ErrorCode | AdvisoryCode): string => fixes[code];
 
+export interface ErrorExtra {
+  readonly suggestion?: string;
+  readonly expression?: string;
+  readonly verb?: number;
+  readonly path?: NodePath;
+  readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  readonly estimate?: Estimate;
+}
+
 export class ChdfError extends Error {
   readonly code: ErrorCode;
   readonly suggestion: string;
   readonly expression?: string;
+  readonly verb?: number;
+  readonly path?: NodePath;
+  readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  readonly estimate?: Estimate;
 
-  constructor(code: ErrorCode, message: string, extra: { suggestion?: string; expression?: string } = {}) {
+  constructor(code: ErrorCode, message: string, extra: ErrorExtra = {}) {
     const suggestion = extra.suggestion ?? fixFor(code);
     super(`${code}: ${message} ${suggestion}`);
     this.name = "ChdfError";
     this.code = code;
     this.suggestion = suggestion;
     if (extra.expression !== undefined) this.expression = extra.expression;
+    if (extra.verb !== undefined) this.verb = extra.verb;
+    if (extra.path !== undefined) this.path = extra.path;
+    if (extra.server !== undefined) this.server = Object.freeze({ ...extra.server });
+    if (extra.estimate !== undefined) this.estimate = extra.estimate;
   }
 }
 
-export function fail(code: ErrorCode, message: string, extra?: { suggestion?: string; expression?: string }): never {
+export function fail(code: ErrorCode, message: string, extra?: ErrorExtra): never {
   throw new ChdfError(code, message, extra);
 }
 

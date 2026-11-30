@@ -12,12 +12,13 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, FixedDuration } from "../spec/contracts.ts";
+import type { Advisory, Codec, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
+import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
@@ -36,7 +37,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|agg|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|agg|call|aggCall|raw)$/;
 /** The built-ins the printer lowers: what `search` writes (spec §4.4). Every other one refuses by name. */
 const BUILT = /^(str\.lower|str\.startsWith|str\.contains)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
@@ -134,7 +135,7 @@ function compiles(root: PlanNode, first = false): void {
 
 /** The plan nodes, which hold expressions and other plans: an expression in one of them stands in what it says here. */
 const PLAN_KINDS: Readonly<Record<string, string>> = {
-  scan: "a scan", filter: "a filter", project: "a projection", drop: "a drop", rename: "a rename", aggregate: "an aggregation", distinct: "a distinct",
+  scan: "a scan", view: "a view", inline: "an inline table", rawQuery: "a raw query", filter: "a filter", project: "a projection", drop: "a drop", rename: "a rename", aggregate: "an aggregation", distinct: "a distinct",
   sort: "a sort key", limit: "a limit", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", annotate: "roles", expect: "a law",
 };
 
@@ -220,6 +221,8 @@ const NONE: ReadonlyMap<string, unknown> = new Map();
 
 class Binder {
   readonly user = new Map<string, UserParam>();
+  /** Parameters backing `inline` table nodes, mapped to their ClickHouse `Array(Tuple(...))` type text. */
+  readonly inlineParams = new Map<string, string>();
   /** The parameters that stand as an operand of a comparison or in a list, where a NaN is refused (S27). */
   readonly compared = new Set<string>();
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
@@ -300,6 +303,7 @@ class Binder {
         const named = node.side ? this.#sides![node.side] : c;
         const col = node.name in named ? named[node.name] : undefined;
         if (col) return col;
+        if (Object.keys(named).length === 0) return new Ex(node, "row", ANY);
         const near = nearest(node.name, Object.keys(named));
         return fail("E-NAME", `There is no column ${JSON.stringify(node.name)} here.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
       }
@@ -433,9 +437,25 @@ class Binder {
     let node = root;
     // A join is on the chain of its left side, as the printer reads it; its right side is a chain of its own.
     for (; "source" in node || node.kind === "join"; node = "source" in node ? node.source : node.left) chain.push(node);
-    if (node.kind !== "scan") return notYet(`Compiling ${node.kind}()`);
-    const cols = this.#sources.get(sourceKey(node.database, node.table));
-    if (!cols) return fail("E-NAME", `No schema is known for ${node.database}.${node.table}.`);
+    let cols: readonly Col[];
+    const emptyNs = Object.freeze(Object.create(null)) as Fr["c"];
+    if (node.kind === "scan") {
+      const found = this.#sources.get(sourceKey(node.database, node.table));
+      if (!found) return fail("E-NAME", `No schema is known for ${node.database}.${node.table}.`);
+      cols = found;
+    } else if (node.kind === "view") {
+      for (const [, expr] of node.args) this.ex(expr, emptyNs, false);
+      cols = Object.freeze([]);
+    } else if (node.kind === "inline") {
+      cols = Object.freeze(node.columns.map(([colName, typeStr]) => Object.freeze({ name: colName, rt: typeOf(typeStr) })));
+      const tupleType = `Array(Tuple(${node.columns.map(([, typeStr]) => typeStr).join(", ")}))`;
+      this.inlineParams.set(node.param, tupleType);
+    } else if (node.kind === "rawQuery") {
+      for (const part of node.parts) if (typeof part !== "string") this.ex(part, emptyNs, false);
+      cols = Object.freeze([]);
+    } else {
+      return notYet(`Compiling ${node.kind}()`);
+    }
     let frame = new Fr(node, cols, this.#sources, NONE);
     this.seen.frames.set(node, frame.cols);
     for (let next = chain.pop(); next; next = chain.pop()) this.seen.frames.set(next, (frame = this.#step(frame, next)).cols);
@@ -518,8 +538,8 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   const { cols } = frame;
   const { user } = binder;
   for (const name of bindings.keys()) {
-    if (!user.has(name)) {
-      const near = nearest(name, [...user.keys()]);
+    if (!user.has(name) && !binder.inlineParams.has(name)) {
+      const near = nearest(name, [...user.keys(), ...binder.inlineParams.keys()]);
       fail("E-PARAM", `The plan has no parameter ${JSON.stringify(name)}, so binding it would do nothing (S26).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
     }
   }
@@ -527,6 +547,11 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   const flagged = new Set<string>();
   const params: BoundParam[] = [];
   const unbound: ParamInfo[] = [];
+  for (const [name, type] of binder.inlineParams) {
+    const value = bindings.get(name);
+    if (value === undefined) unbound.push({ name, type, required: true, many: false });
+    else params.push({ name, type, value: String(value) });
+  }
   for (const [name, info] of user) {
     const value = bindings.get(name);
     const what = `The parameter ${JSON.stringify(name)}`;
@@ -570,14 +595,15 @@ export function bothZeros(items: readonly string[]): readonly string[] {
  * The whole compiler: pass 1, pass 2 unless `rewrites` is false, and the SQL of what they give (spec §10). Every plan pass 1 binds
  * has a lowering, so nothing refuses after it but the kernel, which refuses a rewrite that changed what none may (`confirm`).
  */
-export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration, options?: { readonly rewrites?: boolean; readonly now?: bigint }): Compiled {
+export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration, options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec }): Compiled {
   const now = options?.now;
+  const codec = options?.codec ?? "row_binary";
   const bound = bind(root, sources, bindings);
   // A law that only a query can check is the plan's, and pass 1 takes it; the query that checks it is not written yet.
   const pending = bound.proof.laws.find((law) => law.pending);
   if (validates(root)) notYet("Compiling join({ validate: true })", "The query that counts the duplicates of a join's right side is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state the join's cardinality with expect.");
   if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
-  if (options?.rewrites === false) return print(bound, quantize, undefined, now);
+  if (options?.rewrites === false) return print(bound, quantize, undefined, now, codec);
   // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
   // A rule asks what pass 1 found, and is never answered by binding a part of the plan again: under other rules than the plan's,
@@ -597,9 +623,9 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
     return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.message})`, { suggestion: fixFor("E-INTERNAL") });
   }
-  if (again === bound) return print(bound, quantize, undefined, now);
+  if (again === bound) return print(bound, quantize, undefined, now, codec);
   confirm(bound, again);
-  return print(again, quantize, { bound, origin: rewritten.origin }, now);
+  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec);
 }
 
 /**

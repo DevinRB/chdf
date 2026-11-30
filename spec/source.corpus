@@ -80,6 +80,9 @@
 + chdf 0.5.0\nscan(market, trades).select(n: x.neg().abs().isNaN().not(), m: x.nanToNull(), o: a.and(b).or(c.not()))
 + chdf 0.5.0\nscan(market, trades).select(s: x.sum().sum(), t: x.eq(scan(market, trades)), u: 5m.eq(1), v: 'a'.add(1))
 + chdf 0.5.0\nscan(market, trades).sortBy(x.sum().asc())
++ chdf 0.5.0\nview(market, active_trades, sym: 'SPY':String, minQty: 10:Int64).limit(5)
++ chdf 0.5.0\ninline(inline_0, sym: 'String', qty: 'Int64').filter(qty.gt(0:Int64))
++ chdf 0.5.0\nrawQuery('SELECT 1 AS a').limit(1)
 
 
 # ---- the header

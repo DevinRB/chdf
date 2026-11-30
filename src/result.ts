@@ -1,0 +1,383 @@
+// Columnar results and exact JavaScript values (spec §6.3, §9.3, §9.7; L5).
+// No non-float value ever passes through an IEEE double unless the caller
+// explicitly opts in via `toFloat64Array({ allowPrecisionLoss: true })`.
+
+import type {
+  ChDtype,
+  ColumnStorage,
+  DateTimePrecision,
+  DateValue,
+  DecimalValue,
+  InstantValue,
+  ResultColumn,
+  ResultMeta,
+  Table,
+} from "../spec/contracts.ts";
+import { getArrowCodec } from "./codec.ts";
+import { fail, notYet } from "./errors.ts";
+import { strict } from "./takes.ts";
+import { civilDate, instantISO } from "./wire.ts";
+
+const MAX_SAFE = 9_007_199_254_740_991n;
+const MIN_SAFE = -9_007_199_254_740_991n;
+
+// Lazy TextDecoders so importing chdf touches nothing at module load (L10).
+let utf8Strict: TextDecoder | undefined;
+let utf8Lenient: TextDecoder | undefined;
+const strictDecoder = (): TextDecoder => (utf8Strict ??= new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }));
+const lenientDecoder = (): TextDecoder => (utf8Lenient ??= new TextDecoder("utf-8", { ignoreBOM: true }));
+
+/**
+ * Batched UTF-8 decoding (experiments/E2/strings.mjs): one TextDecoder call over
+ * concatenated bytes plus UTF-16 offset slicing when valid UTF-8, falling back per-string.
+ */
+export function stringsFromOffsets(bytes: Uint8Array, offsets: Int32Array | BigInt64Array, n: number): string[] {
+  if (n === 0) return [];
+  const off = (i: number): number => Number(offsets[i]!);
+  const ends = new Uint32Array(n);
+  let units = 0;
+  let ok = true;
+  for (let i = 0; i < n; i++) {
+    const stop = off(i + 1);
+    let j = off(i);
+    if (j < stop && (bytes[j]! & 0xc0) === 0x80) ok = false;
+    for (; j < stop; j++) {
+      const c = bytes[j]!;
+      units += (c < 0x80 || c >= 0xc0 ? 1 : 0) + (c >= 0xf0 ? 1 : 0);
+    }
+    ends[i] = units;
+  }
+  if (ok) {
+    try {
+      const big = strictDecoder().decode(bytes.subarray(off(0), off(n)));
+      const out = new Array<string>(n);
+      let from = 0;
+      for (let i = 0; i < n; i++) out[i] = big.slice(from, (from = ends[i]!));
+      return out;
+    } catch {
+      // Invalid UTF-8 somewhere: decode each string leniently.
+    }
+  }
+  const dec = lenientDecoder();
+  const out = new Array<string>(n);
+  for (let i = 0; i < n; i++) out[i] = dec.decode(bytes.subarray(off(i), off(i + 1)));
+  return out;
+}
+
+/** Decode a single UTF-8 slice lazily. */
+export function decodeUtf8Slice(bytes: Uint8Array, start: number, end: number): string {
+  return lenientDecoder().decode(bytes.subarray(start, end));
+}
+
+// ---- Exact scalar value objects (§6.3, L5) ----------------------------------
+
+export class DecimalValueImpl implements DecimalValue {
+  readonly unscaled: bigint;
+  readonly scale: number;
+
+  constructor(unscaled: bigint, scale: number) {
+    this.unscaled = unscaled;
+    this.scale = scale;
+    Object.freeze(this);
+  }
+
+  toString(): string {
+    if (this.scale === 0) return this.unscaled.toString();
+    const neg = this.unscaled < 0n;
+    const digits = (neg ? -this.unscaled : this.unscaled).toString().padStart(this.scale + 1, "0");
+    const split = digits.length - this.scale;
+    return `${neg ? "-" : ""}${digits.slice(0, split)}.${digits.slice(split)}`;
+  }
+}
+
+export class InstantValueImpl implements InstantValue {
+  readonly ticks: bigint;
+  readonly precision: DateTimePrecision;
+  readonly tz?: string;
+
+  constructor(ticks: bigint, precision: DateTimePrecision, tz?: string) {
+    this.ticks = ticks;
+    this.precision = precision;
+    if (tz !== undefined) this.tz = tz;
+    Object.freeze(this);
+  }
+
+  toISOString(): string {
+    return instantISO(this.ticks, this.precision);
+  }
+}
+
+export class DateValueImpl implements DateValue {
+  readonly days: number;
+
+  constructor(days: number) {
+    this.days = days;
+    Object.freeze(this);
+  }
+
+  toISOString(): string {
+    return civilDate(BigInt(this.days)).text;
+  }
+}
+
+strict(DecimalValueImpl.prototype, { toString: 0 });
+strict(InstantValueImpl.prototype, { toISOString: 0 });
+strict(DateValueImpl.prototype, { toISOString: 0 });
+
+/** Read a 128- or 256-bit integer from little-endian 64-bit limbs. */
+export function readWide(limbs: BigUint64Array, row: number, limbsPerValue: 2 | 4, signed: boolean): bigint {
+  const base = row * limbsPerValue;
+  let value = 0n;
+  for (let i = limbsPerValue - 1; i >= 0; i--) {
+    value = (value << 64n) | limbs[base + i]!;
+  }
+  return signed ? BigInt.asIntN(limbsPerValue * 64, value) : value;
+}
+
+/** Check bit-packed LSB-first validity bitmap. */
+export const isValidBit = (validity: Uint8Array | undefined, row: number): boolean =>
+  validity === undefined || ((validity[row >> 3]! >> (row & 7)) & 1) === 1;
+
+/** Collect every unique ArrayBuffer owned by a ColumnStorage (and optional validity). */
+export function buffersOfStorage(storage: ColumnStorage, out: Set<ArrayBuffer>): void {
+  switch (storage.kind) {
+    case "int8":
+    case "int16":
+    case "int32":
+    case "uint8":
+    case "uint16":
+    case "uint32":
+    case "int64":
+    case "uint64":
+    case "float32":
+    case "float64":
+      out.add(storage.values.buffer as ArrayBuffer);
+      break;
+    case "bool":
+      out.add(storage.bits.buffer as ArrayBuffer);
+      break;
+    case "wide":
+      out.add(storage.limbs.buffer as ArrayBuffer);
+      break;
+    case "utf8":
+      out.add(storage.offsets.buffer as ArrayBuffer);
+      out.add(storage.bytes.buffer as ArrayBuffer);
+      break;
+    case "dictionary":
+      out.add(storage.codes.buffer as ArrayBuffer);
+      buffersOfStorage(storage.dictionary, out);
+      break;
+    case "nested":
+      break;
+  }
+}
+
+// ---- Column & Table implementations -----------------------------------------
+
+export interface ColumnInit {
+  readonly info: ResultColumn;
+  readonly length: number;
+  readonly nullCount: number;
+  readonly storage: ColumnStorage;
+  readonly validity?: Uint8Array;
+  readonly readValue: (row: number) => unknown;
+  /** Optional extra buffers (e.g. inside nested children) released on detach(). */
+  readonly extraBuffers?: readonly ArrayBuffer[];
+}
+
+export interface DetachState {
+  detached: boolean;
+}
+
+const checkDetached = (state: DetachState): void => {
+  if (state.detached) fail("E-DETACHED", "This table has been detached and its buffers transferred.");
+};
+
+/** Unwrap Nullable and LowCardinality to find the semantic scalar dtype. */
+export function unwrapDtype(d: ChDtype): ChDtype {
+  let cur = d;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality") cur = cur.inner;
+  return cur;
+}
+
+export class ColumnImpl {
+  readonly #info: ResultColumn;
+  readonly #length: number;
+  readonly #nullCount: number;
+  readonly #storage: ColumnStorage;
+  readonly #validity?: Uint8Array;
+  readonly #read: (row: number) => unknown;
+  readonly #state: DetachState;
+  readonly #extraBuffers: readonly ArrayBuffer[];
+
+  constructor(init: ColumnInit, state: DetachState) {
+    this.#info = Object.freeze({ ...init.info });
+    this.#length = init.length;
+    this.#nullCount = init.nullCount;
+    this.#storage = init.storage;
+    this.#validity = init.validity;
+    this.#read = init.readValue;
+    this.#state = state;
+    this.#extraBuffers = init.extraBuffers ?? [];
+  }
+
+  get info(): ResultColumn { checkDetached(this.#state); return this.#info; }
+  get length(): number { checkDetached(this.#state); return this.#length; }
+  get nullCount(): number { checkDetached(this.#state); return this.#nullCount; }
+  get storage(): ColumnStorage { checkDetached(this.#state); return this.#storage; }
+  get validity(): Uint8Array | undefined { checkDetached(this.#state); return this.#validity; }
+
+  get(row: number): unknown {
+    checkDetached(this.#state);
+    if (!Number.isSafeInteger(row) || row < 0 || row >= this.#length) {
+      fail("E-TYPE", `Row index ${String(row)} is out of bounds for column ${JSON.stringify(this.#info.name)} of length ${this.#length}.`);
+    }
+    if (!isValidBit(this.#validity, row)) return null;
+    return this.#read(row);
+  }
+
+  toFloat64Array(options?: { readonly allowPrecisionLoss?: boolean }): Float64Array {
+    checkDetached(this.#state);
+    const allow = options?.allowPrecisionLoss === true;
+    const base = unwrapDtype(this.#info.dtype);
+    if (base.kind !== "int" && base.kind !== "float" && base.kind !== "decimal") {
+      fail("E-TYPE", `toFloat64Array() requires a numeric column, not ${this.#info.typeText}.`);
+    }
+    const out = new Float64Array(this.#length);
+    const st = this.#storage;
+    const valid = this.#validity;
+    const scale = base.kind === "decimal" ? 10 ** base.scale : 1;
+
+    for (let i = 0; i < this.#length; i++) {
+      if (!isValidBit(valid, i)) {
+        out[i] = Number.NaN;
+        continue;
+      }
+      if (st.kind === "int8" || st.kind === "int16" || st.kind === "int32" || st.kind === "uint8" || st.kind === "uint16" || st.kind === "uint32" || st.kind === "float32" || st.kind === "float64") {
+        out[i] = base.kind === "decimal" ? st.values[i]! / scale : st.values[i]!;
+      } else if (st.kind === "int64" || st.kind === "uint64") {
+        const v = st.values[i]!;
+        if (!allow && (v > MAX_SAFE || v < MIN_SAFE)) {
+          fail("E-CODEC-LOSSY", `Column ${JSON.stringify(this.#info.name)} row ${i} value ${v} exceeds 2^53.`);
+        }
+        out[i] = base.kind === "decimal" ? Number(v) / scale : Number(v);
+      } else if (st.kind === "wide") {
+        const v = readWide(st.limbs, i, st.limbsPerValue, st.signed);
+        if (!allow && (v > MAX_SAFE || v < MIN_SAFE)) {
+          fail("E-CODEC-LOSSY", `Column ${JSON.stringify(this.#info.name)} row ${i} value ${v} exceeds 2^53.`);
+        }
+        out[i] = base.kind === "decimal" ? Number(v) / scale : Number(v);
+      } else {
+        fail("E-TYPE", `toFloat64Array() cannot convert storage kind ${st.kind}.`);
+      }
+    }
+    return out;
+  }
+
+  /** @internal Collect buffers for Table.detach(). */
+  collectBuffers(out: Set<ArrayBuffer>): void {
+    buffersOfStorage(this.#storage, out);
+    if (this.#validity) out.add(this.#validity.buffer as ArrayBuffer);
+    for (const buf of this.#extraBuffers) out.add(buf);
+  }
+}
+
+strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss" });
+
+export const WITH_META = Symbol("withMeta");
+
+export class TableImpl {
+  readonly #numRows: number;
+  readonly #columns: readonly ResultColumn[];
+  readonly #meta: ResultMeta;
+  readonly #cols: readonly ColumnImpl[];
+  readonly #byName: ReadonlyMap<string, ColumnImpl>;
+  readonly #state: DetachState;
+  readonly #inits: readonly ColumnInit[];
+
+  constructor(numRows: number, colInits: readonly ColumnInit[], meta: ResultMeta, state: DetachState = { detached: false }) {
+    this.#state = state;
+    this.#inits = colInits;
+    this.#numRows = numRows;
+    this.#cols = colInits.map((init) => new ColumnImpl(init, this.#state));
+    this.#columns = Object.freeze(this.#cols.map((c) => c.info));
+    this.#byName = new Map(this.#cols.map((c) => [c.info.name, c]));
+    this.#meta = Object.freeze(meta);
+  }
+
+  /** @internal Return a view over the same buffers and detach state with updated metadata (e.g. cache: "inflight"). */
+  [WITH_META](patch: Partial<ResultMeta>): TableImpl {
+    checkDetached(this.#state);
+    return new TableImpl(this.#numRows, this.#inits, { ...this.#meta, ...patch }, this.#state);
+  }
+
+  get numRows(): number { checkDetached(this.#state); return this.#numRows; }
+  get columns(): readonly ResultColumn[] { checkDetached(this.#state); return this.#columns; }
+  get meta(): ResultMeta { checkDetached(this.#state); return this.#meta; }
+
+  col(name: string): ColumnImpl {
+    checkDetached(this.#state);
+    if (typeof name !== "string") fail("E-TYPE", `col() takes a column name string, not ${typeof name}.`);
+    const found = this.#byName.get(name);
+    if (!found) fail("E-NAME", `Result table has no column ${JSON.stringify(name)}.`, { suggestion: `Available columns: ${this.#columns.map((c) => c.name).join(", ")}.` });
+    return found;
+  }
+
+  *rows(): IterableIterator<Record<string, unknown>> {
+    checkDetached(this.#state);
+    const n = this.#numRows;
+    const cols = this.#cols;
+    const names = cols.map((c) => c.info.name);
+    for (let r = 0; r < n; r++) {
+      checkDetached(this.#state);
+      const obj: Record<string, unknown> = Object.create(null);
+      for (let c = 0; c < cols.length; c++) obj[names[c]!] = cols[c]!.get(r);
+      yield obj;
+    }
+  }
+
+  toArrow(): Uint8Array {
+    checkDetached(this.#state);
+    const codec = getArrowCodec();
+    if (!codec) notYet("Table.toArrow()", 'Import "chdf/arrow" to enable ArrowStream encoding and decoding.');
+    return codec.encode(this as unknown as Table);
+  }
+
+  detach(): readonly ArrayBuffer[] {
+    checkDetached(this.#state);
+    const buffers = new Set<ArrayBuffer>();
+    for (const c of this.#cols) c.collectBuffers(buffers);
+    this.#state.detached = true;
+    return Object.freeze([...buffers]);
+  }
+}
+
+strict(TableImpl.prototype, { col: 1, rows: 0, toArrow: 0, detach: 0 });
+
+/** Strip `LowCardinality(...)` recursively so schema drift ignores encoding wrappers (§6.2). */
+export function stripLowCardinality(typeText: string): string {
+  let prev = typeText;
+  for (;;) {
+    const next = prev.replace(/\bLowCardinality\(([^()]+|\([^()]*\))\)/g, "$1");
+    if (next === prev) return next;
+    prev = next;
+  }
+}
+
+/** Compare expected offline schema with authoritative result columns (§6.2). */
+export function computeSchemaDrift(
+  expected: readonly ResultColumn[] | undefined,
+  actual: readonly ResultColumn[],
+): readonly { readonly column: string; readonly expected: string; readonly actual: string }[] | undefined {
+  if (!expected) return undefined;
+  const byName = new Map(expected.map((c) => [c.name, c]));
+  const drift: { readonly column: string; readonly expected: string; readonly actual: string }[] = [];
+  for (const col of actual) {
+    const exp = byName.get(col.name);
+    if (!exp) continue;
+    if (stripLowCardinality(exp.typeText) !== stripLowCardinality(col.typeText)) {
+      drift.push(Object.freeze({ column: col.name, expected: exp.typeText, actual: col.typeText }));
+    }
+  }
+  return drift.length ? Object.freeze(drift) : undefined;
+}
