@@ -59,7 +59,7 @@ const sampleTable = () =>
 
 /** Where to find something that implements each interface. A receiver that refuses makes its members specified. */
 const receivers: Record<string, readonly [group: string, receiver: () => unknown]> = {
-  Frame: ["Frame verbs", () => probe],
+  Frame: ["Frame verbs", () => mockConn().attach(probe)],
   Grouped: ["Frame verbs", () => probe.groupBy("n")],
   Resampled: ["Frame verbs", () => probe.resample("1d", { on: "ts" })],
   CoreOps: ["Expressions", () => probe.c.n],
@@ -119,9 +119,12 @@ function status(receiver: unknown, path: string): Status {
       if (at === null || (typeof at !== "object" && typeof at !== "function") || !(key in at)) return "missing";
       at = (at as Record<string, unknown>)[key];
     }
-    // Everything here is pure (L10), so calling with no arguments is safe: a built
-    // member complains about its arguments, a specified one refuses by name.
-    if (typeof at === "function") (at as (this: unknown) => unknown).call(receiver);
+    // Everything non-Promise here is pure (L10), and terminals run against a mock transport that does no I/O:
+    // a built member returns (or complains about arguments), while a specified one refuses by name.
+    if (typeof at === "function") {
+      const ret = (at as (this: unknown) => unknown).call(receiver);
+      if (ret instanceof Promise) ret.catch(() => {});
+    }
     return "built";
   } catch (error) {
     return refuses(error) ? "specified" : "built";
@@ -140,8 +143,6 @@ function status(receiver: unknown, path: string): Status {
  */
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
 const WAITS: Waits = [
-  [44, "W4", ["Frame.collect", "Frame.head", "Frame.show", "Frame.scalar", "Frame.stream", "Frame.schema", "Frame.estimate", "Frame.explain"]],
-  [45, "D1", ["Frame.toArrow"]],
   // A date's `dt.floor` waits for the rule that says at which instant a date begins, as `resample` and `last` on a date do
   // (spec §5.2). The constructors packs build on arrive with the first pack that needs them, the ts pack.
   [230, "T2", ["DateAccessors.dt.floor"]],
@@ -176,6 +177,21 @@ export function waiting(members: readonly Member[], table: Waits = WAITS): Membe
 /** The groups whose members make a part of a plan: for these, not refusing is not yet being built. */
 const BUILDERS = new Set(["Frame verbs", "Expressions", "Reductions"]);
 
+/** Attached-frame execution terminals: they run a plan rather than building a plan node. */
+const TERMINALS = new Set([
+  "Frame.collect",
+  "Frame.head",
+  "Frame.show",
+  "Frame.scalar",
+  "Frame.stream",
+  "Frame.toArrow",
+  "Frame.schema",
+  "Frame.estimate",
+  "Frame.explain",
+  "Frame.values",
+  "Frame.describe",
+]);
+
 /**
  * The use of a member that does not refuse by name: it returns a frame, and the plan of that frame is a
  * permalink. Anything else is a failure of this probe, not a status: a member that neither refuses by
@@ -184,7 +200,7 @@ const BUILDERS = new Set(["Frame verbs", "Expressions", "Reductions"]);
 function proven(group: string, name: string): Status {
   const use = uses[name];
   if (!use) {
-    if (!BUILDERS.has(group)) return "built";
+    if (!BUILDERS.has(group) || TERMINALS.has(name)) return "built";
     throw new Error(`${name} does not refuse by name, and dogfood/uses.ts has no use of it. A member counts as built when a real call builds a plan: add its use.`);
   }
   const plan = use().toIR();

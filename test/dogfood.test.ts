@@ -8,13 +8,13 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { canonicalize, loadPlan, planHash } from "../src/index.ts";
+import { canonicalize, connect, loadPlan, planHash } from "../src/index.ts";
 import { coverage, line, waiting, type Member } from "../dogfood/coverage.ts";
 import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { model } from "../dogfood/model.ts";
 import { questions } from "../dogfood/queries.ts";
-import { ask, golden, load, render } from "../dogfood/report.ts";
+import { ask, golden, load, render, type Answer } from "../dogfood/report.ts";
 import { DATABASE, annotations, spec } from "../dogfood/tables.ts";
 import { COMMITTED, asCommitted, committed, dogfoodTypes, pull } from "../tools/pull.ts";
 
@@ -33,7 +33,8 @@ function pinned(name: string, actual: string): void {
 }
 
 const engine = load(fixture);
-const answers = questions.map((question) => ask(question, engine, NOW));
+const answers: Answer[] = [];
+for (const question of questions) answers.push(await ask(question, engine, NOW));
 
 for (const answer of answers) {
   test(`question ${answer.id}: ${answer.asks}`, () => {
@@ -41,6 +42,28 @@ for (const answer of answers) {
     pinned(`${answer.id}.sql`, golden(answer));
   });
 }
+
+test("D1 [fixture]: the embedded engine is a chdf Transport, and every answering question runs natively through collect() at rung 4", async () => {
+  const answering = answers.filter((a) => a.rung >= 3);
+  assert.ok(answering.length >= 16, `expected >= 16 answering questions, got ${answering.length}`);
+  for (const answer of answering) {
+    assert.equal(answer.rung, 4, `${answer.id} should answer at rung 4 (native), got ${answer.rung}`);
+  }
+  const snapshot = committed(COMMITTED.dogfood);
+  const conn = await connect({ url: "http://embedded.invalid", transport: engine.transport(), snapshot });
+  try {
+    assert.ok(conn.capabilities.serverVersion.length > 0);
+    const validated = questions.find((q) => q.id === "closing-validated")!.frame();
+    const table = await conn.attach(validated as never).collect();
+    assert.equal(table.numRows, 2);
+    assert.equal(table.meta.complete, true);
+    assert.equal(table.meta.ledger.laws.every((l) => !l.pending), true, "runtime checks ran and resolved pending laws");
+    const arrowBytes = await conn.attach(validated as never).toArrow();
+    assert.ok(arrowBytes.byteLength > 0);
+  } finally {
+    await conn.disconnect();
+  }
+});
 
 test("L11 [fixture]: every question's plan is a permalink: it loads from its bytes as the same plan, with the hash sql() reported", () => {
   let loaded = 0;
@@ -181,11 +204,11 @@ test("the report writes an issue or a pull request number as #n, so the host lin
   assert.doesNotMatch(text, /\| #\d+ \| #?\d+ \| \d+ \| #/, "counts are not references");
 });
 
-test("question doing: a claim shows its holder, its pull request, and whether it is stale", () => {
+test("question doing: a claim shows its holder, its pull request, and whether it is stale", async () => {
   assert.deepEqual({ ...row("doing", "3") }, { number: "3", title: "E1: Namespaces and completion", milestone: "M0", assignee: "ada", pull: "14", stale: "0" }, "its pull request moved yesterday, so the claim is fresh");
   assert.deepEqual({ ...row("doing", "17") }, { number: "17", title: "E3: The type table", milestone: "M0", assignee: "grace", pull: null, stale: "1" }, "four days with no activity");
   // Stale is measured from the instant the question is given, not from a clock.
-  const earlier = ask(questions.find((q) => q.id === "doing")!, engine, "2026-11-23T12:00:00Z");
+  const earlier = await ask(questions.find((q) => q.id === "doing")!, engine, "2026-11-23T12:00:00Z");
   assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["0", "0"], "two days after the last activity nothing is stale");
   // A relative time in the plan, and no instant written into the SQL: the report gives it (§11.3, #79).
   assert.match(earlier.sql ?? "", /< \{_chdf_ago0:DateTime64\(9, 'UTC'\)\}/);

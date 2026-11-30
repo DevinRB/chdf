@@ -1,5 +1,5 @@
 -- slow-days: Which days had CI runs slower than twice the mean?
--- rung 3, answers
+-- rung 4, native
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)

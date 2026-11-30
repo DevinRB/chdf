@@ -35,7 +35,7 @@ A question is on one of four rungs. Nobody promotes a question: it climbs when t
 | 1 written | It type-checks against the contracts. Building or compiling it refuses with `E-CAPABILITY`, and the report says what it waits for: a verb by name when nothing builds it, `Compiling` that verb when its plan builds and its lowering is missing | `golden/<id>.sql` holds two comment lines |
 | 2 compiles | `sql()` returns | The plan's hash, the SQL and its parameters are pinned |
 | 3 answers | The SQL runs on the engine | The answer on the fixture is pinned |
-| 4 native | `collect()` over chdf's own transport | Arrives with issue D1 |
+| 4 native | `collect()` over chdf's own transport | Typed result rows on the fixture are pinned |
 
 A question that compiles and that the engine refuses is a bug in the compiler, and the tests fail on it.
 

@@ -1,21 +1,26 @@
 // The dogfood report: load the project's own data into the embedded engine,
-// ask every question in queries.ts through chdf, and say what came back.
+// ask every question in queries.ts through chdf's own transport and collect(),
+// and say what came back.
 //
 //   node dogfood/report.ts            the fixture, printed
 //   node dogfood/report.ts --live     this repository's live data (GITHUB_TOKEN, GITHUB_REPOSITORY)
 //   node dogfood/report.ts --live --issue   and write the result to the status issue
 //
-// A question is on one of three rungs, and climbs without anyone editing it:
+// A question is on one of four rungs, and climbs without anyone editing it:
 //   1 written   it type-checks against the contracts, and waits for a capability
 //   2 compiles  sql() returns; the SQL is pinned in dogfood/golden/
 //   3 answers   the SQL runs on the engine; the answer on the fixture is pinned
+//   4 native    collect() over chdf's own transport returns typed results
 
 import { appendFileSync, readFileSync } from "node:fs";
+import type { Capabilities, Table } from "../spec/contracts.ts";
+import { buildConnection } from "../src/connect.ts";
 import { ChdfError } from "../src/index.ts";
 import { toSource } from "../src/source.ts";
 import { said } from "../src/info.ts";
 import { parseBudgets } from "../tools/budgets.ts";
 import { readLaws, runTests, suite } from "../tools/laws.ts";
+import { COMMITTED, committed } from "../tools/pull.ts";
 import { coverage, type Coverage } from "./coverage.ts";
 import { Engine, type Row } from "./engine.ts";
 import { fetchRows, lawRows, memberRows, type Rows } from "./export.ts";
@@ -27,13 +32,13 @@ import { DATABASE, ddl, type TableName } from "./tables.ts";
 export interface Answer {
   readonly id: string;
   readonly asks: string;
-  readonly rung: 1 | 2 | 3;
+  readonly rung: 1 | 2 | 3 | 4;
   /** Rung 1: what the question waits for, in the library's own words. */
   readonly waits?: string;
   readonly sql?: string;
   /** The question's plan as canonical source (spec §5.4), where it builds one. */
   readonly source?: string;
-  /** Rungs 2 and 3: the hash of the question's plan (spec §3.1). A question that does not build has no plan, so it has none. */
+  /** Rungs 2–4: the hash of the question's plan (spec §3.1). A question that does not build has no plan, so it has none. */
   readonly planHash?: string;
   readonly params?: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
   readonly rows?: readonly Row[];
@@ -51,8 +56,47 @@ export function load(rows: Rows): Engine {
   return engine;
 }
 
+const dogfoodSnapshot = committed(COMMITTED.dogfood);
+const probedCaps = new WeakMap<Engine, Promise<Capabilities>>();
+
+function capabilitiesOf(engine: Engine): Promise<Capabilities> {
+  let promise = probedCaps.get(engine);
+  if (!promise) {
+    promise = engine.transport().probe().then((r) => r.capabilities);
+    probedCaps.set(engine, promise);
+  }
+  return promise;
+}
+
+function formatCell(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object") {
+    if ("ticks" in value && "precision" in value && "toISOString" in value) {
+      return (value as { toISOString(): string }).toISOString().replace("T", " ").replace(/Z$/, "");
+    }
+    if ("days" in value && "toISOString" in value) {
+      return (value as { toISOString(): string }).toISOString();
+    }
+    if ("unscaled" in value && "scale" in value) {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+function tableToRows(result: Table<Record<string, never>>): Row[] {
+  const cols = result.columns.map((info) => ({ name: info.name, col: result.col(info.name as never) }));
+  const out: Row[] = [];
+  for (let i = 0; i < result.numRows; i++) {
+    const row: Row = {};
+    for (const { name, col } of cols) row[name] = formatCell(col.get(i));
+    out.push(row);
+  }
+  return out;
+}
+
 /** `now` is the instant "stale" and "the last seven days" are measured from: the fixture's, or the time of a live run. */
-export function ask(question: Question, engine: Engine, now: string): Answer {
+export async function ask(question: Question, engine: Engine, now: string): Promise<Answer> {
   const { id, asks } = question;
   let frame;
   let compiled;
@@ -68,7 +112,10 @@ export function ask(question: Question, engine: Engine, now: string): Answer {
   }
   const { sql, params, planHash } = compiled;
   try {
-    return { id, asks, rung: 3, source, sql, planHash, params, rows: engine.run(frame, {}, {}, {}, now) };
+    const caps = await capabilitiesOf(engine);
+    const conn = buildConnection(dogfoodSnapshot, caps, engine.transport(), { now: () => now });
+    const result = await conn.attach(frame as never).collect();
+    return { id, asks, rung: 4, source, sql, planHash, params, rows: tableToRows(result as unknown as Table<Record<string, never>>) };
   } catch (error) {
     return { id, asks, rung: 2, source, sql, planHash, params, error: String(error).split("\n")[0]! };
   }
@@ -88,7 +135,7 @@ export function table(rows: readonly Row[], empty = "_Nothing._"): string {
   return [`| ${names.join(" | ")} |`, `| ${names.map(() => "---").join(" | ")} |`, ...rows.map((row) => `| ${names.map((name) => (REFERENCES.has(name) && row[name] ? `#${row[name]}` : cell(row[name] ?? null))).join(" | ")} |`)].join("\n");
 }
 
-const RUNG = { 1: "written", 2: "compiles", 3: "answers" } as const;
+const RUNG = { 1: "written", 2: "compiles", 3: "answers", 4: "native" } as const;
 
 /**
  * What chdf knows of the tables the questions read before a row is read: `info()` of each (spec §4.4), from the catalog snapshot
@@ -127,10 +174,10 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
   const by = new Map(answers.map((answer) => [answer.id, answer]));
   const section = (id: string, title: string, empty?: string): string => {
     const answer = by.get(id);
-    if (!answer || answer.rung !== 3) return "";
+    if (!answer || answer.rung < 3) return "";
     return `### ${title}\n\n${table(answer.rows ?? [], empty)}\n`;
   };
-  const answering = answers.filter((answer) => answer.rung === 3).length;
+  const answering = answers.filter((answer) => answer.rung >= 3).length;
   const percent = Math.round((built.built / built.total) * 100);
   return [
     `Every table here is a chdf query over this repository's own issues, pull requests and workflow runs, run on an embedded ClickHouse. The questions are in [\`dogfood/queries.ts\`](../blob/main/dogfood/queries.ts). ${source}`,
@@ -227,7 +274,8 @@ if (import.meta.main) {
   const fetched = live ? await fetchRows(repository!, token!, Math.floor(Date.parse(now) / 1000)) : undefined;
   const rows: Rows = fetched ? { ...fetched, laws: lawRows(suite(readLaws(), runTests()).verdicts), members: memberRows(coverage().members, fetched.issues) } : fixture;
   const engine = load(rows);
-  const answers = questions.map((question) => ask(question, engine, now));
+  const answers: Answer[] = [];
+  for (const question of questions) answers.push(await ask(question, engine, now));
   const commit = process.env["GITHUB_SHA"]?.slice(0, 7);
   const source = live
     ? `Updated ${now.slice(0, 16).replace("T", " ")} UTC${commit ? ` at \`${commit}\`` : ""}, on ClickHouse ${engine.version()}.`
