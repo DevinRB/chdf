@@ -250,7 +250,7 @@ class Binder {
         return new Ex(node, "row", nodeType.get(node)!, false);
       // A parameter of the printer's own, bound where the plan runs (§11.3): the plan says only how far back it is.
       case "relativeTime":
-        return new Ex(node, "row", INSTANT, false);
+        return new Ex(node, "row", node.date === undefined ? INSTANT : t.Date32.rt, false);
       case "unary":
         return (ex(node.arg) as unknown as Call)[METHOD[node.op]!]!();
       case "cast": {

@@ -665,7 +665,7 @@ test("issue #114: what the second review found: floordiv refuses an argument mor
   assert.match(message(() => r.ts.dt.year({ foo: 1 } as never)), /^E-TYPE: dt\.year takes no option "foo": it takes tz\./);
 });
 
-test("issue #114: what it ruled refuses by name does, each with its name: last, resample and dt.floor on a Date, roll over time without on, a sort key's collate", () => {
+test("issue #114: what it ruled refuses by name does, each with its name: resample and dt.floor on a Date, roll over time without on, a sort key's collate; last on a Date is built (#249)", () => {
   const refused = (attempt: () => unknown): string => {
     try {
       attempt();
@@ -685,7 +685,7 @@ test("issue #114: what it ruled refuses by name does, each with its name: last, 
       "a collate in a reduction's order": refused(() => probe.c.n.first({ orderBy: [{ by: "s", collate: "en" }] })),
     },
     {
-      "last on a Date": "E-CAPABILITY: last() on a Date column",
+      "last on a Date": "no error",
       "resample on a Date": "E-CAPABILITY: resample() on a Date column",
       "dt.floor on a Date": "E-CAPABILITY: dt.floor() on a Date",
       "roll over time without on": "E-CAPABILITY: roll() over time without on",

@@ -1058,7 +1058,12 @@ class Printer {
           // A length of its own, so that the order of its keys is the same however the plan was read.
           this.relative.set(ns, (made = Object.freeze({ name, type: RELATIVE_TYPE, back: Object.freeze({ kind: "fixed" as const, ns }) })));
         }
-        return { sql: slot(made.name, made.type), rt: INSTANT };
+        if (node.date === undefined) return { sql: slot(made.name, made.type), rt: INSTANT };
+        // As a date: the first in the zone that begins at or after it, which is the day after the date of the instant before it
+        // (decision 0069). The zone is a parameter, as every value is (L8).
+        const zone = `${RESERVED}p${this.#literals++}`;
+        this.params.push({ name: zone, type: "String", value: node.date as Canonical });
+        return { sql: ["addDays(toDate32(subtractNanoseconds(", slot(made.name, made.type), ", 1), ", slot(zone, "String"), "), 1)"], rt: t.Date32.rt };
       }
       case "unary": {
         // isNull() and notNull() of an argument whose type is known, cannot hold NULL and can be made Nullable (a scalar) test it

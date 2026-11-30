@@ -842,6 +842,46 @@ test("S15 [fixture]: a relative time is now minus its length, sent as text in a 
   assert.throws(() => tableRef("market", "relative_plain", { k: t.UInt32, at: t.DateTime() }).filter((r) => r.at.ge(ago("200000d"))).sql({ now: "2026-10-06T02:30:00Z" }), /^ChdfError: E-TYPE: 2026-10-06T02:30:00Z minus 17280000000000000000 ns is before the range of DateTime64\(9, 'UTC'\)/);
 });
 
+test("S15 [fixture]: last on a Date takes a date as the instant it begins at, 00:00 in UTC or in the zone given, so that a date that begins at now is not yet in, and one that began a nanosecond before is; whatever zone the session has and however it reads dates, and the key is read (#249, decision 0069)", () => {
+  // Sixty dates from 2026-11-01, k = 0 to 59, of a Date and of a Date32, one granule each.
+  db.exec("CREATE TABLE market.dated (k UInt32, d Date, d32 Date32) ENGINE = MergeTree ORDER BY d SETTINGS index_granularity = 1");
+  db.exec("INSERT INTO market.dated SELECT number, toDate('2026-11-01') + number, toDate32('2026-11-01') + number FROM numbers(60)");
+  const dated = tableRef("market", "dated", { k: t.UInt32, d: t.Date, d32: t.Date32 });
+  const total = (frame: typeof dated) => frame.agg((r) => ({ s: r.k.sum(), n: count() }));
+  const row = (s: number, n: number) => [{ s: String(s), n: String(n) }];
+  // By hand: now is 08:00 UTC on 2026-11-30, which is midnight in Los Angeles. Seven days back, the dates that have begun in UTC
+  // are 11-24 to 11-30 (k 23 to 29); in Los Angeles 11-23 to 11-29 (k 22 to 28), as 11-30 begins at now. In Kolkata and on
+  // Kiritimati a date begins the day before in UTC, at 18:30 and at 10:00: 11-24 to 11-30. A nanosecond later Los Angeles has
+  // begun 11-30 and is past the beginning of 11-23. At 02:00, one day back, UTC has begun 11-30 alone (k 29) and Los Angeles,
+  // at 18:00 on 11-29, 11-29 alone (k 28).
+  const cases: readonly (readonly [string, string, string | undefined, readonly [number, number]])[] = [
+    ["2026-11-30T08:00:00Z", "7d", undefined, [182, 7]],
+    ["2026-11-30T08:00:00Z", "7d", "UTC", [182, 7]],
+    ["2026-11-30T08:00:00Z", "7d", "America/Los_Angeles", [175, 7]],
+    ["2026-11-30T08:00:00Z", "7d", "Asia/Kolkata", [182, 7]],
+    ["2026-11-30T08:00:00Z", "7d", "Pacific/Kiritimati", [182, 7]],
+    ["2026-11-30T08:00:00.000000001Z", "7d", "America/Los_Angeles", [182, 7]],
+    ["2026-11-30T02:00:00Z", "1d", undefined, [29, 1]],
+    ["2026-11-30T02:00:00Z", "1d", "America/Los_Angeles", [28, 1]],
+  ];
+  for (const on of ["d", "d32"] as const) {
+    for (const [now, back, tz, [sum, n]] of cases) {
+      const frame = total(dated.last(back as `${number}d`, { on, ...(tz === undefined ? {} : { tz }) }));
+      const compiled = frame.sql({ now });
+      for (const zone of ["UTC", "America/New_York", "Asia/Kolkata"]) {
+        for (const format of ["basic", "best_effort"]) {
+          const session = { session_timezone: zone, date_time_input_format: format };
+          assert.deepEqual(db.query(compiled.sql, wireParams(compiled), session), row(sum, n), `${on}, ${back} as of ${now} in ${tz ?? "the default"}, a session in ${zone} reading ${format}`);
+        }
+      }
+    }
+    // The key is read: seven dates of sixty.
+    const week = total(dated.last("7d", { on, tz: "America/Los_Angeles" }));
+    const sent = { _chdf_ago0: "2026-11-23 08:00:00.000000000", _chdf_now: "2026-11-30 08:00:00.000000000" };
+    if (on === "d") assert.match(granules(week, sent, "", "60/60", { session_timezone: "Asia/Kolkata" }), /^[78]\/60$/);
+  }
+});
+
 test("S15 [fixture]: an instant that is selected and not only compared keeps the type it was given, and is the same instant, whatever zone the session has", () => {
   // Its slot is typed in UTC, so where its type is read the printer brings it back: a CAST for a type that names a zone, and
   // through a number, which has no zone, for one that names none. A comparison takes the slot as it is.

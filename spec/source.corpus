@@ -60,6 +60,7 @@
 + chdf 0.5.0\nscan(market, trades).filter(`true`.not(), `a``b`.isNull(), fn.isNull(), count.isNull(), `x`@left.isNull())
 + chdf 0.5.0\nscan(market, trades).filter(x.eq(true), y.eq(false), z.eq(null), w.eq(10), v.eq('text'), u.eq([1, 2]), s.eq({ a: 1 }))
 + chdf 0.5.0\nscan(market, trades).filter(ts.ge(ago(1h)), a.eq(5ns), b.eq(3us), c.eq(2ms), d.eq(1s), e.eq(7m), f.eq(1d), g.eq(1w), h.eq(1q), i.eq(2y))
++ chdf 0.5.0\nscan(market, days).filter(d.ge(ago(1w, date: 'UTC')), d.lt(ago(0ns, date: 'America/Los_Angeles')))
 + chdf 0.5.0\nscan(market, trades).filter(price.gt(10))
 
 # ---- methods, calls, lambdas
@@ -156,6 +157,9 @@
 - chdf 0.5.0\nscan(market, trades).filter((x))
 - chdf 0.5.0\nscan(market, trades).filter((1) => x)
 - chdf 0.5.0\nscan(market, trades).filter(x.eq(ago()), y.eq(ago(1h, 2h)))
+- chdf 0.5.0\nscan(market, days).filter(d.ge(ago(1w, tz: 'UTC')))
+- chdf 0.5.0\nscan(market, days).filter(d.ge(ago(date: 'UTC', 1w)))
+- chdf 0.5.0\nscan(market, days).filter(d.ge(ago(1w, date: UTC)))
 - chdf 0.5.0\nscan(market, trades).select(c: case(else: 1:Int8, x))
 - chdf 0.5.0\nscan(market, trades).select(c: case(x, when: y))
 - chdf 0.5.0\nscan(market, trades).select(r: fn.f(params: [], 1:Int8))

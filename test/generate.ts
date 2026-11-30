@@ -875,8 +875,9 @@ class Drawing {
   step(): Step[] {
     const cols = this.frame.cols;
     const names = cols.map((c) => c.name);
-    // Now and then, from the stream of relative times, the last stretch of time on a time column (§11.3).
-    const times = cols.filter((c) => c.rt.kind === "time");
+    // Now and then, from the stream of relative times, the last stretch of time on a time column, or on a date, where a date
+    // stands for the instant it begins at in UTC (§11.3, decision 0069).
+    const times = cols.filter((c) => c.rt.kind === "time" || c.rt.kind === "date");
     if (times.length && this.relatives() < 0.12) {
       const draw = <T>(from: readonly T[]): T => from[Math.floor(this.relatives() * from.length)]!;
       return [{ verb: "last", back: draw(BACKS), on: draw(times).name }];
@@ -1006,8 +1007,8 @@ export function reductionCase(seed: number, options: Omit<Options, "accept"> = {
 }
 
 /** The types of a table made for the numerics: decimals of each size, integers of each width and sign, and a float. */
-/** The types of a table made for relative times (#229): instants of every precision the pool has, NULL or not, and two others. */
-export const TIME_TYPES: readonly string[] = ["DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Nullable(DateTime('UTC'))", "Nullable(DateTime64(3, 'UTC'))", "UInt8", "String"];
+/** The types of a table made for relative times (#229): instants of every precision the pool has and dates, NULL or not, and two others. */
+export const TIME_TYPES: readonly string[] = ["DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Nullable(DateTime('UTC'))", "Nullable(DateTime64(3, 'UTC'))", "Date", "Date32", "Nullable(Date)", "UInt8", "String"];
 
 const NUMERIC_TYPES = [
   "Decimal(9, 2)", "Decimal(18, 4)", "Decimal(38, 10)", "Nullable(Decimal(9, 2))", "Nullable(Decimal(18, 4))", "Nullable(Decimal(38, 10))", "Decimal(18, 4)", "Decimal(9, 2)",

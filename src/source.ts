@@ -144,7 +144,7 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
     case "var": return node["name"] as string;
     case "lit": return `${NUMBER_LIKE.test(node["value"] as string) ? node["value"] : quote(node["value"] as string)}:${node["type"]}`;
     case "param": return `$${node["name"]}${node["many"] ? "[]" : ""}${node["optional"] ? "?" : ""}${node["type"] !== undefined ? `:${node["type"]}` : ""}`;
-    case "relativeTime": return `ago(${duration(node["back"] as Obj)})`;
+    case "relativeTime": return `ago(${duration(node["back"] as Obj)}${node["date"] === undefined ? "" : `, date: ${quote(node["date"] as string)}`})`;
     case "unary": return `${ex(node["arg"]!)}.${UN[node["op"] as string]}()`;
     case "bin": return `${ex(node["lhs"]!)}.${BIN[node["op"] as string]}(${ex(node["rhs"]!)})`;
     case "decimalDiv": return `${ex(node["num"]!)}.decimalDiv(${ex(node["den"]!)}, scale: ${node["scale"]}, rounding: ${quote(node["rounding"] as string)})`;
@@ -350,8 +350,12 @@ export function parseSource(source: string, options: LoadOptions): Plan {
         }
         case "count": return { kind: "agg", kernel: "count", args: [], options: record(given, "count"), where: null, distinct: false };
         case "ago": {
-          const back = positional(given, "ago");
-          return back.length === 1 ? { kind: "relativeTime", back: json(back[0]!) } : refuse("ago takes a duration");
+          // A date in a zone, where it says: the first that begins at or after the instant (decision 0069).
+          const date = given[given.length - 1]?.name === "date" ? given[given.length - 1] : undefined;
+          const back = positional(given.filter((arg) => arg !== date), "ago");
+          if (back.length !== 1) return refuse("ago takes a duration");
+          if (date && typeof date.value !== "string") return refuse("the date of ago is a zone, in quotes");
+          return { kind: "relativeTime", back: json(back[0]!), ...(date ? { date: date.value as string } : {}) };
         }
         case "case": {
           // What it is otherwise, where it says, comes last.

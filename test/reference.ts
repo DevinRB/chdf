@@ -475,7 +475,14 @@ class Machine {
         if (this.#now === undefined) return refuse("a relative time, with no now to measure it from");
         const value = this.#now - BigInt(node.back.ns);
         if (value < -(1n << 63n)) return refuse("a relative time before the range of DateTime64(9)");
-        return { ty: parseType("DateTime64(9, 'UTC')"), at: () => value };
+        if (node.date === undefined) return { ty: parseType("DateTime64(9, 'UTC')"), at: () => value };
+        // As a date: the first that begins at or after the instant, in days since the epoch (decision 0069). The reference has the
+        // calendar of UTC alone: another zone is the server's tz database, which the engine tests pin.
+        if (node.date !== "UTC") return refuse(`a date in ${node.date}, whose calendar the reference does not keep`);
+        const day = 86_400_000_000_000n;
+        const before = value - 1n;
+        const days = (before >= 0n ? before / day : -((-before + day - 1n) / day)) + 1n;
+        return { ty: parseType("Date32"), at: () => days };
       }
       case "unary": return this.#unary(node, cols);
       case "bin": return this.#binary(node, cols);

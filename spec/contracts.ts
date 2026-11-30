@@ -737,9 +737,12 @@ export type ExprNode =
    * (§11.3). `back` may be of no length, which is now: the upper bound
    * `last` writes. Every other fixed length in a plan is more than zero, and
    * `ago()` refuses a length of zero as every length a user writes is
-   * refused; `loadPlan` reads `ns` of `"0"` here and nowhere else.
+   * refused; `loadPlan` reads `ns` of `"0"` here and nowhere else. With
+   * `date`, it is a `Date32`: the first calendar date in that zone that
+   * begins at or after the instant, which is what `last` on a `Date` compares
+   * with, a date standing for the instant it begins at (decision 0069).
    */
-  | { readonly kind: "relativeTime"; readonly back: FixedDuration }
+  | { readonly kind: "relativeTime"; readonly back: FixedDuration; readonly date?: TzName }
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: ExprNode }
   | { readonly kind: "bin"; readonly op: BinaryOp; readonly lhs: ExprNode; readonly rhs: ExprNode }
   | {
@@ -2179,8 +2182,12 @@ export interface Frame<S extends Schema = DynamicSchema> {
    * so it needs the schema: on a dynamic frame it is `E-TYPE` (§6.2).
    */
   nanToNull(): Frame<NanToNull<S>>;
-  /** Rows of the last `back` of time on the event-time column: the filter `now − back ≤ t < now`, of two relative times (§11.3). */
-  last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S> }): Frame<S>;
+  /**
+   * Rows of the last `back` of time on the event-time column: the filter `now − back ≤ t < now`, of two relative times (§11.3).
+   * On a `Date`, a date stands for the instant it begins at: 00:00 in `tz`, UTC unless given (decision 0069). On a time, a `tz`
+   * is `E-TYPE`: an instant has no zone to begin in.
+   */
+  last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string }): Frame<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: { readonly dropNull?: boolean }): Grouped<S, K>;
   /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
   agg<R extends AggRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
