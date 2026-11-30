@@ -106,6 +106,18 @@ export const questions: readonly Question[] = [
         .sortBy("pull"),
   },
   {
+    id: "closing-validated",
+    asks: "Which open pull requests close an issue, with uniqueness validated at run time?",
+    // Uses expect(law.unique(...), { check: true }) and join({ validate: true }) (W4): sql().checks holds both queries.
+    frame: () =>
+      pulls
+        .filter((r) => [r.state.is.open, r.closes.notNull()])
+        .select((r) => ({ pull: r.number, number: r.closes }))
+        .expect(law.unique("pull"), { check: true })
+        .join(issues.select("number", "status"), { on: "number", how: "left", expect: "m:1", validate: true })
+        .sortBy("pull"),
+  },
+  {
     id: "landed",
     asks: "Which pull requests say which issue they close, and in which milestone did each merged one land?",
     // A left join whose condition reads its left side (S6): a pull request that is open or was closed unmerged keeps its row, and

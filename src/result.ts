@@ -285,6 +285,38 @@ export class ColumnImpl {
 strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss" });
 
 export const WITH_META = Symbol("withMeta");
+export const SLICE = Symbol("slice");
+
+function sliceStorage(storage: ColumnStorage, limit: number): ColumnStorage {
+  switch (storage.kind) {
+    case "int8":
+    case "int16":
+    case "int32":
+    case "uint8":
+    case "uint16":
+    case "uint32":
+    case "int64":
+    case "uint64":
+    case "float32":
+    case "float64":
+      return { kind: storage.kind, values: storage.values.subarray(0, limit) } as ColumnStorage;
+    case "bool":
+      return { kind: "bool", bits: storage.bits.subarray(0, (limit + 7) >> 3) };
+    case "wide":
+      return {
+        kind: "wide",
+        limbs: storage.limbs.subarray(0, limit * storage.limbsPerValue),
+        limbsPerValue: storage.limbsPerValue,
+        signed: storage.signed,
+      };
+    case "utf8":
+      return { kind: "utf8", offsets: storage.offsets.subarray(0, limit + 1), bytes: storage.bytes };
+    case "dictionary":
+      return { kind: "dictionary", codes: storage.codes.subarray(0, limit), dictionary: storage.dictionary };
+    case "nested":
+      return storage;
+  }
+}
 
 export class TableImpl {
   readonly #numRows: number;
@@ -309,6 +341,30 @@ export class TableImpl {
   [WITH_META](patch: Partial<ResultMeta>): TableImpl {
     checkDetached(this.#state);
     return new TableImpl(this.#numRows, this.#inits, { ...this.#meta, ...patch }, this.#state);
+  }
+
+  /** @internal Zero-copy prefix view over the first `limit` rows, sharing buffers and detach state (§9.5, L6). */
+  [SLICE](limit: number, metaPatch?: Partial<ResultMeta>): TableImpl {
+    checkDetached(this.#state);
+    const n = Math.max(0, Math.min(limit, this.#numRows));
+    const sliced: ColumnInit[] = this.#inits.map((init) => {
+      let nullCount = 0;
+      let validity: Uint8Array | undefined;
+      if (init.validity) {
+        for (let i = 0; i < n; i++) if (!isValidBit(init.validity, i)) nullCount++;
+        if (nullCount > 0) validity = init.validity.subarray(0, (n + 7) >> 3);
+      }
+      return {
+        info: init.info,
+        length: n,
+        nullCount,
+        storage: sliceStorage(init.storage, n),
+        ...(validity ? { validity } : {}),
+        readValue: init.readValue,
+        ...(init.extraBuffers ? { extraBuffers: init.extraBuffers } : {}),
+      };
+    });
+    return new TableImpl(n, sliced, metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta, this.#state);
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }

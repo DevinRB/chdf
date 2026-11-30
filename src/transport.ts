@@ -134,8 +134,9 @@ export function unframeJsonPackets(bytes: Uint8Array): {
     if (kind === "progress") {
       const p = pkt["progress"] as Record<string, string> | undefined;
       if (p) {
+        // ClickHouse omits zero-valued fields (e.g. result_rows on a 0-row query), so absent result_rows means 0.
         const resultRows = p["result_rows"] !== undefined ? Number(p["result_rows"]) : 0;
-        finalResultRows = p["result_rows"] !== undefined ? resultRows : finalResultRows;
+        finalResultRows = resultRows;
         progress.push(Object.freeze({
           source: "server",
           elapsedMs: p["elapsed_ns"] ? Number(p["elapsed_ns"]) / 1e6 : 0,
@@ -166,6 +167,52 @@ export function unframeJsonPackets(bytes: Uint8Array): {
 }
 
 /**
+ * §9.4 Rule 2: Read one chunk from a ReadableStreamDefaultReader with an idle timeout
+ * that resets on every chunk and aborts the request on expiry.
+ */
+function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  abortController: AbortController,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (idleTimeoutMs <= 0 || !Number.isFinite(idleTimeoutMs)) return reader.read();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      abortController.abort();
+      reject(new ChdfError("E-STREAM-TRUNCATED", `Stream stalled for ${idleTimeoutMs}ms without receiving a byte (§9.4 rule 2).`));
+    }, idleTimeoutMs);
+    reader.read().then(
+      (res) => { clearTimeout(timer); resolve(res); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
+
+/** §9.4 Rule 1 error classification: server exception in partial bytes -> E-SERVER, else E-STREAM-TRUNCATED. */
+function throwReadFailure(err: unknown, partial: Uint8Array, queryId: string, tag: string | null, framed: boolean): never {
+  if (err instanceof ChdfError) throw err;
+  if (framed) {
+    const u = unframeJsonPackets(partial);
+    if (u.exception !== null) {
+      const exc = parseServerException(u.exception);
+      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
+    }
+  }
+  const block = findExceptionBlock(partial, tag);
+  if (block) {
+    const exc = parseServerException(block.message);
+    fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
+  }
+  const text = decodeUtf8(partial);
+  if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) {
+    const exc = parseServerException(text);
+    fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
+  }
+  fail("E-STREAM-TRUNCATED", `Response body read failed: ${err instanceof Error ? err.message : String(err)}`);
+}
+
+/**
  * §9.4 Rules 1 & 2: Read a fetch Response body with an idle timeout that starts
  * after headers arrive and resets on every chunk.
  */
@@ -175,52 +222,44 @@ async function readBodyWithIdleTimeout(
   queryId: string,
   tag: string | null,
   abortController: AbortController,
+  framed = false,
 ): Promise<Uint8Array> {
   if (!response.body) return new Uint8Array(0);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const readNext = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
-    if (idleTimeoutMs <= 0 || !Number.isFinite(idleTimeoutMs)) return reader.read();
-    return new Promise((resolve, reject) => {
-      timer = setTimeout(() => {
-        abortController.abort();
-        reject(new ChdfError("E-STREAM-TRUNCATED", `Stream stalled for ${idleTimeoutMs}ms without receiving a byte (§9.4 rule 2).`));
-      }, idleTimeoutMs);
-      reader.read().then(
-        (res) => { clearTimeout(timer); resolve(res); },
-        (err) => { clearTimeout(timer); reject(err); },
-      );
-    });
-  };
-
   try {
     for (;;) {
-      const { done, value } = await readNext();
+      const { done, value } = await readChunkWithIdleTimeout(reader, idleTimeoutMs, abortController);
       if (done) break;
       if (value && value.length) chunks.push(value);
     }
   } catch (err) {
-    if (err instanceof ChdfError) throw err;
-    // Rule 1: rejected read is E-STREAM-TRUNCATED, unless partial bytes carry server exception (rules 3/4/5 -> E-SERVER).
-    const partial = concatBytes(chunks);
-    const block = findExceptionBlock(partial, tag);
-    if (block) {
-      const exc = parseServerException(block.message);
-      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
-    }
-    const text = decodeUtf8(partial);
-    if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) {
-      const exc = parseServerException(text);
-      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
-    }
-    fail("E-STREAM-TRUNCATED", `Response body read failed: ${err instanceof Error ? err.message : String(err)}`);
+    throwReadFailure(err, concatBytes(chunks), queryId, tag, framed);
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
   return concatBytes(chunks);
+}
+
+/** Parse optional `X-ClickHouse-Summary` JSON header. */
+function parseSummaryHeader(header: string | null): {
+  readonly resultRows?: number;
+  readonly summary: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
+} | undefined {
+  if (!header) return undefined;
+  try {
+    const parsed = JSON.parse(header) as Record<string, string>;
+    return {
+      ...(parsed["result_rows"] !== undefined ? { resultRows: Number(parsed["result_rows"]) } : {}),
+      summary: Object.freeze({
+        ...(parsed["elapsed_ns"] !== undefined ? { elapsedMs: Number(parsed["elapsed_ns"]) / 1e6 } : {}),
+        ...(parsed["read_rows"] !== undefined ? { rowsRead: BigInt(parsed["read_rows"]) } : {}),
+        ...(parsed["read_bytes"] !== undefined ? { bytesRead: BigInt(parsed["read_bytes"]) } : {}),
+      }),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -292,34 +331,82 @@ export function verifyResponsePayload(input: {
 
   // Rule 7: Summary header row count (valid only under wait_end_of_query=1 buffering) & stats.
   let summary: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint } | undefined;
-  const isBuffered = input.buffered ?? (input.codec === "row_binary" || input.codec === "json_compact");
-  if (input.summaryHeader) {
-    try {
-      const parsed = JSON.parse(input.summaryHeader) as Record<string, string>;
-      if (!input.framed && isBuffered && parsed["result_rows"] !== undefined) {
-        expectedRows = Number(parsed["result_rows"]);
-      }
-      summary = Object.freeze({
-        ...(parsed["elapsed_ns"] !== undefined ? { elapsedMs: Number(parsed["elapsed_ns"]) / 1e6 } : {}),
-        ...(parsed["read_rows"] !== undefined ? { rowsRead: BigInt(parsed["read_rows"]) } : {}),
-        ...(parsed["read_bytes"] !== undefined ? { bytesRead: BigInt(parsed["read_bytes"]) } : {}),
-      });
-    } catch {
-      // Ignore unparseable summary header.
+  const isBuffered = input.buffered ?? (!input.framed && (input.codec === "row_binary" || input.codec === "json_compact"));
+  const hdr = parseSummaryHeader(input.summaryHeader);
+  if (hdr) {
+    if (!input.framed && isBuffered && hdr.resultRows !== undefined) {
+      expectedRows = hdr.resultRows;
     }
+    summary = hdr.summary;
+  }
+  if (!summary && progress.length) {
+    const last = progress[progress.length - 1]!;
+    summary = Object.freeze({
+      elapsedMs: last.elapsedMs,
+      ...(last.rowsRead !== undefined ? { rowsRead: last.rowsRead } : {}),
+      ...(last.bytesRead !== undefined ? { bytesRead: last.bytesRead } : {}),
+    });
   }
 
   return { payload, expectedRows, progress, ...(summary ? { summary } : {}) };
 }
 
 /** Extended response metadata carried alongside TransportResponse when available. */
-export const responseMeta = new WeakMap<
-  TransportResponse,
-  {
-    readonly expectedRows: number | null;
-    readonly summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
+export interface WireResponseMeta {
+  expectedRows: number | null;
+  summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
+}
+
+export const responseMeta = new WeakMap<TransportResponse, WireResponseMeta>();
+
+/** Unbounded async push-queue for live `TransportResponse.progress` delivery without backpressure stalls. */
+function createProgressQueue() {
+  const buf: QueryProgress[] = [];
+  const waiters: ((res: IteratorResult<QueryProgress>) => void)[] = [];
+  let done = false;
+  return {
+    push(p: QueryProgress): void {
+      if (done) return;
+      const w = waiters.shift();
+      if (w) w({ value: p, done: false });
+      else buf.push(p);
+    },
+    end(): void {
+      if (done) return;
+      done = true;
+      while (waiters.length) waiters.shift()!({ value: undefined as never, done: true });
+    },
+    iterable: {
+      [Symbol.asyncIterator](): AsyncIterableIterator<QueryProgress> {
+        return {
+          [Symbol.asyncIterator]() { return this; },
+          next(): Promise<IteratorResult<QueryProgress>> {
+            if (buf.length) return Promise.resolve({ value: buf.shift()!, done: false });
+            if (done) return Promise.resolve({ value: undefined as never, done: true });
+            return new Promise((resolve) => waiters.push(resolve));
+          },
+        };
+      },
+    } as AsyncIterable<QueryProgress>,
+  };
+}
+
+/** Keep at most the last `maxBytes` bytes for O(1)-memory §9.4 rule 5 exception block scanning on large streams. */
+function appendTail(tail: Uint8Array, chunk: Uint8Array, maxBytes = 131_072): Uint8Array {
+  if (chunk.length >= maxBytes) return chunk.subarray(chunk.length - maxBytes);
+  const total = tail.length + chunk.length;
+  if (total <= maxBytes) {
+    const out = new Uint8Array(total);
+    out.set(tail, 0);
+    out.set(chunk, tail.length);
+    return out;
   }
->();
+  const keep = maxBytes - chunk.length;
+  const out = new Uint8Array(maxBytes);
+  out.set(tail.subarray(tail.length - keep), 0);
+  out.set(chunk, keep);
+  return out;
+}
 
 // ---- Direct HTTP Transport --------------------------------------------------
 
@@ -413,7 +500,8 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
 
       // Apply capability-gated transport settings (§9.2, §9.3, §9.4 rule 7).
       const caps = probedCaps;
-      const buffered = request.small || codec === "row_binary";
+      const framed = settings["framing_output_format"] === "JSONEachPacketBase64";
+      const buffered = !framed && (request.small || codec === "row_binary");
       if (buffered) settings["wait_end_of_query"] = "1";
       if (caps?.settings.find((s) => s.name === "enable_http_compression")?.changeable) {
         settings["enable_http_compression"] = "1";
@@ -434,6 +522,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const params = wireParams({ params: q.params, unbound: q.unbound });
 
       const { controller, cleanup } = linkAbort(request.signal);
+      let keepCleanup = false;
       try {
         const req = await encodeHttpRequest({
           baseUrl,
@@ -451,38 +540,183 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           signal: controller.signal,
         });
         const tag = res.headers.get("x-clickhouse-exception-tag");
-        const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller);
-        const verified = verifyResponsePayload({
-          status: res.status,
-          exceptionCodeHeader: res.headers.get("x-clickhouse-exception-code"),
-          exceptionTagHeader: tag,
-          summaryHeader: res.headers.get("x-clickhouse-summary"),
-          body,
-          codec,
-          framed: false,
-          buffered,
-          queryId: request.queryId,
-        });
+        const excCode = res.headers.get("x-clickhouse-exception-code");
+        const sumHdr = res.headers.get("x-clickhouse-summary");
 
-        async function* oneBatch(): AsyncIterable<Uint8Array> {
-          yield verified.payload;
-        }
-        async function* progressStream(): AsyncIterable<QueryProgress> {
-          for (const p of verified.progress) yield p;
+        // Rule 3: immediate HTTP >= 400 or X-ClickHouse-Exception-Code failure on any tier.
+        if (res.status >= 400 || excCode !== null) {
+          const errBody = await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, framed);
+          verifyResponsePayload({
+            status: res.status,
+            exceptionCodeHeader: excCode,
+            exceptionTagHeader: tag,
+            summaryHeader: sumHdr,
+            body: errBody,
+            codec,
+            framed,
+            buffered,
+            queryId: request.queryId,
+          });
         }
 
-        const out: TransportResponse = Object.freeze({
-          codec,
-          batches: oneBatch(),
-          ...(verified.progress.length ? { progress: progressStream() } : {}),
-        });
-        responseMeta.set(out, {
-          expectedRows: buffered ? verified.expectedRows : null,
-          ...(verified.summary ? { summary: verified.summary } : {}),
-        });
+        // Tier A: Buffered (wait_end_of_query=1) — RowBinary fallback & small interactive queries.
+        if (buffered) {
+          const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, false);
+          const verified = verifyResponsePayload({
+            status: res.status,
+            exceptionCodeHeader: excCode,
+            exceptionTagHeader: tag,
+            summaryHeader: sumHdr,
+            body,
+            codec,
+            framed: false,
+            buffered: true,
+            queryId: request.queryId,
+          });
+          async function* oneBatch(): AsyncIterable<Uint8Array> {
+            yield verified.payload;
+          }
+          const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
+          responseMeta.set(out, {
+            expectedRows: verified.expectedRows,
+            ...(verified.summary ? { summary: verified.summary } : {}),
+          });
+          return out;
+        }
+
+        // Tier B: Framed (JSONEachPacketBase64) — live progress packets + verified terminal progress (§9.4 rule 4).
+        if (framed) {
+          const pQueue = createProgressQueue();
+          const hdrSummary = parseSummaryHeader(sumHdr)?.summary;
+          const metaBox: WireResponseMeta = { expectedRows: null, ...(hdrSummary ? { summary: hdrSummary } : {}) };
+          keepCleanup = true;
+          async function* framedBatches(): AsyncIterable<Uint8Array> {
+            const reader = res.body?.getReader();
+            let tail: Uint8Array = new Uint8Array(0);
+            let pendingText = "";
+            let lastPacket: string | null = null;
+            let finalResultRows: number | null = null;
+            try {
+              if (reader) {
+                for (;;) {
+                  let readRes: ReadableStreamReadResult<Uint8Array>;
+                  try {
+                    readRes = await readChunkWithIdleTimeout(reader, idleTimeoutMs, controller);
+                  } catch (err) {
+                    throwReadFailure(err, tail, request.queryId, tag, true);
+                  }
+                  if (readRes.done) break;
+                  const chunk = readRes.value;
+                  if (!chunk || !chunk.length) continue;
+                  tail = appendTail(tail, chunk);
+                  pendingText += decodeLatin1(chunk);
+                  let nl: number;
+                  while ((nl = pendingText.indexOf("\n")) >= 0) {
+                    const line = pendingText.slice(0, nl);
+                    pendingText = pendingText.slice(nl + 1);
+                    if (!line) continue;
+                    let pkt: Record<string, unknown>;
+                    try {
+                      pkt = JSON.parse(line) as Record<string, unknown>;
+                    } catch {
+                      fail("E-STREAM-TRUNCATED", "Framed response failed verification: a framed packet line is not valid JSON.");
+                    }
+                    if (pkt === null || typeof pkt !== "object" || typeof pkt["packet"] !== "string" || !(pkt["packet"] in pkt)) {
+                      fail("E-STREAM-TRUNCATED", "Framed response failed verification: a framed line is not a ClickHouse packet.");
+                    }
+                    const kind = pkt["packet"] as string;
+                    lastPacket = kind;
+                    if (kind === "exception") {
+                      const exc = parseServerException(String(pkt["exception"]));
+                      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
+                    }
+                    if (kind === "progress") {
+                      const p = pkt["progress"] as Record<string, string> | undefined;
+                      if (p) {
+                        const resultRows = p["result_rows"] !== undefined ? Number(p["result_rows"]) : 0;
+                        finalResultRows = resultRows;
+                        const prog: QueryProgress = Object.freeze({
+                          source: "server",
+                          elapsedMs: p["elapsed_ns"] ? Number(p["elapsed_ns"]) / 1e6 : 0,
+                          rowsReceived: resultRows,
+                          ...(p["read_rows"] !== undefined ? { rowsRead: BigInt(p["read_rows"]) } : {}),
+                          ...(p["read_bytes"] !== undefined ? { bytesRead: BigInt(p["read_bytes"]) } : {}),
+                          ...(p["total_rows_to_read"] !== undefined ? { totalRowsToRead: BigInt(p["total_rows_to_read"]) } : {}),
+                        });
+                        pQueue.push(prog);
+                        metaBox.summary = Object.freeze({
+                          elapsedMs: prog.elapsedMs,
+                          ...(prog.rowsRead !== undefined ? { rowsRead: prog.rowsRead } : {}),
+                          ...(prog.bytesRead !== undefined ? { bytesRead: prog.bytesRead } : {}),
+                        });
+                      }
+                    } else if (kind === "data" || kind === "totals" || kind === "extremes") {
+                      const decoded = decodeBase64Strict(pkt["data"] as string);
+                      if (!decoded) fail("E-STREAM-TRUNCATED", "Framed response failed verification: a framed data packet is not valid base64.");
+                      if (kind === "data" && decoded.length) yield decoded;
+                    }
+                  }
+                }
+              }
+              if (pendingText.length > 0) {
+                fail("E-STREAM-TRUNCATED", "Framed response failed verification: the last line of the framed stream has no newline.");
+              }
+              if (lastPacket !== "progress" || finalResultRows === null) {
+                fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).");
+              }
+              metaBox.expectedRows = finalResultRows;
+            } finally {
+              pQueue.end();
+              if (reader) {
+                try { reader.releaseLock(); } catch { /* ignore */ }
+              }
+              cleanup();
+            }
+          }
+          const out: TransportResponse = Object.freeze({ codec, batches: framedBatches(), progress: pQueue.iterable });
+          responseMeta.set(out, metaBox);
+          return out;
+        }
+
+        // Tier C: Raw streaming ArrowStream — live chunk delivery, per-chunk idle timeout, rule 1 & rule 5 detection.
+        const hdrSummary = parseSummaryHeader(sumHdr)?.summary;
+        keepCleanup = true;
+        async function* rawStreamBatches(): AsyncIterable<Uint8Array> {
+          const reader = res.body?.getReader();
+          let tail: Uint8Array = new Uint8Array(0);
+          try {
+            if (reader) {
+              for (;;) {
+                let readRes: ReadableStreamReadResult<Uint8Array>;
+                try {
+                  readRes = await readChunkWithIdleTimeout(reader, idleTimeoutMs, controller);
+                } catch (err) {
+                  throwReadFailure(err, tail, request.queryId, tag, false);
+                }
+                if (readRes.done) break;
+                const chunk = readRes.value;
+                if (!chunk || !chunk.length) continue;
+                tail = appendTail(tail, chunk);
+                yield chunk;
+              }
+            }
+            const block = findExceptionBlock(tail, tag);
+            if (block) {
+              const exc = parseServerException(block.message);
+              fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
+            }
+          } finally {
+            if (reader) {
+              try { reader.releaseLock(); } catch { /* ignore */ }
+            }
+            cleanup();
+          }
+        }
+        const out: TransportResponse = Object.freeze({ codec, batches: rawStreamBatches() });
+        responseMeta.set(out, { expectedRows: null, ...(hdrSummary ? { summary: hdrSummary } : {}) });
         return out;
       } finally {
-        cleanup();
+        if (!keepCleanup) cleanup();
       }
     },
   });
@@ -535,16 +769,7 @@ export class Scheduler {
     this.#limit = Math.max(1, concurrency);
   }
 
-  /** Run `work` respecting concurrency cap, optional dedup `key`, and optional latest-wins `slot`. */
-  async run<T>(
-    work: (signal: AbortSignal) => Promise<T>,
-    options: { readonly key?: string; readonly slot?: string; readonly signal?: AbortSignal } = {},
-  ): Promise<{ readonly value: T; readonly deduped: boolean }> {
-    if (options.key && this.#inflight.has(options.key)) {
-      const value = (await this.#inflight.get(options.key)!) as T;
-      return { value, deduped: true };
-    }
-
+  #begin(options: { readonly slot?: string; readonly signal?: AbortSignal }) {
     const controller = new AbortController();
     this.#all.add(controller);
 
@@ -560,17 +785,49 @@ export class Scheduler {
       else options.signal.addEventListener("abort", onOuterAbort, { once: true });
     }
 
+    const wait = this.#active >= this.#limit ? new Promise<void>((resolve) => this.#queue.push(resolve)) : undefined;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.#active--;
+      const next = this.#queue.shift();
+      if (next) next();
+      if (options.slot && this.#slots.get(options.slot) === controller) this.#slots.delete(options.slot);
+      this.#all.delete(controller);
+      if (options.signal) options.signal.removeEventListener("abort", onOuterAbort);
+    };
+    return { controller, wait, release };
+  }
+
+  /** Acquire a concurrency slot, optional latest-wins `slot`, and linked `AbortSignal`; caller must call `release()`. */
+  async acquire(
+    options: { readonly slot?: string; readonly signal?: AbortSignal } = {},
+  ): Promise<{ readonly signal: AbortSignal; readonly release: () => void }> {
+    const { controller, wait, release } = this.#begin(options);
+    if (wait) await wait;
+    this.#active++;
+    return { signal: controller.signal, release };
+  }
+
+  /** Run `work` respecting concurrency cap, optional dedup `key`, and optional latest-wins `slot`. */
+  async run<T>(
+    work: (signal: AbortSignal) => Promise<T>,
+    options: { readonly key?: string; readonly slot?: string; readonly signal?: AbortSignal } = {},
+  ): Promise<{ readonly value: T; readonly deduped: boolean }> {
+    if (options.key && this.#inflight.has(options.key)) {
+      const value = (await this.#inflight.get(options.key)!) as T;
+      return { value, deduped: true };
+    }
+
+    const { controller, wait, release } = this.#begin(options);
     const promise = (async () => {
-      if (this.#active >= this.#limit) {
-        await new Promise<void>((resolve) => this.#queue.push(resolve));
-      }
+      if (wait) await wait;
       this.#active++;
       try {
         return await work(controller.signal);
       } finally {
-        this.#active--;
-        const next = this.#queue.shift();
-        if (next) next();
+        release();
       }
     })();
 
@@ -580,9 +837,6 @@ export class Scheduler {
       return { value, deduped: false };
     } finally {
       if (options.key && this.#inflight.get(options.key) === promise) this.#inflight.delete(options.key);
-      if (options.slot && this.#slots.get(options.slot) === controller) this.#slots.delete(options.slot);
-      this.#all.delete(controller);
-      if (options.signal) options.signal.removeEventListener("abort", onOuterAbort);
     }
   }
 

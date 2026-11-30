@@ -1509,11 +1509,9 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
   const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
   const waiting: Record<string, AnyFrame> = {
     "Compiling a condition on both sides of a left join": probe.join(other, { on: "n", how: "left", where: (l, r) => l.n.lt(r.n) }),
-    "Compiling join({ validate: true })": probe.join(other, { on: "n", validate: true }),
     "Compiling asofJoin()": probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique" }),
     "Compiling union()": probe.union(probe),
     "Compiling latestBy()": probe.latestBy({ key: "s", orderBy: "ts" }),
-    "Compiling expect(law.unique(...), { check: true })": probe.expect(law.unique("n"), { check: true }),
     "Compiling resample()": probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })),
     "Compiling when() and fillNull()": probe.select((r) => ({ v: r.q.fillNull(0) })),
     "Compiling at()": probe.select((r) => ({ v: r.m.at("k") })),

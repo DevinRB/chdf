@@ -276,8 +276,6 @@ const NEGATIVE: readonly Negative[] = [
   // E-CAPABILITY: what is built and has no lowering yet refuses by name, in pass 1, so no SQL is half written.
   { what: "S6, S27: a join on a String key beside a FixedString one, whose meaning waits for the owner (#221)", code: "E-CAPABILITY", says: /Compiling a join on the key "s", which is String on the left and FixedString\(3\) on the right/, built: () => tableRef("market", "shapes", { s: t.String }).join(tableRef("market", "fixed", { s: t.FixedString(3) }), { on: "s" }) },
   { what: "S6: a condition on both sides of a left join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling a condition on both sides of a left join/, built: () => frame.join(trades, { on: "symbol", how: "left", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }) as Frame).toIR().root },
-  // Pass 1 takes it, as it takes a law with { check: true }: what refuses it is the printer's caller, which has no query to count with.
-  { what: "S7: a join that validates its cardinality", code: "E-CAPABILITY", says: /Compiling join\(\{ validate: true \}\)/, built: () => frame.join(trades, { on: "symbol", validate: true }) },
   // A column in a join's condition says which side it reads: one taken from a frame and not from the callback's rows names neither.
   { what: "a column in a join's condition that names neither side", code: "E-NAME", says: /names neither side/, built: () => frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }) as Frame).toIR().root },
   // A reference taken from one side of a join stands in that join's condition, and nowhere else (spec §5.1).
@@ -297,8 +295,6 @@ const NEGATIVE: readonly Negative[] = [
   { what: "§5.3: first under distinct", code: "E-COMBO", says: /a distinct value stands in many rows/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }).distinct() })), loaded: distinctly((sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root) },
   // A halflife in time is measured on the first key of the order (decision 0058).
   { what: "ewm with a halflife in time, ordered first by a key that is not a time", code: "E-TYPE", says: /measures it on the first key of its order, and that key is UInt32, not a time/, built: () => sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })) as Frame).toIR().root },
-  // Pass 1 takes it: what refuses it is the printer's caller, which has no query to check it with (test/evidence.test.ts holds the plan as data).
-  { what: "a law that only a query can check", code: "E-CAPABILITY", says: /\{ check: true \}/, built: () => frame.expect(law.unique("symbol"), { check: true }) },
 
   // E-ORDER: what depends on the order of rows needs an order that is total within its partition (S1, L7), and pass 1 says so before it refuses the operation by name.
   { what: "S1: first with no orderBy, on a frame with no event time", code: "E-ORDER", says: /has none/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
@@ -365,8 +361,8 @@ test("the plan-compile negative suite: every plan error spec §13 names for what
     if (c.built && c.loaded !== undefined) twice++;
   }
   // The table, as it is reported: so a case added or lost shows.
-  assert.deepEqual(byCode, { "E-NAME": 20, "E-DUPCOL": 9, "E-TYPE": 77, "E-COMBO": 13, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 6, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
-  assert.deepEqual([NEGATIVE.length, twice, atLoad], [166, 124, 21]);
+  assert.deepEqual(byCode, { "E-NAME": 20, "E-DUPCOL": 9, "E-TYPE": 77, "E-COMBO": 13, "E-VALUE": 10, "E-PARAM": 20, "E-CAPABILITY": 4, "E-ORDER": 3, "E-LAW": 2, "E-IR": 6 });
+  assert.deepEqual([NEGATIVE.length, twice, atLoad], [164, 124, 21]);
 });
 
 test("S27 [fixture]: a NaN written or bound in a comparison or a list is E-TYPE with the fix isNaN(), and a NaN is still a value everywhere else", () => {
@@ -679,7 +675,7 @@ test("pass 1 is its own function: it returns the bound plan and writes no SQL, a
   const built = frame.filter((row: Row) => [row.side.eq(p("side")), row.qty.gt(optional("lo")), row.symbol.isIn(optional("symbols"))]).groupBy("symbol").agg((row: Row) => ({ n: count(), mean: row.price.mean() })) as Frame;
   const root = built.toIR().root as never;
   const bound = bind(root, sources, new Map<string, unknown>([["side", "BUY"], ["symbols", undefined]]));
-  assert.deepEqual(Object.keys(bound).sort(), ["cols", "facts", "flagged", "omitted", "params", "proof", "root", "seen", "sources", "unbound", "user"]);
+  assert.deepEqual(Object.keys(bound).sort(), ["cols", "facts", "flagged", "omitted", "params", "pendingChecks", "proof", "root", "seen", "sources", "unbound", "user"]);
   assert.equal(JSON.stringify(bound).includes("SELECT"), false);
   assert.deepEqual(bound.cols.map((c) => [c.name, c.rt.text, c.rt.nullable]), [["symbol", "String", false], ["n", "UInt64", false], ["mean", "Float64", true]]);
   assert.deepEqual([...bound.user].map(([name, u]) => [name, u.type, u.optional]), [["side", SIDE, false], ["lo", "UInt32", true], ["symbols", "Array(String)", true]]);

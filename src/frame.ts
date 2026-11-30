@@ -139,7 +139,7 @@ export function declareRoles(cols: readonly Col[], names: ReadonlySet<string>, t
 export let factsOf: (frame: Fr) => Facts;
 /** Execution hook supplied by a Connection when a frame is attached (spec §4.1). */
 export interface FrameExecutor {
-  readonly collect: (frame: Fr, options?: ExecOptions) => Promise<ResultTable>;
+  readonly collect: (frame: Fr, options?: ExecOptions & { readonly maxRows?: number }) => Promise<ResultTable>;
   readonly terminal?: (name: string, frame: Fr, args: readonly unknown[]) => unknown;
 }
 
@@ -787,7 +787,7 @@ export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: Read
 }
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
-// On an attached frame, `collect` executes via the connection's transport; other terminals delegate or wait for W4/M3.
+// On an attached frame, built terminals delegate to the connection's FrameExecutor; M3 discovery terminals wait.
 for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
   Object.defineProperty(Fr.prototype, name, {
     value(this: Fr, ...args: unknown[]) {
@@ -795,22 +795,28 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
       if (!exec) {
         throw new ChdfError("E-OFFLINE", `${name}() needs a connection, and this frame has none.`, { suggestion: "Use sql() to compile it, or attach it with connection.attach(frame)." });
       }
-      if (name === "collect") return exec.collect(this, args[0] as ExecOptions | undefined);
+      if (name === "collect") return exec.collect(this, args[0] as (ExecOptions & { readonly maxRows?: number }) | undefined);
       if (exec.terminal) return exec.terminal(name, this, args);
       return notYet(`Frame.${name}()`);
     },
+    writable: true,
+    configurable: true,
   });
 }
 // What the contracts specify and this build does not have yet: the causal check (§8).
 Object.defineProperty(Fr.prototype, "checkCausal", { value: () => notYet("checkCausal()") });
-// What each verb takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`, `sortBy`
-// and `union` take many: their contracts have a rest parameter.
+// What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`,
+// `sortBy` and `union` take many: their contracts have a rest parameter.
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress";
 strict(Fr.prototype, {
   col: 1, rename: 1, assign: 1, limit: "2 offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
+  collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
+  stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
+  explain: `1 ${EXEC_OPTS} indexes`,
 });
 strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);

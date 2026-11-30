@@ -14,7 +14,7 @@
 
 import type { Advisory, Codec, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
-import { allowedCalls, checkFunction, serverFunctions, type Functions } from "./classify.ts";
+import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
@@ -22,7 +22,7 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
-import { print, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type ParamInfo, type Seen, type UserParam } from "./sql.ts";
+import { print, quote, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Seen, type UserParam } from "./sql.ts";
 import { ANY, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -184,20 +184,6 @@ function leavesOf(node: Node, found: Node[] = []): Node[] {
   return found;
 }
 
-/** Whether a join of the plan validates its cardinality (S7), which is a query of its own. A loop (L13). */
-function validates(root: PlanNode): boolean {
-  const todo: PlanNode[] = [root];
-  while (todo.length) {
-    const node = todo.pop()!;
-    if (node.kind === "join" && node.validate) return true;
-    if ("source" in node) todo.push(node.source);
-    else if (node.kind === "join" || node.kind === "asofJoin") todo.push(node.left, node.right);
-    else if (node.kind === "union") todo.push(...node.inputs);
-  }
-  return false;
-}
-
-
 // ---- the plan, given again to the builders ------------------------------------------
 
 /** The expressions an order-dependent node holds: what it reads, its partition and its order. */
@@ -225,6 +211,8 @@ class Binder {
   readonly inlineParams = new Map<string, string>();
   /** The parameters that stand as an operand of a comparison or in a list, where a NaN is refused (S27). */
   readonly compared = new Set<string>();
+  /** Pending runtime law checks (`expect(..., { check: true })`) and join validations (`join({ validate: true })`). */
+  readonly pendingChecks: PendingCheckSpec[] = [];
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
@@ -485,7 +473,13 @@ class Binder {
       case "limit": return frame.limit(node.n, { offset: node.offset });
       case "annotate": return frame.withRoles(node.roles);
       // Laws, stated again in their order: one node, held to the frame they were stated on.
-      case "expect": return node.laws.reduce((made, { law, atLeast }) => made.expect({ law }, atLeast === "checked" ? { check: true } : atLeast === "assumed" ? { assume: true } : undefined), frame);
+      case "expect": {
+        const beforeCount = proofOf(frame).laws.length;
+        const made = node.laws.reduce((m, { law, atLeast }) => m.expect({ law }, atLeast === "checked" ? { check: true } : atLeast === "assumed" ? { assume: true } : undefined), frame);
+        const pending = proofOf(made).laws.slice(beforeCount).filter((entry) => entry.pending).map((entry) => entry.law);
+        if (pending.length) this.pendingChecks.push({ source: node.source, laws: pending });
+        return made;
+      }
       case "join": {
         const right = this.frame(node.right);
         const where = (): Ex[] => {
@@ -514,6 +508,13 @@ class Binder {
         if (this.#advice && (node.how === "inner" || node.how === "left") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
           this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7).`, suggestion: fixFor("A-FANOUT") }));
         }
+        if (node.validate) {
+          this.pendingChecks.push({
+            source: node.right,
+            laws: [{ kind: "unique", keys: node.on.map((k) => ident(k)) }],
+            ignoreNullKeys: !node.nullsEqual,
+          });
+        }
         return joined;
       }
       default: return notYet(`Compiling ${node.kind}()`);
@@ -526,7 +527,7 @@ class Binder {
  * plan can have is found here, with the code spec §13 names for it, and what has no lowering yet refuses here
  * by name. `advice`, when given, is filled with what `advise()` reports. It changes nothing that is bound.
  */
-export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[]): Bound {
+export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false): Bound {
   compiles(root, true);
   placesWindows(root);
   const binder = new Binder(sources, advice);
@@ -537,10 +538,12 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   compiles(root);
   const { cols } = frame;
   const { user } = binder;
-  for (const name of bindings.keys()) {
-    if (!user.has(name) && !binder.inlineParams.has(name)) {
-      const near = nearest(name, [...user.keys(), ...binder.inlineParams.keys()]);
-      fail("E-PARAM", `The plan has no parameter ${JSON.stringify(name)}, so binding it would do nothing (S26).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+  if (!allowUnused) {
+    for (const name of bindings.keys()) {
+      if (!user.has(name) && !binder.inlineParams.has(name)) {
+        const near = nearest(name, [...user.keys(), ...binder.inlineParams.keys()]);
+        fail("E-PARAM", `The plan has no parameter ${JSON.stringify(name)}, so binding it would do nothing (S26).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+      }
     }
   }
   const omitted = new Set<string>();
@@ -574,7 +577,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
-  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen };
+  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks };
 }
 
 /**
@@ -591,19 +594,59 @@ export function bothZeros(items: readonly string[]): readonly string[] {
   return out;
 }
 
+/** Compile each pending `expect(..., { check: true })` and `join({ validate: true })` into a runtime check query (§8.3, §8.4, decision 0049). */
+function compileChecks(
+  pending: readonly PendingCheckSpec[],
+  sources: ReadonlyMap<string, readonly Col[]>,
+  bindings: ReadonlyMap<string, unknown>,
+  quantize: FixedDuration | undefined,
+  options: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec: Codec },
+): readonly CompiledCheck[] {
+  if (!pending.length) return [];
+  const subCache = new Map<PlanNode, Compiled>();
+  const checks: CompiledCheck[] = [];
+  for (const spec of pending) {
+    let sub = subCache.get(spec.source);
+    if (!sub) {
+      sub = compile(spec.source, sources, bindings, quantize, { ...options, skipChecks: true, allowUnused: true });
+      subCache.set(spec.source, sub);
+    }
+    for (const law of spec.laws) {
+      if (law.kind === "unique") {
+        const keyRefs = law.keys.map((k) => `_chdf_chk.${quote(k)}`);
+        const notNullWhere = spec.ignoreNullKeys
+          ? ` WHERE ${keyRefs.map((r) => `(${r} IS NOT NULL)`).join(" AND ")}`
+          : "";
+        const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk${notNullWhere} GROUP BY ${keyRefs.join(", ")} HAVING count() > 1 LIMIT 1) AS _chdf_dup`;
+        checks.push(Object.freeze({ law, sql, params: sub.params }));
+      } else if (law.kind === "notNull") {
+        const pred = law.columns.map((c) => `(_chdf_chk.${quote(c)} IS NULL)`).join(" OR ");
+        const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_nul`;
+        checks.push(Object.freeze({ law, sql, params: sub.params }));
+      }
+    }
+  }
+  return checks;
+}
+
 /**
  * The whole compiler: pass 1, pass 2 unless `rewrites` is false, and the SQL of what they give (spec §10). Every plan pass 1 binds
  * has a lowering, so nothing refuses after it but the kernel, which refuses a rewrite that changed what none may (`confirm`).
  */
-export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration, options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec }): Compiled {
+export function compile(
+  root: PlanNode,
+  sources: ReadonlyMap<string, readonly Col[]>,
+  bindings: ReadonlyMap<string, unknown>,
+  quantize?: FixedDuration,
+  options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec; readonly skipChecks?: boolean; readonly allowUnused?: boolean },
+): Compiled {
   const now = options?.now;
   const codec = options?.codec ?? "row_binary";
-  const bound = bind(root, sources, bindings);
-  // A law that only a query can check is the plan's, and pass 1 takes it; the query that checks it is not written yet.
-  const pending = bound.proof.laws.find((law) => law.pending);
-  if (validates(root)) notYet("Compiling join({ validate: true })", "The query that counts the duplicates of a join's right side is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state the join's cardinality with expect.");
-  if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
-  if (options?.rewrites === false) return print(bound, quantize, undefined, now, codec);
+  const bound = bind(root, sources, bindings, undefined, options?.allowUnused === true);
+  const checks = options?.skipChecks
+    ? []
+    : compileChecks(bound.pendingChecks, sources, bindings, quantize, { rewrites: options?.rewrites, now, codec });
+  if (options?.rewrites === false) return print(bound, quantize, undefined, now, codec, checks);
   // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
   // A rule asks what pass 1 found, and is never answered by binding a part of the plan again: under other rules than the plan's,
@@ -618,14 +661,14 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
   });
   let again: Bound;
   try {
-    again = rewritten.root === root ? bound : bind(rewritten.root, sources, bindings);
+    again = rewritten.root === root ? bound : bind(rewritten.root, sources, bindings, undefined, options?.allowUnused === true);
   } catch (error) {
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
     return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.message})`, { suggestion: fixFor("E-INTERNAL") });
   }
-  if (again === bound) return print(bound, quantize, undefined, now, codec);
+  if (again === bound) return print(bound, quantize, undefined, now, codec, checks);
   confirm(bound, again);
-  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec);
+  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec, checks);
 }
 
 /**

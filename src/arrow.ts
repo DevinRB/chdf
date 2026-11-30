@@ -1588,6 +1588,72 @@ export function encodeArrowStream(table: Table): Uint8Array {
   return ipc;
 }
 
+// ---- Streaming Arrow IPC batch decoder (§9.4 rule 6) ------------------------
+
+const ARROW_EOS = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+
+function joinParts(parts: readonly Uint8Array[]): Uint8Array {
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+export function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly ResultColumn[]) {
+  let buf: Uint8Array = new Uint8Array(0);
+  let schemaMsg: Uint8Array | undefined;
+  const dictMsgs: Uint8Array[] = [];
+  let seenEos = false;
+  let invalidMsg: string | undefined;
+
+  return {
+    push(chunk: Uint8Array): readonly Table[] {
+      if (chunk.length === 0) return [];
+      if (seenEos) {
+        invalidMsg ??= "ArrowStream has trailing bytes after end-of-stream marker (§9.4 rule 6).";
+        return [];
+      }
+      buf = buf.length ? joinParts([buf, chunk]) : chunk;
+      const walk = walkArrowStream(buf);
+      const out: Table[] = [];
+      let consumed = 0;
+      for (const m of walk.messages) {
+        const slice = buf.subarray(m.at, m.next);
+        if (m.kind === "schema") {
+          schemaMsg = slice.slice();
+        } else if (m.kind === "dictionary") {
+          dictMsgs.push(slice.slice());
+        } else if (m.kind === "batch" && schemaMsg) {
+          const single = joinParts([schemaMsg, ...dictMsgs, slice, ARROW_EOS]);
+          out.push(decodeArrowStream(single, meta, expected));
+        }
+        consumed = m.next;
+      }
+      if (walk.end === "eos") {
+        seenEos = true;
+        buf = new Uint8Array(0);
+      } else if (walk.end === "invalid") {
+        // Defer throwing until finish() so transport can detect §9.4 rule 5 exception blocks first.
+        invalidMsg ??= `ArrowStream has invalid IPC framing at byte ${walk.at} (§9.4 rule 6).`;
+        buf = consumed > 0 ? buf.slice(consumed) : buf;
+      } else {
+        buf = consumed > 0 ? buf.slice(consumed) : buf;
+      }
+      return out;
+    },
+    finish(): void {
+      if (invalidMsg) fail("E-STREAM-TRUNCATED", invalidMsg);
+      if (!seenEos) fail("E-STREAM-TRUNCATED", "ArrowStream truncated: missing end-of-stream marker (§9.4 rule 6).");
+      if (!schemaMsg) fail("E-STREAM-TRUNCATED", "ArrowStream ended before sending a schema message (§9.4 rule 6).");
+    },
+  };
+}
+
 // ---- Registration with core (`src/codec.ts`) --------------------------------
 
 export const arrowCodec: ArrowCodec = Object.freeze({
@@ -1595,6 +1661,7 @@ export const arrowCodec: ArrowCodec = Object.freeze({
   encode: encodeArrowStream,
   checkFraming: checkArrowFraming,
   supportsCompression: (kind: "lz4" | "zstd") => kind === "lz4",
+  createBatchDecoder: createArrowBatchDecoder,
 });
 
 registerArrowCodec(arrowCodec);

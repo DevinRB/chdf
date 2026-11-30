@@ -137,8 +137,11 @@ test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in 
   assert.match(message(() => l.join(arrays, { on: "k", how: "left" }).sql())!, /^E-CAPABILITY: Compiling a left join that carries Array\(String\) from its right side, as the column "tags"/);
   assert.match(l.join(arrays.select("k"), { on: "k", how: "left" }).sql().sql, / ALL LEFT JOIN /);
   assert.match(l.join(arrays, { on: "k" }).sql().sql, / ALL INNER JOIN /);
-  // A validation, which is a query of its own.
-  assert.match(message(() => l.join(r, { on: "k", validate: true }).sql())!, /^E-CAPABILITY: Compiling join\(\{ validate: true \}\)/);
+  // A validation emits a duplicate-count check query on the right side's join keys (W4).
+  const validatedSql = l.join(r, { on: "k", validate: true }).sql();
+  assert.equal(validatedSql.checks.length, 1);
+  assert.deepEqual(validatedSql.checks[0]!.law, { kind: "unique", keys: ["k"] });
+  assert.match(validatedSql.checks[0]!.sql, /GROUP BY _chdf_chk\.`k` HAVING count\(\) > 1 LIMIT 1/);
   // An unsigned integer of 256 bits has no type with a signed one.
   assert.match(message(() => tableRef("db", "a", { k: t.UInt256 }).join(tableRef("db", "b", { k: t.Int8 }), { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is UInt256 on the left and Int8 on the right/);
 });
