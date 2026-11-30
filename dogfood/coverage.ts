@@ -24,6 +24,7 @@
 import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
+import * as sourceEntry from "../src/source.ts";
 import { surface } from "../tools/surface.ts";
 import { model, probe, uses } from "./uses.ts";
 
@@ -95,6 +96,8 @@ const supplied = new Set(["AnyFrame", "Transport", "FixtureLab", "JoinOptions", 
 const elsewhere: Record<string, { readonly entry: string; readonly group: string; readonly exports?: Record<string, unknown> }> = {
   toLocal: { entry: "chdf/local", group: "Local frames" },
   guide: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
+  toSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
+  parseSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
 };
 /** Namespaces whose members are counted one by one, so the namespace itself is not. */
 const namespaces = new Set(["t", "law", "build"]);

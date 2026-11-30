@@ -11,7 +11,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, canonicalize, loadPlan, parseSource, planHash, t, tableRef, toSource } from "../src/index.ts";
+import * as core from "../src/index.ts";
+import { ChdfError, canonicalize, loadPlan, planHash, t, tableRef } from "../src/index.ts";
+import * as sourceEntry from "../src/source.ts";
+import { parseSource, toSource } from "../src/source.ts";
+import { bundleEntry } from "../tools/budgets.ts";
 import type { Plan } from "../spec/contracts.ts";
 import { uses } from "../dogfood/uses.ts";
 import { planData, sample, joinSample } from "./differential.ts";
@@ -242,4 +246,16 @@ test("§5.4 [property]: on texts made by changing texts toSource writes, cutting
   }
   // Both ways, often enough to mean something.
   assert.ok(read > 300 && refused > 2000, `${read} read, ${refused} refused`);
+});
+
+test("§3.2: toSource and parseSource are the two exports of chdf/source, and the core entry point carries none of it", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, string> };
+  assert.equal(pkg.exports["./source"], "./src/source.ts");
+  assert.deepEqual(Object.keys(sourceEntry).sort(), ["parseSource", "toSource"]);
+  assert.equal(typeof sourceEntry.toSource, "function");
+  assert.equal(typeof sourceEntry.parseSource, "function");
+  assert.ok(!("toSource" in core), "toSource() is exported from chdf/source, not from chdf (decisions 0066, 0076)");
+  assert.ok(!("parseSource" in core), "parseSource() is exported from chdf/source, not from chdf (decisions 0066, 0076)");
+  const { metafile } = await bundleEntry("core");
+  assert.ok(!Object.keys(metafile.inputs).some((path) => path.endsWith("src/source.ts")), "core bundle must not include src/source.ts");
 });
