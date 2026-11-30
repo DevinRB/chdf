@@ -264,6 +264,8 @@ export function withOrder(root: Node, keys: readonly SortKey[]): Node {
     // A running reduction given no order takes it too (§8.5, #254), and what it reduces is looked into as well.
     const scope = (node as { scope?: Scope }).scope;
     if (node.kind === "window" && scope?.kind === "cum" && scope.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, orderBy: keys }) });
+    // And so does a window of rows (#255).
+    if (node.kind === "window" && scope?.kind === "roll" && scope.frame.kind === "rows" && scope.frame.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, frame: freeze({ ...scope.frame, orderBy: keys }) }) });
     const names = Array.isArray(value) ? null : Object.keys(value as object);
     stack.push({ value: value as object, names, parts: names ? names.map((name) => (value as Record<string, unknown>)[name]) : (value as unknown[]), out: [], i: 0, set });
   };

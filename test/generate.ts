@@ -480,7 +480,7 @@ export interface Options {
   readonly formulas?: boolean;
   /** Draw relative times, `ago()` and `last`, from a stream of their own (#229). Default: yes. */
   readonly relatives?: boolean;
-  /** Draw windows, reductions `over` a partition or running in an order, from a stream of their own (#253, #254). Default: yes. */
+  /** Draw windows, reductions `over` a partition, running or rolling over rows in an order, from a stream of their own (#253–#255). Default: yes. */
   readonly windows?: boolean;
   /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
   readonly types?: readonly string[];
@@ -896,12 +896,15 @@ class Drawing {
       const over = (): X => {
         const by = [...new Set(Array.from({ length: Math.floor(this.windows() * 3) }, () => draw(names)))];
         const support: Readonly<Record<string, OptionValue>> = this.windows() < 0.2 ? { support: "perLeaf" } : {};
-        // Now and then a running one, in the order of a key set the frame proves unique, each key with its NULLs placed and a
-        // direction of its own: the order is total whatever the partition (S1, #254).
+        // Now and then a running or a rolling one, in the order of a key set the frame proves unique, each key with its NULLs placed
+        // and a direction of its own: the order is total whatever the partition (S1, #254, #255).
         const sets = proofOf(this.frame).unique.filter((set) => set.verdict === "proved" && set.keys.length > 0 && set.keys.every((name) => this.frame.cols.some((c) => c.name === name && /^(int|float|decimal|string|date|time|bool|enum|uuid|ipv4|ipv6)$/.test(c.rt.kind))));
         if (sets.length && this.windows() < 0.6) {
           const orderBy = draw(sets).keys.map((key) => ({ by: key, dir: draw(["asc", "desc"] as const), nulls: draw(["first", "last"] as const) }));
-          return call("cum", sub.measure(1), { o: { ...(by.length ? { by } : {}), orderBy, ...support } });
+          // Running, or rolling over a few rows, NULL below a count of them now and then (S21, #255).
+          if (this.windows() < 0.5) return call("cum", sub.measure(1), { o: { ...(by.length ? { by } : {}), orderBy, ...support } });
+          const minPeriods: Readonly<Record<string, OptionValue>> = this.windows() < 0.4 ? { minPeriods: Math.floor(this.windows() * 4) } : {};
+          return call("roll", sub.measure(1), { o: { rows: 1 + Math.floor(this.windows() * 3), ...(by.length ? { by } : {}), orderBy, ...minPeriods, ...support } });
         }
         return call("over", sub.measure(1), { o: { ...(by.length ? { by } : {}), ...support } });
       };

@@ -1335,16 +1335,19 @@ class Printer {
       // of the stage it stands in, as a kernel is.
       case "window": {
         // Every reduction of the body, closed by the window's clause: over the rows of its partition, a NULL key one partition
-        // and a float key by what it means (S5, S17). Only `over` compiles yet: pass 1 refuses the others by name.
+        // and a float key by what it means (S5, S17). A window of time waits: pass 1 refuses it by name.
         const { scope } = node;
-        if (scope.kind === "roll") return defect(`a window of ${scope.kind}`);
+        if (scope.kind === "roll" && scope.frame.kind !== "rows") return defect("a window of time");
         stage.windowed = true;
         const by = scope.by.map((key, i) => this.expr(key, below(at, "scope", "by", i), stage));
         const partition: Frag[] = by.length ? ["PARTITION BY ", ...joined(by.map((key) => identity(key.sql, key.rt)), ", ")] : [];
-        // `cum`: from the first row of the partition to the row, in its order, which pass 1 held to be total (S1), so a frame of rows
-        // is the frame of values (#254).
-        const ordered: Frag[] = scope.kind === "cum"
-          ? [by.length ? " " : "", "ORDER BY ", ...joined(scope.orderBy.map((key, i): Frag => [this.expr(key.expr, below(at, "scope", "orderBy", i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", "), " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"]
+        // `cum` and a window of rows: the rows of the partition in its order, which pass 1 held to be total (S1), from the first or
+        // from n − 1 rows back, to the row itself (#254, #255). A frame of rows is the frame of values: no row has a peer.
+        const order = scope.kind === "cum" ? scope.orderBy : scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame.orderBy : null;
+        const path = scope.kind === "cum" ? ["scope", "orderBy"] : ["scope", "frame", "orderBy"];
+        const back = scope.kind === "roll" && scope.frame.kind === "rows" ? `${scope.frame.n - 1} PRECEDING` : "UNBOUNDED PRECEDING";
+        const ordered: Frag[] = order
+          ? [by.length ? " " : "", "ORDER BY ", ...joined(order.map((key, i): Frag => [this.expr(key.expr, below(at, ...path, i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", "), ` ROWS BETWEEN ${back} AND CURRENT ROW`]
           : [];
         const clause: Frag = [...partition, ...ordered];
         const made = placed(node.body);
@@ -1352,7 +1355,13 @@ class Printer {
         this.#joint = scope.support === "joint" && made.length > 1 ? this.#sample(made, below(at, "body"), stage) : undefined;
         try {
           const body = this.expr(node.body, below(at, "body"), stage);
-          return { sql: new Windowed(body.sql, clause), rt: body.rt };
+          if (scope.kind !== "roll") return { sql: new Windowed(body.sql, clause), rt: body.rt };
+          // A rolling window is NULL below minPeriods values of its joint sample, whatever the support (S21), and NULL can stand
+          // in it either way (§5.3): the count of those rows in the frame, written only where minPeriods is given.
+          if (scope.minPeriods === 0) return { sql: new Windowed(body.rt.nullable ? body.sql : ["toNullable(", body.sql, ")"], clause), rt: nullable(body.rt) };
+          const sample = this.#sample(made, below(at, "body"), stage);
+          const counted: Frag = sample ? [CALL, "countIf(", sample, ")", OVER] : [CALL, "count()", OVER];
+          return { sql: new Windowed(["if(", counted, ` >= ${scope.minPeriods}, `, body.sql, ", NULL)"], clause), rt: nullable(body.rt) };
         } finally {
           this.#joint = was;
         }

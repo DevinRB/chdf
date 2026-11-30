@@ -101,7 +101,8 @@ function compiles(root: PlanNode, first = false): void {
     const waits =
       node.kind === undefined || Array.isArray(value) || ordered ? undefined
       : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
-      : node.kind === "window" && (node.scope?.kind === "over" || node.scope?.kind === "cum") ? undefined
+      : node.kind === "window" && (node.scope?.kind === "over" || node.scope?.kind === "cum" || (node.scope as { frame?: { kind: string } }).frame?.kind === "rows") ? undefined
+      : node.kind === "window" && node.scope?.kind === "roll" ? "roll() over time"
       : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
       : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).size === 2) ? `a condition on both sides of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
       : node.bucket ? "resample()"

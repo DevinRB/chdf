@@ -63,11 +63,11 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
   const grouped = tables().trades.groupBy(["sym", "ts"]).agg((r: any) => ({ q: r.qty.sum() }));
   assert.equal(refusal(() => grouped.resample("1h", { on: "ts" }).agg((r: any) => ({ f: r.q.first({ orderBy: "sym" }) })).ledger())?.code, "E-ORDER");
   assert.equal(refusal(() => grouped.resample("1h", { on: "ts", by: "sym" }).agg((r: any) => ({ f: r.q.first({ orderBy: "ts" }) })).ledger())?.code, undefined);
-  // A shift, a running total and a window of rows, by their partition and their order: a running total compiles (#254).
+  // A shift, a running total and a window of rows, by their partition and their order: the windows compile (#254, #255).
   for (const [what, make, total] of [
     ["shift", (r: any, by: unknown) => r.px.shift(1, { by }), "E-CAPABILITY"],
     ["cum", (r: any, by: unknown) => r.qty.sum().cum({ by }), "SQL"],
-    ["roll over rows", (r: any, by: unknown) => r.qty.sum().roll({ rows: 3, by }), "E-CAPABILITY"],
+    ["roll over rows", (r: any, by: unknown) => r.qty.sum().roll({ rows: 3, by }), "SQL"],
   ] as const) {
     assert.equal(compiled(trades.select((r: any) => ({ v: make(r, "sym") }))), total, what);
     assert.equal(compiled(trades.select((r: any) => ({ v: make(r, []) }))), "E-ORDER", what);

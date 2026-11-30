@@ -774,11 +774,12 @@ class Machine {
   /**
    * A window (S17): the body's reductions over the rows of the row's partition in the relation the projection is over, a NULL key one
    * partition and a float key by what it means (S5). Over a composite whose sample is joint, the rows where every argument of every
-   * leaf has a value (S21). A running one (`cum`) over the rows of the partition from its first in the order to the row itself.
+   * leaf has a value (S21). A running one (`cum`) over the rows of the partition from its first in the order to the row itself, and a
+   * rolling one over rows from n − 1 rows back, NULL below minPeriods rows of its joint sample.
    */
   #window(node: Extract<Node, { kind: "window" }>, cols: readonly Col[]): Prepared {
     const { scope } = node;
-    if (scope.kind !== "over" && scope.kind !== "cum") return refuse(`the reference interpreter does not know ${scope.kind}() yet`);
+    if (scope.kind === "roll" && scope.frame.kind !== "rows") return refuse("the reference interpreter does not know roll() over time yet");
     const by = scope.by.map((key) => this.prepare(key, cols));
     const body = this.prepare(node.body, cols);
     const leaves: Extract<Node, { kind: "agg" }>[] = [];
@@ -794,8 +795,12 @@ class Machine {
     if (!relation) return refuse("a window outside a projection");
     const id = (row: Row): string => by.map((key) => this.#identity(key.at(row, null))).join("\u0000");
     const values = new Map<string, Value>();
-    if (scope.kind === "cum") {
-      const order = scope.orderBy.map((key) => ({ key, by: this.prepare(key.expr, cols) }));
+    if (scope.kind === "cum" || scope.kind === "roll") {
+      const frame = scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame : null;
+      const order = (scope.kind === "cum" ? scope.orderBy : frame!.orderBy).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
+      // A rolling window is NULL below minPeriods rows of its joint sample in the frame, whatever the support (S21).
+      const least = scope.kind === "roll" ? scope.minPeriods : 0;
+      const sampled = least > 0 ? leaves.flatMap((leaf) => leaf.args.map((arg) => this.prepare(arg, cols))) : [];
       const compare = (a: readonly Value[], b: readonly Value[]): number => {
         for (let i = 0; i < order.length; i++) {
           const c = this.#sortKey(a[i]!, b[i]!, order[i]!.key, order[i]!.by.ty);
@@ -806,7 +811,9 @@ class Machine {
       const partitions = new Map<string, { row: Row; keys: Value[] }[]>();
       const running = new Map<Row, Value>();
       return {
-        ty: body.ty,
+        ty: scope.kind === "roll" ? orNull(body.ty) : body.ty,
+        // What a reduction gives, under a window as without one: which zero comes back is not specified (S3, decision 0036).
+        reduced: true,
         at: (row) => {
           if (running.has(row!)) return running.get(row!)!;
           const key = id(row!);
@@ -819,9 +826,11 @@ class Machine {
           if (at < 0) return refuse("a running reduction over a row its relation does not hold");
           // Rows that tie with this one in the order: which of them the frame holds is the server's to say (S1).
           if ([at - 1, at + 1].some((other) => other >= 0 && other < sorted.length && compare(sorted[other]!.keys, sorted[at]!.keys) === 0)) this.indeterminate.add("order-ties");
-          const frame = sorted.slice(0, at + 1).map((entry) => entry.row);
-          const sample = joint.length ? frame.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : frame;
-          const value = body.at(row, sample);
+          const rows = sorted.slice(frame ? Math.max(0, at - frame.n + 1) : 0, at + 1).map((entry) => entry.row);
+          // Where the frame starts n − 1 rows back, a tie at its other edge decides which rows it holds too.
+          if (frame && at - frame.n >= 0 && compare(sorted[at - frame.n]!.keys, sorted[at - frame.n + 1]!.keys) === 0) this.indeterminate.add("order-ties");
+          const sample = joint.length ? rows.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : rows;
+          const value = least > 0 && rows.filter((other) => sampled.every((arg) => arg.at(other, null) !== null)).length < least ? null : body.at(row, sample);
           running.set(row!, value);
           return value;
         },
@@ -829,6 +838,7 @@ class Machine {
     }
     return {
       ty: body.ty,
+      reduced: true,
       at: (row) => {
         const key = id(row!);
         if (!values.has(key)) {
