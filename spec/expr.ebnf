@@ -28,13 +28,15 @@ power          = primary, [ ws, "^", ws, unary ] ;
 primary        = number | string | boolean | interpolation | call | identifier
                | "(", ws, disjunction, ws, ")" ;
 
-(* A call is a built-in, its receiver first, or a server function. Anything else is E-NAME. *)
+(* A call is a built-in, its receiver first, a reduction, or a server function. Anything else is E-NAME. *)
 call           = function, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
-function       = builtin | "fn.", name ;
+function       = builtin | reduction | "fn.", name ;
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
                | "str.endsWith" | "str.like" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.year" | "dt.month"
                | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "arr.len" | "arr.at" | "arr.contains"
                | "arr.map" | "arr.filter" | "keys" | "plus" | "minus" ;
+reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
+               | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" ;
 
 (* A column, by its name: a word that is no keyword, or any name in double quotes, "" for one quote. *)
 identifier     = name - keyword | quoted ;

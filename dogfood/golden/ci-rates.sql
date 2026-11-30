@@ -1,0 +1,15 @@
+-- ci-rates: What is each workflow's failure rate and duration spread relative to its mean?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .groupBy(workflow: workflow).agg(runs: count(), fail_rate: count().where(conclusion.eq('failure':String)).div(count()), range_ratio: duration_s.max().sub(duration_s.min()).div(duration_s.mean()))
+--     .sortBy(workflow.asc())
+-- plan e2866998d89953de697aae1d07f10de9
+SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, (toFloat64(countIf((_chdf_0.`conclusion` = {_chdf_p0:String}))) / toFloat64(count())) AS `fail_rate`, (toFloat64((maxOrNull(_chdf_0.`duration_s`) - minOrNull(_chdf_0.`duration_s`))) / toFloat64(avgOrNull(toUInt128(_chdf_0.`duration_s`)))) AS `range_ratio` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "failure"
+-- on the fixture:
+--   workflow	runs	fail_rate	range_ratio
+--   ci	6	0.3333333333333333	0.3987915407854985
+--   dependabot-updates	2	0	0.037037037037037035
+--   dogfood	2	0	0.125

@@ -11,14 +11,14 @@
 // Recursive descent, its depth held to MAX_DEPTH, the deepest plan loadPlan reads by default (L13).
 
 import { ident } from "./classify.ts";
-import { fail, nearest, notYet } from "./errors.ts";
-import { BUILTINS, Ex, Placeholder, interpolated, lit, serverCall } from "./expr.ts";
+import { ChdfError, fail, nearest, notYet } from "./errors.ts";
+import { BUILTINS, Ex, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
 import { MAX_DEPTH } from "./load.ts";
-import { ANY, nullable } from "./types.ts";
+import { ANY, BOOL, nullable } from "./types.ts";
 
 type Names = Readonly<Record<string, unknown>>;
 /** A join's condition: two frames, so a bare name says no side. */
-const JOINED = Symbol("joined");
+export const JOINED = Symbol("joined");
 const scopes: (Names | typeof JOINED)[] = [];
 /** `fn()` with the names a formula reads in it: the one frame's, or none in a join's condition. */
 export function within<T>(rows: readonly Names[], fn: () => T): T {
@@ -29,6 +29,13 @@ export function within<T>(rows: readonly Names[], fn: () => T): T {
     scopes.pop();
   }
 }
+
+/** The §5.3 reductions callable inside a formula, in the order of spec/expr.ebnf (decision 0081). */
+export const REDUCTIONS: readonly string[] = Object.freeze([
+  "count", "sum", "sumOrNull", "mean", "min", "max", "nunique", "quantile", "median",
+  "std", "var", "cov", "corr", "wavg", "first", "last",
+]);
+const REDUCTION_SET = new Set(REDUCTIONS);
 
 interface Token {
   readonly kind: "num" | "str" | "name" | "quoted" | "dotted" | "word" | "op" | "value" | "end";
@@ -112,7 +119,7 @@ function tokens(strings: readonly string[]): Token[] {
   return out;
 }
 
-/** The tree of a formula, as spec/expr.ebnf reads it (decision 0059). */
+/** The tree of a formula, as spec/expr.ebnf reads it (decision 0059, 0081). */
 export function parseFormula(strings: readonly string[]): Formula {
   const list = tokens(strings);
   let k = 0;
@@ -199,8 +206,8 @@ export function parseFormula(strings: readonly string[]): Formula {
       if (token.kind === "dotted") wrong(`writes ${token.text}, and a formula has no member access`, "Call a built-in with its receiver first, such as str.lower(name); quote a name that has a dot in it.", at);
       return { kind: "name", text: token.text, at };
     }
-    if (!Object.hasOwn(BUILTINS, token.text) && !FN.test(token.text)) {
-      const near = nearest(token.text, Object.keys(BUILTINS));
+    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !FN.test(token.text)) {
+      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS]);
       fail("E-NAME", `The formula ${JSON.stringify(shown(strings))} calls ${token.text}, which is no built-in, at character ${at + 1} (spec §5.4).`, {
         suggestion: `${near ? `Did you mean ${near}? ` : ""}A method of an expression is called on the formula, expr\`x\`.${token.text}(), and a server function is fn.${token.text}.`,
       });
@@ -239,18 +246,69 @@ const valueOf = (part: Exclude<Part, Ex>, beside?: Ex): unknown => (part.text ==
 /** A value with nothing typed beside it: a literal of its own type, as an argument of fn is (decision 0055). */
 const alone = (part: Part, what: string): Ex => (part instanceof Ex ? part : interpolated(valueOf(part), what));
 
-/** `expr`: the formula, built with the fluent methods (spec §5.4). */
-export function formula(strings: unknown, ...values: readonly unknown[]): Ex {
-  if (!Array.isArray(strings) || !strings.every((s) => typeof s === "string")) return fail("E-TYPE", "expr is a tagged template: expr`price * qty`.", { suggestion: "Write the formula between backticks after expr." });
-  const tree = parseFormula(strings as readonly string[]);
-  const whole = JSON.stringify(shown(strings as readonly string[]));
+/** Delegate a §5.3 reduction call inside a formula directly to its fluent builder (decision 0081). */
+function buildReduction(name: string, args: readonly Part[]): Ex {
+  if (name === "count") {
+    if (args.length === 0) return count();
+    if (args.length === 1) return alone(args[0]!, "The argument of count").count();
+    return fail("E-TYPE", "count takes at most one argument in a formula (spec §5.4).");
+  }
+  if (name === "quantile") {
+    if (args.length !== 2) return fail("E-TYPE", "quantile takes an expression and a level in a formula: quantile(x, 0.95) (spec §5.4).");
+    if (args[1] instanceof Ex) return fail("E-TYPE", "The quantile level must be a number from 0 to 1, not an expression (spec §5.4).");
+    return alone(args[0]!, "The first argument of quantile").quantile(valueOf(args[1]!) as number);
+  }
+  if (name === "std" || name === "var") {
+    if (args.length < 1 || args.length > 2) return fail("E-TYPE", `${name} takes one expression and an optional ddof (0 or 1) in a formula (spec §5.4).`);
+    const target = alone(args[0]!, `The argument of ${name}`) as unknown as Methods;
+    if (args.length === 1) return target[name]!();
+    if (args[1] instanceof Ex) return fail("E-TYPE", "ddof must be 0 or 1, not an expression (spec §5.4).");
+    return target[name]!({ ddof: valueOf(args[1]!) });
+  }
+  if (name === "cov") {
+    if (args.length < 2 || args.length > 3) return fail("E-TYPE", "cov takes two expressions and an optional ddof (0 or 1) in a formula (spec §5.4).");
+    const a = alone(args[0]!, "The first argument of cov");
+    const b = alone(args[1]!, "The second argument of cov");
+    if (args.length === 2) return a.cov(b);
+    if (args[2] instanceof Ex) return fail("E-TYPE", "ddof must be 0 or 1, not an expression (spec §5.4).");
+    return a.cov(b, { ddof: valueOf(args[2]!) });
+  }
+  if (name === "corr" || name === "wavg") {
+    if (args.length !== 2) return fail("E-TYPE", `${name} takes two expressions in a formula (spec §5.4).`);
+    const a = alone(args[0]!, `The first argument of ${name}`) as unknown as Methods;
+    const b = alone(args[1]!, `The second argument of ${name}`);
+    return a[name]!(b);
+  }
+  if (args.length !== 1) return fail("E-TYPE", `${name} takes one expression in a formula (spec §5.4).`);
+  return (alone(args[0]!, `The argument of ${name}`) as unknown as Methods)[name]!();
+}
+
+function hasUnbound(node: Formula, values: readonly unknown[]): boolean {
+  if (node.kind === "name") return true;
+  if (node.kind === "value") return isDeferred(values[node.index]);
+  if (node.kind === "call" || node.kind === "op") return node.args.some((arg) => hasUnbound(arg, values));
+  return false;
+}
+
+function hasReduction(node: Formula, values: readonly unknown[]): boolean {
+  if (node.kind === "call") return REDUCTION_SET.has(node.name) || node.args.some((arg) => hasReduction(arg, values));
+  if (node.kind === "value") {
+    const v = values[node.index];
+    return v instanceof Ex && v.grain === "agg";
+  }
+  if (node.kind === "op") return node.args.some((arg) => hasReduction(arg, values));
+  return false;
+}
+
+/** Evaluate a parsed formula tree against `scope` (a frame's columns, JOINED, or undefined). */
+function evalFormula(tree: Formula, whole: string, values: readonly unknown[], scope: FormulaScope, predicate: boolean): Ex {
   const what = `The formula ${whole}`;
-  const scope = scopes.at(-1);
   const column = (name: string): Ex => {
     if (scope === undefined) return new Ex(Object.freeze({ kind: "col", name: ident(name) }), "row", ANY, false);
     if (scope === JOINED) return fail("E-NAME", `In a join's condition ${what} names ${JSON.stringify(name)}, which says no side.`, { suggestion: "Interpolate the column from its side: ${l.x} or ${r.x}." });
-    if (Object.hasOwn(scope, name) && scope[name] instanceof Ex) return scope[name] as Ex;
-    const near = nearest(name, Object.keys(scope));
+    const cols = scope as Names;
+    if (Object.hasOwn(cols, name) && cols[name] instanceof Ex) return cols[name] as Ex;
+    const near = nearest(name, Object.keys(cols));
     return fail("E-NAME", `${what} names ${JSON.stringify(name)}, which this frame does not have.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
   };
   // The tree is no deeper than parseFormula allows, so building it by recursion is bounded (L13).
@@ -259,11 +317,15 @@ export function formula(strings: unknown, ...values: readonly unknown[]): Ex {
       case "num": return { value: undefined, text: node.text };
       case "str": return { value: node.text };
       case "bool": return { value: node.text === "true" };
-      case "value": return values[node.index] instanceof Ex ? (values[node.index] as Ex) : { value: values[node.index] };
+      case "value": {
+        const raw = resolveDeferred(values[node.index], scope);
+        return raw instanceof Ex ? raw : { value: raw };
+      }
       case "name": return column(node.text);
       case "call": {
         const args = node.args.map(build);
         if (node.name.startsWith("fn.")) return serverCall(node.name.slice(3), args.map((arg) => (arg instanceof Ex ? arg : valueOf(arg))), false);
+        if (REDUCTION_SET.has(node.name)) return buildReduction(node.name, args);
         const name = node.name as keyof typeof BUILTINS;
         if (name === "arr.map" || name === "arr.filter") return fail("E-TYPE", `${name} takes a function, which a formula does not write (spec §5.4).`, { suggestion: `Call it on the formula: expr\`xs\`.${name}((x) => ...).` });
         const [receiver, ...rest] = args;
@@ -299,5 +361,48 @@ export function formula(strings: unknown, ...values: readonly unknown[]): Ex {
       }
     }
   };
-  return alone(build(tree), what);
+  const out = alone(build(tree), what);
+  if (predicate) {
+    if (out.grain !== "row") fail("E-COMBO", `A where formula must be a row predicate, not a reduction (spec §5.4).`);
+    if (!isBool(out.rt)) fail("E-TYPE", `A where formula must be a boolean expression, not ${out.rt.text || out.rt.kind} (spec §5.4).`);
+  }
+  return out;
+}
+
+function buildFormula(strings: unknown, values: readonly unknown[], predicate: boolean, tag: "expr" | "where"): Ex {
+  if (!Array.isArray(strings) || !strings.every((s) => typeof s === "string")) {
+    return fail("E-TYPE", `${tag} is a tagged template: ${tag === "where" ? "where`price > 100`" : "expr`price * qty`"}.`, {
+      suggestion: `Write the formula between backticks after ${tag}.`,
+    });
+  }
+  const text = strings as readonly string[];
+  const tree = parseFormula(text);
+  const whole = JSON.stringify(shown(text));
+  const scope = scopes.at(-1);
+  if (scope !== undefined) return evalFormula(tree, whole, values, scope, predicate);
+  if (!hasUnbound(tree, values)) return evalFormula(tree, whole, values, undefined, predicate);
+  const frozenValues = Object.freeze([...values]);
+  if (predicate && hasReduction(tree, frozenValues)) {
+    return fail("E-COMBO", "A where formula must be a row predicate, not a reduction (spec §5.4).");
+  }
+  try {
+    const ex = evalFormula(tree, whole, frozenValues, undefined, predicate);
+    return attachDeferred(ex, (s) => (s === undefined ? ex : evalFormula(tree, whole, frozenValues, s, predicate)));
+  } catch (error) {
+    if (error instanceof ChdfError && error.code === "E-TYPE" && /type unknown/.test(error.message)) {
+      const grain: Grain = hasReduction(tree, frozenValues) ? "agg" : "row";
+      return defer((s) => evalFormula(tree, whole, frozenValues, s, predicate), grain, predicate ? BOOL : ANY);
+    }
+    throw error;
+  }
+}
+
+/** `expr`: the formula, built with the fluent methods (spec §5.4). */
+export function formula(strings: unknown, ...values: readonly unknown[]): Ex {
+  return buildFormula(strings, values, false, "expr");
+}
+
+/** `where`: predicate-typed formula, built with the fluent methods (spec §5.4, decision 0081). */
+export function whereFormula(strings: unknown, ...values: readonly unknown[]): Ex {
+  return buildFormula(strings, values, true, "where");
 }

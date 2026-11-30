@@ -1762,15 +1762,47 @@ export declare function when<T extends ValidType, N extends boolean>(
 /** Something a template may interpolate: an expression splices in, anything else binds as a parameter. */
 export type Interpolation = RowValue | number | bigint | string | boolean | Date | null;
 
+/** Values a `where` formula may interpolate: row expressions, placeholders, or bound literals. */
+export type WhereInterpolation = Interpolation | Placeholder<string, boolean>;
+
+/** Values an `expr` formula may interpolate: row expressions, reductions, placeholders, or bound literals. */
+export type FormulaInterpolation = WhereInterpolation | AggValue;
+
+declare const formulaTag: unique symbol;
+
+/**
+ * A parsed `expr` formula (§5.4, decision 0081). Statically typed as `Expr<T, N>`
+ * (defaulting to `TOpaque` unless `T` is given), accepted in `.agg()` where
+ * reductions inside the formula are verified at build time, and (when untyped)
+ * accepted in `filter()` predicates.
+ */
+export type FormulaExpr<T extends ValidType = TOpaque, N extends boolean = boolean> =
+  Expr<T, N> & { readonly [formulaTag]: true };
+
 /**
  * The formula surface (§5.4). Bare identifiers are column references by
- * name. The result type is unknown statically unless given:
- *   expr<TDecimal>`price * qty`.
+ * name. Reductions (`sum`, `mean`, `count`, ...) are allowed inside `.agg()`.
+ * The result type is unknown statically unless given:
+ *   expr<TDecimal>`price * qty`, expr<TFloat>`sum(price * qty) / sum(qty)`.
  */
-export declare function expr<T extends ValidType = TOpaque, N extends boolean = boolean>(
+export declare function expr(
   strings: TemplateStringsArray,
-  ...values: readonly Interpolation[]
-): Expr<T, N>;
+  ...values: readonly FormulaInterpolation[]
+): FormulaExpr<TOpaque, boolean>;
+export declare function expr<T extends ValidType, N extends boolean = boolean>(
+  strings: TemplateStringsArray,
+  ...values: readonly FormulaInterpolation[]
+): FormulaExpr<T, N>;
+
+/**
+ * Predicate-typed formula (§5.4, decision 0081). Same grammar as `expr`,
+ * statically typed as `Expr<TBool, boolean>` so it works directly in
+ * `filter()`, `.where()`, and `when()` without `expr<TBool>` or a callback.
+ */
+export declare function where(
+  strings: TemplateStringsArray,
+  ...values: readonly WhereInterpolation[]
+): Expr<TBool, boolean>;
 
 /** Any scalar function the server lists (§5.5). The result is opaque until `.as(type)`. */
 export interface FnNamespace {
@@ -1803,7 +1835,8 @@ export type RowOf<S extends Schema> = {
  * `select(...names)` where the order matters.
  */
 export type ExprRecord = { readonly [name: string]: RowValue };
-export type AggRecord = { readonly [name: string]: AggValue };
+export type FormulaValue = Typed<"row", ValidType, boolean> & { readonly [formulaTag]: true };
+export type AggRecord = { readonly [name: string]: AggValue | FormulaValue };
 
 export type SchemaOf<R extends { readonly [name: string]: Typed }> = {
   readonly [K in keyof R]: R[K] extends Typed<Kind, infer T, infer N> ? ColType<T, N> : never;
@@ -1863,10 +1896,13 @@ export type FilterRecord<S extends Schema> = {
   readonly [K in keyof S]?: Lit<S[K]["dtype"]> | readonly Lit<S[K]["dtype"]>[] | Placeholder<string>;
 };
 
+export type PredicateValue = BoolValue | FormulaExpr<TOpaque, boolean>;
+
 export type Predicate<S extends Schema> =
-  | BoolValue
+  | PredicateValue
+  | readonly PredicateValue[]
   | FilterRecord<S>
-  | ((r: RowOf<S>) => BoolValue | readonly BoolValue[]);
+  | ((r: RowOf<S>) => PredicateValue | readonly PredicateValue[]);
 
 /** One entry of record-shorthand `select({ alias: "col" | expr })` (§5.2, decision 0080). */
 export type SelectEntry<S extends Schema> = (keyof S & string) | RowValue;

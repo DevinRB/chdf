@@ -321,6 +321,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     loadPlan: [() => lib, canonicalize(plan), { mode: "safe" }],
     sql: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     expr: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
+    where: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} = ${2}`, 1, 2],
     canonicalize: [() => lib, plan],
     toSource: [() => sourceEntry as unknown as Record<string, unknown>, plan],
     parseSource: [() => sourceEntry as unknown as Record<string, unknown>, sourceEntry.toSource(plan), { mode: "safe" }],

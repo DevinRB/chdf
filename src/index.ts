@@ -14,7 +14,7 @@ import { fnName, ident } from "./classify.ts";
 import { connectImpl } from "./connect.ts";
 import { ChdfError, notYet } from "./errors.ts";
 import { ago as agoImpl, ascSpec, count as countImpl, descSpec, law as lawImpl, literal, param as paramImpl, ranking, rawSql, serverCall, when as whenImpl } from "./expr.ts";
-import { formula } from "./formula.ts";
+import { formula, whereFormula } from "./formula.ts";
 import { tableRef as tableRefImpl } from "./frame.ts";
 import { loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
@@ -49,6 +49,7 @@ const later = <T>(name: string): T => ((): never => notYet(`${name}()`)) as unkn
 /** The roles of a plan's output: the plan bound to the snapshot's tables, with the roles each has there (spec §8.1). */
 export const rolesOf = takes("rolesOf", 2, (plan: unknown, snapshot: unknown): unknown => (catalogImpl(snapshot) as { frame(plan: unknown): { roles(): unknown } }).frame(plan).roles()) as unknown as typeof C.rolesOf;
 export const expr = formula as unknown as typeof C.expr;
+export const where = whereFormula as unknown as typeof C.where;
 /** `sql\`...\``: a raw fragment (§5.5). Opaque, and refused in safe mode (L11). */
 export const sql = ((strings: TemplateStringsArray, ...values: unknown[]) => rawSql(strings, values)) as unknown as typeof C.sql;
 export const connect = takes("connect", "1 url auth databases snapshot transport budget cache roles observe concurrency idleTimeout", connectImpl) as unknown as typeof C.connect;

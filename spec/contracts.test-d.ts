@@ -34,6 +34,7 @@ import {
   toLocal,
   toSource,
   when,
+  where,
   type Agg,
   type AnyConnection,
   type AnyFrame,
@@ -1140,6 +1141,48 @@ orders.semiJoin(refMap, { on: { symbol: "ticker" }, suffix: "_r" });
 
 const syn1 = [syn1Filtered, syn1Selected, syn1Assigned, syn1Agg, syn1Grouped, syn1Sorted, syn1Left, syn1Semi, syn1Anti];
 
+// ---------------------------------------------------------------------------
+// SYN2: Predicate-typed where`...` and reductions inside expr in .agg() (decision 0081)
+// ---------------------------------------------------------------------------
+
+const syn2Pred = where`px > 100 and side = 'BUY'`;
+assert<Equal<typeof syn2Pred, Expr<TBool, boolean>>>();
+
+const syn2Filtered = orders
+  .filter(where`px > 100 and side = 'BUY'`)
+  .filter([where`px > 100`, where`symbol = ${param("sym")}`])
+  .filter(expr`px > 100 and side = 'BUY'`)
+  .filter(() => expr`px > 100`)
+  .filter(where`px > 100`.and(where`side = 'BUY'`).not());
+assert<Equal<typeof syn2Filtered, typeof orders>>();
+
+// @ts-expect-error explicitly numeric expr formula rejected in filter
+orders.filter(expr<TFloat>`px + 1`);
+// @ts-expect-error fn opaque call rejected in filter
+orders.filter(fn.isFinite!(orders.c.px));
+// @ts-expect-error reduction cannot be interpolated into where formula
+where`px > ${orders.c.px.sum()}`;
+
+const syn2Agg = orders
+  .groupBy("symbol")
+  .agg({
+    vwap: expr`sum(px * px) / sum(px)`,
+    capRate: expr<TFloat>`sum(px) / count()`,
+    big: count().where(where`px > 100`),
+    bigShare: expr<TFloat>`${count().where(where`px > 100`)} / count()`,
+  });
+assert<Equal<typeof syn2Agg.c.vwap, Expr<TOpaque, boolean>>>();
+assert<Equal<typeof syn2Agg.c.capRate, Expr<TFloat, boolean>>>();
+assert<Equal<typeof syn2Agg.c.big, Expr<TInt<64, false>, false>>>();
+assert<Equal<typeof syn2Agg.c.bigShare, Expr<TFloat, boolean>>>();
+
+const syn2When = orders.assign({
+  tier: when([[where`px > 100`, lit("hi", t.String)]], "lo"),
+});
+assert<Equal<typeof syn2When.c.tier, Expr<TStr, boolean>>>();
+
+const syn2 = [syn2Pred, syn2Filtered, syn2Agg, syn2When];
+
 export {
   forged,
   staleManifest,
@@ -1180,4 +1223,5 @@ export {
   topVenues,
   distinctSymbols,
   syn1,
+  syn2,
 };
