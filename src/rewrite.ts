@@ -108,7 +108,9 @@ function renamed(root: Node, names: ReadonlyMap<string, string>): Node {
  * the same holds of a predicate that reads only the right side's columns, read there by their own names; in a left join it does
  * not, since a left row that met nothing has NULL on the right and would come back. A predicate that can make the query fail
  * (S13) moves only where every row it would meet there meets it as written: into the left side of a left join, which keeps every
- * left row. Elsewhere it would meet rows the join removes, and could fail on one of them.
+ * left row. Elsewhere it would meet rows the join removes, and could fail on one of them. A join that takes the later of the two
+ * sides' `knownAt` columns writes it into the left side's column (decision 0062), which is then not the left side's value: a
+ * predicate that reads it stays after the join (#246). The right side's column is as it was.
  */
 export const pushIntoJoin: Rule = (filter, join, context) => {
   const left = new Set(context.names(join.left));
@@ -116,6 +118,8 @@ export const pushIntoJoin: Rule = (filter, join, context) => {
   if (join.how === "inner" || join.how === "left") {
     for (const name of context.names(join.right)) if (!join.on.includes(name)) outOfRight.set(left.has(name) ? name + join.rightSuffix : name, name);
   }
+  // The later of the two is no column of either side as it was. Taken out after the right side's names are read, which it suffixes.
+  if (join.knownAt) left.delete(join.knownAt[0]);
   const push: { left: number[]; right: (readonly [number, Node])[] } = { left: [], right: [] };
   filter.predicates.forEach((predicate, i) => {
     const names = reads(predicate);
