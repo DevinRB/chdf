@@ -125,7 +125,7 @@ export type Node =
   | { readonly kind: "col"; readonly name: string; readonly side?: "left" | "right" }
   | { readonly kind: "param"; readonly name: string; readonly type?: string; readonly many?: true; readonly optional?: true }
   | { readonly kind: "lit"; readonly type: string; readonly value: Canonical }
-  | { readonly kind: "relativeTime"; readonly back: FixedDuration }
+  | { readonly kind: "relativeTime"; readonly back: FixedDuration; readonly date?: string }
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: Node }
   | { readonly kind: "bin"; readonly op: BinOp; readonly lhs: Node; readonly rhs: Node }
   /** A quotient with a decimal on either side and no float: its scale and its rounding are stated (S13). */
@@ -1231,6 +1231,14 @@ export const INSTANT: RType = t.DateTime64(9, "UTC").rt;
 /** "Now" minus `back`: a node of the plan, bound when the query runs, so nothing here reads a clock (spec §11.3, L10). */
 export function ago(back: unknown): Ex {
   return new Ex(freeze({ kind: "relativeTime", back: fixedDuration(back) }), "row", INSTANT, false);
+}
+
+/**
+ * A relative time as a date: the first calendar date in `zone` that begins at or after now minus `back`, a `Date32`. `last` on a
+ * `Date` compares a date with two of these, a date standing for the instant it begins at (decision 0069). `back` may be of no length.
+ */
+export function relativeDate(back: FixedDuration, zone: string): Ex {
+  return new Ex(freeze({ kind: "relativeTime", back, date: tzName(zone) }), "row", t.Date32.rt, false);
 }
 
 /** Now: a relative time of no length, the upper bound `last` writes (decisions/0037). `ago()` refuses a length of zero, as every length a user writes. */

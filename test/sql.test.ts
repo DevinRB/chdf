@@ -304,9 +304,13 @@ test("what is specified and not built says so, and a terminal with no connection
   assert.equal(code(() => ordered.agg((r) => ({ s: r.price.first() })).sql()), "no error");
   assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "E-CAPABILITY");
   assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "E-CAPABILITY");
-  // A relative time compiles (#229); on a Date it needs the instant a date begins at, which the owner rules (#249).
+  // A relative time compiles (#229), and on a Date, where a date begins at 00:00 in UTC or in the zone given (#249). A zone is
+  // for a Date: on a time it is E-TYPE, and a zone must be a name.
   assert.equal(code(() => trades.last("1h", { on: "ts" }).sql()), "no error");
-  assert.equal(code(() => tableRef("market", "days", { day: t.Date }).last("1d", { on: "day" })), "E-CAPABILITY");
+  assert.equal(code(() => tableRef("market", "days", { day: t.Date }).last("1d", { on: "day" }).sql()), "no error");
+  assert.equal(code(() => tableRef("market", "days", { day: t.Date }).last("1d", { on: "day", tz: "Asia/Kolkata" }).sql()), "no error");
+  assert.equal(code(() => trades.last("1h", { on: "ts", tz: "UTC" })), "E-TYPE");
+  assert.equal(code(() => tableRef("market", "days", { day: t.Date }).last("1d", { on: "day", tz: "not a zone" })), "E-TYPE");
   assert.equal(code(() => trades.head(5)), "E-OFFLINE");
   assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ x: r.qty.sum().add(r.qty as never) }))), "E-COMBO");
 });

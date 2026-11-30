@@ -61,7 +61,7 @@ parameter      = "$", ws, word, [ "[]" ], [ "?" ], [ ":", ws, type ] ;
 lambda         = "(", ws, [ word, { ws, ",", ws, word } ], ws, ")", ws, "=>", ws, value ;
 
 call           = "count(", ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
-               | "ago(", ws, value, ws, ")"
+               | "ago(", ws, value, [ ws, ",", ws, "date", ws, ":", ws, string ], ws, ")"
                | "case(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, otherwise ] | otherwise ], ws, ")"
                | "sql(", ws, [ value, { ws, ",", ws, value } ], ws, ")"
                | ( "fn" | "aggFn" ), ws, ".", ws, word, ws, "(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, given ] | given ], ws, ")" ;

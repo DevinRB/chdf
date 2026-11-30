@@ -245,7 +245,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
   }),
   nodes({
     col: shape({ name: id }, { side: among("left", "right") }),
-    relativeTime: shape({ back: length("now", "kind,ns") }),
+    relativeTime: shape({ back: length("now", "kind,ns") }, { date: (value) => tzName(string(value)) }),
     param: shape({ name: (value) => checkParamName(string(value)) }, { type: string, many: among(true), optional: among(true) }, (made: { type?: string }) => {
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),

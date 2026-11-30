@@ -16,7 +16,7 @@ import type { Advisory, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Tab
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, relativeDate, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
 import { within } from "./formula.ts";
 import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
@@ -292,16 +292,24 @@ export class Fr {
   /**
    * Rows of the last `back` of time on the column `on`: the filter `now − back ≤ t < now`, which is `inRange` with a
    * relative time at each end (S15, S26). Sugar: it expands here, and a plan holds no node of its own for it (spec §3.1
-   * rule 7). Without `on` it needs the event-time role; on a `Date`, the instant a date begins at.
+   * rule 7). Without `on` it needs the event-time role. On a `Date`, a date stands for the instant it begins at, 00:00 in
+   * `tz` or else UTC: the dates from the first that begins at or after now − back, up to the first that begins at or after
+   * now (decision 0069).
    */
-  last(back: unknown, options?: { on?: unknown }): Fr {
+  last(back: unknown, options?: { on?: unknown; tz?: unknown }): Fr {
     const from = ago(back);
     // The column is written into the plan here, so the plan says which one it used (spec §8.5).
     const name = options?.on ?? this.#facts.roles.eventTime;
     if (name === undefined) return fail("E-TYPE", "last needs a time column, and this frame has no event time.", { suggestion: "Pass { on }, or declare the eventTime role." });
     const on = this.#has(name);
-    if (on.rt.kind === "date") notYet("last() on a Date column");
+    if (on.rt.kind === "date") {
+      // The zone is written into the plan, UTC where none is given, as every default of sugar is (spec §3.1 rule 7).
+      const zone = (options?.tz === undefined ? "UTC" : options.tz) as string;
+      const begun = (at: Ex) => relativeDate((at.node as Extract<Node, { kind: "relativeTime" }>).back, zone);
+      return this.filter(this.c[on.name]!.inRange(begun(from), begun(NOW)));
+    }
     if (on.rt.kind !== "time") fail("E-TYPE", `last needs a time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
+    if (options?.tz !== undefined) fail("E-TYPE", `last on ${on.name}, a ${on.rt.text}, compares instants, and takes no time zone.`, { suggestion: "Leave tz out: it says where a Date begins." });
     return this.filter(this.c[on.name]!.inRange(from, NOW));
   }
 
@@ -703,7 +711,7 @@ Object.defineProperty(Fr.prototype, "checkCausal", { value: () => notYet("checkC
 // and `union` take many: their contracts have a rest parameter.
 strict(Fr.prototype, {
   col: 1, rename: 1, assign: 1, limit: "2 offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
-  valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on", groupBy: "2 dropNull", agg: 1,
+  valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,

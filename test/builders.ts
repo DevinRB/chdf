@@ -30,6 +30,8 @@ const handed: Readonly<Record<string, unknown>>[] = [];
  * left to its default, so that every field `loadPlan` reads is one some plan here carries.
  */
 export const more: Readonly<Record<string, () => AnyFrame>> = {
+  // A relative time as a date, in a zone (decision 0069).
+  "last on a Date, in a zone": () => probe.last("7d", { on: "d", tz: "America/Los_Angeles" }),
   "a join with everything said": () =>
     probe.join(other, {
       on: ["n"],
