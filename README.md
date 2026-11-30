@@ -86,7 +86,7 @@ By agents, in the open (soon), against a specification that cannot move by accid
 
 ```
 npm ci
-npm run gates     # every check, about a minute
+npm run gates     # every check, four to six minutes
 npm run status    # the dogfood report, on a fixture
 ```
 
