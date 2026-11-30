@@ -10,9 +10,10 @@
 //   2 compiles  sql() returns; the SQL is pinned in dogfood/golden/
 //   3 answers   the SQL runs on the engine; the answer on the fixture is pinned
 
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { ChdfError, toSource } from "../src/index.ts";
 import { said } from "../src/info.ts";
+import { parseBudgets } from "../tools/budgets.ts";
 import { readLaws, runTests, suite } from "../tools/laws.ts";
 import { coverage, type Coverage } from "./coverage.ts";
 import { Engine, type Row } from "./engine.ts";
@@ -165,6 +166,14 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     ...built.groups.map((g) => `| ${g.group} | ${g.built} | ${g.total} |`),
     "",
     section("owed", "Members not built, by the package that builds them", "_Every member the contracts specify is built._"),
+    "### Performance & budgets",
+    "",
+    "| budget | pinned / ceiling | bound |",
+    "| --- | --- | --- |",
+    ...parseBudgets(readFileSync(new URL("../BUDGETS.md", import.meta.url), "utf8")).map((b) => `| \`${b.id}\` | ${b.pinned.toLocaleString("en-US")} | ${b.margin === "ceiling" ? "ceiling" : `±${b.margin * 100}%`} |`),
+    "",
+    "Tracked performance & bundle work: `#40` (S3 core split), `#268` (PERF1 Pass 2 projection pushdown), `#269` (PERF2 `arrayMap` benchmark), `#270` (PERF3 CTE/ewm advisories), `#170` (L13 wide-chain SQL).",
+    "",
     `**${answering} of ${answers.length}** questions answer.`,
     "",
     "| question | rung | waits for |",

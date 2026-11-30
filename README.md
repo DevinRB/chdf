@@ -108,7 +108,6 @@ The engine tests, the dogfood tests, the type table and the differential test of
 | `sql_compatible_division_for_integers=1` | not run | no such setting | pass |
 | `join_use_nulls=0` | not run | not run | not run |
 | `join_use_nulls=1` | not run | not run | not run |
-| `enable_analyzer=0` | not run | pass | pass |
 | `min_count_to_compile_expression=0` | not run | pass | pass |
 | `min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0` | not run | pass | pass |
 

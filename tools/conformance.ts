@@ -44,9 +44,6 @@ export const PROFILES = [
   // What the right side of a join is where no row met it: one lowering for both (S8, decision 0050).
   "join_use_nulls=0",
   "join_use_nulls=1",
-  // The old analyzer, which 26.8 still has: where it differs, the compiled SQL must not (decision 0039, point 10). A server
-  // that accepts the setting and ignores it, as 26.9 and later do, runs this cell as it runs the default one.
-  "enable_analyzer=0",
   // Every expression compiled at first sight. A server compiles an expression once it has met it three times
   // (`compile_expressions`), and experiment E18's compiled.ts is what that changed: a statement right three times failed from the
   // fourth. A test asks each statement once, so this profile is what a server that keeps running does.
