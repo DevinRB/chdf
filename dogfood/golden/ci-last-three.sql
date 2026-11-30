@@ -1,0 +1,22 @@
+-- ci-last-three: How long did each workflow's last three runs take on average, run by run, once it has had three?
+-- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .assign(last3_s: duration_s.mean().window({ by: [workflow], frame: { kind: 'rows', n: 3, orderBy: [created_at.asc(), id.asc()] }, kind: 'roll', minPeriods: 3, support: 'joint' }))
+--     .select(workflow: workflow, created_at: created_at, id: id, duration_s: duration_s, last3_s: last3_s)
+--     .sortBy(workflow.asc(), created_at.asc(), id.asc())
+-- plan 65f6bdc8e08633b58b790f3b2e5fc09c
+SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `created_at`, _chdf_1.`_chdf_a2` AS `id`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `last3_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`created_at` AS `_chdf_a1`, _chdf_0.`id` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, if(count() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) >= 3, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), NULL) AS `_chdf_a4` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a0` ASC NULLS LAST, _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST
+-- on the fixture:
+--   workflow	created_at	id	duration_s	last3_s
+--   ci	2026-11-21 09:00:00	101	48	\N
+--   ci	2026-11-21 11:00:00	102	52	\N
+--   ci	2026-11-22 08:00:00	103	70	56.666666666666664
+--   ci	2026-11-22 13:00:00	104	50	57.333333333333336
+--   ci	2026-11-23 10:00:00	110	62	60.666666666666664
+--   ci	2026-11-25 08:00:00	111	49	53.666666666666664
+--   dependabot-updates	2026-11-24 07:00:00	108	55	\N
+--   dependabot-updates	2026-11-24 07:00:00	109	53	\N
+--   dogfood	2026-11-23 06:00:00	105	30	\N
+--   dogfood	2026-11-24 06:00:00	106	34	\N

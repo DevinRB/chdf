@@ -266,6 +266,6 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "AggOps.where": measure((r) => r.n.sum().where(r.b)),
   "AggOps.distinct": measure((r) => r.s.count().distinct()),
   "AggOps.cum": inOrder((r) => r.n.sum().cum({ by: "s", orderBy: "ts" })),
-  "AggOps.roll": column((r) => r.n.sum().roll({ window: "1h", on: "ts", by: "s" })),
+  "AggOps.roll": inOrder((r) => r.n.sum().roll({ rows: 3, by: "s", orderBy: "ts" })),
   "AggOps.over": column((r) => r.x.mean().over({ by: ["s", r.e], support: "perLeaf" })),
 };

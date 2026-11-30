@@ -140,7 +140,7 @@ const NOT_COMPILED: readonly string[] = [
   "CommonKernels.shift", "NumericKernels.diff",
   // What issue #114 ruled (decisions/0037): windows (M2), and the built-ins, whose printer table is
   // A8's, but for the three a value list's search writes (A14). `cached` writes a grid that only a relative time reads, and its use resamples.
-  "Frame.cached", "NumericKernels.pctChange", "AggOps.roll",
+  "Frame.cached", "NumericKernels.pctChange",
   "StringAccessors.str.len", "StringAccessors.str.upper", "StringAccessors.str.slice", "StringAccessors.str.endsWith", "StringAccessors.str.like",
   "StringAccessors.bytes.len", "StringAccessors.bytes.slice",
   "TimeAccessors.plus", "TimeAccessors.minus", "DateAccessors.plus", "DateAccessors.minus", "DateAccessors.dt.year", "DateAccessors.dt.month", "DateAccessors.dt.day",
@@ -1085,6 +1085,11 @@ function measure(plan: Plan): { nodes: number; depth: number } {
       if ((node["kind"] === "drop" && key === "names") || (node["kind"] === "rename" && key === "pairs") || (node["kind"] === "unique" && key === "keys") || (node["kind"] === "notNull" && key === "columns")) nodes += (child as unknown[]).length;
       // How far back a relative time is, is data, as a duration is.
       else if (node["kind"] === "relativeTime" && key === "back") continue;
+      // A rolling window's frame is its shape, not a node: its order, or its time column, is.
+      else if (node["kind"] === "roll" && key === "frame") {
+        const frame = child as { orderBy?: unknown; on?: unknown };
+        visit(frame.orderBy ?? frame.on, here);
+      }
       // Of a reduction's options only its order holds expressions: a duration or a halflife is data.
       else if (key !== "options") visit(child, here);
       else visit((child as { orderBy?: unknown }).orderBy, here);

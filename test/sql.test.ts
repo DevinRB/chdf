@@ -299,11 +299,12 @@ test("what is specified and not built says so, and a terminal with no connection
   assert.equal(asof.toIR().root.kind, "asofJoin");
   assert.equal(code(() => asof.sql()), "E-CAPABILITY");
   // What depends on the order of rows, in an order that is total (S1): what refuses it is the lowering. first has one (decision
-  // 0058), and a window of rows has none yet.
+  // 0058), and so has a window of rows (decision 0072); a window of time has none yet.
   const ordered = trades.expect(law.unique("ts"), { assume: true }).withRoles({ eventTime: "ts" });
   assert.equal(code(() => ordered.agg((r) => ({ s: r.price.first() })).sql()), "no error");
   assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "E-CAPABILITY");
-  assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "no error");
+  assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ window: "1h", on: "ts" }) })).sql()), "E-CAPABILITY");
   // A relative time compiles (#229), and on a Date, where a date begins at 00:00 in UTC or in the zone given (#249). A zone is
   // for a Date: on a time it is E-TYPE, and a zone must be a name.
   assert.equal(code(() => trades.last("1h", { on: "ts" }).sql()), "no error");

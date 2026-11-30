@@ -2436,6 +2436,38 @@ test("S1, S2, S21 [fixture]: a running reduction is its kernel over the rows of 
   }
 });
 
+test("S1, S2, S4, S21 [fixture]: a rolling reduction over rows is its kernel over the row and the n − 1 before it in its partition's order, NULL below minPeriods rows of its joint sample whatever the support; whatever the settings (#255)", () => {
+  db.exec("CREATE TABLE market.rolling (n UInt8, g String, k Nullable(Float64), x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
+  db.exec("INSERT INTO market.rolling VALUES (1, 'a', 3, 1, 10), (2, 'a', NULL, NULL, 20), (3, 'a', 1, 4, 40), (4, 'b', nan, 8, 80), (5, 'b', -1, 32, 320), (6, 'b', 2, 16, 160)");
+  const w = tableRef("market", "rolling", { n: t.UInt8, g: t.String, k: t.Nullable(t.Float64), x: t.Nullable(t.Float64), y: t.Nullable(t.Float64) }).expect(law.unique("n"), { assume: true });
+  const by = (dir: "asc" | "desc") => [{ by: "k", dir }, "n"];
+  // By hand. Ascending by g: 'a' is rows 3, 1, 2 and 'b' rows 5, 6, 4, the NaN after the values and the NULL last. Descending over
+  // every row: 1, 6, 3, 5, 4, 2. Over two rows with minPeriods 2, a frame with one value of x is NULL: the first of each partition,
+  // and row 2, beside row 1. Leaf by leaf the ratio still counts the joint sample: the frame of row 2 has one row where x and y
+  // both are, so it is NULL, where the joint ratio over that frame is row 1's, 0.1.
+  const rolling = w
+    .assign((r) => ({
+      s2: r.x.sum().roll({ rows: 2, by: "g", orderBy: by("asc") }),
+      m2: r.x.sum().roll({ rows: 2, by: "g", orderBy: by("asc"), minPeriods: 2 }),
+      r3: r.x.sum().roll({ rows: 3, orderBy: by("desc") }),
+      c: r.x.count().roll({ rows: 2, by: "g", orderBy: by("asc") }),
+      joint: r.x.sum().div(r.y.sum()).roll({ rows: 2, by: "g", orderBy: by("asc"), minPeriods: 1 }),
+      leaf: r.x.sum().div(r.y.sum()).roll({ rows: 2, by: "g", orderBy: by("asc"), minPeriods: 2, support: "perLeaf" }),
+    }))
+    .select("n", "s2", "m2", "r3", "c", "joint", "leaf")
+    .sortBy("n");
+  for (const settings of REDUCTION_SETTINGS) {
+    near(db.run(rolling, settings), [
+      { n: 1, s2: 5, m2: 5, r3: 1, c: 2, joint: 0.1, leaf: 0.1 },
+      { n: 2, s2: 1, m2: null, r3: 40, c: 1, joint: 0.1, leaf: null },
+      { n: 3, s2: 4, m2: null, r3: 21, c: 1, joint: 0.1, leaf: null },
+      { n: 4, s2: 24, m2: 24, r3: 44, c: 2, joint: 0.1, leaf: 0.1 },
+      { n: 5, s2: 32, m2: null, r3: 52, c: 1, joint: 0.1, leaf: null },
+      { n: 6, s2: 48, m2: 48, r3: 17, c: 2, joint: 0.1, leaf: 0.1 },
+    ], JSON.stringify(settings));
+  }
+});
+
 test("S1, S5 [fixture]: an order by a float key that grouping proved unique is total on the engine: the zeros are one group and the NaNs another, which the order's tuple places as S2 does, NULL apart, whatever the settings (decision 0058)", () => {
   const floats = floatsTable();
   // Of x: NaN in three bit patterns (k 1 to 3, max 3), 0 and -0 (4, 5: max 5), 1 (6, 7: max 7). Of n: NaN (1, 3: 3), NULL (2, 7: 7), 0 and -0 (4, 5: 5), 1 (6).

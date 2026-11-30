@@ -315,6 +315,17 @@ export const questions: readonly Question[] = [
         .sortBy("workflow", "created_at", "id"),
   },
 
+  {
+    id: "ci-last-three",
+    asks: "How long did each workflow's last three runs take on average, run by run, once it has had three?",
+    // The runs in the order the model gives (dogfood/tables.ts), which the verb writes into the plan (spec §8.5).
+    frame: () =>
+      runs
+        .assign((r) => ({ last3_s: r.duration_s.mean().roll({ rows: 3, by: "workflow", minPeriods: 3 }) }))
+        .select("workflow", "created_at", "id", "duration_s", "last3_s")
+        .sortBy("workflow", "created_at", "id"),
+  },
+
   // ---- Not compiled yet. The report says what each waits for. ------------------
   {
     id: "throughput",
