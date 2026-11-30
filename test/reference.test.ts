@@ -567,6 +567,8 @@ const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINAT
   "float-statistic-step": { columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("var", "a"), { verb: "assign", exprs: [["w", one("floordiv", "m", 0.5)]] }] },
   // Two rows of one place in the order, with two values: the first is either.
   "order-ties": { columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [2, 1]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "first", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
+  // Nothing is left of the left side, and the condition overflows on the right side's one row, which meets nothing (#224).
+  "join-removed-row-fails": { columns: [["k", "Int8"], ["d", "Int128"], ["q", "Decimal(38, 10)"]], rows: [[1, -(2n ** 127n), "1.50"]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "eq", on: on("k"), args: [{ v: 2 }] }] }, { verb: "join", how: "inner", on: ["k"], right: [], where: [{ x: "call", method: "le", on: { x: "call", method: "sub", on: on("d"), args: [on("q")] }, args: [{ v: "3" }] }], nullsEqual: false, expect: "m:m", suffix: "_right" }] },
   // An infinity thirty years before the last row, at a halflife of a second: its weight is 2^-946080000.
   "ewm-underflow": { columns: [["a", "Float64"], ["d", "DateTime('UTC')"]], rows: [[Infinity, "1970-01-01T00:00:00Z"], [1, "2000-01-01T00:00:00Z"]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "ewm", on: on("a"), args: [{ o: { halflife: "1s", orderBy: "d" } }] }]] }] },
 };
@@ -590,6 +592,8 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
     // The whole part of a mean, which is no statistic of decision 0041, and a statistic compared, which is no step of its quotient.
     { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("mean", "a"), { verb: "assign", exprs: [["w", one("floordiv", "m", 0.5)]] }] },
     { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("var", "a"), { verb: "assign", exprs: [["w", one("add", "m", 0.5)]] }] },
+    // The same join, its condition over a value that does not overflow; and over the one that does, where the row is one the join keeps.
+    { table: "open", columns: [["k", "Int8"], ["d", "Int128"], ["q", "Decimal(38, 10)"]], rows: [[1, 7n, "1.50"]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "eq", on: on("k"), args: [{ v: 2 }] }] }, { verb: "join", how: "inner", on: ["k"], right: [], where: [{ x: "call", method: "le", on: { x: "call", method: "sub", on: on("d"), args: [on("q")] }, args: [{ v: "3" }] }], nullsEqual: false, expect: "m:m", suffix: "_right" }] },
     // Rows that tie with one value, or that tie where it does not matter; and an infinity whose weight a Float64 holds.
     { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [1, 1], [2, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "first", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
     { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [2, 1], [3, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "last", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },

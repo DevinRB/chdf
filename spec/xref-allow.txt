@@ -87,3 +87,6 @@ sumIf
 uniqStateIf
 # Canonical source's own spelling of a sort key's NULLs first (spec §5.4, decision 0060).
 nullsFirst
+# Decided for M2 and not yet in the contracts: each enters them with the package that builds it (O-26, decision 0065).
+limitBy
+denseRank

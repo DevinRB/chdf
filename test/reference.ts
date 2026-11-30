@@ -35,6 +35,23 @@ import type { Plan, PlanNode, SortKey } from "../src/plan.ts";
 export const UNSPECIFIED: Readonly<Record<never, string>> = {};
 export type Unspecified = keyof typeof UNSPECIFIED;
 
+/** The columns an expression reads, each by its name and, in a condition of a join, its side. */
+function columnsIn(root: Node): { readonly name: string; readonly side?: string }[] {
+  const found: { name: string; side?: string }[] = [];
+  const visit = (value: unknown): void => {
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) return value.forEach(visit);
+    const node = value as { kind?: string; name?: string; side?: string };
+    if (node.kind === "col" && typeof node.name === "string") found.push({ name: node.name, ...(node.side ? { side: node.side } : {}) });
+    for (const part of Object.values(value)) visit(part);
+  };
+  visit(root);
+  return found;
+}
+const columnsOf = (root: Node): string[] => columnsIn(root).map((col) => col.name);
+/** The sides of a join a condition reads (spec §5.1). */
+const sidesOf = (root: Node): ReadonlySet<string> => new Set(columnsIn(root).flatMap((col) => (col.side ? [col.side] : [])));
+
 /** Results the spec allows to differ between two correct runs. */
 export const INDETERMINATE = {
   "limit-arbitrary": "A limit that cuts through rows the order does not separate (§5.2: on an unordered frame the result is arbitrary).",
@@ -44,6 +61,7 @@ export const INDETERMINATE = {
   "float-mod-range": "A float's mod where the whole quotient is past 2^53: the product it is taken from is not exact, and what the multiplication loses decides the result (S14, decision 0045).",
   "float-statistic-step": "A floordiv or a mod of a float made of a var, std, cov or corr: the statistic is the server's own to its last digits (§17, decision 0041), and the whole part of a quotient steps where those digits decide it (S14, decision 0045).",
   "order-ties": "A first, last or ewm over rows that tie in its order where it matters: the order rested on an assumption these rows break, and the server takes them in any order (S1).",
+  "join-removed-row-fails": "A condition of a join, or a filter right after one, that reads one side and fails on a row of that side the join removes: the server may test it on every row of the side before the join (S13, decision 0064), and fail where the plan's rows would not.",
   "ewm-underflow": "An ewm with an infinite value whose weight is at the bottom of what a Float64 holds, where the server's exp2 and the reference's can give 0 and the smallest double: the infinity times the one is NaN, and times the other an infinity (decision 0058).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
@@ -258,7 +276,13 @@ interface Col { readonly name: string; readonly ty: Ty; readonly reduced?: boole
 interface Prepared { readonly ty: Ty; readonly reduced?: boolean; at(row: Row | null, group: readonly Row[] | null): Value }
 
 /** A relation between verbs. `ranks` is the order: rows with the same rank tie, and null is no order at all. */
-interface Rel { readonly cols: readonly Col[]; readonly rows: Row[]; readonly ranks: number[] | null }
+interface Rel {
+  readonly cols: readonly Col[];
+  readonly rows: Row[];
+  readonly ranks: number[] | null;
+  /** Of a join: its two sides, and the side and the column of the side each of its columns is, for a filter that reads one side. */
+  readonly joined?: { readonly sides: readonly [Rel, Rel]; readonly from: readonly (readonly [0 | 1, number])[] };
+}
 
 export interface Table {
   readonly columns: readonly { readonly name: string; readonly type: string }[];
@@ -400,6 +424,12 @@ class Machine {
     }
     // An Enum by the numbers of its labels, which `parseType` lists in that order (S2); it equals by label.
     if (ta.kind === "enum" && tb.kind === "enum") return a === b ? 0 : ordered ? Math.sign(ta.labels.indexOf(a as string) - tb.labels.indexOf(b as string)) : 1;
+    // A FixedString beside a String, or one of another width, as the server compares them: the shorter padded with zero bytes
+    // (S27, decision 0063). The smallest byte is zero, so that is the two compared with their trailing zero bytes left off.
+    if (ta.kind === "string" && tb.kind === "string" && ta.text !== tb.text && (ta.text.startsWith("FixedString") || tb.text.startsWith("FixedString"))) {
+      const bare = (v: string): string => v.replace(/\0+$/, "");
+      return bytewise(bare(a as string), bare(b as string));
+    }
     return bytewise(a as string, b as string);
   }
 
@@ -1069,8 +1099,19 @@ class Machine {
       case "filter": {
         const source = this.run(node.source);
         // Variadic predicates are ANDed, and a row stays when every one is true: NULL does not pass.
-        const tests = node.predicates.map((predicate) => this.#criteria(predicate)).filter((left) => left !== null).map((left) => this.prepare(left, source.cols));
+        const criteria = node.predicates.map((predicate) => this.#criteria(predicate)).filter((left) => left !== null);
+        const tests = criteria.map((left) => this.prepare(left, source.cols));
         const keep = source.rows.map((row) => tests.every((test) => test.at(row, null) === true));
+        // Right after a join, a predicate that reads one side the server may push into that side, and test on every row of it.
+        if (source.joined) {
+          const { sides, from } = source.joined;
+          criteria.forEach((one, k) => {
+            const read = new Set(columnsOf(one).map((name) => source.cols.findIndex((col) => col.name === name)).filter((i) => i >= 0).map((i) => from[i]![0]));
+            if (read.size !== 1) return;
+            const [mine] = read;
+            this.#failsOnAny(sides[mine!].rows.map((row) => from.map(([side, i]) => (side === mine ? row[i]! : null))), tests[k]!);
+          });
+        }
         return { cols: source.cols, rows: source.rows.filter((_, i) => keep[i]), ranks: source.ranks && source.ranks.filter((_, i) => keep[i]) };
       }
       case "project": {
@@ -1182,12 +1223,13 @@ class Machine {
   #join(node: Extract<PlanNode, { kind: "join" }>): Rel {
     const left = this.run(node.left);
     const right = this.run(node.right);
+    const conditions = node.where.map((one) => this.#criteria(one)).filter((one) => one !== null);
     this.#sides = { left: left.cols, right: right.cols };
     let tests: Prepared[];
     try {
       const both = [...left.cols, ...right.cols];
       const keys = node.on.map((key): Node => ({ kind: "bin", op: "EQ", lhs: { kind: "col", name: key, side: "left" }, rhs: { kind: "col", name: key, side: "right" } }) as Node);
-      tests = [...keys, ...node.where.map((one) => this.#criteria(one)).filter((one) => one !== null)].map((one) => this.prepare(one, both));
+      tests = [...keys, ...conditions].map((one) => this.prepare(one, both));
     } finally {
       this.#sides = undefined;
     }
@@ -1218,7 +1260,30 @@ class Machine {
       for (const r of met) rows.push([...joinedLeft(l, r), ...added.map(({ i }) => r[i]!)]);
       if (!met.length && node.how === "left") rows.push([...l, ...added.map(() => null)]);
     }
-    return { cols, rows, ranks: null };
+    // A condition that reads one side the server may test on every row of that side, before the join, and fail on one the join
+    // removes: the plan's rows do not fail, and the query may (S13, decision 0064).
+    const fill = [left.cols.map((): Value => null), right.cols.map((): Value => null)] as const;
+    conditions.forEach((one, k) => {
+      const sides = sidesOf(one);
+      if (sides.size !== 1) return;
+      const mine = sides.has("left") ? 0 : 1;
+      this.#failsOnAny(mine === 0 ? left.rows.map((row) => [...row, ...fill[1]]) : right.rows.map((row) => [...fill[0], ...row]), tests[nulls.length + k]!);
+    });
+    const from = [...left.cols.map((_, i) => [0, i] as const), ...added.map(({ i }) => [1, i] as const)];
+    return { cols, rows, ranks: null, joined: { sides: [left, right], from } };
+  }
+
+  /** Whether `test` fails on one of `rows`: then the case is indeterminate (decision 0064). */
+  #failsOnAny(rows: readonly Row[], test: Prepared): void {
+    for (const row of rows) {
+      try {
+        test.at(row, null);
+      } catch (error) {
+        if (!(error instanceof Failure)) throw error;
+        this.indeterminate.add("join-removed-row-fails");
+        return;
+      }
+    }
   }
 
   /**
