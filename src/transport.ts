@@ -235,6 +235,7 @@ export function verifyResponsePayload(input: {
   readonly body: Uint8Array;
   readonly codec: Codec;
   readonly framed: boolean;
+  readonly buffered?: boolean;
   readonly queryId: string;
 }): {
   readonly payload: Uint8Array;
@@ -289,12 +290,13 @@ export function verifyResponsePayload(input: {
     }
   }
 
-  // Rule 7: Summary header row count & stats.
+  // Rule 7: Summary header row count (valid only under wait_end_of_query=1 buffering) & stats.
   let summary: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint } | undefined;
+  const isBuffered = input.buffered ?? (input.codec === "row_binary" || input.codec === "json_compact");
   if (input.summaryHeader) {
     try {
       const parsed = JSON.parse(input.summaryHeader) as Record<string, string>;
-      if (!input.framed && parsed["result_rows"] !== undefined) {
+      if (!input.framed && isBuffered && parsed["result_rows"] !== undefined) {
         expectedRows = Number(parsed["result_rows"]);
       }
       summary = Object.freeze({
@@ -413,7 +415,9 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const caps = probedCaps;
       const buffered = request.small || codec === "row_binary";
       if (buffered) settings["wait_end_of_query"] = "1";
-      if (caps?.httpCompression) settings["enable_http_compression"] = "1";
+      if (caps?.settings.find((s) => s.name === "enable_http_compression")?.changeable) {
+        settings["enable_http_compression"] = "1";
+      }
       if (codec !== "row_binary") {
         if (caps?.settings.find((s) => s.name === "output_format_arrow_compression_method")?.changeable) {
           settings["output_format_arrow_compression_method"] = "none";
@@ -456,6 +460,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           body,
           codec,
           framed: false,
+          buffered,
           queryId: request.queryId,
         });
 

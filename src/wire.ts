@@ -4,65 +4,20 @@
 
 import type { Auth } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
+import { civilDate, daysFromCivil, instantISO, instantWire as rawInstantWire } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
 import { typeOf } from "./load.ts";
 import type { BoundParam, ParamInfo } from "./sql.ts";
 import type { Canonical } from "./value.ts";
 
-const pad = (n: bigint, width: number): string => {
-  const neg = n < 0n;
-  const s = (neg ? -n : n).toString().padStart(width, "0");
-  return neg ? `-${s}` : s;
-};
+export { civilDate, daysFromCivil, instantISO };
 
-/**
- * Days since 1970-01-01 to civil `YYYY-MM-DD`, in pure integers (Howard Hinnant's
- * days-to-civil arithmetic), so no clock and no `Date` is asked (L10) and nothing rounds (L5).
- */
-export function civilDate(days: bigint): { readonly year: bigint; readonly month: bigint; readonly day: bigint; readonly text: string } {
-  const z = days + 719_468n;
-  const era = (z >= 0n ? z : z - 146_096n) / 146_097n;
-  const doe = z - era * 146_097n;
-  const yoe = (doe - doe / 1460n + doe / 36_524n - doe / 146_096n) / 365n;
-  const doy = doe - (365n * yoe + yoe / 4n - yoe / 100n);
-  const mp = (5n * doy + 2n) / 153n;
-  const day = doy - (153n * mp + 2n) / 5n + 1n;
-  const month = mp < 10n ? mp + 3n : mp - 9n;
-  const year = yoe + era * 400n + (month <= 2n ? 1n : 0n);
-  return { year, month, day, text: `${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}` };
-}
-
-/** Inverse of `civilDate`: civil date back to days since 1970-01-01, for calendar round-trip validation (§9.2). */
-export function daysFromCivil(year: bigint, month: bigint, day: bigint): bigint {
-  const y = month <= 2n ? year - 1n : year;
-  const era = (y >= 0n ? y : y - 399n) / 400n;
-  const yoe = y - era * 400n;
-  const doy = (153n * (month > 2n ? month - 3n : month + 9n) + 2n) / 5n + day - 1n;
-  const doe = yoe * 365n + yoe / 4n - yoe / 100n + doy;
-  return era * 146_097n + doe - 719_468n;
-}
-
-/**
- * An instant as the text the server reads in a slot typed in UTC: `YYYY-MM-DD hh:mm:ss`, and the fraction at the
- * precision of the type. Passes a calendar round-trip check before sending (§9.2).
- */
 export function instantWire(ticks: bigint, precision: number): string {
-  const unit = 10n ** BigInt(precision);
-  let seconds = ticks / unit;
-  let fraction = ticks % unit;
-  if (fraction < 0n) { fraction += unit; seconds -= 1n; }
-  let days = seconds / 86_400n;
-  let rest = seconds % 86_400n;
-  if (rest < 0n) { rest += 86_400n; days -= 1n; }
-  const d = civilDate(days);
-  if (daysFromCivil(d.year, d.month, d.day) !== days) fail("E-TYPE", `Bound instant ${ticks} failed calendar round-trip.`);
-  const text = `${d.text} ${pad(rest / 3600n, 2)}:${pad((rest / 60n) % 60n, 2)}:${pad(rest % 60n, 2)}`;
-  return precision ? `${text}.${pad(fraction, precision)}` : text;
-}
-
-/** Format an instant as strict ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`), pure integers (L5, L10). */
-export function instantISO(ticks: bigint, precision: number): string {
-  return `${instantWire(ticks, precision).replace(" ", "T")}Z`;
+  try {
+    return rawInstantWire(ticks, precision);
+  } catch (err) {
+    fail("E-TYPE", err instanceof Error ? err.message : String(err));
+  }
 }
 
 /** Validate a parameter type string against the type grammar before it reaches SQL (L8, §9.2). */

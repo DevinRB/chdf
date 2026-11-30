@@ -126,12 +126,12 @@ export function verdict(budgets: readonly Budget[], measured: Readonly<Record<st
 // ---------------------------------------------------------------------------
 
 /** The entry points that are built, each with the file a bundler starts from (spec §3.2; package.json `exports`). */
-export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts" } as const;
+export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts" } as const;
 export type EntryPoint = keyof typeof ENTRY_POINTS;
 
 /** One entry point as a user's bundler would ship it: one minified ES module. The same method for each. */
 export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
-  const bundle = await build({ entryPoints: [ENTRY_POINTS[entry]], bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", write: false, metafile: true, logLevel: "silent" });
+  const bundle = await build({ entryPoints: [ENTRY_POINTS[entry]], bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", mainFields: ["module", "main"], write: false, metafile: true, logLevel: "silent" });
   return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
 }
 
@@ -254,7 +254,7 @@ export async function sizeGate(): Promise<GateResult> {
   const measured = await measureSize();
   const result = verdict(budgets, measured);
   const kB = (bytes: number): string => (bytes / 1000).toFixed(1);
-  const note = `core is ${kB(measured["core.gzip"]!)} kB gzip: pinned at ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}; chdf/guide is ${kB(measured["guide.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "guide.gzip"))}; chdf/source is ${kB(measured["source.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "source.gzip"))}`;
+  const note = `core is ${kB(measured["core.gzip"]!)} kB gzip: pinned at ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}; chdf/guide is ${kB(measured["guide.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "guide.gzip"))}; chdf/source is ${kB(measured["source.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "source.gzip"))}; chdf/arrow is ${kB(measured["arrow.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "arrow.gzip"))}`;
   return { ok: result.ok, note, output: [note, ...result.problems].join("\n") };
 }
 

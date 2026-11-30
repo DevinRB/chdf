@@ -271,13 +271,13 @@ export function buildConnection(
             ledger: compiled.ledger,
           };
 
-          const expectedCols: readonly ResultColumn[] | undefined =
-            frame.cols.length > 0 && frame.cols.every((c) => c.rt.kind !== "any" && c.rt.kind !== "opaque")
-              ? frame.cols.map((c) => {
-                  const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
-                  return { name: c.name, typeText, dtype: parseDtype(typeText) };
-                })
-              : undefined;
+          const expectedList = frame.cols
+            .filter((c) => c.rt.kind !== "any" && c.rt.kind !== "opaque")
+            .map((c) => {
+              const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
+              return { name: c.name, typeText, dtype: parseDtype(typeText) };
+            });
+          const expectedCols: readonly ResultColumn[] | undefined = expectedList.length ? expectedList : undefined;
 
           const table =
             response.codec !== "row_binary" && response.codec !== "json_compact" && arrow
@@ -297,6 +297,57 @@ export function buildConnection(
         return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
       }
       return decoded;
+    },
+
+    terminal(name: string, frame: Fr, args: readonly unknown[]): unknown {
+      if (name === "toArrow") {
+        checkConnected();
+        const arrow = getArrowCodec();
+        if (!arrow) notYet("Frame.toArrow()", 'Import "chdf/arrow" to enable ArrowStream encoding and decoding.');
+        const execOptions = args[0] as ExecOptions | undefined;
+        const codec: Codec = capabilities.codec !== "row_binary" ? capabilities.codec : "row_binary";
+        const nowIso = new Date().toISOString();
+        const compiled = frame.sql({ codec, now: nowIso });
+        const missingReq = compiled.unbound.filter((p) => p.required);
+        if (missingReq.length) {
+          fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
+        }
+        const queryId = makeQueryId();
+        return scheduler
+          .run(
+            async (signal) => {
+              const response = await transport.execute({
+                queryId,
+                query: compiled as unknown as CompiledQuery,
+                small: codec === "row_binary",
+                signal,
+              });
+              const chunks: Uint8Array[] = [];
+              for await (const chunk of response.batches) chunks.push(chunk);
+              const bytes = concatBytes(chunks);
+              if (response.codec !== "row_binary" && response.codec !== "json_compact") {
+                const bad = arrow.checkFraming(bytes);
+                if (bad) fail("E-STREAM-TRUNCATED", bad);
+                return bytes;
+              }
+              const meta: ResultMeta = {
+                queryId,
+                planHash: compiled.planHash,
+                complete: truncatingModes().length ? "unknown" : true,
+                order: frame.node.kind === "sort" ? "total" : "arbitrary",
+                approximate: Object.freeze([]),
+                ...(compiled.asOf ? { asOf: compiled.asOf } : {}),
+                cache: "none",
+                advice: frame.advise(),
+                ledger: compiled.ledger,
+              };
+              return arrow.encode(decodeRowBinary(bytes, meta));
+            },
+            { slot: execOptions?.slot, signal: execOptions?.signal },
+          )
+          .then((r) => r.value);
+      }
+      return notYet(`Frame.${name}()`);
     },
   };
 

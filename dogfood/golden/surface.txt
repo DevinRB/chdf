@@ -205,7 +205,7 @@ specified Frame.head                   W4 #44
 specified Frame.show                   W4 #44
 specified Frame.scalar                 W4 #44
 specified Frame.stream                 W4 #44
-specified Frame.toArrow                W3 #43
+specified Frame.toArrow                D1 #45
 built     Column.info
 built     Column.length
 built     Column.nullCount
@@ -218,7 +218,7 @@ built     Table.columns
 built     Table.meta
 built     Table.col
 built     Table.rows
-specified Table.toArrow                W3 #43
+built     Table.toArrow
 built     Table.detach
 built     TableHandle.database
 built     TableHandle.table

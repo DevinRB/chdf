@@ -95,11 +95,12 @@ export function buildCapabilities(bytes: Uint8Array, headers: ProbeHeaders, mult
 
   // Select default codec based on whether chdf/arrow is loaded and whether Arrow compression is changeable (§9.3).
   let codec: Codec = "row_binary";
-  if (getArrowCodec()) {
+  const arrow = getArrowCodec();
+  if (arrow) {
     const arrowComp = get("output_format_arrow_compression_method");
     if (arrowComp?.changeable || arrowComp?.value === "none") codec = "arrow_uncompressed";
-    else if (arrowComp?.value === "zstd") codec = "arrow_zstd_worker";
-    else codec = "arrow_lz4_worker";
+    else if (arrowComp?.value === "zstd") codec = arrow.supportsCompression?.("zstd") ? "arrow_zstd_worker" : "row_binary";
+    else codec = arrow.supportsCompression?.("lz4") ? "arrow_lz4_worker" : "row_binary";
   }
 
   const overflow: OverflowState[] = OVERFLOW_SPEC.map(([mode, settingName, limitNames]) => {
