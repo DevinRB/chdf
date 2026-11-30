@@ -17,9 +17,14 @@
    - A projection that holds a window opens a stage after a grouping or a limit, so the window is over that stage's rows.
    - A filter after a window opens a stage (S18).
    - A verb that uses a column holding a window inside an expression or a clause reads it by name from the next stage.
-5. A window in a filter, a sort key, an aggregation, a join's condition or another window refuses by name in pass 1 (`Compiling a window in a filter`, and so on). Each of them is the window assigned first, which the user can write.
-6. The projection that takes a window writes the event time and tie-break into a first, last or ewm under it that has no order, as an aggregation does (§8.5).
-7. Pass 2's one rule, `pushIntoJoin`, moves a filter into a join's side, above that side's windows. So no filter crosses a window, and a widened scan predicate is not written yet.
+5. What the conformance matrix found on 26.8 with the old analyzer, which evaluates the windows of a SELECT in a step of their own:
+   - A sort after a window opens a stage. ORDER BY over an expression there is error 47.
+   - A window gives its rows in the order it computed them in. A projection holding a window on a sorted stage therefore opens a stage. The sort's keys leave the sorted stage as hidden columns and are the window stage's ORDER BY, evaluated after the window, so a sort before a window still orders its output.
+   - An order given stages before, whose keys the stage no longer has, refuses by name: `Compiling a window over rows a sort ordered stages before`.
+   - A constant over a window's result is folded only where it is a literal: `toDecimal128(sum(x) OVER (), toUInt8(4))` is error 44. So the printer's scale constants are written as literals under a window outside every aggregate call, and as `toUInt8(n)` everywhere else. That is the only place experiment E20's binding of a literal to a WHERE constant cannot reach.
+6. A window in a filter, a sort key, an aggregation, a join's condition or another window refuses by name in pass 1 (`Compiling a window in a filter`, and so on). Each of them is the window assigned first, which the user can write.
+7. The projection that takes a window writes the event time and tie-break into a first, last or ewm under it that has no order, as an aggregation does (§8.5).
+8. Pass 2's one rule, `pushIntoJoin`, moves a filter into a join's side, above that side's windows. So no filter crosses a window, and a widened scan predicate is not written yet.
 
 **Evidence.**
 

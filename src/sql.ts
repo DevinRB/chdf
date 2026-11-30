@@ -260,7 +260,7 @@ const below = (parent: At, ...keys: readonly (string | number)[]): At => ({ plac
  * as it is written, so the source map is read off the text and nothing is searched for afterwards. A fragment may stand
  * in two places, which is how a column is written again where it is used.
  */
-type Frag = string | Ref | Span | Windowed | Over | readonly Frag[];
+type Frag = string | Ref | Span | Windowed | Over | Call | readonly Frag[];
 /** An input column of a stage, qualified by the stage's alias: a leaf that knows the name it reads, so what a fragment reads is read off it. */
 class Ref {
   readonly text: string;
@@ -285,6 +285,9 @@ const span = (at: At, ...body: Frag[]): Span => new Span(at, body);
  */
 class Over {}
 const OVER = new Over();
+/** Where an aggregate function's call opens: what `u8` writes inside it, under a window, is written as it is outside one. */
+class Call {}
+const CALL = new Call();
 /** A reduction, or a composite of them, under a window: each call in `body` is closed by `clause` (decision 0070). */
 class Windowed {
   readonly body: Frag;
@@ -309,6 +312,8 @@ function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
   // last, and `LEAVE` where one ends.
   const todo: (Frag | number | typeof LEAVE)[] = [root];
   const windows: Frag[] = [];
+  // How many aggregate calls are open: none in a window, and in an aggregation as many as nest.
+  let calls = 0;
   while (todo.length) {
     const next = todo.pop()!;
     if (typeof next === "number") spans[next]!.end = length;
@@ -316,10 +321,12 @@ function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
     else if (next instanceof Windowed) {
       windows.push(next.clause);
       todo.push(LEAVE, next.body);
-    } else if (next instanceof Over) {
+    } else if (next instanceof Call) calls++;
+    else if (next instanceof Over) {
+      calls--;
       if (windows.length) todo.push([" OVER (", windows[windows.length - 1]!, ")"]);
     } else if (typeof next === "string" || next instanceof Ref) {
-      const text = typeof next === "string" ? next : next.text;
+      const text = typeof next === "string" ? (next.includes(U8) ? next.replace(U8_MARKS, windows.length && calls === 0 ? "$1" : "toUInt8($1)") : next) : next.text;
       out.push(text);
       length += text.length;
     } else if (next instanceof Span) {
@@ -420,7 +427,9 @@ interface Stage {
   group: { readonly at: At; readonly keys: readonly Frag[] } | null;
   readonly having: Clause[];
   distinct: At | null;
-  order: { readonly at: At; readonly keys: readonly Frag[] } | null;
+  order: { readonly at: At; readonly keys: readonly Frag[]; readonly parts?: readonly { readonly sql: Frag; readonly rt: RType; readonly suffix: string }[] } | null;
+  /** Its rows come in an order a stage before gave, which a projection and a filter keep and a window does not (#253). */
+  ordered?: true;
   limit: { readonly at: At; readonly n: number; readonly offset: number } | null;
   /** How many verbs have joined it. */
   verbs: number;
@@ -654,6 +663,29 @@ class Printer {
   #close(stage: Stage, at: At): Stage {
     const next = this.#open(["(", this.#print(stage, true), ")"], stage.cols, at, (_, i) => inner(stage, i));
     next.verbs = 1;
+    if (stage.order || (stage.ordered && !stage.group && !stage.distinct)) next.ordered = true;
+    return next;
+  }
+
+  /**
+   * A stage for a window over `stage`'s rows, which keeps their order (#253): a window gives its rows in the order it computed them
+   * in, so the order of `stage` leaves it as hidden columns and is the next stage's ORDER BY, evaluated after the window. An order
+   * given stages before, whose keys this stage no longer has, is refused by name.
+   */
+  #closeForWindow(stage: Stage, at: At): Stage {
+    if (!stage.order) {
+      if (stage.ordered && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
+      return this.#close(stage, at);
+    }
+    // The keys and the ORDER BY that carries them are the sort's words, wherever they are written (§10).
+    const sorted = stage.order.at;
+    const parts = stage.order.parts ?? defect("an order without its keys");
+    const shown = stage.cols.length;
+    stage.cols = [...stage.cols, ...parts.map((part, i): Column => ({ name: `${RESERVED}o${i}`, rt: part.rt, sql: part.sql, size: 1, named: sorted }))];
+    const next = this.#close(stage, at);
+    const hidden = next.cols.slice(shown);
+    next.cols = next.cols.slice(0, shown);
+    next.order = { at: sorted, keys: hidden.map((c, i) => [new Ref(next.alias, c.input!), parts[i]!.suffix]), parts: hidden.map((c, i) => ({ sql: new Ref(next.alias, c.input!), rt: c.rt, suffix: parts[i]!.suffix })) };
     return next;
   }
 
@@ -695,7 +727,7 @@ class Printer {
   readonly #read = new WeakMap<object, ReadonlySet<string>>();
   /** The input columns a fragment reads, by the names its stage reads them under. Kept for each fragment, which may stand in many places. */
   #reads(frag: Frag): ReadonlySet<string> {
-    if (typeof frag === "string" || frag instanceof Over) return EMPTY;
+    if (typeof frag === "string" || frag instanceof Over || frag instanceof Call) return EMPTY;
     const known = this.#read.get(frag);
     if (known) return known;
     let found: ReadonlySet<string>;
@@ -736,9 +768,13 @@ class Printer {
         // Named as it is, a column is moved; inside any other expression it is used.
         const inside = uses(node.exprs.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1);
         const mark = { verbs: stage.verbs, last: stage.last };
-        // A window is over the rows of its stage: after a grouping or a limit those are the next stage's (S17).
+        // A window is over the rows of its stage: after a grouping or a limit those are the next stage's (S17). After a sort too:
+        // the window gives its rows in another order, so the sort is carried to the next stage, after the window (#253).
         const windows = node.exprs.some(([, expr]) => holdsWindow(expr));
-        const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried) && !(windows && (stage.group || stage.limit)), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
+        if (windows && stage.ordered && !stage.order && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
+        const joined = windows && (stage.distinct || stage.group || stage.limit || stage.order || !this.#aggregates(stage, carried))
+          ? this.#closeForWindow(stage, at)
+          : this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
         return this.#naming(joined, s0, mark, at, (s) => {
           const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
           if (node.mode === "select") s.cols = made;
@@ -780,9 +816,12 @@ class Printer {
         // of DISTINCT apart by comparing them, so an array or a map that holds NaN or both zeros is fewer rows than DISTINCT alone
         // makes, which tells them apart by their bits (conformance run 46043276978, decision 0039). A scalar float is written
         // as its S5 key, where the two agree.
-        stage = this.#join(stage, at, !stage.limit && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
+        // After a window it opens a stage: 26.8 without the analyzer evaluates the windows of a SELECT in a step that does not
+        // carry what ORDER BY reads, and refuses an expression of it (error 47, conformance of #253).
+        stage = this.#join(stage, at, !stage.limit && !stage.windowed && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
         const s = stage;
-        stage.order = { at, keys: node.keys.map((key, i) => [this.expr(key.expr, below(at, "keys", i, "expr"), s).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]) };
+        const parts = node.keys.map((key, i) => ({ ...this.expr(key.expr, below(at, "keys", i, "expr"), s), suffix: ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}` }));
+        stage.order = { at, keys: parts.map((part) => [part.sql, part.suffix]), parts };
         return stage;
       }
       case "limit": {
@@ -1314,7 +1353,7 @@ class Printer {
       }
       case "call":
       case "aggCall":
-        return { sql: [fnName(node.fn), "(", ...joined(node.args.map((part, i) => this.expr(part, below(at, "args", i), stage).sql), ", "), ")", ...(node.kind === "aggCall" ? [OVER] : [])], rt: UNKNOWN };
+        return { sql: [...(node.kind === "aggCall" ? [CALL] : []), fnName(node.fn), "(", ...joined(node.args.map((part, i) => this.expr(part, below(at, "args", i), stage).sql), ", "), ")", ...(node.kind === "aggCall" ? [OVER] : [])], rt: UNKNOWN };
       // The program's own text as written, each interpolation in parentheses, and the whole in parentheses: a fragment is one operand.
       case "raw":
         return { sql: ["(", ...node.parts.map((part, i) => (typeof part === "string" ? part : ["(", this.expr(part, below(at, "parts", i), stage).sql, ")"])), ")"], rt: UNKNOWN };
@@ -1348,7 +1387,7 @@ class Printer {
     const own = kept ? this.#restrict(kept, stage) : undefined;
     const condition: Frag | undefined = own && this.#joint ? ["(", own, " AND ", this.#joint, ")"] : (own ?? this.#joint);
     const first = node.args[0];
-    if (node.kernel === "count" && !first) return { sql: condition ? ["countIf(", condition, ")", OVER] : ["count()", OVER], rt: UINT64 };
+    if (node.kernel === "count" && !first) return { sql: condition ? [CALL, "countIf(", condition, ")", OVER] : [CALL, "count()", OVER], rt: UINT64 };
     if (!first) return defect(node.kernel);
     const inputs = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
     // Each argument as the kernel takes it: over the rows the condition keeps, which can then be NULL (decision 0006).
@@ -1361,19 +1400,19 @@ class Printer {
     const keyed = args.map((part, i) => (distinct ? identity(part, inputs[i]!.rt) : part));
     const fn = (name: string): string => (distinct ? `${name}Distinct` : name);
     // How many values there are: the rows where the argument is not NULL, or its distinct values.
-    const counted = (): Frag => (distinct ? this.#distinctCount(node, stage, keyed[0]!, input.rt, condition) : ["count(", arg, ")", OVER]);
+    const counted = (): Frag => (distinct ? this.#distinctCount(node, stage, keyed[0]!, input.rt, condition) : [CALL, "count(", arg, ")", OVER]);
     // How many rows the sample of two arguments has: where neither is NULL, a null test written over what can be NULL only (E18);
     // under distinct, the distinct pairs, which the server counts over the rows where neither is NULL.
     const joint = (): Frag => {
-      if (distinct) return ["uniqExact(", keyed[0]!, ", ", keyed[1]!, ")", OVER];
+      if (distinct) return [CALL, "uniqExact(", keyed[0]!, ", ", keyed[1]!, ")", OVER];
       const tested = args.filter((_, i) => canBeNull[i]);
-      return tested.length === 2 ? ["countIf(((", tested[0]!, ") IS NOT NULL) AND ((", tested[1]!, ") IS NOT NULL))", OVER] : tested.length === 1 ? ["count(", tested[0]!, ")", OVER] : ["count()", OVER];
+      return tested.length === 2 ? [CALL, "countIf(((", tested[0]!, ") IS NOT NULL) AND ((", tested[1]!, ") IS NOT NULL))", OVER] : tested.length === 1 ? [CALL, "count(", tested[0]!, ")", OVER] : [CALL, "count()", OVER];
     };
     // A single value under ddof 0 is (x - x)², which is NaN for NaN and the infinities: 26.8 gives 0 there, so the value times 0
     // is added. From two values on the server's variance is NaN wherever a value is not finite, so the term changes nothing.
-    const single = (parts: readonly Frag[]): Frag => ["any(", ...parts.flatMap((part, i) => [i ? " + " : "", "toFloat64(", part, ") * 0"]), ")", OVER];
+    const single = (parts: readonly Frag[]): Frag => [CALL, "any(", ...parts.flatMap((part, i) => [i ? " + " : "", "toFloat64(", part, ") * 0"]), ")", OVER];
     switch (node.kernel) {
-      case "count": return { sql: distinct ? this.#distinctCount(node, stage, keyed[0]!, input.rt, condition) : ["count(", arg, ")", OVER], rt: UINT64 };
+      case "count": return { sql: distinct ? this.#distinctCount(node, stage, keyed[0]!, input.rt, condition) : [CALL, "count(", arg, ")", OVER], rt: UINT64 };
       case "nunique": return { sql: this.#distinctCount(node, stage, identity(arg, input.rt), input.rt, condition), rt: UINT64 };
       case "sum": {
         const total: Frag = ["ifNull(", exactSum(keyed[0]!, input.rt, fn("sum")), ", 0)"];
@@ -1384,42 +1423,42 @@ class Printer {
         return { sql: ["if(", counted(), ` >= ${slot(name, "UInt64")}, `, total, ", NULL)"], rt: nullable(sumType(input.rt)) };
       }
       case "mean": {
-        if (input.rt.kind !== "decimal") return { sql: [`${fn("avg")}OrNull(`, exactMean(keyed[0]!, input.rt), ")", OVER], rt: nullable(FLOAT) };
+        if (input.rt.kind !== "decimal") return { sql: [CALL, `${fn("avg")}OrNull(`, exactMean(keyed[0]!, input.rt), ")", OVER], rt: nullable(FLOAT) };
         // Of a decimal: its exact sum over the count of its values, as a decimal quotient at its scale (S13). No value, no divisor: NULL (S4).
         const rt = sumType(input.rt);
         return { sql: quotient(total(keyed[0]!, input.rt, fn("sum")), { sql: counted(), rt: UINT64 }, rt.scale ?? 0, false, magnitude(rt) > 127 ? 256 : 128), rt: nullable(rt) };
       }
       // The least and the greatest of the distinct values are those of the values.
-      case "min": return { sql: ["minOrNull(", arg, ")", OVER], rt: nullable(input.rt) };
-      case "max": return { sql: ["maxOrNull(", arg, ")", OVER], rt: nullable(input.rt) };
+      case "min": return { sql: [CALL, "minOrNull(", arg, ")", OVER], rt: nullable(input.rt) };
+      case "max": return { sql: [CALL, "maxOrNull(", arg, ")", OVER], rt: nullable(input.rt) };
       case "quantile": {
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
-        return { sql: [`${fn("quantileExactInclusive")}OrNull(${slot(name, "Float64")})(`, keyed[0]!, ")", OVER], rt: nullable(FLOAT) };
+        return { sql: [CALL, `${fn("quantileExactInclusive")}OrNull(${slot(name, "Float64")})(`, keyed[0]!, ")", OVER], rt: nullable(FLOAT) };
       }
       // NULL below ddof + 1 values (S12); the thresholds are the printer's own constants, written as they are (decision 0041).
       case "var": case "std": {
         const kernel = `${node.kernel === "var" ? "var" : "stddev"}${node.options.ddof === 0 ? "Pop" : "Samp"}Stable`;
         return {
           sql: node.options.ddof === 0
-            ? ["if(", counted(), " >= 1, ", fn(kernel), "(", keyed[0]!, ")", OVER, " + ", single([keyed[0]!]), ", NULL)"]
-            : ["if(", counted(), " >= 2, ", fn(kernel), "(", keyed[0]!, ")", OVER, ", NULL)"],
+            ? ["if(", counted(), " >= 1, ", CALL, fn(kernel), "(", keyed[0]!, ")", OVER, " + ", single([keyed[0]!]), ", NULL)"]
+            : ["if(", counted(), " >= 2, ", CALL, fn(kernel), "(", keyed[0]!, ")", OVER, ", NULL)"],
           rt: nullable(FLOAT),
         };
       }
       case "cov": return {
         sql: node.options.ddof === 0
-          ? ["if(", joint(), " >= 1, ", fn("covarPopStable"), "(", keyed[0]!, ", ", keyed[1]!, ")", OVER, " + ", single(keyed), ", NULL)"]
-          : ["if(", joint(), " >= 2, ", fn("covarSampStable"), "(", keyed[0]!, ", ", keyed[1]!, ")", OVER, ", NULL)"],
+          ? ["if(", joint(), " >= 1, ", CALL, fn("covarPopStable"), "(", keyed[0]!, ", ", keyed[1]!, ")", OVER, " + ", single(keyed), ", NULL)"]
+          : ["if(", joint(), " >= 2, ", CALL, fn("covarSampStable"), "(", keyed[0]!, ", ", keyed[1]!, ")", OVER, ", NULL)"],
         rt: nullable(FLOAT),
       };
-      case "corr": return { sql: ["if(", joint(), " >= 2, ", fn("corrStable"), "(", keyed[0]!, ", ", keyed[1]!, ")", OVER, ", NULL)"], rt: nullable(FLOAT) };
+      case "corr": return { sql: ["if(", joint(), " >= 2, ", CALL, fn("corrStable"), "(", keyed[0]!, ", ", keyed[1]!, ")", OVER, ", NULL)"], rt: nullable(FLOAT) };
       // Σ(x·w) / Σw over the joint sample, as a true division (S14), in Float64 from the values as Float64 (S11). An integer is
       // written as one: the function multiplies integers of up to 64 bits in their own width, which wraps, and takes a wider one
       // as a Float64 itself. Under distinct an integer is written in 256 bits instead, which the function takes the same way, so
       // that two integers one Float64 stands for are still two pairs (decision 0041, E19).
       case "wavg": {
-        if (input.rt.kind !== "decimal") return { sql: [`${fn("avgWeighted")}OrNull(`, ...keyed.flatMap((part, i) => [i ? ", " : "", (distinct ? wide : float)(part, inputs[i]!.rt)]), ")", OVER], rt: nullable(FLOAT) };
+        if (input.rt.kind !== "decimal") return { sql: [CALL, `${fn("avgWeighted")}OrNull(`, ...keyed.flatMap((part, i) => [i ? ", " : "", (distinct ? wide : float)(part, inputs[i]!.rt)]), ")", OVER], rt: nullable(FLOAT) };
         // Of a decimal (S13): the exact sum of the exact products over the exact sum of the weights where both are present, as a
         // decimal quotient with the value's places. The weights sum to zero, or there is no row: no divisor, NULL.
         // Each argument as it is here: one a where has made NULL keeps its row's value under the NULL.
@@ -1440,7 +1479,7 @@ class Printer {
         // order does. A row whose argument is NULL is skipped, NaN is a value, and no row gives NULL (S4) (decision 0058).
         const { tuple, reversed } = this.#ordering(node, at, stage);
         const least = (node.kernel === "first") !== reversed;
-        return { sql: [least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")", OVER], rt: nullable(input.rt) };
+        return { sql: [CALL, least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")", OVER], rt: nullable(input.rt) };
       }
       case "ewm": return { sql: this.#ewm(node, at, stage, arg, input.rt, canBeNull[0]!), rt: nullable(FLOAT) };
       default:
@@ -1496,7 +1535,7 @@ class Printer {
     const ticks: Frag | undefined = time && (time.rt.nullable ? ["assumeNotNull(reinterpretAsInt64(", time.sql, "))"] : ["reinterpretAsInt64(", time.sql, ")"]);
     const tests = [...(canBeNull ? [["isNotNull(", arg, ")"] as Frag] : []), ...(time?.rt.nullable ? [["isNotNull(", time.sql, ")"] as Frag] : [])];
     const row: Frag = ["(", tuple, ", ", value, ...(ticks ? [", ", ticks] : []), ")"];
-    const gathered: Frag = tests.length ? ["groupArrayIf(", row, ", ", tests.length === 1 ? tests[0]! : ["and(", tests[0]!, ", ", tests[1]!, ")"], ")", OVER] : ["groupArray(", row, ")", OVER];
+    const gathered: Frag = tests.length ? [CALL, "groupArrayIf(", row, ", ", tests.length === 1 ? tests[0]! : ["and(", tests[0]!, ", ", tests[1]!, ")"], ")", OVER] : [CALL, "groupArray(", row, ")", OVER];
     const sorted: Frag = [reversed ? "arrayReverseSort(" : "arraySort(", gathered, ")"];
     const [W, J, V] = [`${RESERVED}w`, `${RESERVED}j`, `${RESERVED}v`];
     // The elements of a row: its order tuple, its value, its ticks. A time of precision p counts 10^(9 − p) nanoseconds a tick.
@@ -1517,7 +1556,7 @@ class Printer {
   #distinctCount(node: Extract<Node, { kind: "agg" }>, stage: Stage, key: Frag, rt: RType, condition: Frag | undefined): Frag {
     const first = node.args[0]!;
     const bare = !condition && rt.nullable && rt.kind !== "float" && first.kind === "col" && this.#col(stage, first.name).sql === undefined;
-    return bare ? ["uniqExactIf(", key, ", (", key, " IS NOT NULL))", OVER] : ["uniqExact(", key, ")", OVER];
+    return bare ? [CALL, "uniqExactIf(", key, ", (", key, " IS NOT NULL))", OVER] : [CALL, "uniqExact(", key, ")", OVER];
   }
 }
 
@@ -1568,7 +1607,7 @@ function exactMean(sql: Frag, rt: RType): Frag {
  */
 function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
   const digits = rt.kind === "decimal" ? (rt.bits ?? 38) : 0;
-  return digits > 18 && digits <= 38 ? [`toDecimal128(${fn}(toDecimal256(`, sql, `, ${u8(rt.scale ?? 0)}))`, OVER, `, ${u8(rt.scale ?? 0)})`] : [`${fn}(`, sql, ")", OVER];
+  return digits > 18 && digits <= 38 ? ["toDecimal128(", CALL, `${fn}(toDecimal256(`, sql, `, ${u8(rt.scale ?? 0)}))`, OVER, `, ${u8(rt.scale ?? 0)})`] : [CALL, `${fn}(`, sql, ")", OVER];
 }
 
 // ---- decimals and whole numbers (S13, S14, S27; decision 0045, experiment E20) ---------------------------------------
@@ -1600,7 +1639,15 @@ const anyOf = (tests: readonly Frag[]): Frag => (tests.length === 1 ? tests[0]! 
  * `WHERE k < {p:Int16}` with p sent as 2, `sum(toDecimal128(x, 2))` is error 43, and `sum(if(c, 0, u))` over an unsigned `u` is
  * a number nobody stored (experiment E20, `collide.ts`). The conversion is right whichever constant the literal was bound to.
  */
-const u8 = (n: number): string => `toUInt8(${n})`;
+const u8 = (n: number): string => `${U8}${n}${U8}`;
+/**
+ * The mark of a constant `u8` wrote, which `render` writes `toUInt8(n)`, or `n` under a window outside every aggregate call: on 26.8
+ * under the old analyzer what is computed over a window's result has its constants folded only where they are literals, and
+ * `toDecimal128(sum(x) OVER (), toUInt8(4))` is error 44 (conformance of #253). There a literal meets no constant the WHERE left,
+ * which is computed before the window (experiment E20).
+ */
+const U8 = "\u0000";
+const U8_MARKS = /\u0000(\d+)\u0000/g;
 
 /** A key of a join, `x`, in its form (`KeyForm`): what the server compares by its bits as `eq` compares the two keys (S6, S27). */
 function keyed(form: KeyForm, x: Frag): Frag {
@@ -1720,7 +1767,7 @@ function quotient(a: Typed, b: Typed, scale: number, truncate: boolean, out: 128
  */
 function total(sql: Frag, rt: RType, fn = "sum"): Typed {
   const [bits, scale] = [magnitude(rt), rt.scale ?? 0];
-  return { sql: [`${fn}(`, bits > 64 && bits <= 127 ? ["toDecimal256(", sql, `, ${u8(scale)})`] : sql, ")", OVER], rt: nullable(t.Decimal(bits > 64 ? 76 : 38, scale).rt) };
+  return { sql: [CALL, `${fn}(`, bits > 64 && bits <= 127 ? ["toDecimal256(", sql, `, ${u8(scale)})`] : sql, ")", OVER], rt: nullable(t.Decimal(bits > 64 ? 76 : 38, scale).rt) };
 }
 
 /**
