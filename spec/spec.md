@@ -468,6 +468,8 @@ frame.assign((r) => ({
 
 Mixing scoped and unscoped leaves in one expression is `E-COMBO`.
 
+**Where a window stands.** A window is a row expression of a projection, `select` or `assign`, and is evaluated over the rows of its stage: a filter, a grouping, a distinct or a limit before it is its input, and a filter after it restricts its output (S18). Each reduction under it is its kernel, as in an aggregation, made a window function; `over({ by })` is its partition, a NULL key one partition and a float key by what it means (S5). A first, last or ewm under it given no order takes the frame's event time and tie-break, written by the projection (§8.5). A window in a filter, a sort key, a key or a measure of an aggregation, a join's condition, or inside another window refuses by name until it is staged: assign it first (decision 0070).
+
 **Window sizes and changes.** `minPeriods` is 0 when it is not given, and the node always writes it: a window is a set of rows, and a reduction over it gives what S4 gives over those rows, so `sum` and `count` over a window with no value are 0 and the others NULL. `pctChange(n)` is $(x - \text{prev}) / \text{prev}$, where `prev` is `shift(n)`, as a `Float64`: the difference is exact where $x - \text{prev}$ is, so the quotient rounds once. For a decimal the node will be the difference, taken exactly, divided with each side cast to `Float64` first, because a decimal quotient would be a decimal (S13); decimal subtraction waits for S13's arithmetic, so until it is built `pctChange` of a decimal refuses by name. Like `fillNull` and `diff`, it is written with the nodes there are.
 
 ### 5.4 `expr`

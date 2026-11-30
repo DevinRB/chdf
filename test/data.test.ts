@@ -109,17 +109,17 @@ test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8
   assert.match(verbsProblems(spec, edit("filter", { staging: "none" })).join("\n"), /filter has a staging effect, and no table of the spec states one yet/);
 });
 
-test("§5.3: reductions.json holds every cell of the contracts once: those of scope none that a kernel with a lowering has established, every other one unknown with what it waits for", () => {
+test("§5.3: reductions.json holds every cell of the contracts once: those of scope none and over, which a lowering has established, every other one unknown with what it waits for", () => {
   assert.deepEqual(reductionsProblems(spec, contracts, reductions), []);
   assert.equal(reductionCells(contracts).length, 15 * 4 * 5);
   // Established by tools/reductions.ts on the reference servers (decision 0041), not by hand: test/reductions.test.ts derives them again.
-  assert.equal(reductions.cells.length, 60);
-  assert.equal(reductions.unknown.length, 240);
-  assert.ok(reductions.cells.every((cell) => cell.scope === "none"));
-  // Every cell of scope none is established. A distinct value has no one place in an order: first, last and ewm under distinct are
-  // E-COMBO (decision 0058), and every other cell is ok.
-  assert.deepEqual(reductions.cells.filter((cell) => cell.result !== "ok").map((cell) => `${cell.kernel} [${cell.combinators.join(", ")}] ${JSON.stringify(cell.result)}`), ["first", "last", "ewm"].flatMap((kernel) => [`${kernel} [distinct] {"error":"E-COMBO"}`, `${kernel} [where, distinct] {"error":"E-COMBO"}`]));
-  assert.deepEqual(reductions.unknown.filter((cell) => cell.scope === "none"), []);
+  assert.equal(reductions.cells.length, 120);
+  assert.equal(reductions.unknown.length, 180);
+  assert.ok(reductions.cells.every((cell) => cell.scope === "none" || cell.scope === "over"));
+  // Every cell of scope none and over is established (#253). A distinct value has no one place in an order: first, last and ewm
+  // under distinct are E-COMBO (decision 0058), under a window as without one, and every other cell is ok.
+  assert.deepEqual(reductions.cells.filter((cell) => cell.result !== "ok").map((cell) => `${cell.kernel} [${cell.combinators.join(", ")}] ${cell.scope} ${JSON.stringify(cell.result)}`).sort(), ["none", "over"].flatMap((scope) => ["first", "last", "ewm"].flatMap((kernel) => [`${kernel} [distinct] ${scope} {"error":"E-COMBO"}`, `${kernel} [where, distinct] ${scope} {"error":"E-COMBO"}`])).sort());
+  assert.deepEqual(reductions.unknown.filter((cell) => cell.scope === "none" || cell.scope === "over"), []);
 
   const [first, ...rest] = reductions.unknown;
   assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: rest }).join("\n"), new RegExp(`no cell for ${first!.kernel} \\[\\] ${first!.scope.replace(".", "\\.")}`));
@@ -131,7 +131,7 @@ test("§5.3: reductions.json holds every cell of the contracts once: those of sc
   assert.ok(spec.includes("`quantile`, `wavg`, `first`"));
   assert.match(reductionsProblems(spec.replace("`quantile`, `wavg`, `first`", "`quantile`, `first`"), contracts, reductions).join("\n"), /spec §5\.3 lists the kernels/);
   // The scopes are the contracts' five, with `roll` split by its frame (decision 0027).
-  assert.deepEqual([...new Set([...reductions.cells, ...reductions.unknown].map((cell) => cell.scope))], ["none", "roll.time", "roll.rows", "cum", "over"]);
+  assert.deepEqual([...new Set([...reductions.cells, ...reductions.unknown].map((cell) => cell.scope))].sort(), ["cum", "none", "over", "roll.rows", "roll.time"]);
   assert.match(reductionsProblems(spec.replace("`roll.time` and `roll.rows`", "`roll`"), contracts, reductions).join("\n"), /spec §5\.3 lists the scopes none, roll, cum, over, and the contracts none, roll\.time, roll\.rows, cum, over/);
 });
 

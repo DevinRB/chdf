@@ -101,6 +101,7 @@ function compiles(root: PlanNode, first = false): void {
     const waits =
       node.kind === undefined || Array.isArray(value) || ordered ? undefined
       : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
+      : node.kind === "window" && node.scope?.kind === "over" ? undefined
       : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
       : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).size === 2) ? `a condition on both sides of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
       : node.bucket ? "resample()"
@@ -114,10 +115,61 @@ function compiles(root: PlanNode, first = false): void {
     if (node.kind === "annotate" || node.kind === "expect") todo.push((value as { source: unknown }).source);
     // What depends on the order of rows, passed over now, and every reduction have their expressions looked into, and not their scope
     // or their options, which are data.
-    else if (ordered || node.kind === "agg") todo.push(...expressionsOf(value as Node));
+    else if (ordered || node.kind === "agg" || node.kind === "window") todo.push(...expressionsOf(value as Node));
     // Pushed one by one: a list may be longer than a call takes arguments.
     else for (const part of Object.values(value)) todo.push(part);
   }
+}
+
+/** The plan nodes, which hold expressions and other plans: an expression in one of them stands in what it says here. */
+const PLAN_KINDS: Readonly<Record<string, string>> = {
+  scan: "a scan", filter: "a filter", project: "a projection", drop: "a drop", rename: "a rename", aggregate: "an aggregation", distinct: "a distinct",
+  sort: "a sort key", limit: "a limit", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", annotate: "roles", expect: "a law",
+};
+
+/**
+ * Where a window may stand (S17, S18, decision 0070): in a projection, over the rows of its stage. In a filter, a sort key, a key
+ * or a measure of an aggregation, or a join's condition it would have to be computed in a stage of its own first, and inside a
+ * window or a reduction it would be a window function inside a window function: each refuses by name until it is staged. A
+ * server aggregate cannot share a joint sample, so beside another reduction under one it refuses too. A loop (L13).
+ */
+function placesWindows(root: PlanNode): void {
+  const todo: (readonly [unknown, string])[] = [[root, "a plan"]];
+  while (todo.length) {
+    const [value, where] = todo.pop()!;
+    if (value === null || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      for (const part of value) todo.push([part, where]);
+      continue;
+    }
+    const node = value as { kind?: unknown; body?: Node; scope?: { kind: string; support?: string } };
+    const plan = typeof node.kind === "string" && Object.hasOwn(PLAN_KINDS, node.kind) ? node.kind : undefined;
+    if (node.kind === "window") {
+      if (where !== "a projection") notYet(`Compiling a window in ${where}`);
+      const made = leavesOf(node.body!);
+      if (node.scope!.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) notYet("Compiling a server aggregate beside another reduction under one window");
+    }
+    for (const [key, part] of Object.entries(value)) {
+      const here = plan === undefined ? (node.kind === "window" || node.kind === "agg" ? "a reduction over a window" : where)
+        : key === "source" || key === "left" || key === "right" || key === "inputs" ? "a plan"
+        : PLAN_KINDS[plan]!;
+      // What a reduction is over, outside a window, is the aggregation's: a window there is a reduction over a window.
+      todo.push([part, plan === undefined && node.kind === "agg" && where !== "a projection" ? where : here]);
+    }
+  }
+}
+
+/** The reductions a composite is made of. */
+function leavesOf(node: Node, found: Node[] = []): Node[] {
+  const todo: unknown[] = [node];
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object") continue;
+    const one = value as { kind?: string };
+    if (one.kind === "agg" || one.kind === "aggCall") found.push(one as Node);
+    else for (const part of Object.values(value)) todo.push(part);
+  }
+  return found;
 }
 
 /** Whether a join of the plan validates its cardinality (S7), which is a query of its own. A loop (L13). */
@@ -444,6 +496,7 @@ class Binder {
  */
 export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[]): Bound {
   compiles(root, true);
+  placesWindows(root);
   const binder = new Binder(sources, advice);
   const frame = binder.frame(root);
   // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.

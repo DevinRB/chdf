@@ -1,8 +1,9 @@
 // reductions.json by a run (spec §5.3, decision 0041). For each cell of scope `none`, the SQL chdf writes for it, run on the
 // engine the environment names (dogfood/engine.ts) and held to the reference interpreter. A cell is `ok` where every chain
 // of it agrees; `{ error }` where the builders or pass 1 refuse it with a code that is not E-CAPABILITY; and it stays unknown,
-// saying what it waits for, where it does not compile yet. The window scopes have no lowering, so their cells stay unknown:
-// a cell is established by running the SQL chdf writes for it, and chdf writes none (decision 0041).
+// saying what it waits for, where it does not compile yet. Of the window scopes `over` is lowered (#253), and each of its cells
+// is run over a partition and over every row; the others stay unknown: a cell is established by running the SQL chdf writes for
+// it, and chdf writes none yet (decision 0041).
 //
 //   node tools/reductions.ts            the cells as derived on the engine, against spec/data/reductions.json
 //   node tools/reductions.ts --write    write them, with this engine added to `servers`
@@ -73,7 +74,7 @@ export interface Derived {
   readonly problems: readonly string[];
 }
 
-/** The cells of scope `none`, derived on `db` under its profile. */
+/** The cells of scope `none` and `over`, derived on `db` under its profile. */
 export function derive(db: Engine = new Engine()): Derived {
   db.create(DATABASE);
   db.exec(`CREATE TABLE IF NOT EXISTS \`${DATABASE}\`.\`reductions\` (${TYPES.map(([name, type]) => `\`${name}\` ${type}`).join(", ")}) ENGINE = Memory`);
@@ -88,7 +89,8 @@ export function derive(db: Engine = new Engine()): Derived {
   const unknown: Cell[] = [];
   const problems: string[] = [];
   for (const cell of reductionCells(readFileSync(new URL("../spec/contracts.ts", import.meta.url), "utf8"))) {
-    if (cell.scope !== "none") {
+    // `over` is lowered (#253); the windows of rows, of time and from the start wait.
+    if (cell.scope !== "none" && cell.scope !== "over") {
       unknown.push({ ...cell, waits: waitsFor(cell) });
       continue;
     }
@@ -102,9 +104,12 @@ export function derive(db: Engine = new Engine()): Derived {
         .map((m) => (distinct ? m.distinct() : m));
       return Object.fromEntries(made.map((m, i) => [`m${i}`, m]));
     };
+    // Under `over`, each measure over the partition by g and over every row, beside the rows it is computed for.
+    const windowed = (options: object) => (r: Row) => Object.fromEntries(Object.entries(measures(r)).map(([name, m]) => [name, (m as any).over(options)]));
     let result: ReductionsFile["cells"][number]["result"] = "ok";
     try {
-      for (const frame of [table.agg(measures as never), table.groupBy("g").agg(measures as never)] as any[]) {
+      const frames = cell.scope === "over" ? [table.assign(windowed({ by: "g" }) as never), table.assign(windowed({}) as never)] : [table.agg(measures as never), table.groupBy("g").agg(measures as never)];
+      for (const frame of frames as any[]) {
         const compiled = establish(() => frame.sql());
         const rows = db.query(compiled.sql, wireParams(compiled));
         const answer = interpret(JSON.parse(canonicalize(frame.toIR())) as Plan, tables);

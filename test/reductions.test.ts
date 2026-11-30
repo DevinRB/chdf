@@ -17,7 +17,8 @@ test("§5.3 [property]: every cell of reductions.json is what running the SQL ch
   assert.deepEqual(derived.problems, [], `on ${derived.server}`);
   assert.deepEqual(derived.cells.map((cell) => [id(cell), cell.result]), file.cells.map((cell) => [id(cell), cell.result]), `on ${derived.server}: the cells derived here are not the cells reductions.json holds`);
   assert.deepEqual(derived.unknown.map((cell) => [id(cell), cell.waits]), file.unknown.map((cell) => [id(cell), cell.waits]));
-  assert.equal(file.cells.length, 60);
+  // The cells of scope none, and of over since #253.
+  assert.equal(file.cells.length, 120);
   assert.ok(file.servers.length >= 3, `established on ${file.servers.join(", ")}`);
 });
 
