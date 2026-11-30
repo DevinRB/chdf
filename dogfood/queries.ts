@@ -303,6 +303,18 @@ export const questions: readonly Question[] = [
         .sortBy("workflow"),
   },
 
+  {
+    id: "ci-time-to-date",
+    asks: "How much CI time has each workflow used in all, run by run?",
+    // Each workflow's runs in the order of the time they started and their id, which the model says tell them apart
+    // (dogfood/tables.ts): the verb writes them into the plan (spec §8.5).
+    frame: () =>
+      runs
+        .assign((r) => ({ total_s: r.duration_s.sum().cum({ by: "workflow" }) }))
+        .select("workflow", "created_at", "id", "duration_s", "total_s")
+        .sortBy("workflow", "created_at", "id"),
+  },
+
   // ---- Not compiled yet. The report says what each waits for. ------------------
   {
     id: "throughput",

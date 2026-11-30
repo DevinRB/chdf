@@ -1,0 +1,22 @@
+-- ci-time-to-date: How much CI time has each workflow used in all, run by run?
+-- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .assign(total_s: duration_s.sum().window({ by: [workflow], kind: 'cum', orderBy: [created_at.asc(), id.asc()], support: 'joint' }))
+--     .select(workflow: workflow, created_at: created_at, id: id, duration_s: duration_s, total_s: total_s)
+--     .sortBy(workflow.asc(), created_at.asc(), id.asc())
+-- plan 1b9d2d6d2f23bce4782f265d468768a8
+SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `created_at`, _chdf_1.`_chdf_a2` AS `id`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `total_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`created_at` AS `_chdf_a1`, _chdf_0.`id` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, ifNull(sum(_chdf_0.`duration_s`) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0) AS `_chdf_a4` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a0` ASC NULLS LAST, _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST
+-- on the fixture:
+--   workflow	created_at	id	duration_s	total_s
+--   ci	2026-11-21 09:00:00	101	48	48
+--   ci	2026-11-21 11:00:00	102	52	100
+--   ci	2026-11-22 08:00:00	103	70	170
+--   ci	2026-11-22 13:00:00	104	50	220
+--   ci	2026-11-23 10:00:00	110	62	282
+--   ci	2026-11-25 08:00:00	111	49	331
+--   dependabot-updates	2026-11-24 07:00:00	108	55	55
+--   dependabot-updates	2026-11-24 07:00:00	109	53	108
+--   dogfood	2026-11-23 06:00:00	105	30	30
+--   dogfood	2026-11-24 06:00:00	106	34	64

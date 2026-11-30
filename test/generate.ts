@@ -480,7 +480,7 @@ export interface Options {
   readonly formulas?: boolean;
   /** Draw relative times, `ago()` and `last`, from a stream of their own (#229). Default: yes. */
   readonly relatives?: boolean;
-  /** Draw windows, reductions `over` a partition, from a stream of their own (#253). Default: yes. */
+  /** Draw windows, reductions `over` a partition or running in an order, from a stream of their own (#253, #254). Default: yes. */
   readonly windows?: boolean;
   /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
   readonly types?: readonly string[];
@@ -895,7 +895,15 @@ class Drawing {
       const draw = <T>(from: readonly T[]): T => from[Math.floor(this.windows() * from.length)]!;
       const over = (): X => {
         const by = [...new Set(Array.from({ length: Math.floor(this.windows() * 3) }, () => draw(names)))];
-        return call("over", sub.measure(1), { o: { ...(by.length ? { by } : {}), ...(this.windows() < 0.2 ? { support: "perLeaf" } : {}) } });
+        const support: Readonly<Record<string, OptionValue>> = this.windows() < 0.2 ? { support: "perLeaf" } : {};
+        // Now and then a running one, in the order of a key set the frame proves unique, each key with its NULLs placed and a
+        // direction of its own: the order is total whatever the partition (S1, #254).
+        const sets = proofOf(this.frame).unique.filter((set) => set.verdict === "proved" && set.keys.length > 0 && set.keys.every((name) => this.frame.cols.some((c) => c.name === name && /^(int|float|decimal|string|date|time|bool|enum|uuid|ipv4|ipv6)$/.test(c.rt.kind))));
+        if (sets.length && this.windows() < 0.6) {
+          const orderBy = draw(sets).keys.map((key) => ({ by: key, dir: draw(["asc", "desc"] as const), nulls: draw(["first", "last"] as const) }));
+          return call("cum", sub.measure(1), { o: { ...(by.length ? { by } : {}), orderBy, ...support } });
+        }
+        return call("over", sub.measure(1), { o: { ...(by.length ? { by } : {}), ...support } });
       };
       windowed.push({ verb: "assign", exprs: sub.named(over, false) });
       if (Object.keys(sub.bound).length) windowed.push({ verb: "bind", values: sub.bound, ...(sub.late.length ? { late: sub.late } : {}) });

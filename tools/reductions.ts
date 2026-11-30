@@ -74,7 +74,7 @@ export interface Derived {
   readonly problems: readonly string[];
 }
 
-/** The cells of scope `none` and `over`, derived on `db` under its profile. */
+/** The cells of scope `none`, `over` and `cum`, derived on `db` under its profile. */
 export function derive(db: Engine = new Engine()): Derived {
   db.create(DATABASE);
   db.exec(`CREATE TABLE IF NOT EXISTS \`${DATABASE}\`.\`reductions\` (${TYPES.map(([name, type]) => `\`${name}\` ${type}`).join(", ")}) ENGINE = Memory`);
@@ -89,8 +89,8 @@ export function derive(db: Engine = new Engine()): Derived {
   const unknown: Cell[] = [];
   const problems: string[] = [];
   for (const cell of reductionCells(readFileSync(new URL("../spec/contracts.ts", import.meta.url), "utf8"))) {
-    // `over` is lowered (#253); the windows of rows, of time and from the start wait.
-    if (cell.scope !== "none" && cell.scope !== "over") {
+    // `over` (#253) and `cum` (#254) are lowered; the windows of rows and of time wait.
+    if (cell.scope !== "none" && cell.scope !== "over" && cell.scope !== "cum") {
       unknown.push({ ...cell, waits: waitsFor(cell) });
       continue;
     }
@@ -104,11 +104,15 @@ export function derive(db: Engine = new Engine()): Derived {
         .map((m) => (distinct ? m.distinct() : m));
       return Object.fromEntries(made.map((m, i) => [`m${i}`, m]));
     };
-    // Under `over`, each measure over the partition by g and over every row, beside the rows it is computed for.
-    const windowed = (options: object) => (r: Row) => Object.fromEntries(Object.entries(measures(r)).map(([name, m]) => [name, (m as any).over(options)]));
+    // Under a window, each measure over the partition by g and over every row, beside the rows it is computed for: `over` all of
+    // them, `cum` those up to the row in the order of n, which tells the rows apart (S1), one way and the other.
+    const windowed = (options: object) => (r: Row) => Object.fromEntries(Object.entries(measures(r)).map(([name, m]) => [name, (m as any)[cell.scope](options)]));
     let result: ReductionsFile["cells"][number]["result"] = "ok";
     try {
-      const frames = cell.scope === "over" ? [table.assign(windowed({ by: "g" }) as never), table.assign(windowed({}) as never)] : [table.agg(measures as never), table.groupBy("g").agg(measures as never)];
+      const frames =
+        cell.scope === "over" ? [table.assign(windowed({ by: "g" }) as never), table.assign(windowed({}) as never)]
+        : cell.scope === "cum" ? [table.assign(windowed({ by: "g", orderBy: "n" }) as never), table.assign(windowed({ orderBy: { by: "n", dir: "desc" } }) as never)]
+        : [table.agg(measures as never), table.groupBy("g").agg(measures as never)];
       for (const frame of frames as any[]) {
         const compiled = establish(() => frame.sql());
         const rows = db.query(compiled.sql, wireParams(compiled));
