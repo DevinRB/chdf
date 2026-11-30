@@ -1,12 +1,17 @@
-// reductions.json by a run (spec §5.3, decision 0041). For each cell of scope `none`, the SQL chdf writes for it, run on the
-// engine the environment names (dogfood/engine.ts) and held to the reference interpreter. A cell is `ok` where every chain
-// of it agrees; `{ error }` where the builders or pass 1 refuse it with a code that is not E-CAPABILITY; and it stays unknown,
-// saying what it waits for, where it does not compile yet. Of the window scopes `over` is lowered (#253), and each of its cells
-// is run over a partition and over every row; the others stay unknown: a cell is established by running the SQL chdf writes for
-// it, and chdf writes none yet (decision 0041).
+// reductions.json by a run (spec §5.3, decision 0041). For each cell, the SQL chdf writes for it, run on the engine the
+// environment names (dogfood/engine.ts) and held to the reference interpreter. A cell is `ok` where every chain of it agrees;
+// `{ error }` where the builders or pass 1 refuse it with a code that is not E-CAPABILITY; and it stays unknown, saying what it
+// waits for, where it does not compile yet. Scope `none` is run as an aggregation of every row and by a group; `over` (#253),
+// `cum` (#254) and `roll.rows` (#255) over a partition and over every row, beside the rows each is computed for. The cells of
+// `roll.time` stay unknown until its package (#259): a cell is established by running the SQL chdf writes for it.
 //
 //   node tools/reductions.ts            the cells as derived on the engine, against spec/data/reductions.json
 //   node tools/reductions.ts --write    write them, with this engine added to `servers`
+//
+// On a server: CHDF_ENGINE_URL=http://127.0.0.1:28123 CHDF_ENGINE_RESET=1 node tools/reductions.ts, with CHDF_ENGINE_PROFILE in
+// front for a profile (AGENTS.md, Commands). A change to a lowering or to a cell is run so on 26.8 under its three profiles and on
+// the newest release under its two before it merges; `--write` keeps every server already listed, so the list says where a cell
+// was once established, not where it was run last.
 //
 // test/reductions.test.ts derives them again on every commit, and the conformance matrix on every server and profile.
 
