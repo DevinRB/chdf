@@ -604,7 +604,10 @@ export type Kernel =
   | "wavg"
   | "first"
   | "last"
-  | "ewm";
+  | "ewm"
+  | "rowNumber"
+  | "rank"
+  | "denseRank";
 
 /**
  * The closed set of built-in functions (§5.1): chdf's own names, as a user
@@ -659,7 +662,7 @@ export interface KernelOptions {
   readonly minCount?: number;
   /** `ewm`. */
   readonly halflife?: FixedDuration | { readonly rows: number };
-  /** `first`, `last`, `ewm`. Must be total within the group (L7). */
+  /** `first`, `last`, `ewm`, `rowNumber`: must be total within the group (L7). `rank`, `denseRank`: the order ties are ranked by. */
   readonly orderBy?: readonly SortKey[];
 }
 
@@ -1688,6 +1691,17 @@ export declare const law: {
  * with column names (L2).
  */
 export declare function count(): Agg<TInt<64, false>, false>;
+
+/**
+ * A row's place in the order of its partition, from 1: window kernels under `over` (decision 0065), free functions for the reason
+ * `count()` is one. `rowNumber` numbers every row, so its order must be total within the partition (S1). `rank` gives the rows
+ * that tie in the order one rank, the place of the first of them, and `denseRank` the number of distinct places before them and 1:
+ * neither depends on how tied rows are taken. The order is the one given, or the frame's event time and tie-break (§8.5). Under any
+ * other scope, without one, and with a combinator, `E-COMBO` (decision 0073).
+ */
+export declare function rowNumber(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function rank(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function denseRank(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
 
 /** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`. */
 export declare function lit<T extends ValidType, N extends boolean>(value: Lit<T> | null, type: TypeSpec<T, N>): Expr<T, N>;

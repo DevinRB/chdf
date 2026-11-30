@@ -15,7 +15,7 @@
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, serverFunctions, type Functions } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, count, noNaN, nodeType, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
@@ -40,7 +40,7 @@ const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit
 /** The built-ins the printer lowers: what `search` writes (spec §4.4). Every other one refuses by name. */
 const BUILT = /^(str\.lower|str\.startsWith|str\.contains)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
-const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm)$/;
+const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank)$/;
 /** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
 const OPTIONS = /^(p|ddof|minCount|orderBy|halflife)$/;
 /**
@@ -93,9 +93,19 @@ const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRIT
  */
 function compiles(root: PlanNode, first = false): void {
   const todo: unknown[] = [root];
+  // The ranks that stand alone under over, where alone they mean something (decision 0073).
+  const ranks = new WeakSet<object>();
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
+    const at = value as { kind?: string; kernel?: string; body?: { kind?: string; kernel?: string }; scope?: { kind: string }; where?: unknown; distinct?: boolean; options?: { orderBy?: readonly SortKey[] } };
+    if (at.kind === "window" && at.scope?.kind === "over" && at.body?.kind === "agg" && RANKED.test(at.body.kernel!)) ranks.add(at.body);
+    if (at.kind === "agg" && RANKED.test(at.kernel!)) {
+      if (!ranks.has(value) || at.where || at.distinct) fail("E-COMBO", `${at.kernel}() is a row's place among the rows of its partition: it stands alone under over, with no combinator (spec §5.3, decision 0073).`);
+      if (!first && !at.options?.orderBy?.length) fail("E-ORDER", `${at.kernel}() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).`, { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
+      todo.push(...expressionsOf(value as Node));
+      continue;
+    }
     const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean; how?: string; where?: readonly Node[] };
     const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && ORDERED.test(node.kernel!)));
     const waits =
@@ -382,7 +392,8 @@ class Binder {
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
         const order = orderBy && { orderBy: orderBy.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })) };
         const made =
-          !arg ? count()
+          RANKED.test(node.kernel) ? ranking(node.kernel as "rank", order)
+          : !arg ? count()
           : node.kernel === "first" || node.kernel === "last" ? arg[node.kernel](order)
           : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })
           : node.kernel === "quantile" ? arg.quantile(Number(p))

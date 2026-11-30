@@ -70,5 +70,41 @@
   },
   "ewm [where, distinct]": {
     "error": "E-COMBO"
+  },
+  "rowNumber []": {
+    "error": "E-COMBO"
+  },
+  "rowNumber [where]": {
+    "error": "E-COMBO"
+  },
+  "rowNumber [distinct]": {
+    "error": "E-COMBO"
+  },
+  "rowNumber [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "rank []": {
+    "error": "E-COMBO"
+  },
+  "rank [where]": {
+    "error": "E-COMBO"
+  },
+  "rank [distinct]": {
+    "error": "E-COMBO"
+  },
+  "rank [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "denseRank []": {
+    "error": "E-COMBO"
+  },
+  "denseRank [where]": {
+    "error": "E-COMBO"
+  },
+  "denseRank [distinct]": {
+    "error": "E-COMBO"
+  },
+  "denseRank [where, distinct]": {
+    "error": "E-COMBO"
   }
 }

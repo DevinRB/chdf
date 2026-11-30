@@ -13,7 +13,7 @@
 
 import type { LoadOptions } from "../spec/contracts.ts";
 import { fail } from "./errors.ts";
-import { BINARY, UNARY, KERNELS } from "./expr.ts";
+import { BINARY, UNARY, KERNELS, RANKED } from "./expr.ts";
 import { MAX_DEPTH, loadPlan } from "./load.ts";
 import type { Plan } from "./plan.ts";
 
@@ -348,7 +348,7 @@ export function parseSource(source: string, options: LoadOptions): Plan {
           const names = positional(given, "scan").map(columnName);
           return names.length === 2 ? { kind: "scan", database: names[0]!, table: names[1]!, final: false } : refuse("scan takes a database and a table");
         }
-        case "count": return { kind: "agg", kernel: "count", args: [], options: record(given, "count"), where: null, distinct: false };
+        case "count": case "rowNumber": case "rank": case "denseRank": return { kind: "agg", kernel: text, args: [], options: record(given, text), where: null, distinct: false };
         case "ago": {
           // A date in a zone, where it says: the first that begins at or after the instant (decision 0069).
           const date = given[given.length - 1]?.name === "date" ? given[given.length - 1] : undefined;
@@ -371,7 +371,8 @@ export function parseSource(source: string, options: LoadOptions): Plan {
   function column(text: string): Obj {
     if (source[i] !== "@") return { kind: "col", name: text };
     i++;
-    const side = word();
+    // The side follows the @ with nothing between them, as the grammar has it.
+    const side = /^\s/.test(source[i] ?? "") ? undefined : word();
     return side === "left" || side === "right" ? { kind: "col", name: text, side } : refuse("@left or @right expected");
   }
 
@@ -429,7 +430,8 @@ export function parseSource(source: string, options: LoadOptions): Plan {
       const [kind, op] = OP[method]!;
       return kind === "bin" ? { kind, op, lhs: node, rhs: one() } : (positional(given, method).length ? refuse(`${method} takes nothing`) : { kind, op, arg: node });
     }
-    if (Object.hasOwn(KERNELS, method)) {
+    // A rank is a call of its own, not a method (decision 0073).
+    if (Object.hasOwn(KERNELS, method) && !RANKED.test(method)) {
       const positionals = given.filter((arg) => arg.name === undefined);
       return { kind: "agg", kernel: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method), where: null, distinct: false };
     }

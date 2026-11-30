@@ -60,7 +60,7 @@ keyword        = "true" | "false" | "null" ;
 parameter      = "$", ws, word, [ "[]" ], [ "?" ], [ ":", ws, type ] ;
 lambda         = "(", ws, [ word, { ws, ",", ws, word } ], ws, ")", ws, "=>", ws, value ;
 
-call           = "count(", ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
+call           = ( "count(" | "rowNumber(" | "rank(" | "denseRank(" ), ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
                | "ago(", ws, value, [ ws, ",", ws, "date", ws, ":", ws, string ], ws, ")"
                | "case(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, otherwise ] | otherwise ], ws, ")"
                | "sql(", ws, [ value, { ws, ",", ws, value } ], ws, ")"

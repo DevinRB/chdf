@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, catalog, count, expr, fn, law, lit, param, rolesOf, sql, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TBool, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, catalog, count, denseRank, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TBool, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -81,6 +81,10 @@ const inOrderMeasure = (build: (r: R) => Typed<"agg">) => (): AnyFrame => sequen
 export const uses: Readonly<Record<string, () => AnyFrame>> = {
   // ---- constructors ---------------------------------------------------------
   tableRef: () => tableRef("probe", "third", { n: t.UInt8 }),
+  // The ranks, under over: rowNumber in the probe's event time, which the projection writes, and the others in an order of their own.
+  rowNumber: inOrder(() => rowNumber().over({ by: "s" })),
+  rank: column(() => rank({ orderBy: [{ by: "x", dir: "desc", nulls: "first" }] }).over()),
+  denseRank: column(() => denseRank({ orderBy: ["s", "n"] }).over({ by: "e" })),
   catalog: () => catalog<Listed>(snapshot).db.probe.listed.filter((r) => [r.e.is.up, r.s.is.a]),
   // The roles of a plan as data are the roles of the chain that wrote it: here the dimension the snapshot infers for `e`.
   rolesOf: () => {

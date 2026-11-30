@@ -722,6 +722,7 @@ export const MUTANTS: readonly Mutant[] = [
     return first === undefined ? undefined : `count(${first})`;
   }) },
   { id: "single-value-term-dropped", rule: "S3, S12", bug: "the population variance of one NaN or infinity as the server's own, which 26.8 gives as 0", mutate: (sql) => rewriteCalls(sql, "any", (args) => (/ \* 0$/.test(args) ? "0" : undefined)), harmlessFrom: [26, 11] },
+  { id: "rank-numbered", rule: "§5.3 ranks", bug: "rank as rowNumber: tied rows take places one by one", mutate: (sql) => sql.replace(/\brank\(\) OVER/g, "row_number() OVER") },
   { id: "frame-whole", rule: "S17", bug: "a running or rolling reduction over every row of its partition, not the rows up to the row", mutate: (sql) => sql.replace(/ ROWS BETWEEN (?:UNBOUNDED|\d+) PRECEDING AND CURRENT ROW\)/g, " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)") },
   { id: "frame-one-short", rule: "S17", bug: "a window of n rows over n − 1 of them", rows: { least: 5, why: "a window of rows needs a total order, which the generator draws only after a grouping proves one: the shrinker keeps the n it drew, and n groups, the nth of a value apart, take that many rows and more" }, mutate: (sql) => sql.replace(/ ROWS BETWEEN (\d+) PRECEDING AND CURRENT ROW\)/g, (_, n: string) => ` ROWS BETWEEN ${Math.max(0, Number(n) - 1)} PRECEDING AND CURRENT ROW)`) },
   { id: "window-partition-dropped", rule: "S17", bug: "a window over every row of its stage, its partition left out", mutate: (sql) => {

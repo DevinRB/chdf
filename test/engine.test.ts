@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ago, aggFn, canonicalize, catalog, count, fn, law, lit, loadPlan, param, sql, t, tableRef, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ago, aggFn, canonicalize, catalog, count, denseRank, fn, law, lit, loadPlan, param, rank, rowNumber, sql, t, tableRef, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -2464,6 +2464,38 @@ test("S1, S2, S4, S21 [fixture]: a rolling reduction over rows is its kernel ove
       { n: 4, s2: 24, m2: 24, r3: 44, c: 2, joint: 0.1, leaf: 0.1 },
       { n: 5, s2: 32, m2: null, r3: 52, c: 1, joint: 0.1, leaf: null },
       { n: 6, s2: 48, m2: 48, r3: 17, c: 2, joint: 0.1, leaf: 0.1 },
+    ], JSON.stringify(settings));
+  }
+});
+
+test("S1, S2, S5 [fixture]: under over, rowNumber numbers the rows of a partition in a total order, rank gives rows that tie the place of the first of them and denseRank one more than the places before them, NULL and NaN placed as S2 places them and the two zeros one value; whatever the settings (#256)", () => {
+  db.exec("CREATE TABLE market.ranked (n UInt8, g String, x Nullable(Float64)) ENGINE = Memory");
+  db.exec("INSERT INTO market.ranked VALUES (1, 'a', 1), (2, 'a', 1), (3, 'a', NULL), (4, 'a', nan), (5, 'a', nan), (6, 'a', -0.), (7, 'a', 0), (8, 'b', 2), (9, 'b', NULL), (10, 'b', 2)");
+  const w = tableRef("market", "ranked", { n: t.UInt8, g: t.String, x: t.Nullable(t.Float64) }).expect(law.unique("n"), { assume: true });
+  // By hand. In 'a', ascending with NULLs last: the zeros (6, 7), the ones (1, 2), the NaNs (4, 5), the NULL (3). In 'b': the twos
+  // (8, 10), the NULL (9). Over every row, descending with NULLs first: the NULLs (3, 9), the NaNs (4, 5), the twos, the ones, the zeros.
+  const ranked = w
+    .assign(() => ({
+      i: rowNumber({ orderBy: "n" }).over({ by: "g" }),
+      r: rank({ orderBy: "x" }).over({ by: "g" }),
+      d: denseRank({ orderBy: "x" }).over({ by: "g" }),
+      rd: rank({ orderBy: [{ by: "x", dir: "desc", nulls: "first" }] }).over(),
+      dd: denseRank({ orderBy: [{ by: "x", dir: "desc", nulls: "first" }] }).over(),
+    }))
+    .select("n", "i", "r", "d", "rd", "dd")
+    .sortBy("n");
+  for (const settings of REDUCTION_SETTINGS) {
+    near(db.run(ranked, settings), [
+      { n: 1, i: 1, r: 3, d: 2, rd: 7, dd: 4 },
+      { n: 2, i: 2, r: 3, d: 2, rd: 7, dd: 4 },
+      { n: 3, i: 3, r: 7, d: 4, rd: 1, dd: 1 },
+      { n: 4, i: 4, r: 5, d: 3, rd: 3, dd: 2 },
+      { n: 5, i: 5, r: 5, d: 3, rd: 3, dd: 2 },
+      { n: 6, i: 6, r: 1, d: 1, rd: 9, dd: 5 },
+      { n: 7, i: 7, r: 1, d: 1, rd: 9, dd: 5 },
+      { n: 8, i: 1, r: 1, d: 1, rd: 5, dd: 3 },
+      { n: 9, i: 2, r: 3, d: 2, rd: 1, dd: 1 },
+      { n: 10, i: 3, r: 1, d: 1, rd: 5, dd: 3 },
     ], JSON.stringify(settings));
   }
 });

@@ -306,6 +306,9 @@ test("issue #154: every member that is built refuses one argument more than its 
   const plan = probe.limit(1).toIR();
   const calls: Record<string, readonly [Receiver, ...unknown[]]> = {
     count: [() => lib],
+    rowNumber: [() => lib, { orderBy: "n" }],
+    rank: [() => lib, { orderBy: ["s"] }],
+    denseRank: [() => lib, { orderBy: [{ by: "s", dir: "desc" }] }],
     lit: [() => lib, 1.5, t.Float64],
     param: [() => lib, "n", t.UInt32],
     ago: [() => lib, "1h"],

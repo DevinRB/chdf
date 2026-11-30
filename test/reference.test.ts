@@ -78,7 +78,7 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   BoolKernels: { grain: "row", kinds: /^bool$/ },
   AggOps: { grain: "agg", kinds: /./ },
 };
-const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", ago: "ago", lit: "lit", expr: "expr", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
+const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank", ago: "ago", lit: "lit", expr: "expr", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
 
 /**
  * Built, and not something a generated plan can reach. Closed both ways: a name here that the generator

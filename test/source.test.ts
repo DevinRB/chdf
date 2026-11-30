@@ -18,7 +18,7 @@ import { planData, sample, joinSample } from "./differential.ts";
 import { permalinks } from "./permalinks.ts";
 import { grammar, reads } from "./ebnf.ts";
 import { rng } from "./generate.ts";
-import { BINARY, KERNELS, UNARY } from "../src/expr.ts";
+import { BINARY, KERNELS, RANKED, UNARY } from "../src/expr.ts";
 
 const GRAMMAR = readFileSync(new URL("../spec/source.ebnf", import.meta.url), "utf8");
 const rules = grammar(GRAMMAR, "spec/source.ebnf");
@@ -205,7 +205,9 @@ test("§5.4 [fixture]: the published grammar of canonical source and the reader 
   // The operators and reductions the grammar lists are the ones the reader knows, which are the plan's.
   const listed = (rule: string): string[] => new RegExp(`\\n${rule}\\s*=([^;]*);`).exec(GRAMMAR)![1]!.match(/"[^"]+"/g)!.map((name) => name.slice(1, -1));
   assert.deepEqual([listed("binary").length, listed("unary").length], [BINARY.length, UNARY.length]);
-  assert.deepEqual(listed("reduction"), Object.keys(KERNELS));
+  // A rank is a call, as count() is (decision 0073), and every other kernel a method.
+  assert.deepEqual(listed("reduction"), Object.keys(KERNELS).filter((kernel) => !RANKED.test(kernel)));
+  assert.deepEqual(listed("call").filter((name) => name.endsWith("(")).slice(0, 4), ["count(", ...Object.keys(KERNELS).filter((kernel) => RANKED.test(kernel)).map((kernel) => `${kernel}(`)]);
   for (const [rule, read] of [["binary", "bin"], ["unary", "unary"]] as const) {
     for (const op of listed(rule)) {
       const plan = parseSource(`chdf 0.5.0\nscan(a, b).select(v: x.${op}(${rule === "binary" ? "y" : ""}))`, TRUSTED) as unknown as { root: { exprs: [string, { kind: string }][] } };
