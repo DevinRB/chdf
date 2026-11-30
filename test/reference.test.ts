@@ -20,9 +20,9 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
-import { DATABASE, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 import { mapFaults, stagesOf, writtenAgain } from "./sourcemap.ts";
 import { REWRITE_MOST } from "../src/sql.ts";
@@ -78,7 +78,7 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   BoolKernels: { grain: "row", kinds: /^bool$/ },
   AggOps: { grain: "agg", kinds: /./ },
 };
-const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", lit: "lit", expr: "expr", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
+const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", ago: "ago", lit: "lit", expr: "expr", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
 
 /**
  * Built, and not something a generated plan can reach. Closed both ways: a name here that the generator
@@ -133,15 +133,15 @@ const NOT_COMPILED: readonly string[] = [
   // Verbs: the as-of join, time buckets and row picks (M2), roles and laws (A7).
   "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull",
   // Constructors whose nodes wait with them; and the causal law, which checkCausal proves (M2).
-  "ago", "when", "law.causal",
+  "when", "law.causal",
   // Operators: the rest of pass 1 (A6).
   "CoreOps.fillNull", "CoreOps.cast", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
   // What needs a window (M2): the scopes of decision 0041 that wait.
   "CommonKernels.shift", "NumericKernels.diff",
   "AggOps.cum", "AggOps.over",
-  // What issue #114 ruled (decisions/0037): windows and relative times (M2), and the built-ins, whose printer table is
+  // What issue #114 ruled (decisions/0037): windows (M2), and the built-ins, whose printer table is
   // A8's, but for the three a value list's search writes (A14). `cached` writes a grid that only a relative time reads, and its use resamples.
-  "Frame.last", "Frame.cached", "NumericKernels.pctChange", "AggOps.roll",
+  "Frame.cached", "NumericKernels.pctChange", "AggOps.roll",
   "StringAccessors.str.len", "StringAccessors.str.upper", "StringAccessors.str.slice", "StringAccessors.str.endsWith", "StringAccessors.str.like",
   "StringAccessors.bytes.len", "StringAccessors.bytes.slice",
   "TimeAccessors.plus", "TimeAccessors.minus", "DateAccessors.plus", "DateAccessors.minus", "DateAccessors.dt.year", "DateAccessors.dt.month", "DateAccessors.dt.day",
@@ -475,6 +475,32 @@ test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic a
   console.log(`numerics compared: ${compared} of ${CASES}, ${failing} of them failing with the overflow error; ${JSON.stringify(held)}`);
 });
 
+test("S15, S26 [property]: on generated tables of times, ago() beside a time and last() give on the server, as of one now, the rows the reference interpreter gives at that now, at every length drawn, at the bounds and between them (#229)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const held = { ago: 0, last: 0, now: 0 };
+  const backs = new Set<string>();
+  for (let seed = 1; seed <= CASES; seed++) {
+    const c = timeSample(seed);
+    const compiled = frameOf(c).sql({ now: REFERENCE_NOW });
+    const names = compiled.params.map((p) => p.name).filter((name) => /^_chdf_(ago\d+|now)$/.test(name));
+    if (!names.length) continue;
+    // The relative times are resolved, and none is left for whoever runs the query.
+    assert.deepEqual([compiled.relative, compiled.asOf], [[], REFERENCE_NOW], `seed ${seed}`);
+    if (names.includes("_chdf_now")) held.now++;
+    if (c.steps.some((step) => step.verb === "last")) held.last++;
+    if (JSON.stringify(c.steps, (_key, v) => (typeof v === "bigint" ? String(v) : v)).includes('"x":"ago"')) held.ago++;
+    for (const relative of frameOf(c).sql().relative) backs.add(relative.back.ns);
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the times`, c, (x) => lab.check(x)));
+  }
+  assert.equal(verdicts.disagree, 0);
+  // Not vacuous: both constructors, now itself, and every length the generator has.
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= CASES / 20, `${n} cases hold ${what}: ${JSON.stringify(held)}`);
+  assert.ok(backs.size >= 8, `${backs.size} lengths drawn`);
+  console.log(`relative times compared: ${verdicts.agree} agree, ${verdicts.open} open; ${JSON.stringify(held)}`);
+});
+
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
   for (const limit of LIMITS) {
     const frame = frameOf(limit.case);
@@ -722,12 +748,13 @@ test("the interpreter agrees with the server on the dogfood fixture: every quest
   for (const question of questions) {
     const pinned = pinnedRows(question.id);
     if (!pinned) continue;
-    const plan = JSON.parse(JSON.stringify(question.frame(NOW).toIR())) as Plan;
+    const plan = JSON.parse(JSON.stringify(question.frame().toIR())) as Plan;
     if (/"kind":"(call|aggCall|raw)"/.test(JSON.stringify(plan))) {
       server.add(question.id);
       continue;
     }
-    const answer = interpret(plan, tables);
+    // As of the fixture's now, which the report gives every question (§11.3).
+    const answer = interpret(plan, tables, new Map(), undefined, false, BigInt(Date.parse(NOW)) * 1_000_000n);
     assert.equal(compare(pinned, answer), undefined, question.id);
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
     answered++;
@@ -1057,6 +1084,8 @@ function measure(plan: Plan): { nodes: number; depth: number } {
     for (const [key, child] of Object.entries(node)) {
       // A name in a list counts as a node, as the loader counts it: of what a drop or a rename names, and of the columns of a law.
       if ((node["kind"] === "drop" && key === "names") || (node["kind"] === "rename" && key === "pairs") || (node["kind"] === "unique" && key === "keys") || (node["kind"] === "notNull" && key === "columns")) nodes += (child as unknown[]).length;
+      // How far back a relative time is, is data, as a duration is.
+      else if (node["kind"] === "relativeTime" && key === "back") continue;
       // Of a reduction's options only its order holds expressions: a duration or a halflife is data.
       else if (key !== "options") visit(child, here);
       else visit((child as { orderBy?: unknown }).orderBy, here);

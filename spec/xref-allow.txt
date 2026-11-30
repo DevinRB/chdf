@@ -81,6 +81,9 @@ _chdf_b0
 _chdf_pN
 _chdf_x
 _chdf_y
+_chdf_now
+_chdf_ago0
+_chdf_ago1
 # Normative data files and repository files
 create_table_query
 sumIf

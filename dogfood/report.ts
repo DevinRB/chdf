@@ -56,16 +56,17 @@ export function ask(question: Question, engine: Engine, now: string): Answer {
   let compiled;
   let source: string | undefined;
   try {
-    frame = question.frame(now);
+    frame = question.frame();
     source = toSource(frame.toIR());
-    compiled = frame.sql();
+    // Every question is given the same instant, and only a question with a relative time reads it (§11.3).
+    compiled = frame.sql({ now });
   } catch (error) {
     if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, ...(source === undefined ? {} : { source }), waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
     throw error;
   }
   const { sql, params, planHash } = compiled;
   try {
-    return { id, asks, rung: 3, source, sql, planHash, params, rows: engine.run(frame) };
+    return { id, asks, rung: 3, source, sql, planHash, params, rows: engine.run(frame, {}, {}, {}, now) };
   } catch (error) {
     return { id, asks, rung: 2, source, sql, planHash, params, error: String(error).split("\n")[0]! };
   }

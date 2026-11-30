@@ -103,10 +103,12 @@ test("L3 [fixture]: in the source map (§10) a moved predicate maps to its filte
   // The join is at position 1 and its left table at 0, as written.
   assert.equal(at(["root", "source"]).verb, 1);
   assert.ok(on.map.some((entry) => JSON.stringify(entry.path) === '["root","source","left"]' && entry.verb === 0 && on.sql.slice(...entry.range) === "`db`.`l`"));
-  // `rewrites` is true or false; `now` and a codec other than the one reported are not built, and refuse by name (#202, finding 6).
+  // `rewrites` is true or false; `now` is an instant with its zone (S15, #229); a codec other than the one reported is not built, and
+  // refuses by name (#202, finding 6).
   const sql = (options: unknown) => refusal(() => (frame as unknown as { sql(o: unknown): unknown }).sql(options));
   assert.equal(sql({ rewrites: "no" })?.code, "E-TYPE");
-  assert.match(sql({ now: "2026-01-01T00:00:00Z" })?.message ?? "", /^E-CAPABILITY: sql\(\{ now \}\) is specified but not implemented yet/);
+  assert.equal(sql({ now: "2026-01-01T00:00:00Z" }), undefined);
+  assert.match(sql({ now: "2026-01-01 00:00:00" })?.message ?? "", /^E-TYPE: "2026-01-01 00:00:00" has no zone designator/);
   assert.match(sql({ codec: "arrow_uncompressed" })?.message ?? "", /^E-CAPABILITY: sql\(\{ codec: "arrow_uncompressed" \}\)/);
   assert.equal(sql({ codec: 42 })?.code, "E-CAPABILITY");
   assert.equal(sql({ codec: "json_compact" }), undefined);

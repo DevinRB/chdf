@@ -334,11 +334,15 @@ class Machine {
   /** The columns of each side of the join whose condition is being prepared, read one after the other (spec §5.1). */
   #sides: { readonly left: readonly Col[]; readonly right: readonly Col[] } | undefined;
 
-  constructor(tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown>, watch?: Watch, exact = false) {
+  /** The instant relative times are measured from, in nanoseconds since the epoch: none, and a relative time is not evaluated. */
+  readonly #now: bigint | undefined;
+
+  constructor(tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown>, watch?: Watch, exact = false, now?: bigint) {
     this.#tables = tables;
     this.#bindings = bindings;
     this.#watch = watch;
     this.#exact = exact;
+    this.#now = now;
   }
 
   // ---- S26: an omitted optional parameter removes the criterion that mentions it ----
@@ -465,6 +469,13 @@ class Machine {
         const ty = node.type !== undefined ? parseType(node.type) : peer ? orNull(peer, false) : refuse(`the parameter ${JSON.stringify(node.name)} has no type`);
         const value = this.#bound(node, ty) as Value;
         return { ty, at: () => value };
+      }
+      case "relativeTime": {
+        // Now minus how far back, in nanoseconds in UTC, and never NULL (§11.3, decision 0068). Before 1677 the query cannot be run.
+        if (this.#now === undefined) return refuse("a relative time, with no now to measure it from");
+        const value = this.#now - BigInt(node.back.ns);
+        if (value < -(1n << 63n)) return refuse("a relative time before the range of DateTime64(9)");
+        return { ty: parseType("DateTime64(9, 'UTC')"), at: () => value };
       }
       case "unary": return this.#unary(node, cols);
       case "bin": return this.#binary(node, cols);
@@ -1306,8 +1317,8 @@ class Machine {
  * `exact`: where S13 says "exact, or the query fails with the server's overflow error", the exact answer, a sum carried past the
  * 128 bits of its type. A server that answers such a query is held to it; one that fails is held to the error.
  */
-export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown> = new Map(), watch?: Watch, exact = false): Answer {
-  const machine = new Machine(tables, bindings, watch, exact);
+export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindings: ReadonlyMap<string, unknown> = new Map(), watch?: Watch, exact = false, now?: bigint): Answer {
+  const machine = new Machine(tables, bindings, watch, exact, now);
   let out: Rel;
   try {
     out = machine.run(plan.root);

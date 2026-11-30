@@ -13,7 +13,7 @@ import { coverage, line, waiting, type Member } from "../dogfood/coverage.ts";
 import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { model } from "../dogfood/model.ts";
-import { daysBefore, questions } from "../dogfood/queries.ts";
+import { questions } from "../dogfood/queries.ts";
 import { ask, golden, load, render } from "../dogfood/report.ts";
 import { DATABASE, annotations, spec } from "../dogfood/tables.ts";
 import { COMMITTED, asCommitted, committed, dogfoodTypes, pull } from "../tools/pull.ts";
@@ -49,7 +49,7 @@ test("L11 [fixture]: every question's plan is a permalink: it loads from its byt
       assert.equal(answer.planHash, undefined, `${answer.id} does not build, so it has no plan`);
       continue;
     }
-    const plan = questions.find((q) => q.id === answer.id)!.frame(NOW).toIR();
+    const plan = questions.find((q) => q.id === answer.id)!.frame().toIR();
     const bytes = canonicalize(plan);
     // A question that calls a server function is read with that name allowed, as a page that runs it would (L11).
     const allowFunctions = [...bytes.matchAll(/"fn":"(\w+)"/g)].map((m) => m[1]!);
@@ -83,7 +83,7 @@ test("the catalog the questions are typed from is what a pull of the engine give
   // A kind nobody listed is still a kind: it compiles, and advise() says it is outside the list (S25).
   const odd = model.db.chdf.issues.filter((r) => r.kind.eq("chore"));
   assert.deepEqual(odd.advise().map((advice) => advice.code), ["A-VALUE-OUTSIDE"]);
-  assert.deepEqual(questions.find((q) => q.id === "friction")!.frame(NOW).sql().sql.includes("friction"), false, "the value is bound, not written");
+  assert.deepEqual(questions.find((q) => q.id === "friction")!.frame().sql().sql.includes("friction"), false, "the value is bound, not written");
 });
 
 test("every golden file belongs to a question", () => {
@@ -187,7 +187,9 @@ test("question doing: a claim shows its holder, its pull request, and whether it
   // Stale is measured from the instant the question is given, not from a clock.
   const earlier = ask(questions.find((q) => q.id === "doing")!, engine, "2026-11-23T12:00:00Z");
   assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["0", "0"], "two days after the last activity nothing is stale");
-  assert.equal(daysBefore("2026-11-25T12:00:00Z", 3), "2026-11-22T12:00:00Z");
+  // A relative time in the plan, and no instant written into the SQL: the report gives it (§11.3, #79).
+  assert.match(earlier.sql ?? "", /< \{_chdf_ago0:DateTime64\(9, 'UTC'\)\}/);
+  assert.deepEqual(earlier.params?.at(-1), { name: "_chdf_ago0", type: "DateTime64(9, 'UTC')", value: "1795176000000000000" });
 });
 
 test("question open-pulls: every open pull request, its age and what CI says", () => {

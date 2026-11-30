@@ -16,7 +16,7 @@ import type { Advisory, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Tab
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
 import { within } from "./formula.ts";
 import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
@@ -26,7 +26,7 @@ import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
-import { duration, fixedDuration } from "./value.ts";
+import { canonical, duration, fixedDuration } from "./value.ts";
 
 type Namespace = Readonly<Record<string, Ex>>;
 type Builder<T> = (...rows: readonly Namespace[]) => T;
@@ -613,9 +613,10 @@ export class Fr {
     // `rewrites: false` skips pass 2 and nothing else, so that the two forms can be compared (L3).
     if (options?.rewrites !== undefined && typeof options.rewrites !== "boolean") fail("E-TYPE", "sql({ rewrites }) takes true or false.");
     // What is not built refuses by name, and is never dropped: a query that ignored them would answer another question.
-    if (options?.now !== undefined) notYet("sql({ now })", "Leave now out: relative times stay unresolved in the SQL, and are bound when the query runs (§11.3).");
+    // Now is an instant with a zone designator, as a literal beside a time is (S15); the relative times are resolved to it (§11.3).
+    const now = options?.now === undefined ? undefined : BigInt(canonical(options.now, INSTANT, "sql({ now })"));
     if (options?.codec !== undefined && options.codec !== "json_compact") notYet(`sql({ codec: ${JSON.stringify(options.codec)} })`, "Leave codec out: the transport projection of each codec is built with the transports.");
-    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), { rewrites: options?.rewrites !== false });
+    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), { rewrites: options?.rewrites !== false, ...(now === undefined ? {} : { now }) });
   }
 
   /** Every law of the plan with its verdict, and everything it relied on without proof (spec §8.3). It refuses what compiling refuses. */

@@ -25,7 +25,7 @@ import { wireParams } from "../src/index.ts";
 export type Row = Record<string, string | null>;
 
 export interface Runnable {
-  sql(): { readonly sql: string; readonly params: readonly unknown[]; readonly unbound: readonly { readonly name: string; readonly required: boolean }[] };
+  sql(options?: { readonly now?: string }): { readonly sql: string; readonly params: readonly unknown[]; readonly unbound: readonly { readonly name: string; readonly required: boolean }[] };
 }
 
 /**
@@ -285,12 +285,13 @@ export class Engine {
   }
 
   /**
-   * Compiles a frame and runs it. `settings` is appended where the server has them, for the settings matrix (L9).
+   * Compiles a frame and runs it, as of `now` where it is given. `settings` is appended where the server has them, for the settings matrix (L9).
    * An optional parameter the frame leaves unbound is omitted, unless `sent` sets it (`setParams`). `session` is
    * settings of the request (`query`).
    */
-  run(frame: Runnable, settings: Record<string, string | number> = {}, sent: Readonly<Record<string, unknown>> = {}, session: Profile = {}): Row[] {
-    const compiled = frame.sql();
+  run(frame: Runnable, settings: Record<string, string | number> = {}, sent: Readonly<Record<string, unknown>> = {}, session: Profile = {}, now?: string): Row[] {
+    // The relative times are resolved to `now` where it is given, and left for `sent` to bind where it is not (§11.3).
+    const compiled = frame.sql(now === undefined ? undefined : { now });
     const required = compiled.unbound.filter((p) => p.required);
     if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
     // A number is written bare and a word quoted, and what is neither is refused, as a profile's are.

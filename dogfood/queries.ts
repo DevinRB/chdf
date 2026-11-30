@@ -5,40 +5,32 @@
 // rung 1 of the ladder in dogfood/README.md. A question climbs on its own as the
 // tool grows: nobody edits this file to promote it.
 //
-// A question that measures from "now" is given the instant. Nothing here reads
-// a clock, so the fixture pins the answer and the live report passes the time.
+// A question that measures from "now" says so with a relative time, `ago()` or
+// `last()` (§11.3). Nothing here reads a clock: the report gives every question
+// the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
-import { count, expr, fn, law, param, t, type CompiledQuery, type Plan } from "../src/index.ts";
+import { ago, count, expr, fn, law, param, t, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, members, pulls, runs } = db.chdf;
 
 /** Any frame, whatever its schema. `AnyFrame` has no `sql()`, so the questions say what they need (friction: see dogfood/README.md). */
 export interface Compilable {
-  sql(): CompiledQuery;
+  /** `now` is an instant with a zone designator, such as `2026-11-25T12:00:00Z` (S15): the relative times are resolved to it. */
+  sql(options?: { readonly now?: string }): CompiledQuery;
   toIR(): Plan;
 }
 
 export interface Question {
   readonly id: string;
   readonly asks: string;
-  /** `now` is an instant with a zone designator, such as `2026-11-25T12:00:00Z` (S15). */
-  readonly frame: (now: string) => Compilable;
+  readonly frame: () => Compilable;
 }
 
 /** A claim with no activity for this long is stale. */
 export const STALE_DAYS = 3;
 /** How far back "what closed" looks. */
 export const CLOSED_DAYS = 7;
-
-/**
- * The instant `days` before `now`. This is arithmetic on a value the caller
- * gave, in host code, because `param("now", t.DateTime("UTC")).minus("3d")`
- * builds and has no lowering yet (decision 0037): the questions that use this
- * would drop from rung 3 to rung 1. That is friction, and when `minus` is
- * lowered this function goes.
- */
-export const daysBefore = (now: string, days: number): string => new Date(Date.parse(now) - days * 86_400_000).toISOString().replace(/\.\d+Z$/, "Z");
 
 export const questions: readonly Question[] = [
   {
@@ -89,10 +81,10 @@ export const questions: readonly Question[] = [
   {
     id: "doing",
     asks: "What is in flight, who holds it, and has the claim gone stale?",
-    frame: (now) =>
+    frame: () =>
       issues
         .filter((r) => r.status.is.doing)
-        .assign((r) => ({ stale: r.active_at.lt(daysBefore(now, STALE_DAYS)) }))
+        .assign((r) => ({ stale: r.active_at.lt(ago(`${STALE_DAYS}d`)) }))
         .select("number", "title", "milestone", "assignee", "pull", "stale")
         .sortBy("number"),
   },
@@ -154,9 +146,11 @@ export const questions: readonly Question[] = [
   {
     id: "closed",
     asks: "What closed in the last seven days?",
-    frame: (now) =>
+    // The last seven days of closed_at: from seven days before now, up to now (§11.3).
+    frame: () =>
       issues
-        .filter((r) => [r.state.is.closed, r.closed_at.inRange(daysBefore(now, CLOSED_DAYS), now)])
+        .last(`${CLOSED_DAYS}d`, { on: "closed_at" })
+        .filter((r) => r.state.is.closed)
         .select("number", "title", "status", "pull", "closed_at")
         .sortBy({ by: "closed_at", dir: "desc" }, "number"),
   },

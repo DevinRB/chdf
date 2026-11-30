@@ -764,7 +764,7 @@ test("L15 [property]: a generated plan has one canonical form, one hash and one 
       assert.fail(`seed ${seed}: ${sameEveryWay(least) ?? wrong}\nshrunk from ${steps.length} steps to ${least.length}: ${JSON.stringify(least)}`);
     }
   }
-  assert.deepEqual([...kinds].sort(), ["agg", "assign", "bind", "distinct", "distinctValues", "drop", "expect", "filter", "limit", "pipe", "rename", "select", "selectAs", "sortBy", "valueCounts"], "the generator reaches every verb");
+  assert.deepEqual([...kinds].sort(), ["agg", "assign", "bind", "distinct", "distinctValues", "drop", "expect", "filter", "last", "limit", "pipe", "rename", "select", "selectAs", "sortBy", "valueCounts"], "the generator reaches every verb");
   assert.ok(verbs > 3000, `${verbs} verbs over 400 plans`);
   // The shrinker finds the step that matters: a property that fails on any chain with a drop shrinks to that drop.
   // (A chain that opens with the drop: every step after it can go, last first, and none before it has to stay for it.)

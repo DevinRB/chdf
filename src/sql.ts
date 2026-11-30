@@ -19,7 +19,7 @@
 import type { FixedDuration, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { UNKNOWN, absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
+import { INSTANT, UNKNOWN, absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -81,10 +81,23 @@ export interface Compiled {
   readonly settings: readonly (readonly [string, string])[];
   readonly opaque: readonly (readonly (string | number)[])[];
   readonly map: readonly SourceMapEntry[];
-  readonly relative: readonly never[];
+  /** The instant relative times were resolved to, where `sql({ now })` gave one: snapped to the plan's grid (§11.3). */
+  readonly asOf?: string;
+  /** The relative times left for whoever runs the query to bind, where no now was given: each is now minus `back` (§11.3). */
+  readonly relative: readonly RelativeParam[];
   readonly checks: readonly never[];
   readonly ledger: Ledger;
 }
+
+/** A relative time the printer made a parameter of: bound to now minus `back`, in the type it names (§11.3, decision 0068). */
+export interface RelativeParam {
+  readonly name: string;
+  readonly type: string;
+  readonly back: FixedDuration;
+}
+
+/** The type of the slot of every relative time: nanoseconds in UTC, so that nothing is rounded (decision 0068). */
+const RELATIVE_TYPE = INSTANT.text;
 
 export const COMPILER_VERSION = "0.0.0";
 const RESERVED = "_chdf_";
@@ -446,6 +459,8 @@ function writes(node: Extract<Node, { kind: "agg" }>, decimal: boolean): number 
 
 class Printer {
   readonly params: BoundParam[] = [];
+  /** The relative times, by the nanoseconds they go back: one parameter each, however often the plan holds it (§11.3). */
+  readonly relative = new Map<string, RelativeParam>();
   #stages = 0;
   #literals = 0;
   readonly bound: Bound;
@@ -1033,6 +1048,17 @@ class Printer {
       case "param": {
         const { type, rt } = this.bound.user.get(node.name) ?? defect(node.name);
         return { sql: stated(slot(node.name, type), rt.text, type, compared), rt };
+      }
+      case "relativeTime": {
+        // Now is `_chdf_now`, and each length back from it a parameter of its own, numbered as the plan first meets it.
+        const { ns } = node.back;
+        let made = this.relative.get(ns);
+        if (!made) {
+          const name = ns === "0" ? `${RESERVED}now` : `${RESERVED}ago${[...this.relative.keys()].filter((back) => back !== "0").length}`;
+          // A length of its own, so that the order of its keys is the same however the plan was read.
+          this.relative.set(ns, (made = Object.freeze({ name, type: RELATIVE_TYPE, back: Object.freeze({ kind: "fixed" as const, ns }) })));
+        }
+        return { sql: slot(made.name, made.type), rt: INSTANT };
       }
       case "unary": {
         // isNull() and notNull() of an argument whose type is known, cannot hold NULL and can be made Nullable (a scalar) test it
@@ -1622,11 +1648,14 @@ const defect = (what: string): never => fail("E-INTERNAL", `Pass 1 let ${what} t
  * Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. Where pass 2 rewrote
  * it, `written` is the plan as written, as pass 1 bound it: its hash and its ledger are the query's, and the source map speaks of it.
  */
-export function print(bound: Bound, quantize?: FixedDuration, written?: { readonly bound: Bound; readonly origin: ReadonlyMap<object, Origin> }): Compiled {
+export function print(bound: Bound, quantize?: FixedDuration, written?: { readonly bound: Bound; readonly origin: ReadonlyMap<object, Origin> }, now?: bigint): Compiled {
   const printer = new Printer(bound, written?.bound.root, written?.origin);
   const { sql, spans } = render(printer.build(bound.root));
   const root = written?.bound.root ?? bound.root;
   let map: readonly SourceMapEntry[] | undefined;
+  // Ordered by name, so that the bytes depend on the plan and not on the order the printer met its parts in (L15).
+  const relative = [...printer.relative.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
+  const asOf = now === undefined ? undefined : snapped(now, quantize);
   return Object.freeze({
     // The hash of the plan as `toIR()` finishes it: a cached frame's grid is in it (spec §11.3).
     planHash: planHash(quantize ? { irVersion: IR_VERSION, root, quantize } : { irVersion: IR_VERSION, root }),
@@ -1636,7 +1665,7 @@ export function print(bound: Bound, quantize?: FixedDuration, written?: { readon
     wireSql: sql,
     codec: "json_compact" as const,
     // The parameters a user named, in the order of the plan as written: pass 2 changes no more than where they stand (`confirm`).
-    params: Object.freeze([...printer.params, ...(written?.bound ?? bound).params]),
+    params: Object.freeze([...printer.params, ...(written?.bound ?? bound).params, ...(asOf === undefined ? [] : relative.map((one) => resolved(one, asOf)))]),
     unbound: Object.freeze((written?.bound ?? bound).unbound),
     settings: Object.freeze([]),
     opaque: opaqueIn(root),
@@ -1644,10 +1673,50 @@ export function print(bound: Bound, quantize?: FixedDuration, written?: { readon
     get map(): readonly SourceMapEntry[] {
       return (map ??= sourceMap(spans));
     },
-    relative: Object.freeze([]),
+    ...(asOf === undefined ? {} : { asOf: instantText(asOf) }),
+    relative: Object.freeze(asOf === undefined ? relative : []),
     checks: Object.freeze([]),
     ledger: ledgerOf((written?.bound ?? bound).proof),
   });
+}
+
+/** Now on the plan's grid: the last instant of the grid at or before it, the grid counted from the epoch (§11.3). */
+function snapped(now: bigint, quantize: FixedDuration | undefined): bigint {
+  if (!quantize) return now;
+  const step = BigInt(quantize.ns);
+  const over = ((now % step) + step) % step;
+  return now - over;
+}
+
+/** A relative time bound: now minus how far back it is, in nanoseconds, held to the range of its type as a literal is (S15). */
+function resolved(one: RelativeParam, now: bigint): BoundParam {
+  const ticks = now - BigInt(one.back.ns);
+  if (ticks < -(1n << 63n)) fail("E-TYPE", `${instantText(now)} minus ${one.back.ns} ns is before the range of ${one.type}, which begins in 1677.`, { suggestion: "Give a shorter length, or compare with a literal." });
+  return Object.freeze({ name: one.name, type: one.type, value: ticks.toString() });
+}
+
+/** Nanoseconds since the epoch as an instant in UTC with its zone designator, the fraction only where it has one: what `now` reads back as. */
+export function instantText(ns: bigint): string {
+  const unit = 1_000_000_000n;
+  let seconds = ns / unit;
+  let fraction = ns % unit;
+  if (fraction < 0n) { fraction += unit; seconds -= 1n; }
+  const days = (seconds - (((seconds % 86_400n) + 86_400n) % 86_400n)) / 86_400n;
+  const rest = seconds - days * 86_400n;
+  // The civil date of a day number, in integers (Howard Hinnant's days-to-civil), so no clock and no Date is asked (L10).
+  const z = days + 719_468n;
+  const era = (z >= 0n ? z : z - 146_096n) / 146_097n;
+  const doe = z - era * 146_097n;
+  const yoe = (doe - doe / 1460n + doe / 36_524n - doe / 146_096n) / 365n;
+  const doy = doe - (365n * yoe + yoe / 4n - yoe / 100n);
+  const mp = (5n * doy + 2n) / 153n;
+  const day = doy - (153n * mp + 2n) / 5n + 1n;
+  const month = mp < 10n ? mp + 3n : mp - 9n;
+  const year = yoe + era * 400n + (month <= 2n ? 1n : 0n);
+  const two = (n: bigint): string => n.toString().padStart(2, "0");
+  const digits = fraction ? `.${fraction.toString().padStart(9, "0").replace(/0+$/, "")}` : "";
+  const sign = year < 0n ? "-" : "";
+  return `${sign}${(year < 0n ? -year : year).toString().padStart(4, "0")}-${two(month)}-${two(day)}T${two(rest / 3600n)}:${two((rest / 60n) % 60n)}:${two(rest % 60n)}${digits}Z`;
 }
 
 /**

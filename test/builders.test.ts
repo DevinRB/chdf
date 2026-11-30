@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import * as chdf from "../src/index.ts";
-import { ChdfError, ago, count, law, lit, loadPlan, param, t, tableRef, when, type AnyFrame } from "../src/index.ts";
+import { ChdfError, ago, count, law, lit, loadPlan, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
@@ -642,10 +642,12 @@ test("issue #114: the function of arr.map or arr.filter returns no reduction, sc
 test("issue #114: what the second review found: floordiv refuses an argument more, an element of no known type is unknown, and a message says what the receiver takes (findings 4, 5 and 6)", () => {
   const r = probe.c;
   assert.equal(code(() => (r.n as unknown as { floordiv(a: number, b: number): unknown }).floordiv(3, 99)), "E-TYPE");
-  // A relative time has no type text, and an array of it is of unknown type: not "Array()".
-  const times = r.a.arr.map(() => ago("1h"));
-  assert.equal(inside(times).rt.text, "");
-  assert.equal(inside(times).rt.kind, "array");
+  // An element of no known type, a fragment of SQL, makes an array of unknown type: not "Array()". A relative time has a type now,
+  // DateTime64(9, 'UTC') (decision 0068), and an array of it is an array of that.
+  const unknown = r.a.arr.map(() => sql`1`);
+  assert.equal(inside(unknown).rt.text, "");
+  assert.equal(inside(unknown).rt.kind, "array");
+  assert.equal(inside(r.a.arr.map(() => ago("1h"))).rt.text, "Array(DateTime64(9, 'UTC'))");
   // Messages that say what is wrong.
   const message = (attempt: () => unknown): string => {
     try {
@@ -939,7 +941,7 @@ test("expressions and reductions: the type and the grain each builder gives", ()
     "when": "row Nullable(UInt32)",
     "when otherwise": "row UInt32",
     "when otherwise q": "row Nullable(Float64)",
-    "ago": "row ",
+    "ago": "row DateTime64(9, 'UTC')",
   });
 });
 
@@ -1117,7 +1119,6 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "when: a reduction": ["E-COMBO", () => when([[r.b, r.n.sum() as never]])],
     "ago: a month": ["E-TYPE", () => ago("1mo" as never)],
     "ago: nothing": ["E-TYPE", () => (ago as unknown as () => unknown)()],
-    "ago: beside a literal, which it cannot type": ["E-TYPE", () => ago("1h").lt("2026-01-01T00:00:00Z" as never)],
     "ago: beside a Date, which is not an instant (S27)": ["E-TYPE", () => r.d.inRange(ago("7d") as never, "2026-10-05")],
     "a Date beside a DateTime (S27)": ["E-TYPE", () => r.d.le(r.ts as never)],
     "NaN in a comparison (S27)": ["E-TYPE", () => r.x.eq(NaN)],
@@ -1490,7 +1491,6 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling latestBy()": probe.latestBy({ key: "s", orderBy: "ts" }),
     "Compiling expect(law.unique(...), { check: true })": probe.expect(law.unique("n"), { check: true }),
     "Compiling resample()": probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })),
-    "Compiling ago() and last()": probe.filter((r) => r.ts.ge(ago("1h"))),
     "Compiling when() and fillNull()": probe.select((r) => ({ v: r.q.fillNull(0) })),
     "Compiling at()": probe.select((r) => ({ v: r.m.at("k") })),
     "Compiling shift()": ordered.select((r) => ({ v: r.n.diff() })),

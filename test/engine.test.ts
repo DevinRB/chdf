@@ -5,10 +5,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { aggFn, canonicalize, catalog, count, fn, law, lit, loadPlan, param, sql, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { ago, aggFn, canonicalize, catalog, count, fn, law, lit, loadPlan, param, sql, t, tableRef, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
-import { setParams } from "../dogfood/engine.ts";
+import { setParams, type Row } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
 import { rng } from "./generate.ts";
 import { apart } from "../src/sql.ts";
@@ -794,6 +794,52 @@ test("S15, S25 [fixture]: an instant is sent as text in a slot typed in UTC: bes
   const text = { a: "2026-10-05 20:30:00", b: "2026-10-06 02:30:00" };
   assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_plain WHERE at >= {a:DateTime} AND at < {b:DateTime}", text, { session_timezone: "America/New_York" }), [{ s: "75" }]);
   assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_tokyo WHERE at >= {a:DateTime('Asia/Tokyo')} AND at < {b:DateTime('Asia/Tokyo')}", text), [{ s: "3" }]);
+});
+
+test("S15 [fixture]: a relative time is now minus its length, sent as text in a slot typed DateTime64(9, 'UTC'): last and ago select the same rows beside a column of any zone or of none, to the nanosecond, on the grid of a cached frame, and read the key, whatever zone the session has and however it reads dates (#229, decision 0068)", () => {
+  // The rows of the test above: 48, an hour apart from 2026-10-05T14:30:00Z, row k at 14:30 + k hours, one granule each.
+  const sessions = ["UTC", "America/New_York", "Asia/Kolkata"];
+  const formats = ["basic", "best_effort", "best_effort_us"];
+  const row = (s: number, n: number) => [{ s: String(s), n: String(n) }];
+  for (const [name, text, type] of ZONED) {
+    const seconds = "1791210600 + number * 3600";
+    db.exec(`CREATE TABLE market.relative_${name} (k UInt32, at ${text}) ENGINE = MergeTree ORDER BY at SETTINGS index_granularity = 1`);
+    db.exec(`INSERT INTO market.relative_${name} SELECT number, CAST(${text.startsWith("DateTime64") ? `toDecimal64(${seconds}, ${text[11]})` : seconds} AS ${text}) FROM numbers(48)`);
+    const zoned = tableRef("market", `relative_${name}`, { k: t.UInt32, at: type }).withRoles({ eventTime: "at" });
+    const total = (frame: typeof zoned) => frame.agg((r) => ({ s: r.k.sum(), n: count() }));
+    // As of 02:30 the last six hours are 20:30 to 02:30, the rows 6 to 11; half a second later they are the rows 7 to 12.
+    const last = total(zoned.last("6h"));
+    const since = total(zoned.filter((r) => r.at.ge(ago("90m"))));
+    // On a grid of an hour, 02:59:59 is 02:00: the rows 6 to 11 again, 20:30 to 01:30.
+    const cached = total(zoned.last("6h")).cached("1h");
+    const run = (frame: { sql(options?: { now?: string }): CompiledQuery }, now: string, session: Record<string, string>): Row[] => {
+      const compiled = frame.sql({ now });
+      return db.query(compiled.sql, wireParams(compiled), session);
+    };
+    // What the SQL names, and what is left to bind where no now is given.
+    assert.equal(/ WHERE (.*)$/.exec(last.sql().sql)?.[1]?.replace(/ GROUP BY.*$/, ""), "((_chdf_0.`at` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (_chdf_0.`at` < {_chdf_now:DateTime64(9, 'UTC')}))", name);
+    assert.deepEqual(last.sql().relative, [{ name: "_chdf_ago0", type: "DateTime64(9, 'UTC')", back: { kind: "fixed", ns: "21600000000000" } }, { name: "_chdf_now", type: "DateTime64(9, 'UTC')", back: { kind: "fixed", ns: "0" } }], name);
+    assert.equal(last.sql({ now: "2026-10-06T02:30:00Z" }).asOf, "2026-10-06T02:30:00Z", name);
+    assert.equal(cached.sql({ now: "2026-10-06T02:59:59Z" }).asOf, "2026-10-06T02:00:00Z", name);
+    // Whoever runs the query sends the text of each instant in UTC, at nanoseconds.
+    const sent = { _chdf_ago0: "2026-10-05 20:30:00.000000000", _chdf_now: "2026-10-06 02:30:00.000000000" };
+    for (const zone of sessions) {
+      for (const format of formats) {
+        const session = { session_timezone: zone, date_time_input_format: format };
+        const which = `${text}, a session in ${zone} reading dates as ${format}`;
+        assert.deepEqual(run(last, "2026-10-06T02:30:00Z", session), row(51, 6), which);
+        assert.deepEqual(run(last, "2026-10-06T02:30:00.5Z", session), row(57, 6), which);
+        assert.deepEqual(run(last, "2026-10-06T04:30:00+02:00", session), row(51, 6), which);
+        assert.deepEqual(run(since, "2026-10-06T02:30:00Z", session), row(1073, 37), which);
+        assert.deepEqual(run(cached, "2026-10-06T02:59:59Z", session), row(51, 6), which);
+        assert.deepEqual(db.run(last, {}, sent, session), row(51, 6), which);
+        // The key is read: six rows of 48 are six granules or seven.
+        assert.match(granules(last, sent, "", "48/48", session), /^[67]\/48$/, which);
+      }
+    }
+  }
+  // A length that reaches before 1677 cannot be sent, and says so where now is given.
+  assert.throws(() => tableRef("market", "relative_plain", { k: t.UInt32, at: t.DateTime() }).filter((r) => r.at.ge(ago("200000d"))).sql({ now: "2026-10-06T02:30:00Z" }), /^ChdfError: E-TYPE: 2026-10-06T02:30:00Z minus 17280000000000000000 ns is before the range of DateTime64\(9, 'UTC'\)/);
 });
 
 test("S15 [fixture]: an instant that is selected and not only compared keeps the type it was given, and is the same instant, whatever zone the session has", () => {
