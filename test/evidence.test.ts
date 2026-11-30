@@ -181,16 +181,22 @@ test("§8.3: a law is proved, or checked, or assumed, or it is E-LAW; a proved o
     laws: [{ law: { kind: "unique", keys: ["sym", "ts"] }, verdict: "assumed" }],
     entries: [{ verdict: "assumed", source: "law", what: 'unique("sym", "ts")', verb: 2 }],
   });
-  // Checked: still to be checked where the plan runs, and that query is the terminals' (W4), so sql() refuses it by name.
+  // Checked: offline ledger keeps `pending: true`, and `sql().checks` carries the duplicate-count query (W4).
   const checked = plain.expect(law.unique("sym"), { check: true });
   assert.deepEqual(ledger(checked).laws, [{ law: { kind: "unique", keys: ["sym"] }, verdict: "checked", pending: true }]);
-  assert.match(refusal(() => checked.sql())!.message, /^E-CAPABILITY: Compiling expect\(law\.unique\(\.\.\.\), \{ check: true \}\)/);
-  // A plan as data with such a law is one pass 1 takes: a catalog makes a frame of it with the same ledger, and refuses to compile it the same.
+  const checkedSql = checked.sql();
+  assert.equal(checkedSql.checks.length, 1);
+  assert.deepEqual(checkedSql.checks[0]!.law, { kind: "unique", keys: ["sym"] });
+  assert.match(checkedSql.checks[0]!.sql, /GROUP BY _chdf_chk\.`sym` HAVING count\(\) > 1 LIMIT 1/);
+  assert.deepEqual(checkedSql.ledger.laws, [{ law: { kind: "unique", keys: ["sym"] }, verdict: "checked", pending: true }]);
+  // A plan as data with such a law compiles identically and emits the same check query.
   const fromData = (catalog(snapshot(NONE, NONE)) as any).frame(read(checked));
   assert.deepEqual(ledger(fromData), ledger(checked));
-  assert.equal(refusal(() => fromData.sql())?.message, refusal(() => checked.sql())?.message);
+  assert.deepEqual(fromData.sql().checks, checkedSql.checks);
   // What is proved is proved, whatever its author would have accepted: no check to run, and nothing assumed.
-  assert.deepEqual(ledger(plain.expect(law.notNull("qty"), { assume: true }).expect(law.notNull("qty"), { check: true })).laws.map((one) => one.verdict), ["proved", "proved"]);
+  const proved = plain.expect(law.notNull("qty"), { assume: true }).expect(law.notNull("qty"), { check: true });
+  assert.deepEqual(ledger(proved).laws.map((one) => one.verdict), ["proved", "proved"]);
+  assert.deepEqual(proved.sql().checks, []);
   // The causal law is proved by checkCausal, which comes with the time verbs.
   assert.match(refusal(() => plain.expect(law.causal()).sql())!.message, /^E-CAPABILITY: Compiling law\.causal\(\)/);
   // No law writes SQL, and an assumed uniqueness is evidence for an order later in the chain.

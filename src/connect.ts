@@ -9,7 +9,9 @@ import type {
   ConnectOptions,
   Connection,
   DoctorReport,
+  Estimate,
   ExecOptions,
+  Ledger,
   OverflowMode,
   ResultColumn,
   ResultMeta,
@@ -21,12 +23,14 @@ import { catalog as buildCatalog, specOf, versionOf } from "./catalog.ts";
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
-import { Ex, lit, row } from "./expr.ts";
-import { Fr, Table, UnopenedTable, attachFrame, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { lawText } from "./evidence.ts";
+import { Ex, lit, row, type Node } from "./expr.ts";
+import { Fr, Table, UnopenedTable, attachFrame, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import type { PlanNode } from "./plan.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
-import { WITH_META, type TableImpl } from "./result.ts";
+import { SLICE, WITH_META, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
-import { userName, type Col } from "./sql.ts";
+import { userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { takes } from "./takes.ts";
 import { Scheduler, concatBytes, createDirectTransport, responseMeta } from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
@@ -78,8 +82,14 @@ function viewArgNode(key: string, value: unknown): ReturnType<typeof lit> {
   return fail("E-TYPE", `Unsupported value for view argument ${JSON.stringify(key)}.`);
 }
 
-/** Run one internal metadata SQL query through a Transport and decode RowBinaryWithNamesAndTypes. */
-async function runMetadataQuery(transport: Transport, sql: string, params: readonly { name: string; type: string; value: string | readonly (string | null)[] }[] = [], signal?: AbortSignal) {
+/** Run one internal metadata or check SQL query through a Transport and decode RowBinaryWithNamesAndTypes. */
+async function runMetadataQuery(
+  transport: Transport,
+  sql: string,
+  params: readonly { readonly name: string; readonly type: string; readonly value: unknown }[] = [],
+  signal?: AbortSignal,
+  settings: readonly (readonly [string, string])[] = [],
+) {
   const query: CompiledQuery = {
     planHash: "meta",
     irVersion: "0.5.0",
@@ -89,7 +99,7 @@ async function runMetadataQuery(transport: Transport, sql: string, params: reado
     codec: "row_binary",
     params: params as CompiledQuery["params"],
     unbound: [],
-    settings: [],
+    settings,
     opaque: [],
     map: [],
     relative: [],
@@ -100,6 +110,265 @@ async function runMetadataQuery(transport: Transport, sql: string, params: reado
   const chunks: Uint8Array[] = [];
   for await (const chunk of res.batches) chunks.push(chunk);
   return decodeRowBinaryRaw(concatBytes(chunks));
+}
+
+/** Compile a frame for terminal execution: reject missing required params and omit unbound optional params (S26, §10). */
+function compileForExec(frame: Fr, codec: Codec, nowIso: string, rewrites = true): Compiled {
+  let cur = frame;
+  let compiled = cur.sql({ codec, now: nowIso, rewrites });
+  const missingReq = compiled.unbound.filter((p) => p.required);
+  if (missingReq.length) {
+    fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
+  }
+  const unboundOpt = compiled.unbound.filter((p) => !p.required);
+  if (unboundOpt.length) {
+    const omit: Record<string, undefined> = {};
+    for (const p of unboundOpt) omit[p.name] = undefined;
+    cur = cur.bind(omit);
+    compiled = cur.sql({ codec, now: nowIso, rewrites });
+  }
+  return compiled;
+}
+
+/** Execute pending runtime law / join validation checks (§8.3, §8.4, decision 0049), throwing E-LAW on violation. */
+async function runChecks(transport: Transport, checks: readonly CompiledCheck[], signal?: AbortSignal): Promise<void> {
+  for (const chk of checks) {
+    const res = await runMetadataQuery(transport, chk.sql, chk.params, signal);
+    const bad = res.rows > 0 ? BigInt(res.columns[0]!.readValue(0) as bigint | number) : 0n;
+    if (bad > 0n) {
+      fail("E-LAW", `Runtime check failed: data violates ${lawText(chk.law)}.`);
+    }
+  }
+}
+
+/** Strip `pending` from checked laws after runtime checks pass (§8.3). */
+function resolveLedger(ledger: Ledger): Ledger {
+  if (!ledger.laws.some((l) => l.pending)) return ledger;
+  return Object.freeze({
+    laws: Object.freeze(
+      ledger.laws.map((l) => {
+        if (!l.pending) return l;
+        const { pending: _p, ...rest } = l;
+        return Object.freeze(rest);
+      }),
+    ),
+    entries: ledger.entries,
+  });
+}
+
+/** Check whether an expression contains an approximate reduction or references an already-approximate column (S11). */
+function exprIsApprox(root: Node, approxInput: ReadonlySet<string>): boolean {
+  const todo: unknown[] = [root];
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object") continue;
+    if (Array.isArray(part)) {
+      for (const item of part) todo.push(item);
+      continue;
+    }
+    const n = part as Node;
+    if (n.kind === "agg" && n.options.approx === true) return true;
+    if (n.kind === "col" && approxInput.has(n.name)) return true;
+    for (const v of Object.values(n)) todo.push(v);
+  }
+  return false;
+}
+
+/** Return output column names derived from approximate reductions (S11). */
+function approximateColumns(frame: Fr): readonly string[] {
+  const walk = (node: PlanNode): Set<string> => {
+    switch (node.kind) {
+      case "scan":
+      case "view":
+      case "rawQuery":
+      case "inline":
+        return new Set();
+      case "filter":
+      case "sort":
+      case "limit":
+      case "distinct":
+      case "expect":
+      case "annotate":
+      case "latestBy":
+        return walk(node.source);
+      case "aggregate": {
+        const prev = walk(node.source);
+        const out = new Set<string>();
+        for (const [name, expr] of node.keys) if (exprIsApprox(expr, prev)) out.add(name);
+        for (const [name, expr] of node.measures) if (exprIsApprox(expr, prev)) out.add(name);
+        return out;
+      }
+      case "project": {
+        const prev = walk(node.source);
+        if (node.mode === "assign") {
+          const out = new Set(prev);
+          for (const [name, expr] of node.exprs) {
+            if (exprIsApprox(expr, prev)) out.add(name);
+            else out.delete(name);
+          }
+          return out;
+        }
+        const out = new Set<string>();
+        for (const [name, expr] of node.exprs) if (exprIsApprox(expr, prev)) out.add(name);
+        return out;
+      }
+      case "drop": {
+        const out = walk(node.source);
+        for (const name of node.names) out.delete(name);
+        return out;
+      }
+      case "rename": {
+        const prev = walk(node.source);
+        const map = new Map(node.pairs);
+        const out = new Set<string>();
+        for (const name of prev) out.add(map.get(name) ?? name);
+        return out;
+      }
+      case "join":
+      case "asofJoin": {
+        const left = walk(node.left);
+        const right = walk(node.right);
+        const out = new Set(left);
+        for (const name of right) {
+          if (node.on.includes(name)) continue;
+          out.add(name);
+          out.add(`${name}${node.rightSuffix}`);
+        }
+        return out;
+      }
+      case "union": {
+        const out = new Set<string>();
+        for (const inp of node.inputs) for (const n of walk(inp)) out.add(n);
+        return out;
+      }
+    }
+  };
+  const approx = walk(frame.node);
+  if (!approx.size) return Object.freeze([]);
+  if (frame.cols.length) return Object.freeze(frame.cols.map((c) => c.name).filter((n) => approx.has(n)));
+  return Object.freeze([...approx]);
+}
+
+/** Collect every leaf source label referenced by a plan for `Estimate.unknown` (§11.1). */
+function collectSources(root: PlanNode): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (label: string) => {
+    if (!seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+    }
+  };
+  const walk = (node: PlanNode): void => {
+    switch (node.kind) {
+      case "scan":
+        add(`${node.database}.${node.table}`);
+        break;
+      case "view":
+        add(`${node.database}.${node.name}`);
+        break;
+      case "inline":
+        add("inline");
+        break;
+      case "rawQuery":
+        add("query");
+        break;
+      case "join":
+      case "asofJoin":
+        walk(node.left);
+        walk(node.right);
+        break;
+      case "union":
+        for (const inp of node.inputs) walk(inp);
+        break;
+      default:
+        walk(node.source);
+        break;
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/** Expected offline schema for `meta.schemaDrift` (§6.2). */
+function expectedColumnsOf(frame: Fr): readonly ResultColumn[] | undefined {
+  const list = frame.cols
+    .filter((c) => c.rt.kind !== "any" && c.rt.kind !== "opaque")
+    .map((c) => {
+      const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
+      return { name: c.name, typeText, dtype: parseDtype(typeText) };
+    });
+  return list.length ? list : undefined;
+}
+
+/** Stable cell stringification for `verify: "differential"` table equality checks (L3). */
+function cellKey(v: unknown): string {
+  if (v === null) return "null";
+  if (typeof v === "number") return Number.isNaN(v) ? "NaN" : Object.is(v, -0) ? "-0" : `n:${v}`;
+  if (typeof v === "bigint") return `b:${v}`;
+  if (typeof v === "boolean") return v ? "t" : "f";
+  if (typeof v === "string") return `s:${JSON.stringify(v)}`;
+  if (v instanceof Uint8Array) return `u8:${Array.from(v).join(",")}`;
+  if (Array.isArray(v)) return `[${v.map(cellKey).join(",")}]`;
+  if (typeof v === "object") {
+    const obj = v as Record<string, unknown>;
+    if ("unscaled" in obj && "scale" in obj) return `dec:${String(obj["unscaled"])}/${String(obj["scale"])}`;
+    if ("ticks" in obj && "precision" in obj) return `ts:${String(obj["ticks"])}/${String(obj["precision"])}`;
+    if ("days" in obj && typeof obj["days"] === "number") return `d:${obj["days"]}`;
+    return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${cellKey(obj[k])}`).join(",")}}`;
+  }
+  return String(v);
+}
+
+function tablesEqual(a: ResultTable, b: ResultTable, ordered: boolean): boolean {
+  if (a.numRows !== b.numRows || a.columns.length !== b.columns.length) return false;
+  for (let i = 0; i < a.columns.length; i++) {
+    if (a.columns[i]!.name !== b.columns[i]!.name || a.columns[i]!.typeText !== b.columns[i]!.typeText) return false;
+  }
+  const colsA = a.columns.map((c) => a.col(c.name as never));
+  const colsB = b.columns.map((c) => b.col(c.name as never));
+  const rowStr = (cols: readonly { get(r: number): unknown }[], r: number) => cols.map((c) => cellKey(c.get(r))).join("\u001f");
+  if (ordered) {
+    for (let r = 0; r < a.numRows; r++) {
+      if (rowStr(colsA, r) !== rowStr(colsB, r)) return false;
+    }
+    return true;
+  }
+  const rowsA = Array.from({ length: a.numRows }, (_, r) => rowStr(colsA, r)).sort();
+  const rowsB = Array.from({ length: b.numRows }, (_, r) => rowStr(colsB, r)).sort();
+  for (let r = 0; r < rowsA.length; r++) if (rowsA[r] !== rowsB[r]) return false;
+  return true;
+}
+
+/** Render a human-readable table for `show()`, highlighting any non-complete result prominently (§9.5). */
+function formatTableForShow(table: ResultTable): string {
+  const lines: string[] = [];
+  if (table.meta.complete === false) {
+    lines.push(`WARNING: INCOMPLETE RESULT — truncated at ${table.numRows} row${table.numRows === 1 ? "" : "s"} (more rows exist; reason: limit).`);
+  } else if (table.meta.complete === "unknown") {
+    const modes = table.meta.incomplete?.reason === "overflow" ? table.meta.incomplete.modes.join(", ") : "unknown";
+    lines.push(`WARNING: COMPLETENESS UNKNOWN — server overflow mode(s) [${modes}] may have truncated this result.`);
+  }
+  const headers = table.columns.map((c) => c.name);
+  const cols = table.columns.map((c) => table.col(c.name as never));
+  const fmt = (v: unknown): string => {
+    if (v === null) return "NULL";
+    if (typeof v === "object" && v !== null) {
+      if ("toISOString" in v && typeof (v as { toISOString: unknown }).toISOString === "function") return (v as { toISOString(): string }).toISOString();
+      if ("toString" in v && v.toString !== Object.prototype.toString) return String(v);
+      return JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x));
+    }
+    return String(v);
+  };
+  const grid: string[][] = [headers];
+  for (let r = 0; r < table.numRows; r++) grid.push(cols.map((c) => fmt(c.get(r))));
+  const widths = headers.map((_, ci) => Math.max(...grid.map((row) => row[ci]!.length)));
+  const renderRow = (row: readonly string[]) => row.map((cell, ci) => cell.padEnd(widths[ci]!)).join(" | ");
+  lines.push(renderRow(headers));
+  lines.push(widths.map((w) => "-".repeat(w)).join("-+-"));
+  for (let r = 1; r < grid.length; r++) lines.push(renderRow(grid[r]!));
+  if (table.numRows === 0) lines.push("(0 rows)");
+  return lines.join("\n");
 }
 
 /** Pull a lightweight CatalogSnapshot from ClickHouse system.tables + system.columns for the given databases. */
@@ -214,9 +483,11 @@ export function buildConnection(
   snapshot: CatalogSnapshot,
   capabilities: Capabilities,
   transport: Transport,
-  options: { readonly roles?: readonly RoleOverlay[]; readonly concurrency?: number; readonly databases?: readonly string[] } = {},
+  options: { readonly roles?: readonly RoleOverlay[]; readonly concurrency?: number; readonly databases?: readonly string[]; readonly now?: () => string } = {},
 ): Connection {
   const scheduler = new Scheduler(options.concurrency ?? 4);
+  const schemaCache = new Map<string, readonly ResultColumn[]>();
+  const nowClock = options.now ?? (() => new Date().toISOString());
   let disconnected = false;
   let inlineSeq = 0;
 
@@ -227,127 +498,420 @@ export function buildConnection(
   const truncatingModes = (): readonly OverflowMode[] =>
     capabilities.overflow.filter((o) => o.canTruncate).map((o) => o.mode);
 
-  const exec: FrameExecutor = {
-    async collect(frame: Fr, execOptions?: ExecOptions): Promise<ResultTable> {
-      checkConnected();
-      const arrow = getArrowCodec();
-      const codec: Codec = arrow && capabilities.codec !== "row_binary" ? capabilities.codec : "row_binary";
-      const nowIso = new Date().toISOString();
-      const compiled = frame.sql({ codec, now: nowIso });
-      const missingReq = compiled.unbound.filter((p) => p.required);
-      if (missingReq.length) {
-        fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
+  const activeCodec = (): Codec =>
+    getArrowCodec() && capabilities.codec !== "row_binary" ? capabilities.codec : "row_binary";
+
+  /** Shared execution path for `collect`, `head`, and `show` (L6, §9.4, §9.5, §9.6). */
+  async function executeCollect(
+    frame: Fr,
+    execOptions: (ExecOptions & { readonly maxRows?: number }) | undefined,
+    smallHint = false,
+  ): Promise<ResultTable> {
+    checkConnected();
+    const maxRows = execOptions?.maxRows;
+    if (maxRows !== undefined && (typeof maxRows !== "number" || !Number.isSafeInteger(maxRows) || maxRows < 0)) {
+      fail("E-TYPE", `maxRows must be a non-negative integer, got ${String(maxRows)}.`);
+    }
+
+    const arrow = getArrowCodec();
+    const codec = activeCodec();
+    const nowIso = nowClock();
+    const compiled = compileForExec(frame, codec, nowIso);
+    const probeCompiled = maxRows !== undefined ? compileForExec(frame.limit(maxRows + 1), codec, nowIso) : compiled;
+
+    const queryId = makeQueryId();
+    const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
+    const execQuery: CompiledQuery = useFramed
+      ? { ...probeCompiled, settings: [...probeCompiled.settings, ["framing_output_format", "JSONEachPacketBase64"]] } as unknown as CompiledQuery
+      : (probeCompiled as unknown as CompiledQuery);
+
+    const dedupKey = execOptions?.onProgress || execOptions?.verify
+      ? undefined
+      : `${compiled.planHash}:${codec}:${maxRows ?? "all"}:${JSON.stringify(compiled.params)}`;
+
+    const runOne = async (query: CompiledQuery, signal: AbortSignal, runCompiledChecks: boolean, small: boolean): Promise<ResultTable> => {
+      if (runCompiledChecks) await runChecks(transport, compiled.checks, signal);
+      const startMs = Date.now();
+      const response = await transport.execute({ queryId, query, small, signal });
+
+      let serverProgressSeen = false;
+      const progressTask =
+        execOptions?.onProgress && response.progress
+          ? (async () => {
+              for await (const p of response.progress!) {
+                serverProgressSeen = true;
+                execOptions.onProgress!(p);
+              }
+            })()
+          : undefined;
+
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of response.batches) chunks.push(chunk);
+      if (progressTask) await progressTask;
+
+      const bytes = concatBytes(chunks);
+      const wireInfo = responseMeta.get(response);
+
+      const badModes = truncatingModes();
+      const complete: ResultMeta["complete"] = badModes.length ? "unknown" : true;
+      const order: ResultMeta["order"] = proofOf(frame).totalOrder ? "total" : "arbitrary";
+      const meta: ResultMeta = {
+        queryId,
+        planHash: compiled.planHash,
+        complete,
+        ...(badModes.length ? { incomplete: { reason: "overflow" as const, modes: Object.freeze(badModes) } } : {}),
+        order,
+        approximate: approximateColumns(frame),
+        ...(compiled.asOf ? { asOf: compiled.asOf } : {}),
+        cache: "none",
+        advice: frame.advise(),
+        ...(wireInfo?.summary ? { stats: { source: "server" as const, ...wireInfo.summary } } : {}),
+        ledger: resolveLedger(compiled.ledger),
+      };
+
+      const expectedCols = expectedColumnsOf(frame);
+      const decoded =
+        response.codec !== "row_binary" && response.codec !== "json_compact" && arrow
+          ? arrow.decode(bytes, meta, expectedCols)
+          : decodeRowBinary(bytes, meta, expectedCols);
+
+      // §9.4 Rule 4 / Rule 7: verify row count BEFORE slicing off the truncation sentinel row!
+      if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && decoded.numRows !== wireInfo.expectedRows) {
+        fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${decoded.numRows} rows, server reported ${wireInfo.expectedRows} (§9.4).`);
       }
 
-      const queryId = makeQueryId();
-      const dedupKey = `${compiled.planHash}:${codec}:${JSON.stringify(compiled.params)}`;
+      let result = decoded;
+      if (maxRows !== undefined && decoded.numRows > maxRows) {
+        result = (decoded as unknown as TableImpl)[SLICE](maxRows, {
+          complete: false,
+          incomplete: Object.freeze({ reason: "limit" as const }),
+        }) as unknown as ResultTable;
+      }
 
-      const { value: decoded, deduped } = await scheduler.run(
-        async (signal) => {
-          const response = await transport.execute({
-            queryId,
-            query: compiled as unknown as CompiledQuery,
-            small: codec === "row_binary",
-            signal,
-          });
-          const chunks: Uint8Array[] = [];
-          for await (const chunk of response.batches) chunks.push(chunk);
-          const bytes = concatBytes(chunks);
-          const wireInfo = responseMeta.get(response);
+      if (execOptions?.onProgress && !serverProgressSeen) {
+        execOptions.onProgress(Object.freeze({
+          source: "client",
+          elapsedMs: Date.now() - startMs,
+          rowsReceived: result.numRows,
+        }));
+      }
+      return result;
+    };
 
-          const badModes = truncatingModes();
-          const complete: ResultMeta["complete"] = badModes.length ? "unknown" : true;
-          const meta: ResultMeta = {
-            queryId,
-            planHash: compiled.planHash,
-            complete,
-            ...(badModes.length ? { incomplete: { reason: "overflow" as const, modes: Object.freeze(badModes) } } : {}),
-            order: frame.node.kind === "sort" ? "total" : "arbitrary",
-            approximate: Object.freeze([]),
-            ...(compiled.asOf ? { asOf: compiled.asOf } : {}),
-            cache: "none",
-            advice: frame.advise(),
-            ...(wireInfo?.summary ? { stats: { source: "server" as const, ...wireInfo.summary } } : {}),
-            ledger: compiled.ledger,
-          };
-
-          const expectedList = frame.cols
-            .filter((c) => c.rt.kind !== "any" && c.rt.kind !== "opaque")
-            .map((c) => {
-              const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
-              return { name: c.name, typeText, dtype: parseDtype(typeText) };
-            });
-          const expectedCols: readonly ResultColumn[] | undefined = expectedList.length ? expectedList : undefined;
-
-          const table =
-            response.codec !== "row_binary" && response.codec !== "json_compact" && arrow
-              ? arrow.decode(bytes, meta, expectedCols)
-              : decodeRowBinary(bytes, meta, expectedCols);
-
-          // §9.4 Rule 7: compare buffered row count against X-ClickHouse-Summary when readable.
-          if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && table.numRows !== wireInfo.expectedRows) {
-            fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${table.numRows} rows, server summary reported ${wireInfo.expectedRows} (§9.4 rule 7).`);
+    const { value: decoded, deduped } = await scheduler.run(
+      async (signal) => {
+        const primary = await runOne(execQuery, signal, true, smallHint || codec === "row_binary");
+        if (execOptions?.verify === "differential") {
+          const unrewrittenFrame = maxRows !== undefined ? frame.limit(maxRows + 1) : frame;
+          const unrewritten = compileForExec(unrewrittenFrame, codec, nowIso, false);
+          const baseline = await runOne(unrewritten as unknown as CompiledQuery, signal, false, smallHint || codec === "row_binary");
+          if (!tablesEqual(primary, baseline, primary.meta.order === "total")) {
+            fail("E-INTERNAL", "Differential verification failed: rewritten and unrewritten queries returned different results (L3).");
           }
-          return table;
-        },
-        { key: dedupKey, slot: execOptions?.slot, signal: execOptions?.signal },
-      );
+        }
+        return primary;
+      },
+      { key: dedupKey, slot: execOptions?.slot, signal: execOptions?.signal },
+    );
 
-      if (deduped && decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
-        return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
+    if (deduped && decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
+      return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
+    }
+    return decoded;
+  }
+
+  async function executeHead(frame: Fr, rawN: unknown, execOptions?: ExecOptions): Promise<ResultTable> {
+    const n = rawN === undefined ? 10 : rawN;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) {
+      fail("E-TYPE", `head() takes a non-negative integer, got ${String(n)}.`);
+    }
+    return executeCollect(frame, { ...execOptions, maxRows: n }, n <= 1000);
+  }
+
+  async function executeScalar(frame: Fr, column: unknown, execOptions?: ExecOptions): Promise<unknown> {
+    checkConnected();
+    if (column !== undefined && typeof column !== "string") {
+      fail("E-TYPE", `scalar() takes a column name string, not ${typeof column}.`);
+    }
+    if (frame.cols.length > 0) {
+      if (column === undefined && frame.cols.length !== 1) {
+        fail("E-TYPE", `scalar() requires a single-column frame or an explicit column name (frame has ${frame.cols.length} columns).`);
       }
-      return decoded;
-    },
+      if (column !== undefined && !frame.cols.some((c) => c.name === column)) {
+        fail("E-NAME", `Frame has no column ${JSON.stringify(column)}.`, {
+          suggestion: `Available columns: ${frame.cols.map((c) => c.name).join(", ")}.`,
+        });
+      }
+    }
+    const nowIso = nowClock();
+    const compiled = compileForExec(frame.limit(1), "row_binary", nowIso);
+    const { value } = await scheduler.run(
+      async (signal) => {
+        await runChecks(transport, compiled.checks, signal);
+        const queryId = makeQueryId();
+        const response = await transport.execute({
+          queryId,
+          query: compiled as unknown as CompiledQuery,
+          small: true,
+          signal,
+        });
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of response.batches) chunks.push(chunk);
+        const bytes = concatBytes(chunks);
+        const wireInfo = responseMeta.get(response);
+        const meta: ResultMeta = {
+          queryId,
+          planHash: compiled.planHash,
+          complete: true,
+          order: proofOf(frame).totalOrder ? "total" : "arbitrary",
+          approximate: approximateColumns(frame),
+          ...(compiled.asOf ? { asOf: compiled.asOf } : {}),
+          cache: "none",
+          advice: frame.advise(),
+          ledger: resolveLedger(compiled.ledger),
+        };
+        const table = decodeRowBinary(bytes, meta, expectedColumnsOf(frame));
+        if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && table.numRows !== wireInfo.expectedRows) {
+          fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${table.numRows} rows, server reported ${wireInfo.expectedRows} (§9.4 rule 7).`);
+        }
+        if (column === undefined && table.columns.length !== 1) {
+          fail("E-TYPE", `scalar() requires a single-column result or an explicit column name (result has ${table.columns.length} columns).`);
+        }
+        const target = column !== undefined ? table.col(column as never) : table.col(table.columns[0]!.name as never);
+        return table.numRows === 0 ? null : target.get(0);
+      },
+      { slot: execOptions?.slot, signal: execOptions?.signal },
+    );
+    return value;
+  }
+
+  function executeStream(frame: Fr, execOptions?: ExecOptions): AsyncIterableIterator<ResultTable> {
+    checkConnected();
+    const arrow = getArrowCodec();
+    const codec = activeCodec();
+    const expectedCols = expectedColumnsOf(frame);
+    const approx = approximateColumns(frame);
+    const order: ResultMeta["order"] = proofOf(frame).totalOrder ? "total" : "arbitrary";
+
+    return (async function* (): AsyncIterableIterator<ResultTable> {
+      checkConnected();
+      const compiled = compileForExec(frame, codec, nowClock());
+      const lease = await scheduler.acquire({ slot: execOptions?.slot, signal: execOptions?.signal });
+      try {
+        await runChecks(transport, compiled.checks, lease.signal);
+        const queryId = makeQueryId();
+        const startMs = Date.now();
+        const response = await transport.execute({
+          queryId,
+          query: compiled as unknown as CompiledQuery,
+          small: codec === "row_binary",
+          signal: lease.signal,
+        });
+        const badModes = truncatingModes();
+        const meta: ResultMeta = {
+          queryId,
+          planHash: compiled.planHash,
+          complete: badModes.length ? "unknown" : true,
+          ...(badModes.length ? { incomplete: { reason: "overflow" as const, modes: Object.freeze(badModes) } } : {}),
+          order,
+          approximate: approx,
+          ...(compiled.asOf ? { asOf: compiled.asOf } : {}),
+          cache: "none",
+          advice: frame.advise(),
+          ledger: resolveLedger(compiled.ledger),
+        };
+
+        if (response.codec !== "row_binary" && response.codec !== "json_compact" && arrow?.createBatchDecoder) {
+          const decoder = arrow.createBatchDecoder(meta, expectedCols);
+          let rowsReceived = 0;
+          for await (const chunk of response.batches) {
+            for (const batchTable of decoder.push(chunk)) {
+              rowsReceived += batchTable.numRows;
+              if (execOptions?.onProgress) {
+                execOptions.onProgress(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived }));
+              }
+              if (batchTable.numRows > 0) yield batchTable;
+            }
+          }
+          decoder.finish();
+          return;
+        }
+
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of response.batches) chunks.push(chunk);
+        const bytes = concatBytes(chunks);
+        const wireInfo = responseMeta.get(response);
+        const table =
+          response.codec !== "row_binary" && response.codec !== "json_compact" && arrow
+            ? arrow.decode(bytes, meta, expectedCols)
+            : decodeRowBinary(bytes, meta, expectedCols);
+        if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && table.numRows !== wireInfo.expectedRows) {
+          fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${table.numRows} rows, server reported ${wireInfo.expectedRows} (§9.4 rule 7).`);
+        }
+        if (execOptions?.onProgress) {
+          execOptions.onProgress(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
+        }
+        if (table.numRows > 0) yield table;
+      } finally {
+        lease.release();
+      }
+    })();
+  }
+
+  async function executeSchema(frame: Fr, execOptions?: ExecOptions): Promise<readonly ResultColumn[]> {
+    checkConnected();
+    const compiled = compileForExec(frame, "row_binary", nowClock());
+    const cached = schemaCache.get(compiled.planHash);
+    if (cached) return cached;
+    const { value } = await scheduler.run(
+      async (signal) => {
+        const res = await runMetadataQuery(transport, `DESCRIBE (${compiled.sql})`, compiled.params, signal);
+        const cols: ResultColumn[] = [];
+        for (let r = 0; r < res.rows; r++) {
+          const name = String(res.columns[0]!.readValue(r));
+          const typeText = String(res.columns[1]!.readValue(r));
+          cols.push(Object.freeze({ name, typeText, dtype: parseDtype(typeText) }));
+        }
+        return Object.freeze(cols);
+      },
+      { key: `schema:${compiled.planHash}`, slot: execOptions?.slot, signal: execOptions?.signal },
+    );
+    schemaCache.set(compiled.planHash, value);
+    return value;
+  }
+
+  async function executeEstimate(frame: Fr, execOptions?: ExecOptions): Promise<Estimate> {
+    checkConnected();
+    const compiled = compileForExec(frame, "row_binary", nowClock());
+    const sources = collectSources(frame.node);
+    const { value } = await scheduler.run(
+      async (signal) => {
+        const res = await runMetadataQuery(transport, `EXPLAIN ESTIMATE ${compiled.sql}`, compiled.params, signal);
+        let rows = 0n;
+        let marks = 0n;
+        let parts = 0;
+        const estimated = new Set<string>();
+        for (let r = 0; r < res.rows; r++) {
+          const db = String(res.columns[0]!.readValue(r));
+          const tbl = String(res.columns[1]!.readValue(r));
+          estimated.add(`${db}.${tbl}`);
+          parts += Number(res.columns[2]!.readValue(r));
+          rows += BigInt(res.columns[3]!.readValue(r) as bigint | number);
+          marks += BigInt(res.columns[4]!.readValue(r) as bigint | number);
+        }
+        const unknown = sources.filter((s) => !estimated.has(s));
+        return Object.freeze({ rows, marks, parts, unknown: Object.freeze(unknown) });
+      },
+      { slot: execOptions?.slot, signal: execOptions?.signal },
+    );
+    return value;
+  }
+
+  async function executeExplain(frame: Fr, execOptions?: ExecOptions & { readonly indexes?: boolean }): Promise<string> {
+    checkConnected();
+    const compiled = compileForExec(frame, "row_binary", nowClock());
+    const indexes = execOptions?.indexes === true;
+    const extraSettings: [string, string][] = [...compiled.settings.map(([k, v]): [string, string] => [k, v])];
+    const locked: string[] = [];
+    if (indexes) {
+      for (const settingName of ["use_query_condition_cache", "use_skip_indexes_on_data_read"]) {
+        const st = capabilities.settings.find((s) => s.name === settingName);
+        if (st?.changeable) extraSettings.push([settingName, "0"]);
+        else if (st && st.value !== "0") locked.push(settingName);
+      }
+    }
+    const { value } = await scheduler.run(
+      async (signal) => {
+        const sqlText = indexes ? `EXPLAIN indexes = 1 ${compiled.sql}` : `EXPLAIN ${compiled.sql}`;
+        const res = await runMetadataQuery(transport, sqlText, compiled.params, signal, extraSettings);
+        const lines: string[] = [];
+        for (let r = 0; r < res.rows; r++) lines.push(String(res.columns[0]!.readValue(r)));
+        const note = locked.length
+          ? `-- Note: could not disable ${locked.join(", ")} (not changeable); index pruning output may reflect cache/skip-index state (§11.1).\n`
+          : "";
+        return `${note}${lines.join("\n")}`;
+      },
+      { slot: execOptions?.slot, signal: execOptions?.signal },
+    );
+    return value;
+  }
+
+  const exec: FrameExecutor = {
+    collect: (frame, execOptions) => executeCollect(frame, execOptions, false),
 
     terminal(name: string, frame: Fr, args: readonly unknown[]): unknown {
-      if (name === "toArrow") {
-        checkConnected();
-        const arrow = getArrowCodec();
-        if (!arrow) notYet("Frame.toArrow()", 'Import "chdf/arrow" to enable ArrowStream encoding and decoding.');
-        const execOptions = args[0] as ExecOptions | undefined;
-        const codec: Codec = capabilities.codec !== "row_binary" ? capabilities.codec : "row_binary";
-        const nowIso = new Date().toISOString();
-        const compiled = frame.sql({ codec, now: nowIso });
-        const missingReq = compiled.unbound.filter((p) => p.required);
-        if (missingReq.length) {
-          fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
+      switch (name) {
+        case "head":
+          return executeHead(frame, args[0], args[1] as ExecOptions | undefined);
+        case "show":
+          return executeHead(frame, args[0], args[1] as ExecOptions | undefined).then((table) => {
+            console.log(formatTableForShow(table));
+            return table;
+          });
+        case "scalar":
+          return executeScalar(frame, args[0], args[1] as ExecOptions | undefined);
+        case "stream":
+          return executeStream(frame, args[0] as ExecOptions | undefined);
+        case "schema":
+          return executeSchema(frame, args[0] as ExecOptions | undefined);
+        case "estimate":
+          return executeEstimate(frame, args[0] as ExecOptions | undefined);
+        case "explain":
+          return executeExplain(frame, args[0] as (ExecOptions & { readonly indexes?: boolean }) | undefined);
+        case "toArrow": {
+          checkConnected();
+          const arrow = getArrowCodec();
+          if (!arrow) notYet("Frame.toArrow()", 'Import "chdf/arrow" to enable ArrowStream encoding and decoding.');
+          const execOptions = args[0] as ExecOptions | undefined;
+          const codec = activeCodec();
+          const nowIso = nowClock();
+          const compiled = compileForExec(frame, codec, nowIso);
+          const queryId = makeQueryId();
+          return scheduler
+            .run(
+              async (signal) => {
+                await runChecks(transport, compiled.checks, signal);
+                const response = await transport.execute({
+                  queryId,
+                  query: compiled as unknown as CompiledQuery,
+                  small: codec === "row_binary",
+                  signal,
+                });
+                const chunks: Uint8Array[] = [];
+                for await (const chunk of response.batches) chunks.push(chunk);
+                const bytes = concatBytes(chunks);
+                if (response.codec !== "row_binary" && response.codec !== "json_compact") {
+                  const bad = arrow.checkFraming(bytes);
+                  if (bad) fail("E-STREAM-TRUNCATED", bad);
+                  return bytes;
+                }
+                const badModes = truncatingModes();
+                const meta: ResultMeta = {
+                  queryId,
+                  planHash: compiled.planHash,
+                  complete: badModes.length ? "unknown" : true,
+                  ...(badModes.length ? { incomplete: { reason: "overflow" as const, modes: Object.freeze(badModes) } } : {}),
+                  order: proofOf(frame).totalOrder ? "total" : "arbitrary",
+                  approximate: approximateColumns(frame),
+                  ...(compiled.asOf ? { asOf: compiled.asOf } : {}),
+                  cache: "none",
+                  advice: frame.advise(),
+                  ledger: resolveLedger(compiled.ledger),
+                };
+                const wireInfo = responseMeta.get(response);
+                const tbl = decodeRowBinary(bytes, meta);
+                if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && tbl.numRows !== wireInfo.expectedRows) {
+                  fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${tbl.numRows} rows, server reported ${wireInfo.expectedRows} (§9.4 rule 7).`);
+                }
+                return arrow.encode(tbl);
+              },
+              { slot: execOptions?.slot, signal: execOptions?.signal },
+            )
+            .then((r) => r.value);
         }
-        const queryId = makeQueryId();
-        return scheduler
-          .run(
-            async (signal) => {
-              const response = await transport.execute({
-                queryId,
-                query: compiled as unknown as CompiledQuery,
-                small: codec === "row_binary",
-                signal,
-              });
-              const chunks: Uint8Array[] = [];
-              for await (const chunk of response.batches) chunks.push(chunk);
-              const bytes = concatBytes(chunks);
-              if (response.codec !== "row_binary" && response.codec !== "json_compact") {
-                const bad = arrow.checkFraming(bytes);
-                if (bad) fail("E-STREAM-TRUNCATED", bad);
-                return bytes;
-              }
-              const meta: ResultMeta = {
-                queryId,
-                planHash: compiled.planHash,
-                complete: truncatingModes().length ? "unknown" : true,
-                order: frame.node.kind === "sort" ? "total" : "arbitrary",
-                approximate: Object.freeze([]),
-                ...(compiled.asOf ? { asOf: compiled.asOf } : {}),
-                cache: "none",
-                advice: frame.advise(),
-                ledger: compiled.ledger,
-              };
-              return arrow.encode(decodeRowBinary(bytes, meta));
-            },
-            { slot: execOptions?.slot, signal: execOptions?.signal },
-          )
-          .then((r) => r.value);
+        default:
+          return notYet(`Frame.${name}()`);
       }
-      return notYet(`Frame.${name}()`);
     },
   };
 

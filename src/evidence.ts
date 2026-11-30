@@ -40,9 +40,11 @@ export interface Proof {
   readonly refused: ChdfError | undefined;
   /** Of a frame whose node is an `expect`: the proof of the frame it was stated on, which a law stated next is held to. */
   readonly before?: Proof;
+  /** True when a sort made the row order total and nothing after it broke that order (S2). */
+  readonly totalOrder?: boolean;
 }
 
-export const NO_PROOF: Proof = Object.freeze({ unique: Object.freeze([]), laws: Object.freeze([]), entries: Object.freeze([]), refused: undefined });
+export const NO_PROOF: Proof = Object.freeze({ unique: Object.freeze([]), laws: Object.freeze([]), entries: Object.freeze([]), refused: undefined, totalOrder: false });
 
 const RANK: Readonly<Record<Strength, number>> = { proved: 0, checked: 1, assumed: 2 };
 const weakest = (a: Strength, b: Strength): Strength => (RANK[a] >= RANK[b] ? a : b);
@@ -334,7 +336,15 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
       else rely({ verdict: "opaque", source: part.kind === "call" ? "fn" : part.kind === "aggCall" ? "aggFn" : "sql", what: `${subject} rests on ${part.kind === "raw" ? "a sql fragment" : `the server ${part.kind === "call" ? "function" : "aggregate"} ${part.fn}`}, which chdf cannot see into.`, verb });
     }
   }
-  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}) });
+  let totalOrder = false;
+  if (node.kind === "sort") {
+    const sortCols = new Set(node.keys.flatMap((k) => columnOf(k.expr) ?? []));
+    const roles = own ? declared(own).map((one) => ({ ...one, verdict: "assumed" as const })) : [];
+    totalOrder = cover([...from.unique, ...roles], sortCols) !== undefined;
+  } else if (node.kind === "limit" || node.kind === "project" || node.kind === "drop" || node.kind === "rename" || node.kind === "expect" || node.kind === "annotate") {
+    totalOrder = from.totalOrder === true;
+  }
+  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder });
 }
 
 const capital = (text: string): string => text[0]!.toUpperCase() + text.slice(1);

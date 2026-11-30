@@ -1,0 +1,17 @@
+-- closing-validated: Which open pull requests close an issue, with uniqueness validated at run time?
+-- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), closes.isNull().not())
+--     .select(pull: number, number: closes)
+--     .expect([{ atLeast: 'checked', law: { keys: ['pull'], kind: 'unique' } }])
+--     .join(scan(chdf, issues).select(number: number, status: status), on: ['number'], expect: 'm:1', how: 'left', validate: true)
+--     .sortBy(pull.asc())
+-- plan f69c9631c60321a91b66e74790a7e698
+SELECT _chdf_2.`_chdf_l0` AS `pull`, _chdf_2.`_chdf_l1` AS `number`, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) AS `status` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`closes` AS `_chdf_l1` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}) AND (NOT (_chdf_0.`closes` IS NULL))) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`status` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l1` = _chdf_3.`_chdf_r0`) ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "open"
+-- on the fixture:
+--   pull	number	status
+--   14	3	doing
+--   23	4	ready

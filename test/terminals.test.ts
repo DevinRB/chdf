@@ -1,0 +1,865 @@
+// W4: Terminals, §9.4 failure injection, L6/S22 truncation probe, runtime law/join checks,
+// and every computable fixture executed through chdf's own transport (spec §8.3, §8.4, §9.4–§9.6, §11.1).
+
+import assert from "node:assert/strict";
+import { createServer, type Socket } from "node:net";
+import { test } from "node:test";
+import { Session } from "chdb";
+import type {
+  Capabilities,
+  CatalogSnapshot,
+  Codec,
+  CompiledQuery,
+  FixtureRow,
+  QueryProgress,
+  Table,
+  Transport,
+  TransportRequest,
+} from "../spec/contracts.ts";
+import "../src/arrow.ts";
+import { checkArrowFraming } from "../src/arrow.ts";
+import { versionOf } from "../src/catalog.ts";
+import { buildConnection } from "../src/connect.ts";
+import {
+  ChdfError,
+  connect,
+  count,
+  law,
+  param,
+  sql,
+  t,
+  tableRef,
+  wireParams,
+} from "../src/index.ts";
+import { PROBE_SQL, buildCapabilities, defaultCapabilities } from "../src/probe.ts";
+import { SLICE, type TableImpl } from "../src/result.ts";
+import { createDirectTransport, createMockTransport } from "../src/transport.ts";
+import { asked, built, fixtures } from "../fixtures/index.ts";
+import { ddl } from "../fixtures/shape.ts";
+import { toEngine } from "./fixtures.ts";
+
+// ---- Shared single chdb Session (chdb allows one Session per process) -------
+
+const session = new Session();
+const LIVE_URL = process.env["CHDF_ENGINE_URL"];
+const tick = (name: string): string => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+const enc = new TextEncoder();
+
+async function chdbBytes(
+  sql: string,
+  format: "RowBinaryWithNamesAndTypes" | "ArrowStream",
+  params: Record<string, unknown> = {},
+  settings: Record<string, string> = {},
+): Promise<Uint8Array> {
+  const cleanSql = sql.replace(/\s+FORMAT\s+\w+\s*$/i, "");
+  const entries = Object.entries(settings).filter(([k]) => !["wait_end_of_query", "enable_http_compression", "log_comment"].includes(k));
+  const tail = entries.length
+    ? ` SETTINGS ${entries.map(([k, v]) => `${k} = ${/^-?\d+$/.test(v) ? v : `'${v}'`}`).join(", ")}`
+    : "";
+  const full = `${cleanSql}${tail}`;
+  const res = Object.keys(params).length
+    ? await session.queryBindAsync(full, params, { format })
+    : await session.queryAsync(full, { format });
+  return res.bytes();
+}
+
+/** Build an embedded chdb Transport that executes every chdf query through chdf's own codecs. */
+function createChdbTransport(codec: Codec = "row_binary", capOverrides: Partial<Capabilities> = {}): {
+  readonly transport: Transport;
+  readonly calls: TransportRequest[];
+} {
+  const calls: TransportRequest[] = [];
+  const caps = defaultCapabilities({ codec, ...capOverrides });
+  const transport: Transport = Object.freeze({
+    kind: "mock" as const,
+    async probe() {
+      return { capabilities: caps };
+    },
+    async execute(request: TransportRequest) {
+      calls.push(request);
+      const q = request.query as CompiledQuery;
+      const effCodec: Codec = q.codec === "json_compact" ? "row_binary" : q.codec;
+      const format = effCodec === "row_binary" ? "RowBinaryWithNamesAndTypes" : "ArrowStream";
+      const settings: Record<string, string> = {};
+      for (const [k, v] of q.settings) settings[k] = v;
+      if (format === "ArrowStream") settings["output_format_arrow_compression_method"] = "none";
+      const params = wireParams({ params: q.params, unbound: q.unbound });
+      const bytes = await chdbBytes(q.wireSql, format, params, settings);
+      async function* one() {
+        yield bytes;
+      }
+      return Object.freeze({ codec: effCodec, batches: one() });
+    },
+  });
+  return { transport, calls };
+}
+
+/** Convert a chdf Table cell into canonical fixture text (mirrors test/fixtures.ts). */
+function cellToCanonical(value: unknown, typeText: string): string | null {
+  if (value === null || value === undefined) return null;
+  let inner = typeText;
+  for (let m; (m = /^(?:Nullable|LowCardinality)\((.*)\)$/.exec(inner)); ) inner = m[1]!;
+  if (typeof value === "object") {
+    if ("unscaled" in value && "scale" in value) return String(value);
+    if ("ticks" in value && "precision" in value) return String((value as { ticks: bigint }).ticks);
+    if ("days" in value && typeof (value as { days: number }).days === "number") return (value as unknown as { toISOString(): string }).toISOString();
+  }
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return "NaN";
+    if (!Number.isFinite(value)) return value > 0 ? "Infinity" : "-Infinity";
+    return Object.is(value, -0) ? "-0" : String(value);
+  }
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "bigint") return value.toString();
+  if (inner.startsWith("Decimal(")) return String(value);
+  return String(value);
+}
+
+function tableToFixtureRows(table: Table): FixtureRow[] {
+  const cols = table.columns.map((c) => ({ info: c, col: table.col(c.name as never) }));
+  const out: FixtureRow[] = [];
+  for (let r = 0; r < table.numRows; r++) {
+    const row: Record<string, string | null> = {};
+    for (const c of cols) row[c.info.name] = cellToCanonical(c.col.get(r), c.info.typeText);
+    out.push(row);
+  }
+  return out;
+}
+
+function emptySnapshot(): CatalogSnapshot {
+  return {
+    snapshotVersion: "0.5",
+    serverVersion: "26.11.0.0",
+    pulledAt: "2026-11-30T00:00:00Z",
+    catalogVersion: versionOf([]),
+    tables: [],
+    dictionaries: [],
+  };
+}
+
+// ---- Test data setup on embedded chdb ---------------------------------------
+
+session.query("CREATE DATABASE IF NOT EXISTS w4_test", "Null");
+session.query("DROP TABLE IF EXISTS w4_test.items", "Null");
+session.query(
+  "CREATE TABLE w4_test.items (id UInt32, grp String, val Int64, note Nullable(String)) ENGINE = MergeTree ORDER BY id",
+  "Null",
+);
+session.query(
+  "INSERT INTO w4_test.items VALUES " +
+    "(1, 'a', 10, 'one'), (2, 'a', 20, NULL), (3, 'b', 30, 'three'), " +
+    "(4, 'b', 40, 'four'), (5, 'c', 50, NULL), (6, 'c', 60, 'six')",
+  "Null",
+);
+
+session.query("DROP TABLE IF EXISTS w4_test.dim_unique", "Null");
+session.query("CREATE TABLE w4_test.dim_unique (k Nullable(String), label String) ENGINE = Memory", "Null");
+session.query(
+  "INSERT INTO w4_test.dim_unique VALUES ('a', 'Alpha'), ('b', 'Beta'), ('c', 'Gamma'), (NULL, 'NullOne'), (NULL, 'NullTwo')",
+  "Null",
+);
+
+session.query("DROP TABLE IF EXISTS w4_test.dim_dup", "Null");
+session.query("CREATE TABLE w4_test.dim_dup (k Nullable(String), label String) ENGINE = Memory", "Null");
+session.query(
+  "INSERT INTO w4_test.dim_dup VALUES ('a', 'Alpha1'), ('a', 'Alpha2'), ('b', 'Beta')",
+  "Null",
+);
+
+const itemsRef = tableRef("w4_test", "items", {
+  id: t.UInt32,
+  grp: t.String,
+  val: t.Int64,
+  note: t.Nullable(t.String),
+});
+const dimUniqueRef = tableRef("w4_test", "dim_unique", { k: t.Nullable(t.String), label: t.String });
+const dimDupRef = tableRef("w4_test", "dim_dup", { k: t.Nullable(t.String), label: t.String });
+
+// ---- 1. L6, S22 [fixture]: Truncation probe, overflow modes, show() ---------
+
+test("L6, S22 [fixture]: truncation probe sets meta.complete on head() and collect({ maxRows }), never mutates sql(), handles overflow modes, and show() warns prominently", async () => {
+  const { transport } = createChdbTransport("row_binary");
+  const conn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), transport);
+  const sorted = conn.attach(itemsRef.sortBy("id"));
+
+  // Base SQL never contains sentinel LIMIT.
+  const baseSql = sorted.sql().sql;
+  assert.ok(!/\bLIMIT\b/.test(baseSql), `sql() must not carry sentinel LIMIT: ${baseSql}`);
+
+  // Truncated: n < total (6 rows in table).
+  const h3 = await sorted.head(3);
+  assert.equal(h3.numRows, 3);
+  assert.equal(h3.meta.complete, false);
+  assert.deepEqual(h3.meta.incomplete, { reason: "limit" });
+  assert.equal(h3.col("id").length, 3);
+  assert.equal(h3.col("note").nullCount, 1); // row 1 (id=2) is NULL
+  assert.deepEqual([...h3.rows()].map((r) => r["id"]), [1, 2, 3]);
+  assert.equal(sorted.sql().sql, baseSql, "head() never mutates frame.sql()");
+
+  // Exact match: n === total (6) -> complete: true!
+  const h6 = await sorted.head(6);
+  assert.equal(h6.numRows, 6);
+  assert.equal(h6.meta.complete, true);
+  assert.equal(h6.meta.incomplete, undefined);
+  assert.equal(h6.col("note").nullCount, 2);
+
+  // Larger than total: n > total -> complete: true!
+  const h20 = await sorted.head(20);
+  assert.equal(h20.numRows, 6);
+  assert.equal(h20.meta.complete, true);
+  assert.equal(h20.meta.incomplete, undefined);
+
+  // Zero limit on non-empty table -> 0 rows, complete: false!
+  const h0 = await sorted.head(0);
+  assert.equal(h0.numRows, 0);
+  assert.equal(h0.meta.complete, false);
+  assert.deepEqual(h0.meta.incomplete, { reason: "limit" });
+
+  // Zero limit on empty frame -> 0 rows, complete: true!
+  const empty = conn.attach(itemsRef.filter((r) => r.id.gt(999)));
+  const e0 = await empty.head(0);
+  assert.equal(e0.numRows, 0);
+  assert.equal(e0.meta.complete, true);
+  assert.equal(e0.meta.incomplete, undefined);
+
+  // collect({ maxRows }) behaves identically to head().
+  const c2 = await sorted.collect({ maxRows: 2 });
+  assert.equal(c2.numRows, 2);
+  assert.equal(c2.meta.complete, false);
+  assert.deepEqual(c2.meta.incomplete, { reason: "limit" });
+  const c10 = await sorted.collect({ maxRows: 10 });
+  assert.equal(c10.numRows, 6);
+  assert.equal(c10.meta.complete, true);
+
+  // Frame that already has .limit(3): head(5) is complete, head(2) is truncated.
+  const lim3 = conn.attach(itemsRef.sortBy("id").limit(3));
+  const l3h5 = await lim3.head(5);
+  assert.equal(l3h5.numRows, 3);
+  assert.equal(l3h5.meta.complete, true);
+  const l3h2 = await lim3.head(2);
+  assert.equal(l3h2.numRows, 2);
+  assert.equal(l3h2.meta.complete, false);
+  assert.deepEqual(l3h2.meta.incomplete, { reason: "limit" });
+
+  // Invalid maxRows / head n rejected with E-TYPE.
+  await assert.rejects(() => sorted.collect({ maxRows: -1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => sorted.head(1.5), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // Unoverridable truncating overflow mode -> meta.complete = "unknown", incomplete = { reason: "overflow", modes }.
+  const ovCaps = defaultCapabilities({
+    codec: "row_binary",
+    overflow: defaultCapabilities().overflow.map((o) =>
+      o.mode === "read" || o.mode === "result"
+        ? Object.freeze({ mode: o.mode, value: "break", limit: "1000", changeable: false, canTruncate: true })
+        : o,
+    ),
+  });
+  const ovConn = buildConnection(emptySnapshot(), ovCaps, transport);
+  const ovSorted = ovConn.attach(itemsRef.sortBy("id"));
+  const ovFull = await ovSorted.collect();
+  assert.equal(ovFull.meta.complete, "unknown");
+  assert.deepEqual(ovFull.meta.incomplete, { reason: "overflow", modes: ["result", "read"] });
+  // When sentinel row ALSO arrived, limit truncation takes precedence (complete: false, §9.5).
+  const ovTrunc = await ovSorted.head(2);
+  assert.equal(ovTrunc.meta.complete, false);
+  assert.deepEqual(ovTrunc.meta.incomplete, { reason: "limit" });
+
+  // show() prints a prominent WARNING banner when complete !== true, and none when complete === true (§9.5).
+  const logged: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => logged.push(args.map(String).join(" "));
+  try {
+    await sorted.show(2);
+    await sorted.show(10);
+    await ovSorted.show(10);
+  } finally {
+    console.log = origLog;
+  }
+  assert.match(logged[0]!, /WARNING: INCOMPLETE RESULT/);
+  assert.ok(!/WARNING:/.test(logged[1]!), `complete show() should not warn: ${logged[1]}`);
+  assert.match(logged[2]!, /WARNING: COMPLETENESS UNKNOWN.*result, read/);
+
+  // Zero-copy slice shares DetachState with source table.
+  const full = await sorted.collect();
+  const prefix = (full as unknown as TableImpl)[SLICE](2);
+  assert.equal(prefix.numRows, 2);
+  prefix.detach();
+  assert.throws(() => full.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+});
+
+// ---- 2. §9.4 Fault-injection HTTP server (rules 1–7) ------------------------
+
+interface FaultPlan {
+  readonly status?: number;
+  readonly headers?: Record<string, string>;
+  readonly chunks: readonly Uint8Array[];
+  readonly kind: "ok" | "fin" | "rst" | "stall" | "fin-in-terminator" | "fin-in-size-line" | "trickle";
+  readonly delayMs?: number;
+}
+
+async function startFaultServer(plans: ReadonlyMap<string, FaultPlan>): Promise<{ readonly url: string; close(): Promise<void> }> {
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    let buf: Buffer = Buffer.alloc(0);
+    let handled = false;
+    socket.on("data", (d) => {
+      if (handled) return;
+      buf = Buffer.concat([buf, Buffer.isBuffer(d) ? d : Buffer.from(d)]);
+      const headEnd = buf.indexOf("\r\n\r\n");
+      if (headEnd < 0) return;
+      const headLines = buf.subarray(0, headEnd).toString("latin1").split("\r\n");
+      const reqLine = headLines[0] ?? "";
+      const headers = Object.fromEntries(
+        headLines.slice(1).map((l) => [l.slice(0, l.indexOf(":")).toLowerCase(), l.slice(l.indexOf(":") + 1).trim()]),
+      );
+      const cl = Number(headers["content-length"] ?? 0);
+      if (buf.length < headEnd + 4 + cl) return;
+      handled = true;
+
+      const path = (reqLine.split(" ")[1] ?? "/").split("?")[0]!;
+      const plan = plans.get(path);
+      if (!plan) {
+        socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      const status = plan.status ?? 200;
+      const extraHdrs = Object.entries(plan.headers ?? {}).map(([k, v]) => `${k}: ${v}\r\n`).join("");
+      socket.write(`HTTP/1.1 ${status} OK\r\nTransfer-Encoding: chunked\r\n${extraHdrs}\r\n`);
+
+      const frame = (c: Uint8Array) => Buffer.concat([Buffer.from(`${c.length.toString(16)}\r\n`), Buffer.from(c), Buffer.from("\r\n")]);
+
+      if (plan.kind === "ok") {
+        for (const c of plan.chunks) if (c.length) socket.write(frame(c));
+        socket.end("0\r\n\r\n");
+      } else if (plan.kind === "fin") {
+        // Send first chunk with a larger declared size, then clean FIN mid-chunk.
+        const first = plan.chunks[0] ?? new Uint8Array([1, 2, 3]);
+        socket.write(Buffer.from(`${(first.length + 100).toString(16)}\r\n`));
+        socket.write(Buffer.from(first));
+        socket.end();
+      } else if (plan.kind === "rst") {
+        const first = plan.chunks[0] ?? new Uint8Array([1, 2, 3]);
+        socket.write(Buffer.from(`${(first.length + 100).toString(16)}\r\n`));
+        socket.write(Buffer.from(first));
+        socket.resetAndDestroy();
+      } else if (plan.kind === "fin-in-terminator") {
+        for (const c of plan.chunks) if (c.length) socket.write(frame(c));
+        socket.end("0\r\n"); // missing final \r\n
+      } else if (plan.kind === "fin-in-size-line") {
+        if (plan.chunks[0]?.length) socket.write(frame(plan.chunks[0]!));
+        socket.end("a"); // truncated hex chunk-size line
+      } else if (plan.kind === "stall") {
+        if (plan.chunks[0]?.length) socket.write(frame(plan.chunks[0]!));
+        // Hold socket open without sending anything else so idleTimeout fires.
+      } else if (plan.kind === "trickle") {
+        const delay = plan.delayMs ?? 30;
+        let idx = 0;
+        const sendNext = () => {
+          if (socket.destroyed) return;
+          if (idx >= plan.chunks.length) {
+            socket.end("0\r\n\r\n");
+            return;
+          }
+          const c = plan.chunks[idx++]!;
+          if (c.length) socket.write(frame(c));
+          setTimeout(sendNext, delay);
+        };
+        sendNext();
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("unexpected server address");
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test("W4 §9.4 failure injection: every injected failure across rules 1–7 is detected over real HTTP", async () => {
+  const rb5 = await chdbBytes("SELECT toUInt32(number) AS id FROM numbers(5)", "RowBinaryWithNamesAndTypes");
+  const rb2 = await chdbBytes("SELECT toUInt32(number) AS id FROM numbers(2)", "RowBinaryWithNamesAndTypes");
+  const arrow5 = await chdbBytes(
+    "SELECT toUInt32(number) AS id FROM numbers(5)",
+    "ArrowStream",
+    {},
+    { output_format_arrow_compression_method: "none" },
+  );
+  assert.equal(checkArrowFraming(arrow5), null);
+  const rb0 = await chdbBytes("SELECT toUInt32(number) AS id FROM numbers(0)", "RowBinaryWithNamesAndTypes");
+
+  const b64_5 = Buffer.from(rb5).toString("base64");
+  const b64_0 = Buffer.from(rb0).toString("base64");
+  const tag = "deadbeefcafebabe";
+  const excText = "Code: 241. DB::Exception: Memory limit exceeded\n";
+  const tagBlock = enc.encode(`\r\n__exception__\r\n${tag}\r\n${excText}${excText.length} ${tag}\r\n__exception__\r\n`);
+
+  const plans = new Map<string, FaultPlan>([
+    // Rule 1: TCP FIN, RST, truncated terminator, truncated size line
+    ["/fin-rb/", { kind: "fin", chunks: [rb5.subarray(0, 12)] }],
+    ["/rst-rb/", { kind: "rst", chunks: [rb5.subarray(0, 12)] }],
+    ["/fin-term/", { kind: "fin-in-terminator", chunks: [rb5] }],
+    ["/fin-size/", { kind: "fin-in-size-line", chunks: [rb5.subarray(0, 12)] }],
+    ["/fin-arrow/", { kind: "fin", chunks: [arrow5.subarray(0, 40)] }],
+    // Rule 1 -> Rule 5: rejected read carrying exception tag block -> E-SERVER!
+    ["/fin-tagged/", { kind: "fin", headers: { "X-ClickHouse-Exception-Tag": tag }, chunks: [Buffer.concat([rb5.subarray(0, 12), tagBlock])] }],
+    // Rule 1 -> Rule 4: rejected read carrying framed exception -> E-SERVER!
+    ["/fin-framed-exc/", { kind: "fin", chunks: [enc.encode(`{"packet":"data","data":"${b64_5}"}\n{"packet":"exception","exception":"Code: 395. DB::Exception: midstream"}\n`)] }],
+    // Rule 2: idle timeout fires on stall; trickle resets timer and succeeds
+    ["/stall-rb/", { kind: "stall", chunks: [rb5.subarray(0, 10)] }],
+    ["/stall-arrow/", { kind: "stall", chunks: [arrow5.subarray(0, 32)] }],
+    ["/trickle-arrow/", { kind: "trickle", delayMs: 35, chunks: [arrow5.subarray(0, 32), arrow5.subarray(32, 80), arrow5.subarray(80, 140), arrow5.subarray(140)] }],
+    // Rule 3: HTTP 500, HTTP 400, HTTP 200 with exception header
+    ["/http500/", { kind: "ok", status: 500, headers: { "X-ClickHouse-Exception-Code": "62" }, chunks: [enc.encode("Code: 62. DB::Exception: Syntax error")] }],
+    ["/http200-exc/", { kind: "ok", status: 200, headers: { "X-ClickHouse-Exception-Code": "241" }, chunks: [enc.encode("Code: 241. DB::Exception: OOM")] }],
+    // Rule 4: framed happy (5 rows + 0 rows), exception, missing terminal progress, wrong result_rows, bad base64, no newline
+    ["/framed-ok/", { kind: "trickle", delayMs: 10, chunks: [
+      enc.encode(`{"packet":"data","data":"${b64_5}"}\n`),
+      enc.encode('{"packet":"progress","progress":{"read_rows":"5","read_bytes":"40","result_rows":"5","elapsed_ns":"2000000"}}\n'),
+    ] }],
+    ["/framed-zero/", { kind: "ok", chunks: [
+      enc.encode(`{"packet":"data","data":"${b64_0}"}\n{"packet":"progress","progress":{"elapsed_ns":"1000000"}}\n`),
+    ] }],
+    ["/framed-exc/", { kind: "ok", chunks: [
+      enc.encode(`{"packet":"data","data":"${b64_5}"}\n{"packet":"exception","exception":"Code: 395. DB::Exception: boom"}\n`),
+    ] }],
+    ["/framed-no-prog/", { kind: "ok", chunks: [enc.encode(`{"packet":"data","data":"${b64_5}"}\n`)] }],
+    ["/framed-bad-count/", { kind: "ok", chunks: [
+      enc.encode(`{"packet":"data","data":"${b64_5}"}\n{"packet":"progress","progress":{"result_rows":"99","elapsed_ns":"1000000"}}\n`),
+    ] }],
+    ["/framed-bad-b64/", { kind: "ok", chunks: [
+      enc.encode('{"packet":"data","data":"not!valid!base64"}\n{"packet":"progress","progress":{"result_rows":"0"}}\n'),
+    ] }],
+    ["/framed-no-nl/", { kind: "ok", chunks: [
+      enc.encode(`{"packet":"data","data":"${b64_5}"}\n{"packet":"progress","progress":{"result_rows":"5"}}`),
+    ] }],
+    // Rule 5: tag block at clean EOF with header tag and without header tag
+    ["/tag-with-hdr/", { kind: "ok", headers: { "X-ClickHouse-Exception-Tag": tag }, chunks: [Buffer.concat([rb5, tagBlock])] }],
+    ["/tag-no-hdr/", { kind: "ok", chunks: [Buffer.concat([rb5, tagBlock])] }],
+    ["/tag-arrow/", { kind: "ok", headers: { "X-ClickHouse-Exception-Tag": tag }, chunks: [arrow5.subarray(0, arrow5.length - 8), tagBlock] }],
+    // Rule 6: Arrow missing EOS (cut at message boundary), Arrow partial message, RowBinary mid-row cut
+    ["/arrow-no-eos/", { kind: "ok", chunks: [arrow5.subarray(0, arrow5.length - 8)] }],
+    ["/arrow-partial/", { kind: "ok", chunks: [arrow5.subarray(0, arrow5.length - 20)] }],
+    ["/rb-mid-row/", { kind: "ok", chunks: [rb5.subarray(0, rb5.length - 2)] }],
+    // Rule 7: RowBinary cleanly cut at row boundary (2 rows vs summary 5)
+    ["/rb-summary-mismatch/", { kind: "ok", headers: { "X-ClickHouse-Summary": '{"result_rows":"5","read_rows":"5","elapsed_ns":"1000000"}' }, chunks: [rb2] }],
+  ]);
+
+  const srv = await startFaultServer(plans);
+  const qRef = tableRef("w4_test", "items", { id: t.UInt32 }).select("id");
+
+  const runAt = async (
+    path: string,
+    codec: Codec,
+    opts?: { framed?: boolean; stream?: boolean; onProgress?: (p: QueryProgress) => void },
+  ) => {
+    const tr = createDirectTransport({ url: `${srv.url}${path}`, idleTimeout: "120ms" });
+    const caps = defaultCapabilities({ codec, framedResponses: opts?.framed === true });
+    const conn = buildConnection(emptySnapshot(), caps, tr);
+    const frame = conn.attach(qRef);
+    if (opts?.stream) {
+      const batches: Table[] = [];
+      for await (const b of frame.stream()) batches.push(b);
+      return batches;
+    }
+    return frame.collect(opts?.onProgress ? { onProgress: opts.onProgress } : undefined);
+  };
+
+  try {
+    // Rule 1
+    for (const p of ["/fin-rb/", "/rst-rb/", "/fin-term/", "/fin-size/"]) {
+      await assert.rejects(() => runAt(p, "row_binary"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", p);
+    }
+    await assert.rejects(() => runAt("/fin-arrow/", "arrow_uncompressed"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/fin-arrow/");
+    await assert.rejects(() => runAt("/fin-tagged/", "row_binary"), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 241, "/fin-tagged/");
+    await assert.rejects(
+      () => runAt("/fin-framed-exc/", "row_binary", { framed: true, onProgress: () => {} }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 395,
+      "/fin-framed-exc/",
+    );
+
+    // Rule 2
+    await assert.rejects(() => runAt("/stall-rb/", "row_binary"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/stall-rb/");
+    await assert.rejects(() => runAt("/stall-arrow/", "arrow_uncompressed"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/stall-arrow/");
+    const trickled = (await runAt("/trickle-arrow/", "arrow_uncompressed")) as Table;
+    assert.equal(trickled.numRows, 5);
+
+    // Rule 3
+    await assert.rejects(() => runAt("/http500/", "row_binary"), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 62);
+    await assert.rejects(() => runAt("/http200-exc/", "row_binary"), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 241);
+
+    // Rule 4
+    const seenProgress: QueryProgress[] = [];
+    const framedOk = (await runAt("/framed-ok/", "row_binary", { framed: true, onProgress: (p) => seenProgress.push(p) })) as Table;
+    assert.equal(framedOk.numRows, 5);
+    assert.equal(seenProgress.length, 1);
+    assert.equal(seenProgress[0]!.source, "server");
+    assert.equal(seenProgress[0]!.rowsReceived, 5);
+
+    const framedZero = (await runAt("/framed-zero/", "row_binary", { framed: true, onProgress: () => {} })) as Table;
+    assert.equal(framedZero.numRows, 0);
+
+    await assert.rejects(
+      () => runAt("/framed-exc/", "row_binary", { framed: true, onProgress: () => {} }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 395,
+    );
+    for (const p of ["/framed-no-prog/", "/framed-bad-count/", "/framed-bad-b64/", "/framed-no-nl/"]) {
+      await assert.rejects(
+        () => runAt(p, "row_binary", { framed: true, onProgress: () => {} }),
+        (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+        p,
+      );
+    }
+
+    // Rule 5
+    for (const [p, codec] of [["/tag-with-hdr/", "row_binary"], ["/tag-no-hdr/", "row_binary"], ["/tag-arrow/", "arrow_uncompressed"]] as const) {
+      await assert.rejects(() => runAt(p, codec), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 241, p);
+    }
+
+    // Rule 6
+    await assert.rejects(() => runAt("/arrow-no-eos/", "arrow_uncompressed"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/arrow-no-eos/ collect");
+    await assert.rejects(() => runAt("/arrow-no-eos/", "arrow_uncompressed", { stream: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/arrow-no-eos/ stream");
+    await assert.rejects(() => runAt("/arrow-partial/", "arrow_uncompressed"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/arrow-partial/");
+    await assert.rejects(() => runAt("/rb-mid-row/", "row_binary"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/rb-mid-row/");
+
+    // Rule 7
+    await assert.rejects(() => runAt("/rb-summary-mismatch/", "row_binary"), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED", "/rb-summary-mismatch/");
+  } finally {
+    await srv.close();
+  }
+});
+
+// ---- 3. Runtime law checks & join validation (§8.3, §8.4, decision 0049) ----
+
+test("W4 §8.3, §8.4: runtime law checks and join({ validate: true }) throw E-LAW on violation and clear pending in meta.ledger on pass", async () => {
+  const { transport, calls } = createChdbTransport("row_binary");
+  const conn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), transport);
+
+  // Passing law.unique({ check: true }) clears pending in meta.ledger across terminals.
+  const uniqOk = conn.attach(itemsRef.expect(law.unique("id"), { check: true }).sortBy("id"));
+  assert.equal(uniqOk.sql().checks.length, 1);
+  assert.equal(uniqOk.ledger().laws[0]!.pending, true);
+  const resOk = await uniqOk.collect();
+  assert.equal(resOk.numRows, 6);
+  assert.deepEqual(resOk.meta.ledger.laws, [{ law: { kind: "unique", keys: ["id"] }, verdict: "checked" }]);
+  assert.equal("pending" in resOk.meta.ledger.laws[0]!, false);
+
+  // Failing law.unique({ check: true }) throws E-LAW on collect, head, scalar, stream, toArrow.
+  const uniqBad = conn.attach(itemsRef.expect(law.unique("grp"), { check: true }).select("grp"));
+  const isELaw = (e: unknown) => e instanceof ChdfError && e.code === "E-LAW" && /unique\("grp"\)/.test(e.message);
+  await assert.rejects(() => uniqBad.collect(), isELaw);
+  await assert.rejects(() => uniqBad.head(2), isELaw);
+  await assert.rejects(() => uniqBad.scalar("grp"), isELaw);
+  await assert.rejects(async () => { for await (const _ of uniqBad.stream()) { /* drain */ } }, isELaw);
+  await assert.rejects(() => uniqBad.toArrow(), isELaw);
+
+  // law.notNull({ check: true }): passes when filtered to non-null, fails when NULL present.
+  const notNullOk = conn.attach(itemsRef.filter((r) => r.note.notNull()).expect(law.notNull("note"), { check: true }).sortBy("id"));
+  const nnTbl = await notNullOk.collect();
+  assert.equal(nnTbl.numRows, 4);
+  assert.deepEqual(nnTbl.meta.ledger.laws, [{ law: { kind: "notNull", columns: ["note"] }, verdict: "checked" }]);
+
+  const notNullBad = conn.attach(itemsRef.expect(law.notNull("note"), { check: true }));
+  await assert.rejects(() => notNullBad.collect(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW" && /notNull\("note"\)/.test(e.message));
+
+  // Already-proved law emits 0 checks -> only 1 transport query.
+  const beforeCalls = calls.length;
+  const proved = conn.attach(itemsRef.expect(law.notNull("id"), { check: true }));
+  assert.equal(proved.sql().checks.length, 0);
+  await proved.collect();
+  assert.equal(calls.length - beforeCalls, 1);
+
+  // join({ validate: true }): right side unique (ignoring NULLs when nullsEqual is false) passes!
+  const left = conn.attach(itemsRef.select((r) => ({ k: r.grp, val: r.val })));
+  const joinOk = left.join(conn.attach(dimUniqueRef), { on: "k", validate: true }).sortBy("val");
+  assert.equal(joinOk.sql().checks.length, 1);
+  const joinOkTbl = await joinOk.collect();
+  assert.equal(joinOkTbl.numRows, 6);
+
+  // join({ validate: true, nullsEqual: true }): duplicate NULL keys on dim_unique MUST fail with E-LAW!
+  const joinNullDup = left.join(conn.attach(dimUniqueRef), { on: "k", validate: true, nullsEqual: true });
+  await assert.rejects(() => joinNullDup.collect(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW" && /unique\("k"\)/.test(e.message));
+
+  // join({ validate: true }): duplicate non-NULL key on dim_dup throws E-LAW!
+  const joinBad = left.join(conn.attach(dimDupRef), { on: "k", validate: true });
+  await assert.rejects(() => joinBad.collect(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW" && /unique\("k"\)/.test(e.message));
+
+  // Checked subplan with bound parameters + extra outer parameter + omitted optional parameter compiles & runs cleanly.
+  const parameterized = conn.attach(
+    itemsRef
+      .filter((r) => r.id.gt(param("minId")).and(r.grp.eq(param.optional("onlyGrp"))))
+      .expect(law.unique("id"), { check: true })
+      .filter((r) => r.val.lt(param("maxVal")))
+      .bind({ minId: 1, maxVal: 50 }),
+  );
+  const paramTbl = await parameterized.collect();
+  assert.equal(paramTbl.numRows, 3);
+  assert.deepEqual(paramTbl.meta.ledger.laws, [{ law: { kind: "unique", keys: ["id"] }, verdict: "checked" }]);
+});
+
+// ---- 4. Every computable fixture through chdf's own transport ---------------
+
+test("W4: every computable fixture runs through chdf's own transport (RowBinary and ArrowStream) and matches pinned rows", async () => {
+  // Load all fixtures into the embedded chdb session.
+  for (const fixture of fixtures) {
+    session.query(`CREATE DATABASE IF NOT EXISTS ${tick(fixture.inputs.database)}`, "Null");
+    for (const stmt of ddl(fixture.inputs)) {
+      const m = /^CREATE (TABLE|DICTIONARY) ([^ (]+)/.exec(stmt);
+      if (m) session.query(`DROP ${m[1]} IF EXISTS ${m[2]}`, "Null");
+      session.query(stmt, "Null");
+    }
+    for (const [tableName, decl] of Object.entries(fixture.inputs.tables)) {
+      if (!decl.rows.length) continue;
+      const lines = decl.rows.map((row) =>
+        JSON.stringify(Object.fromEntries(Object.entries(decl.columns).map(([col, ty]) => [col, toEngine(row[col] ?? null, ty.text)]))),
+      );
+      session.query(`INSERT INTO ${tick(fixture.inputs.database)}.${tick(tableName)} FORMAT JSONEachRow\n${lines.join("\n")}`, "Null");
+    }
+  }
+
+  for (const codec of ["row_binary", "arrow_uncompressed"] as const) {
+    const { transport } = createChdbTransport(codec);
+    const conn = buildConnection(emptySnapshot(), defaultCapabilities({ codec }), transport);
+    let checked = 0;
+
+    for (const fixture of fixtures) {
+      for (const one of fixture.cases) {
+        if (!asked(one) || one.params.as !== undefined) continue;
+        const made = built(one.params);
+        assert.ok("frame" in made, `${fixture.name} / ${one.name} did not build`);
+        const attached = conn.attach(made.frame as never);
+        const table = await attached.collect();
+        const actual = tableToFixtureRows(table);
+        assert.deepEqual(actual, one.expected, `[${codec}] ${fixture.name} / ${one.name}`);
+        checked++;
+      }
+    }
+    assert.ok(checked >= 25, `${codec}: expected at least 25 computable fixtures, ran ${checked}`);
+  }
+});
+
+// ---- 5. All terminals: scalar, stream, schema, estimate, explain, order, verify ----
+
+test("W4: scalar(), stream(), schema() cache, estimate(), explain({ indexes }), meta.order, and verify: 'differential'", async () => {
+  const { transport: rbTr, calls: rbCalls } = createChdbTransport("row_binary");
+  const rbConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), rbTr);
+
+  // scalar(): implicit 1-col, explicit col, empty -> null, NULL cell -> null, errors.
+  const oneCol = rbConn.attach(itemsRef.sortBy("id").select("val"));
+  assert.equal(await oneCol.scalar(), 10n);
+  assert.equal(await rbConn.attach(itemsRef.sortBy("id")).scalar("grp"), "a");
+  assert.equal(await rbConn.attach(itemsRef.filter((r) => r.id.eq(2))).scalar("note"), null);
+  assert.equal(await rbConn.attach(itemsRef.filter((r) => r.id.gt(999))).scalar("val"), null);
+  await assert.rejects(() => rbConn.attach(itemsRef).scalar(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => rbConn.attach(itemsRef).scalar("missing" as never), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+  // schema(): DESCRIBE + planHash cache hit (0 extra requests on second call).
+  const target = rbConn.attach(itemsRef.select("id", "note"));
+  const beforeSchema = rbCalls.length;
+  const cols1 = await target.schema();
+  const cols2 = await target.schema();
+  assert.equal(rbCalls.length - beforeSchema, 1, "second schema() call must hit planHash cache");
+  assert.equal(cols2, cols1);
+  assert.deepEqual(cols1.map((c) => [c.name, c.typeText]), [["id", "UInt32"], ["note", "Nullable(String)"]]);
+
+  // estimate(): MergeTree table gives real rows/marks/parts; Memory table appears in unknown.
+  const estMt = await rbConn.attach(itemsRef).estimate();
+  assert.equal(estMt.rows, 6n);
+  assert.ok(estMt.marks >= 1n);
+  assert.ok(estMt.parts >= 1);
+  assert.deepEqual(estMt.unknown, []);
+
+  const estMem = await rbConn.attach(dimUniqueRef).estimate();
+  assert.equal(estMem.rows, 0n);
+  assert.deepEqual(estMem.unknown, ["w4_test.dim_unique"]);
+
+  // explain() and explain({ indexes: true }) with locked setting note (§11.1).
+  const planText = await rbConn.attach(itemsRef.filter((r) => r.id.gt(2))).explain();
+  assert.match(planText, /ReadFromMergeTree/);
+  const lockedCaps = defaultCapabilities({
+    codec: "row_binary",
+    settings: [
+      { name: "use_query_condition_cache", value: "1", changeable: false },
+      { name: "use_skip_indexes_on_data_read", value: "1", changeable: true },
+    ],
+  });
+  const lockedConn = buildConnection(emptySnapshot(), lockedCaps, rbTr);
+  const idxText = await lockedConn.attach(itemsRef.filter((r) => r.id.gt(2))).explain({ indexes: true });
+  assert.match(idxText, /Note: could not disable use_query_condition_cache/);
+  assert.match(idxText, /Indexes:/);
+
+  // meta.order (S2): total iff sort keys cover a unique key set; arbitrary otherwise.
+  const totalSorted = rbConn.attach(itemsRef.groupBy("grp").agg((r) => ({ n: count(), s: r.val.sum() })).sortBy("grp"));
+  assert.equal((await totalSorted.collect()).meta.order, "total");
+  const partialSorted = rbConn.attach(itemsRef.sortBy("grp"));
+  assert.equal((await partialSorted.collect()).meta.order, "arbitrary");
+  const checkedTotal = rbConn.attach(itemsRef.expect(law.unique("id"), { check: true }).sortBy("id").limit(3));
+  assert.equal((await checkedTotal.collect()).meta.order, "total");
+
+  // stream() on ArrowStream yields multiple batches incrementally!
+  const { transport: arrowTr } = createChdbTransport("arrow_uncompressed");
+  const arrowConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "arrow_uncompressed" }), arrowTr);
+  const bigArrow = await chdbBytes(
+    "SELECT toUInt32(number) AS id FROM numbers(100)",
+    "ArrowStream",
+    {},
+    { output_format_arrow_compression_method: "none", max_block_size: "25" },
+  );
+  // Split ArrowStream into tiny 37-byte chunks to prove createBatchDecoder handles arbitrary chunk boundaries.
+  const chunkedTr = createMockTransport({
+    capabilities: { codec: "arrow_uncompressed" },
+    execute: () => {
+      async function* tinyChunks() {
+        for (let off = 0; off < bigArrow.length; off += 37) {
+          yield bigArrow.subarray(off, Math.min(off + 37, bigArrow.length));
+        }
+      }
+      return Object.freeze({ codec: "arrow_uncompressed" as const, batches: tinyChunks() });
+    },
+  });
+  const streamConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "arrow_uncompressed" }), chunkedTr);
+  const streamProg: QueryProgress[] = [];
+  const batches: Table[] = [];
+  for await (const b of streamConn.attach(itemsRef.select("id")).stream({ onProgress: (p) => streamProg.push(p) })) {
+    batches.push(b);
+  }
+  assert.ok(batches.length >= 2, `expected multiple streamed Arrow batches, got ${batches.length}`);
+  assert.equal(batches.reduce((acc, b) => acc + b.numRows, 0), 100);
+  assert.ok(streamProg.length >= 2 && streamProg.at(-1)!.rowsReceived === 100);
+  assert.equal((await arrowConn.attach(itemsRef.sortBy("id")).head(4)).numRows, 4);
+
+  // collect({ verify: "differential" }): passes when rewritten == unrewritten, throws E-INTERNAL when divergent.
+  const pushed = rbConn.attach(
+    itemsRef.select((r) => ({ k: r.grp, v: r.val })).join(rbConn.attach(dimUniqueRef), { on: "k" }).filter((r) => r.v.gt(20)),
+  );
+  const diffTbl = await pushed.collect({ verify: "differential" });
+  assert.equal(diffTbl.numRows, 4);
+
+  let diffCall = 0;
+  const rbA = await chdbBytes("SELECT toUInt32(1) AS id", "RowBinaryWithNamesAndTypes");
+  const rbB = await chdbBytes("SELECT toUInt32(2) AS id", "RowBinaryWithNamesAndTypes");
+  const badDiffTr = createMockTransport({
+    capabilities: { codec: "row_binary" },
+    execute: () => (diffCall++ === 0 ? rbA : rbB),
+  });
+  const badDiffConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), badDiffTr);
+  await assert.rejects(
+    () => badDiffConn.attach(itemsRef.select("id")).collect({ verify: "differential" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-INTERNAL",
+  );
+});
+
+// ---- 6. Live ClickHouse HTTP server end-to-end test (26.8 & 26.11) ----------
+
+async function resolveLiveUrl(): Promise<string | null> {
+  const candidates = LIVE_URL ? [LIVE_URL] : ["http://127.0.0.1:28123", "http://127.0.0.1:28141"];
+  for (const url of candidates) {
+    try {
+      const res = await fetch(`${url}/ping`, { signal: AbortSignal.timeout(500) });
+      if (res.ok) return url;
+    } catch { /* unreachable */ }
+  }
+  return null;
+}
+
+test("W4 live HTTP: framed progress, Arrow stream(), head(), scalar(), schema(), estimate(), explain(), runtime checks, and fixtures on ClickHouse server", async (tCtx) => {
+  const url = await resolveLiveUrl();
+  if (!url) {
+    tCtx.skip("no live ClickHouse HTTP server reachable");
+    return;
+  }
+
+  const execHttp = async (sql: string) => {
+    const res = await fetch(url, { method: "POST", body: sql });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  };
+
+  await execHttp("DROP DATABASE IF EXISTS w4_live SYNC");
+  await execHttp("CREATE DATABASE w4_live");
+  await execHttp("CREATE TABLE w4_live.orders (id UInt32, sym String, qty Int64, note Nullable(String)) ENGINE = MergeTree ORDER BY id");
+  await execHttp(
+    "INSERT INTO w4_live.orders VALUES " +
+      "(1, 'AAPL', 10, 'ok'), (2, 'AAPL', 20, NULL), (3, 'MSFT', 30, 'ok'), (4, 'GOOG', 40, 'ok'), (5, 'GOOG', 50, 'ok')",
+  );
+
+  const conn = await connect({ url, databases: ["w4_live"] });
+  try {
+    const orders = conn.attach(
+      tableRef("w4_live", "orders", { id: t.UInt32, sym: t.String, qty: t.Int64, note: t.Nullable(t.String) }),
+    );
+    // Also verify conn.table() opens eager table handle cleanly.
+    assert.equal(conn.table("w4_live", "orders").opened, true);
+
+    // Framed progress on non-empty AND 0-row queries.
+    const progNonEmpty: QueryProgress[] = [];
+    const tAll = await orders.sortBy("id").collect({ onProgress: (p) => progNonEmpty.push(p) });
+    assert.equal(tAll.numRows, 5);
+    assert.equal(tAll.meta.complete, true);
+    assert.ok(progNonEmpty.some((p) => p.source === "server" && p.rowsReceived === 5), "expected live server progress");
+
+    const progEmpty: QueryProgress[] = [];
+    const tZero = await orders.filter((r) => r.id.gt(999)).collect({ onProgress: (p) => progEmpty.push(p) });
+    assert.equal(tZero.numRows, 0);
+    assert.ok(progEmpty.some((p) => p.source === "server" && p.rowsReceived === 0));
+
+    // Truncation probe over live HTTP (ArrowStream).
+    const h2 = await orders.sortBy("id").head(2);
+    assert.equal(h2.numRows, 2);
+    assert.equal(h2.meta.complete, false);
+    assert.deepEqual(h2.meta.incomplete, { reason: "limit" });
+
+    // scalar(), schema() (cached), estimate(), explain({ indexes: true }).
+    assert.equal(await orders.sortBy("id").scalar("sym"), "AAPL");
+    const sc = await orders.select("id", "sym").schema();
+    assert.deepEqual(sc.map((c) => [c.name, c.typeText]), [["id", "UInt32"], ["sym", "String"]]);
+    const est = await orders.estimate();
+    assert.equal(est.rows, 5n);
+    assert.ok(est.parts >= 1);
+    assert.deepEqual(est.unknown, []);
+    const exp = await orders.filter((r) => r.id.gt(2)).explain({ indexes: true });
+    assert.match(exp, /Indexes:/);
+
+    // Multi-batch streaming ArrowStream over live HTTP (200k rows -> multiple Arrow RecordBatches).
+    let streamedRows = 0;
+    let batchCount = 0;
+    for await (const b of conn.query(sql`SELECT number AS n FROM numbers(200000)`).stream()) {
+      batchCount++;
+      streamedRows += b.numRows;
+    }
+    assert.ok(batchCount >= 2, `expected >= 2 live Arrow batches for 200k rows, got ${batchCount}`);
+    assert.equal(streamedRows, 200_000);
+
+    // Runtime law checks over live HTTP.
+    const okLaw = await orders.expect(law.unique("id"), { check: true }).collect();
+    assert.deepEqual(okLaw.meta.ledger.laws, [{ law: { kind: "unique", keys: ["id"] }, verdict: "checked" }]);
+    await assert.rejects(
+      () => orders.expect(law.unique("sym"), { check: true }).collect(),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+    );
+    await assert.rejects(
+      () => orders.expect(law.notNull("note"), { check: true }).collect(),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+    );
+
+    // Probe capabilities include the two new §11.1 explain settings.
+    const probedRes = await fetch(url, { method: "POST", body: PROBE_SQL });
+    const caps = buildCapabilities(new Uint8Array(await probedRes.arrayBuffer()), {
+      headersReadable: true,
+      exceptionTag: true,
+      summaryReadable: true,
+    });
+    assert.ok(caps.settings.some((s) => s.name === "use_query_condition_cache"));
+    assert.ok(caps.settings.some((s) => s.name === "use_skip_indexes_on_data_read"));
+  } finally {
+    await conn.disconnect();
+    await execHttp("DROP DATABASE IF EXISTS w4_live SYNC");
+  }
+});

@@ -4,11 +4,17 @@
 
 import type { ResultColumn, ResultMeta, Table } from "../spec/contracts.ts";
 
+export interface ArrowBatchDecoder {
+  push(chunk: Uint8Array): readonly Table[];
+  finish(): void;
+}
+
 export interface ArrowCodec {
   readonly decode: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
   readonly encode: (table: Table) => Uint8Array;
   readonly checkFraming: (bytes: Uint8Array) => string | null;
   readonly supportsCompression?: (kind: "lz4" | "zstd") => boolean;
+  readonly createBatchDecoder?: (meta: ResultMeta, expected?: readonly ResultColumn[]) => ArrowBatchDecoder;
 }
 
 let arrowCodec: ArrowCodec | undefined;

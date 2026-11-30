@@ -37,6 +37,8 @@ const FEATURE_SETTINGS: readonly string[] = [
   "log_comment",
   "wait_end_of_query",
   "join_use_nulls",
+  "use_query_condition_cache",
+  "use_skip_indexes_on_data_read",
 ];
 
 export const PROBED_SETTINGS: readonly string[] = [

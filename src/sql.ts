@@ -16,7 +16,7 @@
 // A chain is printed in the fewest stages these allow (pass 4), and every piece of
 // the text knows the plan node that asked for it, which is the source map.
 
-import type { Codec, FixedDuration, Ledger, SourceMapEntry } from "../spec/contracts.ts";
+import type { Codec, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
@@ -38,6 +38,20 @@ export interface ParamInfo { readonly name: string; readonly type: string; reado
 /** A parameter a user named: the type it takes, from its own text or from the column beside it (S25). */
 export interface UserParam { readonly type: string; readonly rt: RType; readonly many: boolean; readonly optional: boolean }
 
+/** Pending runtime law or join validation check collected during pass 1 (§8.3, §8.4, decision 0049). */
+export interface PendingCheckSpec {
+  readonly source: PlanNode;
+  readonly laws: readonly Law[];
+  readonly ignoreNullKeys?: boolean;
+}
+
+/** One compiled runtime check query (`sql().checks`). */
+export interface CompiledCheck {
+  readonly law: Law;
+  readonly sql: string;
+  readonly params: readonly BoundParam[];
+}
+
 /** What pass 1 makes of a plan, its tables and its bindings (spec §10): everything the passes after it need, and no SQL. */
 export interface Bound {
   readonly root: PlanNode;
@@ -58,6 +72,8 @@ export interface Bound {
   readonly proof: Proof;
   /** What pass 2 asks of the plan as pass 1 bound it. */
   readonly seen: Seen;
+  /** Pending runtime law and join validation checks to compile into `sql().checks`. */
+  readonly pendingChecks: readonly PendingCheckSpec[];
 }
 
 /**
@@ -85,7 +101,7 @@ export interface Compiled {
   readonly asOf?: string;
   /** The relative times left for whoever runs the query to bind, where no now was given: each is now minus `back` (§11.3). */
   readonly relative: readonly RelativeParam[];
-  readonly checks: readonly never[];
+  readonly checks: readonly CompiledCheck[];
   readonly ledger: Ledger;
 }
 
@@ -1922,7 +1938,14 @@ const defect = (what: string): never => fail("E-INTERNAL", `Pass 1 let ${what} t
  * Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. Where pass 2 rewrote
  * it, `written` is the plan as written, as pass 1 bound it: its hash and its ledger are the query's, and the source map speaks of it.
  */
-export function print(bound: Bound, quantize?: FixedDuration, written?: { readonly bound: Bound; readonly origin: ReadonlyMap<object, Origin> }, now?: bigint, codec: Codec = "row_binary"): Compiled {
+export function print(
+  bound: Bound,
+  quantize?: FixedDuration,
+  written?: { readonly bound: Bound; readonly origin: ReadonlyMap<object, Origin> },
+  now?: bigint,
+  codec: Codec = "row_binary",
+  checks: readonly CompiledCheck[] = [],
+): Compiled {
   const printer = new Printer(bound, written?.bound.root, written?.origin);
   const { sql, spans } = render(printer.build(bound.root));
   const root = written?.bound.root ?? bound.root;
@@ -1957,7 +1980,7 @@ export function print(bound: Bound, quantize?: FixedDuration, written?: { readon
     },
     ...(asOf === undefined ? {} : { asOf: instantText(asOf) }),
     relative: Object.freeze(asOf === undefined ? relative : []),
-    checks: Object.freeze([]),
+    checks: Object.freeze(checks),
     ledger: ledgerOf((written?.bound ?? bound).proof),
   });
 }
