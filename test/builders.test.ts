@@ -461,6 +461,15 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Frame.roles": [() => probe],
     "Frame.ledger": [() => probe],
     "Frame.info": [() => probe],
+    "Frame.schema": [() => syncMockConnection(snapshot).attach(probe)],
+    "Frame.estimate": [() => syncMockConnection(snapshot).attach(probe)],
+    "Frame.explain": [() => syncMockConnection(snapshot).attach(probe)],
+    "Frame.collect": [() => syncMockConnection(snapshot).attach(probe)],
+    "Frame.head": [() => syncMockConnection(snapshot).attach(probe), 5],
+    "Frame.show": [() => syncMockConnection(snapshot).attach(probe), 5],
+    "Frame.scalar": [() => syncMockConnection(snapshot).attach(probe), "n"],
+    "Frame.stream": [() => syncMockConnection(snapshot).attach(probe)],
+    "Frame.toArrow": [() => syncMockConnection(snapshot).attach(probe)],
     "TableHandle.open": [() => model.table("probe", "listed")],
     "Catalog.table": [() => model, "probe", "listed"],
     "Catalog.frame": [() => model, model.db.probe.listed.limit(1).toIR()],
@@ -502,7 +511,9 @@ test("issue #154: every member that is built refuses one argument more than its 
     const path = name.includes(".") ? name.split(".").slice(1) : [name];
     let at = receiver() as Record<string, unknown>;
     for (const key of path.slice(0, -1)) at = at[key] as Record<string, unknown>;
-    return (at[path[path.length - 1]!] as (...args: unknown[]) => unknown).apply(at, [...args]);
+    const ret = (at[path[path.length - 1]!] as (...args: unknown[]) => unknown).apply(at, [...args]);
+    if (ret instanceof Promise) ret.catch(() => {});
+    return ret;
   };
   const message = (attempt: () => unknown): string => {
     try {

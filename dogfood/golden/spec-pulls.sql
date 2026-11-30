@@ -1,5 +1,5 @@
 -- spec-pulls: How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?
--- rung 3, answers
+-- rung 4, native
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, pulls)

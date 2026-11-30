@@ -195,17 +195,17 @@ specified Frame.checkCausal            R2 #236
 built     Frame.roles
 built     Frame.ledger
 built     Frame.info
-specified Frame.schema                 W4 #44
-specified Frame.estimate               W4 #44
-specified Frame.explain                W4 #44
+built     Frame.schema
+built     Frame.estimate
+built     Frame.explain
 specified Frame.values                 M3 #47
 specified Frame.describe               M3 #47
-specified Frame.collect                W4 #44
-specified Frame.head                   W4 #44
-specified Frame.show                   W4 #44
-specified Frame.scalar                 W4 #44
-specified Frame.stream                 W4 #44
-specified Frame.toArrow                D1 #45
+built     Frame.collect
+built     Frame.head
+built     Frame.show
+built     Frame.scalar
+built     Frame.stream
+built     Frame.toArrow
 built     Column.info
 built     Column.length
 built     Column.nullCount

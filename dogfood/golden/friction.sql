@@ -1,5 +1,5 @@
 -- friction: How much friction has dogfooding found, and how much is fixed?
--- rung 3, answers
+-- rung 4, native
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)

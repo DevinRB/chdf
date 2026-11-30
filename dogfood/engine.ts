@@ -19,7 +19,11 @@
 
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import { Session } from "chdb";
-import { wireParams } from "../src/index.ts";
+import type { Codec, Transport, TransportRequest, TransportResponse } from "../spec/contracts.ts";
+import { ChdfError, wireParams } from "../src/index.ts";
+import { PROBE_SQL, buildCapabilities } from "../src/probe.ts";
+import { createDirectTransport, parseServerException, responseMeta } from "../src/transport.ts";
+import { paramText as wireParamText } from "../src/wire.ts";
 
 /** One result row: canonical text per column, NULL as null. No float stands between the engine and a check. */
 export type Row = Record<string, string | null>;
@@ -140,6 +144,13 @@ function sessionOf(settings: Profile): Profile {
 
 // ---- the two engines ---------------------------------------------------------
 
+interface BytesReply {
+  readonly bytes: Uint8Array;
+  readonly elapsed: number;
+  readonly rowsRead: number;
+  readonly bytesRead: number;
+}
+
 interface Backend {
   /** A statement with no result. */
   command(statement: string): void;
@@ -149,12 +160,25 @@ interface Backend {
    * parameter is read before the clause applies).
    */
   select(sql: string, params: Record<string, unknown>, session: Profile): string;
+  /** A query answered as raw binary format bytes (`RowBinaryWithNamesAndTypes` or `ArrowStream`) for chdf's Transport. */
+  selectBytes(sql: string, params: Record<string, unknown>, format: "RowBinaryWithNamesAndTypes" | "ArrowStream", session: Profile, signal?: AbortSignal): Promise<BytesReply>;
 }
+
+/** HTTP-only settings that do not apply to the embedded chdb session. */
+const HTTP_ONLY_SETTINGS = new Set([
+  "wait_end_of_query",
+  "enable_http_compression",
+  "framing_output_format",
+  "cancel_http_readonly_queries_on_client_close",
+  "log_comment",
+]);
 
 function embedded(profile: Profile): Backend {
   const session = new Session();
   const set = (name: string, value: string | undefined): void => void session.query(`SET ${name} = ${value === undefined ? "DEFAULT" : settingValue(value)}`, "Null");
   for (const [name, value] of Object.entries(profile)) set(name, value);
+  // Serialize async session calls so concurrent queries (e.g., runtime checks) never interleave SET/restore.
+  let chain: Promise<unknown> = Promise.resolve();
   return {
     command: (statement) => void session.query(statement, "Null"),
     select: (sql, params, asked) => {
@@ -166,6 +190,25 @@ function embedded(profile: Profile): Backend {
         // Back to what the run holds: the profile's value, or the server's own.
         for (const name of names) set(name, profile[name]);
       }
+    },
+    selectBytes: (sql, params, format, asked, signal) => {
+      const run = async (): Promise<BytesReply> => {
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+        const names = Object.keys(asked);
+        for (const name of names) set(name, asked[name]);
+        try {
+          const opts = signal ? { format, signal } : { format };
+          const res = Object.keys(params).length
+            ? await session.queryBindAsync(sql, params, opts)
+            : await session.queryAsync(sql, opts);
+          return { bytes: res.bytes(), elapsed: res.elapsed, rowsRead: res.rowsRead, bytesRead: res.bytesRead };
+        } finally {
+          for (const name of names) set(name, profile[name]);
+        }
+      };
+      const next = chain.then(run, run);
+      chain = next.catch(() => {});
+      return next;
     },
   };
 }
@@ -212,7 +255,13 @@ function http(url: string, profile: Profile): Backend {
     if (reply.status !== 200 || reply.code) throw new Error(`ClickHouse at ${where} [${profileName(profile)}]: ${reply.status ? `HTTP ${reply.status}: ` : ""}${reply.text.trim()}`);
     return reply.text;
   };
-  return { command: (statement) => void post(statement, {}), select: post };
+  const selectBytes = async (sql: string, params: Record<string, unknown>, format: "RowBinaryWithNamesAndTypes" | "ArrowStream", session: Profile = {}, signal?: AbortSignal): Promise<BytesReply> => {
+    const req = httpRequest(url, `${sql} FORMAT ${format}`, params, { ...profile, ...session });
+    const res = await fetch(req.url, { method: "POST", headers: req.headers, body: req.body, ...(signal ? { signal } : {}) });
+    if (!res.ok) throw new Error(`ClickHouse at ${where}: HTTP ${res.status}: ${(await res.text()).trim()}`);
+    return { bytes: new Uint8Array(await res.arrayBuffer()), elapsed: 0, rowsRead: 0, bytesRead: 0 };
+  };
+  return { command: (statement) => void post(statement, {}), select: post, selectBytes };
 }
 
 export class Engine {
@@ -298,6 +347,96 @@ export class Engine {
     const pins = sessionOf(Object.fromEntries(Object.entries(this.existing(settings)).map(([name, value]) => [name, String(value)])));
     const tail = Object.entries(pins).map(([name, value]) => `${name} = ${settingValue(value)}`).join(", ");
     return this.query(tail ? `${compiled.sql} SETTINGS ${tail}` : compiled.sql, { ...wireParams(compiled as never), ...sent }, session);
+  }
+
+  /**
+   * Expose this engine as a chdf `Transport` (D1): over HTTP it delegates to chdf's direct HTTP transport
+   * (applying any profile settings), and on the embedded engine it runs `PROBE_SQL` and compiled queries
+   * natively in `RowBinaryWithNamesAndTypes` or `ArrowStream` bytes.
+   */
+  transport(): Transport {
+    if (this.target.url) {
+      const parsed = new URL(this.target.url);
+      const auth = parsed.username || parsed.password
+        ? { basic: { user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password) } }
+        : undefined;
+      parsed.username = "";
+      parsed.password = "";
+      const direct = createDirectTransport({ url: parsed.toString(), ...(auth ? { auth } : {}) });
+      const profileEntries = Object.entries(this.target.profile);
+      if (profileEntries.length === 0) return direct;
+      return Object.freeze({
+        kind: direct.kind,
+        probe: (signal?: AbortSignal) => direct.probe(signal),
+        execute: (request: TransportRequest) => {
+          if (!("sql" in request.query)) return direct.execute(request);
+          const own = new Set(request.query.settings.map(([k]) => k));
+          const merged = [
+            ...profileEntries.filter(([k]) => !own.has(k)).map(([k, v]) => [k, v] as const),
+            ...request.query.settings,
+          ];
+          return direct.execute({ ...request, query: { ...request.query, settings: merged } });
+        },
+      });
+    }
+
+    const probeSql = PROBE_SQL.replace(/\s+FORMAT\s+\S+\s*$/i, "");
+    const backend = this.#backend;
+    return Object.freeze({
+      kind: "direct" as const,
+      probe: async (signal?: AbortSignal) => {
+        const reply = await backend.selectBytes(probeSql, {}, "RowBinaryWithNamesAndTypes", {}, signal);
+        return {
+          capabilities: buildCapabilities(reply.bytes, {
+            headersReadable: true,
+            exceptionTag: true,
+            summaryReadable: true,
+          }),
+        };
+      },
+      execute: async (request: TransportRequest): Promise<TransportResponse> => {
+        if (!("sql" in request.query)) {
+          throw new ChdfError("E-CAPABILITY", "Sealed queries require an endpoint transport.");
+        }
+        const query = request.query;
+        const codec: Codec = query.codec;
+        const format: "RowBinaryWithNamesAndTypes" | "ArrowStream" = codec === "row_binary" ? "RowBinaryWithNamesAndTypes" : "ArrowStream";
+        const sessionSettings: Record<string, string> = {};
+        if (format === "ArrowStream") sessionSettings["output_format_arrow_compression_method"] = "none";
+        for (const [k, v] of query.settings) {
+          if (!HTTP_ONLY_SETTINGS.has(k)) sessionSettings[k] = v;
+        }
+        const rawParams = wireParams(query as never);
+        const params: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(rawParams)) {
+          params[k] = typeof v === "object" && v !== null && !Array.isArray(v) ? wireParamText(v) : v;
+        }
+        let reply: BytesReply;
+        try {
+          reply = await backend.selectBytes(query.sql, params, format, sessionOf(sessionSettings), request.signal);
+        } catch (error) {
+          if (error instanceof ChdfError) throw error;
+          if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+          const exc = parseServerException(error instanceof Error ? error.message : String(error));
+          throw new ChdfError("E-SERVER", exc.message, {
+            server: { code: exc.code, message: exc.message, queryId: request.queryId },
+          });
+        }
+        async function* oneBatch(): AsyncIterable<Uint8Array> {
+          yield reply.bytes;
+        }
+        const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
+        responseMeta.set(out, {
+          expectedRows: null,
+          summary: Object.freeze({
+            elapsedMs: reply.elapsed * 1000,
+            rowsRead: BigInt(reply.rowsRead),
+            bytesRead: BigInt(reply.bytesRead),
+          }),
+        });
+        return out;
+      },
+    });
   }
 
   version(): string {
