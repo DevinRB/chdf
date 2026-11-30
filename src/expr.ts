@@ -1147,7 +1147,35 @@ export class Ex {
     }
     return this.#builtin(name, "time", "a date or a time", rt, [], { length: by });
   }
+
+  /** Ascending sort key for `sortBy` and `orderBy` (§5.2, decision 0080). */
+  asc(options?: unknown) {
+    return makeSortSpec(this, "asc", options);
+  }
+
+  /** Descending sort key for `sortBy` and `orderBy` (§5.2, decision 0080). */
+  desc(options?: unknown) {
+    return makeSortSpec(this, "desc", options);
+  }
 }
+
+/** True only for genuine `Ex` / `Raw` instances, never `{ __proto__: ex }` plain objects (#51). */
+export function isEx(value: unknown): value is Ex {
+  if (value === null || typeof value !== "object") return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Ex.prototype || proto === Raw.prototype;
+}
+
+function makeSortSpec(by: unknown, dir: "asc" | "desc", options?: unknown) {
+  const target = typeof by === "string" ? ident(by) : row(by, "A sort key");
+  const opt = (options === undefined ? {} : given(options, dir, "nulls", "collate")) as { nulls?: unknown; collate?: unknown };
+  const nulls = opt.nulls === undefined ? undefined : choice(opt.nulls, "NULL placement", ...NULLS);
+  if (opt.collate !== undefined) notYet("A sort key with collate");
+  return freeze({ by: target, dir, ...(nulls === undefined ? {} : { nulls }) });
+}
+
+export const ascSpec = (by: unknown, options?: unknown) => makeSortSpec(by, "asc", options);
+export const descSpec = (by: unknown, options?: unknown) => makeSortSpec(by, "desc", options);
 
 const isBool = (rt: RType): boolean => rt.kind === "bool" || rt.kind === "any";
 
@@ -1372,6 +1400,7 @@ export const param = Object.assign(takes("param", 2, makeParam(true)), { optiona
 // theirs where they are made (`str`, `bytes`, `dt`, `arr`).
 strict(Ex.prototype, {
   eq: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, between: 2, inRange: 2, isIn: 1, isNull: 0, notNull: 0, fillNull: 1, cast: 1, as: 1,
+  asc: "1 nulls collate", desc: "1 nulls collate",
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, isNaN: 0, nanToNull: 0,
   at: 1, keys: 0, plus: 1, minus: 1,
   count: 0, nunique: "1 approx", sum: "1 minCount", sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",

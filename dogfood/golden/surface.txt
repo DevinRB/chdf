@@ -6,6 +6,8 @@ built     count
 built     rowNumber
 built     rank
 built     denseRank
+built     asc
+built     desc
 built     lit
 built     param
 built     ago
@@ -154,6 +156,8 @@ built     DynamicAccessors.is
 built     DynamicAccessors.inRange
 built     DynamicAccessors.at
 built     DynamicAccessors.dt
+built     SortOps.asc
+built     SortOps.desc
 built     law.unique
 built     law.notNull
 built     law.causal
@@ -178,6 +182,9 @@ built     Frame.groupBy
 built     Frame.agg
 built     Frame.resample
 built     Frame.join
+built     Frame.leftJoin
+built     Frame.semiJoin
+built     Frame.antiJoin
 built     Frame.asofJoin
 built     Frame.union
 built     Frame.latestBy

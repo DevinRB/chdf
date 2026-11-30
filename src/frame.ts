@@ -16,7 +16,7 @@ import type { Advisory, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, relativeDate, closed, count, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
 import { within } from "./formula.ts";
 import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
@@ -238,7 +238,9 @@ export class Fr {
   }
 
   #record(build: unknown, what: string): [string, Ex][] {
-    return entries(call(build, what, this.c), what).map(([name, value]) => [userName(name, what), value as Ex]);
+    const raw = typeof build === "function" ? call(build, what, this.c) : build;
+    if (isEx(raw) || (Array.isArray(raw) && !LISTED.has(raw))) fail("E-TYPE", `${what} takes a function of the row or a record.`);
+    return entries(raw, what).map(([name, value]) => [userName(name, what), value as Ex]);
   }
 
   /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
@@ -255,7 +257,20 @@ export class Fr {
   // ---- verbs -----------------------------------------------------------------
   filter(...predicates: unknown[]): Fr {
     const nodes: Node[] = [];
-    for (const predicate of predicates) criteria(typeof predicate === "function" ? call(predicate, "filter", this.c) : predicate, nodes);
+    for (const predicate of predicates) {
+      if (typeof predicate === "function") {
+        criteria(call(predicate, "filter", this.c), nodes);
+      } else if (predicate !== null && typeof predicate === "object" && !Array.isArray(predicate) && !isEx(predicate) && !(predicate instanceof Placeholder)) {
+        for (const [name, value] of entries(predicate, "filter")) {
+          if (value === undefined) continue;
+          const col = this.col(this.#has(name).name);
+          const expr = Array.isArray(value) ? col.isIn(value) : col.eq(value);
+          nodes.push(closed(expr.node, "A predicate"));
+        }
+      } else {
+        criteria(predicate, nodes);
+      }
+    }
     return nodes.length ? this.#make({ kind: "filter", source: this.node, predicates: Object.freeze(nodes) }) : this;
   }
 
@@ -265,6 +280,17 @@ export class Fr {
       atMost("select with a function", 1, args.length);
       const made = this.#record(args[0], "select");
       const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(row(ex, `The column ${name}`).node, `The column ${name}`))]);
+      return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
+    }
+    if (args.length > 0 && args[0] !== null && typeof args[0] === "object" && !Array.isArray(args[0]) && !isEx(args[0])) {
+      atMost("select with a record", 1, args.length);
+      const raw = entries(args[0], "select");
+      if (raw.length === 0) fail("E-TYPE", "select needs at least one column.");
+      const made: [string, Ex][] = raw.map(([name, value]) => [
+        userName(name, "select"),
+        typeof value === "string" ? this.col(this.#has(value).name) : row(value, `The column ${name}`),
+      ]);
+      const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(ex.node, `The column ${name}`))]);
       return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
     }
     if (args.length === 0) fail("E-TYPE", "select needs at least one name.");
@@ -334,7 +360,17 @@ export class Fr {
   }
 
   sortBy(...keys: unknown[]): Fr {
-    return keys.length ? this.#make({ kind: "sort", source: this.node, keys: this.#order(keys) }) : this;
+    const flat: unknown[] = [];
+    for (const key of keys) {
+      if (typeof key === "function") {
+        const made = call(key, "sortBy", this.c);
+        if (Array.isArray(made)) flat.push(...made);
+        else flat.push(made);
+      } else {
+        flat.push(key);
+      }
+    }
+    return flat.length ? this.#make({ kind: "sort", source: this.node, keys: this.#order(flat) }) : this;
   }
 
   limit(n: number, options: { offset?: number } = {}): Fr {
@@ -346,8 +382,16 @@ export class Fr {
   }
 
   groupBy(keys: unknown, options: { dropNull?: boolean } = {}): { agg(build: unknown): Fr } {
-    const names = this.#names(keys, "groupBy", 0);
-    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(names, build, options.dropNull === true)) });
+    let keyPairs: readonly (readonly [string, Ex])[];
+    if (typeof keys === "function" || (keys !== null && typeof keys === "object" && !Array.isArray(keys))) {
+      const made = this.#record(keys, "groupBy");
+      unique(made.map(([name]) => name), "groupBy");
+      keyPairs = made.map(([name, ex]) => [name, row(ex, `The group key ${name}`)] as const);
+    } else {
+      const names = this.#names(keys, "groupBy", 0);
+      keyPairs = names.map((name) => [name, this.col(name)] as const);
+    }
+    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(keyPairs, build, options.dropNull === true)) });
   }
 
   /** The whole frame as one group (S4). */
@@ -378,8 +422,8 @@ export class Fr {
       label: choice(options.label ?? "left", "label", ...LABELS),
       fill: Object.freeze({ policy: choice(policy, "fill", ...FILLS), ...(stalenessCap === undefined ? {} : { stalenessCap: fixedDuration(stalenessCap) }) }),
     });
-    const names = this.#names(options.by, "resample", 0);
-    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(names, build, false, bucket, { name: on.name, rt: nullable(on.rt, false) })) });
+    const keyPairs = this.#names(options.by, "resample", 0).map((name) => [name, this.col(name)] as const);
+    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(keyPairs, build, false, bucket, { name: on.name, rt: nullable(on.rt, false) })) });
   }
 
   /**
@@ -393,7 +437,7 @@ export class Fr {
     return withOrder(node, Object.freeze([eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" }))));
   }
 
-  #aggregate(keys: readonly string[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {
+  #aggregate(keys: readonly (readonly [string, Ex])[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {
     const made = this.#record(build, "agg");
     if (made.length === 0 && keys.length === 0 && !on) fail("E-TYPE", "agg needs at least one measure.");
     for (const [name, ex] of made) {
@@ -406,7 +450,7 @@ export class Fr {
     const node: PlanNode = {
       kind: "aggregate",
       source: this.node,
-      keys: Object.freeze(keys.map((name): Named => [name, this.c[name]!.node])),
+      keys: Object.freeze(keys.map(([name, ex]): Named => [name, this.#ordered(closed(ex.node, `The group key ${name}`))])),
       bucket,
       measures: Object.freeze(made.map(([name, ex]): Named => {
         const measure = closed(ex.node, `The measure ${name}`);
@@ -414,7 +458,7 @@ export class Fr {
       })),
       dropNullKeys,
     };
-    return this.#make(node, [...(on ? [on] : []), ...keys.map((name) => this.#has(name)), ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);
+    return this.#make(node, [...(on ? [on] : []), ...keys.map(([name, ex]) => ({ name, rt: ex.rt })), ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);
   }
 
   /**
@@ -484,6 +528,63 @@ export class Fr {
 
   join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown }): Fr {
     if (options?.knownAt !== undefined && options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) is "later".');
+    // Mapped-key join sugar: `{ leftKey: "rightKey" }` expands to right.rename(...) + core join (§3.1 rule 7, decision 0080).
+    if (options && typeof options === "object" && options.on !== null && typeof options.on === "object" && !Array.isArray(options.on)) {
+      if (!(right instanceof Fr)) return fail("E-TYPE", "join takes a frame.");
+      const pairs = entries(options.on, "join").filter(([, rk]) => rk !== undefined);
+      if (pairs.length === 0) fail("E-TYPE", "join needs at least one column.");
+      const mapped: [string, string][] = pairs.map(([lk, rk]) => [this.#has(lk).name, right.#has(rk).name]);
+      unique(mapped.map(([lk]) => lk), "join");
+      unique(mapped.map(([, rk]) => rk), "join");
+      const how = choice(options.how ?? JOINS[0], "how", ...JOINS);
+      const rightSuffix = options.suffix ?? "_right";
+      if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "A suffix is text.");
+      for (const [lk, rk] of mapped) {
+        const [mine, theirs] = [this.#has(lk).rt, right.#has(rk).rt];
+        if (!comparable(mine, theirs)) {
+          const fix = castOneSide(mine, theirs);
+          fail("E-TYPE", `The key ${lk} = ${rk} is ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+        }
+      }
+      const rightKeySet = new Set(mapped.map(([, rk]) => rk));
+      const targetLeftKeys = new Set(mapped.map(([lk]) => lk));
+      const renameMap: Record<string, string> = {};
+      const rightNameToTarget = new Map<string, string>();
+      for (const [lk, rk] of mapped) {
+        if (rk !== lk) {
+          renameMap[rk] = lk;
+          rightNameToTarget.set(rk, lk);
+        }
+      }
+      const filtering = how === "semi" || how === "anti";
+      for (const col of right.cols) {
+        if (!rightKeySet.has(col.name) && targetLeftKeys.has(col.name)) {
+          let moved = `${col.name}${rightSuffix}`;
+          if (filtering) {
+            const taken = new Set([...right.cols.map((c) => c.name), ...targetLeftKeys, ...Object.values(renameMap)]);
+            while (taken.has(moved)) moved += "_";
+          } else if (moved in this.c) {
+            fail("E-DUPCOL", `The result names ${JSON.stringify(moved)} twice.`);
+          }
+          renameMap[col.name] = moved;
+          rightNameToTarget.set(col.name, moved);
+        }
+      }
+      const renamedRight = Object.keys(renameMap).length ? right.rename(renameMap) : right;
+      const origWhere = options.where;
+      const wrappedWhere = origWhere === undefined || rightNameToTarget.size === 0
+        ? origWhere
+        : (leftRow: Namespace, _renamedRightRow: Namespace) => {
+            const mappedRight = Object.create(null) as Record<string, Ex>;
+            for (const col of right.cols) {
+              const targetName = rightNameToTarget.get(col.name) ?? col.name;
+              mappedRight[col.name] = new Ex(Object.freeze({ kind: "col", name: targetName, side: "right" }), "row", col.rt);
+            }
+            Object.freeze(mappedRight);
+            return call(origWhere, "where", leftRow, mappedRight);
+          };
+      return this.join(renamedRight, { ...options, on: mapped.map(([lk]) => lk), where: wrappedWhere });
+    }
     const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
     const knownAt = options.knownAt === "later" ? this.#later(other, how) : undefined;
     const where: Node[] = [];
@@ -502,6 +603,21 @@ export class Fr {
       ...(knownAt ? { knownAt } : {}),
     };
     return this.#make(node, cols, [other]);
+  }
+
+  /** Sugar for `join(right, { ...options, how: "left" })` (§3.1 rule 7, decision 0080). */
+  leftJoin(right: unknown, options: Record<string, unknown>): Fr {
+    return this.join(right, { ...given(options, "leftJoin", "on", "where", "suffix", "nullsEqual", "expect", "validate", "knownAt"), how: "left" });
+  }
+
+  /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0080). */
+  semiJoin(right: unknown, options: Record<string, unknown>): Fr {
+    return this.join(right, { ...given(options, "semiJoin", "on", "where", "nullsEqual", "expect", "validate"), how: "semi" });
+  }
+
+  /** Sugar for `join(right, { ...options, how: "anti" })` (§3.1 rule 7, decision 0080). */
+  antiJoin(right: unknown, options: Record<string, unknown>): Fr {
+    return this.join(right, { ...given(options, "antiJoin", "on", "where", "nullsEqual", "expect", "validate"), how: "anti" });
   }
 
   /**
@@ -752,10 +868,10 @@ export class UnopenedTable {
 
 for (const name of [
   "col", "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "distinctValues",
-  "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "asofJoin", "union", "latestBy",
-  "pipe", "untyped", "typed", "cached", "bind", "expect", "withRoles", "checkCausal", "sql", "toIR",
-  "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar", "stream", "toArrow", "schema",
-  "estimate", "explain", "values", "describe",
+  "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
+  "asofJoin", "union", "latestBy", "pipe", "untyped", "typed", "cached", "bind", "expect", "withRoles",
+  "checkCausal", "sql", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",
+  "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
   Object.defineProperty(UnopenedTable.prototype, name, {
     value(this: UnopenedTable) {
@@ -812,6 +928,9 @@ strict(Fr.prototype, {
   col: 1, rename: 1, assign: 1, limit: "2 offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt",
+  leftJoin: "2 on where suffix nullsEqual expect validate knownAt",
+  semiJoin: "2 on where nullsEqual expect validate",
+  antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,

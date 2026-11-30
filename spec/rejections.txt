@@ -8,13 +8,13 @@ TS2339  a Date has no time of day
 TS2554  a Date's year takes no time zone
 TS2339  a Date has no minute
 TS2339  invalid value has no operators
-TS2322  verbs reject invalid values
+TS2345  verbs reject invalid values
 TS2339  nanToNull is float-only
 TS2769  a string is not a numeric literal
 TS2322  calendar duration rejected for rolling window
 TS2339  row expression has no roll()
 TS2345  reduction is not a predicate
-TS2322  row expression is not an aggregate measure
+TS2345  row expression is not an aggregate measure
 TS2345  a number is not a predicate
 TS2339  not a declared label
 TS2769  not a declared label
@@ -56,8 +56,8 @@ TS2322  a law is checked or assumed, not both
 TS2322  without counts there is nothing to order by but the value
 TS2345  the server has no Nullable(Nullable(T))
 TS2769  a reduction and a row expression do not mix
-TS2322  a reduction is not a row expression: it needs a scope
-TS2322  a windowed reduction is a row expression, not a measure
+TS2345  a reduction is not a row expression: it needs a scope
+TS2345  a windowed reduction is a row expression, not a measure
 TS2339  a reduction has no reduction of its own
 TS2339  an Enum has no order
 TS2769  NULL is tested with isNull(), never compared
@@ -75,3 +75,12 @@ TS2769  a DateTime does not compare with a Date
 TS2769  a relative time is an instant, and no endpoint of a range over a Date
 TS2769  a Date is no endpoint of a range over a DateTime
 TS2339  unknown table
+TS2322  closed enum domain rejected in filter record
+TS2353  unknown column rejected in filter record
+TS2345  raw non-boolean Expr rejected in filter
+TS2769  unknown source column in select record
+TS2345  unknown column rejected in desc() passed to sortBy
+TS2339  reduction has no desc()
+TS2322  unknown right key in mapped join
+TS2353  how is not an option of leftJoin
+TS2353  suffix is not an option of semiJoin

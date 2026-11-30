@@ -9,7 +9,7 @@
 // `last()` (§11.3). Nothing here reads a clock: the report gives every question
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
-import { ago, count, expr, fn, law, param, rank, t, type CompiledQuery, type Plan } from "../src/index.ts";
+import { ago, count, desc, expr, fn, law, param, rank, t, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, members, pulls, runs } = db.chdf;
@@ -74,7 +74,7 @@ export const questions: readonly Question[] = [
     asks: "What is open and not in the plan?",
     frame: () =>
       issues
-        .filter((r) => [r.state.is.open, r.milestone.eq("")])
+        .filter({ state: "open", milestone: "" })
         .select("number", "title", "kind")
         .sortBy("number"),
   },
@@ -83,7 +83,7 @@ export const questions: readonly Question[] = [
     asks: "What is in flight, who holds it, and has the claim gone stale?",
     frame: () =>
       issues
-        .filter((r) => r.status.is.doing)
+        .filter({ status: "doing" })
         .assign((r) => ({ stale: r.active_at.lt(ago(`${STALE_DAYS}d`)) }))
         .select("number", "title", "milestone", "assignee", "pull", "stale")
         .sortBy("number"),
@@ -91,7 +91,7 @@ export const questions: readonly Question[] = [
   {
     id: "open-pulls",
     asks: "Which pull requests are open, for how long, and what does CI say?",
-    frame: () => pulls.filter((r) => r.state.is.open).select("number", "title", "closes", "hours_open", "ci").sortBy("number"),
+    frame: () => pulls.filter({ state: "open" }).select("number", "title", "closes", "hours_open", "ci").sortBy("number"),
   },
   {
     id: "closing",
@@ -100,9 +100,9 @@ export const questions: readonly Question[] = [
     // the number and the time an issue was opened together (dogfood/tables.ts), so the join states it of the number alone.
     frame: () =>
       pulls
-        .filter((r) => [r.state.is.open, r.closes.notNull()])
-        .select((r) => ({ pull: r.number, title: r.title, number: r.closes }))
-        .join(issues.select((r) => ({ number: r.number, closes_title: r.title, status: r.status, milestone: r.milestone })), { on: "number", how: "left", expect: "m:1" })
+        .filter({ state: "open" }, (r) => r.closes.notNull())
+        .select({ pull: "number", title: "title", number: "closes" })
+        .leftJoin(issues.select({ number: "number", closes_title: "title", status: "status", milestone: "milestone" }), { on: "number", expect: "m:1" })
         .sortBy("pull"),
   },
   {
@@ -111,11 +111,23 @@ export const questions: readonly Question[] = [
     // Uses expect(law.unique(...), { check: true }) and join({ validate: true }) (W4): sql().checks holds both queries.
     frame: () =>
       pulls
-        .filter((r) => [r.state.is.open, r.closes.notNull()])
-        .select((r) => ({ pull: r.number, number: r.closes }))
+        .filter({ state: "open" }, (r) => r.closes.notNull())
+        .select({ pull: "number", number: "closes" })
         .expect(law.unique("pull"), { check: true })
-        .join(issues.select("number", "status"), { on: "number", how: "left", expect: "m:1", validate: true })
+        .leftJoin(issues.select("number", "status"), { on: "number", expect: "m:1", validate: true })
         .sortBy("pull"),
+  },
+  {
+    id: "unclaimed",
+    asks: "Which ready or in-flight issues in a milestone have no open pull request closing them?",
+    // Exercises SYN1 ergonomics end to end: record-shorthand filter with array isIn, mapped-key antiJoin,
+    // record-shorthand select rename/project, and callback sortBy with .asc()/.desc().
+    frame: () =>
+      issues
+        .filter({ state: "open", status: ["ready", "doing"] }, (r) => r.milestone.ne(""))
+        .antiJoin(pulls.filter({ state: "open" }, (r) => r.closes.notNull()), { on: { number: "closes" } })
+        .select({ issue: "number", title: "title", milestone: "milestone", status: "status" })
+        .sortBy((r) => [r.milestone.asc(), r.issue.desc()]),
   },
   {
     id: "landed",
@@ -125,8 +137,8 @@ export const questions: readonly Question[] = [
     frame: () =>
       pulls
         .filter((r) => r.closes.notNull())
-        .select((r) => ({ pull: r.number, state: r.state, number: r.closes }))
-        .join(issues.select((r) => ({ number: r.number, milestone: r.milestone })), { on: "number", how: "left", expect: "m:1", where: (p) => p.state.is.merged })
+        .select({ pull: "number", state: "state", number: "closes" })
+        .leftJoin(issues.select("number", "milestone"), { on: "number", expect: "m:1", where: (p) => p.state.is.merged })
         .sortBy("pull"),
   },
   {
@@ -136,10 +148,10 @@ export const questions: readonly Question[] = [
     // hand, with no pull request merged for it, keeps its own.
     frame: () =>
       issues
-        .filter((r) => r.state.is.closed)
-        .select((r) => ({ number: r.number, title: r.title, done: r.closed_at }))
+        .filter({ state: "closed" })
+        .select({ number: "number", title: "title", done: "closed_at" })
         .withRoles({ knownAt: { column: "done" } })
-        .join(pulls.filter((r) => r.state.is.merged).select((r) => ({ number: r.closes, pull: r.number, done: r.merged_at })).withRoles({ knownAt: { column: "done" } }), { on: "number", how: "left", knownAt: "later" })
+        .leftJoin(pulls.filter({ state: "merged" }).select({ number: "closes", pull: "number", done: "merged_at" }).withRoles({ knownAt: { column: "done" } }), { on: "number", knownAt: "later" })
         .select("number", "title", "pull", "done")
         .sortBy("number", "pull"),
   },
@@ -149,8 +161,8 @@ export const questions: readonly Question[] = [
     // Filtered after the join, as the question reads: pass 2 moves the milestone into the issues and the state into the pulls.
     frame: () =>
       issues
-        .select((r) => ({ number: r.number, title: r.title, milestone: r.milestone }))
-        .join(pulls.select((r) => ({ number: r.closes, pull: r.number, state: r.state })), { on: "number", expect: "1:m" })
+        .select("number", "title", "milestone")
+        .join(pulls.select({ number: "closes", pull: "number", state: "state" }), { on: "number", expect: "1:m" })
         .filter((r) => [r.milestone.ne(""), r.state.is.open])
         .select("milestone", "number", "title", "pull")
         .sortBy("milestone", "number", "pull"),
@@ -162,14 +174,14 @@ export const questions: readonly Question[] = [
     frame: () =>
       issues
         .last(`${CLOSED_DAYS}d`, { on: "closed_at" })
-        .filter((r) => r.state.is.closed)
+        .filter({ state: "closed" })
         .select("number", "title", "status", "pull", "closed_at")
-        .sortBy({ by: "closed_at", dir: "desc" }, "number"),
+        .sortBy(desc("closed_at"), "number"),
   },
   {
     id: "kinds",
     asks: "What kinds of work are open?",
-    frame: () => issues.filter((r) => r.state.is.open).valueCounts("kind"),
+    frame: () => issues.filter({ state: "open" }).valueCounts("kind"),
   },
   {
     id: "open-by",
@@ -178,9 +190,9 @@ export const questions: readonly Question[] = [
     // whoever runs it sets it or omits it (S26, spec §10). The report omits it. This refused until issue #53 was fixed.
     frame: () =>
       issues
-        .filter((r) => [r.state.is.open, r.milestone.ne(""), r.kind.eq(param.optional("kind"))])
+        .filter({ state: "open" }, (r) => r.milestone.ne(""), { kind: param.optional("kind") })
         .groupBy("milestone")
-        .agg(() => ({ open: count() }))
+        .agg({ open: count() })
         .sortBy("milestone"),
   },
   {
@@ -191,15 +203,15 @@ export const questions: readonly Question[] = [
     // (issue #125). The report omits both.
     frame: () =>
       issues
-        .filter((r) => [r.state.is.open, r.kind.eq(param.optional("kind")).or(r.milestone.eq(param.optional("milestone")))])
-        .agg(() => ({ open: count() })),
+        .filter({ state: "open" }, (r) => r.kind.eq(param.optional("kind")).or(r.milestone.eq(param.optional("milestone"))))
+        .agg({ open: count() }),
   },
   {
     id: "friction",
     asks: "How much friction has dogfooding found, and how much is fixed?",
     frame: () =>
       issues
-        .filter((r) => r.kind.is.friction)
+        .filter({ kind: "friction" })
         .agg((r) => ({
           found: count(),
           fixed: count().where(r.status.is.done),
@@ -238,7 +250,7 @@ export const questions: readonly Question[] = [
     asks: "How long does a pull request stay open?",
     frame: () =>
       pulls
-        .filter((r) => r.state.is.merged)
+        .filter({ state: "merged" })
         .agg((r) => ({ merged: count(), median_hours: r.hours_open.median(), slowest_hours: r.hours_open.max() })),
   },
   {
@@ -247,7 +259,7 @@ export const questions: readonly Question[] = [
     frame: () =>
       runs
         .select((r) => ({ id: r.id, workflow: r.workflow, off_s: r.duration_s.sub(60).abs() }))
-        .sortBy({ by: "off_s", dir: "desc" }, "id")
+        .sortBy(desc("off_s"), "id")
         .limit(3),
   },
   {
@@ -271,7 +283,7 @@ export const questions: readonly Question[] = [
       runs
         .groupBy("workflow")
         .agg((r) => {
-          const slowest = { orderBy: [{ by: "duration_s", dir: "desc" as const }, "created_at", "id"] };
+          const slowest = { orderBy: [desc("duration_s"), "created_at", "id"] };
           return { started: r.created_at.first(slowest), conclusion: r.conclusion.first(slowest), duration_s: r.duration_s.max() };
         })
         .sortBy("workflow"),
@@ -293,7 +305,7 @@ export const questions: readonly Question[] = [
       members
         .filter((r) => r.built.not())
         .groupBy(["package", "issue", "issue_state"])
-        .agg(() => ({ members: count() }))
+        .agg({ members: count() })
         .sortBy("issue"),
   },
 
@@ -343,7 +355,7 @@ export const questions: readonly Question[] = [
     asks: "Which were each workflow's three slowest runs, runs as slow sharing a place?",
     frame: () =>
       runs
-        .assign(() => ({ place: rank({ orderBy: [{ by: "duration_s", dir: "desc" }] }).over({ by: "workflow" }) }))
+        .assign({ place: rank({ orderBy: desc("duration_s") }).over({ by: "workflow" }) })
         .filter((r) => r.place.le(3))
         .select("workflow", "place", "id", "duration_s")
         .sortBy("workflow", "place", "id"),
@@ -355,24 +367,23 @@ export const questions: readonly Question[] = [
     asks: "How many issues close each week?",
     frame: () =>
       issues
-        .filter((r) => r.state.is.closed)
+        .filter({ state: "closed" })
         .resample("1w", { on: "closed_at", tz: "UTC" })
-        .agg(() => ({ closed: count() })),
+        .agg({ closed: count() }),
   },
   {
     id: "ci-week",
     asks: "How has CI behaved over the last seven days?",
     // The seven days are of the time a run happened at, which the model says is `created_at` (dogfood/tables.ts): the
     // verb takes the event-time role and writes the column into the plan (spec §8.5).
-    frame: () => runs.last("7d").groupBy("conclusion").agg(() => ({ runs: count() })),
+    frame: () => runs.last("7d").groupBy("conclusion").agg({ runs: count() }),
   },
   {
     id: "ci-hours",
     asks: "At which hour of the day, in UTC, do CI runs start, and how many of them fail?",
     frame: () =>
       runs
-        .assign((r) => ({ hour: r.created_at.dt.hour() }))
-        .groupBy("hour")
+        .groupBy((r) => ({ hour: r.created_at.dt.hour() }))
         .agg((r) => ({ runs: count(), failed: count().where(r.conclusion.is.failure) }))
         .sortBy("hour"),
   },
@@ -393,7 +404,7 @@ export const questions: readonly Question[] = [
     asks: "How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?",
     frame: () =>
       pulls
-        .filter((r) => [r.state.is.merged, r.title.str.startsWith("spec:")])
+        .filter({ state: "merged" }, (r) => r.title.str.startsWith("spec:"))
         .agg((r) => ({ merged: count(), median_hours: r.hours_open.median() })),
   },
   {
@@ -412,9 +423,8 @@ export const questions: readonly Question[] = [
     // list of the server's functions vouches for, and states the type it gives.
     frame: () =>
       issues
-        .assign((r) => ({ week: fn.toMonday!(r.created_at).as(t.Date) }))
-        .groupBy("week")
-        .agg(() => ({ opened: count() }))
+        .groupBy((r) => ({ week: fn.toMonday!(r.created_at).as(t.Date) }))
+        .agg({ opened: count() })
         .sortBy("week"),
   },
 ];

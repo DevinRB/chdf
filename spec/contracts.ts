@@ -1307,9 +1307,23 @@ export type BoolValue = Typed<"row", TBool | TAny, boolean>;
 /** A column named by string, or any row expression. Names are checked at compile (`E-NAME`). */
 export type ColumnRef = string | RowValue;
 
+/** Options on a sort key (`asc`, `desc`, or `{ by, dir, nulls, collate }`). */
+export interface SortKeyOptions {
+  /** Last by default, in both directions (S2). */
+  readonly nulls?: "first" | "last";
+  readonly collate?: string;
+}
+
+/** One explicit sort key descriptor, accepted in `sortBy` and `orderBy` (§5.2). */
+export interface SortKeySpec<By = ColumnRef> extends SortKeyOptions {
+  readonly by: By;
+  readonly dir?: "asc" | "desc";
+}
+
 export type OrderSpec =
   | ColumnRef
-  | readonly (ColumnRef | { readonly by: ColumnRef; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last"; readonly collate?: string })[];
+  | SortKeySpec<ColumnRef>
+  | readonly (ColumnRef | SortKeySpec<ColumnRef>)[];
 
 export interface PartitionOrder {
   readonly by?: ColumnRef | readonly ColumnRef[];
@@ -1653,11 +1667,17 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
     ? IfRow<K, ArrayAccessors<E, EN, N>>
   : unknown;
 
+/** Sort-key helpers on row expressions: `r.col.asc()`, `r.col.desc({ nulls: "first" })` (§5.2, decision 0080). */
+export interface SortOps {
+  asc(options?: SortKeyOptions): SortKeySpec<RowValue>;
+  desc(options?: SortKeyOptions): SortKeySpec<RowValue>;
+}
+
 export type Val<K extends Kind, T extends DType, N extends boolean> =
   [T] extends [TInvalid<infer Msg>]
     ? InvalidVal<Msg>
     : T extends ValidType
-      ? CoreOps<K, T, N> & OpsFor<K, T, N> & (K extends "row" ? CommonKernels<T, N> : AggOps<T, N>)
+      ? CoreOps<K, T, N> & OpsFor<K, T, N> & (K extends "row" ? CommonKernels<T, N> & SortOps : AggOps<T, N>)
       : never;
 
 /** A per-row expression. */
@@ -1702,6 +1722,11 @@ export declare function count(): Agg<TInt<64, false>, false>;
 export declare function rowNumber(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
 export declare function rank(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
 export declare function denseRank(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+
+/** Ascending sort key for `sortBy` and `orderBy`: `asc("col")`, `asc(r.x, { nulls: "first" })` (§5.2, decision 0080). */
+export declare function asc<const K extends ColumnRef>(by: K, options?: SortKeyOptions): SortKeySpec<K>;
+/** Descending sort key for `sortBy` and `orderBy`: `desc("col")`, `desc(r.x, { nulls: "first" })` (§5.2, decision 0080). */
+export declare function desc<const K extends ColumnRef>(by: K, options?: SortKeyOptions): SortKeySpec<K>;
 
 /** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`. */
 export declare function lit<T extends ValidType, N extends boolean>(value: Lit<T> | null, type: TypeSpec<T, N>): Expr<T, N>;
@@ -1826,20 +1851,48 @@ export type WithRoleHints<
     : S[K];
 }>;
 
+/**
+ * Record-shorthand filter criteria (§5.2, decision 0080): each entry expands to
+ * `eq` (literal or placeholder) or `isIn` (array), ANDed. Entries set to
+ * `undefined` are skipped. Excludes `Typed` and `Placeholder` via brand tags.
+ */
+export type FilterRecord<S extends Schema> = {
+  readonly [kindTag]?: never;
+  readonly [placeholderTag]?: never;
+} & {
+  readonly [K in keyof S]?: Lit<S[K]["dtype"]> | readonly Lit<S[K]["dtype"]>[] | Placeholder<string>;
+};
+
 export type Predicate<S extends Schema> =
   | BoolValue
+  | FilterRecord<S>
   | ((r: RowOf<S>) => BoolValue | readonly BoolValue[]);
 
-export type SortSpec<S extends Schema> =
+/** One entry of record-shorthand `select({ alias: "col" | expr })` (§5.2, decision 0080). */
+export type SelectEntry<S extends Schema> = (keyof S & string) | RowValue;
+
+/** Record-shorthand projection/rename: `{ alias: "col", computed: expr }` (§5.2, decision 0080). */
+export type SelectRecord<S extends Schema> = {
+  readonly [name: string]: SelectEntry<S>;
+};
+
+/** Output schema of record-shorthand `select(spec)`. */
+export type SelectSchema<S extends Schema, R extends SelectRecord<S>> = {
+  readonly [K in keyof R]: R[K] extends keyof S & string
+    ? S[R[K]]
+    : R[K] extends Typed<Kind, infer T, infer N>
+      ? ColType<T, N>
+      : never;
+};
+
+export type SortItem<S extends Schema> =
   | (keyof S & string)
   | RowValue
-  | {
-      readonly by: (keyof S & string) | RowValue;
-      readonly dir?: "asc" | "desc";
-      /** Last by default, in both directions (S2). */
-      readonly nulls?: "first" | "last";
-      readonly collate?: string;
-    };
+  | SortKeySpec<(keyof S & string) | RowValue>;
+
+export type SortSpec<S extends Schema> =
+  | SortItem<S>
+  | ((r: RowOf<S>) => SortItem<S> | readonly SortItem<S>[]);
 
 /** Columns of `S` that hold a date or a time. */
 export type TemporalKey<S extends Schema> = {
@@ -1853,32 +1906,66 @@ export type NumericKey<S extends Schema> = {
 
 export type JoinHow = "inner" | "left" | "semi" | "anti";
 
-export interface JoinOptions<
+/** Mapped join keys: `{ leftKey: "rightKey" }`. Left key names stay; right keys merge and drop (S9, decision 0080). */
+export type JoinOnMap<L extends Schema, R extends Schema> = {
+  readonly [K in keyof L & string]?: keyof R & string;
+};
+
+/** Join key specification: one same-named key, a list of same-named keys, or a `{ leftKey: "rightKey" }` map (§5.2). */
+export type JoinOn<L extends Schema, R extends Schema> =
+  | (keyof L & keyof R & string)
+  | readonly (keyof L & keyof R & string)[]
+  | JoinOnMap<L, R>;
+
+type RightKeys<On> =
+  On extends string ? On :
+  On extends readonly (infer K extends string)[] ? K :
+  On extends Record<string, infer RK> ? Exclude<RK, undefined> & string :
+  never;
+
+/** Options shared by filtering joins (`semiJoin`, `antiJoin`) and full joins. */
+export interface FilterJoinOptions<
   L extends Schema,
   R extends Schema,
-  On extends keyof L & keyof R & string,
-  How extends JoinHow = "inner",
-  RS extends string = "_right",
+  On extends JoinOn<L, R>,
 > {
-  /** Same-named key columns. Keys merge in the output; rename first if the names differ. */
-  readonly on: On | readonly On[];
-  readonly how?: How;
+  /** Same-named key column(s), or a `{ leftKey: "rightKey" }` map. Left key names are kept in the output (S9). */
+  readonly on: On;
   /** Extra conditions beyond key equality. */
   readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
-  /** Appended to right-side names that collide. Default "_right". What still collides is `E-DUPCOL` (S9). */
-  readonly suffix?: RS;
   /** Makes NULL keys match each other, as pandas does (S6). */
   readonly nullsEqual?: boolean;
   /** Default "m:m", with `A-FANOUT` when the right side has no uniqueness evidence (S7). */
   readonly expect?: JoinCardinality;
   /** Runs a duplicate count first. Costs one extra query. */
   readonly validate?: boolean;
+}
+
+/** Options for `leftJoin` (and base for `JoinOptions`). */
+export interface LeftJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends JoinOn<L, R>,
+  RS extends string = "_right",
+> extends FilterJoinOptions<L, R, On> {
+  /** Appended to right-side names that collide. Default "_right". What still collides is `E-DUPCOL` (S9). */
+  readonly suffix?: RS;
   /**
    * Where both sides have `knownAt`, an inner or a left join writes the later of the two into the left side's column, and keeps the
    * role (§8.1): NULL where either is NULL, and the left side's own where the row met nothing. Without it the role is dropped and
    * reported.
    */
   readonly knownAt?: "later";
+}
+
+export interface JoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends JoinOn<L, R>,
+  How extends JoinHow = "inner",
+  RS extends string = "_right",
+> extends LeftJoinOptions<L, R, On, RS> {
+  readonly how?: How;
 }
 
 export type MatchStatus = TEnum<"valid" | "invalid" | "unmatched">;
@@ -1914,14 +2001,14 @@ export interface AsofOptions<
 export type Joined<
   L extends Schema,
   R extends Schema,
-  On extends string,
+  On,
   How extends JoinHow,
   RS extends string,
 > = How extends "semi" | "anti"
   ? L
   : Simplify<
       L & {
-        readonly [K in Exclude<keyof R & string, On> as K extends keyof L ? `${K}${RS}` : K]:
+        readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
           How extends "left" ? ColType<R[K]["dtype"], true> : R[K];
       }
     >;
@@ -1940,14 +2027,14 @@ export interface ResampleOptions<S extends Schema, On extends TemporalKey<S>, K 
     | { readonly policy: "locf" | "zero" | "linear"; readonly stalenessCap?: FixedDurationInput };
 }
 
-export interface Grouped<S extends Schema, Keys extends keyof S> {
-  agg<R extends AggRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<Pick<S, Keys> & SchemaOf<R>>>;
+export interface Grouped<S extends Schema, Keys extends Schema | keyof S = keyof S> {
+  agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Simplify<([Keys] extends [keyof S] ? Pick<S, Keys & keyof S> : Keys) & SchemaOf<R>>>;
 }
 
 export interface Resampled<S extends Schema, On extends keyof S, Keys extends keyof S> {
   /** One row per bucket and key. The bucket column keeps the name of `on` and is never NULL. */
   agg<R extends AggRecord>(
-    build: (r: RowOf<S>) => R,
+    build: ((r: RowOf<S>) => R) | R,
   ): Frame<Simplify<Pick<S, Keys> & { readonly [P in On]: ColType<TTime, false> } & SchemaOf<R>>>;
 }
 
@@ -2164,12 +2251,13 @@ export interface Frame<S extends Schema = DynamicSchema> {
 
   // ---- verbs ----
   filter(...predicates: readonly Predicate<S>[]): Frame<S>;
-  /** At least one name. */
+  /** At least one name, a row callback, or a `{ alias: "col" | expr }` record. */
   select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): Frame<Simplify<Pick<S, K>>>;
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
+  select<const R extends SelectRecord<S>>(spec: R): Frame<Simplify<SelectSchema<S, R>>>;
   drop<const K extends keyof S & string>(...names: readonly K[]): Frame<Simplify<Omit<S, K>>>;
   rename<const M extends { readonly [K in keyof S]?: string }>(names: M): Frame<AsSchema<Simplify<Renamed<S, M>>>>;
-  assign<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Assigned<S, R>>;
+  assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Assigned<S, R>>;
   sortBy(...keys: readonly SortSpec<S>[]): Frame<S>;
   limit(n: number, options?: { readonly offset?: number }): Frame<S>;
   distinct(): Frame<S>;
@@ -2203,21 +2291,47 @@ export interface Frame<S extends Schema = DynamicSchema> {
    */
   last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string }): Frame<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: { readonly dropNull?: boolean }): Grouped<S, K>;
+  groupBy<K extends ExprRecord>(keys: ((r: RowOf<S>) => K) | K, options?: { readonly dropNull?: boolean }): Grouped<S, SchemaOf<K>>;
   /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
-  agg<R extends AggRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
+  agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Simplify<SchemaOf<R>>>;
   resample<On extends TemporalKey<S>, const K extends keyof S & string = never>(
     every: DurationInput,
     options: ResampleOptions<S, On, K>,
   ): Resampled<S, On, K>;
   join<
     S2 extends Schema,
-    On extends keyof S & keyof S2 & string,
+    const On extends JoinOn<S, S2>,
     How extends JoinHow = "inner",
     RS extends string = "_right",
   >(
     right: Frame<S2>,
     options: JoinOptions<S, S2, On, How, RS>,
   ): Frame<Joined<S, S2, On, How, RS>>;
+  /** Sugar for `join(right, { ...options, how: "left" })` (§3.1 rule 7, decision 0080). */
+  leftJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+    RS extends string = "_right",
+  >(
+    right: Frame<S2>,
+    options: LeftJoinOptions<S, S2, On, RS>,
+  ): Frame<Joined<S, S2, On, "left", RS>>;
+  /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0080). */
+  semiJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+  >(
+    right: Frame<S2>,
+    options: FilterJoinOptions<S, S2, On>,
+  ): Frame<S>;
+  /** Sugar for `join(right, { ...options, how: "anti" })` (§3.1 rule 7, decision 0080). */
+  antiJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+  >(
+    right: Frame<S2>,
+    options: FilterJoinOptions<S, S2, On>,
+  ): Frame<S>;
   asofJoin<
     S2 extends Schema,
     On extends keyof S & keyof S2 & string = never,

@@ -160,8 +160,8 @@ test("§6.1: types.json is what the contracts generate (S13, S14)", () => {
 
   // What §6.1 says an opaque column offers is what the contracts give it (decision 0027).
   assert.deepEqual(opaqueProblems(spec, generated), []);
-  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators as, cast, count, eq, fillNull, first, isIn, isNull, last, ne, nunique, shift, and the contracts as, cast, count, eq, fillNull, first, isIn, isNull, last, ne, notNull, nunique, shift/);
-  assert.match(opaqueProblems(spec.replace(/ Its client-side operators are those every type has:.*/, " It has no client-side operators."), generated).join("\n"), /gives an opaque column the operators \(none\), and the contracts as, cast/);
+  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators as, asc, cast, count, desc, eq, fillNull, first, isIn, isNull, last, ne, nunique, shift, and the contracts as, asc, cast, count, desc, eq, fillNull, first, isIn, isNull, last, ne, notNull, nunique, shift/);
+  assert.match(opaqueProblems(spec.replace(/ Its client-side operators are those every type has:.*/, " It has no client-side operators."), generated).join("\n"), /gives an opaque column the operators \(none\), and the contracts as, asc, cast/);
 });
 
 test("§6.1: types.json cites the run on a server that covered every cell, and a table that outgrows the run is a disagreement", () => {
