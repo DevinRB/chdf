@@ -517,6 +517,8 @@ class Drawing {
   readonly orders: () => number;
   /** And one for the expressions written as formulas (decision 0059). None, unless given. */
   readonly formulas: () => number;
+  /** And one for the keys of an order that go against its first key (#210). None, unless given. */
+  readonly turns: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -525,7 +527,7 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1, formulas: () => number = () => 1) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1, formulas: () => number = () => 1, turns: () => number = () => 1) {
     this.next = next;
     this.side = side;
     this.reductions = reductions;
@@ -533,6 +535,7 @@ class Drawing {
     this.texts = texts;
     this.orders = orders;
     this.formulas = formulas;
+    this.turns = turns;
     this.frame = frame;
     this.options = options;
   }
@@ -802,8 +805,9 @@ class Drawing {
 
   /**
    * In place of a reduction now and then, from a stream of its own: first, last or ewm, ordered by a key set the frame proves unique,
-   * which makes the order total whatever the partition (S1, decision 0058). Every key in one direction, each with its NULLs placed;
-   * an ewm of a number, with a halflife in rows, or in time where the first key is a time.
+   * which makes the order total whatever the partition (S1, decision 0058). Each key with its NULLs placed, and now and then, from a
+   * stream of its own, a key after the first that goes the other way where its type can (#210); an ewm of a number, with a halflife
+   * in rows, or in time where the first key is a time.
    */
   ordered(x: X, on: X): X {
     const roll = this.orders();
@@ -814,7 +818,12 @@ class Drawing {
     if (!sets.length) return x;
     const keys = pick(sets).keys;
     const dir = pick(["asc", "desc"] as const);
-    const orderBy = keys.map((by) => ({ by, dir, nulls: pick(["first", "last"] as const) }));
+    const turns = (name: string): boolean => this.frame.cols.some((c) => c.name === name && /^(int|float|decimal|date|time|bool|enum)$/.test(c.rt.kind));
+    const orderBy = keys.map((by, i) => {
+      const nulls = pick(["first", "last"] as const);
+      const turned = i > 0 && turns(by) && this.turns() < 0.4;
+      return { by, dir: turned ? (dir === "asc" ? "desc" as const : "asc" as const) : dir, nulls };
+    });
     const kernel = pick(["first", "last", "ewm"] as const);
     const rt = this.ex(on).rt;
     if (kernel !== "ewm") return call(kernel, on, { o: { orderBy } });
@@ -893,7 +902,7 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
   return drawn(options, () => stepsOf(seed, start, length, options));
 }
 function stepsOf(seed: number, start: Fr, length: number, options: Options): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b), options.formulas === false ? () => 1 : rng(seed ^ 0x27d4eb2f));
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b), options.formulas === false ? () => 1 : rng(seed ^ 0x27d4eb2f), rng(seed ^ 0x165667b1));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];

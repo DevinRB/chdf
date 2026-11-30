@@ -18,7 +18,7 @@
 
 import type { FixedDuration, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
-import { fail } from "./errors.ts";
+import { fail, notYet } from "./errors.ts";
 import { UNKNOWN, absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
 import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
@@ -1275,9 +1275,10 @@ class Printer {
   /**
    * The order of a `first`, `last` or `ewm` as one tuple, compared as the order compares its rows (S2): for each key, whether it is
    * NULL where it can be, whether it is NaN where it is a float, and the key, so that NULL and NaN stand where S2 puts them and two
-   * NaNs, two NULLs and the two zeros tie as S5 has them. Every key goes in one direction (pass 1 refuses two), so the tuple is
-   * compared ascending, or descending where `reversed`; NULLs placed first where the order is ascending, or last where it is not,
-   * are tested the other way round.
+   * NaNs, two NULLs and the two zeros tie as S5 has them. The tuple is compared in the first key's direction, ascending, or
+   * descending where `reversed`; NULLs placed first where it is ascending, or last where it is not, are tested the other way round.
+   * A key that goes the other way is written so that it sorts the other way (`against`), and its NULLs and NaNs stand where they do,
+   * as they do not turn with the direction (S2).
    */
   #ordering(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage): { tuple: Frag; reversed: boolean; keys: readonly Typed[] } {
     const order = node.options.orderBy!;
@@ -1288,7 +1289,7 @@ class Printer {
       return [
         ...(key.rt.nullable ? [[plain ? "isNull(" : "isNotNull(", key.sql, ")"] as Frag] : []),
         ...(key.rt.kind === "float" ? [[plain ? "isNaN(" : "NOT isNaN(", key.sql, ")"] as Frag] : []),
-        key.sql,
+        order[i]!.dir === order[0]!.dir ? key.sql : against(key, node.kernel!),
       ];
     });
     return { tuple: ["tuple(", ...parts.flatMap((part, i) => [i ? ", " : "", part]), ")"], reversed, keys };
@@ -1433,6 +1434,28 @@ function keyed(form: KeyForm, x: Frag): Frag {
     // The seconds since the epoch, exactly: a DateTime64 is a decimal of its precision, and a DateTime its seconds as a number.
     case "instant": return ["toDecimal128(", form.seconds ? ["toUInt32(", x, ")"] : x, `, ${u8(form.precision)})`];
     case "label": return ["toString(", x, ")"];
+  }
+}
+
+/**
+ * A key of an order written so that it sorts the other way, exactly and for every value of its type, where the order's other keys go
+ * the other way (#210): an integer, a date, a time, an Enum and an IPv4 by the bits of their number turned over, which no value
+ * overflows; a float and a decimal by negation, which keeps NaN and ties the two zeros; a Bool by its negation. A text, a UUID and an
+ * IPv6 have no such writing, and refuse by name.
+ */
+function against(key: Typed, kernel: string): Frag {
+  const { kind, text } = key.rt;
+  switch (kind) {
+    case "int": return ["bitNot(", key.sql, ")"];
+    case "float": case "decimal": return ["negate(", key.sql, ")"];
+    case "bool": return ["not(", key.sql, ")"];
+    case "date": return [text === "Date32" ? "bitNot(toInt32(" : "bitNot(toUInt16(", key.sql, "))"];
+    case "time": return [text.startsWith("DateTime64") ? "bitNot(reinterpretAsInt64(" : "bitNot(toUInt32(", key.sql, "))"];
+    case "enum": return ["bitNot(toInt16(", key.sql, "))"];
+    default:
+      if (kind === "ip" && text === "IPv4") return ["bitNot(toUInt32(", key.sql, "))"];
+      // Pass 1 refuses it by name (expr.ts, `ordered`): this is the same refusal, where a plan reaches the printer without pass 1.
+      return notYet(`Compiling ${kernel}() over an order whose keys go in both directions, with ${text || "a value of no known type"} against the first key's direction`, "Give that key the first key's direction, or reverse every key: first in one order is last in the other.");
   }
 }
 

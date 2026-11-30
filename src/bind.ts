@@ -72,8 +72,6 @@ function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean;
     // A builder writes the order into the plan, the frame's event time and tie-break where none is given (spec §8.5). A plan that
     // arrived as data with none says nothing of its order, and a role writes no SQL, so the frame's roles do not supply one.
     if (!keys?.length) fail("E-ORDER", `${node.kernel}() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).`, { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
-    // One direction for every key: the printer compares the keys as one tuple, which has one direction (decision 0058).
-    if (new Set(keys!.map((key) => key.dir)).size > 1) return `${node.kernel}() over an order whose keys go in both directions`;
   }
   const combinators = [...(node.where ? ["where"] : []), ...(node.distinct ? ["distinct"] : [])];
   const result = establishing ? "ok" : CELLS.get(`${node.kernel} [${combinators.join(", ")}]`);
