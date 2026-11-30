@@ -60,7 +60,7 @@ export const INDETERMINATE = {
   "decimal-past-256": "Decimal arithmetic with an operand of more than 128 bits, a decimal of more than 38 digits or an integer of 256 bits, at the end of what 256 bits or 76 digits hold: a sum, a difference or a product that leaves 256 bits wraps or fails, a quotient whose guard digit passes 76 digits fails, one by a divisor of 76 digits can be wrong, and a comparison rescales past the width (§17, decision 0045).",
   "float-mod-range": "A float's mod where the whole quotient is past 2^53: the product it is taken from is not exact, and what the multiplication loses decides the result (S14, decision 0045).",
   "float-statistic-step": "A floordiv or a mod of a float made of a var, std, cov or corr: the statistic is the server's own to its last digits (§17, decision 0041), and the whole part of a quotient steps where those digits decide it (S14, decision 0045).",
-  "order-ties": "A first, last or ewm over rows that tie in its order where it matters: the order rested on an assumption these rows break, and the server takes them in any order (S1).",
+  "order-ties": "A first, last, ewm or running reduction over rows that tie in its order where it matters: the order rested on an assumption these rows break, and the server takes them in any order (S1).",
   "join-removed-row-fails": "A condition of a join, or a filter right after one, that reads one side and fails on a row of that side the join removes: the server may test it on every row of the side before the join (S13, decision 0064), and fail where the plan's rows would not.",
   "ewm-underflow": "An ewm with an infinite value whose weight is at the bottom of what a Float64 holds, where the server's exp2 and the reference's can give 0 and the smallest double: the infinity times the one is NaN, and times the other an infinity (decision 0058).",
 } as const;
@@ -774,11 +774,11 @@ class Machine {
   /**
    * A window (S17): the body's reductions over the rows of the row's partition in the relation the projection is over, a NULL key one
    * partition and a float key by what it means (S5). Over a composite whose sample is joint, the rows where every argument of every
-   * leaf has a value (S21). Only `over` yet.
+   * leaf has a value (S21). A running one (`cum`) over the rows of the partition from its first in the order to the row itself.
    */
   #window(node: Extract<Node, { kind: "window" }>, cols: readonly Col[]): Prepared {
     const { scope } = node;
-    if (scope.kind !== "over") return refuse(`the reference interpreter does not know ${scope.kind}() yet`);
+    if (scope.kind !== "over" && scope.kind !== "cum") return refuse(`the reference interpreter does not know ${scope.kind}() yet`);
     const by = scope.by.map((key) => this.prepare(key, cols));
     const body = this.prepare(node.body, cols);
     const leaves: Extract<Node, { kind: "agg" }>[] = [];
@@ -794,6 +794,39 @@ class Machine {
     if (!relation) return refuse("a window outside a projection");
     const id = (row: Row): string => by.map((key) => this.#identity(key.at(row, null))).join("\u0000");
     const values = new Map<string, Value>();
+    if (scope.kind === "cum") {
+      const order = scope.orderBy.map((key) => ({ key, by: this.prepare(key.expr, cols) }));
+      const compare = (a: readonly Value[], b: readonly Value[]): number => {
+        for (let i = 0; i < order.length; i++) {
+          const c = this.#sortKey(a[i]!, b[i]!, order[i]!.key, order[i]!.by.ty);
+          if (c !== 0) return c;
+        }
+        return 0;
+      };
+      const partitions = new Map<string, { row: Row; keys: Value[] }[]>();
+      const running = new Map<Row, Value>();
+      return {
+        ty: body.ty,
+        at: (row) => {
+          if (running.has(row!)) return running.get(row!)!;
+          const key = id(row!);
+          let sorted = partitions.get(key);
+          if (!sorted) {
+            sorted = relation.filter((other) => id(other) === key).map((other) => ({ row: other, keys: order.map(({ by }) => by.at(other, null)) })).sort((a, b) => compare(a.keys, b.keys));
+            partitions.set(key, sorted);
+          }
+          const at = sorted.findIndex((entry) => entry.row === row);
+          if (at < 0) return refuse("a running reduction over a row its relation does not hold");
+          // Rows that tie with this one in the order: which of them the frame holds is the server's to say (S1).
+          if ([at - 1, at + 1].some((other) => other >= 0 && other < sorted.length && compare(sorted[other]!.keys, sorted[at]!.keys) === 0)) this.indeterminate.add("order-ties");
+          const frame = sorted.slice(0, at + 1).map((entry) => entry.row);
+          const sample = joint.length ? frame.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : frame;
+          const value = body.at(row, sample);
+          running.set(row!, value);
+          return value;
+        },
+      };
+    }
     return {
       ty: body.ty,
       at: (row) => {

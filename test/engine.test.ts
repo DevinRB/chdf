@@ -2403,6 +2403,39 @@ test("S5, S18, S21 [fixture]: over a partition, a reduction is its kernel over t
   }
 });
 
+test("S1, S2, S21 [fixture]: a running reduction is its kernel over the rows of its partition from the first in its order to the row, NULL and NaN placed as S2 places them in either direction; a composite's sample is joint unless said; whatever the settings (#254)", () => {
+  db.exec("CREATE TABLE market.running (n UInt8, g String, k Nullable(Float64), x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
+  db.exec("INSERT INTO market.running VALUES (1, 'a', 3, 1, 10), (2, 'a', NULL, NULL, 20), (3, 'a', 1, 4, 40), (4, 'b', nan, 8, 80), (5, 'b', -1, 32, 320), (6, 'b', 2, 16, 160)");
+  // n tells the rows apart, so an order that ends with it is total (S1); k tells them apart too, so n never decides.
+  const w = tableRef("market", "running", { n: t.UInt8, g: t.String, k: t.Nullable(t.Float64), x: t.Nullable(t.Float64), y: t.Nullable(t.Float64) }).expect(law.unique("n"), { assume: true });
+  const by = (dir: "asc" | "desc", nulls: "first" | "last") => [{ by: "k", dir, nulls }, "n"];
+  // By hand. Ascending, NULLs last: 'a' is rows 3, 1, 2 and 'b' rows 5, 6, 4 (NaN after the values, before NULL). NULLs first:
+  // 'a' 2, 3, 1 and 'b' 4, 5, 6. Descending over every row, NULLs last: 1, 6, 3, 5, then the NaN, 4, then the NULL, 2. Descending,
+  // NULLs first: 'a' 2, 1, 3 and 'b' 4, 6, 5. The ratio of sums by g, ascending: 0.1 wherever x and y are both; leaf by leaf, row 2
+  // adds 20 under y and nothing over it, 5/70.
+  const running = w
+    .assign((r) => ({
+      s: r.x.sum().cum({ by: "g", orderBy: by("asc", "last") }),
+      s_first: r.x.sum().cum({ by: "g", orderBy: by("asc", "first") }),
+      d: r.x.sum().cum({ orderBy: by("desc", "last") }),
+      c: count().cum({ by: "g", orderBy: by("desc", "first") }),
+      joint: r.x.sum().div(r.y.sum()).cum({ by: "g", orderBy: by("asc", "last") }),
+      leaf: r.x.sum().div(r.y.sum()).cum({ by: "g", orderBy: by("asc", "last"), support: "perLeaf" }),
+    }))
+    .select("n", "s", "s_first", "d", "c", "joint", "leaf")
+    .sortBy("n");
+  for (const settings of REDUCTION_SETTINGS) {
+    near(db.run(running, settings), [
+      { n: 1, s: 5, s_first: 5, d: 1, c: 2, joint: 0.1, leaf: 0.1 },
+      { n: 2, s: 5, s_first: 0, d: 61, c: 1, joint: 0.1, leaf: 5 / 70 },
+      { n: 3, s: 4, s_first: 4, d: 21, c: 3, joint: 0.1, leaf: 0.1 },
+      { n: 4, s: 56, s_first: 8, d: 61, c: 1, joint: 0.1, leaf: 0.1 },
+      { n: 5, s: 32, s_first: 40, d: 53, c: 3, joint: 0.1, leaf: 0.1 },
+      { n: 6, s: 48, s_first: 56, d: 17, c: 2, joint: 0.1, leaf: 0.1 },
+    ], JSON.stringify(settings));
+  }
+});
+
 test("S1, S5 [fixture]: an order by a float key that grouping proved unique is total on the engine: the zeros are one group and the NaNs another, which the order's tuple places as S2 does, NULL apart, whatever the settings (decision 0058)", () => {
   const floats = floatsTable();
   // Of x: NaN in three bit patterns (k 1 to 3, max 3), 0 and -0 (4, 5: max 5), 1 (6, 7: max 7). Of n: NaN (1, 3: 3), NULL (2, 7: 7), 0 and -0 (4, 5: 5), 1 (6).

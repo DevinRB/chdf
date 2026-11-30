@@ -1337,10 +1337,16 @@ class Printer {
         // Every reduction of the body, closed by the window's clause: over the rows of its partition, a NULL key one partition
         // and a float key by what it means (S5, S17). Only `over` compiles yet: pass 1 refuses the others by name.
         const { scope } = node;
-        if (scope.kind !== "over") return defect(`a window of ${scope.kind}`);
+        if (scope.kind === "roll") return defect(`a window of ${scope.kind}`);
         stage.windowed = true;
         const by = scope.by.map((key, i) => this.expr(key, below(at, "scope", "by", i), stage));
-        const clause: Frag = by.length ? ["PARTITION BY ", ...joined(by.map((key) => identity(key.sql, key.rt)), ", ")] : "";
+        const partition: Frag[] = by.length ? ["PARTITION BY ", ...joined(by.map((key) => identity(key.sql, key.rt)), ", ")] : [];
+        // `cum`: from the first row of the partition to the row, in its order, which pass 1 held to be total (S1), so a frame of rows
+        // is the frame of values (#254).
+        const ordered: Frag[] = scope.kind === "cum"
+          ? [by.length ? " " : "", "ORDER BY ", ...joined(scope.orderBy.map((key, i): Frag => [this.expr(key.expr, below(at, "scope", "orderBy", i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", "), " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"]
+          : [];
+        const clause: Frag = [...partition, ...ordered];
         const made = placed(node.body);
         const was = this.#joint;
         this.#joint = scope.support === "joint" && made.length > 1 ? this.#sample(made, below(at, "body"), stage) : undefined;

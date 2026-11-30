@@ -138,7 +138,6 @@ const NOT_COMPILED: readonly string[] = [
   "CoreOps.fillNull", "CoreOps.cast", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
   // What needs a window (M2): the scopes of decision 0041 that wait.
   "CommonKernels.shift", "NumericKernels.diff",
-  "AggOps.cum",
   // What issue #114 ruled (decisions/0037): windows (M2), and the built-ins, whose printer table is
   // A8's, but for the three a value list's search writes (A14). `cached` writes a grid that only a relative time reads, and its use resamples.
   "Frame.cached", "NumericKernels.pctChange", "AggOps.roll",

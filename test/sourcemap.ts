@@ -7,7 +7,8 @@
 //     and `verb` is the position on the chain of the plan node the path belongs to, the scan being 0: a join is on the chain of
 //     its left side, and its right side is a chain of its own (decision 0050);
 //   - the innermost entry at a piece of text names what asked for it: a slot its literal or parameter, the table its
-//     scan, LIMIT its limit, ORDER BY and the direction of a key their sort, GROUP BY its aggregate, HAVING a filter or a join,
+//     scan, LIMIT its limit, ORDER BY and the direction of a key their sort (or, in the clause of a window, the window's
+//     expressions), GROUP BY its aggregate, HAVING a filter or a join,
 //     WHERE a filter, an aggregate or a join, DISTINCT its distinct or a semi or anti join, the words of a join its join,
 //     the words of a stage and the alias of an output a plan node,
 //     and a qualified column a column node or a plan node;
@@ -142,8 +143,21 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/ ON \(/, planKind("join"), "the keys of a join");
   scan(/\bGROUP BY\b/, planKind("aggregate"), "GROUP BY");
   scan(/\bHAVING\b/, planKind("filter", "join"), "HAVING");
-  scan(/\bORDER BY\b/, planKind("sort"), "ORDER BY");
-  scan(/ (?:ASC|DESC) NULLS (?:FIRST|LAST)\b/, planKind("sort"), "the direction of a sort key", 1);
+  // Inside the clause of a window (` OVER (`), its order is the window's, written beside each reduction it holds (decision 0070).
+  const inWindow = (offset: number): boolean => {
+    for (let depth = 0, i = offset - 1; i >= 0; i--) {
+      if (text[i] === ")") depth++;
+      else if (text[i] === "(" && depth-- === 0) return text.endsWith(" OVER ", i);
+    }
+    return false;
+  };
+  const sortOrWindow = (offset: number) => (r: Resolved) => planKind("sort")(r) || (!r.isPlan && inWindow(offset));
+  for (const [re, what, skip] of [[/\bORDER BY\b/, "ORDER BY", 0], [/ (?:ASC|DESC) NULLS (?:FIRST|LAST)\b/, "the direction of a sort key", 1]] as const) {
+    for (const m of text.matchAll(new RegExp(re.source, "g"))) {
+      const r = kindAt(m.index + skip);
+      if (!r || !sortOrWindow(m.index)(r)) fault(`${what} at ${m.index} maps to ${r ? `${String(r.node["kind"])} (verb ${r.verb})` : "nothing"}: ${JSON.stringify(sql.slice(m.index, m.index + 40))}`);
+    }
+  }
   scan(/\bLIMIT\b/, planKind("limit"), "LIMIT");
   scan(/FROM `_*`\.`_*`/, planKind("scan"), "the table", 5);
   scan(/ AS `_*`/, (r) => r.isPlan, "an output's alias", 4);
