@@ -75,6 +75,19 @@ test("L3 [fixture]: pass 2 moves a predicate that reads one side of a join into 
   assert.notEqual(JSON.parse(placed(l.join(r, { on: "k" }).filter((row: Row) => row.d.widen().gt(row.d)))).left, "", "nor one of 38 digits or fewer");
 });
 
+test("L3, S6 [fixture]: after a join that takes the later of the two knownAt columns, a predicate on the left side's column stays after the join, which wrote the later there, and one on the right side's still moves (#246)", () => {
+  const kl = tableRef("db", "kl", { k: t.UInt32, at: t.DateTime("UTC"), x: t.Float64 }).withRoles({ knownAt: { column: "at" } });
+  const kr = tableRef("db", "kr", { k: t.UInt32, at: t.DateTime("UTC"), y: t.UInt8 }).withRoles({ knownAt: { column: "at" } });
+  for (const how of ["inner", "left"] as const) {
+    const moved = JSON.parse(placed(kl.join(kr, { on: "k", how, knownAt: "later" }).filter((w: Row) => [w.at.ge("2026-01-01T00:00:00Z"), w.x.gt(1), w.at_right.ge("2026-01-01T00:00:00Z")])));
+    assert.equal(moved.left, "(_chdf_0.`x` > {_chdf_p0:Float64})", how);
+    assert.equal(moved.right, how === "inner" ? "(_chdf_1.`at` >= {_chdf_p1:DateTime('UTC')})" : "", how);
+    assert.match(moved.after, how === "inner" ? /^\(greatest\(_chdf_\d\.`_chdf_l1`, _chdf_\d\.`_chdf_r1`\) >= \{_chdf_p2:DateTime\('UTC'\)\}\)$/ : /^\(if\(.*greatest.*\) >= \{_chdf_p1:DateTime\('UTC'\)\}\) AND /, how);
+  }
+  // Without the later of the two, the left side's column is its own, and its predicate moves.
+  assert.match(JSON.parse(placed(kl.join(kr, { on: "k" }).filter((w: Row) => w.at.ge("2026-01-01T00:00:00Z")))).left, /_chdf_0\.`at` >= /);
+});
+
 test("L3 [fixture]: in the source map (§10) a moved predicate maps to its filter, at its filter's position, and the plan's hash is the plan as written", () => {
   const frame = l.join(r, { on: "k" }).filter((row: Row) => [row.a.eq(row.a_right), row.x.gt(1), row.y.lt(3)]);
   const on = frame.sql();

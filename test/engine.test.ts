@@ -689,6 +689,15 @@ test("L12, S8 [fixture]: join({ knownAt: \"later\" }) writes the later of the tw
       }
     }
   }
+  // A filter on the column reads the later of the two, not the left side's own, with pass 2 as without it: 10:00 on the left of
+  // row 1 is 11:00 after the join (#246).
+  for (const how of ["inner", "left"] as const) {
+    const later = l.join(r, { on: "k", how, knownAt: "later" }).filter((w: any) => w.at.ge("2026-01-01T11:00:00Z")).select("id").sortBy("id");
+    for (const rewrites of [true, false]) {
+      const compiled = later.sql({ rewrites });
+      assert.deepEqual(db.query(compiled.sql, wireParams(compiled)).map((row) => row["id"]), how === "inner" ? ["1"] : ["1", "3"], `${how}, rewrites ${rewrites}`);
+    }
+  }
   // The control: the server's own greatest skips NULL unless told otherwise, so it alone is not the later of the two.
   if (legacy.length === 2) assert.deepEqual(db.query("SELECT greatest(toDateTime('2026-01-01 09:00:00', 'UTC'), CAST(NULL AS Nullable(DateTime('UTC')))) AS g SETTINGS least_greatest_legacy_null_behavior = 0")[0], { g: "2026-01-01 09:00:00" });
   // Two columns that are not of one type, NULL or not alike, do not make one.
