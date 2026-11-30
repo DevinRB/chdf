@@ -1222,8 +1222,11 @@ export function literal(value: unknown, type: unknown): Ex {
   return new Ex(lit(value, rt), "row", nullable(rt, false));
 }
 
-/** An instant whose server type is not known until it stands beside a column. */
-const INSTANT: RType = freeze({ kind: "time", nullable: false, text: "" });
+/**
+ * A relative time: "now" minus a length, sent as text in a slot typed `DateTime64(9, 'UTC')` (§11.3, decision 0068). Nanoseconds,
+ * so that no length and no now given is rounded, and the server compares it with a time of any precision exactly.
+ */
+export const INSTANT: RType = t.DateTime64(9, "UTC").rt;
 
 /** "Now" minus `back`: a node of the plan, bound when the query runs, so nothing here reads a clock (spec §11.3, L10). */
 export function ago(back: unknown): Ex {

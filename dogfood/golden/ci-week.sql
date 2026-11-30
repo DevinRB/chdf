@@ -1,7 +1,15 @@
 -- ci-week: How has CI behaved over the last seven days?
--- rung 1, written. Waits for: Compiling ago() and last()
+-- rung 3, answers
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(created_at.ge(ago(1w)).and(created_at.lt(ago(0ns))))
 --     .groupBy(conclusion: conclusion).agg(runs: count())
+-- plan 588ebaf2bdad4d52f3080aae76f182dc
+SELECT _chdf_0.`conclusion` AS `conclusion`, count() AS `runs` FROM `chdf`.`runs` AS _chdf_0 WHERE ((_chdf_0.`created_at` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (_chdf_0.`created_at` < {_chdf_now:DateTime64(9, 'UTC')})) GROUP BY _chdf_0.`conclusion`
+-- _chdf_ago0 DateTime64(9, 'UTC') = "1795003200000000000"
+-- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"
+-- on the fixture:
+--   conclusion	runs
+--   success	8
+--   failure	2

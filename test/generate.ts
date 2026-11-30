@@ -7,7 +7,7 @@
 // it in a child process. What it draws is decided by the seed alone.
 
 import { ChdfError } from "../src/errors.ts";
-import { Ex, count, law, literal, param } from "../src/expr.ts";
+import { Ex, ago, count, law, literal, param } from "../src/expr.ts";
 import { formula, within } from "../src/formula.ts";
 import { proofOf, tableRef, type Fr } from "../src/frame.ts";
 import { canonicalize } from "../src/plan.ts";
@@ -40,6 +40,8 @@ export type X =
   | { readonly x: "param"; readonly name: string; readonly type: string; readonly optional: boolean }
   /** The free `count()`. */
   | { readonly x: "count" }
+  /** `ago(back)`: now minus a length, measured from `REFERENCE_NOW` (§11.3). */
+  | { readonly x: "ago"; readonly back: string }
   /** `column.is.label`. */
   | { readonly x: "is"; readonly on: X; readonly label: string }
   | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
@@ -74,6 +76,8 @@ export type Step =
   | { readonly verb: "pipe" }
   /** `withRoles({ knownAt: { column } })`: when each row is known, which a join may keep (§8.1). It writes no SQL. */
   | { readonly verb: "knownAt"; readonly column: string }
+  /** `last(back, { on })`: the rows of the last `back` of time on a time column, measured from `REFERENCE_NOW` (§11.3). */
+  | { readonly verb: "last"; readonly back: string; readonly on: string }
   /** A law about the frame: proved, where the algebra or the types prove it, or else assumed (spec §8.3). It writes no SQL. */
   | { readonly verb: "expect"; readonly law: "unique" | "notNull"; readonly columns: readonly string[]; readonly assume: boolean }
   /**
@@ -109,6 +113,18 @@ export interface Case {
 
 /** The database every generated table is in. */
 export const DATABASE = "ref";
+
+/**
+ * The instant every generated plan is compiled and interpreted as of (§11.3): one of the pool's times, so that a relative time of no
+ * length, the upper bound of `last`, falls on a value a table holds.
+ */
+export const REFERENCE_NOW = "2026-01-01T00:00:00Z";
+export const REFERENCE_NOW_NS = BigInt(Date.parse(REFERENCE_NOW)) * 1_000_000n;
+/**
+ * How far back a relative time goes: a tick of each precision, and lengths that land on values of the pool, 1999-12-31 23:59:59 and
+ * the epoch, so that both sides of a bound are drawn. None reaches before 1677, where a relative time cannot be sent.
+ */
+const BACKS = ["1ns", "1ms", "1s", "1h", "1d", "820540801s", "820540800999ms", "20454d", "56d"];
 
 // ---- types ------------------------------------------------------------------------------
 
@@ -192,6 +208,9 @@ function build(x: X, row: Row, left?: Row): any {
     case "count":
       reached.add("count");
       return count();
+    case "ago":
+      reached.add("ago");
+      return ago(x.back);
     case "is": {
       const made = build(x.on, row, left).is?.[x.label];
       if (!(made instanceof Ex)) throw new ChdfError("E-NAME", `There is no label ${JSON.stringify(x.label)}.`);
@@ -361,6 +380,7 @@ export function applyStep(frame: Fr, step: Step): Fr {
       reached.add("Frame.untyped").add("Frame.typed");
       return frame.pipe((f) => f.untyped().typed());
     case "knownAt": return frame.withRoles({ knownAt: { column: step.column } });
+    case "last": return frame.last(step.back, { on: step.on });
     case "expect":
       reached.add(`law.${step.law}`);
       return frame.expect(step.law === "unique" ? law.unique(...(step.columns as [string])) : law.notNull(...(step.columns as [string])), step.assume ? { assume: true } : undefined);
@@ -458,6 +478,8 @@ export interface Options {
    * stream of its own. Default true. Without it a seed draws what it drew before.
    */
   readonly formulas?: boolean;
+  /** Draw relative times, `ago()` and `last`, from a stream of their own (#229). Default: yes. */
+  readonly relatives?: boolean;
   /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
   readonly types?: readonly string[];
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
@@ -519,6 +541,8 @@ class Drawing {
   readonly formulas: () => number;
   /** And one for the keys of an order that go against its first key (#210). None, unless given. */
   readonly turns: () => number;
+  /** And one for relative times, `ago()` beside a time and the verb `last` (#229). None, unless given. */
+  readonly relatives: () => number;
   readonly options: Options;
   frame: Fr;
   /** The parameters the step being drawn has made, with what each is bound to. */
@@ -527,7 +551,7 @@ class Drawing {
   late: string[] = [];
   #params = 0;
 
-  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1, formulas: () => number = () => 1, turns: () => number = () => 1) {
+  constructor(next: () => number, side: () => number, frame: Fr, options: Options, reductions: () => number = side, numerics: () => number = side, texts: () => number = () => 1, orders: () => number = () => 1, formulas: () => number = () => 1, turns: () => number = () => 1, relatives: () => number = () => 1) {
     this.next = next;
     this.side = side;
     this.reductions = reductions;
@@ -536,6 +560,7 @@ class Drawing {
     this.orders = orders;
     this.formulas = formulas;
     this.turns = turns;
+    this.relatives = relatives;
     this.frame = frame;
     this.options = options;
   }
@@ -566,6 +591,8 @@ class Drawing {
 
   /** What stands beside an expression of type `rt` in a comparison. `ordered`: in `lt` to `ge`, where an Enum has no order (S2). */
   operand(rt: RType, ordered = false): Arg {
+    // Beside a time, now and then, a relative time, from a stream of its own: a seed that draws none draws what it drew before.
+    if (rt.kind === "time" && this.relatives() < 0.4) return { x: "ago", back: BACKS[Math.floor(this.relatives() * BACKS.length)]! };
     const roll = this.next();
     const beside = this.frame.cols.filter((c) => peers(c.rt, rt) && !(ordered && c.rt.kind === "enum"));
     if (roll < 0.15 && beside.length) return { x: "col", name: this.pick(beside).name };
@@ -848,6 +875,12 @@ class Drawing {
   step(): Step[] {
     const cols = this.frame.cols;
     const names = cols.map((c) => c.name);
+    // Now and then, from the stream of relative times, the last stretch of time on a time column (§11.3).
+    const times = cols.filter((c) => c.rt.kind === "time");
+    if (times.length && this.relatives() < 0.12) {
+      const draw = <T>(from: readonly T[]): T => from[Math.floor(this.relatives() * from.length)]!;
+      return [{ verb: "last", back: draw(BACKS), on: draw(times).name }];
+    }
     const roll = this.next();
     this.bound = {};
     this.late = [];
@@ -902,7 +935,7 @@ export function generateSteps(seed: number, start: Fr, length: number, options: 
   return drawn(options, () => stepsOf(seed, start, length, options));
 }
 function stepsOf(seed: number, start: Fr, length: number, options: Options): Step[] {
-  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b), options.formulas === false ? () => 1 : rng(seed ^ 0x27d4eb2f), rng(seed ^ 0x165667b1));
+  const drawing = new Drawing(rng(seed), rng(seed ^ 0x2545f491), start, options, rng(seed ^ 0x9e3779b9), rng(seed ^ 0xc2b2ae35), rng(seed ^ 0x7f4a7c15), rng(seed ^ 0x85ebca6b), options.formulas === false ? () => 1 : rng(seed ^ 0x27d4eb2f), rng(seed ^ 0x165667b1), options.relatives === false ? () => 1 : rng(seed ^ 0xd3a2646c));
   const steps: Step[] = [];
   for (let made = 0, tries = 0; made < length && tries < length * 20; tries++) {
     let drawn: Step[];
@@ -973,6 +1006,9 @@ export function reductionCase(seed: number, options: Omit<Options, "accept"> = {
 }
 
 /** The types of a table made for the numerics: decimals of each size, integers of each width and sign, and a float. */
+/** The types of a table made for relative times (#229): instants of every precision the pool has, NULL or not, and two others. */
+export const TIME_TYPES: readonly string[] = ["DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Nullable(DateTime('UTC'))", "Nullable(DateTime64(3, 'UTC'))", "UInt8", "String"];
+
 const NUMERIC_TYPES = [
   "Decimal(9, 2)", "Decimal(18, 4)", "Decimal(38, 10)", "Nullable(Decimal(9, 2))", "Nullable(Decimal(18, 4))", "Nullable(Decimal(38, 10))", "Decimal(18, 4)", "Decimal(9, 2)",
   "Int32", "Int64", "UInt8", "UInt64", "Nullable(Int32)", "Int8", "Int128", "UInt128", "Int256", "UInt256", "Float64", "Nullable(Float64)", "Float32",

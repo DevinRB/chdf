@@ -140,9 +140,9 @@ test("L12 [property]: for every row of verbs.json, over generated roles and call
   // name leaves this list, and from then on every plan with it is held to the roles of the chain that wrote it.
   // An order-dependent reduction is there only where its order is total, which few cases draw, so it is held to the list and not to
   // being in it.
-  const NOT_LOWERED = ["ago() and last()", "asofJoin()", "ewm()", "first()", "last()", "latestBy()", "nanToNull()", "union()"];
+  const NOT_LOWERED = ["asofJoin()", "ewm()", "first()", "last()", "latestBy()", "nanToNull()", "union()"];
   assert.deepEqual([...waiting].filter((name) => !NOT_LOWERED.includes(name)), [], "pass 1 refuses by name a node this list does not know");
-  for (const name of ["ago() and last()", "asofJoin()", "latestBy()", "nanToNull()", "union()"]) assert.ok(waiting.has(name), `${name} is lowered now: take it out of the lists, and hold its plans to their roles`);
+  for (const name of ["asofJoin()", "latestBy()", "nanToNull()", "union()"]) assert.ok(waiting.has(name), `${name} is lowered now: take it out of the lists, and hold its plans to their roles`);
   // And every outcome: each role lost somewhere and kept somewhere, each refusal, a fold and a pick a filter held, standing through a union and a sum.
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
   const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];

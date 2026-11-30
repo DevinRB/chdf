@@ -10,7 +10,7 @@ import { reads, type Context, type Rule } from "../src/rewrite.ts";
 import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, applyStep, bindingsOf, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -200,7 +200,8 @@ export function planData(c: Case): Plan {
  * omitted then is one that is omitted (S26): the interpreter is handed both as bindings, and knows no flag.
  */
 export function reference(c: Case, watch?: Watch, exact = false): Answer {
-  return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), new Map([...bindingsOf(c), ...bindingsOf(c, true)]), watch, exact);
+  // As of the instant the server's query is compiled as of, so that a relative time is the same instant on both sides (§11.3).
+  return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), new Map([...bindingsOf(c), ...bindingsOf(c, true)]), watch, exact, REFERENCE_NOW_NS);
 }
 
 /** An engine with the generated tables in it. */
@@ -268,7 +269,7 @@ export class Lab {
    */
   check(c: Case, mutate: (sql: string) => string = (sql) => sql, options: { readonly rewrites?: boolean } = {}): Verdict {
     const frame = frameOf(c);
-    const compiled = frame.sql(options.rewrites === false ? { rewrites: false } : undefined);
+    const compiled = frame.sql({ now: REFERENCE_NOW, ...(options.rewrites === false ? { rewrites: false } : {}) });
     reached.add("Frame.sql");
     const required = compiled.unbound.filter((p) => p.required);
     if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
@@ -570,6 +571,11 @@ export function numericSample(seed: number): Case | undefined {
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = numericCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** A case over a table of times (`TIME_TYPES`), where relative times are drawn most: `ago()` beside a time, and `last` (#229). */
+export function timeSample(seed: number): Case {
+  return sample(seed, { types: TIME_TYPES }, "times");
 }
 
 export function sample(seed: number, options: Omit<Options, "accept"> = {}, key = ""): Case {

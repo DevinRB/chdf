@@ -15,7 +15,7 @@
 import type { Advisory, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, serverFunctions, type Functions } from "./classify.ts";
-import { Ex, ORDERED, Placeholder, count, noNaN, nodeType, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, count, noNaN, nodeType, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
@@ -36,7 +36,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|unary|bin|decimalDiv|cast|as|in|agg|call|aggCall|raw)$/;
+const LOWERED = /^(scan|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|agg|call|aggCall|raw)$/;
 /** The built-ins the printer lowers: what `search` writes (spec §4.4). Every other one refuses by name. */
 const BUILT = /^(str\.lower|str\.startsWith|str\.contains)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
@@ -84,7 +84,7 @@ function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean;
   return option && `${node.kernel}({ ${option} })`;
 }
 /** The verb or operator a user wrote, where the node does not carry its name. */
-const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", relativeTime: "ago() and last", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
+const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
 const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
 
 /**
@@ -108,6 +108,8 @@ function compiles(root: PlanNode, first = false): void {
       : node.kind !== "agg" ? undefined
       : reduction(node as Parameters<typeof reduction>[0]);
     if (waits) notYet(`Compiling ${waits}`);
+    // How far back a relative time is, is a length and not a node.
+    if (node.kind === "relativeTime") continue;
     // The roles a declaration holds and the laws an `expect` states are data: a measure has a kind and so has a law, and neither is a node.
     if (node.kind === "annotate" || node.kind === "expect") todo.push((value as { source: unknown }).source);
     // What depends on the order of rows, passed over now, and every reduction have their expressions looked into, and not their scope
@@ -246,6 +248,9 @@ class Binder {
       case "param":
         this.#use(node, undefined, criterion);
         return new Ex(node, "row", nodeType.get(node)!, false);
+      // A parameter of the printer's own, bound where the plan runs (§11.3): the plan says only how far back it is.
+      case "relativeTime":
+        return new Ex(node, "row", INSTANT, false);
       case "unary":
         return (ex(node.arg) as unknown as Call)[METHOD[node.op]!]!();
       case "cast": {
@@ -500,13 +505,14 @@ export function bothZeros(items: readonly string[]): readonly string[] {
  * The whole compiler: pass 1, pass 2 unless `rewrites` is false, and the SQL of what they give (spec §10). Every plan pass 1 binds
  * has a lowering, so nothing refuses after it but the kernel, which refuses a rewrite that changed what none may (`confirm`).
  */
-export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration, options?: { readonly rewrites?: boolean }): Compiled {
+export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, quantize?: FixedDuration, options?: { readonly rewrites?: boolean; readonly now?: bigint }): Compiled {
+  const now = options?.now;
   const bound = bind(root, sources, bindings);
   // A law that only a query can check is the plan's, and pass 1 takes it; the query that checks it is not written yet.
   const pending = bound.proof.laws.find((law) => law.pending);
   if (validates(root)) notYet("Compiling join({ validate: true })", "The query that counts the duplicates of a join's right side is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state the join's cardinality with expect.");
   if (pending) notYet(`Compiling expect(law.${pending.law.kind}(...), { check: true })`, "The query that checks a law where the plan runs is written with the terminals (W4, https://github.com/DevinRB/chdf/issues/44). Meanwhile, state it with { assume: true }.");
-  if (options?.rewrites === false) return print(bound, quantize);
+  if (options?.rewrites === false) return print(bound, quantize, undefined, now);
   // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
   // A rule asks what pass 1 found, and is never answered by binding a part of the plan again: under other rules than the plan's,
@@ -526,9 +532,9 @@ export function compile(root: PlanNode, sources: ReadonlyMap<string, readonly Co
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
     return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.message})`, { suggestion: fixFor("E-INTERNAL") });
   }
-  if (again === bound) return print(bound, quantize);
+  if (again === bound) return print(bound, quantize, undefined, now);
   confirm(bound, again);
-  return print(again, quantize, { bound, origin: rewritten.origin });
+  return print(again, quantize, { bound, origin: rewritten.origin }, now);
 }
 
 /**
