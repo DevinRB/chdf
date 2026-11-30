@@ -18,8 +18,8 @@ built     catalog
 specified connect                      W1 #41
 built     tableRef
 specified toLocal                      M5 #49
-built     toSource
-built     parseSource
+built     toSource (chdf/source)
+built     parseSource (chdf/source)
 built     guide (chdf/guide)
 specified DecimalValue.unscaled        W2 #42
 specified DecimalValue.scale           W2 #42

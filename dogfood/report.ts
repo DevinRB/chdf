@@ -11,7 +11,8 @@
 //   3 answers   the SQL runs on the engine; the answer on the fixture is pinned
 
 import { appendFileSync, readFileSync } from "node:fs";
-import { ChdfError, toSource } from "../src/index.ts";
+import { ChdfError } from "../src/index.ts";
+import { toSource } from "../src/source.ts";
 import { said } from "../src/info.ts";
 import { parseBudgets } from "../tools/budgets.ts";
 import { readLaws, runTests, suite } from "../tools/laws.ts";
@@ -172,7 +173,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     "| --- | --- | --- |",
     ...parseBudgets(readFileSync(new URL("../BUDGETS.md", import.meta.url), "utf8")).map((b) => `| \`${b.id}\` | ${b.pinned.toLocaleString("en-US")} | ${b.margin === "ceiling" ? "ceiling" : `±${b.margin * 100}%`} |`),
     "",
-    "Tracked performance & bundle work: `#40` (S3 core split), `#268` (PERF1 Pass 2 projection pushdown), `#269` (PERF2 `arrayMap` benchmark), `#270` (PERF3 CTE/ewm advisories), `#170` (L13 wide-chain SQL).",
+    "Tracked performance & bundle work: `#268` (PERF1 Pass 2 projection pushdown), `#269` (PERF2 `arrayMap` benchmark), `#270` (PERF3 CTE/ewm advisories), `#170` (L13 wide-chain SQL).",
     "",
     `**${answering} of ${answers.length}** questions answer.`,
     "",

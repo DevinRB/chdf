@@ -10,7 +10,8 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./guide": "./src/guide.ts"
+    "./guide": "./src/guide.ts",
+    "./source": "./src/source.ts"
   },
   "scripts": {
     "gates": "node tools/gates.ts",

@@ -1,4 +1,5 @@
-// Canonical source (spec §5.4, decision 0060): `toSource` prints a plan as one fluent chain, and `parseSource` reads that
+// chdf/source: canonical source entry point (spec §3.2, §5.4; decisions 0060, 0066, 0076).
+// `toSource` prints a plan as one fluent chain, and `parseSource` reads that
 // text back without eval. What it reads is plain data handed to `loadPlan`, which refuses what it refuses (L11, L13): the
 // source is a spelling of the plan, one to one, and checks nothing the loader does not.
 //
@@ -11,11 +12,12 @@
 // is `$name`, with `[]` for a list, `?` where it may be omitted and `:Type` where it has one; an operator is the method
 // that writes it; a duration is `5m`; anything else is written as the plan holds it, in records `{ k: v }` and lists `[a]`.
 
-import type { LoadOptions } from "../spec/contracts.ts";
+import type * as C from "../spec/contracts.ts";
 import { fail } from "./errors.ts";
 import { BINARY, UNARY, KERNELS, RANKED } from "./expr.ts";
 import { MAX_DEPTH, loadPlan } from "./load.ts";
 import type { Plan } from "./plan.ts";
+import { takes } from "./takes.ts";
 
 type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
 type Obj = { readonly [key: string]: Json };
@@ -53,7 +55,7 @@ const isDuration = (value: Obj): boolean => {
 };
 
 /** The text of a plan (contracts: `toSource`). */
-export function toSource(plan: Plan): string {
+function toSourceImpl(plan: Plan): string {
   if (!isObj(plan) || !isObj((plan as unknown as Obj)["root"])) return fail("E-TYPE", "toSource takes a plan: what toIR() or loadPlan gives.");
   const grid = plan.quantize ? ` grid ${duration(plan.quantize as unknown as Obj)}` : "";
   return `chdf ${plan.irVersion}${grid}\n${chain(plan.root as unknown as Obj, true, 0)}\n`;
@@ -191,7 +193,7 @@ type Read = Json | Grouping;
 type Arg = { readonly name?: string; readonly value: Read };
 
 /** The plan a source text spells, read without eval and loaded (contracts: `parseSource`). */
-export function parseSource(source: string, options: LoadOptions): Plan {
+function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
   if (typeof source !== "string") return fail("E-TYPE", "parseSource takes the text toSource gives.");
   const limit = 4 * (options?.maxDepth ?? MAX_DEPTH) + 16;
   let i = 0;
@@ -476,3 +478,6 @@ export function parseSource(source: string, options: LoadOptions): Plan {
   if (i < source.length) refuse("text after the plan");
   return loadPlan({ irVersion: version, root, ...(quantize ? { quantize } : {}) }, options);
 }
+
+export const toSource = takes("toSource", 1, toSourceImpl) as unknown as typeof C.toSource;
+export const parseSource = takes("parseSource", "2 mode allowFunctions maxNodes maxDepth", parseSourceImpl) as unknown as typeof C.parseSource;

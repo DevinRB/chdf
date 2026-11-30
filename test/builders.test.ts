@@ -14,6 +14,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
+import * as sourceEntry from "../src/source.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
@@ -319,8 +320,8 @@ test("issue #154: every member that is built refuses one argument more than its 
     sql: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     expr: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     canonicalize: [() => lib, plan],
-    toSource: [() => lib, plan],
-    parseSource: [() => lib, (lib["toSource"] as (p: unknown) => string)(plan), { mode: "safe" }],
+    toSource: [() => sourceEntry as unknown as Record<string, unknown>, plan],
+    parseSource: [() => sourceEntry as unknown as Record<string, unknown>, sourceEntry.toSource(plan), { mode: "safe" }],
     planHash: [() => lib, plan],
     rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],
     "TypeSpecs.Decimal": [() => t, 18, 4],
@@ -471,11 +472,12 @@ test("issue #154: every member that is built refuses one argument more than its 
   // `guide()` belongs to the entry point chdf/guide, which imports no code (decision 0022): it takes no argument and
   // has no option to drop, and is the one built member this does not hold.
   const apart = new Set(["guide (chdf/guide)"]);
+  const bareName = (name: string): string => name.replace(/ \([^)]+\)$/, "");
   const contracts = takesOf();
-  const walked = coverage().members.filter((m) => m.status === "built" && !apart.has(m.name) && contracts.has(m.name));
+  const walked = coverage().members.filter((m) => m.status === "built" && !apart.has(m.name) && contracts.has(bareName(m.name)));
   assert.ok(walked.length > 140, `every callable member that is built: ${walked.length}`);
-  assert.deepEqual(walked.filter((m) => !(m.name in calls)).map((m) => m.name), [], "each built member has a call here");
-  assert.deepEqual(Object.keys(calls).filter((name) => !walked.some((m) => m.name === name)), [], "each call here is of a built member");
+  assert.deepEqual(walked.filter((m) => !(bareName(m.name) in calls)).map((m) => bareName(m.name)), [], "each built member has a call here");
+  assert.deepEqual(Object.keys(calls).filter((name) => !walked.some((m) => bareName(m.name) === name)), [], "each call here is of a built member");
 
   const call = (name: string, args: readonly unknown[]): unknown => {
     const [receiver] = calls[name]!;
@@ -505,7 +507,8 @@ test("issue #154: every member that is built refuses one argument more than its 
   };
   const found: Record<string, string> = {};
   const expected: Record<string, string> = {};
-  for (const { name } of walked) {
+  for (const member of walked) {
+    const name = bareName(member.name);
     const { most, options } = contracts.get(name)!;
     const args = calls[name]!.slice(1);
     found[`${name}: as its contract shows`] = code(() => call(name, args));

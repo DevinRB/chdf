@@ -3004,10 +3004,18 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
 }
 export declare function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S>;
 
-/** A plan as one canonical chain of source text (§5.4). `parseSource(toSource(plan))` is `plan`. */
+/**
+ * `chdf/source` (§3.2, §5.4): one of the two exports of that entry point, and
+ * not an export of `chdf`, so that the core does not carry canonical-source
+ * printing and parsing. A plan as one canonical chain of source text:
+ * `parseSource(toSource(plan))` is `plan`.
+ */
 export declare function toSource(plan: Plan): string;
 
-/** Parses a chain with the safe evaluator: no `eval`, and the same checks and limits as `loadPlan`. */
+/**
+ * `chdf/source` (§3.2, §5.4): parses a canonical chain with the safe
+ * evaluator: no `eval`, and the same checks and limits as `loadPlan`.
+ */
 export declare function parseSource(source: string, options: LoadOptions): Plan;
 
 /**
