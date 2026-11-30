@@ -1,0 +1,14 @@
+-- slowest-when: When did each workflow's slowest run start, and how did it end? Of runs as slow, the first.
+-- rung 3, answers
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .groupBy(workflow: workflow).agg(started: created_at.first(orderBy: [duration_s.desc(), created_at.asc(), id.asc()]), conclusion: conclusion.first(orderBy: [duration_s.desc(), created_at.asc(), id.asc()]), duration_s: duration_s.max())
+--     .sortBy(workflow.asc())
+-- plan 0f77ca83248217eb041a6f13a01919c6
+SELECT _chdf_0.`workflow` AS `workflow`, argMaxOrNull(_chdf_0.`created_at`, tuple(_chdf_0.`duration_s`, bitNot(toUInt32(_chdf_0.`created_at`)), bitNot(_chdf_0.`id`))) AS `started`, argMaxOrNull(_chdf_0.`conclusion`, tuple(_chdf_0.`duration_s`, bitNot(toUInt32(_chdf_0.`created_at`)), bitNot(_chdf_0.`id`))) AS `conclusion`, maxOrNull(_chdf_0.`duration_s`) AS `duration_s` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- on the fixture:
+--   workflow	started	conclusion	duration_s
+--   ci	2026-11-22 08:00:00	failure	70
+--   dependabot-updates	2026-11-24 07:00:00	success	55
+--   dogfood	2026-11-24 06:00:00	success	34

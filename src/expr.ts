@@ -222,10 +222,20 @@ const order = (spec: unknown): readonly SortKey[] => freeze(list(spec).map((key)
  * An order given, or none: then the verb that takes the reduction writes the frame's event time and tie-break into the plan
  * (`withOrder`, spec §8.5). An empty list gives none.
  */
-const ordered = (options: { orderBy?: unknown } | undefined): Options => {
+const ordered = (options: { orderBy?: unknown } | undefined, kernel: string): Options => {
   const keys = options?.orderBy === undefined ? [] : order(options.orderBy);
+  // A key that goes against the first key's direction is written so that it sorts the other way, which a text, a UUID and an IPv6
+  // cannot be (#210). A key given by name has its type where the plan compiles, and pass 1 gives this method the keys again.
+  const given = keys.length ? list(options!.orderBy) : [];
+  keys.forEach((key, i) => {
+    const by = given[i] instanceof Ex ? given[i] : given[i] !== null && typeof given[i] === "object" ? (given[i] as { by?: unknown }).by : undefined;
+    if (key.dir === keys[0]!.dir || !(by instanceof Ex) || TURNS.test(by.rt.kind) || by.rt.text === "IPv4") return;
+    notYet(`Compiling ${kernel}() over an order whose keys go in both directions, with ${by.rt.text || "a value of no known type"} against the first key's direction`, "Give that key the first key's direction, or reverse every key: first in one order is last in the other.");
+  });
   return keys.length ? { orderBy: keys } : {};
 };
+/** The types of a key that can go against the first key of an order: those whose values a function turns over exactly (#210). */
+const TURNS = /^(int|float|decimal|bool|date|time|enum)$/;
 /** The kernels whose answer depends on the order of rows (S1). */
 export const ORDERED = /^(first|last|ewm)$/;
 
@@ -855,8 +865,8 @@ export class Ex {
   /** NULL for no values. */
   sumOrNull(): Ex { return this.sum({ minCount: 1 }); }
   /** The first and the last value in the order given, or in the frame's own (S1). */
-  first(options?: { orderBy?: unknown }): Ex { return this.#reduce("first", nullable(this.rt), ordered(options)); }
-  last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", nullable(this.rt), ordered(options)); }
+  first(options?: { orderBy?: unknown }): Ex { return this.#reduce("first", nullable(this.rt), ordered(options, "first")); }
+  last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", nullable(this.rt), ordered(options, "last")); }
   /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. */
   shift(n: unknown = 1, options?: { by?: unknown; orderBy?: unknown }): Ex {
     if (this.grain !== "row") fail("E-COMBO", "shift applies to a row expression.");
@@ -922,7 +932,7 @@ export class Ex {
       if (by.rt.kind === "date") notYet("ewm() with a halflife in time over a Date");
       if (by.rt.kind !== "time" && by.rt.kind !== "any") fail("E-TYPE", `ewm with a halflife in time measures it on the first key of its order, and that key is ${name(by.rt)}, not a time.`, { suggestion: "Order by a time column first, or give the halflife in rows: { rows: n }." });
     }
-    return this.#stat("ewm", { halflife, ...ordered(options) });
+    return this.#stat("ewm", { halflife, ...ordered(options, "ewm") });
   }
 
   // ---- combinators: offered on reductions -------------------------------------

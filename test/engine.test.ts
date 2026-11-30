@@ -2192,6 +2192,87 @@ test("S1, S3, S4 [fixture]: ewm is Σ wᵢxᵢ / Σ wᵢ over the rows with a va
   assert.deepEqual(Object.values(db.typed(compiled.sql, wireParams(compiled)).types), Array(5).fill("Nullable(Float64)"));
 });
 
+/**
+ * Four rows that `n` tells apart, with a key of every type that can go against the first key of an order (#210), each at the ends of
+ * its range: the smallest in row 1 and the largest in row 2. Rows 3 and 4 stand either side of zero or of the epoch, where a key turned
+ * over by the wrong function would cross: a Date32 and a DateTime64 before 1970, a decimal and an Int128 below zero, a UInt64 above
+ * 2^63, the two zeros of a Float32, and an Enum16's negative numbers. `g` is one value, so the second key decides.
+ */
+const turnedTable = (() => {
+  let made = false;
+  const columns = { g: t.String, n: t.UInt8, b: t.Bool, d: t.Date, d32: t.Date32, dt: t.DateTime("UTC"), t64: t.DateTime64(3, "UTC"), dec: t.Decimal(9, 2), ip: t.IPv4, big: t.Int128, u64: t.UInt64, f32: t.Float32, e16: t.Enum("lo", "m", "z", "hi") };
+  return () => {
+    if (!made) {
+      db.exec("CREATE TABLE market.turned (g String, n UInt8, b Bool, d Date, d32 Date32, dt DateTime('UTC'), t64 DateTime64(3, 'UTC'), dec Decimal(9, 2), ip IPv4, big Int128, u64 UInt64, f32 Float32, e16 Enum16('lo' = -32768, 'm' = -1, 'z' = 0, 'hi' = 32767)) ENGINE = Memory");
+      db.exec(`INSERT INTO market.turned VALUES
+        ('a', 1, false, '1970-01-01', '1900-01-01', '1970-01-01 00:00:00', '1900-01-01 00:00:00.000', -5.5, '0.0.0.0', -170141183460469231731687303715884105728, 0, -inf, 'lo'),
+        ('a', 2, true, '2149-06-06', '2299-12-31', '2106-02-07 06:28:15', '2262-01-01 00:00:00.000', 9999999.99, '255.255.255.255', 170141183460469231731687303715884105727, 18446744073709551615, inf, 'hi'),
+        ('a', 3, true, '2000-01-01', '1969-12-31', '2000-01-01 00:00:00', '1969-12-31 23:59:59.999', 0, '10.0.0.1', 0, 1, 0, 'z'),
+        ('a', 4, false, '1999-12-31', '1970-01-01', '1999-12-31 23:59:59', '1970-01-01 00:00:00.000', -0.01, '9.255.255.255', -1, 9223372036854775808, -0., 'm')`);
+      made = true;
+    }
+    return tableRef("market", "turned", columns).expect(law.unique("n"), { assume: true });
+  };
+})();
+
+test("S1, S2, S5 [fixture]: first, last and ewm over an order whose keys go in both directions: a key against the first key's direction sorts the other way at the ends of its range and either side of zero, its NULLs and NaNs where S2 places them whichever way it goes, its ties broken by the next key; whatever the settings (#210)", () => {
+  const by = (...keys: unknown[]) => ({ orderBy: keys });
+  // Of the turned table, by hand: each key descending puts row 2 first and row 1 last, and over rows 3 and 4 it puts first the row
+  // whose key is larger: 3 for the Date, the DateTime, the decimal, the address, the Int128 and the Enum, and 4 for the Date32,
+  // the DateTime64 and the UInt64. The zeros of the Float32 tie, and the Bool ties over rows 2 and 3, so n decides: 3 first,
+  // ascending. With the first key descending and the key ascending, the other way round, and n descending.
+  const turned = turnedTable();
+  const names = ["b", "d", "d32", "dt", "t64", "dec", "ip", "big", "u64", "f32", "e16"] as const;
+  const keyed = (r: any) => Object.fromEntries(names.flatMap((c) => [
+    [`${c}_f`, r.n.first(by("g", { by: c, dir: "desc" }, "n"))],
+    [`${c}_l`, r.n.last(by("g", { by: c, dir: "desc" }, "n"))],
+    [`${c}_w`, r.n.first(by("g", { by: c, dir: "desc" }, "n")).where(r.n.ge(3))],
+    [`${c}_r`, r.n.first(by({ by: "g", dir: "desc" }, c, { by: "n", dir: "desc" }))],
+    [`${c}_rw`, r.n.last(by({ by: "g", dir: "desc" }, c, { by: "n", dir: "desc" })).where(r.n.ge(3))],
+  ]));
+  const larger: Record<(typeof names)[number], string> = { b: "3", d: "3", d32: "4", dt: "3", t64: "4", dec: "3", ip: "3", big: "3", u64: "4", f32: "3", e16: "3" };
+  const turnedDue = Object.fromEntries(names.flatMap((c) => [
+    [`${c}_f`, "2"], [`${c}_l`, c === "b" ? "4" : "1"], [`${c}_w`, larger[c]],
+    // Ascending, ties by n descending: the smallest first, which for the Bool is row 4 of rows 1 and 4, and the larger last, which
+    // for the tied zeros is row 3.
+    [`${c}_r`, c === "b" ? "4" : "1"], [`${c}_rw`, larger[c]],
+  ]));
+  // Of the ordered table (the rows above): s ascending, NULLs last, puts 'a' (3), 'b' (1, 6), 'c' (4), NULL (2, 5).
+  //   k descending against it, NULLs last: within 'b', -inf (6) before NULL (1); within NULL, 0 (5) before NaN (2). NULLs first: 1, 6 and 2, 5.
+  //   With s descending and k ascending against it: within 'b', -inf (6) before NULL (1); within NULL, 0 (5) before NaN (2). NULLs first: 1, 6 and 2, 5.
+  //   e descending against g: a = 2 (1, 4), b = 1 (2, 5), c = -3 (3, 6). x descending, NULLs last: 60 (6) ... NULL (1, 5); NULLs first: 1 ... 20 (2).
+  //   e ascending, then ts descending against it with NULLs first: 3, 6 | 5, 2 | 4, 1; NULLs last: 6, 3 | 5, 2 | 4, 1.
+  //   g descending, ts ascending against it, n descending: rows 5 and 6 tie at 3:00, and n puts 6 first.
+  const ordered = orderedTable();
+  const measures = (r: any) => ({
+    ks0: r.n.first(by("s", { by: "k", dir: "desc" }, "n")), ks1: r.n.last(by("s", { by: "k", dir: "desc" }, "n")),
+    kb0: r.n.first(by("s", { by: "k", dir: "desc" }, "n")).where(r.s.eq("b")), kb1: r.n.first(by("s", { by: "k", dir: "desc", nulls: "first" }, "n")).where(r.s.eq("b")),
+    kn0: r.n.first(by("s", { by: "k", dir: "desc" }, "n")).where(r.s.isNull()), kn1: r.n.first(by("s", { by: "k", dir: "desc", nulls: "first" }, "n")).where(r.s.isNull()),
+    kd0: r.n.first(by({ by: "s", dir: "desc" }, "k", { by: "n", dir: "desc" })).where(r.s.eq("b")), kd1: r.n.first(by({ by: "s", dir: "desc" }, { by: "k", nulls: "first" }, { by: "n", dir: "desc" })).where(r.s.eq("b")),
+    kd2: r.n.first(by({ by: "s", dir: "desc" }, "k", { by: "n", dir: "desc" })).where(r.s.isNull()), kd3: r.n.first(by({ by: "s", dir: "desc" }, { by: "k", nulls: "first" }, { by: "n", dir: "desc" })).where(r.s.isNull()),
+    e0: r.n.first(by("g", { by: "e", dir: "desc" }, "n")), e1: r.n.last(by("g", { by: "e", dir: "desc" }, "n")),
+    x0: r.n.first(by("g", { by: "x", dir: "desc" }, "n")), x1: r.n.last(by("g", { by: "x", dir: "desc" }, "n")),
+    x2: r.n.first(by("g", { by: "x", dir: "desc", nulls: "first" }, "n")), x3: r.n.last(by("g", { by: "x", dir: "desc", nulls: "first" }, "n")),
+    t0: r.n.first(by("e", { by: "ts", dir: "desc", nulls: "first" }, "n")), t1: r.n.first(by("e", { by: "ts", dir: "desc" }, "n")), t2: r.n.last(by("e", { by: "ts", dir: "desc" }, "n")),
+    t3: r.n.first(by({ by: "g", dir: "desc" }, "ts", { by: "n", dir: "desc" })).where(r.n.ge(5)), t4: r.n.last(by({ by: "g", dir: "desc" }, "ts", { by: "n", dir: "desc" })).where(r.n.ge(5)),
+  });
+  const due = { ks0: "3", ks1: "2", kb0: "6", kb1: "1", kn0: "5", kn1: "2", kd0: "6", kd1: "1", kd2: "5", kd3: "2", e0: "1", e1: "6", x0: "6", x1: "5", x2: "1", x3: "2", t0: "3", t1: "6", t2: "1", t3: "6", t4: "5" };
+  // An ewm whose order goes both ways is the ewm of that order: n descending after g, and n descending after a time.
+  const ewm = (xs: readonly number[], ds: readonly number[], h: number): number => {
+    const ws = ds.map((d) => 2 ** (-d / h));
+    return xs.reduce((sum, x, i) => sum + x * ws[i]!, 0) / ws.reduce((sum, w) => sum + w, 0);
+  };
+  const smoothed = (r: any) => ({
+    r2: r.x.ewm({ halflife: { rows: 2 }, orderBy: ["g", { by: "n", dir: "desc" }] }),
+    t1: r.x.ewm({ halflife: "1h", orderBy: ["ts", { by: "n", dir: "desc" }] }),
+  });
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(turned.groupBy("g").agg(keyed as never), settings), [{ g: "a", ...turnedDue }], `turned, ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(ordered.groupBy("g").agg(measures as never), settings), [{ g: "a", ...due }], `ordered, ${JSON.stringify(settings)}`);
+    near(db.run(ordered.groupBy("g").agg(smoothed as never).select("r2", "t1"), settings), [{ r2: ewm([60, 40, 30, 20], [3, 2, 1, 0], 2), t1: ewm([20, 40, 60], [2, 0.5, 0], 1) }], `ewm, ${JSON.stringify(settings)}`);
+  }
+});
+
 test("S1, S5 [fixture]: an order by a float key that grouping proved unique is total on the engine: the zeros are one group and the NaNs another, which the order's tuple places as S2 does, NULL apart, whatever the settings (decision 0058)", () => {
   const floats = floatsTable();
   // Of x: NaN in three bit patterns (k 1 to 3, max 3), 0 and -0 (4, 5: max 5), 1 (6, 7: max 7). Of n: NaN (1, 3: 3), NULL (2, 7: 7), 0 and -0 (4, 5: 5), 1 (6).

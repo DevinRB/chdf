@@ -257,6 +257,20 @@ export const questions: readonly Question[] = [
         .sortBy("workflow"),
   },
   {
+    id: "slowest-when",
+    asks: "When did each workflow's slowest run start, and how did it end? Of runs as slow, the first.",
+    // An order whose keys go both ways (#210): the longest first, and of runs as long, the earliest, then the lower id, which the
+    // model says tell a workflow's runs apart (dogfood/tables.ts), so the order is total.
+    frame: () =>
+      runs
+        .groupBy("workflow")
+        .agg((r) => {
+          const slowest = { orderBy: [{ by: "duration_s", dir: "desc" as const }, "created_at", "id"] };
+          return { started: r.created_at.first(slowest), conclusion: r.conclusion.first(slowest), duration_s: r.duration_s.max() };
+        })
+        .sortBy("workflow"),
+  },
+  {
     id: "laws",
     asks: "How many rows of LAWS.md are checked at their recorded evidence, by the milestone that needs them?",
     frame: () =>
