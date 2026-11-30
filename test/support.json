@@ -66,12 +66,6 @@
           "failed": 0,
           "failing": []
         },
-        "enable_analyzer=0": {
-          "status": "pass",
-          "passed": 138,
-          "failed": 0,
-          "failing": []
-        },
         "min_count_to_compile_expression=0": {
           "status": "pass",
           "passed": 138,
@@ -132,12 +126,6 @@
           "failing": []
         },
         "sql_compatible_division_for_integers=1": {
-          "status": "pass",
-          "passed": 138,
-          "failed": 0,
-          "failing": []
-        },
-        "enable_analyzer=0": {
           "status": "pass",
           "passed": 138,
           "failed": 0,

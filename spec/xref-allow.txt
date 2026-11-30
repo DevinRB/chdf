@@ -15,6 +15,7 @@ arrayFold
 changeable_in_readonly
 dictGet
 divideDecimal
+enable_analyzer
 enable_nullable_tuple_type
 formatDateTime
 framing_output_format

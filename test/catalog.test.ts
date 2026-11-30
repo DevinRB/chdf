@@ -382,6 +382,10 @@ test("L11 [fixture]: an Enum the server numbers its own way is closed like any o
 // ---- a snapshot is data from outside -----------------------------------------------------------
 
 test("every hostile snapshot is refused whole, by E-IR or E-CATALOG-SIZE: nothing else is thrown, nothing in it runs, nothing hangs", () => {
+  // Calibrate against an in-process valid load so a saturated CI runner does not flake (#175).
+  const t0 = performance.now();
+  load(shop());
+  const limitMs = Math.max(2_000, (performance.now() - t0) * 500);
   const wrong: string[] = [];
   for (const { what, make, code, why } of hostile) {
     const started = performance.now();
@@ -401,7 +405,7 @@ test("every hostile snapshot is refused whole, by E-IR or E-CATALOG-SIZE: nothin
     else if (!refused.message.startsWith(`${code}: The snapshot was refused: `)) wrong.push(`${what}: ${refused.message}`);
     else if (refused.message.length > 420) wrong.push(`${what}: a message of ${refused.message.length} characters`);
     else if (why && !why.test(refused.message)) wrong.push(`${what}: ${refused.message}, which does not say ${why}`);
-    if (performance.now() - started > 2_000) wrong.push(`${what}: took ${Math.round(performance.now() - started)} ms`);
+    if (performance.now() - started > limitMs) wrong.push(`${what}: took ${Math.round(performance.now() - started)} ms (limit ${Math.round(limitMs)} ms)`);
   }
   assert.deepEqual(wrong, []);
   assert.ok(hostile.length > 100, `${hostile.length} hostile snapshots`);

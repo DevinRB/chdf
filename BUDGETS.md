@@ -101,7 +101,7 @@ When an entry point is built, it gets a row in the first table and a measurement
 
 On TypeScript 5.0 the wide-catalog program costs **306 622 instantiations**, a check time of 1.4 to 2.1 s and 176 MB. `npm run budgets` measures it beside the rows above and prints it as "measured, not held".
 
-It is not in the first table because of what it would cost every commit. Timed in alternation with the same run without `type cost`, on four shared cores, the gate adds a median of 0.3 s with the current compiler alone and 1.7 s with the floor beside it, and several seconds when the machine is busy: one more single-threaded compiler in a run that already has more processes than cores. AGENTS.md promises about five seconds for all of them.
+It is not in the first table because of what it would cost every commit. Timed in alternation with the same run without `type cost`, on four shared cores, the gate adds a median of 0.3 s with the current compiler alone and 1.7 s with the floor beside it, and several seconds when the machine is busy: one more single-threaded compiler in a run that already has more processes than cores (`npm run gates` already takes four to six minutes on a shared machine).
 
 The gate runs whichever compilers have rows. To hold the floor too, add these two rows to the first table and nothing else:
 
