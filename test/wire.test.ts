@@ -322,8 +322,33 @@ test("W1: mock transport runs connect(), attach(), collect(), doctor(), disconne
   assert.equal(result.col("n").get(0), 7);
   assert.equal(result.col("s").get(0), "ok");
   assert.equal(result.meta.complete, true);
+  assert.equal(result.meta.schemaDrift, undefined);
   assert.equal(seenQueries.length, 1);
   assert.equal(seenQueries[0]!.params.find((p) => p.name === "min")?.value, "5");
+
+  // Schema drift (§6.2) is reported when server returns a different type than the offline frame expected.
+  const drifted = conn.attach(tableRef("probe", "listed", { n: t.Int64, s: t.String }));
+  const driftedRes = await drifted.collect();
+  assert.deepEqual(driftedRes.meta.schemaDrift, [{ column: "n", expected: "Int64", actual: "UInt32" }]);
+
+  // In-flight deduplication returns cache: "inflight" to the coalesced caller (§9.7, §11.2).
+  let slowCalls = 0;
+  const slowTransport = createMockTransport({
+    catalog: snapshot,
+    execute: async () => {
+      slowCalls++;
+      await new Promise((r) => setTimeout(r, 25));
+      return payload;
+    },
+  });
+  const slowConn = await connect({ url: "http://mock.invalid", transport: slowTransport });
+  const slowFrame = slowConn.attach(offline);
+  const [firstRes, secondRes] = await Promise.all([slowFrame.collect(), slowFrame.collect()]);
+  assert.equal(slowCalls, 1);
+  assert.equal(firstRes.meta.cache, "none");
+  assert.equal(secondRes.meta.cache, "inflight");
+  assert.equal(secondRes.col("n").get(0), 7);
+  await slowConn.disconnect();
 
   // UnopenedTable outside eager scope throws E-UNOPENED on verbs until open().
   const lazy = conn.table("other_db", "unopened_tbl");
@@ -407,6 +432,27 @@ test("W1: §9.4 failure detection catches HTTP errors, HTTP 200 exception header
     () => decodeRowBinaryRaw(new Uint8Array(0)),
     (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
   );
+  // Malformed 0-column header with trailing bytes fails cleanly instead of looping.
+  assert.throws(
+    () => decodeRowBinaryRaw(new Uint8Array([0, 1])),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+
+  // Legitimate HTTP 200 RowBinary string data containing ClickHouse exception text must NOT false-positive as E-SERVER.
+  const benignText = "Code: 42. DB::Exception: harmless log message";
+  const benignRb = await chdbRowBinary(`SELECT '${benignText}' AS msg`);
+  const benignVerified = verifyResponsePayload({
+    status: 200,
+    exceptionCodeHeader: null,
+    exceptionTagHeader: null,
+    summaryHeader: '{"result_rows":"1"}',
+    body: benignRb,
+    codec: "row_binary",
+    framed: false,
+    queryId: "q_benign",
+  });
+  const benignTbl = decodeRowBinary(benignVerified.payload, emptyMeta("q_benign"));
+  assert.equal(benignTbl.col("msg").get(0), benignText);
 });
 
 test("W1: Scheduler enforces concurrency cap and latest-wins slot abort", async () => {

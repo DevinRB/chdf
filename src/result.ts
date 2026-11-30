@@ -284,6 +284,8 @@ export class ColumnImpl {
 
 strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss" });
 
+export const WITH_META = Symbol("withMeta");
+
 export class TableImpl {
   readonly #numRows: number;
   readonly #columns: readonly ResultColumn[];
@@ -291,14 +293,22 @@ export class TableImpl {
   readonly #cols: readonly ColumnImpl[];
   readonly #byName: ReadonlyMap<string, ColumnImpl>;
   readonly #state: DetachState;
+  readonly #inits: readonly ColumnInit[];
 
-  constructor(numRows: number, colInits: readonly ColumnInit[], meta: ResultMeta) {
-    this.#state = { detached: false };
+  constructor(numRows: number, colInits: readonly ColumnInit[], meta: ResultMeta, state: DetachState = { detached: false }) {
+    this.#state = state;
+    this.#inits = colInits;
     this.#numRows = numRows;
     this.#cols = colInits.map((init) => new ColumnImpl(init, this.#state));
     this.#columns = Object.freeze(this.#cols.map((c) => c.info));
     this.#byName = new Map(this.#cols.map((c) => [c.info.name, c]));
     this.#meta = Object.freeze(meta);
+  }
+
+  /** @internal Return a view over the same buffers and detach state with updated metadata (e.g. cache: "inflight"). */
+  [WITH_META](patch: Partial<ResultMeta>): TableImpl {
+    checkDetached(this.#state);
+    return new TableImpl(this.#numRows, this.#inits, { ...this.#meta, ...patch }, this.#state);
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }

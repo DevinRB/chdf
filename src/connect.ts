@@ -11,6 +11,7 @@ import type {
   DoctorReport,
   ExecOptions,
   OverflowMode,
+  ResultColumn,
   ResultMeta,
   RoleOverlay,
   Table as ResultTable,
@@ -23,6 +24,7 @@ import { fail, notYet } from "./errors.ts";
 import { Ex, lit, row } from "./expr.ts";
 import { Fr, Table, UnopenedTable, attachFrame, sourceFrame, type FrameExecutor } from "./frame.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
+import { WITH_META, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { userName, type Col } from "./sql.ts";
 import { takes } from "./takes.ts";
@@ -269,10 +271,18 @@ export function buildConnection(
             ledger: compiled.ledger,
           };
 
+          const expectedCols: readonly ResultColumn[] | undefined =
+            frame.cols.length > 0 && frame.cols.every((c) => c.rt.kind !== "any" && c.rt.kind !== "opaque")
+              ? frame.cols.map((c) => {
+                  const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
+                  return { name: c.name, typeText, dtype: parseDtype(typeText) };
+                })
+              : undefined;
+
           const table =
             response.codec !== "row_binary" && response.codec !== "json_compact" && arrow
-              ? arrow.decode(bytes, meta)
-              : decodeRowBinary(bytes, meta);
+              ? arrow.decode(bytes, meta, expectedCols)
+              : decodeRowBinary(bytes, meta, expectedCols);
 
           // §9.4 Rule 7: compare buffered row count against X-ClickHouse-Summary when readable.
           if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && table.numRows !== wireInfo.expectedRows) {
@@ -283,8 +293,8 @@ export function buildConnection(
         { key: dedupKey, slot: execOptions?.slot, signal: execOptions?.signal },
       );
 
-      if (deduped && decoded.meta.cache !== "inflight") {
-        return decoded;
+      if (deduped && decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
+        return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
       }
       return decoded;
     },

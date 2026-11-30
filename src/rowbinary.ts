@@ -17,6 +17,7 @@ import {
   DecimalValueImpl,
   InstantValueImpl,
   TableImpl,
+  buffersOfStorage,
   computeSchemaDrift,
   decodeUtf8Slice,
   readWide,
@@ -448,6 +449,7 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
           const fin = child.finish(total);
           const finalOffsets = offsets.slice(0, count + 1);
           const extra = new Set<ArrayBuffer>([finalOffsets.buffer as ArrayBuffer]);
+          buffersOfStorage(fin.storage, extra);
           if (fin.validity) extra.add(fin.validity.buffer as ArrayBuffer);
           if (fin.extraBuffers) for (const b of fin.extraBuffers) extra.add(b);
           return {
@@ -493,10 +495,16 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
           const kFin = keyReader.finish(total);
           const vFin = valReader.finish(total);
           const finalOffsets = offsets.slice(0, count + 1);
+          const extra = new Set<ArrayBuffer>([finalOffsets.buffer as ArrayBuffer]);
+          for (const fin of [kFin, vFin]) {
+            buffersOfStorage(fin.storage, extra);
+            if (fin.validity) extra.add(fin.validity.buffer as ArrayBuffer);
+            if (fin.extraBuffers) for (const b of fin.extraBuffers) extra.add(b);
+          }
           return {
             storage: { kind: "nested" },
             nullCount: 0,
-            extraBuffers: [finalOffsets.buffer as ArrayBuffer],
+            extraBuffers: [...extra],
             readValue: (row) => {
               const start = finalOffsets[row]!;
               const stop = finalOffsets[row + 1]!;
@@ -520,9 +528,16 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
         z() { for (const c of children) c.z(); },
         finish(count: number) {
           const fins = children.map((c) => c.finish(count));
+          const extra = new Set<ArrayBuffer>();
+          for (const fin of fins) {
+            buffersOfStorage(fin.storage, extra);
+            if (fin.validity) extra.add(fin.validity.buffer as ArrayBuffer);
+            if (fin.extraBuffers) for (const b of fin.extraBuffers) extra.add(b);
+          }
           return {
             storage: { kind: "nested" },
             nullCount: 0,
+            ...(extra.size ? { extraBuffers: [...extra] } : {}),
             readValue: (row) => Object.freeze(fins.map((f) => (f.validity && ((f.validity[row >> 3]! >> (row & 7)) & 1) === 0 ? null : f.readValue(row)))),
           };
         },
@@ -685,6 +700,7 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
 
   const dtypes = types.map(parseDtype);
   const readers = dtypes.map((dt, i) => makeReader(dt, types[i]!));
+  if (colCount === 0 && p < end) truncated("unexpected data after 0-column header");
   let rows = 0;
   while (p < end) {
     for (let i = 0; i < colCount; i++) readers[i]!.r();

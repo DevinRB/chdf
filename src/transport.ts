@@ -278,15 +278,6 @@ export function verifyResponsePayload(input: {
       const exc = parseServerException(block.message);
       fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: input.queryId } });
     }
-    // Check bare trailing ClickHouse exception text when headers are stripped/untagged.
-    if (input.body.length > 0) {
-      const tailSlice = input.body.length > 4096 ? input.body.subarray(input.body.length - 4096) : input.body;
-      const tailText = decodeLatin1(tailSlice);
-      if (/Code:\s*\d+\.\s*DB::Exception:/.test(tailText)) {
-        const exc = parseServerException(decodeUtf8(tailSlice));
-        fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: input.queryId } });
-      }
-    }
   }
 
   // Rule 6: Format structural check for ArrowStream.
