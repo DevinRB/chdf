@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, t, tableRef } from "../src/index.ts";
+import { ChdfError, denseRank, rank, rowNumber, t, tableRef } from "../src/index.ts";
 import { derive, DATABASE } from "../tools/reductions.ts";
 import type { ReductionsFile } from "../tools/data.ts";
 
@@ -17,8 +17,8 @@ test("§5.3 [property]: every cell of reductions.json is what running the SQL ch
   assert.deepEqual(derived.problems, [], `on ${derived.server}`);
   assert.deepEqual(derived.cells.map((cell) => [id(cell), cell.result]), file.cells.map((cell) => [id(cell), cell.result]), `on ${derived.server}: the cells derived here are not the cells reductions.json holds`);
   assert.deepEqual(derived.unknown.map((cell) => [id(cell), cell.waits]), file.unknown.map((cell) => [id(cell), cell.waits]));
-  // The cells of scope none, of over since #253, of cum since #254, and of roll.rows since #255.
-  assert.equal(file.cells.length, 240);
+  // The cells of scope none, of over since #253, of cum since #254, and of roll.rows since #255, of 18 kernels since #256.
+  assert.equal(file.cells.length, 288);
   assert.ok(file.servers.length >= 3, `established on ${file.servers.join(", ")}`);
 });
 
@@ -30,6 +30,7 @@ test("§5.3 [fixture]: pass 1 compiles a reduction of scope none exactly where i
       case "cov": case "corr": case "wavg": return r.x[name](r.y);
       case "quantile": return r.x.quantile(0.5);
       case "ewm": return r.x.ewm({ halflife: { rows: 2 } });
+      case "rowNumber": case "rank": case "denseRank": return ({ rowNumber, rank, denseRank } as any)[name]();
       default: return r.x[name]();
     }
   };
@@ -58,5 +59,5 @@ test("§5.3 [fixture]: pass 1 compiles a reduction of scope none exactly where i
     else if (result === "unknown") assert.equal(refused?.code, "E-CAPABILITY", `${cell} is not established, and pass 1 ${refused ? `refuses it with ${refused.code}` : "compiles it"}`);
     else assert.equal(refused?.code, (result as { error: string }).error, cell);
   }
-  assert.equal(asked, 60);
+  assert.equal(asked, 72);
 });

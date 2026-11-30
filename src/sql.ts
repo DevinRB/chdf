@@ -283,7 +283,13 @@ const span = (at: At, ...body: Frag[]): Span => new Span(at, body);
  * Where an aggregate function's call closes: nothing in an aggregation, and the window's clause, ` OVER (...)`, inside a window
  * (S17). Every call `#agg` writes ends with one, so a reduction is written once and is a window function where its scope makes it one.
  */
-class Over {}
+class Over {
+  /** A rank's own order, written after the window's partition (decision 0073). */
+  readonly order: Frag | undefined;
+  constructor(order?: Frag) {
+    this.order = order;
+  }
+}
 const OVER = new Over();
 /** Where an aggregate function's call opens: what `u8` writes inside it, under a window, is written as it is outside one. */
 class Call {}
@@ -298,6 +304,8 @@ class Windowed {
   }
 }
 const EMPTY: ReadonlySet<string> = new Set();
+/** The server's window functions for the ranks. */
+const RANK_FUNCTIONS: Readonly<Record<string, string>> = { rowNumber: "row_number", rank: "rank", denseRank: "dense_rank" };
 const joined = (items: readonly Frag[], between: string): Frag[] => items.flatMap((item, i) => (i ? [between, item] : [item]));
 
 interface Spanned { readonly start: number; end: number; readonly at: At }
@@ -324,7 +332,9 @@ function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
     } else if (next instanceof Call) calls++;
     else if (next instanceof Over) {
       calls--;
-      if (windows.length) todo.push([" OVER (", windows[windows.length - 1]!, ")"]);
+      const clause = windows[windows.length - 1];
+      const bare = clause === undefined || clause === "" || (Array.isArray(clause) && clause.length === 0);
+      if (windows.length) todo.push([" OVER (", clause!, next.order ? [bare ? "" : " ", "ORDER BY ", next.order] : "", ")"]);
     } else if (typeof next === "string" || next instanceof Ref) {
       const text = typeof next === "string" ? (next.includes(U8) ? next.replace(U8_MARKS, windows.length && calls === 0 ? "$1" : "toUInt8($1)") : next) : next.text;
       out.push(text);
@@ -1403,6 +1413,12 @@ class Printer {
     const condition: Frag | undefined = own && this.#joint ? ["(", own, " AND ", this.#joint, ")"] : (own ?? this.#joint);
     const first = node.args[0];
     if (node.kernel === "count" && !first) return { sql: condition ? [CALL, "countIf(", condition, ")", OVER] : [CALL, "count()", OVER], rt: UINT64 };
+    // A rank, alone under over (pass 1): the server's own, in the rank's order after the window's partition, its keys written as a
+    // sort writes them, so that NULL and NaN stand where S2 puts them and keys tie where they compare equal (decision 0073).
+    if (RANK_FUNCTIONS[node.kernel]) {
+      const order = joined((node.options.orderBy ?? []).map((key, i): Frag => [this.expr(key.expr, below(at, "options", "orderBy", i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", ");
+      return { sql: [CALL, `${RANK_FUNCTIONS[node.kernel]}()`, new Over(order)], rt: UINT64 };
+    }
     if (!first) return defect(node.kernel);
     const inputs = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
     // Each argument as the kernel takes it: over the rows the condition keeps, which can then be NULL (decision 0006).

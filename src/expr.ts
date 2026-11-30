@@ -26,6 +26,7 @@ export const ROUNDINGS = ["half_away_from_zero", "truncate"] as const;
 export const KERNELS = {
   count: "1", sum: "1 minCount", mean: "1", min: "1", max: "1", nunique: "1 approx", quantile: "1 p! approx",
   std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", ewm: "1 halflife! orderBy",
+  rowNumber: "0 orderBy", rank: "0 orderBy", denseRank: "0 orderBy",
 } as const;
 
 /** What a built-in holds in `args` after its receiver, and the options it may carry. */
@@ -238,6 +239,8 @@ const ordered = (options: { orderBy?: unknown } | undefined, kernel: string): Op
 const TURNS = /^(int|float|decimal|bool|date|time|enum)$/;
 /** The kernels whose answer depends on the order of rows (S1). */
 export const ORDERED = /^(first|last|ewm)$/;
+/** The ranks: a row's place in the order of its partition, kernels only under `over` (decision 0065, decision 0073). */
+export const RANKED = /^(rowNumber|rank|denseRank)$/;
 
 /**
  * `root` with every `first`, `last` and `ewm` that has no order given the order `keys`: what a verb that takes reductions writes
@@ -260,7 +263,7 @@ export function withOrder(root: Node, keys: readonly SortKey[]): Node {
     if (value === null || typeof value !== "object") return set(value);
     const node = value as { kind?: string; kernel?: string; options?: Options };
     if (node.kind === "lambda") return set(value);
-    if (node.kind === "agg") return set(ORDERED.test(node.kernel!) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
+    if (node.kind === "agg") return set((ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
     // A running reduction given no order takes it too (§8.5, #254), and what it reduces is looked into as well.
     const scope = (node as { scope?: Scope }).scope;
     if (node.kind === "window" && scope?.kind === "cum" && scope.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, orderBy: keys }) });
@@ -944,6 +947,7 @@ export class Ex {
   /** Restricts the reduction to matching rows. */
   where(predicate: unknown): Ex {
     if (this.node.kind !== "agg") return fail("E-COMBO", "where applies to a single reduction.");
+    if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} is a row's place among the rows of its partition, and takes no condition (spec §5.3).`, { suggestion: "Filter the rows before the projection that ranks them." });
     const { node, rt } = row(predicate, "The predicate of where");
     if (!isBool(rt)) fail("E-TYPE", "where takes a row predicate.");
     const condition: Node = this.node.where ? freeze({ kind: "bin", op: "AND", lhs: this.node.where, rhs: node }) : node;
@@ -951,6 +955,7 @@ export class Ex {
   }
   distinct(): Ex {
     if (this.node.kind !== "agg") return fail("E-COMBO", "distinct applies to a single reduction.");
+    if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} is a row's place in an order, and has no values to take once (spec §5.3).`, { suggestion: "denseRank() counts the distinct places before a row." });
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
     if (this.node.args.length === 0) return fail("E-COMBO", "count() has no argument, so it has no distinct values.", { suggestion: "Count the distinct values of a column: r.x.count().distinct(), which is r.x.nunique()." });
     // A distinct value stands in many rows, so it has no one place in an order (decision 0058).
@@ -1064,6 +1069,9 @@ export class Ex {
 
   #scope(scope: Scope, rt: RType = this.rt): Ex {
     if (this.grain !== "agg") fail("E-COMBO", `${scope.kind} applies to a reduction: there is nothing here to give a scope.`);
+    // A rank is a place among every row of a partition: under over, and alone, since a joint sample would rank fewer rows (S21).
+    const rank = rankIn(this.node);
+    if (rank && (scope.kind !== "over" || this.node.kind !== "agg")) fail("E-COMBO", `${rank} is a row's place among the rows of its partition: it stands alone under over (spec §5.3, decision 0073).`, { suggestion: `${rank}({ orderBy }).over({ by }), and arithmetic on it after over.` });
     return this.#derive(freeze({ kind: "window", body: this.node, scope: freeze(scope) }), rt, "row");
   }
 
@@ -1286,6 +1294,30 @@ export const law = freeze({
 /** The number of rows, as a reduction (S3). */
 export function count(): Ex {
   return new Ex(freeze({ kind: "agg", kernel: "count", args: freeze([]), options: freeze({}), where: null, distinct: false }), "agg", UINT64, false);
+}
+
+/**
+ * `rowNumber`, `rank` and `denseRank` (decision 0073): with no order given, the verb writes the frame's event time and tie-break into
+ * the plan (`withOrder`, spec §8.5), as for first.
+ */
+export function ranking(kernel: "rowNumber" | "rank" | "denseRank", options?: unknown): Ex {
+  const spec = (options === undefined ? {} : given(options, kernel, "orderBy")) as { orderBy?: unknown };
+  // Written as a sort writes its keys, each in its own direction: no key need be turned over, as one of first's is (#210).
+  const keys = spec.orderBy === undefined ? [] : order(spec.orderBy);
+  return new Ex(freeze({ kind: "agg", kernel, args: freeze([]), options: freeze(keys.length ? { orderBy: keys } : {}), where: null, distinct: false }), "agg", UINT64, false);
+}
+
+/** The first rank in an expression, or nothing. A loop, so depth costs no stack (L13). */
+export function rankIn(root: Node): string | undefined {
+  const todo: unknown[] = [root];
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object") continue;
+    const node = value as { kind?: string; kernel?: string };
+    if (node.kind === "agg" && RANKED.test(node.kernel!)) return node.kernel;
+    todo.push(...Object.values(value));
+  }
+  return undefined;
 }
 
 export function checkParamName(name: unknown): string {

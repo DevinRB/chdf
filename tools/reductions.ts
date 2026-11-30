@@ -13,7 +13,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Engine } from "../dogfood/engine.ts";
 import { establish } from "../src/bind.ts";
-import { ChdfError, count, law, t, tableRef } from "../src/index.ts";
+import { ChdfError, count, denseRank, law, rank, rowNumber, t, tableRef } from "../src/index.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { wireParams } from "../src/wire.ts";
 import { cellSql, compare, tableData } from "../test/differential.ts";
@@ -62,6 +62,11 @@ const MEASURES: Readonly<Record<string, (r: Row) => readonly any[]>> = {
   first: (r) => [r.x.first({ orderBy: "n" }), r.w.first({ orderBy: { by: "n", dir: "desc" } }), r.i.first({ orderBy: [{ by: "ts", nulls: "first" }, "n"] })],
   last: (r) => [r.x.last({ orderBy: "n" }), r.w.last({ orderBy: { by: "n", dir: "desc" } }), r.i.last({ orderBy: [{ by: "ts", nulls: "first" }, "n"] })],
   ewm: (r) => [r.x.ewm({ halflife: { rows: 2 }, orderBy: "n" }), r.i.ewm({ halflife: { rows: 1 }, orderBy: { by: "n", dir: "desc" } }), r.w.ewm({ halflife: "1h", orderBy: ["ts", "n"] })],
+  // rowNumber in an order n makes total; rank and denseRank by x, whose NaN, NULLs and two zeros tie where S2 and S5 say, and by the
+  // time, descending, which ties too, with NULLs first (decision 0073).
+  rowNumber: () => [rowNumber({ orderBy: "n" }), rowNumber({ orderBy: [{ by: "ts", nulls: "first" }, { by: "n", dir: "desc" }] })],
+  rank: () => [rank({ orderBy: "x" }), rank({ orderBy: [{ by: "ts", dir: "desc", nulls: "first" }] })],
+  denseRank: () => [denseRank({ orderBy: "x" }), denseRank({ orderBy: [{ by: "ts", dir: "desc", nulls: "first" }] })],
 };
 
 const label = (db: Engine): string => `${db.target.url ? "ClickHouse" : "embedded"} ${db.version()}`;
@@ -99,7 +104,7 @@ export function derive(db: Engine = new Engine()): Derived {
     const measures = (r: Row) => {
       const made = MEASURES[cell.kernel]!(r)
         // count() has no argument, and under distinct it is E-COMBO at the node: the cell is count(x)'s.
-        .filter((m) => !(distinct && m.node.kind === "agg" && m.node.args.length === 0))
+        .filter((m) => !(distinct && m.node.kind === "agg" && m.node.kernel === "count" && m.node.args.length === 0))
         .map((m) => (where ? m.where(r.k.eq(1)) : m))
         .map((m) => (distinct ? m.distinct() : m));
       return Object.fromEntries(made.map((m, i) => [`m${i}`, m]));

@@ -3,6 +3,9 @@ built     canonicalize
 built     planHash
 built     rolesOf
 built     count
+built     rowNumber
+built     rank
+built     denseRank
 built     lit
 built     param
 built     ago

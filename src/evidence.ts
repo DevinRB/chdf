@@ -3,8 +3,8 @@
 // A frame carries, beside its roles, what is known to tell its rows apart: key sets, each with how strongly it holds.
 // From them follow two refusals and one report:
 //
-//   - `E-ORDER`: an operation whose answer depends on the order of rows (`first`, `last`, `ewm`, `shift`, `cum`, a
-//     window of rows) whose order, with its partition, covers no key set (S1, L7);
+//   - `E-ORDER`: an operation whose answer depends on the order of rows (`first`, `last`, `ewm`, `rowNumber`, `shift`,
+//     `cum`, a window of rows) whose order, with its partition, covers no key set (S1, L7), or a rank with no order at all;
 //   - `E-LAW`: a law stated with `expect` that the algebra and the types do not prove, where its author did not accept
 //     a check or an assumption (§8.3);
 //   - the ledger: every law with its verdict, and everything the plan relied on without proof.
@@ -77,9 +77,11 @@ interface Site {
   readonly partition: readonly string[];
   /** As written; empty where none was given, and the frame's event time and tie-break are the order (S1). */
   readonly orderBy: readonly SortKey[];
+  /** `rank` and `denseRank` need an order and not a total one: rows that tie share a place, however they are taken (decision 0073). */
+  readonly partial?: true;
 }
 
-const KERNEL: Readonly<Record<string, string>> = { first: "first", last: "last", ewm: "ewm" };
+const KERNEL: Readonly<Record<string, string>> = { first: "first", last: "last", ewm: "ewm", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank" };
 /** Every order-dependent operation in an expression, with the partition it is evaluated in. A loop, so depth costs no stack (L13). */
 function sites(root: Node, partition: readonly string[], out: Site[]): void {
   const todo: (readonly [unknown, readonly string[]])[] = [[root, partition]];
@@ -105,7 +107,7 @@ function sites(root: Node, partition: readonly string[], out: Site[]): void {
       todo.push([node.body, by]);
       continue;
     }
-    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `the ${node.kernel} of ${node.args[0] ? describe(node.args[0]) : "the rows"}`, partition: within, orderBy: node.options.orderBy ?? [] });
+    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `the ${node.kernel} of ${node.args[0] ? describe(node.args[0]) : "the rows"}`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}) });
     for (const inner of Object.values(node)) todo.push([inner, within]);
   }
 }
@@ -271,6 +273,7 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
         refused ??= new ChdfError("E-ORDER", `${capital(site.what)} depends on the order of rows, and has none: no orderBy is given and the frame has no event time (S1).`, { suggestion: "Pass orderBy, or declare eventTime with tieBreakSeq." });
         continue;
       }
+      if (site.partial) continue;
       const columns = new Set([...site.partition, ...order]);
       // The order a builder wrote where none was given is the frame's event time and tie-break (§8.5), and is named so.
       const clock = own.roles.eventTime !== undefined ? [own.roles.eventTime, ...(own.roles.tieBreakSeq !== undefined ? [own.roles.tieBreakSeq] : [])] : [];
@@ -355,7 +358,8 @@ function typed(root: unknown): Extract<Node, { kind: "as" | "call" | "aggCall" |
     const part = todo.pop();
     if (part === null || typeof part !== "object") continue;
     if (/^(as|call|aggCall|raw)$/.test((part as Node).kind)) out.push(part as Extract<Node, { kind: "as" | "call" | "aggCall" | "raw" }>);
-    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+    // In the order of the keys' names, not of their making: a node a builder made and the same node loaded list them alike (L15).
+    for (const inner of Array.isArray(part) ? part : Object.keys(part).sort().map((key) => (part as Record<string, unknown>)[key])) todo.push(inner);
   }
   return out;
 }

@@ -73,6 +73,7 @@
 + chdf 0.5.0\nscan(market, trades).select(r: sql('lower(', name, ')'), e: sql())
 + chdf 0.5.0\nscan(market, trades).select(c: case({ then: 'a':String, when: x.gt(1:Int8) }, else: 'b':String), d: case(), e: case(else: 1:Int8))
 + chdf 0.5.0\nscan(market, trades).select(w: price.sum().window({ by: ['s'], frame: null, orderBy: [] }), s: price.shift(1, by: [s], orderBy: [ts.asc()]), t: price.shift(-1))
++ chdf 0.5.0\nscan(market, trades).select(r: rowNumber(orderBy: [ts.asc()]).window({ by: [s], kind: 'over', support: 'joint' }), k: rank( orderBy: [price.desc()] ), d: denseRank())
 + chdf 0.5.0\nscan(market, trades).select(q: a.decimalDiv(b, rounding: 'truncate', scale: 4), r: a.decimalDiv(b))
 + chdf 0.5.0\nscan(market, trades).agg(a: price.quantile(0.5:Float64, interpolation: 'linear'), b: qty.count().where(qty.gt(100:UInt32)).distinct(), c: count().where(x), d: count(skipNull: true), e: x.sum().where(a).where(b))
 + chdf 0.5.0\nscan(market, trades).agg(f: price.last(orderBy: [ts.asc(), seq.asc()]), g: price.ewm(halflife: { rows: 5 }, orderBy: [ts.asc()]), h: x.cov(y, ddof: 1))

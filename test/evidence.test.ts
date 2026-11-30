@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Ledger, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, law, loadPlan, t } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, rank, rowNumber, t } from "../src/index.ts";
 import { snapshot, tablesOf } from "./roles.ts";
 
 const NONE: TableRoles = { inferred: {}, annotated: {} };
@@ -72,6 +72,12 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
     assert.equal(compiled(trades.select((r: any) => ({ v: make(r, "sym") }))), total, what);
     assert.equal(compiled(trades.select((r: any) => ({ v: make(r, []) }))), "E-ORDER", what);
   }
+  // A rank (decision 0073): rowNumber needs a total order, and rank and denseRank only an order, since rows that tie share a place.
+  assert.equal(compiled(trades.select(() => ({ v: rowNumber({ orderBy: "ts" }).over({ by: "sym" }) }))), "E-ORDER");
+  assert.equal(compiled(trades.select(() => ({ v: rowNumber().over({ by: "sym" }) }))), "SQL");
+  assert.equal(compiled(trades.select(() => ({ v: rank({ orderBy: "px" }).over() }))), "SQL");
+  assert.equal(compiled(trades.select(() => ({ v: denseRank({ orderBy: "px" }).over({ by: "sym" }) }))), "SQL");
+  assert.equal(compiled(tables().trades.select(() => ({ v: rank().over() }))), "E-ORDER");
   // A reduction in a window is evaluated in the window's partition, which compiles under over (#253), and its order is written by
   // the projection that takes it, as an aggregation writes it (§8.5); a window over time has no order of rows to need.
   assert.equal(compiled(trades.select((r: any) => ({ v: r.px.first().over({ by: "sym" }) }))), "SQL");

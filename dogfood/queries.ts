@@ -9,7 +9,7 @@
 // `last()` (§11.3). Nothing here reads a clock: the report gives every question
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
-import { ago, count, expr, fn, law, param, t, type CompiledQuery, type Plan } from "../src/index.ts";
+import { ago, count, expr, fn, law, param, rank, t, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, members, pulls, runs } = db.chdf;
@@ -324,6 +324,17 @@ export const questions: readonly Question[] = [
         .assign((r) => ({ last3_s: r.duration_s.mean().roll({ rows: 3, by: "workflow", minPeriods: 3 }) }))
         .select("workflow", "created_at", "id", "duration_s", "last3_s")
         .sortBy("workflow", "created_at", "id"),
+  },
+
+  {
+    id: "slowest-runs",
+    asks: "Which were each workflow's three slowest runs, runs as slow sharing a place?",
+    frame: () =>
+      runs
+        .assign(() => ({ place: rank({ orderBy: [{ by: "duration_s", dir: "desc" }] }).over({ by: "workflow" }) }))
+        .filter((r) => r.place.le(3))
+        .select("workflow", "place", "id", "duration_s")
+        .sortBy("workflow", "place", "id"),
   },
 
   // ---- Not compiled yet. The report says what each waits for. ------------------

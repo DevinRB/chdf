@@ -7,7 +7,7 @@
 // it in a child process. What it draws is decided by the seed alone.
 
 import { ChdfError } from "../src/errors.ts";
-import { Ex, ago, count, law, literal, param } from "../src/expr.ts";
+import { Ex, ago, count, law, literal, param, ranking } from "../src/expr.ts";
 import { formula, within } from "../src/formula.ts";
 import { proofOf, tableRef, type Fr } from "../src/frame.ts";
 import { canonicalize } from "../src/plan.ts";
@@ -40,6 +40,8 @@ export type X =
   | { readonly x: "param"; readonly name: string; readonly type: string; readonly optional: boolean }
   /** The free `count()`. */
   | { readonly x: "count" }
+  /** `rowNumber`, `rank` or `denseRank` in an order (decision 0073). */
+  | { readonly x: "rank"; readonly kernel: "rowNumber" | "rank" | "denseRank"; readonly orderBy: readonly SortSpec[] }
   /** `ago(back)`: now minus a length, measured from `REFERENCE_NOW` (§11.3). */
   | { readonly x: "ago"; readonly back: string }
   /** `column.is.label`. */
@@ -208,6 +210,9 @@ function build(x: X, row: Row, left?: Row): any {
     case "count":
       reached.add("count");
       return count();
+    case "rank":
+      reached.add(x.kernel);
+      return ranking(x.kernel, { orderBy: x.orderBy.map((key) => ({ ...key, by: typeof key.by === "string" ? key.by : build(key.by, row, left) })) });
     case "ago":
       reached.add("ago");
       return ago(x.back);
@@ -899,6 +904,14 @@ class Drawing {
         // Now and then a running or a rolling one, in the order of a key set the frame proves unique, each key with its NULLs placed
         // and a direction of its own: the order is total whatever the partition (S1, #254, #255).
         const sets = proofOf(this.frame).unique.filter((set) => set.verdict === "proved" && set.keys.length > 0 && set.keys.every((name) => this.frame.cols.some((c) => c.name === name && /^(int|float|decimal|string|date|time|bool|enum|uuid|ipv4|ipv6)$/.test(c.rt.kind))));
+        // Now and then a rank: rank and denseRank in the order of a column or two, any, and rowNumber in the order of a key set (#256).
+        const sortable = this.frame.cols.filter((c) => /^(int|float|decimal|string|date|time|bool|enum|uuid|ipv4|ipv6)$/.test(c.rt.kind)).map((c) => c.name);
+        if (sortable.length && this.windows() < 0.25) {
+          const kernel = sets.length && this.windows() < 0.4 ? "rowNumber" : draw(["rank", "denseRank"] as const);
+          const keys = kernel === "rowNumber" ? draw(sets).keys : [...new Set(Array.from({ length: 1 + Math.floor(this.windows() * 2) }, () => draw(sortable)))];
+          const orderBy = keys.map((key) => ({ by: key, dir: draw(["asc", "desc"] as const), nulls: draw(["first", "last"] as const) }));
+          return call("over", { x: "rank", kernel, orderBy }, { o: by.length ? { by } : {} });
+        }
         if (sets.length && this.windows() < 0.6) {
           const orderBy = draw(sets).keys.map((key) => ({ by: key, dir: draw(["asc", "desc"] as const), nulls: draw(["first", "last"] as const) }));
           // Running, or rolling over a few rows, NULL below a count of them now and then (S21, #255).

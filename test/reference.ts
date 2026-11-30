@@ -60,7 +60,7 @@ export const INDETERMINATE = {
   "decimal-past-256": "Decimal arithmetic with an operand of more than 128 bits, a decimal of more than 38 digits or an integer of 256 bits, at the end of what 256 bits or 76 digits hold: a sum, a difference or a product that leaves 256 bits wraps or fails, a quotient whose guard digit passes 76 digits fails, one by a divisor of 76 digits can be wrong, and a comparison rescales past the width (§17, decision 0045).",
   "float-mod-range": "A float's mod where the whole quotient is past 2^53: the product it is taken from is not exact, and what the multiplication loses decides the result (S14, decision 0045).",
   "float-statistic-step": "A floordiv or a mod of a float made of a var, std, cov or corr: the statistic is the server's own to its last digits (§17, decision 0041), and the whole part of a quotient steps where those digits decide it (S14, decision 0045).",
-  "order-ties": "A first, last, ewm or running reduction over rows that tie in its order where it matters: the order rested on an assumption these rows break, and the server takes them in any order (S1).",
+  "order-ties": "A first, last, ewm, rowNumber or running reduction over rows that tie in its order where it matters: the order rested on an assumption these rows break, and the server takes them in any order (S1).",
   "join-removed-row-fails": "A condition of a join, or a filter right after one, that reads one side and fails on a row of that side the join removes: the server may test it on every row of the side before the join (S13, decision 0064), and fail where the plan's rows would not.",
   "ewm-underflow": "An ewm with an infinite value whose weight is at the bottom of what a Float64 holds, where the server's exp2 and the reference's can give 0 and the smallest double: the infinity times the one is NaN, and times the other an infinity (decision 0058).",
 } as const;
@@ -795,6 +795,8 @@ class Machine {
     if (!relation) return refuse("a window outside a projection");
     const id = (row: Row): string => by.map((key) => this.#identity(key.at(row, null))).join("\u0000");
     const values = new Map<string, Value>();
+    // A rank has a value of each row: its partition is looked up for every row, and nothing is kept between them.
+    const ranked = leaves.some((leaf) => /^(rowNumber|rank|denseRank)$/.test(leaf.kernel));
     if (scope.kind === "cum" || scope.kind === "roll") {
       const frame = scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame : null;
       const order = (scope.kind === "cum" ? scope.orderBy : frame!.orderBy).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
@@ -841,6 +843,7 @@ class Machine {
       reduced: true,
       at: (row) => {
         const key = id(row!);
+        if (ranked) return body.at(row, relation.filter((other) => id(other) === key));
         if (!values.has(key)) {
           const partition = relation.filter((other) => id(other) === key);
           const sample = joint.length ? partition.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : partition;
@@ -864,6 +867,30 @@ class Machine {
 
   #reductionOf(node: Extract<Node, { kind: "agg" }>, cols: readonly Col[], matching: (group: readonly Row[] | null) => readonly Row[]): Prepared {
     const first = node.args[0];
+    // A rank (decision 0073): the row's place among the rows of its partition, in the order a sort gives them (S2), keys tied where
+    // they compare equal. rank counts the rows before it, denseRank the distinct places before it; rowNumber is either where the order
+    // is total, and among rows that tie the server numbers them in any order.
+    if (node.kernel === "rowNumber" || node.kernel === "rank" || node.kernel === "denseRank") {
+      const order = (node.options.orderBy ?? refuse(`${node.kernel} with no order, which does not compile (spec §5.3)`)).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
+      const compare = (a: readonly Value[], b: readonly Value[]): number => {
+        for (let i = 0; i < order.length; i++) {
+          const c = this.#sortKey(a[i]!, b[i]!, order[i]!.key, order[i]!.by.ty);
+          if (c !== 0) return c;
+        }
+        return 0;
+      };
+      return {
+        ty: UINT64,
+        at: (row, group) => {
+          if (!row || !group) return refuse("a rank stands outside a window");
+          const mine = order.map(({ by }) => by.at(row, null));
+          const before = group.map((other) => order.map(({ by }) => by.at(other, null))).filter((keys) => compare(keys, mine) < 0).sort(compare);
+          if (node.kernel === "denseRank") return BigInt(1 + before.filter((keys, i) => i === 0 || compare(before[i - 1]!, keys) !== 0).length);
+          if (node.kernel === "rowNumber" && group.filter((other) => compare(order.map(({ by }) => by.at(other, null)), mine) === 0).length > 1) this.indeterminate.add("order-ties");
+          return BigInt(1 + before.length);
+        },
+      };
+    }
     if (!first) {
       if (node.kernel !== "count") return refuse(`${node.kernel} without an argument`);
       return { ty: UINT64, at: (_, group) => BigInt(matching(group).length) };
