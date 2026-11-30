@@ -696,6 +696,21 @@ test("L12, S8 [fixture]: join({ knownAt: \"later\" }) writes the later of the tw
   assert.throws(() => plain.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) takes the later of two columns of one type: "at" is DateTime\('UTC'\) on the left and "at" is Nullable\(DateTime\('UTC'\)\) on the right/);
 });
 
+test("S27 [fixture]: a String beside a FixedString, and FixedStrings of two widths, compare as the server compares them, the shorter padded with zero bytes", () => {
+  db.exec("CREATE TABLE market.pad (id UInt8, s String, f FixedString(3), g FixedString(4)) ENGINE = Memory");
+  db.exec("INSERT INTO market.pad VALUES (1, 'a', 'a', 'a'), (2, 'ab\\0', 'ab', 'ab'), (3, 'abc', 'abc', 'abcd'), (4, 'a\\0b', 'a', 'a\\0b'), (5, 'ab\\0\\0', 'ab', 'ac')");
+  const pad = tableRef("market", "pad", { id: t.UInt8, s: t.String, f: t.FixedString(3), g: t.FixedString(4) });
+  const ids = (frame: any): string[] => db.run(frame.select("id").sortBy("id")).map((row) => String(row["id"]));
+  // 'a' is 'a\0\0', 'ab\0' and 'ab\0\0' are 'ab\0', and 'a\0b' is no 'a\0\0'.
+  assert.deepEqual(ids(pad.filter((r) => r.s.eq(r.f))), ["1", "2", "3", "5"]);
+  assert.deepEqual(ids(pad.filter((r) => r.s.lt(r.f))), []);
+  assert.deepEqual(ids(pad.filter((r) => r.s.gt(r.f))), ["4"]);
+  assert.deepEqual(ids(pad.filter((r) => r.f.eq(r.g))), ["1", "2"]);
+  assert.deepEqual(ids(pad.filter((r) => r.f.lt(r.g))), ["3", "4", "5"]);
+  // A literal beside a FixedString takes its type, and is padded as it is (S25).
+  assert.deepEqual(ids(pad.filter((r) => r.f.eq("ab"))), ["2", "5"]);
+});
+
 test("S2 [fixture]: NULLs sort last in both directions", () => {
   const venues = (dir: "asc" | "desc") => db.run(trades.select("venue").sortBy({ by: "venue", dir })).map((row) => row["venue"]);
   assert.deepEqual(venues("asc"), ["ARCA", "NYSE", null, null]);
