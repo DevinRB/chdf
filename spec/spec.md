@@ -112,7 +112,7 @@ Each test is labelled with the strength of its evidence (§14): *property* means
 4. **One spelling per value.** Durations normalise to one form, so `"5m"`, `[5, "minute"]` and `"300s"` hash alike. An Enum has one spelling, the one the server prints: `Enum8` or `Enum16` with its labels in the order of their numbers, each number once and within the width, however it is numbered. The alias `Enum(…)` is not a type a plan holds (decision 0033).
 5. **No generated identifiers.** Node identity is structural, so the same chain built twice hashes the same. A lambda's variable is named by its level, `v` and the number of lambda variables already in scope where it is bound: the parameter of an outermost lambda is `v0`, a lambda inside it goes on counting, and two lambdas side by side each start from the same number. A name that follows from the structure is not a generated one, and `loadPlan` reads a lambda with exactly those names and a variable only where one of them is in scope.
 6. **No lowering decisions.** Clause placement, sentinel injection, codec wrappers and `FINAL` resolution belong to the compiler.
-7. **Core nodes only.** Sugar verbs (`last`, `valueCounts`, `distinctValues`, `nanToNull`, `agg`) and packs (§5.6) expand when called, before a plan exists. Core includes a `lambda` expression, so an iterative solver expands to `arrayFold`, and `arr.map` and `arr.filter` take a function.
+7. **Core nodes only.** Sugar verbs (`last`, `valueCounts`, `distinctValues`, `nanToNull`, `agg`, `leftJoin`, `semiJoin`, `antiJoin`), ergonomic shorthand (record-shorthand `filter`, direct-record `select`/`assign`/`agg`/`groupBy`, mapped-key `on`, `asc`/`desc` sort helpers and `sortBy` callbacks) and packs (§5.6) expand when called, before a plan exists. Core includes a `lambda` expression, so an iterative solver expands to `arrayFold`, and `arr.map` and `arr.filter` take a function.
 8. **Every string that reaches SQL text is classified:** identifier (quoted), function name (checked against the server's list, or an allow-list in safe mode), type string (checked against the type grammar), or the text of a `sql` fragment, which is the program's own, only a trusted plan holds, and is written as it is (§5.5). Everything else is a bound value (L8). A built-in is named by chdf's own name, from a closed list (§5.1), and that name never reaches SQL text: the printer owns the server function, as it does a kernel's.
 
 **What a plan holds, and what it leaves out.** A plan holds everything that can change a result, a verdict or an error, and nothing else.
@@ -426,6 +426,13 @@ Each verb is specified by four things: output schema, effect on row order, effec
 | `pipe(fn)` | whatever `fn` returns | — | The extension point (§5.6). |
 | `untyped`, `typed` | dynamic / as stated | kept | Switch the static schema off and on, for generic code. No effect on the plan. |
 
+**Ergonomic shorthand (decision 0080, §3.1 rule 7).** All expand to core plan nodes when called:
+- `filter({ col: value, col2: [a, b] })` accepts scalar literals, untyped placeholders (`param` / `param.optional`) and literal arrays with static column and closed/hint domain completion, expanding to `eq` and `isIn` ANDed; entries with value `undefined` are skipped.
+- `select({ alias: "col" })` projects and renames inline (accepting column names or row expressions) without a callback; `assign`, `agg`, `groupBy` and `resample().agg()` also accept direct records without a `() =>` wrapper.
+- `groupBy((r) => ({ ... }))` accepts computed key expressions directly into the core `aggregate` node.
+- `join` accepts mapped keys `on: { leftKey: "rightKey" }`: left key names are kept, right keys merge and drop, and colliding non-key right columns take `suffix` (S9); `leftJoin`, `semiJoin` and `antiJoin` expand to `join` with `how: "left"`, `"semi"` and `"anti"`.
+- `r.col.asc()` / `r.col.desc()` (`SortOps`) and `asc("col")` / `desc("col")` construct `SortKeySpec` values accepted in `sortBy` and `orderBy`; `sortBy` also accepts callbacks `(r) => ...`.
+
 **Declarations** (plan nodes, §3.1): `expect` (§8.3), `withRoles` (§4.3, §8), and `.as(type)` on an expression (§5.5).
 
 **Execution options** (beside the plan, §3.1): `cached`, `bind`.
@@ -549,7 +556,7 @@ Anything iterative MUST return its diagnostics. A root solver returns `{ value, 
 
 The client models a closed subset: `Bool`; `Int8`–`Int256` and `UInt8`–`UInt256`; `Float32`/`Float64`; `Decimal(P, S)`; `String`/`FixedString`; `Date`/`Date32`; `DateTime(tz)`/`DateTime64(p, tz)` at any precision from 0 to 9; `Enum8`/`Enum16`; `UUID`; `IPv4`/`IPv6`; and the wrappers `Nullable`, `LowCardinality` (over any type the server allows, not only strings), `Array` and `Map`. A `Tuple` is parsed and transported, and to the client it is opaque: it has the operators every type has, which the next paragraph lists, and no others.
 
-Every other type is `Opaque(typeString)`. An opaque column can be selected, passed to `fn.*` and transported as text (§9.3). Its client-side operators are those every type has: `eq`, `ne`, `isIn`, `isNull`, `notNull`, `fillNull`, `cast`, `as` and `shift`, and the reductions `count`, `nunique`, `first` and `last`.
+Every other type is `Opaque(typeString)`. An opaque column can be selected, passed to `fn.*` and transported as text (§9.3). Its client-side operators are those every type has: `eq`, `ne`, `isIn`, `isNull`, `notNull`, `fillNull`, `cast`, `as`, `asc`, `desc` and `shift`, and the reductions `count`, `nunique`, `first` and `last`.
 
 A server type never carries observed values. The static type of a string column may carry suggestions (`TStr<Hint>`), which complete in an editor and constrain nothing (§4.2).
 

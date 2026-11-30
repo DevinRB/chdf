@@ -1,0 +1,23 @@
+-- unclaimed: Which ready or in-flight issues in a milestone have no open pull request closing them?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)), status.isIn('ready':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5), 'doing':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)), milestone.ne('':String))
+--     .join(scan(chdf, pulls).filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), closes.isNull().not()).rename(closes: number, number: number_right), on: ['number'], how: 'anti')
+--     .select(issue: number, title: title, milestone: milestone, status: status)
+--     .sortBy(milestone.asc(), issue.desc())
+-- plan da3267085efd4d99a88bf2c7ea83fb02
+SELECT _chdf_2.`_chdf_l0` AS `issue`, _chdf_2.`_chdf_l1` AS `title`, _chdf_2.`_chdf_l4` AS `milestone`, _chdf_2.`_chdf_l5` AS `status` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`state` AS `_chdf_l2`, _chdf_0.`kind` AS `_chdf_l3`, _chdf_0.`milestone` AS `_chdf_l4`, _chdf_0.`status` AS `_chdf_l5`, _chdf_0.`blocked_by` AS `_chdf_l6`, _chdf_0.`assignee` AS `_chdf_l7`, _chdf_0.`pull` AS `_chdf_l8`, _chdf_0.`owner` AS `_chdf_l9`, _chdf_0.`created_at` AS `_chdf_l10`, _chdf_0.`active_at` AS `_chdf_l11`, _chdf_0.`closed_at` AS `_chdf_l12` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND (_chdf_0.`status` IN ({_chdf_p1:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)}, {_chdf_p2:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AND (_chdf_0.`milestone` != {_chdf_p3:String})) AS _chdf_2 ALL LEFT JOIN (SELECT DISTINCT _chdf_1.`closes` AS `_chdf_r0`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p4:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}) AND (NOT (_chdf_1.`closes` IS NULL))) AS _chdf_3 ON (_chdf_2.`_chdf_l0` = _chdf_3.`_chdf_r0`) WHERE (NOT ifNull(_chdf_3.`_chdf_seen` = 1, 0)) ORDER BY _chdf_2.`_chdf_l4` ASC NULLS LAST, _chdf_2.`_chdf_l0` DESC NULLS LAST
+-- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"
+-- _chdf_p1 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5) = "ready"
+-- _chdf_p2 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5) = "doing"
+-- _chdf_p3 String = ""
+-- _chdf_p4 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "open"
+-- on the fixture:
+--   issue	title	milestone	status
+--   19	E4: Wire formats	M0	ready
+--   17	E3: The type table	M0	doing
+--   11	Choose a licence	M0	ready
+--   5	E7: Plan hash	M0	ready
+--   6	A1: Canonical values	M1A	ready

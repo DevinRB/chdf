@@ -64,6 +64,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   Resampled: ["Frame verbs", () => probe.resample("1d", { on: "ts" })],
   CoreOps: ["Expressions", () => probe.c.n],
   OrderOps: ["Expressions", () => probe.c.n],
+  SortOps: ["Expressions", () => probe.c.n],
   NumericOps: ["Expressions", () => probe.c.n],
   FloatOps: ["Expressions", () => probe.c.x],
   BoolOps: ["Expressions", () => probe.c.b],
@@ -94,7 +95,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "Transport", "FixtureLab", "JoinOptions", "AsofOptions", "ExecOptions"]);
+const supplied = new Set(["AnyFrame", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "AsofOptions", "ExecOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2). One
  * that is built is probed in its own module and listed under its entry point,

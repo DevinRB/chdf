@@ -13,11 +13,13 @@
 import {
   aggFn,
   ago,
+  asc,
   build,
   canonicalize,
   catalog,
   connect,
   count,
+  desc,
   expr,
   fn,
   law,
@@ -1080,6 +1082,64 @@ async function offlineCatalog() {
   return [live, offlineBars, fromLink, consoles];
 }
 
+// ---------------------------------------------------------------------------
+// SYN1 (decision 0080): Ibis+ chain ergonomics
+// ---------------------------------------------------------------------------
+
+const syn1Filtered = orders.filter({ symbol: "AAPL", side: ["BUY", "SELL"], px: param("p") });
+assert<Equal<typeof syn1Filtered, typeof orders>>();
+// @ts-expect-error closed enum domain rejected in filter record
+orders.filter({ side: "HOLD" });
+// @ts-expect-error unknown column rejected in filter record
+orders.filter({ bogus: 1 });
+// @ts-expect-error raw non-boolean Expr rejected in filter
+orders.filter(orders.c.px);
+
+const syn1Selected = orders.select({ sym: "symbol", p: "px", doubled: orders.c.px.mul(2) });
+assert<Equal<typeof syn1Selected.c.sym, typeof orders.c.symbol>>();
+assert<Equal<typeof syn1Selected.c.p, typeof orders.c.px>>();
+// @ts-expect-error unknown source column in select record
+orders.select({ sym: "nope" });
+
+const syn1Assigned = orders.assign({ one: lit(1, t.Int32) });
+assert<Equal<typeof syn1Assigned.c.one, Expr<TInt<32, true>, false>>>();
+
+const syn1Agg = orders.agg({ n: count() });
+assert<Equal<typeof syn1Agg.c.n, Expr<TInt<64, false>, false>>>();
+
+const syn1Grouped = orders
+  .groupBy((r) => ({ day: r.ts.dt.floor("1d", { tz: "UTC" }), sym: r.symbol }))
+  .agg({ n: count() });
+assert<Equal<typeof syn1Grouped.c.day, Expr<TTime, false>>>();
+assert<Equal<typeof syn1Grouped.c.sym, typeof orders.c.symbol>>();
+assert<Equal<typeof syn1Grouped.c.n, Expr<TInt<64, false>, false>>>();
+
+const syn1Sorted = orders
+  .sortBy(desc("px", { nulls: "first" }), asc("symbol"))
+  .sortBy((r) => [r.ts.desc(), r.px.asc()]);
+assert<Equal<typeof syn1Sorted, typeof orders>>();
+// @ts-expect-error unknown column rejected in desc() passed to sortBy
+orders.sortBy(desc("nope"));
+// @ts-expect-error reduction has no desc()
+orders.c.px.sum().desc();
+
+const refMap = tableRef("market", "ref_map", { ticker: t.String, sector: t.String, px: t.Float64 });
+const syn1Left = orders.leftJoin(refMap, { on: { symbol: "ticker" }, expect: "m:1" });
+assert<Equal<typeof syn1Left.c.sector, Expr<TStr, true>>>();
+assert<Equal<typeof syn1Left.c.px_right, Expr<TFloat, true>>>();
+const syn1Semi = orders.semiJoin(refMap, { on: { symbol: "ticker" } });
+assert<Equal<typeof syn1Semi, typeof orders>>();
+const syn1Anti = orders.antiJoin(refMap, { on: { symbol: "ticker" } });
+assert<Equal<typeof syn1Anti, typeof orders>>();
+// @ts-expect-error unknown right key in mapped join
+orders.leftJoin(refMap, { on: { symbol: "nope" } });
+// @ts-expect-error how is not an option of leftJoin
+orders.leftJoin(refMap, { on: { symbol: "ticker" }, how: "inner" });
+// @ts-expect-error suffix is not an option of semiJoin
+orders.semiJoin(refMap, { on: { symbol: "ticker" }, suffix: "_r" });
+
+const syn1 = [syn1Filtered, syn1Selected, syn1Assigned, syn1Agg, syn1Grouped, syn1Sorted, syn1Left, syn1Semi, syn1Anti];
+
 export {
   forged,
   staleManifest,
@@ -1119,4 +1179,5 @@ export {
   options,
   topVenues,
   distinctSymbols,
+  syn1,
 };

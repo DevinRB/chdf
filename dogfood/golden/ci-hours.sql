@@ -3,6 +3,5 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
---     .assign(hour: created_at.dt.hour())
---     .groupBy(hour: hour).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)))
+--     .groupBy(hour: created_at.dt.hour()).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)))
 --     .sortBy(hour.asc())

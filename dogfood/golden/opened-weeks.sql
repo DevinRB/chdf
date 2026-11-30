@@ -3,10 +3,9 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)
---     .assign(week: fn.toMonday(created_at).as(Date))
---     .groupBy(week: week).agg(opened: count())
+--     .groupBy(week: fn.toMonday(created_at).as(Date)).agg(opened: count())
 --     .sortBy(week.asc())
--- plan eaff37f58386c539820d50a6b6153810
+-- plan f3fb272458eec878a8e338dfdcd48e7d
 SELECT toMonday(_chdf_0.`created_at`) AS `week`, count() AS `opened` FROM `chdf`.`issues` AS _chdf_0 GROUP BY toMonday(_chdf_0.`created_at`) ORDER BY toMonday(_chdf_0.`created_at`) ASC NULLS LAST
 -- on the fixture:
 --   week	opened

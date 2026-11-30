@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, catalog, count, denseRank, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TBool, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, asc, catalog, count, denseRank, desc, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TBool, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -85,6 +85,8 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   rowNumber: inOrder(() => rowNumber().over({ by: "s" })),
   rank: column(() => rank({ orderBy: [{ by: "x", dir: "desc", nulls: "first" }] }).over()),
   denseRank: column(() => denseRank({ orderBy: ["s", "n"] }).over({ by: "e" })),
+  asc: () => probe.sortBy(asc("n")),
+  desc: () => probe.sortBy(desc("n", { nulls: "first" })),
   catalog: () => catalog<Listed>(snapshot).db.probe.listed.filter((r) => [r.e.is.up, r.s.is.a]),
   // The roles of a plan as data are the roles of the chain that wrote it: here the dimension the snapshot infers for `e`.
   rolesOf: () => {
@@ -134,6 +136,9 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.resample": () => probe.resample("5m", { on: "ts" }).agg(() => ({ rows: count() })),
   "Resampled.agg": () => probe.resample("1mo", { on: "ts", by: ["s"], tz: "Europe/Paris", label: "right", fill: { policy: "locf", stalenessCap: "1d" } }).agg((r) => ({ total: r.n.sum() })),
   "Frame.join": () => probe.join(other, { on: "n", where: (l, r) => l.x.lt(r.x) }),
+  "Frame.leftJoin": () => probe.leftJoin(other, { on: "n", expect: "m:1" }),
+  "Frame.semiJoin": () => probe.semiJoin(other, { on: "n" }),
+  "Frame.antiJoin": () => probe.antiJoin(other, { on: "n" }),
   "Frame.asofJoin": () => probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq" }),
   "Frame.union": () => probe.union(probe.filter((r) => r.b), probe.limit(1)),
   "Frame.latestBy": () => probe.latestBy({ key: ["s", "e"], orderBy: ["ts", { by: "n", dir: "desc" }] }),
@@ -195,6 +200,8 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "OrderOps.gt": criterion((r) => r.n.gt(1)),
   "OrderOps.ge": criterion((r) => r.n.ge(1)),
   "OrderOps.between": criterion((r) => r.n.between(1, 9)),
+  "SortOps.asc": () => probe.sortBy((r) => r.n.asc()),
+  "SortOps.desc": () => probe.sortBy((r) => r.n.desc({ nulls: "first" })),
   "NumericOps.add": column((r) => r.n.add(1)),
   "NumericOps.sub": column((r) => r.n.sub(1)),
   "NumericOps.mul": column((r) => r.n.mul(r.n)),

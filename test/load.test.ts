@@ -553,6 +553,8 @@ const NOT_NESTED: Readonly<Record<string, string>> = {
   values: "the labels of an Enum, constants that take no argument",
   at: "a map's value, and a value of a map is no map: `map.at(k).at(k)` needs a map of maps, which no operator builds",
   keys: "an array of a map's keys, and an array has no keys",
+  asc: "a sort key spec for sortBy/orderBy, not an expression",
+  desc: "a sort key spec for sortBy/orderBy, not an expression",
   ...Object.fromEntries(["corr", "count", "cov", "ewm", "first", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
 };
 
