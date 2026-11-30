@@ -194,12 +194,14 @@ test("L3, S13 [fixture]: a predicate that can fail stays after an inner join, wh
   const dr = tableRef("market", "dr", { k: t.UInt32 });
   // The square of the second row's d is too big for its type: it fails there, and only there, and the join removes that row.
   const frame = dl.join(dr, { on: "k", expect: "m:1" }).filter((w: Row) => w.d.mul(w.d).gt(1));
-  const kept = { query_plan_filter_push_down: 0 };
+  // The old analyzer moves a predicate through a join itself, before the query plan: both are turned off.
+  const kept = { query_plan_filter_push_down: 0, enable_optimize_predicate_expression: 0 };
   const run = (settings: Record<string, number>): string => {
     try {
       return JSON.stringify(db.run(frame, settings));
     } catch (error) {
-      return (error as Error).message.slice(0, 80);
+      // The whole message: a server engine names itself in front of the server's words.
+      return (error as Error).message;
     }
   };
   assert.equal(JSON.parse(placed(frame)).left, "");
