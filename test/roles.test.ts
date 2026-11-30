@@ -39,7 +39,7 @@ function refusal(run: () => unknown): { code: string; message: string } | undefi
 /** A plan as its canonical bytes, and read back from them. */
 const bytes = (frame: { toIR(): unknown }): string => canonicalize(frame.toIR() as never);
 // A plan with a server call or a fragment is one this program wrote, and read back trusted: safe mode refuses what it holds (L11).
-const read = (text: string): any => loadPlan(text, { mode: /"kind":"(raw|call|aggCall)"/.test(text) ? "trusted" : "safe" });
+const read = (text: string): any => loadPlan(text, { mode: /"kind":"(raw|rawQuery|call|aggCall)"/.test(text) ? "trusted" : "safe" });
 /** The trades with these roles annotated, as a catalog gives them. */
 const trades = (annotated: Roles, inferred: Roles = {}): any => tablesOf({ trades: { inferred, annotated }, quotes: NONE }).trades;
 const dropped = (roles: FrameRoles): string[] => roles.dropped.map((drop) => `${drop.role}${drop.column === undefined ? "" : ` ${drop.column}`} @${drop.verb}`);

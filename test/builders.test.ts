@@ -15,6 +15,8 @@ import { runInNewContext } from "node:vm";
 import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
 import * as sourceEntry from "../src/source.ts";
+import { syncMockConnection } from "../src/connect.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
@@ -117,6 +119,7 @@ const sources = new Map<string, readonly Col[]>(([
   ["probe.other", cols(other)],
   ["probe.third", cols(uses["tableRef"]!())],
   ["probe.listed", cols(model.db.probe.listed)],
+  ["probe.dynamic", cols(tableRef("probe", "dynamic"))],
   ["x.y", cols(tableRef("x", "y", { then: t.String, constructor: t.String, ["__proto__"]: t.String, c: t.String, filter: t.Float64, join: t.String, "http.route": t.String, "2024": t.UInt8, is: t.String }))],
 ] as const).map(([name, columns]) => [sourceKey(...(name.split(".") as [string, string])), columns]));
 
@@ -128,7 +131,7 @@ test("L11 [fixture]: every plan a builder makes is a permalink: it loads from it
     // Safe mode reads a server function its caller allows, and no raw fragment (L11).
     const named: string[] = [];
     let raw = false;
-    everyNode(plan, (node) => ((node["kind"] === "call" || node["kind"] === "aggCall") && named.push(node["fn"] as string), (raw ||= node["kind"] === "raw")));
+    everyNode(plan, (node) => ((node["kind"] === "call" || node["kind"] === "aggCall") && named.push(node["fn"] as string), (raw ||= node["kind"] === "raw" || node["kind"] === "rawQuery")));
     for (const mode of ["safe", "trusted"] as const) {
       if (mode === "safe" && raw) {
         assert.throws(() => loadPlan(text, { mode, allowFunctions: named }), /^ChdfError: E-IR: The plan was refused: a raw sql fragment, which safe mode refuses/, name);
@@ -220,17 +223,14 @@ test("the loader reads what the builders write and nothing else: every kind, eve
   assert.deepEqual(sorted(seen.shapes.get("validate")!), ["statusAs", "valid"]);
 });
 
-test("what the loader does not read has no builder: the contracts name it, and it refuses by name", () => {
+test("view, inline, rawQuery and connect are built, and safe mode refuses rawQuery (L11)", () => {
   const read = new Set(Object.keys(Object.assign({}, TABLES[0], TABLES[1])));
   for (const kind of ["view", "inline", "rawQuery"]) {
-    assert.equal(read.has(kind), false, kind);
-    assert.throws(() => loadPlan({ irVersion: "0.5.0", root: { kind } }, { mode: "trusted" }), /E-IR/);
+    assert.equal(read.has(kind), true, kind);
   }
-  // What would build one of them refuses by name, so no plan can hold one.
-  const library = chdf as unknown as Record<string, (...args: unknown[]) => unknown>;
-  assert.equal(code(() => library["connect"]!()), "E-CAPABILITY", "connect");
-  // `catalog` is built, and the frames it makes are scans. A frame over a plan reads the plan as `loadPlan` does, which reads no such node.
-  assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery" } })), "E-IR");
+  assert.throws(() => loadPlan({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } }, { mode: "safe" }), /E-IR/);
+  assert.doesNotThrow(() => loadPlan({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } }, { mode: "trusted" }));
+  assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } })), "E-IR");
   assert.equal((model.db.probe.listed.toIR().root as { kind: string }).kind, "scan");
 
   // What issue #114 ruled builds (decisions/0037), and what it ruled still refuses by name: each waits for a role
@@ -466,6 +466,23 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Catalog.frame": [() => model, model.db.probe.listed.limit(1).toIR()],
     "Catalog.annotate": [() => model, [{ database: "probe", table: "listed", roles: { appendOnly: true } }]],
     "Catalog.info": [() => model],
+    connect: [() => chdf, { url: "http://127.0.0.1:8123", transport: { kind: "mock", probe: async () => ({ capabilities: syncMockConnection(snapshot).capabilities, catalog: snapshot }), execute: async () => { throw new Error("unused"); } } }],
+    "Connection.attach": [() => syncMockConnection(snapshot), probe],
+    "Connection.view": [() => syncMockConnection(snapshot), "probe.active", { x: 1 }],
+    "Connection.query": [() => syncMockConnection(snapshot), sql`SELECT 1`],
+    "Connection.inline": [() => syncMockConnection(snapshot), [{ a: 1 }], { a: t.Int32 }],
+    "Connection.doctor": [() => syncMockConnection(snapshot)],
+    "Connection.disconnect": [() => syncMockConnection(snapshot)],
+    "Table.col": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), "n"],
+    "Table.rows": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } })],
+    "Table.detach": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } })],
+    "Column.get": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }).col("n"), 0],
+    "Column.toFloat64Array": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }).col("n"), { allowPrecisionLoss: false }],
+    "DecimalValue.toString": [() => new DecimalValueImpl(1234n, 2)],
+    "InstantValue.toISOString": [() => new InstantValueImpl(1_700_000_000_000n, 3, "UTC")],
+    "DateValue.toISOString": [() => new DateValueImpl(20_000)],
+    "DynamicAccessors.inRange": [() => tableRef("probe", "dynamic").col("ts"), "2026-01-01T00:00:00Z", ago("1h")],
+    "DynamicAccessors.at": [() => tableRef("probe", "dynamic").col("m"), "k"],
     "Builders.ident": [() => chdf.build, "n"],
     "Builders.fnName": [() => chdf.build, "abs"],
   };

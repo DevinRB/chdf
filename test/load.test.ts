@@ -286,7 +286,7 @@ test("L11 [fixture]: loadPlan needs a mode, and both modes refuse what this vers
   const raw = forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "raw", parts: ["1"] });
   for (const mode of ["safe", "trusted"] as const) {
     assert.equal(outcome(honest, { mode }), "loaded");
-    assert.equal(outcome({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } }, { mode, allowFunctions: ["sleep"] }), "E-IR");
+    assert.equal(outcome({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } }, { mode, allowFunctions: ["sleep"] }), mode === "safe" ? "E-IR" : "loaded");
     // A call is read where its caller allows it, or the plan is trusted; a raw fragment only where the plan is trusted (L11).
     assert.equal(outcome(call, { mode, allowFunctions: ["sleep"] }), "loaded");
     assert.equal(outcome(call, { mode, allowFunctions: ["sleepy"] }), mode === "safe" ? "E-IR" : "loaded");

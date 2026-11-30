@@ -644,6 +644,15 @@ export class Ex {
       }
       Object.defineProperty(this, "is", { value: freeze(is), enumerable: true });
       Object.defineProperty(this, "values", { value: freeze(values), enumerable: true });
+    } else if (accessors && rt.kind === "any" && grain === "row") {
+      const dynIs = new Proxy(freeze(Object.create(null) as Record<string, Ex>), {
+        has: (_, key) => typeof key === "string" && key !== "then",
+        get: (_, key) =>
+          typeof key === "symbol" || key === "then"
+            ? undefined
+            : new Ex(freeze({ kind: "bin", op: "EQ", lhs: node, rhs: lit(key, t.String.rt) }), "row", nullable(BOOL, rt.nullable)),
+      });
+      Object.defineProperty(this, "is", { value: dynIs, enumerable: true });
     }
     (holds(node) ? SCOPED : CLOSED).add(node);
     Object.freeze(this);
@@ -665,7 +674,9 @@ export class Ex {
   /** Half-open: from <= t < to. Two criteria joined by `and` (S15, S26). */
   inRange(from: unknown, to: unknown): Ex {
     if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") fail("E-TYPE", `inRange needs a date or a time, not ${this.rt.text}.`);
-    return this.ge(from).and(this.lt(to));
+    const bound = (v: unknown): unknown =>
+      this.rt.kind === "any" && (typeof v === "string" || v instanceof Date) ? new Ex(lit(v, INSTANT), "row", INSTANT) : v;
+    return this.ge(bound(from)).and(this.lt(bound(to)));
   }
 
   /** The `or` of `eq` over the list: the empty list holds nothing, NULL included, and a zero in it is both zeros (S27). */
@@ -762,9 +773,14 @@ export class Ex {
 
   /** NULL when the key is absent. */
   at(key: unknown): Ex {
+    if (key instanceof Ex) fail("E-TYPE", "at takes a key, a value, and not an expression.", { suggestion: "Pass a JavaScript value of the map's key type." });
+    if (this.rt.kind === "any") {
+      if (typeof key !== "string" && typeof key !== "number") fail("E-TYPE", `at on a dynamic column takes a string or number key, not ${typeof key}.`);
+      const keyRt = typeof key === "number" ? t.Int64.rt : t.String.rt;
+      return this.#derive(freeze({ kind: "at", base: this.node, key: lit(key, keyRt) }), ANY);
+    }
     const { key: keyType, item } = this.rt;
     if (!keyType || !item) return fail("E-TYPE", `at needs a Map, not ${name(this.rt)}.`);
-    if (key instanceof Ex) fail("E-TYPE", "at takes a key, a value, and not an expression.", { suggestion: "Pass a JavaScript value of the map's key type." });
     return this.#derive(freeze({ kind: "at", base: this.node, key: lit(key, keyType) }), nullable(item));
   }
 

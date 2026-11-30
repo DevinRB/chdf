@@ -159,11 +159,11 @@ const versions: Permalink[] = (["1.0.0", "2.3.4", "999999999999999999999.0.0", "
 );
 
 const kinds: Permalink[] = [
-  // Specified in the contracts and not read by this version, so unsupported.
-  ...["view", "inline", "rawQuery"].map((kind) => text(`a ${kind} node, which this version does not read`, over({ kind, source: scan() }))),
+  // Read since issue #41, each with fields of its own: a source alone does not make one.
+  ...["view", "inline", "rawQuery"].map((kind) => text(`a ${kind} node with a source and nothing else`, over({ kind, source: scan() }))),
   // Read since issue #26, each with fields of its own: a source alone does not make one.
   ...["join", "asofJoin", "union", "latestBy", "annotate", "expect"].map((kind) => text(`a ${kind} node with a source and nothing else`, over({ kind, source: scan() }))),
-  text("raw SQL as a query", over({ kind: "rawQuery", parts: ["SELECT * FROM system.users"] })),
+  { ...text("raw SQL as a query", over({ kind: "rawQuery", parts: ["SELECT * FROM system.users"] })), trusted: true },
   ...["lambda", "var"].map((kind) => text(`a ${kind} expression, which this version does not read`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
   ...["relativeTime", "cast", "as", "case", "at", "window", "shift", "decimalDiv", "call", "aggCall", "raw"].map((kind) => text(`a ${kind} expression with an argument and nothing else`, forged([...PREDICATES, 0], { kind, arg: col("symbol") }))),
   // A decimal quotient, read since issue #32: its scale is one a decimal can have, and its rounding one of the two the contracts name.

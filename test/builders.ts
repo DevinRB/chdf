@@ -12,7 +12,8 @@
 
 import * as chdf from "../src/index.ts";
 import { ChdfError, aggFn, ago, canonicalize, count, fn, law, lit, loadPlan, param, planHash, sql, t, tableRef, when, wireParams, type AnyFrame } from "../src/index.ts";
-import { model, other, probe, uses } from "../dogfood/uses.ts";
+import { syncMockConnection } from "../src/connect.ts";
+import { model, other, probe, snapshot, uses } from "../dogfood/uses.ts";
 
 /** A frame as the implementation makes one: the public type has no `cols`, and a test of L2 needs the order of the columns. */
 interface Built extends AnyFrame {
@@ -133,6 +134,10 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   // The escape hatches (§5.5), over the catalog that lists the server's functions: every field of a call, an aggregate call and a fragment.
   "a server function, stated": () => model.db.probe.listed.select((r) => ({ low: fn.lower!(r.s).as(t.String), month: fn.plus!(r.n, 1) })),
   "a server aggregate, with a combinator": () => model.db.probe.listed.groupBy("e").agg((r) => ({ kinds: aggFn.uniqExact!(r.s).as(t.UInt64), some: aggFn.sumIf!(r.n, r.n.gt(1)) })),
+  "a parameterized view": () => syncMockConnection(snapshot).view("probe.active", { sym: "SPY", minQty: 10 }),
+  "an inline table": () => syncMockConnection(snapshot).inline([{ sym: "SPY", qty: 10 }], { sym: t.String, qty: t.Int64 }),
+  "a raw query": () => syncMockConnection(snapshot).query(sql`SELECT 1 AS a`),
+  "a dynamic table": () => tableRef("probe", "dynamic").filter(tableRef("probe", "dynamic").col("x").gt(lit(1, t.Int64))),
   "a raw fragment": () => model.db.probe.listed.select((r) => ({ next: sql`${r.n} + ${1}`.as(t.UInt16), alone: sql`1` })),
   "a search of an Enum's labels by an optional parameter": () => probe.valueCounts("e", { search: param.optional("q"), match: "contains", order: "value" }),
   "a search by a parameter, case kept": () => probe.distinctValues("s", { search: param("q"), ignoreCase: false, dropNull: true }),
@@ -377,7 +382,7 @@ export function exercise(): string[] {
       const plan = frame.toIR();
       const bytes = canonicalize(plan);
       // A plan this program wrote is read back trusted where it holds what safe mode refuses: a raw fragment (L11).
-      const back = loadPlan(bytes, { mode: /"kind":"(raw|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
+      const back = loadPlan(bytes, { mode: /"kind":"(raw|rawQuery|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
       if (canonicalize(back) !== bytes) wrong.push(`${name}: the plan does not load back as itself`);
       if (planHash(back) !== planHash(plan) || planHash(plan).length !== 32) wrong.push(`${name}: the plan does not hash as itself`);
       try {

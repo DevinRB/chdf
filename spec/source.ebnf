@@ -16,7 +16,10 @@ version        = digits, ".", digits, ".", digits ;
 
 (* ---- a plan: a table, then one verb a step *)
 
-plan           = "scan(", ws, name, ws, ",", ws, name, ws, ")", { ws, ".", ws, step } ;
+plan           = ( "scan(", ws, name, ws, ",", ws, name, ws, ")"
+                 | "view(", ws, name, ws, ",", ws, name, { ws, ",", ws, option }, ws, ")"
+                 | "inline(", ws, name, { ws, ",", ws, option }, ws, ")"
+                 | "rawQuery", ws, values ), { ws, ".", ws, step } ;
 step           = "filter", ws, values
                | ( "select" | "assign" | "agg" ), ws, named
                | grouping

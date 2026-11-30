@@ -1,0 +1,527 @@
+// Wire protocol, capability probe, transports, RowBinaryWithNamesAndTypes, and exact results
+// (W1 #41, W2 #42; spec §4.1, §5.5, §6.3, §9.1–§9.4; L5, L8/wire).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Session } from "chdb";
+import {
+  ChdfError,
+  connect,
+  param,
+  sql,
+  t,
+  tableRef,
+  wireParams,
+  type CompiledQuery,
+} from "../src/index.ts";
+import { buildCapabilities, buildDoctorReport, defaultCapabilities } from "../src/probe.ts";
+import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "../src/rowbinary.ts";
+import {
+  Scheduler,
+  createMockTransport,
+  findExceptionBlock,
+  unframeJsonPackets,
+  verifyResponsePayload,
+} from "../src/transport.ts";
+import {
+  MULTIPART_THRESHOLD,
+  civilDate,
+  daysFromCivil,
+  encodeHttpRequest,
+  instantISO,
+  paramText,
+  validateBaseUrl,
+  validateParamType,
+} from "../src/wire.ts";
+import { snapshot } from "../dogfood/uses.ts";
+import { corpus } from "./corpus.ts";
+import { rng } from "./generate.ts";
+
+const session = new Session();
+
+async function chdbRowBinary(query: string, params: Record<string, unknown> = {}): Promise<Uint8Array> {
+  if (Object.keys(params).length > 0) {
+    // Use queryBind with TSV or format? queryAsync supports RowBinaryWithNamesAndTypes directly.
+    // For parameterized tests on chdb we test via HTTP when live server is up, and via wireParams+chdb below.
+  }
+  const res = await session.queryAsync(query, { format: "RowBinaryWithNamesAndTypes" });
+  return new Uint8Array(res.bytes());
+}
+
+const emptyMeta = (queryId = "q1") => ({
+  queryId,
+  planHash: "test",
+  complete: true as const,
+  order: "arbitrary" as const,
+  approximate: [] as const,
+  cache: "none" as const,
+  advice: [] as const,
+  ledger: { laws: [], entries: [] },
+});
+
+const LIVE_URL = process.env["CHDF_TEST_HTTP_URL"] ?? "http://127.0.0.1:28141";
+async function liveReachable(): Promise<boolean> {
+  try {
+    const res = await fetch(`${LIVE_URL}/ping`, { signal: AbortSignal.timeout(1000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+// ---- L5: Exact lossless numerics & all ClickHouse types via RowBinary -------
+
+test("L5 [fixture]: boundary values of every ClickHouse type arrive exact over RowBinaryWithNamesAndTypes without passing through IEEE double", async () => {
+  const bytes = await chdbRowBinary(`
+    SELECT
+      toInt8(-128) AS i8_min,
+      toInt8(127) AS i8_max,
+      toUInt8(255) AS u8_max,
+      toInt16(-32768) AS i16_min,
+      toUInt16(65535) AS u16_max,
+      toInt32(-2147483648) AS i32_min,
+      toUInt32(4294967295) AS u32_max,
+      toInt64(-9223372036854775808) AS i64_min,
+      toInt64(9223372036854775807) AS i64_max,
+      toUInt64(18446744073709551615) AS u64_max,
+      toInt128('-170141183460469231731687303715884105728') AS i128_min,
+      toUInt128('340282366920938463463374607431768211455') AS u128_max,
+      toInt256('-57896044618658097711785492504343953926634992332820282019728792003956564819968') AS i256_min,
+      toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935') AS u256_max,
+      toFloat32(1.5) AS f32,
+      toFloat64(-0.0) AS f64_neg_zero,
+      toDecimal32('-1234567.89', 2) AS d32,
+      toDecimal64('999999999999.123456', 6) AS d64,
+      toDecimal128('-1234567890123456789012345678.1234567890', 10) AS d128,
+      toDecimal256('12345678901234567890123456789012345678901234567890123456.12345678901234567890', 20) AS d256,
+      toDate('1970-01-01') AS d_epoch,
+      toDate('2026-01-15') AS d_now,
+      toDate32('1960-02-29') AS d32_leap,
+      toDateTime('2026-01-15 12:34:56', 'UTC') AS dt,
+      toDateTime64('2026-01-15 12:34:56.789123456', 9, 'UTC') AS dt64_ns,
+      toDateTime64('1969-12-31 23:59:59.500', 3, 'UTC') AS dt64_pre_epoch,
+      toUUID('01020304-0506-0708-090a-0b0c0d0e0f10') AS u,
+      toIPv4('192.168.1.2') AS ip4,
+      toIPv6('2001:db8::1') AS ip6,
+      toIPv6('::') AS ip6_zero,
+      toIPv6('::ffff:192.168.1.2') AS ip6_mapped,
+      CAST('down', 'Enum8(''up'' = 1, ''down'' = -2)') AS e8,
+      CAST('big', 'Enum16(''small'' = -1000, ''big'' = 1000)') AS e16,
+      true AS b_true,
+      false AS b_false,
+      'hello 😀\\0tab\\there\\nline' AS s,
+      toFixedString('ab', 4) AS fs,
+      toLowCardinality('SPY') AS lc,
+      CAST(NULL, 'Nullable(Int64)') AS n_null,
+      CAST(42, 'Nullable(Int64)') AS n_val,
+      [1, NULL, 3] AS arr,
+      map('k1', toUInt64(9007199254740993)) AS mp,
+      (toInt32(7), 'tup') AS tup
+  `);
+
+  const tbl = decodeRowBinary(bytes, emptyMeta());
+  assert.equal(tbl.numRows, 1);
+
+  assert.equal(tbl.col("i8_min").get(0), -128);
+  assert.equal(tbl.col("i8_max").get(0), 127);
+  assert.equal(tbl.col("u8_max").get(0), 255);
+  assert.equal(tbl.col("i16_min").get(0), -32768);
+  assert.equal(tbl.col("u16_max").get(0), 65535);
+  assert.equal(tbl.col("i32_min").get(0), -2147483648);
+  assert.equal(tbl.col("u32_max").get(0), 4294967295);
+
+  // 64-bit, 128-bit, 256-bit integers arrive as exact bigint, never IEEE double.
+  assert.equal(tbl.col("i64_min").get(0), -9223372036854775808n);
+  assert.equal(tbl.col("i64_max").get(0), 9223372036854775807n);
+  assert.equal(tbl.col("u64_max").get(0), 18446744073709551615n);
+  assert.equal(tbl.col("i128_min").get(0), -170141183460469231731687303715884105728n);
+  assert.equal(tbl.col("u128_max").get(0), 340282366920938463463374607431768211455n);
+  assert.equal(tbl.col("i256_min").get(0), -57896044618658097711785492504343953926634992332820282019728792003956564819968n);
+  assert.equal(tbl.col("u256_max").get(0), 115792089237316195423570985008687907853269984665640564039457584007913129639935n);
+
+  // Floats
+  assert.equal(tbl.col("f32").get(0), 1.5);
+  assert.ok(Object.is(tbl.col("f64_neg_zero").get(0), -0));
+
+  // Decimals (Decimal32, Decimal64, Decimal128, Decimal256)
+  assert.equal(String(tbl.col("d32").get(0)), "-1234567.89");
+  assert.equal(String(tbl.col("d64").get(0)), "999999999999.123456");
+  assert.equal(String(tbl.col("d128").get(0)), "-1234567890123456789012345678.1234567890");
+  assert.equal(String(tbl.col("d256").get(0)), "12345678901234567890123456789012345678901234567890123456.12345678901234567890");
+
+  // Dates & DateTimes
+  assert.equal((tbl.col("d_epoch").get(0) as { toISOString(): string }).toISOString(), "1970-01-01");
+  assert.equal((tbl.col("d_now").get(0) as { toISOString(): string }).toISOString(), "2026-01-15");
+  assert.equal((tbl.col("d32_leap").get(0) as { toISOString(): string }).toISOString(), "1960-02-29");
+  assert.equal((tbl.col("dt").get(0) as { toISOString(): string }).toISOString(), "2026-01-15T12:34:56Z");
+  assert.equal((tbl.col("dt64_ns").get(0) as { toISOString(): string }).toISOString(), "2026-01-15T12:34:56.789123456Z");
+  assert.equal((tbl.col("dt64_pre_epoch").get(0) as { toISOString(): string }).toISOString(), "1969-12-31T23:59:59.500Z");
+
+  // UUID, IPv4, IPv6, Enums, Bools, Strings, Nested
+  assert.equal(tbl.col("u").get(0), "01020304-0506-0708-090a-0b0c0d0e0f10");
+  assert.equal(tbl.col("ip4").get(0), "192.168.1.2");
+  assert.equal(tbl.col("ip6").get(0), "2001:db8::1");
+  assert.equal(tbl.col("ip6_zero").get(0), "::");
+  assert.equal(tbl.col("ip6_mapped").get(0), "::ffff:192.168.1.2");
+  assert.equal(tbl.col("e8").get(0), "down");
+  assert.equal(tbl.col("e16").get(0), "big");
+  assert.equal(tbl.col("b_true").get(0), true);
+  assert.equal(tbl.col("b_false").get(0), false);
+  assert.equal(tbl.col("s").get(0), "hello 😀\0tab\there\nline");
+  assert.equal(tbl.col("fs").get(0), "ab\0\0");
+  assert.equal(tbl.col("lc").get(0), "SPY");
+  assert.equal(tbl.col("n_null").get(0), null);
+  assert.equal(tbl.col("n_null").nullCount, 1);
+  assert.ok(tbl.col("n_null").validity instanceof Uint8Array);
+  assert.equal(tbl.col("n_val").get(0), 42n);
+  assert.equal(tbl.col("n_val").nullCount, 0);
+  assert.deepEqual(tbl.col("arr").get(0), [1, null, 3]);
+  assert.equal((tbl.col("mp").get(0) as Map<string, bigint>).get("k1"), 9007199254740993n);
+  assert.deepEqual(tbl.col("tup").get(0), [7, "tup"]);
+
+  // toFloat64Array checked conversion
+  assert.throws(() => tbl.col("i64_max").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.throws(() => tbl.col("u256_max").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.throws(() => tbl.col("s").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  const lossy = tbl.col("i64_max").toFloat64Array({ allowPrecisionLoss: true });
+  assert.equal(lossy.length, 1);
+  assert.ok(Number.isFinite(lossy[0]!));
+  const safeF64 = tbl.col("i32_min").toFloat64Array();
+  assert.equal(safeF64[0], -2147483648);
+  const withNull = tbl.col("n_null").toFloat64Array();
+  assert.ok(Number.isNaN(withNull[0]!));
+
+  // rows() iterator
+  const rows = [...tbl.rows()];
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!["u64_max"], 18446744073709551615n);
+
+  // detach() transfers buffers and invalidates every table and column access (E-DETACHED)
+  const colRef = tbl.col("i64_max");
+  const buffers = tbl.detach();
+  assert.ok(buffers.length > 0);
+  assert.throws(() => tbl.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.columns, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.col("i64_max"), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => [...tbl.rows()], (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.detach(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => colRef.get(0), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => colRef.toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => colRef.storage, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+});
+
+// ---- L8/wire: Parameter encoding fuzz corpus & request safety ---------------
+
+test("L8/wire [property]: hostile strings, fuzz corpus, and generated values round-trip on the wire without splicing", async () => {
+  const random = rng(20261130);
+  const hostileStrings = [
+    ...corpus,
+    "",
+    "\\N",
+    "\\\\N",
+    "'",
+    "''",
+    "\\'",
+    "\\",
+    "\0",
+    "\t\n\r\b\f",
+    "'; DROP TABLE users; --",
+    "{injected:String}",
+    "😀\0\n\\N'\"",
+  ];
+  // Add 60 generated adversarial strings mixing escape characters, quotes, NUL, and unicode.
+  const alphabet = ["a", "'", '"', "\\", "\n", "\t", "\r", "\0", "N", "{", "}", ";", "😀", "δ", " "];
+  for (let i = 0; i < 60; i++) {
+    const len = 1 + Math.floor(random() * 24);
+    let s = "";
+    for (let j = 0; j < len; j++) s += alphabet[Math.floor(random() * alphabet.length)]!;
+    hostileStrings.push(s);
+  }
+
+  // Every string escapes cleanly without unescaped control chars and never collides with NULL `\N`.
+  for (const s of hostileStrings) {
+    const wire = paramText(s);
+    assert.notEqual(wire, "\\N", `string ${JSON.stringify(s)} must never encode as SQL NULL \\N`);
+    assert.ok(!/[\t\n\r\0\b\f]/.test(wire), `unescaped control character in ${JSON.stringify(wire)}`);
+  }
+  assert.equal(paramText(null), "\\N");
+
+  // Type grammar validation rejects any injection attempt in parameter type strings.
+  assert.doesNotThrow(() => validateParamType("Array(Tuple(Int64, Nullable(String)))"));
+  assert.throws(() => validateParamType("String); DROP TABLE x; --"), /E-IR|E-TYPE/);
+  assert.throws(() => validateParamType("Int64 + 1"), /E-IR|E-TYPE/);
+
+  // Base URL validation refuses query strings and embedded credentials (§9.2).
+  assert.throws(() => validateBaseUrl("http://127.0.0.1:8123/?user=default"), /E-TYPE/);
+  assert.throws(() => validateBaseUrl("http://user:pass@127.0.0.1:8123"), /E-TYPE/);
+  assert.throws(() => validateBaseUrl("ftp://127.0.0.1:8123"), /E-TYPE/);
+
+  // Multipart threshold switches to FormData when encoded URL exceeds threshold (§9.2).
+  const baseUrl = validateBaseUrl("http://127.0.0.1:8123");
+  const smallReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: "ok" }, auth: { basic: { user: "u", password: "p" } } });
+  assert.equal(smallReq.multipart, false);
+  assert.equal(smallReq.redirect, "error");
+  assert.ok(smallReq.headers["authorization"]?.startsWith("Basic "));
+  const bigVal = "x".repeat(MULTIPART_THRESHOLD + 100);
+  const bigReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: bigVal } });
+  assert.equal(bigReq.multipart, true);
+  assert.ok(bigReq.body instanceof FormData);
+
+  // Calendar round-trip arithmetic check (L5, L10, §9.2).
+  for (const days of [-25000n, -1n, 0n, 1n, 18321n, 20468n, 50000n]) {
+    const d = civilDate(days);
+    assert.equal(daysFromCivil(d.year, d.month, d.day), days);
+  }
+  assert.equal(instantISO(-500n, 3), "1969-12-31T23:59:59.500Z");
+
+  // If live ClickHouse HTTP server is running, round-trip every valid UTF-8 hostile string directly over HTTP!
+  if (await liveReachable()) {
+    const liveBase = validateBaseUrl(LIVE_URL);
+    const validUtf8 = hostileStrings.filter((s) => !/[\uD800-\uDFFF]/.test(s));
+    for (const s of validUtf8.slice(0, 50)) {
+      const req = await encodeHttpRequest({
+        baseUrl: liveBase,
+        sql: "SELECT {v:String} AS v FORMAT RowBinaryWithNamesAndTypes",
+        params: { v: s },
+        settings: { wait_end_of_query: "1" },
+      });
+      const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body, redirect: req.redirect });
+      assert.equal(res.status, 200, `failed for ${JSON.stringify(s)}`);
+      const tbl = decodeRowBinary(new Uint8Array(await res.arrayBuffer()), emptyMeta());
+      assert.equal(tbl.col("v").get(0), s, `round-trip mismatch for ${JSON.stringify(s)}`);
+    }
+  }
+});
+
+// ---- W1: Mock transport, attach(), scheduler, and §9.4 failure detection ----
+
+test("W1: mock transport runs connect(), attach(), collect(), doctor(), disconnect() with zero network", async () => {
+  const payload = await chdbRowBinary("SELECT toUInt32(7) AS n, 'ok' AS s");
+  const seenQueries: CompiledQuery[] = [];
+  const transport = createMockTransport({
+    catalog: snapshot,
+    execute: (req) => {
+      seenQueries.push(req.query as CompiledQuery);
+      return payload;
+    },
+  });
+
+  const conn = await connect({ url: "http://mock.invalid", transport });
+  assert.equal(conn.capabilities.serverVersion, "26.11.0.0");
+  const doc = conn.doctor();
+  assert.ok(doc.text.includes("ClickHouse"));
+  assert.equal(conn.capabilities.overflow.length, 10);
+
+  // Offline frame attached to connection keeps bindings and runs cleanly.
+  const offline = tableRef("probe", "listed", { n: t.UInt32, s: t.String })
+    .filter((r) => r.n.gt(param("min")))
+    .bind({ min: 5 });
+  const attached = conn.attach(offline);
+  const result = await attached.collect();
+  assert.equal(result.numRows, 1);
+  assert.equal(result.col("n").get(0), 7);
+  assert.equal(result.col("s").get(0), "ok");
+  assert.equal(result.meta.complete, true);
+  assert.equal(seenQueries.length, 1);
+  assert.equal(seenQueries[0]!.params.find((p) => p.name === "min")?.value, "5");
+
+  // UnopenedTable outside eager scope throws E-UNOPENED on verbs until open().
+  const lazy = conn.table("other_db", "unopened_tbl");
+  assert.equal(lazy.opened, false);
+  assert.throws(() => (lazy as unknown as { limit(n: number): unknown }).limit(1), (e: unknown) => e instanceof ChdfError && e.code === "E-UNOPENED");
+
+  // Disconnecting rejects further execution with E-OFFLINE.
+  await conn.disconnect();
+  await assert.rejects(() => attached.collect(), (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE");
+});
+
+test("W1: §9.4 failure detection catches HTTP errors, HTTP 200 exception headers, framed exceptions, tag blocks, RowBinary truncation, and summary mismatch", async () => {
+  const validRb = await chdbRowBinary("SELECT toUInt32(1) AS a");
+  const enc = new TextEncoder();
+
+  // Rule 3: HTTP 500
+  assert.throws(
+    () => verifyResponsePayload({
+      status: 500,
+      exceptionCodeHeader: "62",
+      exceptionTagHeader: null,
+      summaryHeader: null,
+      body: enc.encode("Code: 62. DB::Exception: Syntax error"),
+      codec: "row_binary",
+      framed: false,
+      queryId: "q3",
+    }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 62,
+  );
+
+  // Rule 3: HTTP 200 with X-ClickHouse-Exception-Code header
+  assert.throws(
+    () => verifyResponsePayload({
+      status: 200,
+      exceptionCodeHeader: "395",
+      exceptionTagHeader: null,
+      summaryHeader: null,
+      body: enc.encode("Code: 395. DB::Exception: boom"),
+      codec: "row_binary",
+      framed: false,
+      queryId: "q3b",
+    }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 395,
+  );
+
+  // Rule 4: JSONEachPacketBase64 exception packet and missing terminal progress packet
+  const framedErr = enc.encode('{"packet":"exception","exception":"Code: 395. DB::Exception: boom"}\n');
+  assert.throws(
+    () => verifyResponsePayload({ status: 200, exceptionCodeHeader: null, exceptionTagHeader: null, summaryHeader: null, body: framedErr, codec: "row_binary", framed: true, queryId: "q4a" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 395,
+  );
+  const framedNoProgress = enc.encode('{"packet":"data","data":"AAAA"}\n');
+  assert.throws(
+    () => verifyResponsePayload({ status: 200, exceptionCodeHeader: null, exceptionTagHeader: null, summaryHeader: null, body: framedNoProgress, codec: "row_binary", framed: true, queryId: "q4b" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+  const b64 = Buffer.from(validRb).toString("base64");
+  const framedOk = enc.encode(`{"packet":"data","data":"${b64}"}\n{"packet":"progress","progress":{"result_rows":"1","read_rows":"1","elapsed_ns":"1000000"}}\n`);
+  const parsedFrame = unframeJsonPackets(framedOk);
+  assert.equal(parsedFrame.exception, null);
+  assert.equal(parsedFrame.finalResultRows, 1);
+  assert.equal(parsedFrame.progress.length, 1);
+
+  // Rule 5: Exception tag block with tag header and without tag header (structural)
+  const msg = "Code: 241. DB::Exception: Memory limit exceeded\n";
+  const tag = "abcdefgh12345678";
+  const tagged = enc.encode(`partial\r\n__exception__\r\n${tag}\r\n${msg}${msg.length} ${tag}\r\n__exception__\r\n`);
+  assert.equal(findExceptionBlock(tagged, tag)?.lengthOk, true);
+  assert.equal(findExceptionBlock(tagged, null)?.lengthOk, true);
+  assert.throws(
+    () => verifyResponsePayload({ status: 200, exceptionCodeHeader: null, exceptionTagHeader: tag, summaryHeader: null, body: tagged, codec: "row_binary", framed: false, queryId: "q5" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 241,
+  );
+
+  // Rule 6: RowBinary mid-row truncation throws E-STREAM-TRUNCATED
+  assert.throws(
+    () => decodeRowBinaryRaw(validRb.subarray(0, validRb.length - 2)),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+  assert.throws(
+    () => decodeRowBinaryRaw(new Uint8Array(0)),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+});
+
+test("W1: Scheduler enforces concurrency cap and latest-wins slot abort", async () => {
+  const sched = new Scheduler(2);
+  let active = 0;
+  let peak = 0;
+  const run = (ms: number) =>
+    sched.run(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, ms));
+      active--;
+      return true;
+    });
+  await Promise.all([run(20), run(20), run(20), run(20)]);
+  assert.equal(peak, 2);
+
+  // Latest-wins slot aborts earlier signal.
+  let firstAborted = false;
+  const p1 = sched.run(
+    (sig) =>
+      new Promise<string>((resolve) => {
+        sig.addEventListener("abort", () => {
+          firstAborted = true;
+          resolve("aborted");
+        });
+      }),
+    { slot: "search" },
+  );
+  const p2 = sched.run(async () => "second", { slot: "search" });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(firstAborted, true);
+  assert.equal(r1.value, "aborted");
+  assert.equal(r2.value, "second");
+});
+
+test("W1/W2 live HTTP: probe, attach, inline, view, query, dynamic tableRef, and overflow doctor on ClickHouse 26.11", async (tCtx) => {
+  if (!(await liveReachable())) {
+    tCtx.skip("no live ClickHouse HTTP server on 127.0.0.1:28141");
+    return;
+  }
+
+  const conn = await connect({ url: LIVE_URL, databases: ["system"] });
+  assert.ok(Number(conn.capabilities.serverVersion.split(".")[0]) >= 26);
+  assert.equal(conn.capabilities.headersReadable, true);
+  assert.equal(conn.capabilities.overflow.length, 10);
+  assert.ok(conn.doctor().text.includes(conn.capabilities.serverVersion));
+
+  // 1. connection.inline() with hostile strings, NULLs, and bigints (L8, L5)
+  const inl = conn.inline(
+    [
+      { sym: "SPY", qty: 100n, note: "hello\t'world'\n\\N" },
+      { sym: "QQQ", qty: 9007199254740993n, note: null },
+    ],
+    { sym: t.String, qty: t.Int64, note: t.Nullable(t.String) },
+  );
+  const inlTbl = await inl.sortBy("sym").collect();
+  assert.equal(inlTbl.numRows, 2);
+  assert.equal(inlTbl.col("sym").get(0), "QQQ");
+  assert.equal(inlTbl.col("qty").get(0), 9007199254740993n);
+  assert.equal(inlTbl.col("note").get(0), null);
+  assert.equal(inlTbl.col("sym").get(1), "SPY");
+  assert.equal(inlTbl.col("note").get(1), "hello\t'world'\n\\N");
+
+  // 2. connection.query(sql`...`) opaque statement frame
+  const qTbl = await conn.query(sql`SELECT number AS n, toString(number) AS s FROM numbers(3)`).limit(2).collect();
+  assert.equal(qTbl.numRows, 2);
+  assert.equal(qTbl.col("n").get(0), 0n);
+  assert.equal(qTbl.col("s").get(1), "1");
+
+  // 3. dynamic tableRef(db, table) attached to connection
+  const dyn = conn.attach(tableRef("system", "one").select("dummy"));
+  const dynTbl = await dyn.collect();
+  assert.equal(dynTbl.numRows, 1);
+  assert.equal(dynTbl.col("dummy").get(0), 0);
+
+  // 4. connection.view() against a real parameterized view
+  await fetch(LIVE_URL, { method: "POST", body: "CREATE DATABASE IF NOT EXISTS chdf_wire_test" });
+  await fetch(LIVE_URL, {
+    method: "POST",
+    body: "CREATE OR REPLACE VIEW chdf_wire_test.v_mul AS SELECT number * {k:Int64} AS v FROM numbers(3)",
+  });
+  const viewTbl = await conn.view("chdf_wire_test.v_mul", { k: 10 }).collect();
+  assert.equal(viewTbl.numRows, 3);
+  assert.equal(viewTbl.col("v").get(2), 20n);
+  await fetch(LIVE_URL, { method: "POST", body: "DROP DATABASE IF EXISTS chdf_wire_test SYNC" });
+
+  // 5. buildCapabilities + buildDoctorReport report overflow truncation accurately
+  const truncatedCaps = defaultCapabilities({
+    overflow: defaultCapabilities().overflow.map((o) =>
+      o.mode === "read" ? { ...o, value: "break", limit: "10000", changeable: false, canTruncate: true } : o,
+    ),
+  });
+  const report = buildDoctorReport(truncatedCaps);
+  assert.ok(report.fallbacks.some((f) => f.capability.includes("read")));
+  assert.ok(report.text.includes("CAN TRUNCATE"));
+
+  // Check parseDtype on compound types
+  assert.equal(parseDtype("LowCardinality(Nullable(String))").kind, "lowCardinality");
+  assert.equal(parseDtype("Decimal(18, 4)").kind, "decimal");
+  assert.equal(parseDtype("Map(String, Array(Int32))").kind, "map");
+
+  // Verify buildCapabilities reads raw probe RowBinary payload directly
+  const probePayload = await chdbRowBinary(
+    "SELECT version() AS server_version, timezone() AS server_timezone, [('read_overflow_mode', 'break', toUInt8(1)), ('max_rows_to_read', '500', toUInt8(1))] AS settings_list",
+  );
+  const parsedCaps = buildCapabilities(probePayload, { headersReadable: true, exceptionTag: true, summaryReadable: true });
+  const readOv = parsedCaps.overflow.find((o) => o.mode === "read")!;
+  assert.equal(readOv.canTruncate, true);
+  assert.equal(readOv.limit, "500");
+
+  // Verify wireParams handles optional unbound parameters cleanly
+  const optFrame = tableRef("probe", "t", { n: t.UInt32 }).filter((r) => r.n.gt(param.optional("lo")));
+  const wp = wireParams(optFrame.sql());
+  assert.equal(wp["_chdf_set_lo"], "0");
+
+  await conn.disconnect();
+});

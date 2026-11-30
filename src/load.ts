@@ -212,6 +212,9 @@ const CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefined, 
 export const TABLES: readonly Record<string, Shape>[] = [
   nodes({
     scan: shape({ database: name, table: name, final: among(false) }),
+    view: shape({ database: name, name: name, args: { l: { p: [(value) => checkParamName(string(value)), 1] } } }),
+    inline: shape({ param: (value) => checkParamName(string(value)), columns: { l: { p: [name, (value) => (typeOf(string(value) as string), value)] }, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "an inline table")),
+    rawQuery: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "a raw query")),
     filter: shape({ source: 0, predicates: { l: 1 } }),
     project: shape({ source: 0, mode: among("select", "assign"), exprs: { l: named } }),
     drop: shape({ source: 0, names: { l: id, c: true } }),
@@ -462,7 +465,7 @@ function held(plan: Plan, allowed: ReadonlySet<string>): void {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const node = value as { kind?: unknown; fn?: string };
-    if (node.kind === "raw") refuse("a raw sql fragment, which safe mode refuses");
+    if (node.kind === "raw" || node.kind === "rawQuery") refuse("a raw sql fragment, which safe mode refuses");
     if (node.kind === "call" || node.kind === "aggCall") {
       if (!allowed.has(node.fn!)) refuse(`a call of ${node.fn}, which is not in allowFunctions`);
       allowedCalls.add(value);

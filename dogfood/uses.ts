@@ -243,6 +243,10 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "ArrayAccessors.arr.contains": criterion((r) => r.a.arr.contains(3)),
   "ArrayAccessors.arr.map": column((r) => r.a.arr.map((item) => item.mul(2))),
   "ArrayAccessors.arr.filter": column((r) => r.a.arr.filter((item) => item.gt(1))),
+  "DynamicAccessors.is": () => tableRef("probe", "dynamic").filter(tableRef("probe", "dynamic").col("s").is["BUY"]!),
+  "DynamicAccessors.inRange": () => tableRef("probe", "dynamic").filter(tableRef("probe", "dynamic").col("ts").inRange("2026-01-01T00:00:00Z", ago("1h"))),
+  "DynamicAccessors.at": () => tableRef("probe", "dynamic").select(() => ({ v: tableRef("probe", "dynamic").col("m").at("k") })),
+  "DynamicAccessors.dt": () => tableRef("probe", "dynamic").select(() => ({ v: tableRef("probe", "dynamic").col("ts").dt.floor("1d", { tz: "UTC" }) })),
 
   // ---- reductions -------------------------------------------------------------
   "CommonKernels.count": measure((r) => r.q.count()),
