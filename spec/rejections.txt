@@ -75,7 +75,7 @@ TS2769  a DateTime does not compare with a Date
 TS2769  a relative time is an instant, and no endpoint of a range over a Date
 TS2769  a Date is no endpoint of a range over a DateTime
 TS2339  unknown table
-TS2322  closed enum domain rejected in filter record
+TS2345  closed enum domain rejected in filter record
 TS2353  unknown column rejected in filter record
 TS2345  raw non-boolean Expr rejected in filter
 TS2769  unknown source column in select record
@@ -84,3 +84,6 @@ TS2339  reduction has no desc()
 TS2322  unknown right key in mapped join
 TS2353  how is not an option of leftJoin
 TS2353  suffix is not an option of semiJoin
+TS2345  explicitly numeric expr formula rejected in filter
+TS2345  fn opaque call rejected in filter
+TS2345  reduction cannot be interpolated into where formula

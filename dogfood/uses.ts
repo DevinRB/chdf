@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, asc, catalog, count, denseRank, desc, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, type AnyFrame, type CatalogSnapshot, type ColType, type TBool, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, asc, catalog, count, denseRank, desc, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -110,8 +110,9 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "ParamBuilder.optional": criterion((r) => r.n.eq(param.optional("n"))),
   ago: criterion((r) => r.ts.ge(ago("1h"))),
   when: column((r) => when([[r.n.gt(1), r.s]], "few")),
-  // A formula, written in the callback, so its names are the frame's (spec §5.4).
-  expr: criterion(() => expr<TBool>`n > 1 and str.lower(s) = 'a'`),
+  // Formula surface (spec §5.4, decisions 0059, 0081): reductions inside expr and predicate-typed where.
+  expr: () => probe.groupBy("s").agg({ v: expr`sum(n) / count()` }),
+  where: () => probe.filter(where`n > 1 and str.lower(s) = 'a'`),
   "law.unique": () => probe.expect(law.unique("n", "s"), { assume: true }),
   "law.notNull": () => probe.expect(law.notNull("n")),
   "law.causal": () => probe.expect(law.causal(), { check: true }),

@@ -183,9 +183,51 @@ export function typeSpec(type: unknown, what: string): TypeSpecImpl {
   return type !== null && typeof type === "object" && "rt" in type ? (type as TypeSpecImpl) : fail("E-TYPE", `${what} takes a type from t.`);
 }
 
+/** Scope passed to deferred formula binders: a frame's columns, a join sentinel, or undefined (schemaless). */
+export type FormulaScope = Readonly<Record<string, unknown>> | symbol | undefined;
+
+const DEFERRED = new WeakMap<Ex, (scope: FormulaScope) => Ex>();
+const UNBOUND = new WeakSet<Ex>();
+const UNBOUND_NODE: Node = freeze({ kind: "col", name: "" });
+
+/** True if `value` carries a pure deferred formula binder (decision 0081). */
+export const isDeferred = (value: unknown): boolean => value instanceof Ex && DEFERRED.has(value);
+
+/** Create a deferred expression whose binder resolves once a frame supplies its columns (L10). */
+export function defer(bind: (scope: FormulaScope) => Ex, grain: Grain = "row", rt: RType = ANY): Ex {
+  const ex = new Ex(UNBOUND_NODE, grain, rt, false);
+  DEFERRED.set(ex, bind);
+  UNBOUND.add(ex);
+  return ex;
+}
+
+/** Attach a pure deferred binder to an already-built untyped formula so a frame verb re-types it against its columns. */
+export function attachDeferred(ex: Ex, bind: (scope: FormulaScope) => Ex): Ex {
+  DEFERRED.set(ex, bind);
+  return ex;
+}
+
+/** Resolve a possibly deferred expression against `scope`; non-deferred values pass through unchanged. */
+export function resolveDeferred<T>(value: T, scope: FormulaScope): T {
+  if (!(value instanceof Ex)) return value;
+  const bind = DEFERRED.get(value);
+  return (bind ? bind(scope) : value) as unknown as T;
+}
+
+/** Refuse a sentinel deferred expression that has not been bound to a frame (S23). */
+export function checkBound(ex: Ex): Ex {
+  if (UNBOUND.has(ex)) {
+    fail("E-TYPE", "This formula uses a literal beside a column of type unknown outside a frame (spec §5.4, S23).", {
+      suggestion: "Pass it directly to a frame verb, or write it inside a callback (r) => ... so the column's type is known.",
+    });
+  }
+  return ex;
+}
+
 /** A row expression, and not a reduction. */
 export function row(value: unknown, what: string): Ex {
   if (!(value instanceof Ex)) return fail("E-TYPE", `${what} must be an expression.`);
+  checkBound(value);
   if (value.grain !== "row") fail("E-COMBO", `${what} is a reduction; in a row expression a reduction needs a scope.`);
   return value;
 }
@@ -711,15 +753,23 @@ export class Ex {
   /** States a type without converting. A node of the plan, and a ledger entry (spec §5.5). */
   as(type: unknown): Ex {
     const stated = typeSpec(type, "as");
+    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).as(type), this.grain, stated.rt);
     const node: Node = freeze({ kind: "as", arg: this.node, type: stated.text });
     nodeType.set(node, stated.rt);
     return this.#derive(node, stated.rt);
   }
 
   // ---- booleans --------------------------------------------------------------
-  and(other: unknown): Ex { return this.#logic("AND", other); }
-  or(other: unknown): Ex { return this.#logic("OR", other); }
+  and(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((scope) => resolveDeferred(this, scope).and(resolveDeferred(other, scope)), this.grain, BOOL);
+    return this.#logic("AND", other);
+  }
+  or(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((scope) => resolveDeferred(this, scope).or(resolveDeferred(other, scope)), this.grain, BOOL);
+    return this.#logic("OR", other);
+  }
   not(): Ex {
+    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).not(), this.grain, BOOL);
     this.#needBool("not");
     return this.#derive(freeze({ kind: "unary", op: "NOT", arg: this.node }), this.rt);
   }
@@ -962,6 +1012,9 @@ export class Ex {
   // ---- combinators: offered on reductions -------------------------------------
   /** Restricts the reduction to matching rows. */
   where(predicate: unknown): Ex {
+    if (isDeferred(this) || isDeferred(predicate)) {
+      return defer((scope) => resolveDeferred(this, scope).where(resolveDeferred(predicate, scope)), "agg", this.rt);
+    }
     if (this.node.kind !== "agg") return fail("E-COMBO", "where applies to a single reduction.");
     if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} is a row's place among the rows of its partition, and takes no condition (spec §5.3).`, { suggestion: "Filter the rows before the projection that ranks them." });
     const { node, rt } = row(predicate, "The predicate of where");
@@ -970,6 +1023,7 @@ export class Ex {
     return this.#derive(freeze({ ...this.node, where: condition }), this.rt);
   }
   distinct(): Ex {
+    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).distinct(), "agg", this.rt);
     if (this.node.kind !== "agg") return fail("E-COMBO", "distinct applies to a single reduction.");
     if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} is a row's place in an order, and has no values to take once (spec §5.3).`, { suggestion: "denseRank() counts the distinct places before a row." });
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
@@ -987,6 +1041,7 @@ export class Ex {
    * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
    */
   roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }): Ex {
+    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).roll(options), "row", nullable(this.rt));
     const all = given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
     const timed = all["window"] !== undefined;
     if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
@@ -1001,14 +1056,17 @@ export class Ex {
     return this.#scope(scope, nullable(this.rt));
   }
   cum(options?: { by?: unknown; orderBy?: unknown; support?: unknown }): Ex {
+    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).cum(options), "row", this.rt);
     return this.#scope({ kind: "cum", by: keys(options?.by), orderBy: order(options?.orderBy), support: support(options) });
   }
   over(options?: { by?: unknown; support?: unknown }): Ex {
+    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).over(options), "row", this.rt);
     return this.#scope({ kind: "over", by: keys(options?.by), support: support(options) });
   }
 
   // ---- helpers ---------------------------------------------------------------
   #derive(node: Node, rt: RType, grain: Grain = this.grain): Ex {
+    checkBound(this);
     return new Ex(node, grain, rt, false);
   }
 
@@ -1018,8 +1076,10 @@ export class Ex {
 
   /** An expression of the same grain, or a literal of this expression's type. */
   #operand(other: unknown): Ex {
+    checkBound(this);
     if (this.rt === UNKNOWN) fail("E-TYPE", "What a server function or a sql fragment gives has no type until it is stated (§5.5, §6.2).", { suggestion: "State it with .as(type)." });
     if (other instanceof Ex) {
+      checkBound(other);
       if (other.grain !== this.grain) fail("E-COMBO", "A reduction and a row expression do not mix; give the reduction a scope first.");
       return other;
     }
@@ -1167,7 +1227,7 @@ export function isEx(value: unknown): value is Ex {
 }
 
 function makeSortSpec(by: unknown, dir: "asc" | "desc", options?: unknown) {
-  const target = typeof by === "string" ? ident(by) : row(by, "A sort key");
+  const target = typeof by === "string" ? ident(by) : isDeferred(by) ? by : row(by, "A sort key");
   const opt = (options === undefined ? {} : given(options, dir, "nulls", "collate")) as { nulls?: unknown; collate?: unknown };
   const nulls = opt.nulls === undefined ? undefined : choice(opt.nulls, "NULL placement", ...NULLS);
   if (opt.collate !== undefined) notYet("A sort key with collate");
@@ -1177,7 +1237,7 @@ function makeSortSpec(by: unknown, dir: "asc" | "desc", options?: unknown) {
 export const ascSpec = (by: unknown, options?: unknown) => makeSortSpec(by, "asc", options);
 export const descSpec = (by: unknown, options?: unknown) => makeSortSpec(by, "desc", options);
 
-const isBool = (rt: RType): boolean => rt.kind === "bool" || rt.kind === "any";
+export const isBool = (rt: RType): boolean => rt.kind === "bool" || rt.kind === "any";
 
 /** The type of `min` and `max` of a value of `rt`: a number, a string, a date or a time, as the contracts give them (types.json). */
 function rankedType(rt: RType, what: string): RType {
@@ -1303,6 +1363,18 @@ export const NOW = new Ex(freeze({ kind: "relativeTime", back: freeze({ kind: "f
 
 /** `if / else if / else` over row expressions of one type. With no `otherwise`, NULL where no branch holds. */
 export function when(branches: unknown, otherwise?: unknown): Ex {
+  const pairs = list(Array.isArray(branches) ? branches : null);
+  for (const pair of pairs) {
+    // A pair, and not a longer list whose rest would be dropped.
+    if (Array.isArray(pair) && pair.length > 2) fail("E-TYPE", `A branch of when is a [condition, value] pair, and was given ${pair.length} entries.`);
+  }
+  if (pairs.length > 0 && (isDeferred(otherwise) || pairs.some((pair) => {
+    const [condition, value] = list(pair);
+    return isDeferred(condition) || isDeferred(value);
+  }))) {
+    const frozen = freeze(pairs.map((pair) => freeze([...list(pair)])));
+    return defer((scope) => when(frozen.map(([condition, value]) => [resolveDeferred(condition, scope), resolveDeferred(value, scope)]), resolveDeferred(otherwise, scope)));
+  }
   let rt: RType | undefined;
   let nulls = otherwise === undefined || otherwise === null;
   const same = (value: Ex): Ex => {
@@ -1311,9 +1383,7 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
     nulls ||= value.rt.nullable;
     return value;
   };
-  const made = list(Array.isArray(branches) ? branches : null).map((pair) => {
-    // A pair, and not a longer list whose rest would be dropped.
-    if (Array.isArray(pair) && pair.length > 2) fail("E-TYPE", `A branch of when is a [condition, value] pair, and was given ${pair.length} entries.`);
+  const made = pairs.map((pair) => {
     const [condition, value] = list(pair);
     const test = row(condition, "A condition of when");
     if (!isBool(test.rt)) fail("E-TYPE", `A condition of when is a boolean, not ${name(test.rt)}.`);

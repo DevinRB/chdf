@@ -124,6 +124,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.leftJoin": "sugar for join(..., { how: 'left' }) (§3.1 rule 7, decision 0080): test/syn1.test.ts holds it",
   "Frame.semiJoin": "sugar for join(..., { how: 'semi' }) (§3.1 rule 7, decision 0080): test/syn1.test.ts holds it",
   "Frame.antiJoin": "sugar for join(..., { how: 'anti' }) (§3.1 rule 7, decision 0080): test/syn1.test.ts holds it",
+  where: "predicate-typed formula sugar over expr (§5.4, decision 0081): test/expr.test.ts holds it to the fluent form",
   "Frame.withRoles": "says what the columns mean and writes no SQL: test/roles.test.ts holds every generated plan with one in it to the SQL of the plan without",
   rolesOf: "the roles of a plan that exists already: test/roles.test.ts holds it to the roles of the chain that wrote the plan",
   "Catalog.annotate": "a catalog with more roles declared, not a part of a plan",

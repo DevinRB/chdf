@@ -9,7 +9,7 @@
 // `last()` (§11.3). Nothing here reads a clock: the report gives every question
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
-import { ago, count, desc, expr, fn, law, param, rank, t, type CompiledQuery, type Plan } from "../src/index.ts";
+import { ago, count, desc, expr, fn, law, param, rank, t, where, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db } from "./model.ts";
 
 const { issues, laws, members, pulls, runs } = db.chdf;
@@ -190,7 +190,7 @@ export const questions: readonly Question[] = [
     // whoever runs it sets it or omits it (S26, spec §10). The report omits it. This refused until issue #53 was fixed.
     frame: () =>
       issues
-        .filter({ state: "open" }, (r) => r.milestone.ne(""), { kind: param.optional("kind") })
+        .filter({ state: "open" }, where`milestone != ''`, { kind: param.optional("kind") })
         .groupBy("milestone")
         .agg({ open: count() })
         .sortBy("milestone"),
@@ -225,15 +225,28 @@ export const questions: readonly Question[] = [
     frame: () =>
       runs
         .groupBy("workflow")
-        .agg((r) => ({
-          runs: count(),
-          failed: count().where(r.conclusion.is.failure),
-          mean_s: r.duration_s.mean(),
-          p95_s: r.duration_s.quantile(0.95),
-          slowest_s: r.duration_s.max(),
-        }))
+        .agg({
+          runs: expr`count()`,
+          failed: count().where(where`conclusion = 'failure'`),
+          mean_s: expr`mean(duration_s)`,
+          p95_s: expr`quantile(duration_s, 0.95)`,
+          slowest_s: expr`max(duration_s)`,
+        })
         // One row a workflow: the grouping proves it, and a later change that breaks it is E-LAW where the plan compiles (§8.3).
         .expect(law.unique("workflow"))
+        .sortBy("workflow"),
+  },
+  {
+    id: "ci-rates",
+    asks: "What is each workflow's failure rate and duration spread relative to its mean?",
+    frame: () =>
+      runs
+        .groupBy("workflow")
+        .agg({
+          runs: expr`count()`,
+          fail_rate: expr`${count().where(where`conclusion = 'failure'`)} / count()`,
+          range_ratio: expr`(max(duration_s) - min(duration_s)) / mean(duration_s)`,
+        })
         .sortBy("workflow"),
   },
   {
@@ -251,7 +264,7 @@ export const questions: readonly Question[] = [
     frame: () =>
       pulls
         .filter({ state: "merged" })
-        .agg((r) => ({ merged: count(), median_hours: r.hours_open.median(), slowest_hours: r.hours_open.max() })),
+        .agg({ merged: expr`count()`, median_hours: expr`median(hours_open)`, slowest_hours: expr`max(hours_open)` }),
   },
   {
     id: "off-budget",
@@ -356,7 +369,7 @@ export const questions: readonly Question[] = [
     frame: () =>
       runs
         .assign({ place: rank({ orderBy: desc("duration_s") }).over({ by: "workflow" }) })
-        .filter((r) => r.place.le(3))
+        .filter(where`place <= 3`)
         .select("workflow", "place", "id", "duration_s")
         .sortBy("workflow", "place", "id"),
   },
@@ -383,8 +396,8 @@ export const questions: readonly Question[] = [
     asks: "At which hour of the day, in UTC, do CI runs start, and how many of them fail?",
     frame: () =>
       runs
-        .groupBy((r) => ({ hour: r.created_at.dt.hour() }))
-        .agg((r) => ({ runs: count(), failed: count().where(r.conclusion.is.failure) }))
+        .groupBy({ hour: expr`dt.hour(created_at)` })
+        .agg({ runs: expr`count()`, failed: count().where(where`conclusion = 'failure'`) })
         .sortBy("hour"),
   },
   {
@@ -404,8 +417,8 @@ export const questions: readonly Question[] = [
     asks: "How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?",
     frame: () =>
       pulls
-        .filter({ state: "merged" }, (r) => r.title.str.startsWith("spec:"))
-        .agg((r) => ({ merged: count(), median_hours: r.hours_open.median() })),
+        .filter({ state: "merged" }, where`str.startsWith(title, 'spec:')`)
+        .agg({ merged: expr`count()`, median_hours: expr`median(hours_open)` }),
   },
   {
     id: "slow-days",
@@ -413,7 +426,7 @@ export const questions: readonly Question[] = [
     frame: () =>
       runs
         .assign((r) => ({ mean_s: r.duration_s.mean().over({ by: "workflow" }) }))
-        .filter((r) => r.duration_s.gt(r.mean_s.mul(2)))
+        .filter(where`duration_s > mean_s * 2`)
         .select("workflow", "created_at", "duration_s"),
   },
   {

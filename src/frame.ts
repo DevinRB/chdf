@@ -16,8 +16,8 @@ import type { Advisory, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, row, sortKey, stringTest, withOrder, type Node } from "./expr.ts";
-import { within } from "./formula.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
+import { JOINED, within } from "./formula.ts";
 import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
@@ -69,9 +69,9 @@ const LISTED = new WeakSet<object>();
 export const listed = <T extends object>(pairs: T): T => (LISTED.add(pairs), pairs);
 
 /** Criteria, as a callback returns them or as they are passed: each a boolean row expression. */
-function criteria(made: unknown, into: Node[]): void {
+function criteria(made: unknown, into: Node[], scope?: FormulaScope): void {
   for (const one of Array.isArray(made) ? made : [made]) {
-    const ex = row(one, "A predicate");
+    const ex = row(resolveDeferred(one, scope), "A predicate");
     if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
     into.push(closed(ex.node, "A predicate"));
   }
@@ -237,15 +237,21 @@ export class Fr {
     return names;
   }
 
+  #scope(): FormulaScope {
+    return this.cols.length ? this.c : undefined;
+  }
+
   #record(build: unknown, what: string): [string, Ex][] {
     const raw = typeof build === "function" ? call(build, what, this.c) : build;
     if (isEx(raw) || (Array.isArray(raw) && !LISTED.has(raw))) fail("E-TYPE", `${what} takes a function of the row or a record.`);
-    return entries(raw, what).map(([name, value]) => [userName(name, what), value as Ex]);
+    const scope = this.#scope();
+    return entries(raw, what).map(([name, value]) => [userName(name, what), resolveDeferred(value, scope) as Ex]);
   }
 
   /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
   #order(keys: readonly unknown[]): readonly SortKey[] {
-    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.col(this.#has(by).name).node : closed(row(by, "A sort key").node, "A sort key")))));
+    const scope = this.#scope();
+    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.col(this.#has(by).name).node : closed(row(resolveDeferred(by, scope), "A sort key").node, "A sort key")))));
   }
 
   /** For names that are not identifiers, and for dynamic frames whose schema is not known offline. */
@@ -257,18 +263,19 @@ export class Fr {
   // ---- verbs -----------------------------------------------------------------
   filter(...predicates: unknown[]): Fr {
     const nodes: Node[] = [];
+    const scope = this.#scope();
     for (const predicate of predicates) {
       if (typeof predicate === "function") {
-        criteria(call(predicate, "filter", this.c), nodes);
+        criteria(call(predicate, "filter", this.c), nodes, scope);
       } else if (predicate !== null && typeof predicate === "object" && !Array.isArray(predicate) && !isEx(predicate) && !(predicate instanceof Placeholder)) {
         for (const [name, value] of entries(predicate, "filter")) {
           if (value === undefined) continue;
           const col = this.col(this.#has(name).name);
-          const expr = Array.isArray(value) ? col.isIn(value) : col.eq(value);
+          const expr = Array.isArray(value) ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
           nodes.push(closed(expr.node, "A predicate"));
         }
       } else {
-        criteria(predicate, nodes);
+        criteria(predicate, nodes, scope);
       }
     }
     return nodes.length ? this.#make({ kind: "filter", source: this.node, predicates: Object.freeze(nodes) }) : this;
@@ -286,9 +293,10 @@ export class Fr {
       atMost("select with a record", 1, args.length);
       const raw = entries(args[0], "select");
       if (raw.length === 0) fail("E-TYPE", "select needs at least one column.");
+      const scope = this.#scope();
       const made: [string, Ex][] = raw.map(([name, value]) => [
         userName(name, "select"),
-        typeof value === "string" ? this.col(this.#has(value).name) : row(value, `The column ${name}`),
+        typeof value === "string" ? this.col(this.#has(value).name) : row(resolveDeferred(value, scope), `The column ${name}`),
       ]);
       const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(ex.node, `The column ${name}`))]);
       return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
@@ -588,7 +596,7 @@ export class Fr {
     const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
     const knownAt = options.knownAt === "later" ? this.#later(other, how) : undefined;
     const where: Node[] = [];
-    if (options.where !== undefined) criteria(call(options.where, "where", namespace(this.cols, undefined, "left"), namespace(other.cols, undefined, "right")), where);
+    if (options.where !== undefined) criteria(call(options.where, "where", namespace(this.cols, undefined, "left"), namespace(other.cols, undefined, "right")), where, JOINED);
     const node: PlanNode = {
       kind: "join",
       how,
