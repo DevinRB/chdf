@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, planData, reductionSample, reference, refusals, resampleSample, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -68,6 +68,8 @@ const exprs = Array.from({ length: CASES }, (_, i) => [i + 1, exprSample(i + 1)]
 const temporals = Array.from({ length: CASES }, (_, i) => [i + 1, temporalSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 /** The T2 resample case of each seed (`resampleCase`): drawn here too, so that Frame.resample, Resampled.agg and Frame.cached are reached. */
 const resamples = Array.from({ length: CASES }, (_, i) => [i + 1, resampleSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
+/** The T4 ordered-row case of each seed (`orderedRowCase`): drawn here too, so that Frame.latestBy, shift, diff and pctChange are reached. */
+const orderedRows = Array.from({ length: CASES }, (_, i) => [i + 1, orderedRowSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -223,12 +225,10 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  * compiles: the day a lowering lands, its line goes, and the generator and the interpreter take the verb on.
  */
 const NOT_COMPILED: readonly string[] = [
-  // Verbs: the as-of join, union and row picks (M2).
-  "Frame.asofJoin", "Frame.union", "Frame.latestBy",
+  // Verbs: the as-of join and union (M2).
+  "Frame.asofJoin", "Frame.union",
   // The causal law, which checkCausal proves (M2).
   "law.causal",
-  // What needs a window (M2): the scopes of decision 0041 that wait.
-  "CommonKernels.shift", "NumericKernels.diff", "NumericKernels.pctChange",
 ];
 
 /** Expression nodes of a generated expression. */
@@ -679,6 +679,42 @@ test("S15/buckets, S16 [property]: on generated tables of dates and times, resam
   assert.ok(resamples.length * 2 >= CASES, `${resamples.length} of ${CASES} T2 resample cases were compared`);
   for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T2 resample case held ${what}: ${JSON.stringify(held)}`);
   console.log(`T2 resamples compared: ${resamples.length} of ${CASES}; ${JSON.stringify(held)}`);
+});
+
+test("S1, S10 [property]: on generated tables, shift(), diff(), pctChange(), and latestBy() agree with the reference interpreter (#232)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "lagInFrame": /\blagInFrame\(/,
+    "leadInFrame": /\bleadInFrame\(/,
+    "shift PARTITION BY": /\bOVER \(PARTITION BY /,
+    "shift unpartitioned": /\bOVER \(ORDER BY /,
+    "pctChange div": / \/ toFloat64\(/,
+    "latestBy argMax": /\bargMax\(tuple\(/,
+    "latestBy argMin": /\bargMin\(tuple\(/,
+    "latestBy tupleElement": /\btupleElement\(/,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  let advised = 0;
+  let uniquePick = 0;
+  for (const [seed, c] of orderedRows) {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    const faults = mapFaults(compiled, frame.toIR());
+    assert.deepEqual(faults, [], `seed ${seed} ordered-row source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
+    if (c.steps.some((s) => s.verb === "latestBy")) {
+      if (frame.advise().some((a) => a.code === "A-NONUNIQUE-ORDER")) advised++;
+      else uniquePick++;
+    }
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the ordered-rows`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: orderedRows.length, open: 0, disagree: 0 });
+  assert.ok(orderedRows.length * 2 >= CASES, `${orderedRows.length} of ${CASES} T4 ordered-row cases were compared`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T4 ordered-row case held ${what}: ${JSON.stringify(held)}`);
+  assert.ok(advised >= 1 && uniquePick >= 1, `latestBy advice split: advised=${advised}, unique=${uniquePick}`);
+  console.log(`T4 ordered-rows compared: ${orderedRows.length} of ${CASES}; advised=${advised}, unique=${uniquePick}; ${JSON.stringify(held)}`);
 });
 
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {

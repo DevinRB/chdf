@@ -468,9 +468,11 @@ export class Fr {
    * E-ORDER where the plan compiles (S1).
    */
   #ordered(node: Node): Node {
-    const { eventTime, tieBreakSeq } = this.#facts.roles;
-    if (eventTime === undefined) return node;
-    return withOrder(node, Object.freeze([eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" }))));
+    const { eventTime, tieBreakSeq, entityKeys } = this.#facts.roles;
+    const order = eventTime === undefined ? [] : Object.freeze([eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" })));
+    const by = entityKeys === undefined ? [] : Object.freeze(entityKeys.map((name) => this.c[name]!.node));
+    if (!order.length && !by.length) return node;
+    return withOrder(node, order, by);
   }
 
   #aggregate(keys: readonly (readonly [string, Ex])[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {

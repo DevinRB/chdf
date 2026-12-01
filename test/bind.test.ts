@@ -675,7 +675,7 @@ test("pass 1 is its own function: it returns the bound plan and writes no SQL, a
   const built = frame.filter((row: Row) => [row.side.eq(p("side")), row.qty.gt(optional("lo")), row.symbol.isIn(optional("symbols"))]).groupBy("symbol").agg((row: Row) => ({ n: count(), mean: row.price.mean() })) as Frame;
   const root = built.toIR().root as never;
   const bound = bind(root, sources, new Map<string, unknown>([["side", "BUY"], ["symbols", undefined]]));
-  assert.deepEqual(Object.keys(bound).sort(), ["cols", "facts", "flagged", "omitted", "params", "pendingChecks", "proof", "root", "seen", "sources", "unbound", "user"]);
+  assert.deepEqual(Object.keys(bound).sort(), ["cols", "facts", "fallbackTieBreak", "flagged", "omitted", "params", "pendingChecks", "proof", "root", "seen", "sources", "unbound", "user"]);
   assert.equal(JSON.stringify(bound).includes("SELECT"), false);
   assert.deepEqual(bound.cols.map((c) => [c.name, c.rt.text, c.rt.nullable]), [["symbol", "String", false], ["n", "UInt64", false], ["mean", "Float64", true]]);
   assert.deepEqual([...bound.user].map(([name, u]) => [name, u.type, u.optional]), [["side", SIDE, false], ["lo", "UInt32", true], ["symbols", "Array(String)", true]]);

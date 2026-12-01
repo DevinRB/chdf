@@ -11,7 +11,7 @@ import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import type { RType } from "../src/types.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, resampleCase, sentOf, show, spec, tableOf, temporalCase, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, orderedRowCase, reached, reductionCase, resampleCase, sentOf, show, spec, tableOf, temporalCase, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, wallParts, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -558,6 +558,7 @@ function expressions(c: Case): X[] {
       if (step.verb === "selectAs" || step.verb === "assign") step.exprs.forEach(([, x]) => walk(x));
       if (step.verb === "agg" || step.verb === "resample") step.measures.forEach(([, x]) => walk(x));
       if (step.verb === "sortBy") step.keys.forEach((key) => typeof key.by !== "string" && walk(key.by));
+      if (step.verb === "latestBy") step.orderBy.forEach((key) => typeof key.by !== "string" && walk(key.by));
       if (step.verb === "join") {
         step.where.forEach(walk);
         steps(step.right);
@@ -689,6 +690,14 @@ export function resampleSample(seed: number): Case | undefined {
   const id = `resamples:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = resampleCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The T4 ordered-row case of a seed (`orderedRowCase`), as the comparison accepts it, or none. */
+export function orderedRowSample(seed: number): Case | undefined {
+  const id = `orderedRows:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = orderedRowCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 

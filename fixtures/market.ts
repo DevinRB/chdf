@@ -479,7 +479,7 @@ export const market: DatabaseFixture = {
         rules: ["S10"],
         asks: "For each symbol, its last quote by time and sequence, whole.",
         build: () => quotes.latestBy({ key: "symbol", orderBy: ["ts", "seq"] }).sortBy("symbol"),
-        waits: { lowering: "latestBy()" },
+        waits: null,
         why: "Every column comes from one row (S10). SPY's last time and sequence is held by two rows: the pick is still one of them, whole, and the same one every time.",
         chose: ["Of the two SPY rows with one (symbol, time, sequence), the greater in every column is taken, as in the as-of cases."],
       },

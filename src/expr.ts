@@ -284,13 +284,17 @@ export const ORDERED = /^(first|last|ewm)$/;
 /** The ranks: a row's place in the order of its partition, kernels only under `over` (decision 0065, decision 0073). */
 export const RANKED = /^(rowNumber|rank|denseRank)$/;
 
+/** Shift nodes built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5). */
+const OMITTED_BY = new WeakSet<Node>();
+
 /**
- * `root` with every `first`, `last` and `ewm` that has no order given the order `keys`: what a verb that takes reductions writes
- * into the plan when it is called, the frame's event time and tie-break, so the plan says which columns it used (spec §8.5,
- * decision 0058). A reduction holds no reduction, so the walk stops at each one; it does not enter a lambda, which holds row
- * expressions. A node is made again only where something below it changed. A loop over an explicit stack (L13).
+ * `root` with every `first`, `last`, `ewm`, `cum`, `roll` over rows, rank and `shift` that has no order given the order `keys`
+ * (and `shift` with `by` omitted given `defaultBy`): what a verb writes into the plan when it is called, so the plan says which
+ * columns it used (spec §8.5, decisions 0058 and 0086). A reduction holds no reduction, so the walk stops at each one; it does
+ * not enter a lambda, which holds row expressions. A node is made again only where something below it changed. A loop over an
+ * explicit stack (L13).
  */
-export function withOrder(root: Node, keys: readonly SortKey[]): Node {
+export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: readonly Node[] = []): Node {
   interface Frame {
     readonly value: object;
     readonly names: readonly string[] | null;
@@ -305,12 +309,19 @@ export function withOrder(root: Node, keys: readonly SortKey[]): Node {
     if (value === null || typeof value !== "object") return set(value);
     const node = value as { kind?: string; kernel?: string; options?: Options };
     if (node.kind === "lambda") return set(value);
-    if (node.kind === "agg") return set((ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
+    if (node.kind === "agg") return set(keys.length && (ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
     // A running reduction given no order takes it too (§8.5, #254), and what it reduces is looked into as well.
     const scope = (node as { scope?: Scope }).scope;
-    if (node.kind === "window" && scope?.kind === "cum" && scope.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, orderBy: keys }) });
+    if (keys.length && node.kind === "window" && scope?.kind === "cum" && scope.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, orderBy: keys }) });
     // And so does a window of rows (#255).
-    if (node.kind === "window" && scope?.kind === "roll" && scope.frame.kind === "rows" && scope.frame.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, frame: freeze({ ...scope.frame, orderBy: keys }) }) });
+    if (keys.length && node.kind === "window" && scope?.kind === "roll" && scope.frame.kind === "rows" && scope.frame.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, frame: freeze({ ...scope.frame, orderBy: keys }) }) });
+    // A shift takes default orderBy from eventTime/tieBreakSeq and default by from entityKeys when omitted (§8.5, #232).
+    if (node.kind === "shift") {
+      const sh = node as Extract<Node, { kind: "shift" }>;
+      const needOrder = keys.length > 0 && sh.orderBy.length === 0;
+      const needBy = defaultBy.length > 0 && OMITTED_BY.has(node as Node);
+      if (needOrder || needBy) value = freeze({ ...sh, ...(needBy ? { by: defaultBy } : {}), ...(needOrder ? { orderBy: keys } : {}) });
+    }
     const names = Array.isArray(value) ? null : Object.keys(value as object);
     stack.push({ value: value as object, names, parts: names ? names.map((name) => (value as Record<string, unknown>)[name]) : (value as unknown[]), out: [], i: 0, set });
   };
@@ -968,7 +979,9 @@ export class Ex {
   shift(n: unknown = 1, options?: { by?: unknown; orderBy?: unknown }): Ex {
     if (this.grain !== "row") fail("E-COMBO", "shift applies to a row expression.");
     if (!Number.isSafeInteger(n)) fail("E-TYPE", `shift takes a whole number of rows, not ${String(n)}.`);
-    return this.#derive(freeze({ kind: "shift", arg: this.node, n: (n as number) + 0, by: keys(options?.by), orderBy: order(options?.orderBy) }), nullable(this.rt));
+    const node: Node = freeze({ kind: "shift", arg: this.node, n: (n as number) + 0, by: keys(options?.by), orderBy: order(options?.orderBy) });
+    if (options?.by === undefined) OMITTED_BY.add(node);
+    return this.#derive(node, nullable(this.rt));
   }
   /** This row less the one `n` rows earlier. */
   diff(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex { return this.sub(this.shift(n, options)); }

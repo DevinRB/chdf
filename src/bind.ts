@@ -16,7 +16,7 @@ import type { Advisory, Codec, Duration, FixedDuration } from "../spec/contracts
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
-import { ledgerOf, meets } from "./evidence.ts";
+import { ledgerOf, meets, picksUnique } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
@@ -37,7 +37,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
 const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second)|arr\.(len|at|contains|map|filter)|keys|plus|minus)$/;
 const DAY = 86_400_000_000_000n;
@@ -116,6 +116,13 @@ function compiles(root: PlanNode, first = false): void {
       todo.push(...expressionsOf(value as Node));
       continue;
     }
+    if (at.kind === "shift") {
+      if (!first && !(value as Extract<Node, { kind: "shift" }>).orderBy.length) {
+        fail("E-ORDER", "shift() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).", { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
+      }
+      todo.push(...expressionsOf(value as Node));
+      continue;
+    }
     const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean; how?: string; where?: readonly Node[] };
     const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && ORDERED.test(node.kernel!)));
     const waits =
@@ -178,8 +185,9 @@ function placesWindows(root: PlanNode): void {
       const made = leavesOf(node.body!);
       if (node.scope!.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) notYet("Compiling a server aggregate beside another reduction under one window");
     }
+    if (node.kind === "shift" && where !== "a projection") notYet(`Compiling a shift in ${where}`);
     for (const [key, part] of Object.entries(value)) {
-      const here = plan === undefined ? (node.kind === "window" || node.kind === "agg" ? "a reduction over a window" : where)
+      const here = plan === undefined ? (node.kind === "window" || node.kind === "shift" || node.kind === "agg" ? "a reduction over a window" : where)
         : key === "source" || key === "left" || key === "right" || key === "inputs" ? "a plan"
         : PLAN_KINDS[plan]!;
       // What a reduction is over, outside a window, is the aggregation's: a window there is a reduction over a window.
@@ -248,6 +256,8 @@ class Binder {
   readonly compared = new Set<string>();
   /** Pending runtime law checks (`expect(..., { check: true })`) and join validations (`join({ validate: true })`). */
   readonly pendingChecks: PendingCheckSpec[] = [];
+  /** `latestBy` nodes lacking uniqueness evidence, which append input columns as a deterministic fallback tie-break (S10). */
+  readonly fallbackTieBreak = new Set<PlanNode>();
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
@@ -546,8 +556,13 @@ class Binder {
       }
       // What depends on the order of rows is rebuilt so that its order is held to the frame's evidence (S1, L7). None of it
       // has a lowering yet: the check of lowerings that follows refuses it by name.
-      case "shift":
-        return ex(node.arg).shift(node.n, { by: node.by.map((key) => ex(key)), orderBy: sorted(node.orderBy) });
+      case "shift": {
+        const arg = ex(node.arg);
+        if (arg.rt.kind !== "any" && !SCALAR_KIND.test(arg.rt.kind)) {
+          return notYet(`Compiling shift() on ${arg.rt.text || arg.rt.kind}`, "ClickHouse cannot make an array, map or tuple NULL past the edge of a partition.");
+        }
+        return arg.shift(node.n, { by: node.by.map((key) => ex(key)), orderBy: sorted(node.orderBy) });
+      }
       case "window": {
         const { scope } = node;
         const body = ex(node.body) as unknown as Scoped;
@@ -708,6 +723,37 @@ class Binder {
         }
         return joined;
       }
+      case "latestBy": {
+        const keyNames = node.key.map((k) => {
+          if (k.kind !== "col") fail("E-TYPE", "latestBy key must be a column name.");
+          this.ex(k, frame.c, false);
+          return k.name;
+        });
+        const orderKeys = node.orderBy.map((k) => ({ by: this.ex(k.expr, frame.c, false), dir: k.dir, nulls: k.nulls }));
+        if (!orderKeys.length) fail("E-TYPE", "latestBy needs an order.");
+        for (let i = 1; i < orderKeys.length; i++) {
+          const k = orderKeys[i]!;
+          if (k.dir !== orderKeys[0]!.dir && !(/^(int|float|decimal|bool|date|time|enum)$/.test(k.by.rt.kind) || k.by.rt.text === "IPv4")) {
+            notYet(
+              `Compiling latestBy() over an order whose keys go in both directions, with ${k.by.rt.text || "a value of no known type"} against the first key's direction`,
+              "Give that key the first key's direction, or reverse every key.",
+            );
+          }
+        }
+        if (!picksUnique(node, proofOf(frame), factsOf(frame))) {
+          this.fallbackTieBreak.add(node);
+          if (this.#advice) {
+            this.#advice.push(
+              Object.freeze({
+                code: "A-NONUNIQUE-ORDER",
+                message: `Nothing says the key ${listed(keyNames)} and order of latestBy() tell rows apart; the selected columns are appended as a deterministic tie-break (S10).`,
+                suggestion: fixFor("A-NONUNIQUE-ORDER"),
+              }),
+            );
+          }
+        }
+        return frame.latestBy({ key: keyNames, orderBy: orderKeys });
+      }
       default: return notYet(`Compiling ${node.kind}()`);
     }
   }
@@ -768,7 +814,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
-  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks };
+  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak };
 }
 
 /**

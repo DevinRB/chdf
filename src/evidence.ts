@@ -172,6 +172,16 @@ export function meets(node: Extract<PlanNode, { kind: "join" }>, right: Proof, f
 }
 
 /**
+ * The evidence that a `latestBy` pick's key and order columns cover a unique key set of its input (S10, §8.4).
+ * When absent, the pick appends the selected columns as a deterministic fallback tie-break and raises `A-NONUNIQUE-ORDER`.
+ */
+export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input: Proof, facts: Facts): (Unique & { source?: "role" | "uniqueOrder"; what?: string }) | undefined {
+  const columns = new Set([...node.key.flatMap((k) => columnOf(k) ?? []), ...node.orderBy.flatMap((k) => columnOf(k.expr) ?? [])]);
+  const sets = [...input.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
+  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(sets, columns);
+}
+
+/**
  * How surely a join repeats no row of its left side: what its `expect` says, what a validation checks of the right side's keys
  * (§8.4, whatever it expects), or what those keys are, the strongest.
  */
@@ -324,6 +334,11 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
     case "asofJoin":
       if (node.tieBreak === "unique") rely({ verdict: "assumed", source: "tieBreak", what: `The as-of join on ${listed(node.on)} says no two right rows share its keys and time (tieBreak: "unique").`, verb });
       break;
+    case "latestBy": {
+      const found = own ? picksUnique(node, from, own) : undefined;
+      if (found?.source) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
+      break;
+    }
     default:
       break;
   }
