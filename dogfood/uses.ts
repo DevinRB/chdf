@@ -167,6 +167,11 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
     frame.info();
     return frame;
   },
+  "Frame.checkCausal": () => {
+    const frame = probe.withRoles({ entityKeys: ["s"], eventTime: "ts", tieBreakSeq: "n" }).assign((r) => ({ total: r.n.sum().cum({ by: "s" }) }));
+    frame.checkCausal();
+    return frame;
+  },
   "Frame.sql": () => {
     const frame = probe.limit(1);
     frame.sql();

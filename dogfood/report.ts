@@ -13,7 +13,7 @@
 //   4 native    collect() over chdf's own transport returns typed results
 
 import { appendFileSync, readFileSync } from "node:fs";
-import type { Capabilities, Table } from "../spec/contracts.ts";
+import type { Capabilities, CausalCertificate, Table } from "../spec/contracts.ts";
 import { buildConnection } from "../src/connect.ts";
 import { ChdfError } from "../src/index.ts";
 import { toSource } from "../src/source.ts";
@@ -170,6 +170,18 @@ export function golden(answer: Answer): string {
   return `${lines.join("\n")}\n`;
 }
 
+/** Time-dependent dogfood questions checked by `checkCausal()` (§8.2; R2 #236). */
+const CAUSAL_IDS = ["ci-time-to-date", "ci-last-three", "ci-trend", "ci-latest", "merge-ci", "slow-days", "opened-weeks"] as const;
+
+export function causalChecks(): readonly { readonly id: string; readonly asks: string; readonly cert: CausalCertificate }[] {
+  const byId = new Map(questions.map((q) => [q.id, q]));
+  return CAUSAL_IDS.flatMap((id) => {
+    const q = byId.get(id);
+    if (!q) return [];
+    return [{ id, asks: q.asks, cert: q.frame().checkCausal() }];
+  });
+}
+
 export function render(answers: readonly Answer[], built: Coverage, source: string): string {
   const by = new Map(answers.map((answer) => [answer.id, answer]));
   const section = (id: string, title: string, empty?: string): string => {
@@ -179,6 +191,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
   };
   const answering = answers.filter((answer) => answer.rung >= 3).length;
   const percent = Math.round((built.built / built.total) * 100);
+  const causal = causalChecks();
   return [
     `Every table here is a chdf query over this repository's own issues, pull requests and workflow runs, run on an embedded ClickHouse. The questions are in [\`dogfood/queries.ts\`](../blob/main/dogfood/queries.ts). ${source}`,
     "",
@@ -214,6 +227,18 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     ...built.groups.map((g) => `| ${g.group} | ${g.built} | ${g.total} |`),
     "",
     section("owed", "Members not built, by the package that builds them", "_Every member the contracts specify is built._"),
+    "### Causal checks (time-dependent questions)",
+    "",
+    "| question | ok | findings |",
+    "| --- | --- | --- |",
+    ...causal.map(({ id, cert }) => {
+      const notes = [
+        ...cert.violations.map((v) => v.reason),
+        ...(cert.opaque.length ? [`${cert.opaque.length} opaque node(s)`] : []),
+      ];
+      return `| \`${id}\` | ${cert.ok ? "yes" : "no"} | ${notes.length ? notes.join("; ").replace(/\|/g, "\\|") : cert.assumptions.join(", ")} |`;
+    }),
+    "",
     "### Performance & budgets",
     "",
     "| budget | pinned / ceiling | bound |",

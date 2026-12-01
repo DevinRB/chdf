@@ -183,7 +183,6 @@ function status(receiver: unknown, path: string): Status {
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
 const WAITS: Waits = [
   // The constructors packs build on arrive with the first pack that needs them, the ts pack.
-  [236, "R2", ["Frame.checkCausal"]],
   [237, "P2", ["Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
   [47, "M3", ["Connection.observe"]],
   [49, "M5", ["toLocal", "LocalFrame.*"]],

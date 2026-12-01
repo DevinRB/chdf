@@ -506,6 +506,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Frame.bind": [() => probe.filter((row) => row.n.gt(param("least"))), { least: 1 }],
     "Frame.expect": [() => probe, law.unique("n"), { assume: true }],
     "Frame.withRoles": [() => probe, { entityKeys: ["s"], eventTime: "ts" }],
+    "Frame.checkCausal": [() => probe, { asOf: "ts", granularity: "sequence" }],
     "Frame.sql": [() => probe.limit(1)],
     "Frame.toIR": [() => probe],
     "Frame.advise": [() => probe],

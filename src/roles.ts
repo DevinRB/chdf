@@ -231,7 +231,7 @@ function additive(root: Node, measures: ReadonlyMap<string, Measure>, leaves: st
 }
 
 /** Whether a criterion bounds `column` from above by something no row decides: `column ≤ x`, `<` or `=`, under any number of `and`. */
-function bounds(root: Node, column: string): boolean {
+export function bounds(root: Node, column: string): boolean {
   const todo: Node[] = [root];
   while (todo.length) {
     const node = todo.pop()!;

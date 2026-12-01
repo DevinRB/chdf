@@ -89,7 +89,7 @@ export type Step =
   /** `last(back, { on })`: the rows of the last `back` of time on a time column, measured from `REFERENCE_NOW` (§11.3). */
   | { readonly verb: "last"; readonly back: string; readonly on: string }
   /** A law about the frame: proved, where the algebra or the types prove it, or else assumed (spec §8.3). It writes no SQL. */
-  | { readonly verb: "expect"; readonly law: "unique" | "notNull"; readonly columns: readonly string[]; readonly assume: boolean }
+  | { readonly verb: "expect"; readonly law: "unique" | "notNull" | "causal"; readonly columns: readonly string[]; readonly granularity?: "time" | "sequence"; readonly assume: boolean }
   /**
    * Follows the step whose parameters it binds. `undefined` omits an optional one (S26). The optional ones named in
    * `late` are not bound where the plan is compiled: whoever runs it sends each, set to its value or omitted, behind
@@ -489,7 +489,14 @@ export function applyStep(frame: Fr, step: Step): Fr {
     case "last": return frame.last(step.back, { on: step.on });
     case "expect":
       reached.add(`law.${step.law}`);
-      return frame.expect(step.law === "unique" ? law.unique(...(step.columns as [string])) : law.notNull(...(step.columns as [string])), step.assume ? { assume: true } : undefined);
+      return frame.expect(
+        step.law === "causal"
+          ? law.causal(step.granularity ? { granularity: step.granularity } : undefined)
+          : step.law === "unique"
+            ? law.unique(...(step.columns as [string]))
+            : law.notNull(...(step.columns as [string])),
+        step.assume ? { assume: true } : undefined,
+      );
     case "bind": return frame.bind(Object.fromEntries(Object.entries(step.values).filter(([name]) => !step.late?.includes(name))));
     case "cached": return frame.cached(step.ttl);
     case "resample": {
@@ -1117,7 +1124,8 @@ class Drawing {
     else if (roll < 0.99) {
       // Of every column, or one, or two. Where nothing proves it and it is not assumed it is E-LAW, and drawn again.
       const columns = this.chance(0.3) ? names : [...new Set(Array.from({ length: 1 + Math.floor(this.next() * 2) }, () => this.pick(names)))];
-      steps = [{ verb: "expect", law: this.chance(0.5) ? "unique" : "notNull", columns, assume: this.chance(0.3) }];
+      const kind = this.chance(0.35) ? "causal" : this.chance(0.5) ? "unique" : "notNull";
+      steps = [{ verb: "expect", law: kind, columns, ...(kind === "causal" ? { granularity: this.pick(["time", "sequence"] as const) } : {}), assume: this.chance(0.3) }];
     } else steps = [{ verb: "pipe" }];
     return [...windowed, ...(Object.keys(this.bound).length ? [...steps, { verb: "bind" as const, values: this.bound, ...(this.late.length ? { late: this.late } : {}) }] : steps)];
   }

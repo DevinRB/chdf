@@ -95,7 +95,7 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   BoolKernels: { grain: "row", kinds: /^bool$/ },
   AggOps: { grain: "agg", kinds: /./ },
 };
-const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank", ago: "ago", lit: "lit", expr: "expr", when: "when", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
+const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank", ago: "ago", lit: "lit", expr: "expr", when: "when", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull", "law.causal": "law.causal" };
 
 /**
  * Built, and not something a generated plan can reach. Closed both ways: a name here that the generator
@@ -120,6 +120,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.advise": "reads a plan and adds nothing to it: test/catalog.test.ts holds it to S25",
   "Frame.roles": "reads a plan and adds nothing to it: test/roles.test.ts holds it to §8.1",
   "Frame.info": "describes a plan's columns and adds nothing to it: test/info.test.ts holds it to §4.4",
+  "Frame.checkCausal": "checks a plan against declared roles and adds nothing to it (§8.2): test/causal.test.ts holds it",
   fn: "a server function, which only the server can evaluate: test/engine.test.ts pins what it lowers to",
   aggFn: "a server aggregate, which only the server can evaluate: test/engine.test.ts pins what it lowers to",
   sql: "a raw fragment, which only the server can read: test/engine.test.ts pins what it lowers to",
@@ -230,10 +231,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  * does a built member that is neither reached nor listed. And so does a member here whose use in dogfood/uses.ts
  * compiles: the day a lowering lands, its line goes, and the generator and the interpreter take the verb on.
  */
-const NOT_COMPILED: readonly string[] = [
-  // The causal law, which checkCausal proves (M2).
-  "law.causal",
-];
+const NOT_COMPILED: readonly string[] = [];
 
 /** Expression nodes of a generated expression. */
 const nodesOf = (x: X): number => (x.x === "call" ? 1 + nodesOf(x.on) + x.args.reduce((n, arg) => n + ("x" in arg ? nodesOf(arg) : 1), 0) : x.x === "is" ? 1 + nodesOf(x.on) : 1);

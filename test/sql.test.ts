@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, count, law, lit, loadPlan, param, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { ChdfError, build, count, law, lit, loadPlan, param, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
 import { parseSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
@@ -293,8 +293,9 @@ test("names: unknown, duplicate and reserved", () => {
 });
 
 test("what is specified and not built says so, and a terminal with no connection is E-OFFLINE", () => {
-  // A verb the contracts specify and nothing builds refuses where it is called.
-  assert.equal(code(() => trades.checkCausal()), "E-CAPABILITY");
+  // A member the contracts specify and nothing builds refuses where it is called.
+  assert.equal(code(() => build.planOf(trades)), "E-CAPABILITY");
+  assert.equal(trades.checkCausal().ok, true);
   // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
   const leftTwoSided = trades.join(trades, { on: "symbol", how: "left", where: (l, r) => l.price.gt(r.price) });
   assert.equal(leftTwoSided.toIR().root.kind, "join");

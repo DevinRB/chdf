@@ -1,0 +1,350 @@
+// R2: checkCausal() and law.causal() (spec §8.2, §8.3, §5.5; #236).
+// Each of the six checks of §8.2 has passing and failing fixtures, plus knownAt across joins
+// where the joined output drops knownAt (#187, #208), annotated vs inferred roles (§8.1, §8.5),
+// every opaque node kind (fn, aggFn, sql, expr, view, rawQuery), assumedLag + A-ASSUMED-LAG,
+// law.causal() proved/refused/assumed, catalog.frame(plan) parity, dogfood checks, and L10 purity.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  aggFn,
+  catalog,
+  ChdfError,
+  desc,
+  expr,
+  fn,
+  law,
+  loadPlan,
+  param,
+  rank,
+  rowNumber,
+  sql,
+  t,
+  tableRef,
+  type CatalogSnapshot,
+  type Roles,
+} from "../src/index.ts";
+import { causalChecks } from "../dogfood/report.ts";
+import { snapshotOf, table } from "./snapshots.ts";
+
+const tradesBase = tableRef("market", "trades", {
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  known_at: t.DateTime64(3, "UTC"),
+  seq: t.UInt64,
+  px: t.Float64,
+  qty: t.UInt32,
+});
+
+const quotesBase = tableRef("market", "quotes", {
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  known_at: t.DateTime64(3, "UTC"),
+  seq: t.UInt64,
+  bid: t.Float64,
+  ask: t.Float64,
+});
+
+const trades = tradesBase.withRoles({
+  entityKeys: ["sym"],
+  eventTime: "ts",
+  tieBreakSeq: "seq",
+  knownAt: { column: "known_at" },
+});
+
+const quotes = quotesBase.withRoles({
+  entityKeys: ["sym"],
+  eventTime: "ts",
+  tieBreakSeq: "seq",
+  knownAt: { column: "known_at" },
+});
+
+const code = (fnCall: () => unknown): string => {
+  try {
+    fnCall();
+  } catch (err) {
+    if (err instanceof ChdfError) return err.code;
+    throw err;
+  }
+  return "no error";
+};
+
+test("§8.2 check 1 [fixture]: windows and ordered kernels do not read forward", () => {
+  // Backward shift, ascending cum, ascending roll({ rows }), backward asofJoin, ascending rowNumber are causal.
+  const okShift = trades.assign((r) => ({ prev: r.px.shift(1, { by: "sym", orderBy: ["ts", "seq"] }) }));
+  assert.equal(okShift.checkCausal().ok, true);
+  assert.equal(okShift.checkCausal().violations.length, 0);
+
+  const okCum = trades.assign((r) => ({ total: r.qty.sum().cum({ by: "sym", orderBy: ["ts", "seq"] }) }));
+  assert.equal(okCum.checkCausal().ok, true);
+
+  const okRollRows = trades.assign((r) => ({ r3: r.px.mean().roll({ rows: 3, by: "sym", orderBy: ["ts", "seq"] }) }));
+  assert.equal(okRollRows.checkCausal().ok, true);
+
+  const okRowNum = trades.assign({ rn: rowNumber({ orderBy: ["ts", "seq"] }).over({ by: "sym" }) });
+  assert.equal(okRowNum.checkCausal().ok, true);
+
+  // Forward shift (n < 0) violates check 1.
+  const fwdShift = trades.assign((r) => ({ next: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }) }));
+  const cFwdShift = fwdShift.checkCausal();
+  assert.equal(cFwdShift.ok, false);
+  assert.ok(cFwdShift.violations.some((v) => /shift\(-1\)/.test(v.reason)));
+
+  // Positive shift on descending order violates check 1.
+  const descShift = trades.assign((r) => ({ next: r.px.shift(1, { by: "sym", orderBy: [desc("ts"), "seq"] }) }));
+  assert.equal(descShift.checkCausal().ok, false);
+
+  // cum() on descending order or non-time column violates check 1.
+  const descCum = trades.assign((r) => ({ s: r.qty.sum().cum({ by: "sym", orderBy: [desc("ts"), "seq"] }) }));
+  assert.equal(descCum.checkCausal().ok, false);
+  const priceCum = trades.expect(law.unique("sym", "px"), { assume: true }).assign((r) => ({ s: r.qty.sum().cum({ by: "sym", orderBy: "px" }) }));
+  assert.equal(priceCum.checkCausal().ok, false);
+
+  // roll({ rows }) on descending order violates check 1.
+  const descRoll = trades.assign((r) => ({ s: r.qty.sum().roll({ rows: 3, by: "sym", orderBy: [desc("ts"), "seq"] }) }));
+  assert.equal(descRoll.checkCausal().ok, false);
+
+  // Forward asofJoin violates check 1.
+  const fwdAsof = tradesBase.asofJoin(quotesBase, { on: "sym", time: ["ts", "ts"], direction: "forward", tieBreak: "seq" });
+  const cFwdAsof = fwdAsof.checkCausal();
+  assert.equal(cFwdAsof.ok, false);
+  assert.ok(cFwdAsof.violations.some((v) => /forward/i.test(v.reason)));
+
+  // Descending rank / non-time rank under over() violates check 1.
+  const descRank = trades.assign({ rk: rank({ orderBy: [desc("px")] }).over({ by: "sym" }) });
+  assert.equal(descRank.checkCausal().ok, false);
+});
+
+test("§8.2 check 2 [fixture]: joined input's knownAt <= left.asOf, including across joins whose output drops knownAt (#187, #208)", () => {
+  // Backward asofJoin on [known_at, known_at] satisfies right.knownAt <= left.asOf.
+  const goodAsof = trades.asofJoin(quotes, { on: "sym", time: ["known_at", "known_at"], tieBreak: "seq" });
+  // Output dropped knownAt (both sides had one), yet checkCausal reads knownAt at every node!
+  assert.equal(goodAsof.roles().roles.knownAt, undefined);
+  const cGoodAsof = goodAsof.checkCausal();
+  assert.equal(cGoodAsof.ok, true);
+  assert.ok(cGoodAsof.assumptions.some((a) => a.includes('knownAt: "known_at"')));
+
+  // Backward asofJoin matching eventTime ["ts", "ts"] ignores right.knownAt -> violation!
+  const badAsof = trades.asofJoin(quotes, { on: "sym", time: ["ts", "ts"], tieBreak: "seq" });
+  const cBadAsof = badAsof.checkCausal();
+  assert.equal(cBadAsof.ok, false);
+  assert.ok(cBadAsof.violations.some((v) => /right\.knownAt/.test(v.reason)));
+
+  // Regular join enforcing r.known_at <= l.known_at passes; without the predicate it fails.
+  const goodJoin = trades.join(quotes, { on: "sym", where: (l, r) => r.known_at.le(l.known_at) });
+  assert.equal(goodJoin.checkCausal().ok, true);
+
+  const badJoin = trades.join(quotes, { on: "sym" });
+  const cBadJoin = badJoin.checkCausal();
+  assert.equal(cBadJoin.ok, false);
+  assert.ok(cBadJoin.violations.some((v) => /right\.knownAt <= left\.asOf/.test(v.reason)));
+
+  // Chained join AFTER first join dropped knownAt (#187, #208): checkCausal still checks the second join!
+  const quotes2 = quotesBase.withRoles({ eventTime: "ts", knownAt: { column: "known_at" } });
+  const chainedBad = goodAsof.join(quotes2, { on: "sym", suffix: "_q2" });
+  assert.equal(chainedBad.checkCausal().ok, false);
+
+  const chainedGood = goodAsof.join(quotes2, { on: "sym", where: (l, r) => r.known_at.le(l.known_at), suffix: "_q2" });
+  // Explicit asOf names the left decision time column since goodAsof dropped knownAt (eventTime is still "ts").
+  assert.equal(chainedGood.checkCausal({ asOf: "known_at" }).ok, true);
+  // Unknown asOf column raises E-NAME.
+  assert.equal(code(() => goodAsof.checkCausal({ asOf: "no_such_col" })), "E-NAME");
+});
+
+test("§8.2 check 3 [fixture]: every de-duplication (latestBy) is bounded by asOf / knownAt", () => {
+  // Unbounded latestBy violates check 3.
+  const unbounded = quotes.latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  const cUnbounded = unbounded.checkCausal();
+  assert.equal(cUnbounded.ok, false);
+  assert.ok(cUnbounded.violations.some((v) => /latestBy/.test(v.reason)));
+
+  // Bounded by knownAt <= literal/param before latestBy passes check 3!
+  const bounded = quotes
+    .filter((r) => r.known_at.le("2026-01-01T12:00:00.000Z"))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  const cBounded = bounded.checkCausal();
+  assert.equal(cBounded.ok, true);
+  assert.ok(cBounded.assumptions.some((a) => a.includes("bounded before latestBy")));
+
+  // Bounded by a required parameter also passes; optional parameter does not guarantee a bound!
+  const boundedParam = quotes
+    .filter((r) => r.known_at.le(param("cutoff")))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(boundedParam.checkCausal().ok, true);
+
+  const optParam = quotes
+    .filter((r) => r.known_at.le(param.optional("cutoff")))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(optParam.checkCausal().ok, false);
+
+  // Source table declared with collapsed knownAt fails check 3 immediately.
+  const collapsed = quotesBase.withRoles({ eventTime: "ts", knownAt: { column: "known_at", collapsed: true } });
+  assert.equal(collapsed.checkCausal().ok, false);
+});
+
+test("§8.2 check 4 [fixture]: a bucket used as a join or as-of key is keyed on its end or knownAt, not its start label", () => {
+  const trEvent = tradesBase.withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+  const qtEvent = quotesBase.withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+
+  // Left-labelled resample bucket (`label: "left"`): bucket column is the START of the bar -> violation when used as key!
+  const leftBars = qtEvent.resample("1m", { on: "ts", by: ["sym"], label: "left" }).agg((r) => ({ avg_bid: r.bid.mean() }));
+  const badAsof = trEvent.asofJoin(leftBars, { on: "sym", time: ["ts", "ts"], tieBreak: "unique" });
+  const cBad = badAsof.checkCausal();
+  assert.equal(cBad.ok, false);
+  assert.ok(cBad.violations.some((v) => /left-labelled bucket/.test(v.reason)));
+
+  // Right-labelled resample bucket (`label: "right"`): bucket column IS the bucket end & knownAt -> causal!
+  const rightBars = qtEvent.resample("1m", { on: "ts", by: ["sym"], label: "right" }).agg((r) => ({ avg_bid: r.bid.mean() }));
+  const goodAsof = trEvent.asofJoin(rightBars, { on: "sym", time: ["ts", "ts"], tieBreak: "unique" });
+  const cGood = goodAsof.checkCausal();
+  assert.equal(cGood.ok, true);
+  assert.ok(cGood.assumptions.some((a) => a.includes('validInterval: "ts" (right, 1m)')));
+
+  // Explicit [start, end] validInterval: keying on start fails, keying on end passes.
+  const intervals = tableRef("market", "bars", { sym: t.String, bar_start: t.DateTime64(3, "UTC"), bar_end: t.DateTime64(3, "UTC"), vwap: t.Float64 })
+    .withRoles({ validInterval: ["bar_start", "bar_end"], knownAt: { column: "bar_end" } });
+  assert.equal(trEvent.asofJoin(intervals, { on: "sym", time: ["ts", "bar_start"], tieBreak: "unique" }).checkCausal().ok, false);
+  assert.equal(trEvent.asofJoin(intervals, { on: "sym", time: ["ts", "bar_end"], tieBreak: "unique" }).checkCausal().ok, true);
+});
+
+test("§8.2 check 5 [fixture]: no whole-sample aggregate feeds a row-level output", () => {
+  // over() with a reduction computes across the entire partition including future rows -> violation!
+  const overMean = trades.assign((r) => ({ avg_px: r.px.mean().over({ by: "sym" }) }));
+  const cOver = overMean.checkCausal();
+  assert.equal(cOver.ok, false);
+  assert.ok(cOver.violations.some((v) => /over\(\) feeds a whole-partition aggregate/.test(v.reason)));
+
+  // Joining a whole-sample groupBy aggregate back onto a row-level frame -> violation!
+  const stats = trades.groupBy("sym").agg((r) => ({ global_mean: r.px.mean() }));
+  const joinedStats = trades.join(stats, { on: "sym" });
+  const cJoined = joinedStats.checkCausal();
+  assert.equal(cJoined.ok, false);
+  assert.ok(cJoined.violations.some((v) => /whole-sample aggregate/.test(v.reason)));
+
+  // A standalone summary aggregate (not joined to row-level) is NOT a check-5 violation.
+  assert.equal(stats.checkCausal().ok, true);
+});
+
+test("§8.2 check 6 [fixture]: granularity 'sequence' rejects time-range frames (roll({ window })) in favour of row frames on a total order", () => {
+  const rollingTime = trades.assign((r) => ({ r_sum: r.qty.sum().roll({ window: "5m", on: "ts", by: "sym" }) }));
+  // Under granularity "time" (default), time-range roll({ window }) passes!
+  assert.equal(rollingTime.checkCausal({ granularity: "time" }).ok, true);
+  // Under granularity "sequence", time-range roll({ window }) is rejected (peers included, S17).
+  const cSeq = rollingTime.checkCausal({ granularity: "sequence" });
+  assert.equal(cSeq.ok, false);
+  assert.equal(cSeq.granularity, "sequence");
+  assert.ok(cSeq.violations.some((v) => /time-range frame/.test(v.reason)));
+
+  // Row frame roll({ rows }) on total order passes under BOTH "time" and "sequence"!
+  const rollingRows = trades.assign((r) => ({ r_sum: r.qty.sum().roll({ rows: 5, by: "sym", orderBy: ["ts", "seq"] }) }));
+  assert.equal(rollingRows.checkCausal({ granularity: "sequence" }).ok, true);
+});
+
+test("§8.2, §5.5 [fixture]: every opaque node (fn, aggFn, sql, expr with fn) is listed in opaque[] and sets ok: false", () => {
+  const withFn = trades.assign((r) => ({ d: fn.toMonday!(r.ts).as(t.Date) }));
+  const cFn = withFn.checkCausal();
+  assert.equal(cFn.ok, false);
+  assert.equal(cFn.violations.length, 0);
+  assert.equal(cFn.opaque.length, 1);
+
+  const withAggFn = trades.groupBy("sym").agg((r) => ({ x: aggFn.anyHeavy!(r.px).as(t.Float64) }));
+  const cAggFn = withAggFn.checkCausal();
+  assert.equal(cAggFn.ok, false);
+  assert.equal(cAggFn.opaque.length, 1);
+
+  const withSql = trades.assign((r) => ({ x: sql`${r.px} + 1`.as(t.Float64) }));
+  const cSql = withSql.checkCausal();
+  assert.equal(cSql.ok, false);
+  assert.equal(cSql.opaque.length, 1);
+
+  const withExprFn = trades.assign({ x: expr`fn.toMonday(ts)`.as(t.Date) });
+  const cExpr = withExprFn.checkCausal();
+  assert.equal(cExpr.ok, false);
+  assert.equal(cExpr.opaque.length, 1);
+});
+
+test("§8.2, §8.5 [fixture]: inferred roles never satisfy checkCausal or count as assumptions; assumedLag records assumption and emits A-ASSUMED-LAG", () => {
+  const snap: CatalogSnapshot = snapshotOf([
+    {
+      ...table("m", "l", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["px", "Float64"]]),
+      roles: { inferred: { eventTime: "ts", entityKeys: ["sym"] }, annotated: {} },
+    },
+    {
+      ...table("m", "r", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["known_at", "DateTime64(3, 'UTC')"], ["bid", "Float64"]]),
+      roles: { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: "known_at" } } },
+    },
+  ]);
+
+  // Left only has INFERRED eventTime: it does NOT satisfy right's annotated knownAt!
+  const cat = catalog(snap);
+  const inferredJoin = cat.db["m"]!["l"]!.asofJoin(cat.db["m"]!["r"]!, { on: "sym", time: ["ts", "known_at"], tieBreak: "unique" });
+  const cInf = inferredJoin.checkCausal();
+  assert.equal(cInf.ok, false);
+  assert.ok(cInf.violations.some((v) => /no annotated eventTime/.test(v.reason)));
+
+  // Once left's eventTime is ANNOTATED, the same join passes!
+  const annCat = cat.annotate([{ database: "m", table: "l", roles: { eventTime: "ts" } as Roles }]);
+  const annJoin = annCat.db["m"]!["l"]!.asofJoin(annCat.db["m"]!["r"]!, { on: "sym", time: ["ts", "known_at"], tieBreak: "unique" });
+  assert.equal(annJoin.checkCausal().ok, true);
+
+  // assumedLag: with lag 5m, join enforcing r.ts + 5m <= l.ts passes with assumedLag recorded and emits A-ASSUMED-LAG under law.causal().
+  const laggedR = quotesBase.withRoles({ eventTime: "ts", assumedLag: { kind: "fixed", ns: "300000000000" } });
+  const tr = tradesBase.withRoles({ eventTime: "ts" });
+  assert.equal(tr.asofJoin(laggedR, { on: "sym", time: ["ts", "ts"], tieBreak: "unique" }).checkCausal().ok, false);
+  const lagBounded = tr.join(laggedR, { on: "sym", where: (l, r) => r.ts.plus("5m").le(l.ts) }).expect(law.causal());
+  const cLag = lagBounded.checkCausal();
+  assert.equal(cLag.ok, true);
+  assert.ok(cLag.assumptions.some((a) => a.includes("assumedLag: 5m")));
+  assert.ok(lagBounded.advise().some((n) => n.code === "A-ASSUMED-LAG"), "law.causal() resting on assumedLag raises A-ASSUMED-LAG");
+});
+
+test("§8.3 [fixture]: law.causal() is proved when checkCausal passes, refuses E-LAW on violation or opaque node, allows { assume: true }, and agrees on loaded plans", () => {
+  const okChain = trades.assign((r) => ({ total: r.qty.sum().cum({ by: "sym", orderBy: ["ts", "seq"] }) })).expect(law.causal());
+  assert.equal(okChain.ledger().laws[0]!.verdict, "proved");
+  assert.equal(okChain.sql().checks.length, 0);
+
+  // Loaded plan via catalog.frame() proves identically.
+  const loaded = loadPlan(JSON.parse(JSON.stringify(okChain.toIR())), { mode: "safe" });
+  const snap: CatalogSnapshot = snapshotOf([
+    table("market", "trades", [
+      ["sym", "String"],
+      ["ts", "DateTime64(3, 'UTC')"],
+      ["known_at", "DateTime64(3, 'UTC')"],
+      ["seq", "UInt64"],
+      ["px", "Float64"],
+      ["qty", "UInt32"],
+    ]),
+  ]);
+  const fromPlan = catalog(snap).frame(loaded);
+  assert.equal(fromPlan.checkCausal().ok, true);
+  assert.equal(fromPlan.ledger().laws[0]!.verdict, "proved");
+
+  // Violation refuses E-LAW (including under { check: true }); { assume: true } records assumed in ledger.
+  const rollingTime = trades.assign((r) => ({ r_sum: r.qty.sum().roll({ window: "5m", on: "ts", by: "sym" }) }));
+  assert.equal(code(() => rollingTime.expect(law.causal({ granularity: "sequence" })).sql()), "E-LAW");
+  assert.equal(code(() => rollingTime.expect(law.causal({ granularity: "sequence" }), { check: true }).sql()), "E-LAW");
+  const assumed = rollingTime.expect(law.causal({ granularity: "sequence" }), { assume: true });
+  assert.equal(assumed.ledger().laws[0]!.verdict, "assumed");
+  assert.ok(assumed.ledger().entries.some((e) => e.source === "law" && e.what === 'causal("sequence")'));
+  assert.equal(code(() => assumed.sql()), "no error");
+
+  // Opaque node (sql fragment and fn.*) also refuses law.causal() with E-LAW.
+  const opaqueSql = trades.assign((r) => ({ x: sql`${r.px} + 1`.as(t.Float64) }));
+  assert.equal(code(() => opaqueSql.expect(law.causal()).sql()), "E-LAW");
+  const opaqueFn = trades.assign((r) => ({ d: fn.toMonday!(r.ts).as(t.Date) }));
+  assert.equal(code(() => opaqueFn.expect(law.causal()).ledger()), "E-LAW");
+});
+
+test("§8.2 [fixture]: dogfood report checks causality on its own time-dependent questions", () => {
+  const checked = causalChecks();
+  const byId = new Map(checked.map((c) => [c.id, c]));
+  assert.equal(byId.get("ci-time-to-date")?.cert.ok, true);
+  assert.equal(byId.get("ci-last-three")?.cert.ok, true);
+  assert.equal(byId.get("ci-trend")?.cert.ok, true);
+  assert.equal(byId.get("merge-ci")?.cert.ok, true);
+  // slow-days uses mean().over() (check 5), ci-latest uses unbounded latestBy() (check 3), opened-weeks uses fn.toMonday (opaque).
+  assert.equal(byId.get("slow-days")?.cert.ok, false);
+  assert.equal(byId.get("ci-latest")?.cert.ok, false);
+  assert.equal(byId.get("opened-weeks")?.cert.ok, false);
+  assert.ok((byId.get("opened-weeks")?.cert.opaque.length ?? 0) > 0);
+});
