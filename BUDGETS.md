@@ -12,6 +12,7 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 | `source.gzip` | 27 331 B | 10 % | The whole `chdf/source` entry point, `toSource()` and `parseSource()`, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decisions 0066, 0076) |
 | `arrow.gzip` | 27 545 B | 10 % | The whole `chdf/arrow` entry point, Flechette decode and encode, framing check, batched UTF-8 strings and LZ4 Frame decompression, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decisions 0011, 0029, 0078) |
 | `model.gzip` | 30 113 B | 10 % | The whole `chdf/model` entry point (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0082) |
+| `sealed.gzip` | 16 205 B | 10 % | The whole `chdf/sealed` compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped the same way. It carries zero bytes of the compiler and is not under `core.gzip.max` (decision 0083) |
 | `types.current.instantiations` | 290 415 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
 | `types.current.seconds.max` | 60 s | ceiling | Check time for that program on TypeScript 7.0. Measured: about 0.6 s on a quiet machine, and 12.1 s at worst on an overloaded one |
 
@@ -95,7 +96,6 @@ These are budgets the spec states and nothing has measured, because what they bo
 | `chdf/packs/exact` | Not set | Open: not built. Exact statistics of integers as an optional import (decision 0043, issue #176) |
 | `chdf/advise` | **[HYP M3]** | Open: not built |
 | `chdf/console` | **[HYP M4]** | Open: not built |
-| `chdf/sealed`, the `chdf` command | 8 KB **[HYP M4]** | Open: not built |
 
 When an entry point is built, it gets a row in the first table and a measurement in `tools/budgets.ts`, and its row here goes.
 

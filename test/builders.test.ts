@@ -16,6 +16,8 @@ import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
 import * as sourceEntry from "../src/source.ts";
 import * as modelEntry from "../src/model.ts";
+import * as sealedEntry from "../src/sealed.ts";
+import * as sealEntry from "../src/seal.ts";
 import { syncMockConnection } from "../src/connect.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
@@ -309,6 +311,18 @@ test("issue #154: every member that is built refuses one argument more than its 
   const roledProbe = probe.withRoles({ measures: [["n", { kind: "additive" }]] });
   const semModel = modelEntry.createModel({ probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } });
   const semLib = modelEntry as unknown as Record<string, unknown>;
+  const sealedLib = sealedEntry as unknown as Record<string, unknown>;
+  const sealLib = sealEntry as unknown as Record<string, unknown>;
+  const sealedQueryFrame = probe.filter((row) => row.s.eq(param("s"))).select("n", "s");
+  const sealedSample = sealEntry.seal(
+    { by_s: sealedQueryFrame },
+    { target: "handlers", parameterOptions: { by_s: { s: probe.distinctValues("s").limit(5) } } },
+  );
+  const sealedEntrySample = sealedSample.manifest.queries.find((q) => q.alias === "by_s")!;
+  const sealedClientSample = sealedEntry.createSealedClient(sealedSample.manifest, {
+    url: "https://example.invalid",
+    fetch: (async () => new Response(new Uint8Array([0]), { status: 200 })) as typeof globalThis.fetch,
+  });
   const sampleReq = { from: "listed", by: ["s"], measures: ["rows"] };
   const calls: Record<string, readonly [Receiver, ...unknown[]]> = {
     count: [() => lib],
@@ -332,6 +346,15 @@ test("issue #154: every member that is built refuses one argument more than its 
     parseSource: [() => sourceEntry as unknown as Record<string, unknown>, sourceEntry.toSource(plan), { mode: "safe" }],
     planHash: [() => lib, plan],
     rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],
+    verifyManifest: [() => sealedLib, sealedSample.manifest],
+    bindSealedParams: [() => sealedLib, sealedEntrySample, { s: "a" }],
+    createEndpointTransport: [() => sealedLib, { manifest: sealedSample.manifest, url: "https://example.invalid" }],
+    createSealedClient: [() => sealedLib, sealedSample.manifest, { url: "https://example.invalid" }],
+    seal: [() => sealLib, { by_s: sealedQueryFrame }, { target: "handlers" }],
+    pruneHashes: [() => sealLib, [sealedSample.manifest], []],
+    "SealedClient.call": [() => sealedClientSample, "by_s", { s: "a" }],
+    "SealedClient.run": [() => sealedClientSample, "by_s", { s: "a" }],
+    "SealedClient.options": [() => sealedClientSample, "by_s", "s"],
     createModel: [() => semLib, model],
     summarize: [() => semLib, probe, { by: "s", measures: { rows: count() } }],
     rollup: [() => semLib, roledProbe, { by: "s" }],

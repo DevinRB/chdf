@@ -152,7 +152,7 @@ One package, `chdf`, with one entry point per row (decision 0003). An entry poin
 | Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | 2–4 KB **[HYP]** |
 | Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
 | Next | `chdf/console` | Custom element, safe evaluator, grid, and filter controls drawn from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
-| Next | `chdf/sealed`, the `chdf` command | Compiler-free runtime; the command-line tool. | 8 KB **[HYP M4]** |
+| Next | `chdf/sealed`, `chdf/seal`, the `chdf` command | Compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`); build-time sealer (`seal`, `pruneHashes`); the command-line tool (`pull`, `seal`, `check`, `doctor`). `chdf` imports nothing from them, and `chdf/sealed` imports zero compiler bytes (decision 0083). | Measured standalone (decision 0083). The `size` gate holds the current figure, which is in `BUDGETS.md` |
 | Next | `chdf/packs/qf`, `otel` | Quantitative finance (including symbolic differentiation and root solver) and OpenTelemetry packs. | |
 | Next | `chdf/packs/exact` | Exact `var`, `std`, `cov` and `wavg` of integers of up to 64 bits, as functions that expand to core nodes. The core computes these in `Float64` (S11, §17); this is the optional import for whoever needs every digit, at two to six times the time (decision 0043). | Not set |
 | Next | `chdf/local` | A listed subset of verbs over a fetched `Table` (§5.7). | |
