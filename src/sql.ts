@@ -2000,14 +2000,18 @@ class Printer {
 
     const alias = `${RESERVED}${this.#stages++}`;
     const pickCol = inner(aggStage, 0);
-    const outCols: Column[] = inCols.map((c, i) => ({
-      name: c.name,
-      rt: c.rt,
-      sql: span(at, "tupleElement(", new Ref(alias, pickCol), `, ${i + 1})`),
-      size: 1,
-      named: at,
-      ...(c.uint8Bool ? { uint8Bool: true as const } : {}),
-    }));
+    const outCols: Column[] = inCols.map((c, i) => {
+      const elem: Frag = ["tupleElement(", new Ref(alias, pickCol), `, ${i + 1})`];
+      const val: Frag = !c.rt.nullable && !/^(array|map|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
+      return {
+        name: c.name,
+        rt: c.rt,
+        sql: span(at, val),
+        size: 1,
+        named: at,
+        ...(c.uint8Bool ? { uint8Bool: true as const } : {}),
+      };
+    });
     return {
       alias,
       source: span(at, "(", this.#print(aggStage, true), ")"),

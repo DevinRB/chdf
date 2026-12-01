@@ -725,7 +725,7 @@ test("S1, S10, L8 [fixture]: shift(), diff(), pctChange(), and latestBy() SQL sh
   const uniqueLatest = tbl.latestBy({ key: "sym", orderBy: ["ts", "seq"] });
   const qUnique = uniqueLatest.sql();
   assert.match(qUnique.sql, /\bargMax\(tuple\(_chdf_0\.`sym`, _chdf_0\.`ts`, _chdf_0\.`seq`, _chdf_0\.`px`, _chdf_0\.`qty`\), tuple\(_chdf_0\.`ts`, _chdf_0\.`seq`\)\)/);
-  assert.match(qUnique.sql, /\btupleElement\(_chdf_1\.`_chdf_a0`, 1\) AS `sym`/);
+  assert.match(qUnique.sql, /\bassumeNotNull\(tupleElement\(_chdf_1\.`_chdf_a0`, 1\)\) AS `sym`/);
   assert.deepEqual(uniqueLatest.advise(), []);
   assert.deepEqual(mapFaults(qUnique, uniqueLatest.toIR()), []);
 
