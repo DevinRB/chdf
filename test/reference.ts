@@ -1158,7 +1158,6 @@ class Machine {
 
   #window(node: Extract<Node, { kind: "window" }>, cols: readonly Col[]): Prepared {
     const { scope } = node;
-    if (scope.kind === "roll" && scope.frame.kind !== "rows") return refuse("the reference interpreter does not know roll() over time yet");
     const by = scope.by.map((key) => this.prepare(key, cols));
     const body = this.prepare(node.body, cols);
     const leaves: Extract<Node, { kind: "agg" }>[] = [];
@@ -1176,6 +1175,49 @@ class Machine {
     const values = new Map<string, Value>();
     // A rank has a value of each row: its partition is looked up for every row, and nothing is kept between them.
     const ranked = leaves.some((leaf) => /^(rowNumber|rank|denseRank)$/.test(leaf.kernel));
+    if (scope.kind === "roll" && scope.frame.kind === "time") {
+      const { frame } = scope;
+      const on = this.prepare(frame.on, cols);
+      const tickNs = on.ty.kind === "date" ? 86_400_000_000_000n : 10n ** BigInt(9 - on.ty.scale);
+      const wNs = BigInt(frame.length.ns);
+      const both = frame.closed === "both";
+      const least = scope.minPeriods;
+      const sampled = least > 0 ? leaves.flatMap((leaf) => leaf.args.map((arg) => this.prepare(arg, cols))) : [];
+      const partitions = new Map<string, { row: Row; ns: bigint | null }[]>();
+      const rolling = new Map<Row, Value>();
+      return {
+        ty: orNull(body.ty),
+        reduced: true,
+        at: (row) => {
+          if (rolling.has(row!)) return rolling.get(row!)!;
+          const tv = on.at(row!, null);
+          if (tv === null) {
+            rolling.set(row!, null);
+            return null;
+          }
+          const tNs = (tv as bigint) * tickNs;
+          const key = id(row!);
+          let part = partitions.get(key);
+          if (!part) {
+            part = relation
+              .filter((other) => id(other) === key)
+              .map((other) => {
+                const v = on.at(other, null);
+                return { row: other, ns: v === null ? null : (v as bigint) * tickNs };
+              });
+            partitions.set(key, part);
+          }
+          const lo = tNs - wNs;
+          const rows = part
+            .filter((entry) => entry.ns !== null && entry.ns <= tNs && (both ? entry.ns >= lo : entry.ns > lo))
+            .map((entry) => entry.row);
+          const sample = joint.length ? rows.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : rows;
+          const value = least > 0 && rows.filter((other) => sampled.every((arg) => arg.at(other, null) !== null)).length < least ? null : body.at(row, sample);
+          rolling.set(row!, value);
+          return value;
+        },
+      };
+    }
     if (scope.kind === "cum" || scope.kind === "roll") {
       const frame = scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame : null;
       const order = (scope.kind === "cum" ? scope.orderBy : frame!.orderBy).map((key) => ({ key, by: this.prepare(key.expr, cols) }));

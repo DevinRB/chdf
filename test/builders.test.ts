@@ -293,8 +293,8 @@ test("issue #114: an argument or an option a member does not take is refused, ne
     "cached: an option it does not take": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", { ttl: "1h" }),
   };
   assert.deepEqual(Object.fromEntries(Object.entries(cases).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(cases).map((what) => [what, "E-TYPE"])));
-  // A Date is not refused as a type: the instant a date begins at is ruled for no window yet (provisional, decisions/0037).
-  assert.equal(code(() => r.n.sum().roll({ window: "1d", on: r.d })), "E-CAPABILITY");
+  // A Date column is now lowered via day-scaled RANGE (decision 0087).
+  assert.equal(code(() => r.n.sum().roll({ window: "1d", on: r.d })), "no error");
   // What each member takes still builds.
   assert.equal(code(() => r.n.sum().roll({ window: "1h", on: r.ts, closed: "both", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
   assert.equal(code(() => r.n.sum().roll({ rows: 2, orderBy: "ts", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
@@ -776,11 +776,15 @@ test("issue #114: what it ruled refuses by name does, each with its name: roll o
       "last on a Date": "no error",
       "resample on a Date": "no error",
       "dt.floor on a Date": "no error",
-      "roll over time without on": "E-CAPABILITY: roll() over time without on",
+      "roll over time without on": "no error",
       "a sort key's collate": "E-CAPABILITY: A sort key with collate",
       "a collate in a reduction's order": "E-CAPABILITY: A sort key with collate",
     },
   );
+  // roll over time without on resolves to eventTime at the verb (§8.5), or refuses E-TYPE without an eventTime role.
+  assert.equal(code(() => probe.select((r) => ({ v: r.n.sum().roll({ window: "1h" }) }))), "E-TYPE");
+  const withEvent = probe.withRoles({ eventTime: "ts" }).select((r) => ({ v: r.n.sum().roll({ window: "1h" }) }));
+  assert.deepEqual((withEvent.toIR().root as any).exprs[0][1].scope.frame.on, { kind: "col", name: "ts" });
 });
 
 const OTHER: Json[] = [null, true, 7, "seven", [], [7], {}, { kind: "scan" }];
@@ -1585,7 +1589,7 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling a condition on both sides of a left join": probe.join(other, { on: "n", how: "left", where: (l, r) => l.n.lt(r.n) }),
     "Compiling asofJoin()": probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique" }),
     "Compiling union()": probe.union(probe),
-    "Compiling roll() over time": probe.select((r) => ({ v: r.n.sum().roll({ window: "1h", on: "ts" }) })),
+    "Compiling roll() over time with a window wider than 2,147,483,646 ticks of DateTime64(9, 'UTC')": tableRef("x", "ns", { ts: t.DateTime64(9, "UTC"), n: t.Int32 }).select((r) => ({ v: r.n.sum().roll({ window: "10s", on: "ts" }) })),
     // A window or shift is over the rows of a projection's stage (#232, #253): elsewhere it waits to be staged.
     "Compiling a window in a filter": probe.filter((r) => r.n.gt(r.n.sum().over() as never)),
     "Compiling a window in an aggregation": probe.agg((r) => ({ v: (r.n.sum().over() as any).max() })),

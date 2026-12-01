@@ -109,31 +109,30 @@ test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8
   assert.match(verbsProblems(spec, edit("filter", { staging: "none" })).join("\n"), /filter has a staging effect, and no table of the spec states one yet/);
 });
 
-test("§5.3: reductions.json holds every cell of the contracts once: those of scope none, over, cum and roll.rows, which a lowering has established, every other one unknown with what it waits for", () => {
+test("§5.3: reductions.json holds every cell of the contracts once: all five scopes established with zero unknown", () => {
   assert.deepEqual(reductionsProblems(spec, contracts, reductions), []);
   assert.equal(reductionCells(contracts).length, 18 * 4 * 5);
-  // Established by tools/reductions.ts on the reference servers (decision 0041), not by hand: test/reductions.test.ts derives them again.
-  assert.equal(reductions.cells.length, 288);
-  assert.equal(reductions.unknown.length, 72);
-  assert.ok(reductions.cells.every((cell) => cell.scope !== "roll.time"));
-  // Every cell of scope none, over (#253), cum (#254) and roll.rows (#255) is established. A distinct value has no one place in an
+  // Established by tools/reductions.ts on the reference servers (decisions 0041, 0070-0073, 0087), not by hand: test/reductions.test.ts derives them again.
+  assert.equal(reductions.cells.length, 360);
+  assert.equal(reductions.unknown.length, 0);
+  // Every cell of every scope (none, over, cum, roll.rows, roll.time) is established. A distinct value has no one place in an
   // order: first, last and ewm under distinct are E-COMBO (decision 0058), under a window as without one. A rank is ok alone under
   // over, and E-COMBO everywhere else (decision 0073). Every other cell is ok.
-  const scopes = ["none", "over", "cum", "roll.rows"];
+  const scopes = ["none", "over", "cum", "roll.rows", "roll.time"];
   const combinations = [[], ["where"], ["distinct"], ["where", "distinct"]];
   const refused = [
     ...scopes.flatMap((scope) => ["first", "last", "ewm"].flatMap((kernel) => [`${kernel} [distinct] ${scope}`, `${kernel} [where, distinct] ${scope}`])),
     ...scopes.flatMap((scope) => ["rowNumber", "rank", "denseRank"].flatMap((kernel) => combinations.filter((c) => scope !== "over" || c.length).map((c) => `${kernel} [${c.join(", ")}] ${scope}`))),
   ];
   assert.deepEqual(reductions.cells.filter((cell) => cell.result !== "ok").map((cell) => `${cell.kernel} [${cell.combinators.join(", ")}] ${cell.scope} ${JSON.stringify(cell.result)}`).sort(), refused.map((cell) => `${cell} {"error":"E-COMBO"}`).sort());
-  assert.deepEqual(reductions.unknown.filter((cell) => cell.scope !== "roll.time"), []);
 
-  const [first, ...rest] = reductions.unknown;
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: rest }).join("\n"), new RegExp(`no cell for ${first!.kernel} \\[\\] ${first!.scope.replace(".", "\\.")}`));
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [first!, ...reductions.unknown] }).join("\n"), /appears 2 times/);
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [...rest, { ...first!, kernel: "mode" }] }).join("\n"), /mode \[\] \S+ is not a cell of the contracts/);
+  const [first, ...rest] = reductions.cells;
+  const sampleUnknown = { kernel: first!.kernel, combinators: first!.combinators, scope: first!.scope, waits: "#259" };
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, cells: rest }).join("\n"), new RegExp(`no cell for ${first!.kernel} \\[\\] ${first!.scope.replace(".", "\\.")}`));
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, cells: [first!, ...reductions.cells] }).join("\n"), /appears 2 times/);
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, cells: rest, unknown: [{ ...sampleUnknown, kernel: "mode" }] }).join("\n"), /mode \[\] \S+ is not a cell of the contracts/);
   assert.match(reductionsProblems(spec, contracts, { ...reductions, servers: [] }).join("\n"), /no server is named/);
-  assert.match(reductionsProblems(spec, contracts, { ...reductions, unknown: [{ ...first!, waits: undefined }, ...rest] }).join("\n"), /does not say what it waits for/);
+  assert.match(reductionsProblems(spec, contracts, { ...reductions, cells: rest, unknown: [{ ...sampleUnknown, waits: undefined }] }).join("\n"), /does not say what it waits for/);
   // The kernel is taken out of §5.3's own list, by its neighbours there: the spec names `wavg` in other places too.
   assert.ok(spec.includes("`quantile`, `wavg`, `first`"));
   assert.match(reductionsProblems(spec.replace("`quantile`, `wavg`, `first`", "`quantile`, `first`"), contracts, reductions).join("\n"), /spec §5\.3 lists the kernels/);

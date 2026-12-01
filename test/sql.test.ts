@@ -306,7 +306,7 @@ test("what is specified and not built says so, and a terminal with no connection
   assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "no error");
   assert.equal(code(() => trades.select((r) => ({ s: r.ts.dt.hour() })).sql()), "no error");
   assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "no error");
-  assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ window: "1h", on: "ts" }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ window: "1h", on: "ts" }) })).sql()), "no error");
   // A relative time compiles (#229), and on a Date, where a date begins at 00:00 in UTC or in the zone given (#249). A zone is
   // for a Date: on a time it is E-TYPE, and a zone must be a name.
   assert.equal(code(() => trades.last("1h", { on: "ts" }).sql()), "no error");
@@ -749,6 +749,65 @@ test("S1, S10, L8 [fixture]: shift(), diff(), pctChange(), and latestBy() SQL sh
   assert.ok(qHostile.sql.includes("`k\\`1`") && qHostile.sql.includes("`t\\`1`") && qHostile.sql.includes("`d\\`1`"));
   assert.deepEqual(mapFaults(qHostile, h.toIR()), []);
 });
+
+test("S17, L8 [fixture]: roll() over time SQL shapes across DateTime, DateTime64, Date, Nullable, closed right/both, minPeriods, §8.5 default on, offset ceiling, and hostile identifiers (#259)", () => {
+  const tbl = tableRef("market", "events", {
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+    ts9: t.DateTime64(9, "UTC"),
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+    d: t.Date,
+    px: t.Float64,
+    qty: t.Nullable(t.Int32),
+  }).withRoles({ eventTime: "ts" });
+
+  // DateTime('UTC'): (t - 7d, t] => 604799s; omitted `on` resolves to `ts` (§8.5).
+  const dtRight = tbl.assign((r) => ({ s: r.px.sum().roll({ window: "7d", by: "sym" }) }));
+  const qDt = dtRight.sql();
+  assert.match(qDt.sql, /ORDER BY toInt64\(toUInt32\(_chdf_0\.`ts`\)\) ASC NULLS LAST RANGE BETWEEN 604799 PRECEDING AND CURRENT ROW\)/);
+  assert.deepEqual(mapFaults(qDt, dtRight.toIR()), []);
+
+  // DateTime64(9, 'UTC'): (t - 1500ms, t] => 1499999999 ns; [t - 1500ms, t] => 1500000000 ns.
+  const nsBoth = tbl.select((r) => ({
+    r1: r.px.sum().roll({ window: "1500ms", on: "ts9" }),
+    r2: r.px.sum().roll({ window: "1500ms", on: "ts9", closed: "both" }),
+  }));
+  const qNs = nsBoth.sql();
+  assert.match(qNs.sql, /ORDER BY reinterpretAsInt64\(_chdf_0\.`ts9`\) ASC NULLS LAST RANGE BETWEEN 1499999999 PRECEDING AND CURRENT ROW\)/);
+  assert.match(qNs.sql, /ORDER BY reinterpretAsInt64\(_chdf_0\.`ts9`\) ASC NULLS LAST RANGE BETWEEN 1500000000 PRECEDING AND CURRENT ROW\)/);
+  assert.deepEqual(mapFaults(qNs, nsBoth.toIR()), []);
+
+  // Date: toInt32(d) with day offset.
+  const onDate = tbl.select((r) => ({ s: r.px.sum().roll({ window: "7d", on: "d", closed: "both" }) }));
+  const qDate = onDate.sql();
+  assert.match(qDate.sql, /ORDER BY toInt32\(_chdf_0\.`d`\) ASC NULLS LAST RANGE BETWEEN 7 PRECEDING AND CURRENT ROW\)/);
+  assert.deepEqual(mapFaults(qDate, onDate.toIR()), []);
+
+  // Nullable DateTime64(3): isolates NULL via PARTITION BY isNull(nts) + ifNull(reinterpretAsInt64(nts), toInt64(0)) + outer if(isNull(nts), NULL, ...).
+  const onNull = tbl.select((r) => ({
+    s0: r.px.sum().roll({ window: "10s", on: "nts", by: "sym" }),
+    s2: r.qty.sum().roll({ window: "10s", on: "nts", minPeriods: 2 }),
+  }));
+  const qNull = onNull.sql();
+  assert.match(qNull.sql, /if\(isNull\(_chdf_0\.`nts`\), NULL, ifNull\(sum\(_chdf_0\.`px`\) OVER \(PARTITION BY _chdf_0\.`sym`, isNull\(_chdf_0\.`nts`\) ORDER BY ifNull\(reinterpretAsInt64\(_chdf_0\.`nts`\), toInt64\(0\)\) ASC NULLS LAST RANGE BETWEEN 9999 PRECEDING AND CURRENT ROW\), 0\)\)/);
+  assert.match(qNull.sql, /if\(\(NOT isNull\(_chdf_0\.`nts`\)\) AND \(countIf\(\(\(_chdf_0\.`qty` IS NOT NULL\)\)\) OVER \(PARTITION BY isNull\(_chdf_0\.`nts`\) ORDER BY ifNull\(reinterpretAsInt64\(_chdf_0\.`nts`\), toInt64\(0\)\) ASC NULLS LAST RANGE BETWEEN 9999 PRECEDING AND CURRENT ROW\) >= 2\)/);
+  assert.deepEqual(mapFaults(qNull, onNull.toIR()), []);
+
+  // Refusals: offset > 2,147,483,646 ticks (ClickHouse RANGE limit) and non-time/date `on`.
+  assert.equal(code(() => tbl.select((r) => ({ s: r.px.sum().roll({ window: "3s", on: "ts9" }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => tbl.select((r) => ({ s: r.px.sum().roll({ window: "1h", on: "sym" as never }) })).sql()), "E-TYPE");
+
+  // L8: hostile identifiers and values never splice.
+  const hostile = tableRef("db`1", "tbl\\2", { "at`1": t.DateTime64(3, "UTC"), "by`1": t.String, "v`1": t.Int32 });
+  const h = hostile
+    .filter((r) => r["by`1"].ne("x'; DROP TABLE events; --"))
+    .assign((r) => ({ "out`1": r["v`1"].sum().roll({ window: "5s", on: "at`1", by: "by`1" }) }));
+  const qHostile = h.sql();
+  assert.ok(!qHostile.sql.includes("DROP"), "value is never spliced");
+  assert.ok(qHostile.sql.includes("`at\\`1`") && qHostile.sql.includes("`by\\`1`") && qHostile.sql.includes("`out\\`1`"));
+  assert.deepEqual(mapFaults(qHostile, h.toIR()), []);
+});
+
 
 
 

@@ -281,7 +281,7 @@ export class Fr {
   /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
   #order(keys: readonly unknown[]): readonly SortKey[] {
     const scope = this.#scope();
-    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.col(this.#has(by).name).node : closed(row(resolveDeferred(by, scope), "A sort key").node, "A sort key")))));
+    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.col(this.#has(by).name).node : this.#ordered(closed(row(resolveDeferred(by, scope), "A sort key").node, "A sort key"))))));
   }
 
   /** For names that are not identifiers, and for dynamic frames whose schema is not known offline. */
@@ -308,7 +308,7 @@ export class Fr {
         criteria(predicate, nodes, scope);
       }
     }
-    return nodes.length ? this.#make({ kind: "filter", source: this.node, predicates: Object.freeze(nodes) }) : this;
+    return nodes.length ? this.#make({ kind: "filter", source: this.node, predicates: Object.freeze(nodes.map((n) => this.#ordered(n))) }) : this;
   }
 
   select(...args: unknown[]): Fr {
@@ -469,10 +469,10 @@ export class Fr {
    */
   #ordered(node: Node): Node {
     const { eventTime, tieBreakSeq, entityKeys } = this.#facts.roles;
-    const order = eventTime === undefined ? [] : Object.freeze([eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" })));
+    const eventNode = eventTime === undefined ? undefined : this.c[eventTime]!.node;
+    const order = eventNode === undefined ? [] : Object.freeze([eventTime!, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" })));
     const by = entityKeys === undefined ? [] : Object.freeze(entityKeys.map((name) => this.c[name]!.node));
-    if (!order.length && !by.length) return node;
-    return withOrder(node, order, by);
+    return withOrder(node, order, by, eventNode);
   }
 
   #aggregate(keys: readonly (readonly [string, Ex])[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {

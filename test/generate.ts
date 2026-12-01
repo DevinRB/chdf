@@ -1820,6 +1820,153 @@ export function orderedRowCase(seed: number): Case {
 }
 
 /**
+ * A case exercising T3e `roll({ window, on, closed, by, minPeriods, support })` over time across Date, Date32,
+ * DateTime, DateTime64(0/3/6/9), zoned & Nullable columns, same-timestamp peers, exact boundaries, sub-tick windows,
+ * S5 float/NULL partitions, §8.5 default `on`, joint vs perLeaf composites (S21), and S18 filter-after-roll staging.
+ */
+export function rollTimeCase(seed: number): Case {
+  const next = rng(seed ^ 0x73e91a5d);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const onType = pick([
+    "DateTime('UTC')",
+    "Nullable(DateTime('UTC'))",
+    "DateTime('America/New_York')",
+    "DateTime64(3, 'UTC')",
+    "Nullable(DateTime64(3, 'UTC'))",
+    "DateTime64(3, 'America/New_York')",
+    "DateTime64(6, 'UTC')",
+    "DateTime64(9, 'UTC')",
+    "Nullable(DateTime64(9, 'UTC'))",
+    "Date",
+    "Date32",
+    "Nullable(Date)",
+  ] as const);
+  const byType = pick(["String", "Nullable(String)", "Nullable(Float64)", "Int32"] as const);
+  const columns: [string, string][] = [
+    ["ts", onType],
+    ["g", byType],
+    ["n", "Int32"],
+    ["v", "Nullable(Float64)"],
+    ["w", "Nullable(Int32)"],
+  ];
+
+  // Tight timestamp pools with deliberate same-timestamp peers and exact boundary spacing within ClickHouse's 2^31-2 tick cap.
+  let winPool: readonly string[];
+  let tsPool: readonly V[];
+  if (onType === "Date" || onType === "Date32" || onType === "Nullable(Date)") {
+    winPool = ["12h", "1d", "2d", "3d", "7d"];
+    tsPool = onType === "Date32"
+      ? ["1969-12-30", "1969-12-31", "1970-01-01", "1970-01-01", "1970-01-02", "1970-01-04"]
+      : ["2026-03-07", "2026-03-08", "2026-03-08", "2026-03-09", "2026-03-10", "2026-03-13"];
+  } else if (onType.includes("DateTime64(9")) {
+    winPool = ["1ns", "500ms", "1500ms", "2s"];
+    tsPool = [
+      "2026-01-01T00:00:00.000000000Z",
+      "2026-01-01T00:00:00.500000000Z",
+      "2026-01-01T00:00:01.000000000Z",
+      "2026-01-01T00:00:01.000000000Z",
+      "2026-01-01T00:00:01.999999999Z",
+      "2026-01-01T00:00:02.000000000Z",
+    ];
+  } else if (onType.includes("DateTime64(6")) {
+    winPool = ["500us", "1s", "5m", "30m"];
+    tsPool = [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-01T00:00:00.000500Z",
+      "2026-01-01T00:00:01.000000Z",
+      "2026-01-01T00:00:01.000000Z",
+      "2026-01-01T00:05:00.000000Z",
+      "2026-01-01T00:30:00.000000Z",
+    ];
+  } else if (onType.includes("DateTime64(3")) {
+    winPool = ["500ms", "1500ms", "1h", "2d"];
+    tsPool = [
+      "2026-03-08T06:59:59.500Z",
+      "2026-03-08T07:00:00.000Z",
+      "2026-03-08T07:00:00.000Z",
+      "2026-03-08T07:00:01.000Z",
+      "2026-03-08T08:00:00.000Z",
+      "2026-03-09T07:00:00.000Z",
+    ];
+  } else {
+    winPool = ["500ms", "1s", "2s", "1h", "7d"];
+    tsPool = [
+      "2026-03-08T06:59:59Z",
+      "2026-03-08T07:00:00Z",
+      "2026-03-08T07:00:00Z",
+      "2026-03-08T07:00:01Z",
+      "2026-03-08T08:00:00Z",
+      "2026-03-15T07:00:00Z",
+    ];
+  }
+
+  const rowCount = next() < 0.08 ? 0 : 1 + Math.floor(next() * 7);
+  const rows: (V | null)[][] = [];
+  for (let i = 0; i < rowCount; i++) {
+    const tsVal: V | null = onType.startsWith("Nullable(") && next() < 0.25 ? null : pick(tsPool);
+    const gVal: V | null =
+      byType === "String" ? pick(["a", "b"])
+      : byType === "Int32" ? pick([1, 2])
+      : byType === "Nullable(Float64)" ? pick([0, -0, 1.5, NaN, null])
+      : pick(["a", "b", null]);
+    const nVal = pick([-3, 0, 1, 2, 5, 10]);
+    const vVal = pick([null, -2.5, 0, 1.5, 4.0, 8.0]);
+    const wVal = pick([null, 1, 2, 4, 8]);
+    rows.push([tsVal, gVal, nVal, vVal, wVal]);
+  }
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `rt${seed}`, columns, rows };
+  const col = (name: string): X => ({ x: "col", name });
+  const steps: Step[] = [];
+
+  const omitOn = next() < 0.25 && !onType.startsWith("Nullable(") && !onType.startsWith("Date");
+  if (omitOn) steps.push({ verb: "setRoles", eventTime: "ts" });
+
+  const window = pick(winPool);
+  const closed = pick(["right", "both"] as const);
+  const useBy = next() < 0.6;
+  const minPeriods = pick([0, 0, 1, 2, 3]);
+  const opt: Record<string, OptionValue> = {
+    window,
+    ...(omitOn ? {} : { on: "ts" }),
+    closed,
+    ...(useBy ? { by: ["g"] } : {}),
+    ...(minPeriods > 0 ? { minPeriods } : {}),
+  };
+
+  const mode = Math.floor(next() * 4);
+  const exprs: NamedX[] = [];
+  if (mode === 0) {
+    exprs.push(["s", call("roll", call("sum", col("n")), { o: opt })]);
+    exprs.push(["c", call("roll", { x: "count" }, { o: opt })]);
+  } else if (mode === 1) {
+    exprs.push(["m", call("roll", call("mean", col("v")), { o: opt })]);
+    exprs.push(["q", call("roll", call("quantile", col("n"), { v: 0.5 }), { o: opt })]);
+  } else if (mode === 2) {
+    // Multi-leaf composite testing joint vs perLeaf support + minPeriods (S21).
+    const sup = pick(["joint", "perLeaf"] as const);
+    const comp = call("add", call("sum", col("v")), call("sum", col("w")));
+    exprs.push(["comp", call("roll", comp, { o: { ...opt, support: sup } })]);
+  } else {
+    exprs.push(["mx", call("roll", call("max", col("w")), { o: opt })]);
+    exprs.push(["mn", call("roll", call("min", col("v")), { o: opt })]);
+    exprs.push(["u", call("roll", call("nunique", col("n")), { o: opt })]);
+  }
+  steps.push({ verb: "assign", exprs });
+  if (next() < 0.35) {
+    steps.push({ verb: "filter", predicates: [call("notNull", col(exprs[0]![0]))] });
+  }
+
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps: [] };
+  }
+}
+
+/**
  * A case whose chain holds a join of its table with itself (S6 to S9), from streams of its own: perhaps a chain on the left before it,
  * a chain on the right, keys among the columns both sides have with types that compare, each kind of join, a condition on the right
  * side and, in an inner join, one on both, NULL-safe keys, a stated cardinality and a suffix, and perhaps a chain after it. The

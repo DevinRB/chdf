@@ -1780,7 +1780,7 @@ test("L8, L11 [fixture]: fn, aggFn and sql lower to the server function they nam
     // A stated Bool filters, and a stated number takes the operators of its type.
     assert.deepEqual(values(run(ours.filter((r: any) => fn.startsWith!(r.symbol, "Q").as(t.Bool)).select((r: any) => ({ twice: fn.toYYYYMM!(r.ts).as(t.UInt32).mul(2) }))), "twice"), ["405220", "405220"]);
     // A server aggregate, with combinators after it; and a fragment over a reduction, which is one.
-    const reduced = ours.groupBy("symbol").agg((r: any) => ({ venues: aggFn.uniqExact!(r.venue).as(t.UInt64), big: aggFn.sumIf!(r.qty, r.qty.gt(2)), none: aggFn.sumOrNull!(r.price), half: sql`${r.qty.sum()} / 2`.as(t.Float64) })).sortBy("symbol");
+    const reduced = ours.groupBy("symbol").agg((r: any) => ({ venues: aggFn.uniqExact!(r.venue).as(t.UInt64), big: aggFn.sumIf!(r.qty, r.qty.gt(2)), none: aggFn.sumOrNull!(r.price), half: sql`${r.qty.sum()} / 2.0`.as(t.Float64) })).sortBy("symbol");
     assert.deepEqual(run(reduced), [{ symbol: "QQQ", venues: "0", big: "3", none: "70", half: "2.5" }, { symbol: "SPY", venues: "2", big: "5", none: "30", half: "3" }]);
     // A fragment is the program's text; what it interpolates is a node, and a value a parameter: no value is in the text (L8).
     // A lone surrogate has no UTF-8 encoding, and is refused as a value anywhere: the rest arrive as they are.
@@ -3556,6 +3556,111 @@ test("S1, S10 [fixture]: shift(), diff(), pctChange(), and latestBy() hold S1 or
     { sym: "B", seq: "5", px: "105" },
   ]);
 });
+
+test("S17 [fixture]: roll() over time holds (t - w, t] vs [t - w, t], same-timestamp peers, Date/Date32/DateTime/DateTime64(9) boundaries, DST physical instants, Nullable time isolation, S5 partitions, minPeriods + joint/perLeaf (S21), and §8.5 default on (#259)", () => {
+  // 1) DateTime64(9, 'UTC'): exact nanosecond boundaries, same-timestamp peers, closed: "right" vs "both", S5 float partitions (0/-0, NaN, NULL).
+  db.exec(
+    "CREATE TABLE market.t3e_ns (id Int32, grp Nullable(Float64), ts DateTime64(9, 'UTC'), qty Int32, px Nullable(Float64)) ENGINE = Memory",
+  );
+  // grp=0/-0 merged:
+  //   id 1: 00:00:00.500000000 qty=10 px=100
+  //   id 2: 00:00:01.000000000 qty=3  px=NULL (peer with id 3)
+  //   id 3: 00:00:01.000000000 qty=5  px=200  (peer with id 2)
+  //   id 4: 00:00:01.999999999 qty=1  px=300  (1ns inside 1500ms of id 1!)
+  //   id 5: 00:00:02.000000000 qty=6  px=400  (exact 1500ms after id 1: outside right, inside both!)
+  // grp=NaN: id 6 at 00:00:00.500 qty=7, id 7 at 00:00:01.000 qty=8
+  // grp=NULL: id 8 at 00:00:00.500 qty=2
+  db.exec(`INSERT INTO market.t3e_ns VALUES
+    (1,  0.0,  '2026-01-01 00:00:00.500000000', 10, 100.0),
+    (2, -0.0,  '2026-01-01 00:00:01.000000000',  3, NULL),
+    (3,  0.0,  '2026-01-01 00:00:01.000000000',  5, 200.0),
+    (4, -0.0,  '2026-01-01 00:00:01.999999999',  1, 300.0),
+    (5,  0.0,  '2026-01-01 00:00:02.000000000',  6, 400.0),
+    (6,  nan,  '2026-01-01 00:00:00.500000000',  7, 10.0),
+    (7,  nan,  '2026-01-01 00:00:01.000000000',  8, 20.0),
+    (8,  NULL, '2026-01-01 00:00:00.500000000',  2, 50.0)`);
+  const nsTbl = tableRef("market", "t3e_ns", {
+    id: t.Int32,
+    grp: t.Nullable(t.Float64),
+    ts: t.DateTime64(9, "UTC"),
+    qty: t.Int32,
+    px: t.Nullable(t.Float64),
+  }).withRoles({ eventTime: "ts" });
+
+  // Omitted `on` uses eventTime ("ts") per §8.5.
+  const qNs = nsTbl
+    .select((r) => ({
+      id: r.id,
+      r_right: r.qty.sum().roll({ window: "1500ms", by: "grp" }),
+      r_both: r.qty.sum().roll({ window: "1500ms", on: "ts", by: "grp", closed: "both" }),
+      r_min3: r.px.mean().roll({ window: "1500ms", on: "ts", by: "grp", minPeriods: 3 }),
+      // S21: joint vs perLeaf support over multi-leaf composite (id 2 has px=NULL, qty=3).
+      c_joint: r.qty.sum().add(r.px.sum()).roll({ window: "1500ms", on: "ts", by: "grp", support: "joint" }),
+      c_leaf: r.qty.sum().add(r.px.sum()).roll({ window: "1500ms", on: "ts", by: "grp", support: "perLeaf" }),
+    }))
+    .sortBy("id");
+  assert.deepEqual(db.run(qNs), [
+    { id: "1", r_right: "10", r_both: "10", r_min3: null, c_joint: "110", c_leaf: "110" },
+    { id: "2", r_right: "18", r_both: "18", r_min3: null, c_joint: "315", c_leaf: "318" },
+    { id: "3", r_right: "18", r_both: "18", r_min3: null, c_joint: "315", c_leaf: "318" },
+    { id: "4", r_right: "19", r_both: "19", r_min3: "200", c_joint: "616", c_leaf: "619" },
+    { id: "5", r_right: "15", r_both: "25", r_min3: "300", c_joint: "912", c_leaf: "915" },
+    { id: "6", r_right: "7", r_both: "7", r_min3: null, c_joint: "17", c_leaf: "17" },
+    { id: "7", r_right: "15", r_both: "15", r_min3: null, c_joint: "45", c_leaf: "45" },
+    { id: "8", r_right: "2", r_both: "2", r_min3: null, c_joint: "52", c_leaf: "52" },
+  ]);
+
+  // 2) Nullable time column (must isolate NULL on BOTH 26.8 and 26.11!) + Date32 pre-1970 + NY DST spring-forward physical instants.
+  db.exec("CREATE TABLE market.t3e_null (id Int32, ts Nullable(DateTime('UTC')), d Date32, ny DateTime64(3, 'America/New_York'), v Int32) ENGINE = Memory");
+  db.exec(`INSERT INTO market.t3e_null VALUES
+    (1, '2026-01-01 00:00:00', '1969-12-30', toTimeZone(CAST('2026-03-08 06:59:59.500' AS DateTime64(3, 'UTC')), 'America/New_York'), 10),
+    (2, NULL,                  '1970-01-01', toTimeZone(CAST('2026-03-08 07:00:00.500' AS DateTime64(3, 'UTC')), 'America/New_York'), 20),
+    (3, '2026-01-01 00:00:01', '1970-01-02', toTimeZone(CAST('2026-03-08 07:00:02.000' AS DateTime64(3, 'UTC')), 'America/New_York'), 40),
+    (4, NULL,                  '1970-01-05', toTimeZone(CAST('2026-03-08 07:00:05.000' AS DateTime64(3, 'UTC')), 'America/New_York'), 80)`);
+  const nTbl = tableRef("market", "t3e_null", {
+    id: t.Int32,
+    ts: t.Nullable(t.DateTime("UTC")),
+    d: t.Date32,
+    ny: t.DateTime64(3, "America/New_York"),
+    v: t.Int32,
+  });
+
+  const qNull = nTbl
+    .select((r) => ({
+      id: r.id,
+      // NULL ts rows get NULL and never enter non-NULL windows (id 3 sees only id 1 + id 3 = 50, never id 2's 20).
+      ts_sum: r.v.sum().roll({ window: "2s", on: "ts", closed: "both" }),
+      ts_cnt: count().roll({ window: "2s", on: "ts", minPeriods: 2 }),
+      // Date32 across 1970-01-01: window 2d closed right => (d - 2d, d] = {d - 1d, d}.
+      d_right: r.v.sum().roll({ window: "2d", on: "d" }),
+      d_both: r.v.sum().roll({ window: "2d", on: "d", closed: "both" }),
+      // NY DST spring-forward: 06:59:59.500 UTC -> 07:00:00.500 UTC is exactly 1.000s physical time (inside 1500ms!).
+      ny_sum: r.v.sum().roll({ window: "1500ms", on: "ny" }),
+    }))
+    .sortBy("id");
+  const expectedNull = [
+    { id: "1", ts_sum: "10", ts_cnt: null, d_right: "10", d_both: "10", ny_sum: "10" },
+    { id: "2", ts_sum: null, ts_cnt: null, d_right: "20", d_both: "30", ny_sum: "30" },
+    { id: "3", ts_sum: "50", ts_cnt: "2", d_right: "60", d_both: "60", ny_sum: "40" },
+    { id: "4", ts_sum: null, ts_cnt: null, d_right: "80", d_both: "80", ny_sum: "80" },
+  ];
+  for (const session_timezone of SESSION_ZONES) {
+    assert.deepEqual(db.run(qNull, { session_timezone }), expectedNull, `qNull ${session_timezone}`);
+  }
+
+  // 3) S18 staging: filter after roll() over time splits into outer stage.
+  const qFiltered = nsTbl
+    .assign((r) => ({ rolled: r.qty.sum().roll({ window: "1500ms", by: "grp" }) }))
+    .filter((r) => r.rolled.ge(18))
+    .select("id", "rolled")
+    .sortBy("id");
+  assert.deepEqual(db.run(qFiltered), [
+    { id: "2", rolled: "18" },
+    { id: "3", rolled: "18" },
+    { id: "4", rolled: "19" },
+  ]);
+});
+
 
 
 

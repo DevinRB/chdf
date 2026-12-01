@@ -601,6 +601,7 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
       // in each leaf (S21).
       case "window": {
         for (const part of scoped(node)) visit(part, n);
+        if (node.scope.kind === "roll" && node.scope.frame.kind === "time") visit(node.scope.frame.on, n * 3);
         const made = leaves(node.body);
         if (node.scope.support === "joint" && made.length > 1) for (const leaf of made) for (const part of (leaf as { args: readonly Node[] }).args) visit(part, n * made.length);
         break;
@@ -1612,20 +1613,40 @@ class Printer {
       // of the stage it stands in, as a kernel is.
       case "window": {
         // Every reduction of the body, closed by the window's clause: over the rows of its partition, a NULL key one partition
-        // and a float key by what it means (S5, S17). A window of time waits: pass 1 refuses it by name.
+        // and a float key by what it means (S5, S17).
         const { scope } = node;
-        if (scope.kind === "roll" && scope.frame.kind !== "rows") return defect("a window of time");
         stage.windowed = true;
         const by = scope.by.map((key, i) => this.expr(key, below(at, "scope", "by", i), stage));
-        const partition: Frag[] = by.length ? ["PARTITION BY ", ...joined(by.map((key) => identity(key.sql, key.rt)), ", ")] : [];
-        // `cum` and a window of rows: the rows of the partition in its order, which pass 1 held to be total (S1), from the first or
-        // from n − 1 rows back, to the row itself (#254, #255). A frame of rows is the frame of values: no row has a peer.
-        const order = scope.kind === "cum" ? scope.orderBy : scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame.orderBy : null;
-        const path = scope.kind === "cum" ? ["scope", "orderBy"] : ["scope", "frame", "orderBy"];
-        const back = scope.kind === "roll" && scope.frame.kind === "rows" ? `${scope.frame.n - 1} PRECEDING` : "UNBOUNDED PRECEDING";
-        const ordered: Frag[] = order
-          ? [by.length ? " " : "", "ORDER BY ", ...joined(order.map((key, i): Frag => [this.expr(key.expr, below(at, ...path, i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", "), ` ROWS BETWEEN ${back} AND CURRENT ROW`]
-          : [];
+        const timed = scope.kind === "roll" && scope.frame.kind === "time";
+        const on = timed ? this.expr(scope.frame.on, below(at, "scope", "frame", "on"), stage) : undefined;
+        const partKeys: Frag[] = by.map((key) => identity(key.sql, key.rt));
+        // On 26.8 raw Nullable RANGE frames leak non-NULL rows into NULL's frame; isolating via isNull(on) matches S3/S17 on all versions (decision 0087).
+        if (on?.rt.nullable) partKeys.push(["isNull(", on.sql, ")"]);
+        const partition: Frag[] = partKeys.length ? ["PARTITION BY ", ...joined(partKeys, ", ")] : [];
+        let ordered: Frag[];
+        if (timed && scope.kind === "roll" && scope.frame.kind === "time") {
+          const onRt = on!.rt;
+          const isDate = onRt.kind === "date";
+          const tickNs = isDate ? 86_400_000_000_000n : 10n ** BigInt(9 - (onRt.precision ?? 0));
+          const wNs = BigInt(scope.frame.length.ns);
+          const offset = scope.frame.closed === "both" ? wNs / tickNs : (wNs - 1n) / tickNs;
+          const rawTicks: Frag = isDate
+            ? ["toInt32(", on!.sql, ")"]
+            : onRt.text.startsWith("DateTime64")
+              ? ["reinterpretAsInt64(", on!.sql, ")"]
+              : ["toInt64(toUInt32(", on!.sql, "))"];
+          const tickExpr: Frag = onRt.nullable ? ["ifNull(", rawTicks, isDate ? ", toInt32(0))" : ", toInt64(0))"] : rawTicks;
+          ordered = [partKeys.length ? " " : "", "ORDER BY ", tickExpr, ` ASC NULLS LAST RANGE BETWEEN ${offset} PRECEDING AND CURRENT ROW`];
+        } else {
+          // `cum` and a window of rows: the rows of the partition in its order, which pass 1 held to be total (S1), from the first or
+          // from n − 1 rows back, to the row itself (#254, #255). A frame of rows is the frame of values: no row has a peer.
+          const order = scope.kind === "cum" ? scope.orderBy : scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame.orderBy : null;
+          const path = scope.kind === "cum" ? ["scope", "orderBy"] : ["scope", "frame", "orderBy"];
+          const back = scope.kind === "roll" && scope.frame.kind === "rows" ? `${scope.frame.n - 1} PRECEDING` : "UNBOUNDED PRECEDING";
+          ordered = order
+            ? [partKeys.length ? " " : "", "ORDER BY ", ...joined(order.map((key, i): Frag => [this.expr(key.expr, below(at, ...path, i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", "), ` ROWS BETWEEN ${back} AND CURRENT ROW`]
+            : [];
+        }
         const clause: Frag = [...partition, ...ordered];
         const made = placed(node.body);
         const was = this.#joint;
@@ -1633,12 +1654,20 @@ class Printer {
         try {
           const body = this.expr(node.body, below(at, "body"), stage);
           if (scope.kind !== "roll") return { sql: new Windowed(body.sql, clause), rt: body.rt };
-          // A rolling window is NULL below minPeriods values of its joint sample, whatever the support (S21), and NULL can stand
-          // in it either way (§5.3): the count of those rows in the frame, written only where minPeriods is given.
-          if (scope.minPeriods === 0) return { sql: new Windowed(body.rt.nullable ? body.sql : ["toNullable(", body.sql, ")"], clause), rt: nullable(body.rt) };
+          // A rolling window is NULL below minPeriods values of its joint sample, whatever the support (S21), and NULL for rows
+          // with NULL time column (decision 0087), and NULL can stand in it either way (§5.3).
+          if (scope.minPeriods === 0) {
+            const out: Frag = on?.rt.nullable
+              ? ["if(isNull(", on.sql, "), NULL, ", body.sql, ")"]
+              : body.rt.nullable ? body.sql : ["toNullable(", body.sql, ")"];
+            return { sql: new Windowed(out, clause), rt: nullable(body.rt) };
+          }
           const sample = this.#sample(made, below(at, "body"), stage);
           const counted: Frag = sample ? [CALL, "countIf(", sample, ")", OVER] : [CALL, "count()", OVER];
-          return { sql: new Windowed(["if(", counted, ` >= ${scope.minPeriods}, `, body.sql, ", NULL)"], clause), rt: nullable(body.rt) };
+          const cond: Frag = on?.rt.nullable
+            ? ["(NOT isNull(", on.sql, ")) AND (", counted, ` >= ${scope.minPeriods})`]
+            : [counted, ` >= ${scope.minPeriods}`];
+          return { sql: new Windowed(["if(", cond, ", ", body.sql, ", NULL)"], clause), rt: nullable(body.rt) };
         } finally {
           this.#joint = was;
         }
@@ -2324,8 +2353,8 @@ class Printer {
     const g = `${RESERVED}g${this.#stages++}`;
     const r = `${RESERVED}j${this.#stages++}`;
     const gridSql = bAliases.length
-      ? `SELECT ${bAliases.join(", ")}, min(${kAlias}) + toInt64(arrayJoin(range(toUInt64(max(${kAlias}) - min(${kAlias}) + 1)))) AS ${kAlias} FROM ${cte} GROUP BY ${bAliases.join(", ")}`
-      : `SELECT min(${kAlias}) + toInt64(arrayJoin(range(toUInt64(max(${kAlias}) - min(${kAlias}) + 1)))) AS ${kAlias} FROM ${cte} HAVING count() > 0`;
+      ? `SELECT ${bAliases.join(", ")}, assumeNotNull(min(${kAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kAlias})) - assumeNotNull(min(${kAlias})) + 1)))) AS ${kAlias} FROM ${cte} GROUP BY ${bAliases.join(", ")}`
+      : `SELECT assumeNotNull(min(${kAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kAlias})) - assumeNotNull(min(${kAlias})) + 1)))) AS ${kAlias} FROM ${cte} HAVING count() > 0`;
     const joinOn = bAliases.length
       ? `(${g}.${kAlias} = ${r}.${kAlias}) AND (tuple(${bAliases.map((a) => `${g}.${a}`).join(", ")}) = tuple(${bAliases.map((a) => `${r}.${a}`).join(", ")}))`
       : `(${g}.${kAlias} = ${r}.${kAlias})`;
@@ -2367,7 +2396,7 @@ class Printer {
       const present = `${s}.${pAlias} = 1`;
       const capSlot = cap ? this.#litParam("Int128", cap.ns) : undefined;
       const tNs = cap ? this.#instantNs(`${s}.${tAlias}`, outRt) : undefined;
-      const withinCap: Frag | undefined = cap ? ["(", tNs!, " - maxIf(", tNs!, `, ${present}) ${wp}) <= `, capSlot!] : undefined;
+      const withinCap: Frag | undefined = cap ? ["(", tNs!, " - assumeNotNull(maxIf(", tNs!, `, ${present}) ${wp})) <= `, capSlot!] : undefined;
 
       const outerItems: Frag[] = [
         `${s}.${tAlias} AS ${outAliases[0]!}`,
@@ -2380,17 +2409,19 @@ class Printer {
             const z: Frag = ["toNullable(", this.#zeroLit(m.rt), ")"];
             return [`if(${present}, `, wrapNull(ref), ", if(", withinCap!, ", ", z, `, NULL)) AS ${alias}`];
           }
+          const unwrapScalar = (expr: string): string =>
+            !m.rt.nullable && !/^(array|map|opaque)$/.test(m.rt.kind) ? `assumeNotNull(${expr})` : expr;
           if (fill.policy === "locf") {
-            const prevM = `tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1)`;
+            const prevM = unwrapScalar(`tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1)`);
             if (!cap) return `if(${present}, ${ref}, ${prevM}) AS ${alias}`;
             return [`if(${present}, `, wrapNull(ref), ", if(", withinCap!, ", ", wrapNull(prevM), `, NULL)) AS ${alias}`];
           }
           // fill.policy === "linear"
           const curF = `toFloat64(${ref})`;
-          const prevM = `toFloat64(tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1))`;
-          const nextM = `toFloat64(tupleElement(argMinIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wn}, 1))`;
-          const prevK = `maxIf(${s}.${kAlias}, ${present}) ${wp}`;
-          const nextK = `minIf(${s}.${kAlias}, ${present}) ${wn}`;
+          const prevM = `toFloat64(${unwrapScalar(`tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1)`)})`;
+          const nextM = `toFloat64(${unwrapScalar(`tupleElement(argMinIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wn}, 1)`)})`;
+          const prevK = `assumeNotNull(maxIf(${s}.${kAlias}, ${present}) ${wp})`;
+          const nextK = `assumeNotNull(minIf(${s}.${kAlias}, ${present}) ${wn})`;
           const interp = `(${prevM} + (${nextM} - ${prevM}) * (toFloat64(${s}.${kAlias} - ${prevK}) / toFloat64(${nextK} - ${prevK})))`;
           if (!cap) return `if(${present}, ${curF}, ${interp}) AS ${alias}`;
           return [`if(${present}, `, wrapNull(curF), ", if(", withinCap!, ", ", wrapNull(interp), `, NULL)) AS ${alias}`];
