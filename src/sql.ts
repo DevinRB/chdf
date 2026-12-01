@@ -19,7 +19,7 @@
 import type { Codec, Duration, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, zoneOf, type Node } from "./expr.ts";
+import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -913,6 +913,7 @@ class Printer {
         return this.#move(stage, at, new Set(node.kind === "drop" ? node.names : []), new Map(node.kind === "rename" ? node.pairs : []));
       case "aggregate": {
         const keptMeasures = keepEntries(node.measures);
+        if (node.bucket) return this.#resample(stage, node, at, keptMeasures);
         const s1 = stage;
         const used = new Map<string, number>();
         for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
@@ -1487,7 +1488,9 @@ class Printer {
             return { sql: [`${fn}(`, hay.sql, ", ", this.#litParam("String", tz), ")"], rt: nullable(partRt, n) };
           }
           case "dt.floor":
-            return this.#floorTime(hay, node.options.every!, node.options.tz);
+            return hay.rt.kind === "date"
+              ? this.#floorDate(hay, node.options.every!, node.options.tz)
+              : this.#floorTime(hay, node.options.every!, node.options.tz);
           case "plus":
           case "minus":
             return this.#shiftTime(hay, node.options.length!, node.name === "plus");
@@ -1942,6 +1945,361 @@ class Printer {
       sql: colTz !== undefined ? ["toDateTime64(", val, `, ${prec}, `, this.#litParam("String", colTz), ")"] : ["toDateTime64(", val, `, ${prec})`],
       rt: hay.rt,
     };
+  }
+
+  /**
+   * Bucket floor on a `Date` or `Date32` (decisions 0069 and 0085): calendar and whole-day steps floor calendar dates
+   * counted from `1970-01-01` and convert to the first instant of that date in `tz` (`UTC` by default), returning
+   * `DateTime64(stepPrecision, tz)` so the full `Date32` 1900–2299 range never clamps.
+   */
+  #floorDate(hay: Typed, step: Duration, tzOpt?: string): Typed {
+    const tz = tzOpt ?? "UTC";
+    const tzSlot = this.#litParam("String", tz);
+    const d32: Frag = hay.rt.text === "Date32" ? hay.sql : ["toDate32(", hay.sql, ")"];
+    const digits = stepPrecision(step);
+    const outRt = nullable(t.DateTime64(digits, tz).rt, hay.rt.nullable);
+    if (step.kind === "calendar") {
+      const months: Frag = let1(`(toInt64(toYear(${X})) - 1970) * 12 + (toInt64(toMonth(${X})) - 1)`, d32);
+      const flooredMonths: Frag =
+        step.months === 1 ? months : let1([`${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", String(step.months)), "))"], months);
+      return { sql: ["toDateTime64(addMonths(toDate32(toInt32(0)), ", flooredMonths, "), 0, ", tzSlot, ")"], rt: outRt };
+    }
+    const ns = BigInt(step.ns);
+    if (ns % DAY_NS === 0n) {
+      const days = ns / DAY_NS;
+      const flooredDate: Frag =
+        days === 1n
+          ? d32
+          : let1([`toDate32(toInt32(${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", days.toString()), "))))"], ["toInt64(", d32, ")"]);
+      return { sql: ["toDateTime64(", flooredDate, ", 0, ", tzSlot, ")"], rt: outRt };
+    }
+    const asTime: Typed = { sql: ["toDateTime64(", d32, `, ${digits}, `, tzSlot, ")"], rt: outRt };
+    return this.#floorTime(asTime, step, tz);
+  }
+
+  /** Zero literal of an exact numeric type (for `resample({ fill: "zero" })`, decision 0085). */
+  #zeroLit(rt: RType): Frag {
+    const base = rt.text.replace(/^LowCardinality\((.*)\)$/, "$1");
+    if (rt.kind === "decimal") return `CAST(0, '${typeText(base)}')`;
+    return `to${typeText(base)}(0)`;
+  }
+
+  /** Nanoseconds since epoch as Int128 from a non-nullable DateTime or DateTime64 expression (for `stalenessCap`). */
+  #instantNs(sql: Frag, rt: RType): Frag {
+    if (!rt.text.startsWith("DateTime64")) return ["toInt128(toInt64(", sql, ")) * 1000000000"];
+    const scale = 10n ** BigInt(9 - (rt.precision ?? 0));
+    return scale === 1n ? ["toInt128(reinterpretAsInt64(", sql, "))"] : ["toInt128(reinterpretAsInt64(", sql, `)) * ${scale.toString()}`];
+  }
+
+  /**
+   * Bucket label and integer index builders for `resample` (S15, S16, decision 0085).
+   * `src` is non-nullable (NULLs already filtered out when the column is nullable).
+   */
+  #bucketPlan(
+    src: Typed,
+    outRt: RType,
+    step: Duration,
+    tzOpt: string | undefined,
+    label: "left" | "right",
+  ): {
+    directLabel(): Frag;
+    indexExpr(): Frag;
+    labelFromIndex(kRef: Frag): Frag;
+  } {
+    const colTz = src.rt.kind === "date" ? (tzOpt ?? "UTC") : zoneOf(src.rt);
+    const tz = tzOpt ?? colTz ?? "UTC";
+    const isDT64 = outRt.text.startsWith("DateTime64");
+    const prec = outRt.precision ?? 0;
+
+    const toOutType = (inTz: Frag): Frag => {
+      if (colTz === tz) return inTz;
+      if (colTz !== undefined) return ["toTimeZone(", inTz, ", ", this.#litParam("String", colTz), ")"];
+      if (!isDT64) return ["toDateTime(toInt64(", inTz, "))"];
+      return prec === 0
+        ? ["toDateTime64(toInt64(", inTz, "), 0)"]
+        : ["toDateTime64(toDecimal128(reinterpretAsInt64(", inTz, `), ${prec}) / toDecimal128(${10 ** prec}, 0), ${prec})`];
+    };
+    const midnight = (d32: Frag, tzSlot: string): Frag => {
+      const inTz: Frag = isDT64 ? ["toDateTime64(", d32, `, ${prec}, `, tzSlot, ")"] : ["toDateTime(", d32, ", ", tzSlot, ")"];
+      return toOutType(inTz);
+    };
+    const d32Of = (tzSlot: string): Frag =>
+      src.rt.kind === "date" ? (src.rt.text === "Date32" ? src.sql : ["toDate32(", src.sql, ")"]) : ["toDate32(", src.sql, ", ", tzSlot, ")"];
+    const fromTicks = (ticks: Frag): Frag => {
+      if (!isDT64) return colTz !== undefined ? ["toDateTime(", ticks, ", ", this.#litParam("String", colTz), ")"] : ["toDateTime(", ticks, ")"];
+      const val: Frag = prec === 0 ? ticks : ["toDecimal128(", ticks, `, ${prec}) / toDecimal128(${10 ** prec}, 0)`];
+      return colTz !== undefined ? ["toDateTime64(", val, `, ${prec}, `, this.#litParam("String", colTz), ")"] : ["toDateTime64(", val, `, ${prec})`];
+    };
+
+    if (step.kind === "calendar") {
+      const M = step.months;
+      return {
+        directLabel: () => {
+          if (label === "left" && src.rt.kind === "time" && outRt.text === src.rt.text) return this.#floorTime(src, step, tzOpt).sql;
+          if (label === "left" && src.rt.kind === "date") return this.#floorDate(src, step, tzOpt).sql;
+          const tzSlot = this.#litParam("String", tz);
+          const months: Frag = let1(`(toInt64(toYear(${X})) - 1970) * 12 + (toInt64(toMonth(${X})) - 1)`, d32Of(tzSlot));
+          const floored: Frag = M === 1 ? months : let1([`${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", String(M)), "))"], months);
+          const target: Frag = label === "left" ? floored : ["(", floored, " + ", this.#litParam("Int64", String(M)), ")"];
+          return midnight(["addMonths(toDate32(toInt32(0)), ", target, ")"], tzSlot);
+        },
+        indexExpr: () => {
+          const tzSlot = this.#litParam("String", tz);
+          const months: Frag = let1(`(toInt64(toYear(${X})) - 1970) * 12 + (toInt64(toMonth(${X})) - 1)`, d32Of(tzSlot));
+          if (M === 1) return months;
+          const mSlot = this.#litParam("Int64", String(M));
+          return let1([`intDiv(${X} - toInt64(positiveModulo(${X}, `, mSlot, ")), ", mSlot, ")"], months);
+        },
+        labelFromIndex: (kRef) => {
+          const tzSlot = this.#litParam("String", tz);
+          const kAdj: Frag = label === "left" ? kRef : ["(", kRef, " + 1)"];
+          const target: Frag = M === 1 ? kAdj : ["(", kAdj, " * ", this.#litParam("Int64", String(M)), ")"];
+          return midnight(["addMonths(toDate32(toInt32(0)), ", target, ")"], tzSlot);
+        },
+      };
+    }
+
+    const ns = BigInt(step.ns);
+    if (ns % DAY_NS === 0n) {
+      const D = ns / DAY_NS;
+      return {
+        directLabel: () => {
+          if (label === "left" && src.rt.kind === "time" && outRt.text === src.rt.text) return this.#floorTime(src, step, tzOpt).sql;
+          if (label === "left" && src.rt.kind === "date") return this.#floorDate(src, step, tzOpt).sql;
+          const tzSlot = this.#litParam("String", tz);
+          const d32 = d32Of(tzSlot);
+          if (D === 1n && label === "left") return midnight(d32, tzSlot);
+          const dayIdx: Frag = ["toInt64(", d32, ")"];
+          const floored: Frag = D === 1n ? dayIdx : let1([`${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", D.toString()), "))"], dayIdx);
+          const target: Frag = label === "left" ? floored : ["(", floored, " + ", this.#litParam("Int64", D.toString()), ")"];
+          return midnight(["toDate32(toInt32(", target, "))"], tzSlot);
+        },
+        indexExpr: () => {
+          const tzSlot = this.#litParam("String", tz);
+          const dayIdx: Frag = ["toInt64(", d32Of(tzSlot), ")"];
+          if (D === 1n) return dayIdx;
+          const dSlot = this.#litParam("Int64", D.toString());
+          return let1([`intDiv(${X} - toInt64(positiveModulo(${X}, `, dSlot, ")), ", dSlot, ")"], dayIdx);
+        },
+        labelFromIndex: (kRef) => {
+          const tzSlot = this.#litParam("String", tz);
+          const kAdj: Frag = label === "left" ? kRef : ["(", kRef, " + 1)"];
+          const target: Frag = D === 1n ? kAdj : ["(", kAdj, " * ", this.#litParam("Int64", D.toString()), ")"];
+          return midnight(["toDate32(toInt32(", target, "))"], tzSlot);
+        },
+      };
+    }
+
+    const outTickNs = 10n ** BigInt(9 - prec);
+    const stepTicks = ns / outTickNs;
+    const rawTicks = (): Frag => {
+      if (src.rt.kind === "date") {
+        const tzSlot = this.#litParam("String", tz);
+        return ["toInt128(reinterpretAsInt64(toDateTime64(", d32Of(tzSlot), `, ${prec}, `, tzSlot, ")))"];
+      }
+      if (src.rt.text.startsWith("DateTime64")) {
+        const scale = 10n ** BigInt(prec - (src.rt.precision ?? 0));
+        return scale === 1n ? ["toInt128(reinterpretAsInt64(", src.sql, "))"] : ["toInt128(reinterpretAsInt64(", src.sql, `)) * ${scale.toString()}`];
+      }
+      const scale = 10n ** BigInt(prec);
+      return scale === 1n ? ["toInt128(toInt64(", src.sql, "))"] : ["toInt128(toInt64(", src.sql, `)) * ${scale.toString()}`];
+    };
+    const originExpr = (): Frag => ["toInt128(reinterpretAsInt64(toDateTime64(toDate32(toInt32(0)), ", String(prec), ", ", this.#litParam("String", tz), ")))"];
+    return {
+      directLabel: () => {
+        if (label === "left" && src.rt.kind === "time" && outRt.text === src.rt.text) return this.#floorTime(src, step, tzOpt).sql;
+        if (label === "left" && src.rt.kind === "date") return this.#floorDate(src, step, tzOpt).sql;
+        const stepSlot = this.#litParam("Int128", stepTicks.toString());
+        const addRight: Frag = label === "left" ? "" : [" + ", stepSlot];
+        const ticks: Frag =
+          tz === "UTC"
+            ? let1([`toInt64(${X} - toInt128(positiveModulo(${X}, `, stepSlot, "))", addRight, ")"], rawTicks())
+            : let1([`toInt64(${X} - toInt128(positiveModulo(${X} - `, originExpr(), ", ", stepSlot, "))", addRight, ")"], rawTicks());
+        return fromTicks(ticks);
+      },
+      indexExpr: () => {
+        const stepSlot = this.#litParam("Int128", stepTicks.toString());
+        const shifted: Frag = tz === "UTC" ? rawTicks() : ["(", rawTicks(), " - ", originExpr(), ")"];
+        return let1([`toInt64(intDiv(${X} - toInt128(positiveModulo(${X}, `, stepSlot, ")), ", stepSlot, "))"], shifted);
+      },
+      labelFromIndex: (kRef) => {
+        const kAdj: Frag = label === "left" ? ["toInt128(", kRef, ")"] : ["(toInt128(", kRef, ") + 1)"];
+        const stepSlot = this.#litParam("Int128", stepTicks.toString());
+        const ticks: Frag = tz === "UTC" ? ["toInt64(", kAdj, " * ", stepSlot, ")"] : ["toInt64(", originExpr(), " + ", kAdj, " * ", stepSlot, ")"];
+        return fromTicks(ticks);
+      },
+    };
+  }
+
+  /**
+   * Lower `resample(every, { on, by, tz, label, fill }).agg(measures)` (T2, S15/buckets, S16, decision 0085).
+   * - `fill: "none"`: direct `GROUP BY` on bucket label and S5-keyed `by` keys.
+   * - `fill: "zero" | "locf" | "linear"`: integer bucket-index CTE + per-series `range()` grid + `LEFT JOIN` + window fill.
+   */
+  #resample(
+    stage: Stage,
+    node: Extract<PlanNode, { kind: "aggregate" }>,
+    at: At,
+    keptMeasures: readonly (readonly [string, Node, number])[],
+  ): Stage {
+    const b = node.bucket!;
+    const onName = b.on.kind === "col" ? b.on.name : defect("resample bucket.on is not a column");
+    const s1 = stage;
+    const onCol0 = this.#col(s1, onName);
+    const outRt = bucketRt(onCol0.rt, b.every, b.tz, false);
+    const used = new Map<string, number>();
+    uses([b.on], onCol0.rt.nullable ? 3 : 2, used);
+    for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
+    uses(keptMeasures.map(([, expr]) => expr), 1, used, (name) => this.#col(s1, name).rt.kind === "decimal");
+    const mark = { verbs: stage.verbs, last: stage.last };
+    const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
+
+    if (b.fill.policy === "none") {
+      return this.#naming(joined, s1, mark, at, (s) => {
+        const onRaw = this.expr(b.on, below(at, "bucket", "on"), s);
+        if (onRaw.rt.nullable) s.where.push({ at, sql: span(at, "(", onRaw.sql, " IS NOT NULL)") });
+        const onSrc: Typed = onRaw.rt.nullable ? { sql: ["assumeNotNull(", onRaw.sql, ")"], rt: nullable(onRaw.rt, false) } : onRaw;
+        const bucketSql = this.#bucketPlan(onSrc, outRt, b.every, b.tz, b.label).directLabel();
+        const bucketCol: Column = { name: onName, rt: outRt, sql: span(at, bucketSql), size: 1, named: at };
+        const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
+        if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
+        const measures = keptMeasures.map(([name, expr, i]): Column => {
+          const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
+          return expr.kind === "agg" || expr.kind === "aggCall" ? { ...made, measure: true } : made;
+        });
+        const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
+        s.group = { at, keys: [this.#value(bucketCol, s), ...grouped.map((key) => this.#value(key, s))] };
+        s.cols = [bucketCol, ...grouped, ...measures];
+        delete s.dynamic;
+      });
+    }
+
+    // Fill policy: "zero" | "locf" | "linear" (with optional stalenessCap).
+    let groupedCols: Column[] = [];
+    let measureCols: Column[] = [];
+    let labelFromIndex!: (kRef: Frag) => Frag;
+    const aggStage = this.#naming(joined, s1, mark, at, (s) => {
+      const onRaw = this.expr(b.on, below(at, "bucket", "on"), s);
+      if (onRaw.rt.nullable) s.where.push({ at, sql: span(at, "(", onRaw.sql, " IS NOT NULL)") });
+      const onSrc: Typed = onRaw.rt.nullable ? { sql: ["assumeNotNull(", onRaw.sql, ")"], rt: nullable(onRaw.rt, false) } : onRaw;
+      const plan = this.#bucketPlan(onSrc, outRt, b.every, b.tz, b.label);
+      labelFromIndex = plan.labelFromIndex;
+      const kCol: Column = { name: `${RESERVED}k`, rt: t.Int64.rt, sql: span(at, plan.indexExpr()), size: 1, named: at };
+      const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
+      if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
+      measureCols = keptMeasures.map(([name, expr, i]): Column => {
+        const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
+        return expr.kind === "agg" || expr.kind === "aggCall" ? { ...made, measure: true } : made;
+      });
+      groupedCols = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
+      const pCol: Column = { name: `${RESERVED}p`, rt: t.UInt8.rt, sql: "toUInt8(1)", size: 1, named: at };
+      s.group = { at, keys: [this.#value(kCol, s), ...groupedCols.map((key) => this.#value(key, s))] };
+      s.cols = [kCol, ...groupedCols, ...measureCols, pCol];
+      delete s.dynamic;
+    });
+
+    const kAlias = inner(aggStage, 0);
+    const bAliases = groupedCols.map((_, i) => inner(aggStage, 1 + i));
+    const mAliases = measureCols.map((_, i) => inner(aggStage, 1 + groupedCols.length + i));
+    const pAlias = inner(aggStage, 1 + groupedCols.length + measureCols.length);
+
+    const fill = b.fill;
+    const cap = fill.stalenessCap;
+    const filledRt = (rt: RType): RType =>
+      fill.policy === "linear"
+        ? nullable(t.Float64.rt, rt.nullable || cap !== undefined)
+        : cap !== undefined
+          ? nullable(rt, true)
+          : rt;
+
+    const outCols: Col[] = [
+      { name: onName, rt: outRt },
+      ...groupedCols.map((c): Col => ({ name: c.name, rt: c.rt })),
+      ...measureCols.map((c): Col => ({ name: c.name, rt: filledRt(c.rt) })),
+    ];
+    const outAliases = outCols.map((_, i) => `${RESERVED}f${i}`);
+    const cte = `${RESERVED}r${this.#stages++}`;
+    const g = `${RESERVED}g${this.#stages++}`;
+    const r = `${RESERVED}j${this.#stages++}`;
+    const gridSql = bAliases.length
+      ? `SELECT ${bAliases.join(", ")}, min(${kAlias}) + toInt64(arrayJoin(range(toUInt64(max(${kAlias}) - min(${kAlias}) + 1)))) AS ${kAlias} FROM ${cte} GROUP BY ${bAliases.join(", ")}`
+      : `SELECT min(${kAlias}) + toInt64(arrayJoin(range(toUInt64(max(${kAlias}) - min(${kAlias}) + 1)))) AS ${kAlias} FROM ${cte} HAVING count() > 0`;
+    const joinOn = bAliases.length
+      ? `(${g}.${kAlias} = ${r}.${kAlias}) AND (tuple(${bAliases.map((a) => `${g}.${a}`).join(", ")}) = tuple(${bAliases.map((a) => `${r}.${a}`).join(", ")}))`
+      : `(${g}.${kAlias} = ${r}.${kAlias})`;
+    const rawM = (alias: string, rt: RType, qual: string): string =>
+      !/^(array|map|opaque)$/.test(rt.kind) && !rt.nullable ? `assumeNotNull(${qual}.${alias})` : `${qual}.${alias}`;
+
+    const comma = (items: readonly Frag[]): Frag => items.flatMap((x, i) => (i ? [", ", x] : [x]));
+    let fillFrag: Frag;
+    if (measureCols.length === 0) {
+      const items: Frag[] = [
+        [labelFromIndex(`${g}.${kAlias}`), ` AS ${outAliases[0]!}`],
+        ...bAliases.map((a, i): Frag => `${g}.${a} AS ${outAliases[1 + i]!}`),
+      ];
+      fillFrag = ["WITH ", cte, " AS (", this.#print(aggStage, true), ") SELECT ", comma(items), ` FROM (${gridSql}) AS ${g}`];
+    } else if (fill.policy === "zero" && !cap) {
+      const items: Frag[] = [
+        [labelFromIndex(`${g}.${kAlias}`), ` AS ${outAliases[0]!}`],
+        ...bAliases.map((a, i): Frag => `${g}.${a} AS ${outAliases[1 + i]!}`),
+        ...measureCols.map((m, i): Frag => {
+          const z = m.rt.nullable ? ["toNullable(", this.#zeroLit(m.rt), ")"] : this.#zeroLit(m.rt);
+          return [`if(ifNull(${r}.${pAlias}, 0) = 1, ${rawM(mAliases[i]!, m.rt, r)}, `, z, `) AS ${outAliases[1 + bAliases.length + i]!}`];
+        }),
+      ];
+      fillFrag = ["WITH ", cte, " AS (", this.#print(aggStage, true), ") SELECT ", comma(items), ` FROM (${gridSql}) AS ${g} LEFT JOIN ${cte} AS ${r} ON ${joinOn}`];
+    } else {
+      const s = `${RESERVED}s${this.#stages++}`;
+      const tAlias = `${RESERVED}t`;
+      const innerItems: Frag[] = [
+        `${g}.${kAlias} AS ${kAlias}`,
+        [labelFromIndex(`${g}.${kAlias}`), ` AS ${tAlias}`],
+        ...bAliases.map((a): Frag => `${g}.${a} AS ${a}`),
+        `ifNull(${r}.${pAlias}, 0) AS ${pAlias}`,
+        ...measureCols.map((m, i): Frag => `${rawM(mAliases[i]!, m.rt, r)} AS ${mAliases[i]!}`),
+      ];
+      const innerJoin: Frag = ["SELECT ", comma(innerItems), ` FROM (${gridSql}) AS ${g} LEFT JOIN ${cte} AS ${r} ON ${joinOn}`];
+      const part = bAliases.length ? `PARTITION BY ${bAliases.map((a) => `${s}.${a}`).join(", ")} ` : "";
+      const wp = `OVER (${part}ORDER BY ${s}.${kAlias} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
+      const wn = `OVER (${part}ORDER BY ${s}.${kAlias} ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)`;
+      const present = `${s}.${pAlias} = 1`;
+      const capSlot = cap ? this.#litParam("Int128", cap.ns) : undefined;
+      const tNs = cap ? this.#instantNs(`${s}.${tAlias}`, outRt) : undefined;
+      const withinCap: Frag | undefined = cap ? ["(", tNs!, " - maxIf(", tNs!, `, ${present}) ${wp}) <= `, capSlot!] : undefined;
+
+      const outerItems: Frag[] = [
+        `${s}.${tAlias} AS ${outAliases[0]!}`,
+        ...bAliases.map((a, i): Frag => `${s}.${a} AS ${outAliases[1 + i]!}`),
+        ...measureCols.map((m, i): Frag => {
+          const ref = `${s}.${mAliases[i]!}`;
+          const alias = outAliases[1 + bAliases.length + i]!;
+          const wrapNull = (expr: Frag): Frag => (m.rt.nullable ? expr : ["toNullable(", expr, ")"]);
+          if (fill.policy === "zero") {
+            const z: Frag = ["toNullable(", this.#zeroLit(m.rt), ")"];
+            return [`if(${present}, `, wrapNull(ref), ", if(", withinCap!, ", ", z, `, NULL)) AS ${alias}`];
+          }
+          if (fill.policy === "locf") {
+            const prevM = `tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1)`;
+            if (!cap) return `if(${present}, ${ref}, ${prevM}) AS ${alias}`;
+            return [`if(${present}, `, wrapNull(ref), ", if(", withinCap!, ", ", wrapNull(prevM), `, NULL)) AS ${alias}`];
+          }
+          // fill.policy === "linear"
+          const curF = `toFloat64(${ref})`;
+          const prevM = `toFloat64(tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1))`;
+          const nextM = `toFloat64(tupleElement(argMinIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wn}, 1))`;
+          const prevK = `maxIf(${s}.${kAlias}, ${present}) ${wp}`;
+          const nextK = `minIf(${s}.${kAlias}, ${present}) ${wn}`;
+          const interp = `(${prevM} + (${nextM} - ${prevM}) * (toFloat64(${s}.${kAlias} - ${prevK}) / toFloat64(${nextK} - ${prevK})))`;
+          if (!cap) return `if(${present}, ${curF}, ${interp}) AS ${alias}`;
+          return [`if(${present}, `, wrapNull(curF), ", if(", withinCap!, ", ", wrapNull(interp), `, NULL)) AS ${alias}`];
+        }),
+      ];
+      fillFrag = ["WITH ", cte, " AS (", this.#print(aggStage, true), ") SELECT ", comma(outerItems), " FROM (", innerJoin, `) AS ${s}`];
+    }
+
+    const next = this.#open(["(", span(at, fillFrag), ")"], outCols, at, (_, i) => outAliases[i]!);
+    next.verbs = 1;
+    return next;
   }
 
   /** Shift a `Date`, `Date32`, `DateTime`, or `DateTime64` by a fixed or calendar duration (`plus` / `minus`, §5.1, T5). */

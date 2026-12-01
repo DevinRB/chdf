@@ -1,5 +1,5 @@
 -- throughput: How many issues close each week?
--- rung 1, written. Waits for: Compiling resample()
+-- rung 4, native
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)
@@ -7,3 +7,12 @@
 --     .filter(state.eq('closed':Enum8('open' = 1, 'closed' = 2)))
 --     .resample(every: 1w, fill: { policy: 'none' }, label: 'left', on: closed_at, tz: 'UTC').agg(closed: count())
 --     .sortBy(closed_at.asc())
+-- plan 58ed4738fa77f63ae8de515145302202
+SELECT toDateTime(arrayMap(_chdf_x -> toDate32(toInt32(_chdf_x - toInt64(positiveModulo(_chdf_x, {_chdf_p2:Int64})))), [toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))])[1], {_chdf_p1:String}) AS `closed_at`, count() AS `closed` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND (_chdf_0.`closed_at` IS NOT NULL) GROUP BY toDateTime(arrayMap(_chdf_x -> toDate32(toInt32(_chdf_x - toInt64(positiveModulo(_chdf_x, {_chdf_p2:Int64})))), [toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))])[1], {_chdf_p1:String}) ORDER BY toDateTime(arrayMap(_chdf_x -> toDate32(toInt32(_chdf_x - toInt64(positiveModulo(_chdf_x, {_chdf_p2:Int64})))), [toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))])[1], {_chdf_p1:String}) ASC NULLS LAST
+-- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "closed"
+-- _chdf_p1 String = "UTC"
+-- _chdf_p2 Int64 = "7"
+-- on the fixture:
+--   closed_at	closed
+--   2026-11-12 00:00:00	2
+--   2026-11-19 00:00:00	4

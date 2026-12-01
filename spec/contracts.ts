@@ -454,9 +454,19 @@ export interface Roles {
   readonly entityKeys?: readonly string[];
   readonly eventTime?: string;
   readonly tieBreakSeq?: string;
-  readonly validInterval?: readonly [start: string, end: string];
-  /** `collapsed` marks a frame whose revisions were folded without an `asOf` bound (§8.1). */
-  readonly knownAt?: { readonly column: string; readonly collapsed?: true };
+  /**
+   * The `[start, end)` interval a row describes (§8): either two columns `[start, end]`, or a
+   * resample bucket's span over its label column `{ column, step, label }` (decision 0085).
+   */
+  readonly validInterval?:
+    | readonly [start: string, end: string]
+    | { readonly column: string; readonly step: Duration; readonly label: "left" | "right" };
+  /**
+   * When the row became observable (§8). `offset`, when present, is added to `column` (for a
+   * left-labelled resample bucket whose end is `column + step`, decision 0085). `collapsed`
+   * marks a frame whose revisions were folded without an `asOf` bound (§8.1).
+   */
+  readonly knownAt?: { readonly column: string; readonly offset?: Duration; readonly collapsed?: true };
   /** Stands in for a missing `knownAt`. Always reported as an assumption. */
   readonly assumedLag?: FixedDuration;
   readonly measures?: readonly (readonly [column: string, measure: Measure])[];
@@ -1641,7 +1651,7 @@ export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDa
   plus(length: DurationInput): Expr<TDate, N>;
   minus(length: DurationInput): Expr<TDate, N>;
   readonly dt: {
-    /** Refuses by name for now: it needs the instant a date begins at, as `resample` on a `Date` does. */
+    /** Floors over calendar dates from 1970-01-01 to the instant that date begins at in `tz` (UTC by default, decisions 0069 and 0085). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
     year(): Expr<TInt<16, false>, N>;
     month(): Expr<TInt<8, false>, N>;
@@ -2088,29 +2098,45 @@ export type Joined<
       }
     >;
 
-export interface ResampleOptions<S extends Schema, On extends TemporalKey<S>, K extends keyof S & string = never> {
+export type ResampleFill =
+  | "none"
+  | "locf"
+  | "zero"
+  | "linear"
+  | { readonly policy: "locf" | "zero" | "linear"; readonly stalenessCap?: FixedDurationInput };
+
+export interface ResampleOptions<
+  S extends Schema,
+  On extends TemporalKey<S>,
+  K extends keyof S & string = never,
+  Fill extends ResampleFill = ResampleFill,
+> {
   readonly on: On;
   readonly by?: readonly K[];
   readonly tz?: string;
   /** Default "left" at every grain (S16). */
   readonly label?: "left" | "right";
-  readonly fill?:
-    | "none"
-    | "locf"
-    | "zero"
-    | "linear"
-    | { readonly policy: "locf" | "zero" | "linear"; readonly stalenessCap?: FixedDurationInput };
+  readonly fill?: Fill;
 }
 
 export interface Grouped<S extends Schema, Keys extends Schema | keyof S = keyof S> {
   agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Simplify<([Keys] extends [keyof S] ? Pick<S, Keys & keyof S> : Keys) & SchemaOf<R>>>;
 }
 
-export interface Resampled<S extends Schema, On extends keyof S, Keys extends keyof S> {
+type FilledSchema<R extends AggRecord, Fill extends ResampleFill> = {
+  readonly [K in keyof R]: R[K] extends Typed<"agg", infer T, infer N>
+    ? ColType<
+        Fill extends "linear" | { readonly policy: "linear" } ? TFloat : T,
+        Fill extends { readonly stalenessCap: FixedDurationInput } ? true : N
+      >
+    : never;
+};
+
+export interface Resampled<S extends Schema, On extends keyof S, Keys extends keyof S, Fill extends ResampleFill = "none"> {
   /** One row per bucket and key. The bucket column keeps the name of `on` and is never NULL. */
   agg<R extends AggRecord>(
     build: ((r: RowOf<S>) => R) | R,
-  ): Frame<Simplify<Pick<S, Keys> & { readonly [P in On]: ColType<TTime, false> } & SchemaOf<R>>>;
+  ): Frame<Simplify<Pick<S, Keys> & { readonly [P in On]: ColType<TTime, false> } & FilledSchema<R, Fill>>>;
 }
 
 /**
@@ -2369,10 +2395,10 @@ export interface Frame<S extends Schema = DynamicSchema> {
   groupBy<K extends ExprRecord>(keys: ((r: RowOf<S>) => K) | K, options?: { readonly dropNull?: boolean }): Grouped<S, SchemaOf<K>>;
   /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
   agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Simplify<SchemaOf<R>>>;
-  resample<On extends TemporalKey<S>, const K extends keyof S & string = never>(
+  resample<On extends TemporalKey<S>, const K extends keyof S & string = never, const Fill extends ResampleFill = "none">(
     every: DurationInput,
-    options: ResampleOptions<S, On, K>,
-  ): Resampled<S, On, K>;
+    options: ResampleOptions<S, On, K, Fill>,
+  ): Resampled<S, On, K, Fill>;
   join<
     S2 extends Schema,
     const On extends JoinOn<S, S2>,

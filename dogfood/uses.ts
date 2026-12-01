@@ -240,9 +240,10 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "TimeAccessors.dt.hour": column((r) => r.ts.dt.hour()),
   "TimeAccessors.dt.minute": column((r) => r.ts.dt.minute()),
   "TimeAccessors.dt.second": column((r) => r.ts.dt.second()),
-  // A Date's own (decisions/0037): no time of day, and no zone. Its `dt.floor` refuses by name for now.
+  // A Date's own (decisions/0037, 0069, 0085): no time of day, and dt.floor over calendar dates from 1970-01-01.
   "DateAccessors.plus": column((r) => r.d.plus("3d")),
   "DateAccessors.minus": column((r) => r.d.minus("1mo")),
+  "DateAccessors.dt.floor": column((r) => r.d.dt.floor("1w")),
   "DateAccessors.dt.year": column((r) => r.d.dt.year()),
   "DateAccessors.dt.month": column((r) => r.d.dt.month()),
   "DateAccessors.dt.day": column((r) => r.d.dt.day()),

@@ -451,6 +451,29 @@ const DAY = 86_400_000_000_000n;
 /** The zone a time type names, or undefined. */
 export const zoneOf = (rt: RType): string | undefined => /'([^']*)'\)$/.exec(rt.text)?.[1];
 
+/** Sub-second decimal digits a duration needs (0 for calendar or whole-second steps). */
+export const stepPrecision = (step: Duration): number =>
+  step.kind === "fixed" ? 9 - /0*$/.exec(step.ns.slice(-9).padStart(9, "0"))![0].length : 0;
+
+/**
+ * Runtime type of a bucket timestamp from `dt.floor` or `resample` (decisions 0057, 0069, 0085):
+ * - On `Date` / `Date32`: `DateTime64(stepPrecision, tz ?? "UTC")` (covers full 1900–2299 range).
+ * - On `DateTime` / `DateTime64`: keeps receiver type for `dt.floor`, and for `resample` keeps it
+ *   non-nullable (promoting to `DateTime64(stepPrecision, colTz)` only when the step is finer).
+ */
+export function bucketRt(inRt: RType, step: Duration, tzOpt?: string, isFloor = false): RType {
+  const digits = stepPrecision(step);
+  if (inRt.kind === "date") {
+    return nullable(t.DateTime64(digits, tzOpt ?? "UTC").rt, isFloor && inRt.nullable);
+  }
+  if (inRt.kind === "time") {
+    if (isFloor) return nullable(inRt, inRt.nullable);
+    if (digits > (inRt.precision ?? 0)) return t.DateTime64(digits, zoneOf(inRt)).rt;
+    return nullable(inRt, false);
+  }
+  return nullable(inRt, isFloor && inRt.nullable);
+}
+
 /** An array of `item`: `Array(T)`, or `Array(Nullable(T))`. Of unknown type when its item is: an element type with no text, such as a relative time's, is an unknown one. */
 export const arrayOf = (item: RType): RType =>
   freeze({ kind: "array", nullable: false, text: item.kind === "any" || !item.text ? "" : `Array(${item.nullable ? `Nullable(${item.text})` : item.text})`, item: item.text ? item : ANY });
@@ -881,13 +904,13 @@ export class Ex {
     });
     return freeze({
       floor: takes("dt.floor", 2, (every: unknown, options?: unknown): Ex => {
-        if (this.rt.kind === "date") notYet("dt.floor() on a Date");
         const step = duration(every);
         const { tz } = given(options, "dt.floor", "tz");
-        if (tz === undefined && this.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && zoneOf(this.rt) === undefined) {
+        const zone = tz === undefined ? undefined : tzName(tz);
+        if (zone === undefined && this.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && zoneOf(this.rt) === undefined) {
           fail("E-TYPE", `A step of a day or more needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
         }
-        return this.#builtin("dt.floor", "time", "a time", nullable(this.rt, this.rt.nullable), [], { every: step, ...(tz === undefined ? {} : { tz: tzName(tz) }) });
+        return this.#builtin("dt.floor", "time", "a date or a time", bucketRt(this.rt, step, zone, true), [], { every: step, ...(zone === undefined ? {} : { tz: zone }) });
       }),
       year: part("dt.year", t.UInt16.rt, true),
       month: part("dt.month", t.UInt8.rt, true),

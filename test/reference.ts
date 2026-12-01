@@ -17,6 +17,7 @@
 // is held to failing in the same way.
 
 import table from "../spec/data/types.json" with { type: "json" };
+import type { Duration } from "../spec/contracts.ts";
 import type { Node } from "../src/expr.ts";
 import type { Plan, PlanNode, SortKey } from "../src/plan.ts";
 
@@ -801,54 +802,17 @@ class Machine {
         };
       }
       case "dt.floor": {
-        if (hay.ty.kind !== "time") return refuse(`dt.floor of ${hay.ty.text}`);
+        if (hay.ty.kind !== "time" && hay.ty.kind !== "date") return refuse(`dt.floor of ${hay.ty.text}`);
         const step = node.options.every!;
-        const colTz = zoneOfTy(hay.ty);
-        const needsZone = step.kind === "calendar" || BigInt(step.ns) >= DAY_NS;
-        const tz = node.options.tz ?? colTz ?? (needsZone ? refuse(`dt.floor(${step.kind}) of ${hay.ty.text} without a zone`) : "UTC");
-        const per = 10n ** BigInt(hay.ty.scale);
-        const tickNs = 10n ** BigInt(9 - hay.ty.scale);
-        if (step.kind === "fixed") {
-          const ns = BigInt(step.ns);
-          if (ns % DAY_NS !== 0n && ns % tickNs !== 0n && tickNs % ns !== 0n) {
-            return refuse(`dt.floor(${step.ns}ns) on ${hay.ty.text}`);
-          }
-        }
-        const originTicks = step.kind === "fixed" && BigInt(step.ns) % DAY_NS !== 0n ? wallToUtc({ y: 1970, m: 1, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * per : 0n;
+        const mapper = bucketMapper(hay.ty, step, node.options.tz, "left", true);
         return {
-          ty: hay.ty,
+          ty: mapper.outTy,
           reduced: hay.reduced === true,
           at: (row, group) => {
             const v = hay.at(row, group);
             if (v === null) return null;
-            const ticks = v as bigint;
-            let out: bigint;
-            if (step.kind === "calendar") {
-              const secs = floorDiv(ticks, per);
-              const w = wallParts(secs, tz);
-              const m = BigInt((w.y - 1970) * 12 + (w.m - 1));
-              const q = Number(m - floorMod(m, BigInt(step.months)));
-              const ny = 1970 + Math.floor(q / 12);
-              const nm = ((q % 12) + 12) % 12 + 1;
-              out = wallToUtc({ y: ny, m: nm, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * per;
-            } else {
-              const ns = BigInt(step.ns);
-              if (ns % DAY_NS === 0n) {
-                const days = ns / DAY_NS;
-                const secs = floorDiv(ticks, per);
-                const w = wallParts(secs, tz);
-                const d = BigInt(daysFromYMD(w.y, w.m, w.d));
-                const fd = d - floorMod(d, days);
-                const { y, m, d: day } = ymdFromDays(Number(fd));
-                out = wallToUtc({ y, m, d: day, h: 0, mi: 0, s: 0 }, tz, "midnight") * per;
-              } else if (tickNs % ns === 0n) {
-                out = ticks;
-              } else {
-                const stepTicks = ns / tickNs;
-                out = ticks - floorMod(ticks - originTicks, stepTicks);
-              }
-            }
-            if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
+            const out = mapper.directFloor(v as bigint);
+            if (!inTimeRange(out, mapper.outTy)) this.indeterminate.add("time-out-of-range");
             return out;
           },
         };
@@ -1641,9 +1605,100 @@ class Machine {
       }
       case "aggregate": {
         const source = this.run(node.source);
-        if (node.bucket !== null) return refuse("the reference interpreter does not know buckets");
         const keys = node.keys.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
         const measures = node.measures.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
+        if (node.bucket !== null) {
+          const b = node.bucket;
+          if (b.on.kind !== "col") return refuse("resample bucket.on is not a column");
+          const onExpr = this.prepare(b.on, source.cols);
+          const mapper = bucketMapper(onExpr.ty, b.every, b.tz, b.label, false);
+          const fill = b.fill;
+          if ((fill.policy === "zero" || fill.policy === "linear") && measures.some((m) => !numeric(m.ty))) {
+            return refuse(`fill: ${fill.policy} on non-numeric measure`);
+          }
+          const series = new Map<string, { byKey: Value[]; buckets: Map<bigint, Row[]> }>();
+          for (const row of source.rows) {
+            const onVal = onExpr.at(row, null);
+            if (onVal === null) continue;
+            const byKey = keys.map((k) => k.at(row, null));
+            if (node.dropNullKeys && byKey.some((v) => v === null)) continue;
+            const byId = byKey.map((v) => this.#identity(v)).join("\u0000");
+            let entry = series.get(byId);
+            if (!entry) {
+              entry = { byKey: byKey.map(canonicalKey), buckets: new Map() };
+              series.set(byId, entry);
+            }
+            const k = mapper.indexOf(onVal as bigint);
+            const list = entry.buckets.get(k) ?? [];
+            list.push(row);
+            entry.buckets.set(k, list);
+          }
+          const cap = fill.stalenessCap ? BigInt(fill.stalenessCap.ns) : undefined;
+          const outMeasureCols = measures.map(({ name, ty, reduced, loose, approx }) => {
+            let outTy = ty;
+            if (fill.policy === "linear") outTy = parseType(ty.nullable || cap !== undefined ? "Nullable(Float64)" : "Float64");
+            else if (cap !== undefined) outTy = orNull(ty, true);
+            return { name, ty: outTy, reduced: reduced === true, loose, approx: approx === true };
+          });
+          const outCols = [
+            { name: b.on.name, ty: mapper.outTy, loose: false, approx: false },
+            ...keys.map(({ name, ty, loose, approx }) => ({ name, ty, loose, approx: approx === true })),
+            ...outMeasureCols,
+          ];
+          const zeroOf = (ty: Ty): Value => (ty.kind === "float" ? 0 : 0n);
+          const rows: Row[] = [];
+          for (const { byKey, buckets } of series.values()) {
+            const ks = [...buckets.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+            const evaluated = new Map<bigint, Value[]>();
+            for (const k of ks) evaluated.set(k, measures.map((m) => m.at(null, buckets.get(k)!)));
+            if (fill.policy === "none") {
+              for (const k of ks) {
+                const label = mapper.labelOf(k);
+                if (!inTimeRange(label, mapper.outTy)) this.indeterminate.add("time-out-of-range");
+                rows.push([label, ...byKey, ...evaluated.get(k)!]);
+              }
+              continue;
+            }
+            if (!ks.length) continue;
+            const [minK, maxK] = [ks[0]!, ks[ks.length - 1]!];
+            let pi = 0;
+            for (let k = minK; k <= maxK; k += 1n) {
+              while (pi + 1 < ks.length && ks[pi + 1]! <= k) pi++;
+              const label = mapper.labelOf(k);
+              if (!inTimeRange(label, mapper.outTy)) this.indeterminate.add("time-out-of-range");
+              const present = evaluated.get(k);
+              if (present !== undefined) {
+                const vals = fill.policy === "linear" ? present.map((v, j) => toFloat(v, measures[j]!.ty)) : present;
+                rows.push([label, ...byKey, ...vals]);
+                continue;
+              }
+              const prevK = ks[pi]!;
+              const prevLabel = mapper.labelOf(prevK);
+              if (cap !== undefined && mapper.instantNs(label) - mapper.instantNs(prevLabel) > cap) {
+                rows.push([label, ...byKey, ...measures.map(() => null)]);
+                continue;
+              }
+              if (fill.policy === "zero") {
+                rows.push([label, ...byKey, ...measures.map((m) => zeroOf(m.ty))]);
+              } else if (fill.policy === "locf") {
+                rows.push([label, ...byKey, ...evaluated.get(prevK)!]);
+              } else {
+                const nextK = ks[pi + 1]!;
+                const prevVals = evaluated.get(prevK)!;
+                const nextVals = evaluated.get(nextK)!;
+                const frac = Number(k - prevK) / Number(nextK - prevK);
+                const interp = measures.map((m, j): Value => {
+                  const pv = toFloat(prevVals[j]!, m.ty);
+                  const nv = toFloat(nextVals[j]!, m.ty);
+                  if (pv === null || nv === null) return null;
+                  return pv + (nv - pv) * frac;
+                });
+                rows.push([label, ...byKey, ...interp]);
+              }
+            }
+          }
+          return { cols: outCols, rows, ranks: null };
+        }
         // NULL is a key value and forms a group (S5). With no keys the whole frame is one group, rows or no rows (S4).
         const groups = new Map<string, { key: Value[]; rows: Row[] }>();
         if (keys.length === 0) groups.set("", { key: [], rows: [] });
@@ -2178,4 +2233,98 @@ function inTimeRange(val: bigint, ty: Ty): boolean {
   const hi = ty.scale === 9 ? DT64_9_MAX : (DATE32_MAX + 1n) * 86400n * per - 1n;
   return val >= lo && val <= hi;
 }
+
+function bucketMapper(
+  inTy: Ty,
+  step: Duration,
+  tzOpt: string | undefined,
+  label: "left" | "right",
+  isFloor: boolean,
+): {
+  readonly outTy: Ty;
+  directFloor(v: bigint): bigint;
+  indexOf(v: bigint): bigint;
+  labelOf(k: bigint): bigint;
+  instantNs(ticks: bigint): bigint;
+} {
+  const stepDigits = step.kind === "fixed" ? 9 - /0*$/.exec(step.ns.slice(-9).padStart(9, "0"))![0].length : 0;
+  let tz: string;
+  let outTy: Ty;
+  if (inTy.kind === "date") {
+    tz = tzOpt ?? "UTC";
+    outTy = orNull(parseType(`DateTime64(${stepDigits}, '${tz}')`), isFloor && inTy.nullable);
+  } else if (inTy.kind === "time") {
+    const colTz = zoneOfTy(inTy);
+    const needsZone = step.kind === "calendar" || BigInt(step.ns) >= DAY_NS;
+    tz = tzOpt ?? colTz ?? (needsZone ? refuse(`bucket(${step.kind}) of ${inTy.text} without a zone`) : "UTC");
+    if (isFloor) {
+      outTy = inTy;
+    } else if (stepDigits > inTy.scale) {
+      outTy = parseType(colTz ? `DateTime64(${stepDigits}, '${colTz}')` : `DateTime64(${stepDigits})`);
+    } else {
+      outTy = orNull(inTy, false);
+    }
+  } else {
+    return refuse(`bucket of ${inTy.text}`);
+  }
+  const inPer = inTy.kind === "time" ? 10n ** BigInt(inTy.scale) : 1n;
+  const outPer = 10n ** BigInt(outTy.scale);
+  const outTickNs = 10n ** BigInt(9 - outTy.scale);
+  const instantNs = (ticks: bigint): bigint => ticks * outTickNs;
+
+  if (step.kind === "calendar") {
+    const M = BigInt(step.months);
+    const indexOf = (v: bigint): bigint => {
+      const { y, m } = inTy.kind === "date" ? ymdFromDays(Number(v)) : wallParts(floorDiv(v, inPer), tz);
+      return floorDiv(BigInt((y - 1970) * 12 + (m - 1)), M);
+    };
+    const labelOf = (k: bigint): bigint => {
+      const q = Number((label === "left" ? k : k + 1n) * M);
+      const ny = 1970 + Math.floor(q / 12);
+      const nm = ((q % 12) + 12) % 12 + 1;
+      return wallToUtc({ y: ny, m: nm, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer;
+    };
+    return { outTy, directFloor: (v) => labelOf(indexOf(v)), indexOf, labelOf, instantNs };
+  }
+
+  const ns = BigInt(step.ns);
+  if (ns % DAY_NS === 0n) {
+    const D = ns / DAY_NS;
+    const indexOf = (v: bigint): bigint => {
+      const dayIdx = inTy.kind === "date" ? v : (() => { const w = wallParts(floorDiv(v, inPer), tz); return BigInt(daysFromYMD(w.y, w.m, w.d)); })();
+      return floorDiv(dayIdx, D);
+    };
+    const labelOf = (k: bigint): bigint => {
+      const { y, m, d } = ymdFromDays(Number((label === "left" ? k : k + 1n) * D));
+      return wallToUtc({ y, m, d, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer;
+    };
+    return { outTy, directFloor: (v) => labelOf(indexOf(v)), indexOf, labelOf, instantNs };
+  }
+
+  if (isFloor && inTy.kind === "time" && ns % outTickNs !== 0n && outTickNs % ns !== 0n) {
+    return refuse(`dt.floor(${step.ns}ns) on ${inTy.text}`);
+  }
+  const toOutTicks = (v: bigint): bigint => {
+    if (inTy.kind === "date") {
+      const { y, m, d } = ymdFromDays(Number(v));
+      return wallToUtc({ y, m, d, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer;
+    }
+    return v * 10n ** BigInt(outTy.scale - inTy.scale);
+  };
+  if (isFloor && outTickNs % ns === 0n) {
+    return {
+      outTy,
+      directFloor: toOutTicks,
+      indexOf: () => refuse("sub-tick floor index"),
+      labelOf: () => refuse("sub-tick floor label"),
+      instantNs,
+    };
+  }
+  const stepTicks = ns / outTickNs;
+  const originTicks = wallToUtc({ y: 1970, m: 1, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer;
+  const indexOf = (v: bigint): bigint => floorDiv(toOutTicks(v) - originTicks, stepTicks);
+  const labelOf = (k: bigint): bigint => originTicks + (label === "left" ? k : k + 1n) * stepTicks;
+  return { outTy, directFloor: (v) => labelOf(indexOf(v)), indexOf, labelOf, instantNs };
+}
+
 

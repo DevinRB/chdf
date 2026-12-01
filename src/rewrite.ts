@@ -250,7 +250,10 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         const isAgg = node.kind === "aggregate";
         let hasAgg = false;
         if (isAgg) {
-          if (node.bucket) addCols(node.bucket.on, [nextN, nextM]);
+          if (node.bucket) {
+            if (node.bucket.on.kind === "col") kept.add(node.bucket.on.name);
+            addCols(node.bucket.on, [nextN, nextM]);
+          }
           for (const [name, expr] of node.keys) { kept.add(name); addCols(expr, [nextN, nextM]); }
         } else if (node.mode === "assign") {
           const assigned = new Set(node.exprs.map(([n]) => n));
@@ -268,7 +271,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
           addCols(expr, keep ? [nextN, nextM] : [nextM]);
         }
         if (isAgg) {
-          if (!node.keys.length && !hasAgg && node.measures.length) {
+          if (!node.keys.length && !node.bucket && !hasAgg && node.measures.length) {
             const first = node.measures.find(([, e]) => e.kind === "agg" || e.kind === "aggCall") ?? node.measures[0]!;
             kept.add(first[0]);
             forcedHere.push(first[0]);

@@ -566,7 +566,7 @@ export const market: DatabaseFixture = {
             .resample("1s", { on: "ts", by: ["symbol"] })
             .agg((r) => ({ n: count(), qty: r.qty.sum() }))
             .sortBy("symbol", "ts"),
-        waits: { lowering: "resample()" },
+        waits: null,
         why: "A bucket is left-closed, right-open and labelled by its start (S16). `exact`, `peer` and `other_symbol` are on an edge, at +1.0 s, and belong to the bucket that starts there. `near_tolerance`, at +5.999999999 s, is in the bucket of +5 s and `stale`, two nanoseconds later, in that of +6 s. The SPY bucket of +2 s holds 0 and -8.",
         chose: [
           "With no `fill`, a bucket with no rows is absent: QQQ has no rows for +3 s to +9 s. The spec does not say so in as many words.",

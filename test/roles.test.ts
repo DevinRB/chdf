@@ -46,15 +46,15 @@ const dropped = (roles: FrameRoles): string[] => roles.dropped.map((drop) => `${
 
 // ---- L12 -------------------------------------------------------------------------------------------
 
-/** The rows whose check is the second row of the law, `L12/time`, due with the lowering that gives a bucket an end (M2). */
-const TIME = ["resample().agg()"];
+/** Every time verb row of verbs.json is now exercised by the L12/time property (decision 0085). */
+const TIME: readonly string[] = [];
 /** The rows nothing builds yet. Each is held to that below: the day one is built, this test fails until its row is exercised. */
 const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
   // A scan with FINAL is not a plan this version loads.
   FINAL: () => read(bytes(tableRef("m", "t", { x: t.UInt8 })).replace('"final":false', '"final":true')),
 };
 
-test("L12 [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
+test("L12, L12/time [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, read the oracle against it, and then pin the new hash.
   assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "add653b0d887f80c9065d101a66a05f5", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
@@ -427,15 +427,49 @@ test("§8.1, §8.5: last() without on takes the event-time role and writes the c
   }
 });
 
-test("§8.1, until M2: a resample makes its bucket the event time of the result; the interval of a bucket and its end have no column until the lowering writes one (L12/time)", () => {
+test("§8.1, L12/time: a resample sets eventTime, validInterval, and bucket-end knownAt when the input has none (decision 0085)", () => {
+  const step5m = { kind: "fixed", ns: "300000000000" } as const;
+  const step1h = { kind: "fixed", ns: "3600000000000" } as const;
   const frame = trades(DECLARED);
   const made = frame.resample("5m", { on: "ts", by: ["sym"] }).agg((r: any) => ({ shares: r.qty.sum(), known: r.t2.max() })).roles();
-  assert.deepEqual(made.roles, { entityKeys: ["sym"], eventTime: "ts", knownAt: { column: "known" }, measures: [["shares", { kind: "additive", unit: "shares" }]], dimensions: [["sym", {}]] });
+  assert.deepEqual(made.roles, {
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    validInterval: { column: "ts", step: step5m, label: "left" },
+    knownAt: { column: "known" },
+    measures: [["shares", { kind: "additive", unit: "shares" }]],
+    dimensions: [["sym", {}]],
+  });
   // What was about the time of a row is not about the label of its bucket.
   assert.deepEqual(dropped(made).filter((line) => /lateness|uniqueOrder|tieBreakSeq/.test(line)), ["tieBreakSeq seq @1", "lateness @1", "uniqueOrder @1"]);
-  // A bucket on a column that was not the event time is the event time all the same, and of a frame with no roles too.
-  assert.equal(frame.resample("5m", { on: "t3" }).agg(() => ({ n: count() })).roles().roles.eventTime, "t3");
-  assert.deepEqual(tableRef("m", "t", { ts: t.DateTime64(3, "UTC") }).resample("1h", { on: "ts" }).agg(() => ({ n: count() })).roles().roles, { eventTime: "ts" });
+  // When input had a knownAt that was not aggregated with max(), knownAt is dropped rather than faked as bucket end.
+  const noMax = frame.resample("5m", { on: "ts", by: ["sym"] }).agg((r: any) => ({ shares: r.qty.sum() })).roles();
+  assert.equal(noMax.roles.knownAt, undefined);
+  assert.ok(dropped(noMax).includes("knownAt t2 @1"));
+  // A frame with no knownAt or assumedLag gets bucket end as knownAt: { column, offset } for left, { column } for right.
+  const plainLeft = tableRef("m", "t", { ts: t.DateTime64(3, "UTC") }).resample("1h", { on: "ts" }).agg(() => ({ n: count() })).roles();
+  assert.deepEqual(plainLeft.roles, {
+    eventTime: "ts",
+    validInterval: { column: "ts", step: step1h, label: "left" },
+    knownAt: { column: "ts", offset: step1h },
+  });
+  const plainRight = tableRef("m", "t", { ts: t.DateTime64(3, "UTC") }).resample("1h", { on: "ts", label: "right" }).agg(() => ({ n: count() })).roles();
+  assert.deepEqual(plainRight.roles, {
+    eventTime: "ts",
+    validInterval: { column: "ts", step: step1h, label: "right" },
+    knownAt: { column: "ts" },
+  });
+  // Downstream rename/drop follow validInterval and knownAt.offset; join({ knownAt: "later" }) refuses offset knownAt.
+  const renamed = tableRef("m", "t", { ts: t.DateTime64(3, "UTC"), sym: t.String }).resample("1h", { on: "ts", by: ["sym"] }).agg(() => ({ n: count() })).rename({ ts: "bar" });
+  assert.deepEqual(renamed.roles().roles, {
+    eventTime: "bar",
+    validInterval: { column: "bar", step: step1h, label: "left" },
+    knownAt: { column: "bar", offset: step1h },
+  });
+  const rightSide = trades({ knownAt: { column: "t2" } });
+  assert.equal(refusal(() => trades({}).resample("1h", { on: "ts", by: ["sym"] }).agg(() => ({ n: count() })).join(rightSide, { on: "sym", knownAt: "later" }))?.code, "E-ROLE");
+  // Right-labelled resample has a plain instant column as knownAt, so join({ knownAt: "later" }) accepts it.
+  assert.equal(refusal(() => trades({}).resample("1h", { on: "ts", by: ["sym"], label: "right" }).agg(() => ({ n: count() })).join(rightSide, { on: "sym", knownAt: "later" })), undefined);
 });
 
 // ---- a plan as data, and a catalog with roles declared -------------------------------------------------

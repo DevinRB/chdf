@@ -8,7 +8,7 @@
 // A case is data: the roles of two tables, and a chain of steps over the first. So a case that fails can be shrunk and
 // printed, and the same case always builds the same frame.
 
-import type { CatalogSnapshot, Dimension, FixedDuration, FrameRoles, Measure, RoleDrop, Roles, TableRoles } from "../spec/contracts.ts";
+import type { CatalogSnapshot, Dimension, Duration, FixedDuration, FrameRoles, Measure, RoleDrop, Roles, TableRoles } from "../spec/contracts.ts";
 import { ChdfError } from "../src/errors.ts";
 import { count, fn, lit, param, sql, t } from "../src/index.ts";
 import { catalog } from "../src/catalog.ts";
@@ -59,6 +59,14 @@ export interface Reduction {
 export type Hold = "le" | "lt" | "eq" | "turned" | "same" | "and" | "param" | "ge" | "optional" | "or" | "column" | "not";
 export const BOUNDING: readonly Hold[] = ["le", "lt", "eq", "turned", "same", "and", "param"];
 
+export type BucketStep = "5m" | "1h" | "1d" | "1mo";
+const STEP_DURATION: Readonly<Record<BucketStep, Duration>> = {
+  "5m": { kind: "fixed", ns: "300000000000" },
+  "1h": { kind: "fixed", ns: "3600000000000" },
+  "1d": { kind: "fixed", ns: "86400000000000" },
+  "1mo": { kind: "calendar", months: 1 },
+};
+
 export type Step =
   | { readonly verb: "filter"; readonly on: string; readonly hold: Hold }
   | { readonly verb: "select"; readonly names: readonly string[] }
@@ -72,6 +80,7 @@ export type Step =
   | { readonly verb: "valueCounts"; readonly column: string }
   | { readonly verb: "groupBy"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "agg"; readonly measures: readonly Reduction[] }
+  | { readonly verb: "resample"; readonly on: string; readonly every: BucketStep; readonly label: "left" | "right"; readonly by: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "join"; readonly how: "inner" | "left" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true }
   | { readonly verb: "asofJoin"; readonly how: "left" | "inner"; readonly on: readonly string[]; readonly suffix: string }
   | { readonly verb: "union"; readonly others: readonly Roles[] }
@@ -153,6 +162,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "valueCounts": return f.valueCounts(step.column);
     case "groupBy": return f.groupBy(step.keys).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "agg": return f.agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
+    case "resample": return f.resample(step.every, { on: step.on, ...(step.by.length ? { by: step.by } : {}), tz: "UTC", label: step.label }).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "join": return f.join(quotes, { on: step.on, how: step.how, expect: step.expect, suffix: step.suffix, ...(step.knownAt ? { knownAt: "later" as const } : {}) });
     case "asofJoin": return f.asofJoin(quotes, { on: step.on, time: ["ts", "ts"], how: step.how, tieBreak: "unique", suffix: step.suffix });
     // The other inputs are the first table again, with the columns this frame has, and roles of their own.
@@ -207,14 +217,27 @@ function measureClaim(column: string, m: Measure, inferred: boolean): Claim {
 const dimensionClaim = (column: string, d: Dimension, inferred: boolean): Claim => ({ role: "dimensions", column, names: [column], say: ([own]) => [own, d], inferred });
 const measureIn = (claim: Claim): Measure | undefined => (claim.role === "measures" ? (claim.say(claim.names) as [string, Measure])[1] : undefined);
 
+/** Whether a `knownAt` claim carries a bucket offset (`column + offset`, decision 0085). */
+const hasOffset = (claim: Claim | undefined): boolean => claim !== undefined && "offset" in (claim.say(claim.names) as Record<string, unknown>);
+
 /** The claims roles make, all resting on inference or none. Whether `knownAt` is folded is the frame's to say, not the claim's. */
 function claimsOf(roles: Roles, inferred: boolean): Claim[] {
   const out: Claim[] = [];
   if (roles.entityKeys) out.push({ role: "entityKeys", names: roles.entityKeys, say: (n) => n, inferred });
   if (roles.eventTime !== undefined) out.push({ role: "eventTime", names: [roles.eventTime], say: ([n]) => n, inferred });
   if (roles.tieBreakSeq !== undefined) out.push({ role: "tieBreakSeq", names: [roles.tieBreakSeq], say: ([n]) => n, inferred });
-  if (roles.validInterval) out.push({ role: "validInterval", names: roles.validInterval, say: (n) => n, inferred });
-  if (roles.knownAt) out.push({ role: "knownAt", names: [roles.knownAt.column], say: ([n]) => ({ column: n }), inferred });
+  if (roles.validInterval) {
+    if ("column" in roles.validInterval) {
+      const { step, label } = roles.validInterval;
+      out.push({ role: "validInterval", names: [roles.validInterval.column], say: ([n]) => ({ column: n, step, label }), inferred });
+    } else {
+      out.push({ role: "validInterval", names: roles.validInterval, say: (n) => n, inferred });
+    }
+  }
+  if (roles.knownAt) {
+    const offset = roles.knownAt.offset;
+    out.push({ role: "knownAt", names: [roles.knownAt.column], say: ([n]) => (offset ? { column: n, offset } : { column: n }), inferred });
+  }
   for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder"] as const) if (roles[key] !== undefined) out.push({ role: key, names: [], say: () => roles[key], inferred });
   for (const [column, m] of roles.measures ?? []) out.push(measureClaim(column, m, inferred));
   for (const [column, d] of roles.dimensions ?? []) out.push(dimensionClaim(column, d, inferred));
@@ -279,7 +302,8 @@ function next(m: Model, kept: readonly Claim[], lost: readonly Claim[], bounded 
   const verb = m.verb + 1;
   // The column of a claim that names one alone, or of a measure or a dimension, is reported. Which column of several went is the implementation's to say.
   const dropped = lost.map((claim) => [claim.role, claim.column ?? (claim.names.length === 1 ? claim.names[0] : undefined), verb] as const);
-  return { model: { claims: kept, bounded: bounded && kept.some((claim) => claim.role === "knownAt"), folded, verb, dropped: [...m.dropped, ...dropped] } };
+  const knownClaim = kept.find((claim) => claim.role === "knownAt");
+  return { model: { claims: kept, bounded: bounded && knownClaim !== undefined && !hasOffset(knownClaim), folded, verb, dropped: [...m.dropped, ...dropped] } };
 }
 const same = (m: Model): Outcome => next(m, m.claims, []);
 const losing = (m: Model, goes: (claim: Claim) => boolean, bounded = m.bounded, folded = m.folded): Outcome => next(m, m.claims.filter((claim) => !goes(claim)), m.claims.filter(goes), bounded, folded);
@@ -311,21 +335,20 @@ function projected(m: Model, exprs: readonly (readonly [string, Value])[], selec
   return next(m, over(kept, sums), lost.filter((claim) => !again(claim)));
 }
 
-/** An aggregation by `keys`, each a column of the frame: `groupBy().agg()`, and `agg` with none (spec §8.1). */
-function aggregated(m: Model, keys: readonly string[], measures: readonly Reduction[]): Outcome {
+/** An aggregation by `keys`, each a column of the frame: `groupBy().agg()`, `agg`, and `resample().agg()` (spec §8.1, decision 0085). */
+function aggregated(m: Model, keys: readonly string[], measures: readonly Reduction[], bucket?: { readonly on: string; readonly step: Duration; readonly label: "left" | "right" }): Outcome {
   const key = (column: string): boolean => keys.includes(column);
   const maxOf = (column: string): string | undefined => measures.find((r) => r.kernel === "max" && plain(r.of) === column && !r.where)?.name;
   // A measure rolled up against its kind: the sum of a level, and the sum, mean or ewm of a ratio, or its wavg by anything but its denominator.
   const clock = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
+  const timeIsKey = bucket === undefined && clock !== undefined && key(clock);
   for (const r of measures) {
     const column = plain(r.of);
     const of = column === undefined ? undefined : measureOf(m, column)?.m;
-    // A level is summed only at one instant: with the event time a group key (decision 0057).
-    if (of?.kind === "snapshot" && r.kernel === "sum" && !(clock !== undefined && key(clock))) return { error: "E-ROLE" };
+    // A level is summed only at one instant: with the event time a group key (decision 0057). Never under resample, which spans instants.
+    if (of?.kind === "snapshot" && r.kernel === "sum" && !timeIsKey) return { error: "E-ROLE" };
     if (of?.kind === "ratio" && (/^(sum|mean|ewm)$/.test(r.kernel) || (r.kernel === "wavg" && r.weight !== of.denominator))) return { error: "E-ROLE" };
   }
-  const eventTime = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
-  const timeIsKey = eventTime !== undefined && key(eventTime);
   // What the outputs carry: the sum of an additive measure, and the mean, first or last of a snapshot whose entity key is among the keys.
   const carried: Claim[] = [];
   const carriers = new Set<string>();
@@ -340,12 +363,32 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
     carried.push(made);
     for (const column of columns) carriers.add(column);
   }
-  // A measure follows no key: it is carried by an output, or it is lost.
-  const { kept, lost } = through({ claims: m.claims.filter((claim) => claim.role !== "measures") }, (column, claim) => (key(column) ? column : claim.role === "eventTime" || claim.role === "knownAt" ? maxOf(column) : undefined));
+  // A measure follows no key: it is carried by an output, or it is lost. Under resample, eventTime and validInterval are set by the bucket.
+  const { kept, lost } = through(
+    { claims: m.claims.filter((claim) => claim.role !== "measures" && !(bucket && claim.role === "validInterval")) },
+    (column, claim) => (bucket && claim.role === "eventTime" ? bucket.on : key(column) ? column : claim.role === "eventTime" || claim.role === "knownAt" ? maxOf(column) : undefined),
+  );
   // What is about the event time holds of a group only where the event time is a key, and a group changes as rows arrive.
   const gone = (claim: Claim): boolean => claim.role === "appendOnly" || (ABOUT_TIME.includes(claim.role) && !timeIsKey);
   const measuresLost = m.claims.filter((claim) => claim.role === "measures" && !carriers.has(claim.column!));
-  return next(m, [...kept.filter((claim) => !gone(claim)), ...carried], [...lost, ...kept.filter(gone), ...measuresLost]);
+  let finalKept = [...kept.filter((claim) => !gone(claim)), ...carried];
+  if (bucket) {
+    const hadKnownOrLag = m.claims.some((claim) => claim.role === "knownAt" || claim.role === "assumedLag");
+    const bucketClaims: Claim[] = [
+      { role: "eventTime", names: [bucket.on], say: ([n]) => n, inferred: false },
+      { role: "validInterval", names: [bucket.on], say: ([n]) => ({ column: n, step: bucket.step, label: bucket.label }), inferred: false },
+    ];
+    if (!hadKnownOrLag) {
+      bucketClaims.push({
+        role: "knownAt",
+        names: [bucket.on],
+        say: ([n]) => (bucket.label === "left" ? { column: n, offset: bucket.step } : { column: n }),
+        inferred: false,
+      });
+    }
+    finalKept = over(finalKept, bucketClaims);
+  }
+  return next(m, finalKept, [...lost, ...kept.filter(gone), ...measuresLost]);
 }
 
 /**
@@ -366,10 +409,12 @@ function tellsApart(right: Model, on: readonly string[]): boolean {
 function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "asofJoin" }>, leftColumns: readonly string[]): Outcome {
   const asof = step.verb === "asofJoin";
   const none = step.how === "semi" || step.how === "anti";
-  // `knownAt: "later"`: an inner or a left join of two sides that each say when a row is known keeps the role on the left side's
-  // column, which holds the later of the two (decision 0062). Anything else that asks for it is refused.
+  // `knownAt: "later"`: an inner or a left join of two sides that each have a plain knownAt column (no bucket offset) keeps the role
+  // on the left side's column, which holds the later of the two (decisions 0062 and 0085). Anything else that asks for it is refused.
   const later = step.verb === "join" && step.knownAt === true;
-  if (later && (none || !m.claims.some((claim) => claim.role === "knownAt") || !right.claims.some((claim) => claim.role === "knownAt"))) return { error: "E-ROLE" };
+  const leftKnown = m.claims.find((claim) => claim.role === "knownAt");
+  const rightKnown = right.claims.find((claim) => claim.role === "knownAt");
+  if (later && (none || !leftKnown || !rightKnown || hasOffset(leftKnown) || hasOffset(rightKnown))) return { error: "E-ROLE" };
   const has = (model: Model, role: Key): boolean => model.claims.some((claim) => claim.role === role);
   const expect = step.verb === "join" ? step.expect : undefined;
   // A join can repeat a left row unless it gives it one match at most, and a right row unless one left row at most meets it.
@@ -433,7 +478,7 @@ function declared(m: Model, roles: Roles): Outcome {
   const kept = over(m.claims.filter((claim) => !stale(claim)), more);
   if (!kept.some((claim) => claim.role === "eventTime") && kept.some((claim) => ABOUT_TIME.includes(claim.role))) return { error: "E-TYPE" };
   // A declaration can say that a frame is folded, and cannot say that a folded one is not.
-  return next(m, kept, m.claims.filter(stale), m.bounded && names(kept, "knownAt") === names(m.claims, "knownAt"), m.folded || roles.knownAt?.collapsed === true);
+  return next(m, kept, m.claims.filter(stale), m.bounded && names(kept, "knownAt") === names(m.claims, "knownAt") && !hasOffset(kept.find((c) => c.role === "knownAt")), m.folded || roles.knownAt?.collapsed === true);
 }
 
 /**
@@ -450,13 +495,14 @@ export function expected(m: Model, step: Step, kinds: ReadonlyMap<string, string
 }
 function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds: ReadonlyMap<string, string>, right: Model, base: Model): Outcome {
   const columns = [...kinds.keys()];
-  const known = m.claims.find((claim) => claim.role === "knownAt")?.names[0];
+  const knownClaim = m.claims.find((claim) => claim.role === "knownAt");
+  const known = knownClaim && !hasOffset(knownClaim) ? knownClaim.names[0] : undefined;
   const eventTime = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
   switch (step.verb) {
-    // Kept for columns that remain. A filter that holds the `knownAt` column to an instant is remembered for `latestBy`.
+    // Kept for columns that remain. A filter that holds the `knownAt` column (without bucket offset) to an instant is remembered for `latestBy`.
     case "filter":
       return next(m, m.claims, [], m.bounded || (known === step.on && BOUNDING.includes(step.hold)));
-    // The filter `now − back ≤ t < now`, on the column given or else on the event time, which it needs. On the `knownAt` column it holds it to now.
+    // The filter `now − back ≤ t < now`, on the column given or else on the event time, which it needs. On the `knownAt` column (without bucket offset) it holds it to now.
     case "last": {
       const on = step.on ?? eventTime;
       return on === undefined ? { error: "E-TYPE" } : next(m, m.claims, [], m.bounded || (known !== undefined && known === on));
@@ -493,6 +539,7 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     case "groupBy": return aggregated(m, step.keys, step.measures);
     case "agg": return aggregated(m, [], step.measures);
+    case "resample": return aggregated(m, step.by, step.measures, { on: step.on, step: STEP_DURATION[step.every], label: step.label });
     // What they expand to (spec §3.1 rule 7): a filter where NULLs are dropped, the column selected as `value`, then `distinct` and a sort,
     // or an aggregation by it with a count, and a sort.
     case "distinctValues": {
@@ -532,7 +579,7 @@ function rolesOf(model: Model): { roles: Record<string, unknown>; inferred: stri
   const roles: Record<string, unknown> = {};
   for (const claim of claims) {
     if (claim.role === "measures" || claim.role === "dimensions") ((roles[claim.role] ??= []) as unknown[]).push(claim.say(claim.names));
-    else roles[claim.role] = claim.role === "knownAt" && model.folded ? { column: claim.names[0], collapsed: true } : claim.say(claim.names);
+    else roles[claim.role] = claim.role === "knownAt" && model.folded ? { ...(claim.say(claim.names) as Record<string, unknown>), collapsed: true } : claim.say(claim.names);
   }
   for (const key of ["measures", "dimensions"]) if (roles[key]) (roles[key] as [string, unknown][]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const keys = [...new Set(claims.map((claim) => claim.role))];
@@ -618,7 +665,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
   filter: "filter", select: "select", selectAs: "select", assign: "assign", drop: "drop", rename: "rename", sortBy: "sortBy", limit: "limit", distinct: "distinct",
   nanToNull: "nanToNull", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
-  groupBy: "groupBy().agg()", agg: "agg", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
+  groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
 
 /**
@@ -702,7 +749,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of, ...extra };
     });
   const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union"];
-  if (times.length) verbs.push("last");
+  if (times.length) verbs.push("last", "resample", "resample");
   // Where there is a `knownAt`, more filters: one may hold it.
   if (!plain && model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
   if (!inner) verbs.push("pipe");
@@ -756,6 +803,20 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, keys: keys.filter((name, i, all) => all.indexOf(name) === i), measures: reductions() };
     }
     case "agg": return { verb, measures: reductions() };
+    case "resample": {
+      const on = column(times);
+      const other = names.filter((name) => name !== on);
+      const by: string[] = other.length && next() < 0.65 ? some(other, Math.min(2, other.length)) : [];
+      if (levels.length && next() < 0.4) for (const k of (measureIn(pick(levels)) as Extract<Measure, { kind: "snapshot" }>).entityKey) if (k !== on) by.push(k);
+      return {
+        verb,
+        on,
+        every: pick(["5m", "1h", "1d", "1mo"] as const),
+        label: pick(["left", "right"] as const),
+        by: by.filter((name, i, all) => all.indexOf(name) === i),
+        measures: reductions(),
+      };
+    }
     case "join": return { verb, how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.3 ? { knownAt: true as const } : {}) };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.

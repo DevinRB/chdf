@@ -182,9 +182,7 @@ function status(receiver: unknown, path: string): Status {
  */
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
 const WAITS: Waits = [
-  // A date's `dt.floor` waits for the rule that says at which instant a date begins, as `resample` and `last` on a date do
-  // (spec §5.2). The constructors packs build on arrive with the first pack that needs them, the ts pack.
-  [230, "T2", ["DateAccessors.dt.floor"]],
+  // The constructors packs build on arrive with the first pack that needs them, the ts pack.
   [236, "R2", ["Frame.checkCausal"]],
   [237, "P2", ["Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
   [47, "M3", ["Connection.observe"]],

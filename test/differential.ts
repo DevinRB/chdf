@@ -11,7 +11,7 @@ import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import type { RType } from "../src/types.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, temporalCase, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, resampleCase, sentOf, show, spec, tableOf, temporalCase, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, wallParts, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -556,7 +556,7 @@ function expressions(c: Case): X[] {
     for (const step of list) {
       if (step.verb === "filter") step.predicates.forEach(walk);
       if (step.verb === "selectAs" || step.verb === "assign") step.exprs.forEach(([, x]) => walk(x));
-      if (step.verb === "agg") step.measures.forEach(([, x]) => walk(x));
+      if (step.verb === "agg" || step.verb === "resample") step.measures.forEach(([, x]) => walk(x));
       if (step.verb === "sortBy") step.keys.forEach((key) => typeof key.by !== "string" && walk(key.by));
       if (step.verb === "join") {
         step.where.forEach(walk);
@@ -576,7 +576,7 @@ function quantileOfWide(c: Case): boolean {
   let frame = tableOf(c);
   for (const step of c.steps) {
     // In an aggregation, and in an assignment, where a window holds it (#253).
-    if (step.verb === "agg" || step.verb === "assign") {
+    if (step.verb === "agg" || step.verb === "assign" || step.verb === "resample") {
       const found: X[] = [];
       const walk = (x: X): void => {
         if (x.x === "is") walk(x.on);
@@ -585,7 +585,7 @@ function quantileOfWide(c: Case): boolean {
         walk(x.on);
         for (const arg of x.args) if ("x" in arg) walk(arg);
       };
-      (step.verb === "agg" ? step.measures : step.exprs).forEach(([, x]) => walk(x));
+      (step.verb === "assign" ? step.exprs : step.measures).forEach(([, x]) => walk(x));
       if (found.some((on) => {
         const rt = typeOf(on, frame);
         return rt.kind === "int" && (rt.bits ?? 0) >= 128;
@@ -681,6 +681,14 @@ export function temporalSample(seed: number): Case | undefined {
   const id = `temporals:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = temporalCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The T2 resample case of a seed (`resampleCase`), as the comparison accepts it, or none. */
+export function resampleSample(seed: number): Case | undefined {
+  const id = `resamples:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = resampleCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 

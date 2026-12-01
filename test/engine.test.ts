@@ -3005,4 +3005,402 @@ test("S15 [fixture]: plus and minus shift dates and times with precision promoti
   }
 });
 
+test("S15/buckets, S16 [fixture]: dt.floor on Date, Date32, and Nullable(Date) lifts to 00:00 in tz (UTC default), handles Thursday 1w, missing midnight, and pre-1970..2299 under every session_timezone (#230)", () => {
+  db.exec("CREATE TABLE market.t2_date_floor (k UInt8, d Date, d32 Date32, nd Nullable(Date)) ENGINE = Memory");
+  db.exec(`INSERT INTO market.t2_date_floor VALUES
+    (1, '1970-01-01', '1969-12-31', NULL),
+    (2, '2018-11-04', '2026-03-08', '2024-02-29'),
+    (3, '2149-06-06', '2299-12-31', '2026-11-01')`);
+  const tbl = tableRef("market", "t2_date_floor", {
+    k: t.UInt8,
+    d: t.Date,
+    d32: t.Date32,
+    nd: t.Nullable(t.Date),
+  });
+  const q = tbl
+    .select((r) => ({
+      k: r.k,
+      d_1d: r.d.dt.floor("1d"),
+      d_1w: r.d.dt.floor("1w"),
+      d_sp_1d: r.d.dt.floor("1d", { tz: "America/Sao_Paulo" }),
+      d_sp_1h_utc: r.d.dt.floor("1h", { tz: "America/Sao_Paulo" }).dt.hour({ tz: "UTC" }),
+      d32_1w: r.d32.dt.floor("1w"),
+      d32_1q: r.d32.dt.floor("1q"),
+      d32_ny_1mo: r.d32.dt.floor("1mo", { tz: "America/New_York" }),
+      nd_1y: r.nd.dt.floor("1y"),
+      nd_500ms: r.nd.dt.floor("500ms", { tz: "America/New_York" }),
+    }))
+    .sortBy("k");
+  const compiled = q.sql();
+  const described = db.typed(compiled.sql, wireParams(compiled));
+  assert.equal(described.types["d_1d"], "DateTime64(0, 'UTC')");
+  assert.equal(described.types["d_1w"], "DateTime64(0, 'UTC')");
+  assert.equal(described.types["d_sp_1d"], "DateTime64(0, 'America/Sao_Paulo')");
+  assert.equal(described.types["d32_1w"], "DateTime64(0, 'UTC')");
+  assert.equal(described.types["d32_ny_1mo"], "DateTime64(0, 'America/New_York')");
+  assert.equal(described.types["nd_1y"], "Nullable(DateTime64(0, 'UTC'))");
+  assert.equal(described.types["nd_500ms"], "Nullable(DateTime64(1, 'America/New_York'))");
+  const expected = [
+    {
+      k: "1",
+      d_1d: "1970-01-01 00:00:00",
+      d_1w: "1970-01-01 00:00:00",
+      d_sp_1d: "1970-01-01 00:00:00",
+      d_sp_1h_utc: "3",
+      d32_1w: "1969-12-25 00:00:00",
+      d32_1q: "1969-10-01 00:00:00",
+      d32_ny_1mo: "1969-12-01 00:00:00",
+      nd_1y: null,
+      nd_500ms: null,
+    },
+    {
+      k: "2",
+      d_1d: "2018-11-04 00:00:00",
+      d_1w: "2018-11-01 00:00:00",
+      // 2018-11-04 in America/Sao_Paulo springs 00:00 -> 01:00 (-02:00 = 03:00 UTC).
+      d_sp_1d: "2018-11-04 01:00:00",
+      d_sp_1h_utc: "3",
+      d32_1w: "2026-03-05 00:00:00",
+      d32_1q: "2026-01-01 00:00:00",
+      d32_ny_1mo: "2026-03-01 00:00:00",
+      nd_1y: "2024-01-01 00:00:00",
+      nd_500ms: "2024-02-29 00:00:00.0",
+    },
+    {
+      k: "3",
+      d_1d: "2149-06-06 00:00:00",
+      d_1w: "2149-06-05 00:00:00",
+      d_sp_1d: "2149-06-06 00:00:00",
+      d_sp_1h_utc: "3",
+      d32_1w: "2299-12-28 00:00:00",
+      d32_1q: "2299-10-01 00:00:00",
+      d32_ny_1mo: "2299-12-01 00:00:00",
+      nd_1y: "2026-01-01 00:00:00",
+      nd_500ms: "2026-11-01 00:00:00.0",
+    },
+  ];
+  for (const session_timezone of SESSION_ZONES) {
+    assert.deepEqual(db.run(q, { session_timezone }), expected, `session_timezone=${session_timezone}`);
+  }
+});
+
+test("S15/buckets, S16 [fixture]: resample() lowers left/right labels across DST, Date/Date32/Nullable/unzoned columns, empty & all-NULL inputs under every session_timezone (#230)", () => {
+  db.exec(
+    "CREATE TABLE market.t2_rs_basic (k UInt8, ts_ny DateTime64(3, 'America/New_York'), d Date, d32 Date32, nts Nullable(DateTime('UTC')), plain DateTime64(3), v Int32) ENGINE = Memory",
+  );
+  // Rows span NY spring-forward (2026-03-08 01:45 EST = 06:45Z, 03:15 EDT = 07:15Z) and fall-back (2026-11-01 01:15 EDT = 05:15Z, 01:15 EST = 06:15Z).
+  db.exec(`INSERT INTO market.t2_rs_basic VALUES
+    (1, toTimeZone(CAST('2026-03-08 06:45:00.250' AS DateTime64(3, 'UTC')), 'America/New_York'), '2026-03-05', '1969-12-31', CAST('2026-03-08 06:45:00' AS DateTime('UTC')), toDateTime64(toDecimal128(1772952300000, 3) / toDecimal128(1000, 0), 3), 10),
+    (2, toTimeZone(CAST('2026-03-08 07:15:00.750' AS DateTime64(3, 'UTC')), 'America/New_York'), '2026-03-11', '1970-01-01', NULL, toDateTime64(toDecimal128(1772954100000, 3) / toDecimal128(1000, 0), 3), 20),
+    (3, toTimeZone(CAST('2026-11-01 05:15:00.000' AS DateTime64(3, 'UTC')), 'America/New_York'), '2026-03-12', '1970-01-02', CAST('2026-11-01 05:15:00' AS DateTime('UTC')), toDateTime64(toDecimal128(1793510100000, 3) / toDecimal128(1000, 0), 3), 30),
+    (4, toTimeZone(CAST('2026-11-01 06:15:00.000' AS DateTime64(3, 'UTC')), 'America/New_York'), '2026-03-18', '1970-01-08', CAST('2026-11-01 06:15:00' AS DateTime('UTC')), toDateTime64(toDecimal128(1793513700000, 3) / toDecimal128(1000, 0), 3), 40)`);
+  const tbl = tableRef("market", "t2_rs_basic", {
+    k: t.UInt8,
+    ts_ny: t.DateTime64(3, "America/New_York"),
+    d: t.Date,
+    d32: t.Date32,
+    nts: t.Nullable(t.DateTime("UTC")),
+    plain: t.DateTime64(3),
+    v: t.Int32,
+  });
+
+  // 1) Spring-forward 23h day and fall-back 25h day with left and right labels.
+  const nyDayLeft = tbl.resample("1d", { on: "ts_ny" }).agg((r) => ({ n: count(), s: r.v.sum() })).sortBy("ts_ny");
+  const nyDayRight = tbl.resample("1d", { on: "ts_ny", label: "right" }).agg((r) => ({ n: count(), s: r.v.sum() })).sortBy("ts_ny");
+  assert.equal(db.typed(nyDayLeft.sql().sql, wireParams(nyDayLeft.sql())).types["ts_ny"], "DateTime64(3, 'America/New_York')");
+
+  // 2) Fall-back ambiguous hour: 01:15 EDT (05:15Z) and 01:15 EST (06:15Z) stay two distinct 1h UTC-anchored buckets.
+  const nyHourFall = tbl
+    .filter((r) => r.k.ge(3))
+    .resample("1h", { on: "ts_ny" })
+    .agg((r) => ({ s: r.v.sum() }))
+    .select((r) => ({ utc_h: r.ts_ny.dt.hour({ tz: "UTC" }), s: r.s }))
+    .sortBy("utc_h");
+
+  // 3) Date weekly buckets (Thursday epoch): left vs right label, plus pre-1970 Date32.
+  const dateWeekLeft = tbl.resample("1w", { on: "d" }).agg((r) => ({ s: r.v.sum() })).sortBy("d");
+  const dateWeekRight = tbl.resample("1w", { on: "d", label: "right" }).agg((r) => ({ s: r.v.sum() })).sortBy("d");
+  const d32Week = tbl.resample("1w", { on: "d32" }).agg((r) => ({ s: r.v.sum() })).sortBy("d32");
+  assert.equal(db.typed(dateWeekLeft.sql().sql, wireParams(dateWeekLeft.sql())).types["d"], "DateTime64(0, 'UTC')");
+
+  // 4) Nullable `on`: excludes NULL rows, bucket column is non-nullable; all-NULL input yields 0 rows.
+  const ntsBuckets = tbl.resample("1d", { on: "nts" }).agg((r) => ({ s: r.v.sum() })).sortBy("nts");
+  const ntsAllNull = tbl.filter((r) => r.k.eq(2)).resample("1d", { on: "nts" }).agg(() => ({ n: count() }));
+  assert.equal(db.typed(ntsBuckets.sql().sql, wireParams(ntsBuckets.sql())).types["nts"], "DateTime('UTC')");
+
+  // 5) Unzoned DateTime64(3) with explicit tz keeps unzoned DateTime64(3) type and computes exact UTC hour.
+  const plainDay = tbl
+    .resample("1d", { on: "plain", tz: "America/New_York" })
+    .agg((r) => ({ s: r.v.sum() }))
+    .select((r) => ({ y: r.plain.dt.year({ tz: "America/New_York" }), m: r.plain.dt.month({ tz: "America/New_York" }), utc_h: r.plain.dt.hour({ tz: "UTC" }), s: r.s }))
+    .sortBy("m");
+  const plainRaw = tbl.resample("1d", { on: "plain", tz: "America/New_York" }).agg(() => ({ n: count() })).sql();
+  assert.equal(db.typed(plainRaw.sql, wireParams(plainRaw)).types["plain"], "DateTime64(3)");
+
+  for (const session_timezone of SESSION_ZONES) {
+    assert.deepEqual(
+      db.run(nyDayLeft, { session_timezone }),
+      [
+        { ts_ny: "2026-03-08 00:00:00.000", n: "2", s: "30" },
+        { ts_ny: "2026-11-01 00:00:00.000", n: "2", s: "70" },
+      ],
+      `nyDayLeft ${session_timezone}`,
+    );
+    assert.deepEqual(
+      db.run(nyDayRight, { session_timezone }),
+      [
+        { ts_ny: "2026-03-09 00:00:00.000", n: "2", s: "30" },
+        { ts_ny: "2026-11-02 00:00:00.000", n: "2", s: "70" },
+      ],
+      `nyDayRight ${session_timezone}`,
+    );
+    assert.deepEqual(
+      db.run(nyHourFall, { session_timezone }),
+      [
+        { utc_h: "5", s: "30" },
+        { utc_h: "6", s: "40" },
+      ],
+      `nyHourFall ${session_timezone}`,
+    );
+    assert.deepEqual(
+      db.run(dateWeekLeft, { session_timezone }),
+      [
+        { d: "2026-03-05 00:00:00", s: "30" },
+        { d: "2026-03-12 00:00:00", s: "70" },
+      ],
+      `dateWeekLeft ${session_timezone}`,
+    );
+    assert.deepEqual(
+      db.run(dateWeekRight, { session_timezone }),
+      [
+        { d: "2026-03-12 00:00:00", s: "30" },
+        { d: "2026-03-19 00:00:00", s: "70" },
+      ],
+      `dateWeekRight ${session_timezone}`,
+    );
+    assert.deepEqual(
+      db.run(d32Week, { session_timezone }),
+      [
+        { d32: "1969-12-25 00:00:00", s: "10" },
+        { d32: "1970-01-01 00:00:00", s: "50" },
+        { d32: "1970-01-08 00:00:00", s: "40" },
+      ],
+      `d32Week ${session_timezone}`,
+    );
+    assert.deepEqual(
+      db.run(ntsBuckets, { session_timezone }),
+      [
+        { nts: "2026-03-08 00:00:00", s: "10" },
+        { nts: "2026-11-01 00:00:00", s: "70" },
+      ],
+      `ntsBuckets ${session_timezone}`,
+    );
+    assert.deepEqual(db.run(ntsAllNull, { session_timezone }), [], `ntsAllNull ${session_timezone}`);
+    assert.deepEqual(
+      db.run(plainDay, { session_timezone }),
+      [
+        { y: "2026", m: "3", utc_h: "5", s: "30" },
+        { y: "2026", m: "11", utc_h: "4", s: "70" },
+      ],
+      `plainDay ${session_timezone}`,
+    );
+  }
+});
+
+test("S15/buckets, S16 [fixture]: resample() fill policies (zero, locf, linear) and stalenessCap hold S5 by-keys (NULL, NaN, -0), present NULL measures, calendar-month time interpolation, empty input, and downstream verbs under join_use_nulls = 0 and 1 (#230)", () => {
+  db.exec(
+    "CREATE TABLE market.t2_rs_fill (ts DateTime('UTC'), grp Nullable(Float64), tag Nullable(String), qty Int32, px Nullable(Float64), dec Decimal(9, 2)) ENGINE = Memory",
+  );
+  // grp=0.0 and grp=-0.0 merge per S5; grp=NaN forms one key; grp=NULL is a single-bucket series.
+  // For grp=0: present at 10:00 (qty=15, px=100, dec=2.00, tag='b'), 13:00 (qty=21, px=NULL, dec=4.00, tag=NULL), 15:00 (qty=31, px=160, dec=6.00, tag='c').
+  db.exec(`INSERT INTO market.t2_rs_fill VALUES
+    (CAST('2026-05-01 10:00:00' AS DateTime('UTC')), 0.0, 'a', 10, 100.0, CAST('1.50' AS Decimal(9, 2))),
+    (CAST('2026-05-01 10:15:00' AS DateTime('UTC')), -0.0, 'b', 5, NULL, CAST('0.50' AS Decimal(9, 2))),
+    (CAST('2026-05-01 13:00:00' AS DateTime('UTC')), 0.0, NULL, 21, NULL, CAST('4.00' AS Decimal(9, 2))),
+    (CAST('2026-05-01 15:00:00' AS DateTime('UTC')), 0.0, 'c', 31, 160.0, CAST('6.00' AS Decimal(9, 2))),
+    (CAST('2026-05-01 10:00:00' AS DateTime('UTC')), nan, 'n1', 7, 10.0, CAST('1.00' AS Decimal(9, 2))),
+    (CAST('2026-05-01 12:00:00' AS DateTime('UTC')), nan, 'n2', 13, 30.0, CAST('3.00' AS Decimal(9, 2))),
+    (CAST('2026-05-01 10:00:00' AS DateTime('UTC')), NULL, 'u', 4, 50.0, CAST('2.50' AS Decimal(9, 2)))`);
+  const tbl = tableRef("market", "t2_rs_fill", {
+    ts: t.DateTime("UTC"),
+    grp: t.Nullable(t.Float64),
+    tag: t.Nullable(t.String),
+    qty: t.Int32,
+    px: t.Nullable(t.Float64),
+    dec: t.Decimal(9, 2),
+  });
+
+  // 1) fill: "zero" — missing buckets get 0 of exact measure type; present NULL measure stays NULL.
+  const qZero = tbl
+    .resample("1h", { on: "ts", by: ["grp"], fill: "zero" })
+    .agg((r) => ({ rows: count(), qty: r.qty.sum(), px: r.px.mean(), dec: r.dec.sum() }))
+    .sortBy("grp", "ts");
+
+  // 2) fill: { policy: "locf", stalenessCap: "1h" } — carries forward up to 1h, preserves present NULL at 13:00 into 14:00, NULL past cap at 12:00.
+  const qLocfCap = tbl
+    .resample("1h", { on: "ts", by: ["grp"], fill: { policy: "locf", stalenessCap: "1h" } })
+    .agg((r) => ({ rows: count(), qty: r.qty.sum(), px: r.px.mean(), tag: r.tag.max() }))
+    .sortBy("grp", "ts");
+
+  // 3) fill: "linear" and fill: { policy: "linear", stalenessCap: "1h" }.
+  const qLin = tbl
+    .resample("1h", { on: "ts", by: ["grp"], fill: "linear" })
+    .agg((r) => ({ qty: r.qty.sum(), px: r.px.mean() }))
+    .sortBy("grp", "ts");
+  const qLinCap = tbl
+    .resample("1h", { on: "ts", by: ["grp"], fill: { policy: "linear", stalenessCap: "1h" } })
+    .agg((r) => ({ qty: r.qty.sum(), px: r.px.mean() }))
+    .sortBy("grp", "ts");
+
+  // 4) Calendar-month equal-bucket linear interpolation (decision 0085: k=0,1,2 => 0,30,60) and physical-time stalenessCap (Jan=31d > 30d cap -> NULL; leap Feb=29d <= 30d cap -> filled).
+  db.exec("CREATE TABLE market.t2_rs_cal (d Date, v Int32) ENGINE = Memory");
+  db.exec("INSERT INTO market.t2_rs_cal VALUES ('2024-01-15', 0), ('2024-03-10', 60)");
+  const cal = tableRef("market", "t2_rs_cal", { d: t.Date, v: t.Int32 });
+  const qCalLin = cal
+    .resample("1mo", { on: "d", fill: "linear" })
+    .agg((r) => ({ v: r.v.sum() }))
+    .sortBy("d");
+  db.exec("CREATE TABLE market.t2_rs_cal_cap (d Date, v Int32) ENGINE = Memory");
+  db.exec("INSERT INTO market.t2_rs_cal_cap VALUES ('2024-01-15', 10), ('2024-04-10', 40)");
+  const calCap = tableRef("market", "t2_rs_cal_cap", { d: t.Date, v: t.Int32 });
+  const qCalCap = calCap
+    .resample("1mo", { on: "d", fill: { policy: "locf", stalenessCap: "30d" } })
+    .agg((r) => ({ v: r.v.sum() }))
+    .sortBy("d");
+  db.exec("CREATE TABLE market.t2_rs_cal_feb (d Date, v Int32) ENGINE = Memory");
+  db.exec("INSERT INTO market.t2_rs_cal_feb VALUES ('2024-02-10', 20), ('2024-04-10', 40)");
+  const calFeb = tableRef("market", "t2_rs_cal_feb", { d: t.Date, v: t.Int32 });
+  const qCalFebCap = calFeb
+    .resample("1mo", { on: "d", fill: { policy: "locf", stalenessCap: "30d" } })
+    .agg((r) => ({ v: r.v.sum() }))
+    .sortBy("d");
+
+  // 5) Empty inputs under every fill policy (with and without by) return 0 rows, never a bogus [0] row.
+  const empty = tbl.filter((r) => r.qty.gt(999));
+  const emptyQueries = [
+    empty.resample("1h", { on: "ts", fill: "zero" }).agg(() => ({ n: count() })),
+    empty.resample("1h", { on: "ts", fill: "locf" }).agg(() => ({ n: count() })),
+    empty.resample("1h", { on: "ts", fill: "linear" }).agg(() => ({ n: count() })),
+    empty.resample("1h", { on: "ts", by: ["grp"], fill: "zero" }).agg(() => ({ n: count() })),
+  ];
+
+  // 6) Downstream composition: filter + assign + join on the resampled bucket column.
+  const leftRes = tbl.filter((r) => r.grp.eq(0)).resample("1h", { on: "ts", fill: "zero" }).agg((r) => ({ q: r.qty.sum() }));
+  const rightRes = tbl.filter((r) => r.grp.eq(0)).resample("1h", { on: "ts", fill: "locf" }).agg((r) => ({ q: r.qty.sum() }));
+  const qComposed = leftRes
+    .join(rightRes, { on: "ts", how: "inner", suffix: "_locf" })
+    .filter((r) => r.q.eq(0))
+    .assign((r) => ({ diff: r.q_locf.sub(r.q) }))
+    .sortBy("ts");
+
+  // Exact ClickHouse DESCRIBE types under both join_use_nulls = 0 and 1.
+  for (const join_use_nulls of [0, 1] as const) {
+    const typeSettings = { join_use_nulls: String(join_use_nulls) };
+    const zTypes = db.typed(qZero.sql().sql, wireParams(qZero.sql()), typeSettings).types;
+    assert.deepEqual(
+      [zTypes["ts"], zTypes["grp"], zTypes["rows"], zTypes["qty"], zTypes["px"], zTypes["dec"]],
+      ["DateTime('UTC')", "Nullable(Float64)", "UInt64", "Int64", "Nullable(Float64)", "Decimal(38, 2)"],
+      `qZero types join_use_nulls=${join_use_nulls}`,
+    );
+    const lTypes = db.typed(qLocfCap.sql().sql, wireParams(qLocfCap.sql()), typeSettings).types;
+    assert.deepEqual(
+      [lTypes["rows"], lTypes["qty"], lTypes["px"], lTypes["tag"]],
+      ["Nullable(UInt64)", "Nullable(Int64)", "Nullable(Float64)", "Nullable(String)"],
+      `qLocfCap types join_use_nulls=${join_use_nulls}`,
+    );
+    const linTypes = db.typed(qLin.sql().sql, wireParams(qLin.sql()), typeSettings).types;
+    assert.deepEqual([linTypes["qty"], linTypes["px"]], ["Float64", "Nullable(Float64)"], `qLin types join_use_nulls=${join_use_nulls}`);
+    const linCapTypes = db.typed(qLinCap.sql().sql, wireParams(qLinCap.sql()), typeSettings).types;
+    assert.deepEqual([linCapTypes["qty"], linCapTypes["px"]], ["Nullable(Float64)", "Nullable(Float64)"], `qLinCap types join_use_nulls=${join_use_nulls}`);
+  }
+
+  const expectedZero = [
+    { ts: "2026-05-01 10:00:00", grp: "0", rows: "2", qty: "15", px: "100", dec: "2" },
+    { ts: "2026-05-01 11:00:00", grp: "0", rows: "0", qty: "0", px: "0", dec: "0" },
+    { ts: "2026-05-01 12:00:00", grp: "0", rows: "0", qty: "0", px: "0", dec: "0" },
+    { ts: "2026-05-01 13:00:00", grp: "0", rows: "1", qty: "21", px: null, dec: "4" },
+    { ts: "2026-05-01 14:00:00", grp: "0", rows: "0", qty: "0", px: "0", dec: "0" },
+    { ts: "2026-05-01 15:00:00", grp: "0", rows: "1", qty: "31", px: "160", dec: "6" },
+    { ts: "2026-05-01 10:00:00", grp: "nan", rows: "1", qty: "7", px: "10", dec: "1" },
+    { ts: "2026-05-01 11:00:00", grp: "nan", rows: "0", qty: "0", px: "0", dec: "0" },
+    { ts: "2026-05-01 12:00:00", grp: "nan", rows: "1", qty: "13", px: "30", dec: "3" },
+    { ts: "2026-05-01 10:00:00", grp: null, rows: "1", qty: "4", px: "50", dec: "2.5" },
+  ];
+  const expectedLocfCap = [
+    { ts: "2026-05-01 10:00:00", grp: "0", rows: "2", qty: "15", px: "100", tag: "b" },
+    { ts: "2026-05-01 11:00:00", grp: "0", rows: "2", qty: "15", px: "100", tag: "b" },
+    { ts: "2026-05-01 12:00:00", grp: "0", rows: null, qty: null, px: null, tag: null },
+    { ts: "2026-05-01 13:00:00", grp: "0", rows: "1", qty: "21", px: null, tag: null },
+    { ts: "2026-05-01 14:00:00", grp: "0", rows: "1", qty: "21", px: null, tag: null },
+    { ts: "2026-05-01 15:00:00", grp: "0", rows: "1", qty: "31", px: "160", tag: "c" },
+    { ts: "2026-05-01 10:00:00", grp: "nan", rows: "1", qty: "7", px: "10", tag: "n1" },
+    { ts: "2026-05-01 11:00:00", grp: "nan", rows: "1", qty: "7", px: "10", tag: "n1" },
+    { ts: "2026-05-01 12:00:00", grp: "nan", rows: "1", qty: "13", px: "30", tag: "n2" },
+    { ts: "2026-05-01 10:00:00", grp: null, rows: "1", qty: "4", px: "50", tag: "u" },
+  ];
+  const expectedLin = [
+    { ts: "2026-05-01 10:00:00", grp: "0", qty: "15", px: "100" },
+    { ts: "2026-05-01 11:00:00", grp: "0", qty: "17", px: null },
+    { ts: "2026-05-01 12:00:00", grp: "0", qty: "19", px: null },
+    { ts: "2026-05-01 13:00:00", grp: "0", qty: "21", px: null },
+    { ts: "2026-05-01 14:00:00", grp: "0", qty: "26", px: null },
+    { ts: "2026-05-01 15:00:00", grp: "0", qty: "31", px: "160" },
+    { ts: "2026-05-01 10:00:00", grp: "nan", qty: "7", px: "10" },
+    { ts: "2026-05-01 11:00:00", grp: "nan", qty: "10", px: "20" },
+    { ts: "2026-05-01 12:00:00", grp: "nan", qty: "13", px: "30" },
+    { ts: "2026-05-01 10:00:00", grp: null, qty: "4", px: "50" },
+  ];
+  const expectedLinCap = [
+    { ts: "2026-05-01 10:00:00", grp: "0", qty: "15", px: "100" },
+    { ts: "2026-05-01 11:00:00", grp: "0", qty: "17", px: null },
+    { ts: "2026-05-01 12:00:00", grp: "0", qty: null, px: null },
+    { ts: "2026-05-01 13:00:00", grp: "0", qty: "21", px: null },
+    { ts: "2026-05-01 14:00:00", grp: "0", qty: "26", px: null },
+    { ts: "2026-05-01 15:00:00", grp: "0", qty: "31", px: "160" },
+    { ts: "2026-05-01 10:00:00", grp: "nan", qty: "7", px: "10" },
+    { ts: "2026-05-01 11:00:00", grp: "nan", qty: "10", px: "20" },
+    { ts: "2026-05-01 12:00:00", grp: "nan", qty: "13", px: "30" },
+    { ts: "2026-05-01 10:00:00", grp: null, qty: "4", px: "50" },
+  ];
+  const expectedCalLin = [
+    { d: "2024-01-01 00:00:00", v: "0" },
+    { d: "2024-02-01 00:00:00", v: "30" },
+    { d: "2024-03-01 00:00:00", v: "60" },
+  ];
+  const expectedCalCap = [
+    { d: "2024-01-01 00:00:00", v: "10" },
+    { d: "2024-02-01 00:00:00", v: null }, // 31d > 30d physical stalenessCap
+    { d: "2024-03-01 00:00:00", v: null },
+    { d: "2024-04-01 00:00:00", v: "40" },
+  ];
+  const expectedCalFebCap = [
+    { d: "2024-02-01 00:00:00", v: "20" },
+    { d: "2024-03-01 00:00:00", v: "20" }, // 29d <= 30d physical stalenessCap
+    { d: "2024-04-01 00:00:00", v: "40" },
+  ];
+  const expectedComposed = [
+    { ts: "2026-05-01 11:00:00", q: "0", q_locf: "15", diff: "15" },
+    { ts: "2026-05-01 12:00:00", q: "0", q_locf: "15", diff: "15" },
+    { ts: "2026-05-01 14:00:00", q: "0", q_locf: "21", diff: "21" },
+  ];
+
+  for (const session_timezone of SESSION_ZONES) {
+    for (const join_use_nulls of [0, 1] as const) {
+      const settings = { session_timezone, join_use_nulls };
+      assert.deepEqual(db.run(qZero, settings), expectedZero, `qZero ${JSON.stringify(settings)}`);
+      assert.deepEqual(db.run(qLocfCap, settings), expectedLocfCap, `qLocfCap ${JSON.stringify(settings)}`);
+      assert.deepEqual(db.run(qLin, settings), expectedLin, `qLin ${JSON.stringify(settings)}`);
+      assert.deepEqual(db.run(qLinCap, settings), expectedLinCap, `qLinCap ${JSON.stringify(settings)}`);
+      assert.deepEqual(db.run(qCalLin, settings), expectedCalLin, `qCalLin ${JSON.stringify(settings)}`);
+      assert.deepEqual(db.run(qCalCap, settings), expectedCalCap, `qCalCap ${JSON.stringify(settings)}`);
+      assert.deepEqual(db.run(qCalFebCap, settings), expectedCalFebCap, `qCalFebCap ${JSON.stringify(settings)}`);
+      assert.deepEqual(db.run(qComposed, settings), expectedComposed, `qComposed ${JSON.stringify(settings)}`);
+      for (const [i, eq] of emptyQueries.entries()) {
+        assert.deepEqual(db.run(eq, settings), [], `empty[${i}] ${JSON.stringify(settings)}`);
+      }
+    }
+  }
+});
+
+
 

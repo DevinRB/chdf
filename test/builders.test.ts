@@ -462,6 +462,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     "DateAccessors.dt.year": [() => r.d],
     "DateAccessors.dt.month": [() => r.d],
     "DateAccessors.dt.day": [() => r.d],
+    "DateAccessors.dt.floor": [() => r.d, "1w", { tz: "Europe/Paris" }],
     "MapAccessors.at": [() => r.m, "key"],
     "MapAccessors.keys": [() => r.m],
     "ArrayAccessors.arr.len": [() => r.a],
@@ -752,7 +753,7 @@ test("issue #114: what the second review found: floordiv refuses an argument mor
   assert.match(message(() => r.ts.dt.year({ foo: 1 } as never)), /^E-TYPE: dt\.year takes no option "foo": it takes tz\./);
 });
 
-test("issue #114: what it ruled refuses by name does, each with its name: resample and dt.floor on a Date, roll over time without on, a sort key's collate; last on a Date is built (#249)", () => {
+test("issue #114: what it ruled refuses by name does, each with its name: roll over time without on, a sort key's collate; last (#249), resample and dt.floor (#230) on a Date are built", () => {
   const refused = (attempt: () => unknown): string => {
     try {
       attempt();
@@ -773,8 +774,8 @@ test("issue #114: what it ruled refuses by name does, each with its name: resamp
     },
     {
       "last on a Date": "no error",
-      "resample on a Date": "E-CAPABILITY: resample() on a Date column",
-      "dt.floor on a Date": "E-CAPABILITY: dt.floor() on a Date",
+      "resample on a Date": "no error",
+      "dt.floor on a Date": "no error",
       "roll over time without on": "E-CAPABILITY: roll() over time without on",
       "a sort key's collate": "E-CAPABILITY: A sort key with collate",
       "a collate in a reduction's order": "E-CAPABILITY: A sort key with collate",
@@ -919,8 +920,17 @@ test("join and asofJoin: keys merge, a right name the left has takes the suffix,
 });
 
 test("resample: the bucket keeps the name of `on`, is never NULL and comes first, then the keys, then the reductions (spec §5.2, S16)", () => {
-  const late = tableRef("x", "late", { at: t.Nullable(t.DateTime("UTC")), k: t.String, v: t.Float64, plain: t.DateTime64(3) });
+  const late = tableRef("x", "late", { at: t.Nullable(t.DateTime("UTC")), k: t.String, v: t.Float64, plain: t.DateTime64(3), d: t.Date, nd: t.Nullable(t.Date32) });
   assert.deepEqual(schema(late.resample("5m", { on: "at", by: ["k"] }).agg((r) => ({ v: r.v.sum(), n: count() }))), ["at: DateTime('UTC')", "k: String", "v: Float64", "n: UInt64"]);
+  // Date/Date32 buckets lift to DateTime64(stepPrecision, tz ?? "UTC"), never Nullable (decision 0085).
+  assert.deepEqual(schema(late.resample("1w", { on: "d" }).agg(() => ({ n: count() }))), ["d: DateTime64(0, 'UTC')", "n: UInt64"]);
+  assert.deepEqual(schema(late.resample("500ms", { on: "nd", tz: "America/New_York" }).agg(() => ({ n: count() }))), ["nd: DateTime64(1, 'America/New_York')", "n: UInt64"]);
+  assert.deepEqual(schema(late.resample("5ms", { on: "nd", tz: "America/New_York" }).agg(() => ({ n: count() }))), ["nd: DateTime64(3, 'America/New_York')", "n: UInt64"]);
+  assert.deepEqual(schema(late.select((r) => ({ f: r.d.dt.floor("1w"), nf: r.nd.dt.floor("1d", { tz: "Asia/Tokyo" }) }))), ["f: DateTime64(0, 'UTC')", "nf: Nullable(DateTime64(0, 'Asia/Tokyo'))"]);
+  // Fill policies shape measure output types: linear -> Float64, stalenessCap -> Nullable (decision 0085).
+  assert.deepEqual(schema(late.resample("5m", { on: "at", fill: "linear" }).agg((r) => ({ v: r.v.sum(), n: count() }))), ["at: DateTime('UTC')", "v: Float64", "n: Float64"]);
+  assert.deepEqual(schema(late.resample("5m", { on: "at", fill: { policy: "locf", stalenessCap: "15m" } }).agg((r) => ({ v: r.v.sum(), n: count() }))), ["at: DateTime('UTC')", "v: Nullable(Float64)", "n: Nullable(UInt64)"]);
+  assert.deepEqual(schema(late.resample("5m", { on: "at", fill: { policy: "linear", stalenessCap: "15m" } }).agg(() => ({ n: count() }))), ["at: DateTime('UTC')", "n: Nullable(Float64)"]);
   const node = late.resample([1, "week"], { on: "at", tz: "Asia/Tokyo" }).agg(() => ({ n: count() })).toIR().root as unknown as { bucket: object; keys: unknown[]; dropNullKeys: boolean };
   assert.deepEqual(node.bucket, { on: { kind: "col", name: "at" }, every: { kind: "fixed", ns: "604800000000000" }, tz: "Asia/Tokyo", label: "left", fill: { policy: "none" } });
   assert.deepEqual([node.keys, node.dropNullKeys], [[], false]);
@@ -1134,7 +1144,8 @@ test("what a builder is handed is checked where it is built: each mistake has it
     "resample: no length": ["E-TYPE", () => probe.resample("0s", { on: "ts" })],
     "resample: a column it lacks": ["E-NAME", () => probe.resample("5m", { on: "z" as never })],
     "resample: a column that is no time": ["E-TYPE", () => probe.resample("5m", { on: "s" as never })],
-    "resample: a Date, whose bucket type waits for the lowering": ["E-CAPABILITY", () => probe.resample("1d", { on: "d", tz: "UTC" })],
+    "resample: a non-numeric measure under fill zero": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "zero" }).agg((row) => ({ s: row.s.max() }))],
+    "resample: a non-numeric measure under fill linear": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "linear" }).agg((row) => ({ s: row.s.max() }))],
     "resample: a zone that is not one": ["E-TYPE", () => probe.resample("5m", { on: "ts", tz: "UTC'); --" })],
     "resample: the bucket as a key too": ["E-DUPCOL", () => probe.resample("5m", { on: "ts", by: ["ts"] }).agg(() => ({ n: count() }))],
     "resample: a measure named as the bucket is": ["E-DUPCOL", () => probe.resample("5m", { on: "ts" }).agg(() => ({ ts: count() }))],
@@ -1575,7 +1586,6 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling asofJoin()": probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique" }),
     "Compiling union()": probe.union(probe),
     "Compiling latestBy()": probe.latestBy({ key: "s", orderBy: "ts" }),
-    "Compiling resample()": probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })),
     "Compiling shift()": ordered.select((r) => ({ v: r.n.diff() })),
     "Compiling roll() over time": probe.select((r) => ({ v: r.n.sum().roll({ window: "1h", on: "ts" }) })),
     // A window is over the rows of a projection's stage (#253): elsewhere it waits to be staged.
@@ -1602,8 +1612,8 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
   let compile = 0;
   for (const [name, make] of Object.entries(frames)) {
     const text = sqlOf(make());
-    assert.match(text, /^(SELECT |E-CAPABILITY: Compiling )/, name);
-    if (text.startsWith("SELECT ")) compile++;
+    assert.match(text, /^(SELECT |WITH |E-CAPABILITY: Compiling )/, name);
+    if (text.startsWith("SELECT ") || text.startsWith("WITH ")) compile++;
   }
   assert.ok(compile >= 45, `${compile} of the plans here compile`);
   // A reference taken from one side of a join means nothing outside the join, and is not read as a plain column.
