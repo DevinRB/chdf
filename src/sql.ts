@@ -708,15 +708,30 @@ class Printer {
     return { place: { up: at.place, key }, verb: key === "right" ? lengthOf(child as PlanNode) - 1 : at.verb - 1 };
   }
 
+  #downUnion(parent: object, at: At, index: number, child: PlanNode): At {
+    const made = this.#origin.get(child);
+    if (made) return made.at;
+    const moved = this.#origin.get(parent)?.below.get(`inputs/${index}`);
+    if (moved) return moved;
+    return { place: { up: { up: at.place, key: "inputs" }, key: index }, verb: index === 0 ? at.verb - 1 : lengthOf(child) - 1 };
+  }
+
   /**
    * The stage of a chain whose top is at `top`: the stages from its scan up, in a loop, so a long chain costs no stack. A join is
-   * on the chain of its left side, and numbered with it (spec §10); its right side is a chain of its own, from its own scan.
+   * on the chain of its left side and a union on its first input, and numbered with it (spec §10); other branches are chains of their own.
    */
   #stage(root: PlanNode, top: At): Stage {
     const chain: PlanNode[] = [];
-    for (let node: PlanNode | undefined = root; node; node = "source" in node ? node.source : node.kind === "join" ? node.left : undefined) chain.push(node);
+    for (
+      let node: PlanNode | undefined = root;
+      node;
+      node = "source" in node ? node.source : node.kind === "join" ? node.left : node.kind === "union" ? node.inputs[0]! : undefined
+    ) chain.push(node);
     const ats: At[] = [top];
-    for (let i = 1; i < chain.length; i++) ats.push(this.#down(chain[i - 1]!, ats[i - 1]!, chain[i - 1]!.kind === "join" ? "left" : "source", chain[i]!));
+    for (let i = 1; i < chain.length; i++) {
+      const prev = chain[i - 1]!;
+      ats.push(prev.kind === "union" ? this.#downUnion(prev, ats[i - 1]!, 0, chain[i]!) : this.#down(prev, ats[i - 1]!, prev.kind === "join" ? "left" : "source", chain[i]!));
+    }
     let stage: Stage | undefined;
     for (let i = chain.length - 1; i >= 0; i--) {
       stage = this.#verb(chain[i]!, ats[i]!, stage);
@@ -962,11 +977,48 @@ class Printer {
         return stage;
       case "join":
         return this.#joined(node, at, stage);
+      case "union":
+        return this.#union(node, at, stage);
       case "latestBy":
         return this.#latestBy(stage, node, at);
       default:
         return defect(node.kind);
     }
+  }
+
+  /**
+   * `union(...others)` (§5.2, decision 0088): `UNION ALL` in the first input's column order. Float-bearing outputs are wrapped
+   * in `materialize(...)` so ClickHouse does not coalesce constant `-0` and `0` across branches (#181).
+   */
+  #union(node: Extract<PlanNode, { kind: "union" }>, at: At, first: Stage): Stage {
+    const rest = node.inputs.slice(1).map((inp, j) => this.#stage(inp, this.#downUnion(node, at, j + 1, inp)));
+    const live = this.#live?.get(node);
+    const target = live && first.cols.length > 1
+      ? (() => {
+          const kept = first.cols.filter((c) => live.has(c.name));
+          return kept.length ? kept : [first.cols[0]!];
+        })()
+      : first.cols;
+    const tag = Number(first.alias.slice(RESERVED.length)) % 2 ? "v" : "u";
+    const uNames = target.map((_, i) => `${RESERVED}${tag}${i}`);
+    const floatTarget = target.some((c) => hasFloat(c.rt));
+    const branchFrag = (raw: Stage): Frag => {
+      const s = raw.sealed || raw.cols.length !== target.length || (raw.group && raw.group.keys.length === 0 && floatTarget)
+        ? this.#close(raw, at)
+        : raw;
+      const aligned: Column[] = target.map((tCol) => {
+        const c = this.#col(s, tCol.name);
+        return hasFloat(c.rt)
+          ? { ...c, input: undefined, sql: span(at, "materialize(", this.#value(c, s), ")") }
+          : c;
+      });
+      return ["(", this.#print({ ...s, cols: aligned }, true, (i) => uNames[i]!), ")"];
+    };
+    const branches = [first, ...rest].map(branchFrag);
+    const joined: Frag = branches.flatMap((b, i) => (i ? [" UNION ALL ", b] : [b]));
+    const next = this.#open(["(", span(at, joined), ")"], target.map((c) => ({ name: c.name, rt: c.rt })), at, (_, i) => uNames[i]!);
+    next.verbs = 1;
+    return next;
   }
 
   /** `predicates`, the field `field` of the node at `at`, as a filter: in WHERE before a grouping and in HAVING after one. `only`: those it keeps. */
@@ -2903,10 +2955,23 @@ export function sidesOf(root: Node): ReadonlySet<string> {
   return found;
 }
 
-/** The length of a chain: down its sources, and down the left side of a join, which is on it. A loop (L13). */
+/** Whether `rt` is a float or holds a float (which needs `materialize()` in `UNION ALL` to preserve `-0` vs `0`, #181). */
+function hasFloat(rt: RType): boolean {
+  if (rt.kind === "float") return true;
+  if (rt.kind === "array") return rt.item !== undefined && hasFloat(rt.item);
+  if (rt.kind === "map") return (rt.key !== undefined && hasFloat(rt.key)) || (rt.item !== undefined && hasFloat(rt.item));
+  if (rt.kind === "opaque") return /\bFloat(?:32|64)\b/.test(rt.text);
+  return false;
+}
+
+/** The length of a chain: down its sources, down the left side of a join, and down the first input of a union. A loop (L13). */
 function lengthOf(root: PlanNode): number {
   let length = 0;
-  for (let node: PlanNode | undefined = root; node; node = "source" in node ? node.source : node.kind === "join" ? node.left : undefined) length++;
+  for (
+    let node: PlanNode | undefined = root;
+    node;
+    node = "source" in node ? node.source : node.kind === "join" ? node.left : node.kind === "union" ? node.inputs[0]! : undefined
+  ) length++;
   return length;
 }
 

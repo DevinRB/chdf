@@ -137,6 +137,11 @@ export type Step =
       readonly suffix: string;
       /** `knownAt: "later"`, where both sides say when a row is known (decision 0062). */
       readonly knownAt?: true;
+    }
+  /** `union(...others)`: concatenate frames of identical schema in the first frame's column order (J3, §5.2). */
+  | {
+      readonly verb: "union";
+      readonly others: readonly (readonly Step[])[];
     };
 
 export interface Case {
@@ -511,16 +516,20 @@ export function applyStep(frame: Fr, step: Step): Fr {
         ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
         ...(step.knownAt ? { knownAt: "later" as const } : {}),
       });
+    case "union": {
+      const base = tableOf(beneath(frame));
+      return frame.union(...step.others.map((branch) => applySteps(base, branch)));
+    }
   }
 }
 
-/** The columns of each table `tableOf` made, by name: what a join reads its right side from. */
+/** The columns of each table `tableOf` made, by name: what a join or union reads its other inputs from. */
 const TABLES = new Map<string, Case["columns"]>();
 
-/** The table a frame's chain began with: down its sources, and down the left side of a join. */
+/** The table a frame's chain began with: down its sources, down the left side of a join, and down the first input of a union. */
 function beneath(frame: Fr): Pick<Case, "table" | "columns"> {
-  let node = frame.toIR().root as { kind: string; source?: unknown; left?: unknown; table?: string };
-  while (node.kind !== "scan") node = (node.source ?? node.left) as typeof node;
+  let node = frame.toIR().root as { kind: string; source?: unknown; left?: unknown; inputs?: readonly unknown[]; table?: string };
+  while (node.kind !== "scan") node = (node.source ?? node.left ?? node.inputs?.[0]) as typeof node;
   return { table: node.table!, columns: TABLES.get(node.table!)! };
 }
 
@@ -1967,6 +1976,125 @@ export function rollTimeCase(seed: number): Case {
 }
 
 /**
+ * Generates a J3 `union()` case (§5.2, #234, #181): 2–3 branches with reordered columns, float `-0.0`/`0.0`/`NaN`/`NULL`
+ * constants (including `Float32`, `Float64`, `Nullable(Float64)`, `Array(Float64)`), branch `filter`/`distinct`/`sortBy`+`limit`/
+ * `agg`, nested unions, and downstream `filter`/`select`/`groupBy`/`sortBy`/`limit`.
+ */
+export function unionCase(seed: number): Case {
+  const next = rng(seed ^ 0x55a1c9f3);
+  const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)]!;
+  const columns: (readonly [string, string])[] = [
+    ["id", "Int32"],
+    ["sym", next() < 0.5 ? "LowCardinality(String)" : "Nullable(String)"],
+    ["px", next() < 0.5 ? "Float64" : "Float32"],
+    ["nf", "Nullable(Float64)"],
+    ["qty", "Int64"],
+  ];
+  const symPool: readonly (V | null)[] = columns[1]![1].startsWith("Nullable") ? ["SPY", "QQQ", "IWM", null] : ["SPY", "QQQ", "IWM"];
+  const pxPool: readonly V[] = [-0, 0, 1.5, -2.25, NaN];
+  const nfPool: readonly (V | null)[] = [-0, 0, 2.5, NaN, null];
+  const rowCount = next() < 0.1 ? 0 : 2 + Math.floor(next() * 7);
+  const rows: (readonly (V | null)[])[] = [];
+  for (let i = 0; i < rowCount; i++) {
+    rows.push([i + 1, pick(symPool), pick(pxPool), pick(nfPool), Math.floor(next() * 5) - 1]);
+  }
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `u_${seed}`, columns, rows };
+  const col = (name: string): X => ({ x: "col", name });
+  const call = (method: string, on: X, ...args: (X | { v: V })[]): X => ({ x: "call", method, on, args });
+
+  const mode = Math.floor(next() * 4);
+  const steps: Step[] = [];
+  const otherBranches: Step[][] = [];
+
+  if (mode === 0) {
+    // #181 constant -0.0 vs 0.0 branches with reordered columns and optional ORDER BY + LIMIT inside branches.
+    const branch1: Step[] = [];
+    const branch2: Step[] = [];
+    if (next() < 0.5) {
+      branch1.push({ verb: "sortBy", keys: [{ by: "id", dir: "asc" }] }, { verb: "limit", n: 2, offset: 0 });
+      branch2.push({ verb: "sortBy", keys: [{ by: "id", dir: "desc" }] }, { verb: "limit", n: 2, offset: 0 });
+    }
+    const negPx: X = { x: "lit", value: -0, type: columns[2]![1] };
+    const posPx: X = { x: "lit", value: 0, type: columns[2]![1] };
+    steps.push(
+      ...branch1,
+      { verb: "selectAs", exprs: [["id", col("id")], ["sym", col("sym")], ["px", negPx], ["nf", col("nf")]] },
+    );
+    branch2.push({
+      verb: "selectAs",
+      exprs: [["nf", col("nf")], ["px", posPx], ["sym", col("sym")], ["id", col("id")]],
+    });
+    otherBranches.push(branch2);
+  } else if (mode === 1) {
+    // 2-way or 3-way union with reordered columns, branch filters, and optional DISTINCT.
+    if (next() < 0.6) steps.push({ verb: "filter", predicates: [call("ge", col("qty"), { v: 0 })] });
+    if (next() < 0.4) steps.push({ verb: "distinct" });
+    const b2: Step[] = [];
+    if (next() < 0.6) b2.push({ verb: "filter", predicates: [call("le", col("qty"), { v: 2 })] });
+    if (next() < 0.7) b2.push({ verb: "select", names: ["qty", "nf", "px", "sym", "id"] });
+    otherBranches.push(b2);
+    if (next() < 0.6) {
+      const b3: Step[] = [];
+      if (next() < 0.5) b3.push({ verb: "filter", predicates: [call("eq", col("id"), { v: 1 })] });
+      else b3.push({ verb: "filter", predicates: [call("lt", col("id"), { v: 0 })] }); // empty branch
+      b3.push({ verb: "select", names: ["sym", "id", "qty", "px", "nf"] });
+      otherBranches.push(b3);
+    }
+  } else if (mode === 2) {
+    // Aggregated branches (grouped by sym, reordered output columns) unioned together.
+    steps.push({
+      verb: "agg",
+      keys: ["sym"],
+      dropNull: false,
+      measures: [["total", call("sum", col("qty"))], ["avg_px", call("mean", col("px"))]],
+    });
+    const b2: Step[] = [
+      { verb: "filter", predicates: [call("gt", col("id"), { v: 1 })] },
+      {
+        verb: "agg",
+        keys: ["sym"],
+        dropNull: false,
+        measures: [["avg_px", call("mean", col("px"))], ["total", call("sum", col("qty"))]],
+      },
+      { verb: "select", names: ["avg_px", "total", "sym"] },
+    ];
+    otherBranches.push(b2);
+  } else {
+    // Nested union: (a union b) union c.
+    const b2: Step[] = [
+      { verb: "filter", predicates: [call("gt", col("id"), { v: 2 })] },
+      { verb: "select", names: ["px", "id", "sym", "qty", "nf"] },
+    ];
+    steps.push(
+      { verb: "filter", predicates: [call("le", col("id"), { v: 3 })] },
+      { verb: "union", others: [b2] },
+    );
+    otherBranches.push([{ verb: "select", names: ["nf", "qty", "px", "sym", "id"] }]);
+  }
+
+  steps.push({ verb: "union", others: otherBranches });
+
+  // Downstream verb after union (column pruning, filter, distinct, or groupBy).
+  const after = next();
+  if (after < 0.3 && mode !== 2) {
+    steps.push({ verb: "select", names: ["id", "px"] });
+  } else if (after < 0.55 && mode !== 2) {
+    steps.push({ verb: "filter", predicates: [call("ge", col("id"), { v: 2 })] });
+  } else if (after < 0.75 && mode !== 2) {
+    steps.push({ verb: "agg", keys: ["sym"], dropNull: false, measures: [["n", call("count", col("id"))]] });
+  }
+
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps: [] };
+  }
+}
+
+/**
  * A case whose chain holds a join of its table with itself (S6 to S9), from streams of its own: perhaps a chain on the left before it,
  * a chain on the right, keys among the columns both sides have with types that compare, each kind of join, a condition on the right
  * side and, in an inner join, one on both, NULL-safe keys, a stated cardinality and a suffix, and perhaps a chain after it. The
@@ -2503,6 +2631,13 @@ function smallerStep(step: Step): Step[] {
       if (step.how !== "inner") out.push({ ...step, how: "inner", where: step.where.filter((x) => !leftIn(x)) });
       if (step.expect !== "m:m") out.push({ ...step, expect: "m:m" });
       if (step.suffix !== "_right") out.push({ ...step, suffix: "_right" });
+      break;
+    case "union":
+      if (step.others.length > 1) step.others.forEach((_, i) => out.push({ ...step, others: without(step.others, i) }));
+      step.others.forEach((branch, bi) => {
+        for (let i = branch.length - 1; i >= 0; i--) out.push({ ...step, others: replaced(step.others, bi, without(branch, i)) });
+        branch.forEach((one, i) => smallerStep(one).forEach((less) => out.push({ ...step, others: replaced(step.others, bi, replaced(branch, i, less)) })));
+      });
       break;
     default: break;
   }

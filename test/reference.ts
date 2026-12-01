@@ -1858,6 +1858,20 @@ class Machine {
         return { cols: source.cols, rows: source.rows.slice(from, to), ranks: source.ranks && source.ranks.slice(from, to) };
       }
       case "join": return this.#join(node);
+      case "union": {
+        const inputs = node.inputs.map((inp) => this.run(inp));
+        const cols = inputs[0]!.cols;
+        const rows: Row[] = [...inputs[0]!.rows];
+        for (const other of inputs.slice(1)) {
+          const order = cols.map((c) => {
+            const idx = other.cols.findIndex((o) => o.name === c.name);
+            if (idx < 0) refuse(`union input missing column ${c.name}`);
+            return idx;
+          });
+          for (const row of other.rows) rows.push(order.map((idx) => row[idx]!));
+        }
+        return { cols, rows, ranks: null };
+      }
       case "latestBy": {
         const source = this.run(node.source);
         const keyPreps = node.key.map((k) => this.prepare(k, source.cols));

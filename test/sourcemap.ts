@@ -39,10 +39,14 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   const faults: string[] = [];
   const fault = (what: string): void => void (faults.length < 5 && faults.push(what));
 
-  /** The length of the chain from `root`: down its sources, and down the left side of a join, which is on it. */
+  /** The length of the chain from `root`: down its sources, down the left side of a join, and down the first input of a union. */
   const lengthOf = (root: unknown): number => {
     let length = 0;
-    for (let node = root as Obj | undefined; node && typeof node === "object"; node = (node["source"] ?? (node["kind"] === "join" || node["kind"] === "asofJoin" ? node["left"] : undefined)) as Obj | undefined) length++;
+    for (
+      let node = root as Obj | undefined;
+      node && typeof node === "object";
+      node = (node["source"] ?? (node["kind"] === "join" || node["kind"] === "asofJoin" ? node["left"] : node["kind"] === "union" ? (node["inputs"] as Obj[])[0] : undefined)) as Obj | undefined
+    ) length++;
     return length;
   };
 
@@ -56,13 +60,33 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
     }
     let at: unknown = plan.root;
     let owner = at as Obj;
-    // The chain the path is on, and how far down it the path goes: the right side of a join begins a chain of its own.
+    // The chain the path is on, and how far down it the path goes: the right side of a join or inputs[k>0] of a union begins a chain of its own.
     let chain: unknown = plan.root;
     let chainKey = "root";
     let sources = 0;
     let inPlan = true;
+    let inUnionInputs = false;
     for (const [i, key] of path.slice(1).entries()) {
       const joining = inPlan && (owner["kind"] === "join" || owner["kind"] === "asofJoin");
+      if (inUnionInputs) {
+        inUnionInputs = false;
+        at = Array.isArray(at) && typeof key === "number" ? at[key] : undefined;
+        if (key === 0) {
+          sources++;
+          owner = at as Obj;
+        } else {
+          chain = at;
+          chainKey = JSON.stringify(path.slice(0, i + 2));
+          sources = 0;
+          owner = at as Obj;
+        }
+        continue;
+      }
+      if (inPlan && owner["kind"] === "union" && key === "inputs") {
+        inUnionInputs = true;
+        at = owner["inputs"];
+        continue;
+      }
       if (inPlan && (key === "source" || (key === "left" && joining))) sources++;
       else if (inPlan && key === "right" && joining) {
         chain = owner["right"];
@@ -140,6 +164,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\bDISTINCT\b/, planKind("distinct", "join"), "DISTINCT");
   scan(/\bWHERE\b/, planKind("filter", "aggregate", "join"), "WHERE");
   scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
+  scan(/\bUNION ALL\b/, planKind("union"), "UNION ALL");
   scan(/ ON \(/, planKind("join", "aggregate"), "the keys of a join");
   scan(/\bGROUP BY\b/, planKind("aggregate", "latestBy"), "GROUP BY");
   scan(/\bHAVING\b/, planKind("filter", "join", "aggregate"), "HAVING");

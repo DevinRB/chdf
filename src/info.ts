@@ -19,7 +19,7 @@ export const described = new WeakMap<readonly Col[], Described>();
 function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): Map<string, ColumnOrigin | undefined> {
   const chain: PlanNode[] = [];
   let node = root;
-  for (; "source" in node || node.kind === "join"; node = "source" in node ? node.source : node.left) chain.push(node);
+  for (; "source" in node || node.kind === "join" || node.kind === "union"; node = "source" in node ? node.source : node.kind === "join" ? node.left : node.inputs[0]!) chain.push(node);
   let at = new Map<string, ColumnOrigin | undefined>();
   if (node.kind === "scan") for (const col of sources.get(sourceKey(node.database, node.table)) ?? []) at.set(col.name, { database: node.database, table: node.table, column: col.name });
   // A loop down the chain and back up, so a long chain costs no stack (L13).
@@ -45,7 +45,19 @@ function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): 
         for (const [name, from] of origins(next.right, sources)) if (!next.on.includes(name)) at.set(was.has(name) ? name + next.rightSuffix : name, from);
         break;
       }
-      case "filter": case "sort": case "limit": case "distinct": case "annotate": case "expect": break;
+      case "union": {
+        // A column keeps its catalog origin (and declared/observed domain) only when every input shares that origin (§8.1).
+        const rest = next.inputs.slice(1).map((inp) => origins(inp, sources));
+        at = new Map([...was].map(([name, from]) => {
+          const same = from !== undefined && rest.every((other) => {
+            const o = other.get(name);
+            return o !== undefined && o.database === from.database && o.table === from.table && o.column === from.column;
+          });
+          return [name, same ? from : undefined];
+        }));
+        break;
+      }
+      case "filter": case "sort": case "limit": case "distinct": case "latestBy": case "annotate": case "expect": break;
       // What is not built has no origin traced through it yet.
       default: at = new Map([...was.keys()].map((name) => [name, undefined]));
     }

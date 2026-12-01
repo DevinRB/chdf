@@ -808,6 +808,41 @@ test("S17, L8 [fixture]: roll() over time SQL shapes across DateTime, DateTime64
   assert.deepEqual(mapFaults(qHostile, h.toIR()), []);
 });
 
+test("§5.2, L8 [fixture]: union() emits UNION ALL in first frame column order, materializes floats (#181), prunes columns, maps source spans, and quotes hostile identifiers (#234)", () => {
+  const a = tableRef("market", "a", { sym: t.String, px: t.Float64, qty: t.Int32 });
+  const b = tableRef("market", "b", { qty: t.Int32, px: t.Float64, sym: t.String });
+
+  // Column order follows the first input (`sym, px, qty`), float column wrapped in materialize().
+  const u = a.union(b);
+  const qu = u.sql();
+  assert.match(qu.sql, /UNION ALL/);
+  assert.match(qu.sql, /materialize\(/);
+  assert.match(qu.sql, /AS `sym`, .* AS `px`, .* AS `qty`/);
+  assert.deepEqual(mapFaults(qu, u.toIR()), []);
+
+  // Pass 2 column pruning narrows both union branches uniformly.
+  const pruned = a.union(b).select("sym");
+  const qp = pruned.sql();
+  assert.ok(!qp.sql.includes("`px`") && !qp.sql.includes("`qty`"), `dead columns pruned from both branches: ${qp.sql}`);
+  assert.ok(!qp.sql.includes("materialize("), "non-float pruned union omits materialize");
+  assert.deepEqual(mapFaults(qp, pruned.toIR()), []);
+
+  // 3-way union and nested union with ORDER BY / LIMIT inside branches.
+  const three = a.sortBy("qty").limit(1).union(b.sortBy("qty").limit(1), a.filter((r) => r.qty.gt(0)));
+  const q3 = three.sql();
+  assert.equal((q3.sql.match(/UNION ALL/g) ?? []).length, 2);
+  assert.deepEqual(mapFaults(q3, three.toIR()), []);
+
+  // L8: hostile identifiers and values never splice into SQL.
+  const ha = tableRef("db`1", "t\\a", { "k`1": t.String, "f`1": t.Float64 });
+  const hb = tableRef("db`1", "t\\b", { "f`1": t.Float64, "k`1": t.String });
+  const hu = ha.filter((r) => r["k`1"].ne("x'; DROP TABLE t; --")).union(hb).sortBy("k`1");
+  const qh = hu.sql();
+  assert.ok(!qh.sql.includes("DROP"));
+  assert.ok(qh.sql.includes("`k\\`1`") && qh.sql.includes("`f\\`1`"));
+  assert.deepEqual(mapFaults(qh, hu.toIR()), []);
+});
+
 
 
 

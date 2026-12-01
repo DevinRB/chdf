@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, unionSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -72,6 +72,8 @@ const resamples = Array.from({ length: CASES }, (_, i) => [i + 1, resampleSample
 const orderedRows = Array.from({ length: CASES }, (_, i) => [i + 1, orderedRowSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 /** The T3e rolling-time-window case of each seed (`rollTimeCase`): drawn here too, covering Date, DateTime, DateTime64, Nullable, and S17. */
 const rollTimes = Array.from({ length: CASES }, (_, i) => [i + 1, rollTimeSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
+/** The J3 union case of each seed (`unionCase`): drawn here too, so that Frame.union is reached and held to the interpreter. */
+const unions = Array.from({ length: CASES }, (_, i) => [i + 1, unionSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -227,8 +229,8 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  * compiles: the day a lowering lands, its line goes, and the generator and the interpreter take the verb on.
  */
 const NOT_COMPILED: readonly string[] = [
-  // Verbs: the as-of join and union (M2).
-  "Frame.asofJoin", "Frame.union",
+  // Verbs: the as-of join (M2).
+  "Frame.asofJoin",
   // The causal law, which checkCausal proves (M2).
   "law.causal",
 ];
@@ -744,6 +746,33 @@ test("S17 [property]: on generated tables of dates and times, roll() over time w
   assert.ok(rollTimes.length * 2 >= CASES, `${rollTimes.length} of ${CASES} T3e roll-time cases were compared`);
   for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T3e roll-time case held ${what}: ${JSON.stringify(held)}`);
   console.log(`T3e roll-times compared: ${rollTimes.length} of ${CASES}; ${JSON.stringify(held)}`);
+});
+
+test("§5.2 [property]: on generated tables, union() of 2–3 frames with reordered columns, constant -0/0 floats (#181), branch ORDER/LIMIT/DISTINCT/agg, nested unions, and column pruning agrees with the reference interpreter (#234)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "UNION ALL": /\bUNION ALL\b/,
+    "materialize float": /\bmaterialize\(/,
+    "3-way or nested": /\bUNION ALL\b.*\bUNION ALL\b/,
+    "branch LIMIT": /\bLIMIT \d+\)\s*UNION ALL/,
+    "branch DISTINCT": /\bSELECT DISTINCT\b.*\bUNION ALL\b/,
+    "branch GROUP BY": /\bGROUP BY\b.*\bUNION ALL\b/,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  for (const [seed, c] of unions) {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    const faults = mapFaults(compiled, frame.toIR());
+    assert.deepEqual(faults, [], `seed ${seed} union source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the unions`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: unions.length, open: 0, disagree: 0 });
+  assert.ok(unions.length * 2 >= CASES, `${unions.length} of ${CASES} J3 union cases were compared`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no J3 union case held ${what}: ${JSON.stringify(held)}`);
+  console.log(`J3 unions compared: ${unions.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {

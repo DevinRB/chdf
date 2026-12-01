@@ -9,7 +9,7 @@
 // `last()` (§11.3). Nothing here reads a clock: the report gives every question
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
-import { ago, count, desc, expr, law, param, rank, where, type CompiledQuery, type Plan } from "../src/index.ts";
+import { ago, count, desc, expr, law, lit, param, rank, t, where, type CompiledQuery, type Plan } from "../src/index.ts";
 import { db, sdb } from "./model.ts";
 
 const { issues, members, pulls, runs } = db.chdf;
@@ -439,5 +439,19 @@ export const questions: readonly Question[] = [
     // chdf lists no function for the start of a week, so the question calls the server's own (spec §5.5), which the catalog's
     // list of the server's functions vouches for, and states the type it gives.
     frame: () => sdb.chdf.issues.summarize({ by: "week", measures: ["opened"] }),
+  },
+  {
+    id: "open-work",
+    asks: "What work is open right now across both issues and pull requests, newest first?",
+    frame: () =>
+      issues
+        .filter((r) => r.state.is.open)
+        .select((r) => ({ kind: lit("issue", t.String), number: r.number, title: r.title, created_at: r.created_at }))
+        .union(
+          pulls
+            .filter((r) => r.state.is.open)
+            .select((r) => ({ created_at: r.created_at, title: r.title, number: r.number, kind: lit("pull", t.String) })),
+        )
+        .sortBy({ by: "created_at", dir: "desc" }, "kind", "number"),
   },
 ];
