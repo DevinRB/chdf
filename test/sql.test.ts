@@ -376,11 +376,11 @@ test("golden: the single-stage verbs share one SELECT wherever SQL's order of ev
   // (`optimize_redundant_comparisons`, decision 0038), and over no rows there would then be no row. A reduction kept as written is.
   assert.equal(
     trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ a: r.s.between(7, 0) })).sql().sql,
-    "SELECT ((_chdf_1.`_chdf_a0` >= {_chdf_p0:UInt64}) AND (_chdf_1.`_chdf_a0` <= {_chdf_p1:UInt64})) AS `a` FROM (SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
+    "SELECT toBool(((_chdf_1.`_chdf_a0` >= {_chdf_p0:UInt64}) AND (_chdf_1.`_chdf_a0` <= {_chdf_p1:UInt64}))) AS `a` FROM (SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1",
   );
   assert.equal(
     trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ a: r.s.between(7, 0) })).sql().sql,
-    "SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `s`, ((ifNull(sum(_chdf_0.`qty`), 0) >= {_chdf_p0:UInt64}) AND (ifNull(sum(_chdf_0.`qty`), 0) <= {_chdf_p1:UInt64})) AS `a` FROM `market`.`trades` AS _chdf_0",
+    "SELECT ifNull(sum(_chdf_0.`qty`), 0) AS `s`, toBool(((ifNull(sum(_chdf_0.`qty`), 0) >= {_chdf_p0:UInt64}) AND (ifNull(sum(_chdf_0.`qty`), 0) <= {_chdf_p1:UInt64}))) AS `a` FROM `market`.`trades` AS _chdf_0",
   );
   assert.equal(
     trades.groupBy("symbol").agg(() => ({ n: count() })).assign(() => ({ n: lit(1, t.UInt8) })).sql().sql,
@@ -525,7 +525,7 @@ test("golden: a list bound or empty beside a value that can be NULL writes the v
     // (x IN l): qty once, written in place.
     assert.equal(stages(qty.select((r) => ({ b: r["qty"]!.isIn(list) }))), 1);
   }
-  assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT \(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\) AS `b` /);
+  assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT toBool\(\(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\)\) AS `b` /);
 });
 
 test("golden: a reduction decision 0041 lowered writes its argument as often as its form does, and a column past the bound is read from the stage before where that is more than once (decision 0039 point 3, decision 0041)", () => {
@@ -607,14 +607,14 @@ test("golden: a table with a column named as an expression could be is read in a
 
 test("golden: a null test of what cannot be NULL is over toNullable, of what can it stays, and an empty list is a parameter sent empty, written as a bound one is: no lowering drops its argument (decision 0040)", () => {
   const nullable = tableRef("market", "n", { a: t.Int8, b: t.Nullable(t.Int8), arr: t.Array(t.Int8) });
-  assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT (toNullable(_chdf_0.`a`) IS NULL) AS `x`, (NOT (toNullable(_chdf_0.`a`) IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
-  assert.equal(nullable.select((r) => ({ x: r.b.isNull(), y: r.b.notNull() })).sql().sql, "SELECT (_chdf_0.`b` IS NULL) AS `x`, (NOT (_chdf_0.`b` IS NULL)) AS `y` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT toBool((toNullable(_chdf_0.`a`) IS NULL)) AS `x`, toBool((NOT (toNullable(_chdf_0.`a`) IS NULL))) AS `y` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.b.isNull(), y: r.b.notNull() })).sql().sql, "SELECT toBool((_chdf_0.`b` IS NULL)) AS `x`, toBool((NOT (_chdf_0.`b` IS NULL))) AS `y` FROM `market`.`n` AS _chdf_0");
   // An expression whose type cannot be NULL is tested over toNullable too; a composite, which cannot be made Nullable, stays as it is.
-  assert.equal(nullable.select((r) => ({ x: r.a.add(1).isNull() })).sql().sql, "SELECT (toNullable((_chdf_0.`a` + {_chdf_p0:Int8})) IS NULL) AS `x` FROM `market`.`n` AS _chdf_0");
-  assert.equal(nullable.select((r) => ({ x: r.arr.isNull() })).sql().sql, "SELECT (_chdf_0.`arr` IS NULL) AS `x` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.a.add(1).isNull() })).sql().sql, "SELECT toBool((toNullable((_chdf_0.`a` + {_chdf_p0:Int8})) IS NULL)) AS `x` FROM `market`.`n` AS _chdf_0");
+  assert.equal(nullable.select((r) => ({ x: r.arr.isNull() })).sql().sql, "SELECT toBool((_chdf_0.`arr` IS NULL)) AS `x` FROM `market`.`n` AS _chdf_0");
   // The empty list: a parameter typed as a bound list beside the argument, sent as the empty list; where the argument can be NULL, also asked whether it is NULL or the list is not empty (S27).
   const empty = nullable.select((r) => ({ v: r.a.isIn([]), w: r.b.isIn([]) })).sql();
-  assert.equal(empty.sql, "SELECT (_chdf_0.`a` IN {_chdf_p0:Array(Int8)}) AS `v`, ((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) AND materialize(notEmpty({_chdf_p1:Array(Int8)}))) AS `w` FROM `market`.`n` AS _chdf_0");
+  assert.equal(empty.sql, "SELECT toBool((_chdf_0.`a` IN {_chdf_p0:Array(Int8)})) AS `v`, toBool(((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) AND materialize(notEmpty({_chdf_p1:Array(Int8)})))) AS `w` FROM `market`.`n` AS _chdf_0");
   assert.deepEqual(empty.params, [{ name: "_chdf_p0", type: "Array(Int8)", value: [] }, { name: "_chdf_p1", type: "Array(Int8)", value: [] }]);
   assert.deepEqual(wireParams(empty), { _chdf_p0: "[]", _chdf_p1: "[]" });
   // Written or bound, one shape.

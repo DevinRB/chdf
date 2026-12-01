@@ -156,12 +156,6 @@ export function serverText(v: Exclude<Value, null>, ty: Ty): string {
 }
 
 /**
- * While the known disagreement `bool-as-uint8` stands, a boolean the server writes as 1 or 0 is taken
- * for true or false. Otherwise every assigned predicate would disagree and nothing else would be seen.
- */
-export const allowances = { boolAsUInt8: true };
-
-/**
  * The results of var, std, cov and corr, which a server computes by its own algorithm in Float64 and the reference exactly and
  * rounded once (decision 0041). One the algorithm gives exactly (0 where a side does not vary) is compared exactly; any other is
  * compared within this tolerance of the size the reference holds it to (`#statistic` in test/reference.ts). That size is the size
@@ -180,7 +174,6 @@ export const statistics = { compared: 0, exact: 0, largest: 0 };
 
 function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats?: Answer["floats"], record = false, approx = false): boolean {
   if (text === null || v === null) return text === null && v === null;
-  if (ty.kind === "bool" && allowances.boolAsUInt8 && (text === "1" || text === "0")) return (text === "1") === v;
   if (approx && ty.kind === "int") {
     const got = BigInt(text);
     const want = v as bigint;
@@ -197,10 +190,6 @@ function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats
       const parts = inner === "" ? [] : inner.split(",");
       if (parts.length !== vals.length) return false;
       return parts.every((part, i) => sameCell(part === "NULL" ? null : part, vals[i]!, item, reduced));
-    }
-    if (item.kind === "bool" && allowances.boolAsUInt8) {
-      const asBits = `[${vals.map((el) => (el === null ? "NULL" : el ? "1" : "0")).join(",")}]`;
-      return text === serverText(v, ty) || text === asBits;
     }
     return text === serverText(v, ty);
   }

@@ -7,7 +7,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Auth, Catalog, CatalogSnapshot, CompiledQuery, ParameterOptions, SealTarget, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
-import { fail } from "./errors.ts";
+import { ChdfError, fail } from "./errors.ts";
 import { Fr } from "./frame.ts";
 import { buildDoctorReport } from "./probe.ts";
 import { STATEMENTS, snapshotOf, typesOf, type Row } from "./pull.ts";
@@ -159,7 +159,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (!url) fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL).");
       const auth = authFromFlags(flags);
       const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
-      const { capabilities } = await transport.probe();
+      const warnings: string[] = [];
+      const isDenied = (err: unknown): boolean =>
+        err instanceof ChdfError && err.code === "E-SERVER" && (err.server?.code === 497 || /ACCESS_DENIED|Not enough privileges/i.test(err.message));
+      let serverVersion: string;
+      try {
+        serverVersion = (await transport.probe()).capabilities.serverVersion;
+      } catch (err) {
+        if (!isDenied(err)) throw err;
+        warnings.push("Warning: could not read server settings (ACCESS_DENIED 497); fell back to SELECT version().");
+        const vRows = await queryTextRows(transport, "SELECT version() AS v");
+        serverVersion = vRows[0]?.["v"] ?? "unknown";
+      }
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : [];
       if (!databases.length) {
@@ -167,20 +178,32 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         databases = [cur[0]?.["db"] ?? "default"];
       }
       const dbsParam = [{ name: "databases", type: "Array(String)", value: databases }];
+      const optionalRows = async (sqlText: string, label: string): Promise<readonly Row[] | undefined> => {
+        try {
+          return await queryTextRows(transport, sqlText);
+        } catch (err) {
+          if (!isDenied(err)) throw err;
+          warnings.push(`Warning: could not read ${label} (ACCESS_DENIED 497); omitted from snapshot.`);
+          return undefined;
+        }
+      };
       const [tables, columns, functions, combinators] = await Promise.all([
         queryTextRows(transport, STATEMENTS.tables, dbsParam),
         queryTextRows(transport, STATEMENTS.columns, dbsParam),
-        queryTextRows(transport, STATEMENTS.functions),
-        queryTextRows(transport, STATEMENTS.combinators),
+        optionalRows(STATEMENTS.functions, "system.functions (fn.*/aggFn.* calls will not compile against this snapshot)"),
+        optionalRows(STATEMENTS.combinators, "system.aggregate_function_combinators"),
       ]);
+      const withheld = tables.filter((row) => row["engine"] !== "Dictionary" && !row["definition"]).length;
+      if (withheld > 0) {
+        warnings.push(`Note: server withheld CREATE TABLE definitions for ${withheld} table(s); constraints were not read for those tables.`);
+      }
       const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
       const snapshot = snapshotOf({
-        serverVersion: capabilities.serverVersion,
+        serverVersion,
         pulledAt,
         tables,
         columns,
-        functions,
-        combinators,
+        ...(functions ? { functions, ...(combinators ? { combinators } : {}) } : {}),
         stats: flags["no-stats"] !== true,
       });
       const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
@@ -192,6 +215,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         mkdirSync(dirname(resolvedTypes), { recursive: true });
         writeFileSync(resolvedTypes, typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "chdf"), "utf8");
       }
+      for (const w of warnings) io.stderr(w);
       io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies) -> ${outPath} (version ${snapshot.catalogVersion})`);
       return 0;
     }

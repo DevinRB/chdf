@@ -520,7 +520,13 @@ export class Fr {
     const { search, match = "prefix", ignoreCase = true } = options;
     if (match !== "prefix" && match !== "contains") fail("E-TYPE", `${what}({ match }) is "prefix" or "contains", not ${String(match)}.`, { suggestion: 'Leave match out for "prefix".' });
     if (typeof ignoreCase !== "boolean") fail("E-TYPE", `${what}({ ignoreCase }) is true or false.`, { suggestion: "Leave ignoreCase out to match in either case." });
-    if (search === undefined) return this;
+    if (search === undefined) {
+      if (options.match !== undefined || options.ignoreCase !== undefined) {
+        const opt = options.match !== undefined ? "match" : "ignoreCase";
+        fail("E-TYPE", `${what}({ ${opt} }) only applies alongside search.`, { suggestion: "Pass search alongside match/ignoreCase, or remove the option." });
+      }
+      return this;
+    }
     const value = this.c[this.#has(column).name]!;
     if (value.rt.kind !== "string" && value.rt.kind !== "enum") fail("E-TYPE", `${what}({ search }) matches text, and ${column} is ${value.rt.text || value.rt.kind}, not a string or an Enum.`, { suggestion: "Search a column of strings or an Enum, or leave search out." });
     let needle: Ex;
@@ -538,8 +544,10 @@ export class Fr {
   /** One row per value with its row count, most frequent first (spec §4.4). */
   valueCounts(column: string, options: { order?: "count" | "value"; dropNull?: boolean; search?: unknown; match?: unknown; ignoreCase?: unknown } = {}): Fr {
     const key = this.#has(column);
+    if (options.dropNull !== undefined && typeof options.dropNull !== "boolean") fail("E-TYPE", "valueCounts({ dropNull }) takes true or false.");
+    const order = options.order === undefined ? "count" : choice(options.order, "valueCounts({ order })", "count", "value");
     const counted = this.#searched(column, options, "valueCounts").select(() => ({ value: this.c[key.name]! })).groupBy("value", { dropNull: options.dropNull === true }).agg(() => ({ count: count() }));
-    return options.order === "value"
+    return order === "value"
       ? counted.sortBy("value")
       : counted.sortBy({ by: "count", dir: "desc" }, "value");
   }
@@ -547,6 +555,7 @@ export class Fr {
   /** One row per distinct value, ordered by value, with no counts (spec §4.4, §12.2). */
   distinctValues(column: string, options: { dropNull?: boolean; search?: unknown; match?: unknown; ignoreCase?: unknown } = {}): Fr {
     const key = this.c[this.#has(column).name]!;
+    if (options.dropNull !== undefined && typeof options.dropNull !== "boolean") fail("E-TYPE", "distinctValues({ dropNull }) takes true or false.");
     const searched = this.#searched(column, options, "distinctValues");
     const kept = options.dropNull ? searched.filter(key.notNull()) : searched;
     return kept.select(() => ({ value: key })).distinct().sortBy("value");
@@ -823,6 +832,7 @@ export class Fr {
     const codec = options?.codec === undefined
       ? "row_binary"
       : choice(options.codec, "codec", "row_binary", "arrow_uncompressed", "arrow_lz4_worker", "arrow_zstd_worker", "json_compact") as Codec;
+    if (codec === "json_compact") notYet('sql({ codec: "json_compact" })', "JSON is not a result codec of chdf (decision 0029); use row_binary or an Arrow codec.");
     return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), {
       rewrites: options?.rewrites !== false,
       ...(now === undefined ? {} : { now }),

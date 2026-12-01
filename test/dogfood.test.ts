@@ -199,17 +199,17 @@ const row = (id: string, number: string): Record<string, string | null> | undefi
 test("the report writes an issue or a pull request number as #n, so the host links it", () => {
   const text = render(answers, coverage(), "Fixture.");
   assert.match(text, /### Ready to pick up\n\n\| number \|[^\n]*\n[^\n]*\n\| #4 \| E2: Codecs \|/);
-  assert.match(text, /\| #3 \| E1: Namespaces and completion \| M0 \| ada \| #14 \| 0 \|/, "the closing pull request is a reference too");
-  assert.match(text, /\| #17 \| E3: The type table \| M0 \| grace \|  \| 1 \|/, "no pull request is an empty cell, not #");
+  assert.match(text, /\| #3 \| E1: Namespaces and completion \| M0 \| ada \| #14 \| false \|/, "the closing pull request is a reference too");
+  assert.match(text, /\| #17 \| E3: The type table \| M0 \| grace \|  \| true \|/, "no pull request is an empty cell, not #");
   assert.doesNotMatch(text, /\| #\d+ \| #?\d+ \| \d+ \| #/, "counts are not references");
 });
 
 test("question doing: a claim shows its holder, its pull request, and whether it is stale", async () => {
-  assert.deepEqual({ ...row("doing", "3") }, { number: "3", title: "E1: Namespaces and completion", milestone: "M0", assignee: "ada", pull: "14", stale: "0" }, "its pull request moved yesterday, so the claim is fresh");
-  assert.deepEqual({ ...row("doing", "17") }, { number: "17", title: "E3: The type table", milestone: "M0", assignee: "grace", pull: null, stale: "1" }, "four days with no activity");
+  assert.deepEqual({ ...row("doing", "3") }, { number: "3", title: "E1: Namespaces and completion", milestone: "M0", assignee: "ada", pull: "14", stale: "false" }, "its pull request moved yesterday, so the claim is fresh");
+  assert.deepEqual({ ...row("doing", "17") }, { number: "17", title: "E3: The type table", milestone: "M0", assignee: "grace", pull: null, stale: "true" }, "four days with no activity");
   // Stale is measured from the instant the question is given, not from a clock.
   const earlier = await ask(questions.find((q) => q.id === "doing")!, engine, "2026-11-23T12:00:00Z");
-  assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["0", "0"], "two days after the last activity nothing is stale");
+  assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["false", "false"], "two days after the last activity nothing is stale");
   // A relative time in the plan, and no instant written into the SQL: the report gives it (§11.3, #79).
   assert.match(earlier.sql ?? "", /< \{_chdf_ago0:DateTime64\(9, 'UTC'\)\}/);
   assert.deepEqual(earlier.params?.at(-1), { name: "_chdf_ago0", type: "DateTime64(9, 'UTC')", value: "1795176000000000000" });

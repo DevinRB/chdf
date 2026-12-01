@@ -112,7 +112,7 @@ test("L3 [fixture]: in the source map (§10) a moved predicate maps to its filte
   assert.equal(sql({ codec: "arrow_uncompressed" }), undefined);
   assert.equal(sql({ codec: "row_binary" }), undefined);
   assert.equal(sql({ codec: 42 })?.code, "E-TYPE");
-  assert.equal(sql({ codec: "json_compact" }), undefined);
+  assert.equal(sql({ codec: "json_compact" })?.code, "E-CAPABILITY");
 });
 
 /** Every entry of the source map with pass 2 has the position, as written, of the entry at its path without it. */

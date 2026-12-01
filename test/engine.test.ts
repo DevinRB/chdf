@@ -278,7 +278,7 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039, point 9): a com
   ]);
   // The empty isIn reads its argument as every isIn does (decision 0040), so price reads price and stays in one stage; total is 11, 21, 31, 41.
   hygienic("the empty list reads its argument: assign({ price: price.isIn([]), total: price + 1 })", trades.assign((r) => ({ price: r.price.isIn([]), total: r.price.add(1) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("total"), [
-    { price: "0", total: "21" }, { price: "0", total: "31" }, { price: "0", total: "41" },
+    { price: "false", total: "21" }, { price: "false", total: "31" }, { price: "false", total: "41" },
   ]);
   // Nothing else reads price: qty is 5, 1, 2, 3 and price 10, 2, 4, 6.
   hygienic("assign({ price: qty * 2 }) where nothing else reads price", trades.select("symbol", "qty").assign((r) => ({ price: r.qty.mul(2) })).filter((r) => r.price.gt(4)).sortBy("price"), [
@@ -321,8 +321,8 @@ test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a 
   for (const enable_positional_arguments of both) {
     for (const enable_analyzer of both) {
       const settings = { enable_positional_arguments, enable_analyzer };
-      assert.deepEqual(db.run(sorted, settings), [{ symbol: "SPY", none: "0" }, { symbol: "QQQ", none: "0" }, { symbol: "QQQ", none: "0" }, { symbol: "SPY", none: "0" }]);
-      assert.deepEqual(db.run(grouped, settings), [{ none: "0", n: "4" }]);
+      assert.deepEqual(db.run(sorted, settings), [{ symbol: "SPY", none: "false" }, { symbol: "QQQ", none: "false" }, { symbol: "QQQ", none: "false" }, { symbol: "SPY", none: "false" }]);
+      assert.deepEqual(db.run(grouped, settings), [{ none: "false", n: "4" }]);
     }
   }
   // What it replaces: the bare literal in a key is a position, error 36, under the analyzer. The old analyzer, run with it off, reads
@@ -352,9 +352,9 @@ test("§10 staging [fixture]: after a reduction of every row, a column built fro
   for (const frame of [derived.select("t"), derived.drop("s"), derived.drop("s").rename({ t: "u" })]) {
     const [row, ...more] = db.run(frame);
     assert.equal(more.length, 0, frame.sql().sql);
-    assert.deepEqual(Object.values(row!), ["0"]);
+    assert.deepEqual(Object.values(row!), ["false"]);
   }
-  assert.deepEqual(db.run(trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))), [{ t: "0" }]);
+  assert.deepEqual(db.run(trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))), [{ t: "false" }]);
 });
 
 /**
@@ -437,30 +437,30 @@ test("§10 lowering [fixture]: isNull() and notNull() of a column that cannot be
 });
 
 test("S27 [fixture]: the empty isIn as an output beside a WHERE that folds, and beside one that keeps rows, under both analyzers (decision 0040)", () => {
-  // No row: the list is empty. qty over 2 keeps 5 and 3, and v is 0 in each, as every isIn arrives (UInt8).
+  // No row: the list is empty. qty over 2 keeps 5 and 3, and v is false in each (#78).
   const marked = trades.assign((r) => ({ v: r.qty.isIn([]) }));
   for (const enable_analyzer of both) {
     assert.deepEqual(db.run(marked.filter((r) => [r.qty.gt(0), r.qty.isIn([])]).select("qty", "v"), { enable_analyzer }), [], `analyzer ${enable_analyzer}`);
-    assert.deepEqual(db.run(marked.filter((r) => r.qty.gt(2)).select("qty", "v").sortBy("qty"), { enable_analyzer }), [{ qty: "3", v: "0" }, { qty: "5", v: "0" }], `analyzer ${enable_analyzer}`);
+    assert.deepEqual(db.run(marked.filter((r) => r.qty.gt(2)).select("qty", "v").sortBy("qty"), { enable_analyzer }), [{ qty: "3", v: "false" }, { qty: "5", v: "false" }], `analyzer ${enable_analyzer}`);
   }
 });
 
 test("S4 [fixture]: a reduction of every row whose only measure is a null test or an empty isIn of a reduction is one row, over rows and over none, whatever the analyzer (decision 0040)", () => {
-  // trades has four rows; its empty twin none. qty's sum is never NULL and no number is in the empty list: 0 in the one row.
+  // trades has four rows; its empty twin none. qty's sum is never NULL and no number is in the empty list: false in the one row.
   db.exec("CREATE TABLE market.trades_none AS market.trades");
   const none = tableRef("market", "trades_none", { qty: t.UInt32, fee: t.Nullable(t.Float64) });
   for (const [what, table] of [["over rows", trades], ["over none", none]] as const) {
     const frame = table as unknown as typeof none;
     for (const enable_analyzer of both) {
-      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isNull() })), { enable_analyzer }), [{ z: "0" }], `${what}: isNull of a sum, analyzer ${enable_analyzer}`);
-      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isIn([]) })), { enable_analyzer }), [{ z: "0" }], `${what}: an empty isIn of a sum, analyzer ${enable_analyzer}`);
-      assert.deepEqual(db.run(frame.agg(() => ({ z: count().isIn([]) })), { enable_analyzer }), [{ z: "0" }], `${what}: an empty isIn of count(), analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isNull() })), { enable_analyzer }), [{ z: "false" }], `${what}: isNull of a sum, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(frame.agg((r) => ({ z: r.qty.sum().isIn([]) })), { enable_analyzer }), [{ z: "false" }], `${what}: an empty isIn of a sum, analyzer ${enable_analyzer}`);
+      assert.deepEqual(db.run(frame.agg(() => ({ z: count().isIn([]) })), { enable_analyzer }), [{ z: "false" }], `${what}: an empty isIn of count(), analyzer ${enable_analyzer}`);
     }
   }
 });
 
 test("S27 [fixture]: a group key that is isIn of a list beside a value that can be NULL, bound empty, written empty or holding a value, beside a measure that reads the value, is right whatever the analyzer (seed 3550, decision 0040)", () => {
-  // Rows (NULL, 1), (2, 2), (3, 3) of (n, c), and an empty twin. No value is in the empty list, NULL included: one group, 0, whose
+  // Rows (NULL, 1), (2, 2), (3, 3) of (n, c), and an empty twin. No value is in the empty list, NULL included: one group, false, whose
   // sum of n is 2 + 3. In [2]: NULL is NULL's own group (the sum of no value is 0), 2 is in it, 3 is not.
   db.exec("CREATE TABLE market.guarded (n Nullable(Int8), c Int8) ENGINE = Memory");
   db.exec("INSERT INTO market.guarded VALUES (NULL, 1), (2, 2), (3, 3)");
@@ -476,10 +476,10 @@ test("S27 [fixture]: a group key that is isIn of a list beside a value that can 
     for (const enable_analyzer of both) {
       // transform_null_in would make NULL IN [2] false, where S27 says NULL (#145): held at the server's default here, by name.
       const settings = { enable_analyzer, transform_null_in: 0 };
-      const empty = due ? [{ b: "0", s: "5", k: "3" }] : [];
+      const empty = due ? [{ b: "false", s: "5", k: "3" }] : [];
       assert.deepEqual(db.run(written, settings), empty, `${name}: the written empty list, analyzer ${enable_analyzer}`);
       assert.deepEqual(db.run(bound.bind({ l: [] }), settings), empty, `${name}: a list bound empty, analyzer ${enable_analyzer}`);
-      const holding = due ? [{ b: "0", s: "3", k: "1" }, { b: "1", s: "2", k: "1" }, { b: null, s: "0", k: "1" }] : [];
+      const holding = due ? [{ b: "false", s: "3", k: "1" }, { b: "true", s: "2", k: "1" }, { b: null, s: "0", k: "1" }] : [];
       assert.deepEqual(byKey(db.run(bound.bind({ l: [2] }), settings)), byKey(holding), `${name}: a list bound to [2], analyzer ${enable_analyzer}`);
     }
   }
@@ -1288,9 +1288,9 @@ test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written
   };
   const kept = (list: number[], enable_analyzer: 0 | 1) => db.run(nulls.filter((r) => r.v.isIn(param("l")).not()).bind({ l: list }).select("k"), { enable_analyzer }).map((row) => row["k"]).sort();
   for (const enable_analyzer of both) {
-    // Empty, written or bound, the list is a parameter sent empty, guarded beside a value that can be NULL: 0, never NULL (decision 0040).
-    assert.deepEqual(shown([], enable_analyzer), ["0 0", "0 0", "0 0"]);
-    assert.deepEqual(shown([1], enable_analyzer), ["NULL NULL", "1 1", "0 0"]);
+    // Empty, written or bound, the list is a parameter sent empty, guarded beside a value that can be NULL: false, never NULL (decision 0040, #78).
+    assert.deepEqual(shown([], enable_analyzer), ["false false", "false false", "false false"]);
+    assert.deepEqual(shown([1], enable_analyzer), ["NULL NULL", "true true", "false false"]);
     assert.deepEqual(kept([], enable_analyzer), ["1", "2", "3"]);
     assert.deepEqual(kept([1], enable_analyzer), ["3"]);
     // Left for whoever runs it, the list is the same criterion behind its flag.
@@ -1555,7 +1555,7 @@ test("S13 [fixture]: a NULL operand is NULL whatever is stored under it: beside 
   const reduced = under.groupBy("k").agg((r) => ({ mean: r.n38.mean(), wavg: r.n38.wavg(r.u), wide: r.n9.wavg(r.nu256), by: r.d38.wavg(r.n76) })).sortBy("k");
   for (const settings of NUMERIC) {
     assert.deepEqual(db.run(rows, settings), [
-      { k: "0", difference: "-1.5", sum: "3.5", product: "3", wide: "4.5", other: "1.5", quotient: "0.75", over: "0.5", by: "1.3333333333", whole: "2", both: "0.5", tiny: "1", less: "1", same: "0" },
+      { k: "0", difference: "-1.5", sum: "3.5", product: "3", wide: "4.5", other: "1.5", quotient: "0.75", over: "0.5", by: "1.3333333333", whole: "2", both: "0.5", tiny: "1", less: "true", same: "false" },
       { k: "1", difference: null, sum: null, product: null, wide: null, other: null, quotient: null, over: null, by: null, whole: null, both: null, tiny: null, less: null, same: null },
     ], JSON.stringify(settings));
     assert.deepEqual(db.run(reduced, settings), [{ k: "0", mean: "1.5", wavg: "1.5", wide: "1.5", by: "2" }, { k: "1", mean: null, wavg: null, wide: null, by: null }], JSON.stringify(settings));
@@ -1680,16 +1680,16 @@ test("S27 [fixture]: a decimal beside an integer, and beside a decimal of other 
   for (const settings of NUMERIC) {
     for (const first of ["decimal", "integer"] as const) {
       const rows = db.run(frame(first).filter((r) => r.k.le(3)), settings);
-      for (const row of rows) for (const d of DECIMALS) for (const op of OPS) assert.equal(INTS.map((i) => row[`${d} ${op} ${i}`]).join(""), due[row["k"]!]![op], `${JSON.stringify(settings)}: row ${row["k"]}, ${d} ${op}, the ${first} first`);
+      for (const row of rows) for (const d of DECIMALS) for (const op of OPS) assert.equal(INTS.map((i) => (row[`${d} ${op} ${i}`] === "true" ? "1" : row[`${d} ${op} ${i}`] === "false" ? "0" : String(row[`${d} ${op} ${i}`]))).join(""), due[row["k"]!]![op], `${JSON.stringify(settings)}: row ${row["k"]}, ${d} ${op}, the ${first} first`);
     }
     // Two decimals of different places: 0.5 and 1.5 at two, four and ten places beside 0.5 at 38, and 10^28 - 1 beside it, which 26.8
     // answers wrongly as it stands. A NULL on one side is NULL.
     const places = beside.select((r) => ({ k: r.k, a: r.d9.gt(r.s38), b: r.d18.le(r.s38), c: r.d38.lt(r.s38), d: r.s38.lt(r.d38), e: r.d9.eq(r.d18), f: r.d18.ne(r.d38), g: r.n9.ge(r.s38), h: r.n9.lt(r.i64), same: r.d9.eq(r.n9) })).sortBy("k");
     assert.deepEqual(db.run(places, settings), [
-      { k: "1", a: "1", b: "0", c: "0", d: "1", e: "1", f: "0", g: "1", h: "0", same: "1" },
-      { k: "2", a: "1", b: "0", c: "0", d: "1", e: "1", f: "0", g: null, h: null, same: null },
-      { k: "3", a: "0", b: "1", c: "1", d: "0", e: "1", f: "0", g: "0", h: "0", same: "1" },
-      { k: "4", a: "0", b: "1", c: "0", d: "1", e: "1", f: "1", g: "1", h: "1", same: "1" },
+      { k: "1", a: "true", b: "false", c: "false", d: "true", e: "true", f: "false", g: "true", h: "false", same: "true" },
+      { k: "2", a: "true", b: "false", c: "false", d: "true", e: "true", f: "false", g: null, h: null, same: null },
+      { k: "3", a: "false", b: "true", c: "true", d: "false", e: "true", f: "false", g: "false", h: "false", same: "true" },
+      { k: "4", a: "false", b: "true", c: "false", d: "true", e: "true", f: "true", g: "true", h: "true", same: "true" },
     ], JSON.stringify(settings));
   }
 });
@@ -2546,8 +2546,8 @@ test("S19 [fixture]: A18 string and byte built-ins operate by character vs byte 
     .sortBy("k");
   for (const settings of REDUCTION_SETTINGS) {
     assert.deepEqual(db.run(q, settings), [
-      { k: "1", slen: "4", blen: "5", up: "CAFÉ", sl: "afé", bsl: "caf", ew: "1", lk1: "1", lk2: "0", lk_esc: "0", nlen: "6", nup: "ÉTÉ 日本", fslen: "4", fblen: "4", fup: "AB\0\0", few: "1", fsl: "ab\0", fbsl: "ab\0" },
-      { k: "2", slen: "7", blen: "7", up: "A_B%C.D", sl: "_b%", bsl: "a_b", ew: "0", lk1: "0", lk2: "0", lk_esc: "1", nlen: null, nup: null, fslen: "4", fblen: "4", fup: "XY\0Z", few: "0", fsl: "xy\0", fbsl: "xy\0" },
+      { k: "1", slen: "4", blen: "5", up: "CAFÉ", sl: "afé", bsl: "caf", ew: "true", lk1: "true", lk2: "false", lk_esc: "false", nlen: "6", nup: "ÉTÉ 日本", fslen: "4", fblen: "4", fup: "AB\0\0", few: "true", fsl: "ab\0", fbsl: "ab\0" },
+      { k: "2", slen: "7", blen: "7", up: "A_B%C.D", sl: "_b%", bsl: "a_b", ew: "false", lk1: "false", lk2: "false", lk_esc: "true", nlen: null, nup: null, fslen: "4", fblen: "4", fup: "XY\0Z", few: "false", fsl: "xy\0", fbsl: "xy\0" },
     ], JSON.stringify(settings));
   }
 });
@@ -2587,8 +2587,8 @@ test("S27 [fixture]: A18 array built-ins (incl. lambdas with outer captures and 
     .sortBy("k");
   for (const settings of REDUCTION_SETTINGS) {
     assert.deepEqual(db.run(q, settings), [
-      { k: "1", alen: "3", a1: "1", alast: "3", a0: null, aoob: null, has2: "1", has9: "0", hasZero: "1", mapped: "[11,12,13]", filtered: "[5]", mhit: "7", mmiss: null, nmhit: "hi", nmnull: null, nmmiss: null, mks: "['a','b']" },
-      { k: "2", alen: "0", a1: null, alast: null, a0: null, aoob: null, has2: "0", has9: "0", hasZero: "0", mapped: "[]", filtered: "[]", mhit: null, mmiss: null, nmhit: null, nmnull: null, nmmiss: null, mks: "[]" },
+      { k: "1", alen: "3", a1: "1", alast: "3", a0: null, aoob: null, has2: "true", has9: "false", hasZero: "true", mapped: "[11,12,13]", filtered: "[5]", mhit: "7", mmiss: null, nmhit: "hi", nmnull: null, nmmiss: null, mks: "['a','b']" },
+      { k: "2", alen: "0", a1: null, alast: null, a0: null, aoob: null, has2: "false", has9: "false", hasZero: "false", mapped: "[]", filtered: "[]", mhit: null, mmiss: null, nmhit: null, nmnull: null, nmmiss: null, mks: "[]" },
     ], JSON.stringify(settings));
   }
 });
@@ -2616,9 +2616,9 @@ test("A18 [fixture]: when(), fillNull(), isNaN(), nanToNull(), and Frame.nanToNu
   assert.equal(described.types["filled"], "Int32", "fillNull with non-null fill returns non-nullable Int32");
   for (const settings of REDUCTION_SETTINGS) {
     assert.deepEqual(db.run(q, settings), [
-      { k: "1", filled: "10", w1: "big", w2: "big", w3: "10", fnan: "0", nfnan: "1", fc: "1.5", nfc: null },
-      { k: "2", filled: "-1", w1: "else", w2: null, w3: "99", fnan: "1", nfnan: "0", fc: null, nfc: "-0" },
-      { k: "3", filled: "0", w1: "zero", w2: null, w3: "99", fnan: "0", nfnan: null, fc: "inf", nfc: null },
+      { k: "1", filled: "10", w1: "big", w2: "big", w3: "10", fnan: "false", nfnan: "true", fc: "1.5", nfc: null },
+      { k: "2", filled: "-1", w1: "else", w2: null, w3: "99", fnan: "true", nfnan: "false", fc: null, nfc: "-0" },
+      { k: "3", filled: "0", w1: "zero", w2: null, w3: "99", fnan: "false", nfnan: null, fc: "inf", nfc: null },
     ], JSON.stringify(settings));
   }
   assert.deepEqual(db.run(tbl.nanToNull().sortBy("k")), [
@@ -3737,6 +3737,73 @@ test("§5.2 [fixture]: union() aligns columns to first input, preserves -0 vs 0 
   const diffOrigin = model.db.market.u_left.union(model.db.market.u_right).info();
   assert.equal(diffOrigin.fields.find((f: any) => f.name === "sym")?.origin, undefined);
 });
+
+test("§6.1 [fixture]: computed Bool expressions carry ClickHouse Bool / Nullable(Bool) / Array(Bool) column types and true/false values across projections, groupBy, distinct, union, window, shift, cast, and latestBy (#78)", () => {
+  db.exec("CREATE TABLE market.bool78 (id UInt8, n Nullable(Int32), s String, a Array(Int32), b Bool) ENGINE = Memory");
+  db.exec("INSERT INTO market.bool78 VALUES (1, 10, 'abc', [1, 2], true), (2, NULL, 'xyz', [0, 5], false)");
+  const tbl = tableRef("market", "bool78", { id: t.UInt8, n: t.Nullable(t.Int32), s: t.String, a: t.Array(t.Int32), b: t.Bool }).expect(law.unique("id"), { assume: true });
+
+  const q = tbl
+    .select((r) => ({
+      id: r.id,
+      cmp: r.id.gt(1),
+      ncmp: r.n.gt(5),
+      neg: r.b.not(),
+      both: r.b.and(r.id.eq(1)),
+      isnull: r.n.isNull(),
+      sw: r.s.str.startsWith("a"),
+      has2: r.a.arr.contains(2),
+      mapped: r.a.arr.map((x) => x.gt(1)),
+      filled: r.n.gt(5).fillNull(false),
+      asStr: r.id.gt(1).cast(t.String),
+      asBool: r.id.gt(1).cast(t.Bool),
+      lagged: r.id.gt(1).shift(1, { orderBy: "id" }),
+      wlast: r.id.gt(1).last({ orderBy: "id" }).over({}),
+    }))
+    .sortBy("id");
+  const compiled = q.sql();
+  const described = db.typed(compiled.sql, wireParams(compiled));
+  assert.deepEqual(described.types, {
+    id: "UInt8",
+    cmp: "Bool",
+    ncmp: "Nullable(Bool)",
+    neg: "Bool",
+    both: "Bool",
+    isnull: "Bool",
+    sw: "Bool",
+    has2: "Bool",
+    mapped: "Array(Bool)",
+    filled: "Bool",
+    asStr: "String",
+    asBool: "Bool",
+    lagged: "Nullable(Bool)",
+    wlast: "Nullable(Bool)",
+  });
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(q, settings), [
+      { id: "1", cmp: "false", ncmp: "true", neg: "false", both: "true", isnull: "false", sw: "true", has2: "true", mapped: "[false,true]", filled: "true", asStr: "false", asBool: "false", lagged: null, wlast: "true" },
+      { id: "2", cmp: "true", ncmp: null, neg: "true", both: "false", isnull: "true", sw: "false", has2: "false", mapped: "[false,true]", filled: "false", asStr: "true", asBool: "true", lagged: "false", wlast: "true" },
+    ], JSON.stringify(settings));
+  }
+
+  // Union combining native Bool column with computed Bool expression preserves Bool type without UInt8 widening.
+  const u = tbl.select((r) => ({ id: r.id.cast(t.UInt16), flag: r.b })).union(tbl.select((r) => ({ id: r.id.add(10), flag: r.id.gt(1) }))).sortBy("id");
+  const uCompiled = u.sql();
+  assert.equal(db.typed(uCompiled.sql, wireParams(uCompiled)).types["flag"], "Bool");
+  assert.deepEqual(db.run(u), [
+    { id: "1", flag: "true" },
+    { id: "2", flag: "false" },
+    { id: "11", flag: "false" },
+    { id: "12", flag: "true" },
+  ]);
+
+  // latestBy over a computed Bool column preserves Bool type.
+  const lb = tbl.assign((r) => ({ big: r.id.gt(1) })).latestBy({ key: "big", orderBy: "id" }).select("big", "id").sortBy("id");
+  const lbCompiled = lb.sql();
+  assert.equal(db.typed(lbCompiled.sql, wireParams(lbCompiled)).types["big"], "Bool");
+  assert.deepEqual(db.run(lb), [{ big: "false", id: "1" }, { big: "true", id: "2" }]);
+});
+
 
 
 
