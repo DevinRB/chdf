@@ -12,7 +12,7 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, Codec, FixedDuration } from "../spec/contracts.ts";
+import type { Advisory, Codec, Duration, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
@@ -38,8 +38,12 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|call|aggCall|raw)$/;
-/** The built-ins the printer lowers (spec §5.1, A18). Temporal built-ins wait for T2. */
-const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|arr\.(len|at|contains|map|filter)|keys)$/;
+/** The built-ins the printer lowers (spec §5.1, A18, T5). */
+const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second)|arr\.(len|at|contains|map|filter)|keys|plus|minus)$/;
+const DAY = 86_400_000_000_000n;
+const INT64_MAX = 9_223_372_036_854_775_807n;
+const INT128_MAX = (1n << 127n) - 1n;
+const durationText = (d: Duration): string => (d.kind === "calendar" ? `${d.months}mo` : `${d.ns}ns`);
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
 const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank)$/;
 /** The options a lowered kernel may carry (including `approx` on nunique and quantile, S11). */
@@ -131,7 +135,8 @@ function compiles(root: PlanNode, first = false): void {
     // The roles a declaration holds and the laws an `expect` states are data: a measure has a kind and so has a law, and neither is a node.
     if (node.kind === "annotate" || node.kind === "expect") todo.push((value as { source: unknown }).source);
     // What depends on the order of rows, passed over now, and every reduction have their expressions looked into, and not their scope
-    // or their options, which are data.
+    // or their options, which are data. A built-in's options (durations, zones) are data too.
+    else if (node.kind === "builtin") todo.push(...(value as Extract<Node, { kind: "builtin" }>).args);
     else if (ordered || node.kind === "agg" || node.kind === "window") todo.push(...expressionsOf(value as Node));
     // Pushed one by one: a list may be longer than a call takes arguments.
     else for (const part of Object.values(value)) todo.push(part);
@@ -432,6 +437,34 @@ class Binder {
             this.#vars.set(paramName, elem);
             try { return this.ex(lam.body, c, false); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
           });
+        }
+        if (/^dt\.(year|month|day|hour|minute|second|floor)$/.test(node.name) || node.name === "plus" || node.name === "minus") {
+          if (hay.rt.kind === "any") return fail("E-TYPE", `${node.name} needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+          if (node.name === "dt.minute" || node.name === "dt.second") return dyn["dt"]![method!]!();
+          if (/^dt\.(year|month|day|hour)$/.test(node.name)) {
+            return node.options.tz !== undefined ? dyn["dt"]![method!]!({ tz: node.options.tz }) : dyn["dt"]![method!]!();
+          }
+          if (node.name === "dt.floor") {
+            const step = node.options.every!;
+            const built = node.options.tz !== undefined ? dyn["dt"]!["floor"]!(durationText(step), { tz: node.options.tz }) : dyn["dt"]!["floor"]!(durationText(step));
+            if (hay.rt.kind === "time" && step.kind === "fixed") {
+              const ns = BigInt(step.ns);
+              const tickNs = 10n ** BigInt(9 - (hay.rt.precision ?? 0));
+              if (ns % DAY !== 0n && ns % tickNs !== 0n && tickNs % ns !== 0n) {
+                return notYet(`Compiling dt.floor() with step ${step.ns}ns on ${hay.rt.text}`);
+              }
+              if (ns % DAY === 0n && ns / DAY > INT64_MAX) return fail("E-TYPE", `dt.floor() step ${step.ns}ns exceeds Int64 days.`);
+              if (ns % DAY !== 0n && ns % tickNs === 0n && ns / tickNs > INT128_MAX) return fail("E-TYPE", `dt.floor() step ${step.ns}ns exceeds Int128 ticks.`);
+            }
+            return built;
+          }
+          const len = node.options.length!;
+          const text = durationText(len);
+          const built = node.name === "plus" ? hay.plus(text) : hay.minus(text);
+          if (len.kind === "fixed" && BigInt(len.ns) / 1_000_000_000n > INT64_MAX) {
+            return fail("E-TYPE", `${node.name}() length ${len.ns}ns exceeds Int64 seconds.`);
+          }
+          return built;
         }
         return notYet(`Compiling ${node.name}()`);
       }

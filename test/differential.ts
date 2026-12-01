@@ -11,8 +11,8 @@ import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import type { RType } from "../src/types.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
-import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
+import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, temporalCase, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { interpret, parseType, wallParts, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
 
@@ -49,12 +49,22 @@ const hex = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(1
 /** A day number as the server writes a date. */
 const dayText = (days: bigint): string => new Date(Number(days) * 86_400_000).toISOString().slice(0, 10);
 
-/** Ticks since the epoch as the server writes an instant in UTC. */
-function instantText(ticks: bigint, digits: number): string {
+const zoneOf = (ty: Ty): string | undefined => /'([^']*)'\)$/.exec(ty.text)?.[1];
+const pad2 = (n: number): string => String(n).padStart(2, "0");
+
+/** Ticks since the epoch as the server writes an instant in `tz` (default UTC). */
+function instantText(ticks: bigint, digits: number, tz = "UTC"): string {
   const per = 10n ** BigInt(digits);
   const seconds = ticks / per - (ticks % per < 0n ? 1n : 0n);
-  const whole = new Date(Number(seconds) * 1000).toISOString().slice(0, 19).replace("T", " ");
-  return digits ? `${whole}.${String(ticks - seconds * per).padStart(digits, "0")}` : whole;
+  const frac = ticks - seconds * per;
+  let whole: string;
+  if (tz === "UTC") {
+    whole = new Date(Number(seconds) * 1000).toISOString().slice(0, 19).replace("T", " ");
+  } else {
+    const w = wallParts(seconds, tz);
+    whole = `${String(w.y).padStart(4, "0")}-${pad2(w.m)}-${pad2(w.d)} ${pad2(w.h)}:${pad2(w.mi)}:${pad2(w.s)}`;
+  }
+  return digits ? `${whole}.${String(frac).padStart(digits, "0")}` : whole;
 }
 
 /** One cell as an expression of an INSERT. Nothing the generator drew is spliced: text travels as hex and floats as their bytes. */
@@ -69,7 +79,14 @@ export function cellSql(text: string | null, ty: Ty): string {
     }
     case "string": case "enum": return `CAST(unhex('${hex(new TextEncoder().encode(text))}') AS ${ty.text})`;
     case "date": return `CAST('${dayText(BigInt(text))}' AS ${ty.text})`;
-    case "time": return `CAST('${instantText(BigInt(text), ty.scale)}' AS ${ty.text})`;
+    case "time": {
+      const tz = zoneOf(ty);
+      if (tz && tz !== "UTC") {
+        const utcType = ty.text.startsWith("DateTime64") ? `DateTime64(${ty.scale}, 'UTC')` : "DateTime('UTC')";
+        return `toTimeZone(CAST('${instantText(BigInt(text), ty.scale)}' AS ${utcType}), '${tz}')`;
+      }
+      return `CAST('${instantText(BigInt(text), ty.scale)}' AS ${ty.text})`;
+    }
     case "array": {
       const items = JSON.parse(text) as (string | null)[];
       return items.length ? `CAST([${items.map((el) => cellSql(el, ty.item!)).join(", ")}] AS ${ty.text})` : `CAST([] AS ${ty.text})`;
@@ -131,7 +148,7 @@ export function serverText(v: Exclude<Value, null>, ty: Ty): string {
       return n < 0n ? `-${text}` : text;
     }
     case "date": return dayText(v as bigint);
-    case "time": return instantText(v as bigint, ty.scale);
+    case "time": return instantText(v as bigint, ty.scale, zoneOf(ty) ?? "UTC");
     case "array": return `[${(v as readonly Value[]).map((el) => serverElement(el, ty.item!)).join(",")}]`;
     case "map": return `{${(v as readonly (readonly [Value, Value])[]).map(([k, val]) => `${serverElement(k, ty.key!)}:${serverElement(val, ty.item!)}`).join(",")}}`;
     default: return String(v);
@@ -313,12 +330,25 @@ export class Lab {
     const types = c.columns.map(([, type]) => parseType(type));
     // A NULL of a number is made over a column, not written, so that a value stays stored under it (`underNull`): the rows are a
     // `values` table of each value and whether it is NULL. (Not a UNION ALL of constants: the server gives -0 and 0 so joined
-    // as the first of them twice.)
+    // as the first of them twice.) Non-UTC time columns travel through `values()` as UTC and convert with `toTimeZone` in SELECT,
+    // avoiding a ClickHouse 26.8 bug where `values()` re-parses wall-clock text across DST fall-back transitions.
     const under = types.map((ty) => ((text) => (text === null ? null : cellSql(text, ty)))(underNull(ty)));
     const quoted = (text: string): string => text.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    const structure = c.columns.map(([, type], i) => (under[i] === null ? `v${i} ${quoted(type)}` : `v${i} ${quoted(types[i]!.text)}, n${i} UInt8`)).join(", ");
-    const rows = tableData(c).rows.map((row) => `(${row.map((cell, i) => (under[i] === null ? cellSql(cell, types[i]!) : `${cell === null ? under[i] : cellSql(cell, types[i]!)}, ${cell === null ? 1 : 0}`)).join(", ")})`);
-    if (rows.length) this.engine.exec(`INSERT INTO ${name} SELECT ${types.map((_, i) => (under[i] === null ? `v${i}` : `if(n${i} = 1, NULL, v${i})`)).join(", ")} FROM values('${structure}', ${rows.join(", ")})`);
+    const utcLoad = types.map((ty) => {
+      if (ty.kind !== "time") return null;
+      const tz = zoneOf(ty);
+      if (!tz || tz === "UTC") return null;
+      const base = ty.text.startsWith("DateTime64") ? `DateTime64(${ty.scale}, 'UTC')` : "DateTime('UTC')";
+      return { tz, valueType: ty.nullable ? `Nullable(${base})` : base, loadTy: { ...ty, text: base } };
+    });
+    const structure = c.columns
+      .map(([, type], i) => (utcLoad[i] ? `v${i} ${quoted(utcLoad[i]!.valueType)}` : under[i] === null ? `v${i} ${quoted(type)}` : `v${i} ${quoted(types[i]!.text)}, n${i} UInt8`))
+      .join(", ");
+    const rows = tableData(c).rows.map((row) => `(${row.map((cell, i) => (utcLoad[i] ? cellSql(cell, utcLoad[i]!.loadTy) : under[i] === null ? cellSql(cell, types[i]!) : `${cell === null ? under[i] : cellSql(cell, types[i]!)}, ${cell === null ? 1 : 0}`)).join(", ")})`);
+    if (rows.length) {
+      const sel = types.map((_, i) => (utcLoad[i] ? `toTimeZone(v${i}, '${utcLoad[i]!.tz}')` : under[i] === null ? `v${i}` : `if(n${i} = 1, NULL, v${i})`)).join(", ");
+      this.engine.exec(`INSERT INTO ${name} SELECT ${sel} FROM values('${structure}', ${rows.join(", ")})`);
+    }
     this.#loaded.set(c.table, key);
   }
 
@@ -643,6 +673,14 @@ export function exprSample(seed: number): Case | undefined {
   const id = `exprs:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = exprCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The T5 temporal built-in case of a seed (`temporalCase`), as the comparison accepts it, or none. */
+export function temporalSample(seed: number): Case | undefined {
+  const id = `temporals:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = temporalCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 

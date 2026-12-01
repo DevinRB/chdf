@@ -16,10 +16,10 @@
 // A chain is printed in the fewest stages these allow (pass 4), and every piece of
 // the text knows the plan node that asked for it, which is the source map.
 
-import type { Codec, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
+import type { Codec, Duration, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
+import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, zoneOf, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -1475,7 +1475,23 @@ class Printer {
             return { sql: ["arrayFilter(", lp, " -> ", body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql, ", ", hay.sql, ")"], rt: hay.rt };
           }
           case "keys": return call1("mapKeys", hay.sql, arrayOf(nullable(hay.rt.key ?? UNKNOWN, false)));
-          default: return defect(node.name);
+          case "dt.year":
+          case "dt.month":
+          case "dt.day":
+          case "dt.hour":
+          case "dt.minute":
+          case "dt.second": {
+            const [fn, partRt] = TIME_PART[node.name]!;
+            if (hay.rt.kind === "date") return call1(fn, hay.sql, nullable(partRt, n));
+            const tz = node.options.tz ?? zoneOf(hay.rt) ?? "UTC";
+            return { sql: [`${fn}(`, hay.sql, ", ", this.#litParam("String", tz), ")"], rt: nullable(partRt, n) };
+          }
+          case "dt.floor":
+            return this.#floorTime(hay, node.options.every!, node.options.tz);
+          case "plus":
+          case "minus":
+            return this.#shiftTime(hay, node.options.length!, node.name === "plus");
+          default: return defect(node satisfies never);
         }
       }
       case "cast": {
@@ -1845,7 +1861,143 @@ class Printer {
     const bare = !condition && rt.nullable && rt.kind !== "float" && first.kind === "col" && this.#col(stage, first.name).sql === undefined;
     return bare ? [CALL, `${uniq}If(`, key, ", (", key, " IS NOT NULL))", OVER] : [CALL, `${uniq}(`, key, ")", OVER];
   }
+
+  /** Allocate a typed literal parameter slot (`{_chdf_pN:Type}`) so no value ever enters SQL text (L8). */
+  #litParam(type: string, value: Canonical): string {
+    const name = `${RESERVED}p${this.#literals++}`;
+    this.params.push({ name, type, value });
+    return slot(name, type);
+  }
+
+  /**
+   * Bucket floor on a `DateTime` or `DateTime64` (S15, S16, T5; reused by T2 `resample`).
+   * Identical across ClickHouse 26.8 and 26.11: avoids 26.8's 32-bit `toStartOfInterval` clamping
+   * before 1970 and `Date` return for calendar intervals, keeps exact receiver type/precision/zone,
+   * uses `let1` so `hay.sql` is emitted once (L13), and parameterizes every zone and step (L8).
+   */
+  #floorTime(hay: Typed, step: Duration, tzOpt?: string): Typed {
+    const colTz = zoneOf(hay.rt);
+    const tz = tzOpt ?? colTz ?? "UTC";
+    const isDT64 = hay.rt.text.startsWith("DateTime64");
+    const prec = hay.rt.precision ?? 0;
+
+    const toReceiverType = (inTz: Frag): Frag => {
+      if (colTz === tz) return inTz;
+      if (colTz !== undefined) return ["toTimeZone(", inTz, ", ", this.#litParam("String", colTz), ")"];
+      if (!isDT64) return ["toDateTime(toInt64(", inTz, "))"];
+      return prec === 0
+        ? ["toDateTime64(toInt64(", inTz, "), 0)"]
+        : ["toDateTime64(toDecimal128(reinterpretAsInt64(", inTz, `), ${prec}) / toDecimal128(${10 ** prec}, 0), ${prec})`];
+    };
+
+    const midnight = (d32: Frag, tzSlot: string): Frag => {
+      const inTz: Frag = isDT64 ? ["toDateTime64(", d32, `, ${prec}, `, tzSlot, ")"] : ["toDateTime(", d32, ", ", tzSlot, ")"];
+      return toReceiverType(inTz);
+    };
+
+    if (step.kind === "calendar") {
+      const tzSlot = this.#litParam("String", tz);
+      const d32: Frag = ["toDate32(", hay.sql, ", ", tzSlot, ")"];
+      const months: Frag = let1(`(toInt64(toYear(${X})) - 1970) * 12 + (toInt64(toMonth(${X})) - 1)`, d32);
+      const flooredMonths: Frag =
+        step.months === 1 ? months : let1([`${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", String(step.months)), "))"], months);
+      return { sql: midnight(["addMonths(toDate32(toInt32(0)), ", flooredMonths, ")"], tzSlot), rt: hay.rt };
+    }
+
+    const ns = BigInt(step.ns);
+    if (ns % DAY_NS === 0n) {
+      const days = ns / DAY_NS;
+      const tzSlot = this.#litParam("String", tz);
+      const d32: Frag = ["toDate32(", hay.sql, ", ", tzSlot, ")"];
+      const flooredDate: Frag =
+        days === 1n
+          ? d32
+          : let1([`toDate32(toInt32(${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", days.toString()), "))))"], ["toInt64(", d32, ")"]);
+      return { sql: midnight(flooredDate, tzSlot), rt: hay.rt };
+    }
+
+    const tickNs = 10n ** BigInt(9 - prec);
+    if (tickNs % ns === 0n) return { sql: hay.sql, rt: hay.rt };
+    const stepTicks = ns / tickNs;
+    const rawTicks: Frag = isDT64 ? ["toInt128(reinterpretAsInt64(", hay.sql, "))"] : ["toInt128(toInt64(", hay.sql, "))"];
+    const stepSlot = this.#litParam("Int128", stepTicks.toString());
+    const floored: Frag =
+      tz === "UTC"
+        ? let1([`toInt64(${X} - toInt128(positiveModulo(${X}, `, stepSlot, ")))"], rawTicks)
+        : let1(
+            [
+              `toInt64(${X} - toInt128(positiveModulo(${X} - toInt128(reinterpretAsInt64(toDateTime64(toDate32(toInt32(0)), ${prec}, `,
+              this.#litParam("String", tz),
+              "))), ",
+              stepSlot,
+              ")))",
+            ],
+            rawTicks,
+          );
+    if (!isDT64) {
+      return { sql: colTz !== undefined ? ["toDateTime(", floored, ", ", this.#litParam("String", colTz), ")"] : ["toDateTime(", floored, ")"], rt: hay.rt };
+    }
+    const val: Frag = prec === 0 ? floored : ["toDecimal128(", floored, `, ${prec}) / toDecimal128(${10 ** prec}, 0)`];
+    return {
+      sql: colTz !== undefined ? ["toDateTime64(", val, `, ${prec}, `, this.#litParam("String", colTz), ")"] : ["toDateTime64(", val, `, ${prec})`],
+      rt: hay.rt,
+    };
+  }
+
+  /** Shift a `Date`, `Date32`, `DateTime`, or `DateTime64` by a fixed or calendar duration (`plus` / `minus`, §5.1, T5). */
+  #shiftTime(hay: Typed, by: Duration, add: boolean): Typed {
+    const verb = add ? "add" : "subtract";
+    if (hay.rt.kind === "date") {
+      if (by.kind === "calendar") {
+        return { sql: [`${verb}Months(`, hay.sql, ", ", this.#litParam("Int64", String(by.months)), ")"], rt: hay.rt };
+      }
+      return { sql: [`${verb}Days(`, hay.sql, ", ", this.#litParam("Int64", (BigInt(by.ns) / DAY_NS).toString()), ")"], rt: hay.rt };
+    }
+    const colTz = zoneOf(hay.rt);
+    if (by.kind === "calendar") {
+      return { sql: [`${verb}Months(`, hay.sql, ", ", this.#litParam("Int64", String(by.months)), ")"], rt: hay.rt };
+    }
+    const ns = BigInt(by.ns);
+    const digits = 9 - /0*$/.exec(by.ns.slice(-9).padStart(9, "0"))![0].length;
+    const inPrec = hay.rt.precision ?? 0;
+    const outPrec = Math.max(inPrec, digits);
+    const outRt = digits > inPrec ? nullable(t.DateTime64(outPrec, colTz).rt, hay.rt.nullable) : hay.rt;
+    const shiftBy = (base: Frag, count: bigint, unit: "Seconds" | "Milliseconds" | "Microseconds" | "Nanoseconds"): Frag => [
+      `${verb}${unit}(`, base, ", ", this.#litParam("Int64", count.toString()), ")",
+    ];
+    if (digits === 0) return { sql: shiftBy(hay.sql, ns / 1_000_000_000n, "Seconds"), rt: outRt };
+    const [unit, unitPrec, div] =
+      digits <= 3
+        ? (["Milliseconds", 3, 1_000_000n] as const)
+        : digits <= 6
+          ? (["Microseconds", 6, 1_000n] as const)
+          : (["Nanoseconds", 9, 1n] as const);
+    const total = ns / div;
+    const raw: Frag =
+      total <= INT64_MAX
+        ? shiftBy(hay.sql, total, unit)
+        : shiftBy(shiftBy(hay.sql, ns / 1_000_000_000n, "Seconds"), (ns % 1_000_000_000n) / div, unit);
+    const gotPrec = Math.max(inPrec, unitPrec);
+    const sql: Frag =
+      gotPrec === outPrec
+        ? raw
+        : colTz !== undefined
+          ? ["toDateTime64(", raw, `, ${outPrec}, `, this.#litParam("String", colTz), ")"]
+          : ["toDateTime64(", raw, `, ${outPrec})`];
+    return { sql, rt: outRt };
+  }
 }
+
+const DAY_NS = 86_400_000_000_000n;
+const INT64_MAX = 9_223_372_036_854_775_807n;
+const TIME_PART: Readonly<Record<string, readonly [fn: string, rt: RType]>> = {
+  "dt.year": ["toYear", t.UInt16.rt],
+  "dt.month": ["toMonth", t.UInt8.rt],
+  "dt.day": ["toDayOfMonth", t.UInt8.rt],
+  "dt.hour": ["toHour", t.UInt8.rt],
+  "dt.minute": ["toMinute", t.UInt8.rt],
+  "dt.second": ["toSecond", t.UInt8.rt],
+};
 
 /**
  * An instant where its type is read and not only its value: selected, assigned, passed on. Its slot is typed in UTC

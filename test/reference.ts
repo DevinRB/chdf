@@ -63,6 +63,7 @@ export const INDETERMINATE = {
   "order-ties": "A first, last, ewm, rowNumber or running reduction over rows that tie in its order where it matters: the order rested on an assumption these rows break, and the server takes them in any order (S1).",
   "join-removed-row-fails": "A condition of a join, or a filter right after one, that reads one side and fails on a row of that side the join removes: the server may test it on every row of the side before the join (S13, decision 0064), and fail where the plan's rows would not.",
   "ewm-underflow": "An ewm with an infinite value whose weight is at the bottom of what a Float64 holds, where the server's exp2 and the reference's can give 0 and the smallest double: the infinity times the one is NaN, and times the other an infinity (decision 0058).",
+  "time-out-of-range": "A date or time shifted or floored past the range of its type (Date 1970-2149, Date32/DateTime64 1900-2299, DateTime 1970-2106, DateTime64(9) 1900-2262): the server wraps or clamps by the type and the operation (§17).",
 } as const;
 export type Indeterminate = keyof typeof INDETERMINATE;
 
@@ -754,6 +755,173 @@ class Machine {
           reduced: hay.reduced === true,
           at: (row, group) => (hay.at(row, group) as readonly (readonly [Value, Value])[]).map(([k]) => k),
         };
+      case "dt.year":
+      case "dt.month":
+      case "dt.day":
+      case "dt.hour":
+      case "dt.minute":
+      case "dt.second": {
+        const partTy = orNull(node.name === "dt.year" ? INT(16, false) : INT(8, false), hay.ty.nullable);
+        if (hay.ty.kind === "date") {
+          if (node.name === "dt.hour" || node.name === "dt.minute" || node.name === "dt.second") return refuse(`${node.name} of ${hay.ty.text}`);
+          if (node.options.tz !== undefined) return refuse(`${node.name} of ${hay.ty.text} with tz`);
+          return {
+            ty: partTy,
+            reduced: hay.reduced === true,
+            at: (row, group) => {
+              const v = hay.at(row, group);
+              if (v === null) return null;
+              const { y, m, d } = ymdFromDays(Number(v as bigint));
+              return BigInt(node.name === "dt.year" ? y : node.name === "dt.month" ? m : d);
+            },
+          };
+        }
+        if (hay.ty.kind !== "time") return refuse(`${node.name} of ${hay.ty.text}`);
+        const colTz = zoneOfTy(hay.ty);
+        const zoned = node.name !== "dt.minute" && node.name !== "dt.second";
+        const tz = node.options.tz ?? colTz ?? (zoned ? refuse(`${node.name} of ${hay.ty.text} without a zone`) : "UTC");
+        const per = 10n ** BigInt(hay.ty.scale);
+        return {
+          ty: partTy,
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            const secs = floorDiv(v as bigint, per);
+            const w = wallParts(secs, tz);
+            switch (node.name) {
+              case "dt.year": return BigInt(w.y);
+              case "dt.month": return BigInt(w.m);
+              case "dt.day": return BigInt(w.d);
+              case "dt.hour": return BigInt(w.h);
+              case "dt.minute": return BigInt(w.mi);
+              default: return BigInt(w.s);
+            }
+          },
+        };
+      }
+      case "dt.floor": {
+        if (hay.ty.kind !== "time") return refuse(`dt.floor of ${hay.ty.text}`);
+        const step = node.options.every!;
+        const colTz = zoneOfTy(hay.ty);
+        const needsZone = step.kind === "calendar" || BigInt(step.ns) >= DAY_NS;
+        const tz = node.options.tz ?? colTz ?? (needsZone ? refuse(`dt.floor(${step.kind}) of ${hay.ty.text} without a zone`) : "UTC");
+        const per = 10n ** BigInt(hay.ty.scale);
+        const tickNs = 10n ** BigInt(9 - hay.ty.scale);
+        if (step.kind === "fixed") {
+          const ns = BigInt(step.ns);
+          if (ns % DAY_NS !== 0n && ns % tickNs !== 0n && tickNs % ns !== 0n) {
+            return refuse(`dt.floor(${step.ns}ns) on ${hay.ty.text}`);
+          }
+        }
+        const originTicks = step.kind === "fixed" && BigInt(step.ns) % DAY_NS !== 0n ? wallToUtc({ y: 1970, m: 1, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * per : 0n;
+        return {
+          ty: hay.ty,
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            const ticks = v as bigint;
+            let out: bigint;
+            if (step.kind === "calendar") {
+              const secs = floorDiv(ticks, per);
+              const w = wallParts(secs, tz);
+              const m = BigInt((w.y - 1970) * 12 + (w.m - 1));
+              const q = Number(m - floorMod(m, BigInt(step.months)));
+              const ny = 1970 + Math.floor(q / 12);
+              const nm = ((q % 12) + 12) % 12 + 1;
+              out = wallToUtc({ y: ny, m: nm, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * per;
+            } else {
+              const ns = BigInt(step.ns);
+              if (ns % DAY_NS === 0n) {
+                const days = ns / DAY_NS;
+                const secs = floorDiv(ticks, per);
+                const w = wallParts(secs, tz);
+                const d = BigInt(daysFromYMD(w.y, w.m, w.d));
+                const fd = d - floorMod(d, days);
+                const { y, m, d: day } = ymdFromDays(Number(fd));
+                out = wallToUtc({ y, m, d: day, h: 0, mi: 0, s: 0 }, tz, "midnight") * per;
+              } else if (tickNs % ns === 0n) {
+                out = ticks;
+              } else {
+                const stepTicks = ns / tickNs;
+                out = ticks - floorMod(ticks - originTicks, stepTicks);
+              }
+            }
+            if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
+            return out;
+          },
+        };
+      }
+      case "plus":
+      case "minus": {
+        const len = node.options.length!;
+        const dir = node.name === "plus" ? 1n : -1n;
+        if (hay.ty.kind === "date") {
+          if (len.kind === "fixed" && BigInt(len.ns) % DAY_NS !== 0n) return refuse(`${node.name} of ${hay.ty.text} by ${len.ns}ns`);
+          return {
+            ty: hay.ty,
+            reduced: hay.reduced === true,
+            at: (row, group) => {
+              const v = hay.at(row, group);
+              if (v === null) return null;
+              const days = v as bigint;
+              let out: bigint;
+              if (len.kind === "fixed") {
+                out = days + dir * (BigInt(len.ns) / DAY_NS);
+              } else {
+                const { y, m, d } = ymdFromDays(Number(days));
+                const moved = addMonthsYMD(y, m, d, Number(dir) * len.months);
+                out = BigInt(daysFromYMD(moved.y, moved.m, moved.d));
+              }
+              if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
+              return out;
+            },
+          };
+        }
+        if (hay.ty.kind !== "time") return refuse(`${node.name} of ${hay.ty.text}`);
+        const colTz = zoneOfTy(hay.ty);
+        if (len.kind === "calendar") {
+          if (colTz === undefined) return refuse(`${node.name} calendar length on unzoned ${hay.ty.text}`);
+          const per = 10n ** BigInt(hay.ty.scale);
+          return {
+            ty: hay.ty,
+            reduced: hay.reduced === true,
+            at: (row, group) => {
+              const v = hay.at(row, group);
+              if (v === null) return null;
+              const ticks = v as bigint;
+              const secs = floorDiv(ticks, per);
+              const sub = ticks - secs * per;
+              const w = wallParts(secs, colTz);
+              const moved = addMonthsYMD(w.y, w.m, w.d, Number(dir) * len.months);
+              const out = wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, colTz, "shift") * per + sub;
+              if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
+              return out;
+            },
+          };
+        }
+        const ns = BigInt(len.ns);
+        const digits = 9 - /0*$/.exec(len.ns.slice(-9).padStart(9, "0"))![0].length;
+        const outScale = Math.max(hay.ty.scale, digits);
+        const outTy =
+          digits > hay.ty.scale
+            ? orNull(parseType(`DateTime64(${outScale}${colTz === undefined ? "" : `, '${colTz}'`})`), hay.ty.nullable)
+            : hay.ty;
+        const up = 10n ** BigInt(outScale - hay.ty.scale);
+        const deltaTicks = dir * (ns / 10n ** BigInt(9 - outScale));
+        return {
+          ty: outTy,
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            const out = (v as bigint) * up + deltaTicks;
+            if (!inTimeRange(out, outTy)) this.indeterminate.add("time-out-of-range");
+            return out;
+          },
+        };
+      }
       default: return refuse(`the built-in ${node.name}, which the reference interpreter does not know`);
     }
   }
@@ -1888,3 +2056,126 @@ function castValue(v: Value, from: Ty, target: Ty): Value {
   }
   return refuse(`a cast of ${from.text} to ${target.text}`);
 }
+
+const DAY_NS = 86_400_000_000_000n;
+const floorMod = (a: bigint, b: bigint): bigint => ((a % b) + b) % b;
+const floorDiv = (a: bigint, b: bigint): bigint => (a - floorMod(a, b)) / b;
+const zoneOfTy = (ty: Ty): string | undefined => /'([^']*)'\)$/.exec(ty.text)?.[1];
+
+function daysFromYMD(y: number, m: number, d: number): number {
+  const yr = m <= 2 ? y - 1 : y;
+  const era = Math.floor(yr / 400);
+  const yoe = yr - era * 400;
+  const doy = Math.floor((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+
+function ymdFromDays(z: number): { readonly y: number; readonly m: number; readonly d: number } {
+  const s = z + 719468;
+  const era = Math.floor(s / 146097);
+  const doe = s - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const y0 = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  return { y: m <= 2 ? y0 + 1 : y0, m, d };
+}
+
+const isLeapYear = (y: number): boolean => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+const daysInMonth = (y: number, m: number): number => [31, isLeapYear(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]!;
+
+function addMonthsYMD(y: number, m: number, d: number, delta: number): { readonly y: number; readonly m: number; readonly d: number } {
+  const total = (y - 1970) * 12 + (m - 1) + delta;
+  const ny = 1970 + Math.floor(total / 12);
+  const nm = ((total % 12) + 12) % 12 + 1;
+  return { y: ny, m: nm, d: Math.min(d, daysInMonth(ny, nm)) };
+}
+
+interface Wall { readonly y: number; readonly m: number; readonly d: number; readonly h: number; readonly mi: number; readonly s: number }
+
+const tzFormatters = new Map<string, Intl.DateTimeFormat>();
+function formatterFor(tz: string): Intl.DateTimeFormat {
+  let f = tzFormatters.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    tzFormatters.set(tz, f);
+  }
+  return f;
+}
+
+export function wallParts(secs: bigint, tz: string): Wall {
+  if (tz === "UTC") {
+    const days = floorDiv(secs, 86400n);
+    const tod = Number(secs - days * 86400n);
+    const { y, m, d } = ymdFromDays(Number(days));
+    return { y, m, d, h: Math.floor(tod / 3600), mi: Math.floor((tod % 3600) / 60), s: tod % 60 };
+  }
+  const parts = formatterFor(tz).formatToParts(new Date(Number(secs) * 1000));
+  let y = 0, m = 0, d = 0, h = 0, mi = 0, s = 0;
+  for (const p of parts) {
+    if (p.type === "year") y = Number(p.value);
+    else if (p.type === "month") m = Number(p.value);
+    else if (p.type === "day") d = Number(p.value);
+    else if (p.type === "hour") h = Number(p.value) % 24;
+    else if (p.type === "minute") mi = Number(p.value);
+    else if (p.type === "second") s = Number(p.value);
+  }
+  return { y, m, d, h, mi, s };
+}
+
+const wallSecs = (w: Wall): bigint => BigInt(daysFromYMD(w.y, w.m, w.d)) * 86400n + BigInt(w.h * 3600 + w.mi * 60 + w.s);
+
+function wallToUtc(w: Wall, tz: string, mode: "midnight" | "shift"): bigint {
+  const target = wallSecs(w);
+  if (tz === "UTC") return target;
+  const offsetAt = (utc: bigint): bigint => wallSecs(wallParts(utc, tz)) - utc;
+  const off0 = offsetAt(target);
+  let cand = target - off0;
+  const off1 = offsetAt(cand);
+  if (off1 !== off0) cand = target - off1;
+  const earlier = cand - 3600n;
+  if (wallSecs(wallParts(earlier, tz)) === target) return earlier;
+  if (wallSecs(wallParts(cand, tz)) === target) return cand;
+  if (mode === "midnight") {
+    let lo = cand - 7200n;
+    let hi = cand + 7200n;
+    while (lo < hi) {
+      const mid = lo + (hi - lo) / 2n;
+      const wm = wallParts(mid, tz);
+      if (daysFromYMD(wm.y, wm.m, wm.d) >= daysFromYMD(w.y, w.m, w.d)) hi = mid;
+      else lo = mid + 1n;
+    }
+    return lo;
+  }
+  return cand;
+}
+
+const DATE_MIN = 0n;
+const DATE_MAX = 65535n;
+const DATE32_MIN = BigInt(daysFromYMD(1900, 1, 1));
+const DATE32_MAX = BigInt(daysFromYMD(2299, 12, 31));
+const DT_MIN = 0n;
+const DT_MAX = 4_294_967_295n;
+const DT64_9_MAX = 9_223_372_036_854_775_807n;
+
+function inTimeRange(val: bigint, ty: Ty): boolean {
+  if (ty.kind === "date") return ty.text === "Date" ? val >= DATE_MIN && val <= DATE_MAX : val >= DATE32_MIN && val <= DATE32_MAX;
+  if (!ty.text.startsWith("DateTime64")) return val >= DT_MIN && val <= DT_MAX;
+  const per = 10n ** BigInt(ty.scale);
+  const lo = DATE32_MIN * 86400n * per;
+  const hi = ty.scale === 9 ? DT64_9_MAX : (DATE32_MAX + 1n) * 86400n * per - 1n;
+  return val >= lo && val <= hi;
+}
+

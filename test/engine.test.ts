@@ -2713,3 +2713,296 @@ test("S11 [fixture]: nunique({ approx }) and quantile({ approx }) agree within e
   }
 });
 
+const SESSION_ZONES = ["UTC", "America/New_York", "Asia/Kolkata", "Pacific/Auckland"] as const;
+
+test("S15 [fixture]: dt.year..dt.second read dates and times in their zone or an explicit tz, never session_timezone (#239)", () => {
+  db.exec(
+    "CREATE TABLE market.t5_parts (k UInt8, d Date, d32 Date32, nd Nullable(Date), ts_utc DateTime('UTC'), ts_ny DateTime('America/New_York'), ts_plain DateTime, ts64_utc DateTime64(3, 'UTC'), ts64_ist DateTime64(3, 'Asia/Kolkata'), ts64_plain DateTime64(3), nts64 Nullable(DateTime64(3, 'UTC'))) ENGINE = Memory",
+  );
+  db.exec(`INSERT INTO market.t5_parts VALUES
+    (1, '2024-02-29', '1969-12-31', '2026-01-01', CAST('2026-01-01 02:15:45' AS DateTime('UTC')), toTimeZone(CAST('2026-01-01 02:15:45' AS DateTime('UTC')), 'America/New_York'), toDateTime(1767233745), CAST('1969-12-31 23:45:59.750' AS DateTime64(3, 'UTC')), toTimeZone(CAST('2026-01-01 02:15:45.123' AS DateTime64(3, 'UTC')), 'Asia/Kolkata'), toDateTime64(toDecimal128(1767233745500, 3) / toDecimal128(1000, 0), 3), NULL),
+    (2, '2026-07-04', '1900-01-01', NULL, CAST('2026-07-01 04:05:09' AS DateTime('UTC')), toTimeZone(CAST('2026-07-01 04:05:09' AS DateTime('UTC')), 'America/New_York'), toDateTime(1782878709), CAST('2026-03-08 07:30:00.000' AS DateTime64(3, 'UTC')), toTimeZone(CAST('2026-01-01 18:40:05.000' AS DateTime64(3, 'UTC')), 'Asia/Kolkata'), toDateTime64(0, 3), CAST('2026-01-01 02:15:45.000' AS DateTime64(3, 'UTC')))`);
+  const tbl = tableRef("market", "t5_parts", {
+    k: t.UInt8,
+    d: t.Date,
+    d32: t.Date32,
+    nd: t.Nullable(t.Date),
+    ts_utc: t.DateTime("UTC"),
+    ts_ny: t.DateTime("America/New_York"),
+    ts_plain: t.DateTime(),
+    ts64_utc: t.DateTime64(3, "UTC"),
+    ts64_ist: t.DateTime64(3, "Asia/Kolkata"),
+    ts64_plain: t.DateTime64(3),
+    nts64: t.Nullable(t.DateTime64(3, "UTC")),
+  });
+  const q = tbl
+    .select((r) => ({
+      k: r.k,
+      dy: r.d.dt.year(),
+      dm: r.d.dt.month(),
+      dd: r.d.dt.day(),
+      d32y: r.d32.dt.year(),
+      d32m: r.d32.dt.month(),
+      d32d: r.d32.dt.day(),
+      ndy: r.nd.dt.year(),
+      // Column zone vs explicit override zone.
+      ny_y: r.ts_ny.dt.year(),
+      ny_h: r.ts_ny.dt.hour(),
+      ny_as_utc_h: r.ts_ny.dt.hour({ tz: "UTC" }),
+      utc_as_ny_y: r.ts_utc.dt.year({ tz: "America/New_York" }),
+      utc_as_ny_h: r.ts_utc.dt.hour({ tz: "America/New_York" }),
+      // Unzoned time: explicit tz for hour, UTC default for minute/second (never session_timezone).
+      plain_h: r.ts_plain.dt.hour({ tz: "UTC" }),
+      plain_mi: r.ts_plain.dt.minute(),
+      plain_s: r.ts_plain.dt.second(),
+      // Pre-1970 DateTime64 and half-hour zone (Asia/Kolkata +05:30 shifts minutes!).
+      t64_y: r.ts64_utc.dt.year(),
+      t64_h_ny: r.ts64_utc.dt.hour({ tz: "America/New_York" }),
+      ist_d: r.ts64_ist.dt.day(),
+      ist_h: r.ts64_ist.dt.hour(),
+      ist_mi: r.ts64_ist.dt.minute(),
+      ist_s: r.ts64_ist.dt.second(),
+      p64_mi: r.ts64_plain.dt.minute(),
+      nh: r.nts64.dt.hour(),
+    }))
+    .sortBy("k");
+  const compiled = q.sql();
+  const described = db.typed(compiled.sql, wireParams(compiled));
+  assert.equal(described.types["dy"], "UInt16");
+  assert.equal(described.types["dm"], "UInt8");
+  assert.equal(described.types["ndy"], "Nullable(UInt16)");
+  assert.equal(described.types["nh"], "Nullable(UInt8)");
+  const expected = [
+    {
+      k: "1",
+      dy: "2024", dm: "2", dd: "29",
+      d32y: "1969", d32m: "12", d32d: "31",
+      ndy: "2026",
+      ny_y: "2025", ny_h: "21", ny_as_utc_h: "2",
+      utc_as_ny_y: "2025", utc_as_ny_h: "21",
+      plain_h: "2", plain_mi: "15", plain_s: "45",
+      t64_y: "1969", t64_h_ny: "18",
+      ist_d: "1", ist_h: "7", ist_mi: "45", ist_s: "45",
+      p64_mi: "15",
+      nh: null,
+    },
+    {
+      k: "2",
+      dy: "2026", dm: "7", dd: "4",
+      d32y: "1900", d32m: "1", d32d: "1",
+      ndy: null,
+      ny_y: "2026", ny_h: "0", ny_as_utc_h: "4",
+      utc_as_ny_y: "2026", utc_as_ny_h: "0",
+      plain_h: "4", plain_mi: "5", plain_s: "9",
+      t64_y: "2026", t64_h_ny: "3",
+      ist_d: "2", ist_h: "0", ist_mi: "10", ist_s: "5",
+      p64_mi: "0",
+      nh: "2",
+    },
+  ];
+  for (const session_timezone of SESSION_ZONES) {
+    assert.deepEqual(db.run(q, { session_timezone }), expected, `session_timezone=${session_timezone}`);
+  }
+});
+
+test("S15 [fixture]: dt.floor follows S16 epoch origin, calendar steps, DST, pre-1970, and keeps receiver type under every session_timezone (#239)", () => {
+  db.exec(
+    "CREATE TABLE market.t5_floor (k UInt8, ts DateTime('UTC'), ts64 DateTime64(3, 'UTC'), ts9 DateTime64(9, 'UTC'), ts_ny DateTime64(3, 'America/New_York'), ts_plain DateTime64(3), nts Nullable(DateTime64(3, 'UTC'))) ENGINE = Memory",
+  );
+  db.exec(`INSERT INTO market.t5_floor VALUES
+    (1, CAST('2026-01-01 00:15:30' AS DateTime('UTC')), CAST('1969-12-31 23:59:59.250' AS DateTime64(3, 'UTC')), CAST('1969-12-31 23:59:59.999999950' AS DateTime64(9, 'UTC')), toTimeZone(CAST('2026-03-08 08:30:00.123' AS DateTime64(3, 'UTC')), 'America/New_York'), toDateTime64(toDecimal128(1767226500000, 3) / toDecimal128(1000, 0), 3), NULL),
+    (2, CAST('2026-01-07 23:59:59' AS DateTime('UTC')), CAST('2026-01-01 00:15:30.750' AS DateTime64(3, 'UTC')), CAST('2026-01-01 02:34:56.123456789' AS DateTime64(9, 'UTC')), toTimeZone(CAST('2026-03-09 08:30:00.123' AS DateTime64(3, 'UTC')), 'America/New_York'), toDateTime64(toDecimal128(1767247200000, 3) / toDecimal128(1000, 0), 3), CAST('1969-12-01 02:30:00.500' AS DateTime64(3, 'UTC'))),
+    (3, CAST('2026-11-01 05:30:00' AS DateTime('UTC')), CAST('2026-11-01 06:30:00.500' AS DateTime64(3, 'UTC')), CAST('2018-11-04 06:00:00.000000000' AS DateTime64(9, 'UTC')), toTimeZone(CAST('2026-11-01 05:30:00.000' AS DateTime64(3, 'UTC')), 'America/New_York'), toDateTime64(0, 3), CAST('2026-05-15 00:00:00.000' AS DateTime64(3, 'UTC')))`);
+  const tbl = tableRef("market", "t5_floor", {
+    k: t.UInt8,
+    ts: t.DateTime("UTC"),
+    ts64: t.DateTime64(3, "UTC"),
+    ts9: t.DateTime64(9, "UTC"),
+    ts_ny: t.DateTime64(3, "America/New_York"),
+    ts_plain: t.DateTime64(3),
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+  });
+  const q = tbl
+    .select((r) => ({
+      k: r.k,
+      // Sub-tick dividing step on DateTime is exact identity.
+      dt_sub: r.ts.dt.floor("500ms"),
+      dt_1w: r.ts.dt.floor("1w"),
+      // Sub-second, pre-1970, half-hour zone (Kolkata +05:30), 1w (Thursday epoch), calendar months/quarters/years.
+      f_500ms: r.ts64.dt.floor("500ms"),
+      f_1h_ist: r.ts64.dt.floor("1h", { tz: "Asia/Kolkata" }),
+      f_1w: r.ts64.dt.floor("1w"),
+      f_100ns: r.ts9.dt.floor("100ns"),
+      // Missing midnight in Sao Paulo (2018-11-04 springs 00:00 -> 01:00 = 03:00 UTC).
+      f_sp_1d: r.ts9.dt.floor("1d", { tz: "America/Sao_Paulo" }),
+      // DST spring-forward and fall-back in America/New_York.
+      ny_1d: r.ts_ny.dt.floor("1d"),
+      ny_1h: r.ts_ny.dt.floor("1h"),
+      // Unzoned DateTime64(3) floored in America/New_York: verify exact UTC hour after floor.
+      plain_ny_day_utc_h: r.ts_plain.dt.floor("1d", { tz: "America/New_York" }).dt.hour({ tz: "UTC" }),
+      // Nullable pre-1970 calendar floors.
+      n_1mo_ny: r.nts.dt.floor("1mo", { tz: "America/New_York" }),
+      n_1q: r.nts.dt.floor("1q"),
+      n_1y: r.nts.dt.floor("1y"),
+    }))
+    .sortBy("k");
+  const compiled = q.sql();
+  const described = db.typed(compiled.sql, wireParams(compiled));
+  assert.equal(described.types["dt_sub"], "DateTime('UTC')");
+  assert.equal(described.types["dt_1w"], "DateTime('UTC')");
+  assert.equal(described.types["f_500ms"], "DateTime64(3, 'UTC')");
+  assert.equal(described.types["f_1h_ist"], "DateTime64(3, 'UTC')");
+  assert.equal(described.types["f_100ns"], "DateTime64(9, 'UTC')");
+  assert.equal(described.types["ny_1d"], "DateTime64(3, 'America/New_York')");
+  assert.equal(described.types["n_1mo_ny"], "Nullable(DateTime64(3, 'UTC'))");
+  // Verify unzoned DateTime64(3) stays unzoned DateTime64(3).
+  const plainFloor = tbl.select((r) => ({ f: r.ts_plain.dt.floor("1d", { tz: "America/New_York" }) })).sql();
+  assert.equal(db.typed(plainFloor.sql, wireParams(plainFloor)).types["f"], "DateTime64(3)");
+  const expected = [
+    {
+      k: "1",
+      dt_sub: "2026-01-01 00:15:30",
+      dt_1w: "2026-01-01 00:00:00",
+      f_500ms: "1969-12-31 23:59:59.000",
+      f_1h_ist: "1969-12-31 23:30:00.000",
+      f_1w: "1969-12-25 00:00:00.000",
+      f_100ns: "1969-12-31 23:59:59.999999900",
+      f_sp_1d: "1969-12-31 03:00:00.000000000",
+      ny_1d: "2026-03-08 00:00:00.000",
+      ny_1h: "2026-03-08 04:00:00.000",
+      plain_ny_day_utc_h: "5",
+      n_1mo_ny: null,
+      n_1q: null,
+      n_1y: null,
+    },
+    {
+      k: "2",
+      dt_sub: "2026-01-07 23:59:59",
+      dt_1w: "2026-01-01 00:00:00",
+      f_500ms: "2026-01-01 00:15:30.500",
+      f_1h_ist: "2025-12-31 23:30:00.000",
+      f_1w: "2026-01-01 00:00:00.000",
+      f_100ns: "2026-01-01 02:34:56.123456700",
+      f_sp_1d: "2025-12-31 03:00:00.000000000",
+      ny_1d: "2026-03-09 00:00:00.000",
+      ny_1h: "2026-03-09 04:00:00.000",
+      plain_ny_day_utc_h: "5",
+      n_1mo_ny: "1969-11-01 05:00:00.000",
+      n_1q: "1969-10-01 00:00:00.000",
+      n_1y: "1969-01-01 00:00:00.000",
+    },
+    {
+      k: "3",
+      dt_sub: "2026-11-01 05:30:00",
+      dt_1w: "2026-10-29 00:00:00",
+      f_500ms: "2026-11-01 06:30:00.500",
+      f_1h_ist: "2026-11-01 06:30:00.000",
+      f_1w: "2026-10-29 00:00:00.000",
+      f_100ns: "2018-11-04 06:00:00.000000000",
+      f_sp_1d: "2018-11-04 03:00:00.000000000",
+      ny_1d: "2026-11-01 00:00:00.000",
+      ny_1h: "2026-11-01 01:00:00.000",
+      plain_ny_day_utc_h: "5",
+      n_1mo_ny: "2026-05-01 04:00:00.000",
+      n_1q: "2026-04-01 00:00:00.000",
+      n_1y: "2026-01-01 00:00:00.000",
+    },
+  ];
+  for (const session_timezone of SESSION_ZONES) {
+    assert.deepEqual(db.run(q, { session_timezone }), expected, `session_timezone=${session_timezone}`);
+  }
+});
+
+test("S15 [fixture]: plus and minus shift dates and times with precision promotion and zone calendar arithmetic under every session_timezone (#239)", () => {
+  db.exec(
+    "CREATE TABLE market.t5_shift (k UInt8, d Date, d32 Date32, nd Nullable(Date), ts DateTime('UTC'), ts_ny DateTime('America/New_York'), ts_plain DateTime, ts64 DateTime64(3, 'UTC'), ts6 DateTime64(6, 'UTC'), ts64_ny DateTime64(3, 'America/New_York'), nts Nullable(DateTime64(3, 'UTC'))) ENGINE = Memory",
+  );
+  db.exec(`INSERT INTO market.t5_shift VALUES
+    (1, '2024-01-31', '1970-01-01', '2024-02-29', CAST('1970-01-01 00:00:00' AS DateTime('UTC')), toTimeZone(CAST('2026-03-08 06:30:00' AS DateTime('UTC')), 'America/New_York'), toDateTime(7200), CAST('2026-01-01 00:00:00.123' AS DateTime64(3, 'UTC')), CAST('2026-01-01 00:00:00.123456' AS DateTime64(6, 'UTC')), toTimeZone(CAST('2026-02-15 17:00:00.456' AS DateTime64(3, 'UTC')), 'America/New_York'), NULL),
+    (2, '2025-01-31', '1969-12-30', NULL, CAST('2026-01-01 00:00:00' AS DateTime('UTC')), toTimeZone(CAST('2026-02-15 17:00:00' AS DateTime('UTC')), 'America/New_York'), toDateTime(3600), CAST('1969-12-31 23:59:59.500' AS DateTime64(3, 'UTC')), CAST('2026-01-01 00:00:00.000000' AS DateTime64(6, 'UTC')), toTimeZone(CAST('1969-11-30 17:00:00.456' AS DateTime64(3, 'UTC')), 'America/New_York'), CAST('2026-01-01 00:00:00.000' AS DateTime64(3, 'UTC')))`);
+  const tbl = tableRef("market", "t5_shift", {
+    k: t.UInt8,
+    d: t.Date,
+    d32: t.Date32,
+    nd: t.Nullable(t.Date),
+    ts: t.DateTime("UTC"),
+    ts_ny: t.DateTime("America/New_York"),
+    ts_plain: t.DateTime(),
+    ts64: t.DateTime64(3, "UTC"),
+    ts6: t.DateTime64(6, "UTC"),
+    ts64_ny: t.DateTime64(3, "America/New_York"),
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+  });
+  const q = tbl
+    .select((r) => ({
+      k: r.k,
+      d_1mo: r.d.plus("1mo"),
+      d_3d: r.d.minus("3d"),
+      d32_q: r.d32.minus("1q"),
+      nd_1y: r.nd.plus("1y"),
+      ts_1h: r.ts.plus("1h"),
+      ts_5ms: r.ts.minus("5ms"),
+      ts_1500ms: r.ts.plus("1.5s"),
+      ny_1h: r.ts_ny.plus("1h"),
+      ny_1mo: r.ts_ny.plus("1mo"),
+      t64_1ns: r.ts64.plus("1ns"),
+      t6_5ms: r.ts6.plus("5ms"),
+      t64_ny_3mo: r.ts64_ny.plus("3mo"),
+      nts_1d: r.nts.plus("1d"),
+    }))
+    .sortBy("k");
+  const compiled = q.sql();
+  const described = db.typed(compiled.sql, wireParams(compiled));
+  assert.equal(described.types["d_1mo"], "Date");
+  assert.equal(described.types["d32_q"], "Date32");
+  assert.equal(described.types["nd_1y"], "Nullable(Date)");
+  assert.equal(described.types["ts_1h"], "DateTime('UTC')");
+  assert.equal(described.types["ts_5ms"], "DateTime64(3, 'UTC')");
+  assert.equal(described.types["ts_1500ms"], "DateTime64(1, 'UTC')");
+  assert.equal(described.types["t64_1ns"], "DateTime64(9, 'UTC')");
+  assert.equal(described.types["t6_5ms"], "DateTime64(6, 'UTC')");
+  assert.equal(described.types["t64_ny_3mo"], "DateTime64(3, 'America/New_York')");
+  assert.equal(described.types["nts_1d"], "Nullable(DateTime64(3, 'UTC'))");
+  // Unzoned DateTime promoted by 500ms keeps unzoned DateTime64(1).
+  const plainShift = tbl.select((r) => ({ s: r.ts_plain.plus("500ms") })).sql();
+  assert.equal(db.typed(plainShift.sql, wireParams(plainShift)).types["s"], "DateTime64(1)");
+  const expected = [
+    {
+      k: "1",
+      d_1mo: "2024-02-29",
+      d_3d: "2024-01-28",
+      d32_q: "1969-10-01",
+      nd_1y: "2025-02-28",
+      ts_1h: "1970-01-01 01:00:00",
+      ts_5ms: "1969-12-31 23:59:59.995",
+      ts_1500ms: "1970-01-01 00:00:01.5",
+      ny_1h: "2026-03-08 03:30:00",
+      ny_1mo: "2026-04-08 01:30:00",
+      t64_1ns: "2026-01-01 00:00:00.123000001",
+      t6_5ms: "2026-01-01 00:00:00.128456",
+      t64_ny_3mo: "2026-05-15 12:00:00.456",
+      nts_1d: null,
+    },
+    {
+      k: "2",
+      d_1mo: "2025-02-28",
+      d_3d: "2025-01-28",
+      d32_q: "1969-09-30",
+      nd_1y: null,
+      ts_1h: "2026-01-01 01:00:00",
+      ts_5ms: "2025-12-31 23:59:59.995",
+      ts_1500ms: "2026-01-01 00:00:01.5",
+      ny_1h: "2026-02-15 13:00:00",
+      ny_1mo: "2026-03-15 12:00:00",
+      t64_1ns: "1969-12-31 23:59:59.500000001",
+      t6_5ms: "2026-01-01 00:00:00.005000",
+      t64_ny_3mo: "1970-02-28 12:00:00.456",
+      nts_1d: "2026-01-02 00:00:00.000",
+    },
+  ];
+  for (const session_timezone of SESSION_ZONES) {
+    assert.deepEqual(db.run(q, { session_timezone }), expected, `session_timezone=${session_timezone}`);
+  }
+});
+
+

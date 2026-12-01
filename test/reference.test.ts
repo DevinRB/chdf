@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -64,6 +64,8 @@ const REWRITES_FOUND_WITHIN = 1000;
 const joins = Array.from({ length: CASES }, (_, i) => [i + 1, joinSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 /** The A18 expression case of each seed (`exprCase`): drawn here too, so that every A18 member is reached. */
 const exprs = Array.from({ length: CASES }, (_, i) => [i + 1, exprSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
+/** The T5 temporal case of each seed (`temporalCase`): drawn here too, so that every T5 member is reached. */
+const temporals = Array.from({ length: CASES }, (_, i) => [i + 1, temporalSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -225,10 +227,8 @@ const NOT_COMPILED: readonly string[] = [
   "law.causal",
   // What needs a window (M2): the scopes of decision 0041 that wait.
   "CommonKernels.shift", "NumericKernels.diff",
-  // `cached` writes a grid that only a relative time reads, and its use resamples; temporal built-ins wait for T2.
+  // `cached` writes a grid that only a relative time reads, and its use resamples.
   "Frame.cached", "NumericKernels.pctChange",
-  "TimeAccessors.plus", "TimeAccessors.minus", "DateAccessors.plus", "DateAccessors.minus", "DateAccessors.dt.year", "DateAccessors.dt.month", "DateAccessors.dt.day",
-  "TimeAccessors.dt.floor", "TimeAccessors.dt.year", "TimeAccessors.dt.month", "TimeAccessors.dt.day", "TimeAccessors.dt.hour", "TimeAccessors.dt.minute", "TimeAccessors.dt.second",
 ];
 
 /** Expression nodes of a generated expression. */
@@ -620,6 +620,36 @@ test("S11, S19, S27 [property]: on generated tables with strings, floats, arrays
   console.log(`A18 expressions compared: ${exprs.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
+test("S15 [property]: on generated tables of dates and zoned times, dt.year..second, dt.floor, plus and minus agree with the reference interpreter (#239)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "toYear": /\btoYear\(/,
+    "toMonth": /\btoMonth\(/,
+    "toDayOfMonth": /\btoDayOfMonth\(/,
+    "toHour": /\btoHour\(/,
+    "toMinute": /\btoMinute\(/,
+    "toSecond": /\btoSecond\(/,
+    "floor sub-day": /\bpositiveModulo\(/,
+    "floor day/cal": /\btoDate32\(/,
+    "add/sub days": /\b(add|subtract)Days\(/,
+    "add/sub months": /\b(add|subtract)Months\(/,
+    "add/sub seconds": /\b(add|subtract)Seconds\(/,
+    "add/sub sub-second": /\b(add|subtract)(Milliseconds|Microseconds|Nanoseconds)\(/,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  for (const [seed, c] of temporals) {
+    const sql = frameOf(c).sql().sql;
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(sql)) held[what]!++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the T5 temporals`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: temporals.length, open: 0, disagree: 0 });
+  assert.ok(temporals.length * 2 >= CASES, `${temporals.length} of ${CASES} T5 temporal cases were compared`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T5 temporal case held ${what}: ${JSON.stringify(held)}`);
+  console.log(`T5 temporals compared: ${temporals.length} of ${CASES}; ${JSON.stringify(held)}`);
+});
+
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
   for (const limit of LIMITS) {
     const frame = frameOf(limit.case);
@@ -716,6 +746,8 @@ const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINAT
   "join-removed-row-fails": { columns: [["k", "Int8"], ["d", "Int128"], ["q", "Decimal(38, 10)"]], rows: [[1, -(2n ** 127n), "1.50"]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "eq", on: on("k"), args: [{ v: 2 }] }] }, { verb: "join", how: "inner", on: ["k"], right: [], where: [{ x: "call", method: "le", on: { x: "call", method: "sub", on: on("d"), args: [on("q")] }, args: [{ v: "3" }] }], nullsEqual: false, expect: "m:m", suffix: "_right" }] },
   // An infinity thirty years before the last row, at a halflife of a second: its weight is 2^-946080000.
   "ewm-underflow": { columns: [["a", "Float64"], ["d", "DateTime('UTC')"]], rows: [[Infinity, "1970-01-01T00:00:00Z"], [1, "2000-01-01T00:00:00Z"]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "ewm", on: on("a"), args: [{ o: { halflife: "1s", orderBy: "d" } }] }]] }] },
+  // A Date shifted below 1970-01-01 leaves the 16-bit range of Date (1970-2149), where the server wraps or clamps (§17).
+  "time-out-of-range": { columns: [["d", "Date"]], rows: [["1970-01-01"]], steps: [{ verb: "selectAs", exprs: [["m", { x: "call", method: "minus", on: on("d"), args: [{ v: "1d" }] }]] }] },
 };
 
 test("what the spec leaves open is named, case by case, and nothing else is: every entry of the lists has a smallest case, and each plain neighbour of one is decided", () => {
@@ -743,6 +775,7 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
     { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [1, 1], [2, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "first", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
     { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [2, 1], [3, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "last", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
     { table: "open", columns: [["a", "Float64"], ["d", "DateTime('UTC')"]], rows: [[Infinity, "2000-01-01T00:00:00Z"], [1, "2000-01-01T00:16:40Z"]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "ewm", on: on("a"), args: [{ o: { halflife: "1s", orderBy: "d" } }] }]] }] },
+    { table: "open", columns: [["d", "Date"]], rows: [["1970-01-02"]], steps: [{ verb: "selectAs", exprs: [["m", { x: "call", method: "minus", on: on("d"), args: [{ v: "1d" }] }]] }] },
   ];
   for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
 });
