@@ -873,15 +873,29 @@ test("what is known to disagree still does, exactly as pinned, and agrees on a s
   assert.deepEqual(["26.8.49.6", "26.10.15.10", "26.11.1.1", "26.11.1.2941", "26.11.1.2942", "26.11.4.11", "27.1.1.1"].map((v) => stands(pow, v)), [true, true, true, true, false, false, false]);
   assert.equal(stands({}, "99.1.1.1"), true);
   assert.deepEqual(KNOWN.map((known) => known.id), [...new Set(KNOWN.map((known) => known.id))]);
-  // quantile-wide-int avoids what its defect is, a quantile or a median of an integer of 128 bits or more, by the type the
-  // builders give the argument, and nothing else: a UInt64 with a neg beside it, which agrees, is drawn.
-  const wideQuantile = KNOWN.find((known) => known.id === "quantile-wide-int")!;
-  const quantileOf = (on: X, more: Case["steps"][number][] = []): Case => ({ table: "known_quantile_narrow", columns: [["a", "UInt64"], ["b", "Int32"]], rows: [[1n, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["q", { x: "call", method: "quantile", on, args: [{ v: 0.5 }] }], ["n", { x: "call", method: "sum", on: { x: "call", method: "neg", on: { x: "col", name: "b" }, args: [] }, args: [] }]] }, ...more] });
-  const narrow = quantileOf({ x: "col", name: "a" });
-  assert.equal(wideQuantile.avoid(narrow), false);
-  assert.equal(lab.check(narrow).kind, "agree");
-  assert.equal(wideQuantile.avoid(quantileOf({ x: "call", method: "neg", on: { x: "col", name: "a" }, args: [] })), true, "neg of a UInt64 is an Int128");
-  assert.equal(wideQuantile.avoid(quantileOf({ x: "call", method: "widen", on: { x: "col", name: "a" }, args: [] })), true, "a UInt64 widened is a UInt128");
+  // Wide-integer quantile/median (Int128/UInt128/Int256/UInt256, neg/widen of UInt64, empty, distinct past 2^53) now agrees (#109, decisions/0091).
+  for (const type of ["Int128", "UInt128", "Int256", "UInt256"] as const) {
+    assert.equal(lab.check({ table: `q_wide_empty_${type}`, columns: [["a", type]], rows: [], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "median", on: { x: "col", name: "a" }, args: [] }]] }] }).kind, "agree");
+    assert.equal(lab.check({ table: `q_wide_vals_${type}`, columns: [["a", type]], rows: [[0n], [1152921504606846976n], [1152921504606846977n]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "median", on: { x: "col", name: "a" }, args: [] }], ["md", { x: "call", method: "distinct", on: { x: "call", method: "median", on: { x: "col", name: "a" }, args: [] }, args: [] }]] }] }).kind, "agree");
+  }
+  const quantileOf = (on: X): Case => ({ table: "q_wide_derived", columns: [["a", "UInt64"], ["b", "Int32"]], rows: [[1n, 2], [5n, 3]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["q", { x: "call", method: "quantile", on, args: [{ v: 0.5 }] }], ["n", { x: "call", method: "sum", on: { x: "call", method: "neg", on: { x: "col", name: "b" }, args: [] }, args: [] }]] }] });
+  assert.equal(lab.check(quantileOf({ x: "col", name: "a" })).kind, "agree");
+  assert.equal(lab.check(quantileOf({ x: "call", method: "neg", on: { x: "col", name: "a" }, args: [] })).kind, "agree");
+  assert.equal(lab.check(quantileOf({ x: "call", method: "widen", on: { x: "col", name: "a" }, args: [] })).kind, "agree");
+  // sortBy(a).limit(3).filter(p) repeats ORDER BY on the outer stage so SQL guarantees §5.2's order preservation (#109, decisions/0091).
+  const orderedFilter: Case = {
+    table: "sort_limit_filter",
+    columns: [["a", "Int32"], ["b", "Int32"]],
+    rows: [[4, 1], [1, 1], [3, 0], [2, 1]],
+    steps: [
+      { verb: "sortBy", keys: [{ by: { x: "col", name: "a" }, dir: "asc", nulls: "last" }] },
+      { verb: "limit", n: 3, offset: 0 },
+      { verb: "filter", predicates: [{ x: "call", method: "eq", on: { x: "col", name: "b" }, args: [{ v: 1 }] }] },
+    ],
+  };
+  assert.equal(lab.check(orderedFilter).kind, "agree");
+  const outerSql = frameOf(orderedFilter).sql().sql;
+  assert.match(outerSql, /LIMIT 3\) AS _chdf_\d+ WHERE .* ORDER BY _chdf_\d+\.`_chdf_a\d+` ASC NULLS LAST$/);
 });
 
 // ---- what the spec leaves open -----------------------------------------------------------------------

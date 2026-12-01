@@ -169,7 +169,7 @@
       "schema": "same",
       "order": "none",
       "notes": "S10",
-      "clocks": "Kept, but for `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
+      "clocks": "Kept, but for `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless a filter `knownAt <= asOf` precedes it.",
       "measures": "Kept.",
       "staging": null
     },
@@ -204,7 +204,7 @@
   "propagation": [
     {
       "name": "FINAL",
-      "clocks": "Kept, but for `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless a filter $\\text{knownAt} \\le \\text{asOf}$ precedes it.",
+      "clocks": "Kept, but for `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless a filter `knownAt <= asOf` precedes it.",
       "measures": "Kept."
     },
     {

@@ -20,6 +20,7 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import ts from "ts-floor";
+import { takes } from "./surface.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
@@ -562,6 +563,244 @@ export function rulesProblems(file: unknown, generated: RulesFile): string[] {
   return [`rules.json: ${what}. It is generated: node tools/data.ts --write`];
 }
 
+// ---- signatures.json (§3.2, §14; #83, decisions/0091) ------------------------
+
+export interface SignaturesFile {
+  readonly source: string;
+  readonly version: string;
+  readonly unbuilt: readonly string[];
+  readonly constructors: Readonly<Record<string, string>>;
+  readonly verbs: Readonly<Record<string, string>>;
+  readonly terminals: Readonly<Record<string, string>>;
+  readonly operators: Readonly<Record<string, string>>;
+  readonly example: readonly string[];
+}
+
+const GUIDE_EXAMPLE: readonly string[] = [
+  'import { tableRef, t, param, count, desc } from "chdf";',
+  'const orders = tableRef("analytics", "orders", {',
+  '  ts: t.DateTime64(3, "UTC"),',
+  "  sym: t.String,",
+  "  px: t.Float64,",
+  "  qty: t.Int64,",
+  "});",
+  "const q = orders",
+  '  .filter((r) => [r.sym.eq(param("sym", t.String)), r.px.gt(param.optional("minPx", t.Float64))])',
+  '  .groupBy("sym")',
+  "  .agg((r) => ({ trades: count(), vol: r.qty.sum(), vwap: r.px.wavg(r.qty) }))",
+  '  .sortBy(desc("vol"))',
+  "  .limit(10);",
+  'const compiled = q.bind({ sym: "AAPL" }).sql();',
+  "// To execute against ClickHouse: const chdf = await connect({ url }); const tbl = await chdf.attach(q.bind({ sym: \"AAPL\" })).collect();",
+];
+
+/** Compact human- and model-readable type text extracted from a contracts AST node. */
+function compactType(node: ts.TypeNode | undefined, file: ts.SourceFile): string {
+  if (!node) return "unknown";
+  if (ts.isTypeLiteralNode(node)) {
+    const parts = node.members.flatMap((m) => {
+      if (ts.isPropertySignature(m) && m.name) {
+        const key = m.name.getText(file);
+        return [`${key}${m.questionToken ? "?" : ""}: ${compactType(m.type, file)}`];
+      }
+      if (ts.isIndexSignatureDeclaration(m)) {
+        const idx = m.parameters.map((p) => p.getText(file)).join(", ");
+        return [`[${idx}]: ${compactType(m.type, file)}`];
+      }
+      return [];
+    });
+    if (parts.length) return `{ ${parts.join(", ")} }`;
+  }
+  return node
+    .getText(file)
+    .replace(/\s+/g, " ")
+    .replace(/\breadonly\s+/g, "")
+    .replace(/,\s*}/g, " }")
+    .trim();
+}
+
+/** Format one callable signature's parameter list, expanding named `options` interfaces using `takes`. */
+function formatParams(
+  sig: ts.SignatureDeclarationBase,
+  file: ts.SourceFile,
+  key: string,
+  taken: ReadonlyMap<string, ReturnType<typeof takes> extends ReadonlyMap<string, infer V> ? V : never>,
+): string {
+  const parts = sig.parameters.map((p, i) => {
+    const dots = p.dotDotDotToken ? "..." : "";
+    const name = p.name.getText(file);
+    const opt = p.questionToken ? "?" : "";
+    const isLast = i === sig.parameters.length - 1;
+    const opts = isLast && name === "options" ? taken.get(key)?.options : undefined;
+    if (opts && opts.keys.length > 0 && p.type && !ts.isTypeLiteralNode(p.type)) {
+      return `{ ${opts.keys.join(", ")} }${opt}`;
+    }
+    return `${dots}${name}${opt}: ${compactType(p.type, file)}`;
+  });
+  return `(${parts.join(", ")})`;
+}
+
+/** Collect deduplicated `name(...) | name(...)` signatures from an interface declaration. */
+function interfaceSigs(
+  face: ts.InterfaceDeclaration,
+  file: ts.SourceFile,
+  taken: ReadonlyMap<string, ReturnType<typeof takes> extends ReadonlyMap<string, infer V> ? V : never>,
+  prefix = `${face.name.text}.`,
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  const add = (name: string, sig: ts.SignatureDeclarationBase, takeKey: string) => {
+    const text = formatParams(sig, file, takeKey, taken);
+    const list = out.get(name) ?? [];
+    if (!list.includes(text)) list.push(text);
+    out.set(name, list);
+  };
+  for (const member of face.members) {
+    if (ts.isCallSignatureDeclaration(member)) {
+      add("", member, prefix.slice(0, -1));
+      continue;
+    }
+    if (!member.name || !(ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) continue;
+    const name = member.name.text;
+    if (ts.isMethodSignature(member)) add(name, member, `${prefix}${name}`);
+    else if (ts.isPropertySignature(member) && member.type && ts.isFunctionTypeNode(member.type)) add(name, member.type, `${prefix}${name}`);
+  }
+  return out;
+}
+
+/** Extract package version, unbuilt surface, and call signatures from contracts, package.json and surface.txt. */
+export function signaturesTable(contracts: string, pkgText: string, surfaceText: string): SignaturesFile {
+  const file = ts.createSourceFile("spec/contracts.ts", contracts, ts.ScriptTarget.ES2022, true);
+  const taken = takes("spec/contracts.ts");
+  const faces = new Map<string, ts.InterfaceDeclaration>();
+  const funcs = new Map<string, ts.FunctionDeclaration[]>();
+  const varTypes = new Map<string, ts.TypeNode>();
+  for (const node of file.statements) {
+    if (ts.isInterfaceDeclaration(node)) faces.set(node.name.text, node);
+    else if (ts.isFunctionDeclaration(node) && node.name) funcs.set(node.name.text, [...(funcs.get(node.name.text) ?? []), node]);
+    else if (ts.isVariableStatement(node)) {
+      for (const d of node.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.type) varTypes.set(d.name.text, d.type);
+      }
+    }
+  }
+  const pkg = JSON.parse(pkgText) as { version: string };
+  const unbuilt = surfaceText
+    .split("\n")
+    .filter((l) => l.startsWith("specified "))
+    .map((l) => {
+      const m = /^specified\s+(\S+)\s+(.+)$/.exec(l.trim());
+      return m ? `${m[1]!} (${m[2]!.trim()})` : l.trim();
+    });
+
+  // Top-level constructors & namespaces.
+  const constructors: Record<string, string> = {};
+  const ctorNames = ["tableRef", "catalog", "connect", "lit", "ago", "count", "rowNumber", "rank", "denseRank", "asc", "desc", "when", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
+  for (const name of ctorNames) {
+    const decls = funcs.get(name);
+    if (!decls?.length) continue;
+    const seen: string[] = [];
+    for (const d of decls) {
+      const s = formatParams(d, file, name, taken);
+      if (!seen.includes(s)) seen.push(s);
+    }
+    constructors[name] = seen.map((s) => `${name}${s}`).join(" | ");
+  }
+  const paramFace = faces.get("ParamBuilder");
+  if (paramFace) {
+    const ps = interfaceSigs(paramFace, file, taken, "ParamBuilder.");
+    const call = (ps.get("") ?? []).map((s) => `param${s}`).join(" | ");
+    const opt = (ps.get("optional") ?? []).map((s) => `param.optional${s}`).join(" | ");
+    constructors["param"] = [call, opt].filter(Boolean).join(" | ");
+  }
+  const typeSpecs = faces.get("TypeSpecs");
+  if (typeSpecs) {
+    const names = typeSpecs.members.flatMap((m) => (m.name && ts.isIdentifier(m.name) ? [m.name.text] : []));
+    constructors["t.*"] = names.join(" ");
+  }
+  const lawType = varTypes.get("law");
+  if (lawType && ts.isTypeLiteralNode(lawType)) {
+    const parts: string[] = [];
+    for (const m of lawType.members) {
+      if (ts.isMethodSignature(m) && m.name && ts.isIdentifier(m.name)) {
+        parts.push(`law.${m.name.text}${formatParams(m, file, `law.${m.name.text}`, taken)}`);
+      }
+    }
+    constructors["law.*"] = parts.join(" | ");
+  }
+  const buildFace = faces.get("Builders");
+  if (buildFace) {
+    const bs = interfaceSigs(buildFace, file, taken);
+    constructors["build.*"] = [...bs.entries()].map(([k, v]) => `build.${k}${v[0] ?? "()"}`).join(" | ");
+  }
+  constructors["fn.* / aggFn.*"] = "fn.<name>(...args) | aggFn.<name>(...args)";
+
+  // Frame verbs, options, inspection & terminals.
+  const frameFace = faces.get("Frame")!;
+  const frameSigs = interfaceSigs(frameFace, file, taken);
+  const groupedAgg = interfaceSigs(faces.get("Grouped")!, file, taken).get("agg")?.[0] ?? "(build)";
+  const resampledAgg = interfaceSigs(faces.get("Resampled")!, file, taken).get("agg")?.[0] ?? "(build)";
+
+  const verbNames = [
+    "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct",
+    "distinctValues", "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample",
+    "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "latestBy", "pipe", "untyped", "typed",
+    "bind", "cached", "expect", "withRoles",
+  ];
+  const verbs: Record<string, string> = {};
+  for (const name of verbNames) {
+    const list = frameSigs.get(name);
+    if (!list?.length) continue;
+    const suffix = name === "groupBy" ? `.agg${groupedAgg}` : name === "resample" ? `.agg${resampledAgg}` : "";
+    const key = name === "groupBy" ? "groupBy().agg()" : name === "resample" ? "resample().agg()" : name === "pipe" ? "pipe(fn)" : name;
+    verbs[key] = list.map((s) => `${name}${s}${suffix}`).join(" | ");
+  }
+
+  const terminalNames = ["sql", "toIR", "advise", "checkCausal", "roles", "ledger", "info", "schema", "estimate", "explain", "values", "describe", "collect", "head", "show", "scalar", "stream", "toArrow"];
+  const terminals: Record<string, string> = {};
+  for (const name of terminalNames) {
+    const list = frameSigs.get(name);
+    if (list?.length) terminals[name] = list.map((s) => `${name}${s}`).join(" | ");
+  }
+
+  // Expression operators, reductions & window scopes (non-namespace members).
+  const opFaces = ["CoreOps", "OrderOps", "SortOps", "NumericOps", "FloatOps", "BoolOps", "CommonKernels", "OrderKernels", "NumericKernels", "BoolKernels", "AggOps"];
+  const operators: Record<string, string> = {};
+  for (const faceName of opFaces) {
+    const face = faces.get(faceName);
+    if (!face) continue;
+    for (const [name, list] of interfaceSigs(face, file, taken)) {
+      const existing = operators[name]?.split(" | ") ?? [];
+      for (const s of list) {
+        const entry = `${name}${s}`;
+        if (!existing.includes(entry)) existing.push(entry);
+      }
+      operators[name] = existing.join(" | ");
+    }
+  }
+
+  const timeFace = faces.get("TimeAccessors");
+  if (timeFace) {
+    const list = interfaceSigs(timeFace, file, taken).get("inRange");
+    if (list?.length) operators["inRange"] = list.map((s) => `inRange${s}`).join(" | ");
+  }
+
+  return {
+    source: "spec/contracts.ts, package.json and dogfood/golden/surface.txt, by tools/data.ts",
+    version: pkg.version,
+    unbuilt,
+    constructors,
+    verbs,
+    terminals,
+    operators,
+    example: GUIDE_EXAMPLE,
+  };
+}
+
+export function signaturesProblems(file: unknown, generated: SignaturesFile): string[] {
+  if (same(file, generated)) return [];
+  return ["signatures.json: out of sync with spec/contracts.ts, package.json or dogfood/golden/surface.txt. It is generated: node tools/data.ts --write"];
+}
+
 // ---- All of it --------------------------------------------------------------
 
 /** Every disagreement between the files under spec/data/ and what they mirror. */
@@ -580,6 +819,7 @@ export function dataProblems(): string[] {
     ...rulesProblems(file("rules.json"), rulesTable(read("LAWS.md"))),
     ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
     ...cellsProblems(file("cells.json"), cellsTable(file("reductions.json") as ReductionsFile)),
+    ...signaturesProblems(file("signatures.json"), signaturesTable(contracts, read("package.json"), read("dogfood/golden/surface.txt"))),
   ];
 }
 
@@ -599,6 +839,7 @@ if (import.meta.main) {
     writeFileSync(new URL("spec/data/cells.json", root), `${JSON.stringify(cellsTable(reductions), null, 2)}\n`);
     // Before the library is loaded: it imports this file.
     writeFileSync(new URL("spec/data/fixes.json", root), `${JSON.stringify(fixesTable(JSON.parse(read("spec/data/errors.json")) as ErrorsFile), null, 2)}\n`);
+    writeFileSync(new URL("spec/data/signatures.json", root), `${render(signaturesTable(contracts, read("package.json"), read("dogfood/golden/surface.txt")))}\n`);
     // The walk needs the library and an engine, which the checks above must not: the gate reads this file alone.
     const [{ Engine }, { census, prepare }] = await Promise.all([import("../dogfood/engine.ts"), import("../test/typetable.ts")]);
     const engine = new Engine();
