@@ -402,6 +402,103 @@ test("§12.2 [fixture]: chdf CLI runs check, seal (--prune), and produces verifi
   }
 });
 
+test("§4.1 [fixture]: chdf pull degrades cleanly when ClickHouse denies system.functions/settings (497) and withholds create_table_query (#123)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chdf-pull-497-"));
+  const encStr = (s: string): Buffer => {
+    const b = Buffer.from(s, "utf8");
+    const len: number[] = [];
+    let n = b.length;
+    do { len.push((n & 0x7f) | (n >= 0x80 ? 0x80 : 0)); n >>>= 7; } while (n > 0);
+    return Buffer.concat([Buffer.from(len), b]);
+  };
+  const rowBinary = (cols: readonly string[], rows: readonly Record<string, string>[]): Buffer => {
+    const parts: Buffer[] = [Buffer.from([cols.length])];
+    for (const c of cols) parts.push(encStr(c));
+    for (const _ of cols) parts.push(encStr("String"));
+    for (const row of rows) for (const c of cols) parts.push(encStr(row[c] ?? ""));
+    return Buffer.concat(parts);
+  };
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const sql = Buffer.concat(chunks).toString("utf8");
+      const send = (cols: readonly string[], rows: readonly Record<string, string>[]) => {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(rowBinary(cols, rows));
+      };
+      if (/system\.settings/.test(sql) || /system\.functions/.test(sql) || /system\.aggregate_function_combinators/.test(sql)) {
+        res.writeHead(403, { "x-clickhouse-exception-code": "497" });
+        res.end("Code: 497. DB::Exception: restricted_user: Not enough privileges.");
+        return;
+      }
+      if (/SELECT version\(\)/.test(sql)) return send(["v"], [{ v: "26.11.7.10" }]);
+      if (/FROM system\.tables/.test(sql)) {
+        return send(
+          ["database", "name", "engine", "comment", "sorting_key", "primary_key", "partition_key", "sampling_key", "rows", "bytes", "definition"],
+          [{
+            database: "shop",
+            name: "orders",
+            engine: "MergeTree",
+            comment: "orders",
+            sorting_key: "id, secret_key",
+            primary_key: "id, secret_key",
+            partition_key: "toYYYYMM(secret_ts)",
+            sampling_key: "",
+            rows: "10",
+            bytes: "100",
+            definition: "",
+          }],
+        );
+      }
+      if (/FROM system\.columns/.test(sql)) {
+        return send(
+          ["database", "table", "name", "ordinal", "type", "comment", "default_kind", "sorting", "primary", "partition", "sampling", "compressed"],
+          [{
+            database: "shop",
+            table: "orders",
+            name: "id",
+            ordinal: "1",
+            type: "UInt32",
+            comment: "",
+            default_kind: "",
+            sorting: "1",
+            primary: "1",
+            partition: "0",
+            sampling: "0",
+            compressed: "40",
+          }],
+        );
+      }
+      send(["v"], []);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const port = (srv.address() as { port: number }).port;
+    const out = join(dir, "catalog.json");
+    const logs: string[] = [];
+    const errs: string[] = [];
+    const code = await runCli(
+      ["pull", "--url", `http://127.0.0.1:${port}`, "--db", "shop", "--out", out],
+      { stdout: (s) => logs.push(s), stderr: (s) => errs.push(s) },
+    );
+    assert.equal(code, 0, errs.join("\n"));
+    assert.match(errs.join("\n"), /497/);
+    assert.match(errs.join("\n"), /CREATE TABLE definitions/);
+    const snap = JSON.parse(readFileSync(out, "utf8"));
+    assert.equal(snap.serverVersion, "26.11.7.10");
+    assert.deepEqual(snap.tables[0].sortingKey, ["id"]);
+    assert.deepEqual(snap.tables[0].primaryKey, ["id"]);
+    assert.equal(snap.tables[0].partitionKey, undefined);
+    const cat = catalog(snap) as { db: Record<string, Record<string, unknown>> };
+    assert.ok(cat.db["shop"]?.["orders"]);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("§12.2 [fixture]: live ClickHouse execution of sealed queries (views DDL, direct, XML handlers gateway, options, relative time, and CLI pull/doctor)", async () => {
   // Always test baked-literal + relative-time + optional-param execution on embedded/configured engine.
   const db = engine("seal_emb");

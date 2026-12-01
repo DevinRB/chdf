@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, unionSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, unionSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -965,7 +965,7 @@ const RULED: Readonly<Record<string, readonly [rule: string, c: Omit<Case, "tabl
   "in-null-empty": ["S27", { columns: [["a", "Nullable(Int32)"]], rows: [[null]], steps: listed("a", []) }, [{ b: "false" }]],
   "in-null-empty, bound": ["S27", { columns: [["a", "Nullable(Int32)"]], rows: [[null], [1]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "not", on: { x: "call", method: "isIn", on: on("a"), args: [{ p: "l", optional: false }] }, args: [] }] }, { verb: "bind", values: { l: [] } }] }, [{ a: null }, { a: "1" }]],
   "mean-overflow": ["S14", { columns: [["a", "Int64"]], rows: [[9223372036854775807n], [9223372036854775807n]], steps: measured("mean", "a") }, [{ m: "9223372036854775807" }]],
-  "zero-in": ["S27", { columns: [["a", "Float64"]], rows: [[0]], steps: listed("a", [-0]) }, [{ b: "1" }]],
+  "zero-in": ["S27", { columns: [["a", "Float64"]], rows: [[0]], steps: listed("a", [-0]) }, [{ b: "true" }]],
   "zero-in, bound": ["S27", { columns: [["a", "Float64"]], rows: [[-0], [1]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "isIn", on: on("a"), args: [{ p: "l", optional: false }] }] }, { verb: "bind", values: { l: [0] } }] }, [{ a: "-0" }]],
   "NaN as text": ["S27", { columns: [["s", "String"]], rows: [["NaN"], ["a"]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "eq", on: on("s"), args: [{ v: "NaN" }] }] }] }, [{ s: "NaN" }]],
   "decimal-overflow": ["S13", decimalSum(MAX38, MAX38), null],
@@ -1412,16 +1412,8 @@ test("L13 [property]: a generated plan loads exactly when it is within the node 
   assert.ok(most > 30, `the largest generated plan has ${most} nodes`);
 });
 
-test("the comparison is strict about a boolean while nothing is known to write one as a number", () => {
-  // The allowance is for one known disagreement. This holds it to that: without it, an assigned comparison disagrees.
-  const c: Case = { table: "known_bool", columns: [["a", "UInt8"]], rows: [[1]], steps: [{ verb: "selectAs", exprs: [["b", { x: "call", method: "eq", on: { x: "col", name: "a" }, args: [{ v: 1 }] }]] }] };
+test("§6.1 [fixture]: an assigned comparison returns Bool true/false with no uint8 allowance (#78)", () => {
+  const c: Case = { table: "known_bool", columns: [["a", "UInt8"]], rows: [[1], [2]], steps: [{ verb: "selectAs", exprs: [["b", { x: "call", method: "eq", on: { x: "col", name: "a" }, args: [{ v: 1 }] }]] }] };
   assert.equal(lab.check(c).kind, "agree");
-  allowances.boolAsUInt8 = false;
-  try {
-    const verdict = lab.check(c);
-    assert.equal(verdict.kind === "disagree" ? verdict.what : verdict.kind, 'the reference has the row ("true"), and the server does not\n  server:    ("1")\n  reference: ("true")', "bool-as-uint8 (§6.1): a comparison is typed Bool by the contracts and arrives as UInt8. If the two now agree, the allowance goes.");
-  } finally {
-    allowances.boolAsUInt8 = true;
-  }
   assert.equal(reference(c).columns[0]!.type.kind, "bool");
 });

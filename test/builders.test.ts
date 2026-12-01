@@ -577,16 +577,6 @@ test("issue #154: every member that is built refuses one argument more than its 
     }
     return "no error";
   };
-  // One method serves two receivers whose contracts take different things, and takes what the wider takes: a Bool's
-  // `sum` takes `minCount` as a number's does, and a Date's parts a record with no keys, as a time's take `{ tz }`. One
-  // argument more than the narrower contract gives is still `E-TYPE`, refused as options that are not a record. These
-  // disagree with their contracts, and are left as they are for the owner (issue #154).
-  const wider: Record<string, string> = {
-    "BoolKernels.sum": "E-TYPE: sum takes a record of options",
-    "DateAccessors.dt.year": "E-TYPE: dt.year of a Date takes a record of options",
-    "DateAccessors.dt.month": "E-TYPE: dt.month of a Date takes a record of options",
-    "DateAccessors.dt.day": "E-TYPE: dt.day of a Date takes a record of options",
-  };
   const found: Record<string, string> = {};
   const expected: Record<string, string> = {};
   for (const member of walked) {
@@ -603,11 +593,6 @@ test("issue #154: every member that is built refuses one argument more than its 
     // One argument too many: the arguments it takes, each left out where it may be, and one more.
     const padded = Array.from({ length: most }, (_, i) => args[i]);
     const extra = message(() => call(name, [...padded, 1]));
-    if (wider[name]) {
-      found[`${name}: one argument too many`] = extra.split(". ")[0]!;
-      expected[`${name}: one argument too many`] = wider[name]!;
-      continue;
-    }
     found[`${name}: one argument too many`] = extra.replace(/^(E-TYPE: \S+(?: with a function)? takes (?:at most \d+ arguments?|no argument)), and was given \d+\..*$/s, "$1");
     expected[`${name}: one argument too many`] = `E-TYPE: ${extra.split(" ")[1]} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}`;
     if (!options) continue;
@@ -748,9 +733,21 @@ test("issue #114: what the second review found: floordiv refuses an argument mor
   };
   assert.match(message(() => r.a.arr.contains(r.n as never)), /^E-TYPE: arr\.contains takes a value here, not an expression\./);
   assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at takes a key, a value, and not an expression\./);
-  assert.match(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /^E-TYPE: dt\.year of a Date takes no option "foo"\./);
+  assert.match(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /^E-TYPE: dt\.year takes no argument, and was given 1\./);
   assert.doesNotMatch(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /it takes tz/);
+  assert.match(message(() => (r.d.dt as unknown as { year(options?: unknown): unknown }).year(undefined)), /^E-TYPE: dt\.year takes no argument, and was given 1\./);
+  assert.match(message(() => (r.d.dt as unknown as { month(options?: unknown): unknown }).month({})), /^E-TYPE: dt\.month takes no argument, and was given 1\./);
+  assert.match(message(() => (r.d.dt as unknown as { day(options?: unknown): unknown }).day({ tz: "UTC" })), /^E-TYPE: dt\.day takes no argument, and was given 1\./);
   assert.match(message(() => r.ts.dt.year({ foo: 1 } as never)), /^E-TYPE: dt\.year takes no option "foo": it takes tz\./);
+  // #158: BoolKernels.sum takes no options (no minCount) and Bool has no sumOrNull; match/ignoreCase require search; dropNull/order validate.
+  assert.match(message(() => (r.b as unknown as { sum(o: unknown): unknown }).sum({ minCount: 1 })), /^E-TYPE: sum takes no argument, and was given 1\./);
+  assert.match(message(() => (r.b as unknown as { sum(o?: unknown): unknown }).sum(undefined)), /^E-TYPE: sum takes no argument, and was given 1\./);
+  assert.match(message(() => (r.b as unknown as { sumOrNull(): unknown }).sumOrNull()), /^E-TYPE: sumOrNull applies to a number, not Bool\./);
+  assert.match(message(() => probe.distinctValues("s", { match: "contains" } as never)), /^E-TYPE: distinctValues\(\{ match \}\) only applies alongside search\./);
+  assert.match(message(() => probe.valueCounts("s", { ignoreCase: false } as never)), /^E-TYPE: valueCounts\(\{ ignoreCase \}\) only applies alongside search\./);
+  assert.match(message(() => probe.distinctValues("s", { dropNull: "yes" as never })), /^E-TYPE: distinctValues\(\{ dropNull \}\) takes true or false\./);
+  assert.match(message(() => probe.valueCounts("s", { dropNull: 1 as never })), /^E-TYPE: valueCounts\(\{ dropNull \}\) takes true or false\./);
+  assert.match(message(() => probe.valueCounts("s", { order: "asc" as never })), /^E-TYPE: valueCounts\(\{ order \}\)/);
 });
 
 test("issue #114: what it ruled refuses by name does, each with its name: roll over time without on, a sort key's collate; last (#249), resample and dt.floor (#230) on a Date are built", () => {

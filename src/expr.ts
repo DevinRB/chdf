@@ -5,7 +5,7 @@
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { fnName, ident, illFormed, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { given, strict, takes } from "./takes.ts";
+import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
@@ -905,12 +905,9 @@ export class Ex {
    * begins at, as `resample` on a `Date` does.
    */
   get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
-    const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned ? 1 : 0, (options?: unknown): Ex => {
+    const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned && this.rt.kind !== "date" ? 1 : 0, (options?: unknown): Ex => {
       if (this.rt.kind === "date") {
         if (!zoned || name === "dt.hour") fail("E-TYPE", `${name} of a Date: a date has no time of day.`);
-        if (options !== null && typeof options === "object" && "tz" in options) fail("E-TYPE", `${name} of a Date reads the calendar date, and takes no time zone.`);
-        // What a Date's part takes is nothing: the message names that, and not the zone a time's part takes.
-        given(options, `${name} of a Date`);
         return this.#builtin(name, "time", "a date or a time", rt);
       }
       const { tz } = given(options, name, ...(zoned ? ["tz"] : []));
@@ -973,11 +970,19 @@ export class Ex {
   nunique(options?: { approx?: unknown }): Ex { return this.#reduce("nunique", UINT64, approx(options)); }
   /** 0 for no rows; with `minCount`, NULL below that many values (S4). */
   sum(options?: { minCount?: unknown }): Ex {
+    if (this.rt.kind === "bool") {
+      atMost("sum", 0, arguments.length);
+      return this.#reduce("sum", sumType(this.rt));
+    }
+    const opts = given(options, "sum", "minCount");
     const rt = sumType(this.rt);
-    return options?.minCount === undefined ? this.#reduce("sum", rt) : this.#reduce("sum", nullable(rt), { minCount: natural(options.minCount, "minCount") });
+    return opts.minCount === undefined ? this.#reduce("sum", rt) : this.#reduce("sum", nullable(rt), { minCount: natural(opts.minCount, "minCount") });
   }
   /** NULL for no values. */
-  sumOrNull(): Ex { return this.sum({ minCount: 1 }); }
+  sumOrNull(): Ex {
+    if (this.rt.kind === "bool") fail("E-TYPE", "sumOrNull applies to a number, not Bool.");
+    return this.sum({ minCount: 1 });
+  }
   /** The first and the last value in the order given, or in the frame's own (S1). */
   first(options?: { orderBy?: unknown }): Ex { return this.#reduce("first", nullable(this.rt), ordered(options, "first")); }
   last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", nullable(this.rt), ordered(options, "last")); }
@@ -1517,7 +1522,7 @@ strict(Ex.prototype, {
   asc: "1 nulls collate", desc: "1 nulls collate",
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, isNaN: 0, nanToNull: 0,
   at: 1, keys: 0, plus: 1, minus: 1,
-  count: 0, nunique: "1 approx", sum: "1 minCount", sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
+  count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,
   roll: "1 window on closed rows orderBy by minPeriods support", cum: "1 by orderBy support", over: "1 by support",

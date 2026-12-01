@@ -32,7 +32,23 @@ export interface PullOptions {
 /** A snapshot of `databases` on `engine`, with the server's functions: four metadata statements, and no row of data read (spec §4.1). */
 export function pull(engine: Queryable, databases: readonly string[], options: PullOptions): CatalogSnapshot {
   const rows = (statement: string): Row[] => engine.query(statement, { databases });
-  return snapshotOf({ serverVersion: engine.version(), tables: rows(STATEMENTS.tables), columns: rows(STATEMENTS.columns), functions: rows(STATEMENTS.functions), combinators: rows(STATEMENTS.combinators), ...options });
+  const optionalRows = (statement: string): Row[] | undefined => {
+    try {
+      return rows(statement);
+    } catch (err) {
+      if (err instanceof Error && /\b497\b|ACCESS_DENIED|Not enough privileges/i.test(err.message)) return undefined;
+      throw err;
+    }
+  };
+  const functions = optionalRows(STATEMENTS.functions);
+  const combinators = functions ? optionalRows(STATEMENTS.combinators) : undefined;
+  return snapshotOf({
+    serverVersion: engine.version(),
+    tables: rows(STATEMENTS.tables),
+    columns: rows(STATEMENTS.columns),
+    ...(functions ? { functions, ...(combinators ? { combinators } : {}) } : {}),
+    ...options,
+  });
 }
 
 const root = new URL("../", import.meta.url);

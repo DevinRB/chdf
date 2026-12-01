@@ -189,12 +189,6 @@ function parts(list: readonly Token[], from = 0, to = list.length): Token[][] {
   return out;
 }
 
-/** A key as `system.tables` writes one, `a, toDate(b)`, as its expressions. */
-function keys(text: string | null): string[] {
-  if (!text) return [];
-  return parts(tokens(text)).filter((part) => part.length).map((part) => text.slice(part[0]!.from, part.at(-1)!.to));
-}
-
 // ---- constraints out of a table definition ----------------------------------------
 
 export interface Constraint {
@@ -272,25 +266,84 @@ export function constraintsOf(definition: string): Constraint[] {
  * path (`point.x`, `nested.field`): a constraint dropped in error hides a fact the identity could have had,
  * and one kept in error shows a fact it may not have.
  */
-export function shownConstraints(definition: string | null | undefined, readable: ReadonlySet<string>): Constraint[] {
-  if (!definition) return [];
-  const { columns, constraints } = declarationOf(definition);
-  const hidden = new Set(columns.filter((column) => !readable.has(column)));
-  if (hidden.size === 0) return constraints.map(plain);
-  const namesHidden = (list: readonly Token[]): boolean => {
+/** Words in a ClickHouse key expression that are syntax rather than column identifiers (fallback when definition is withheld). */
+const KEY_SYNTAX = new Set([
+  "ASC", "DESC", "NULLS", "FIRST", "LAST", "AND", "OR", "NOT", "IN", "IS", "NULL", "TRUE", "FALSE",
+  "CASE", "WHEN", "THEN", "ELSE", "END", "CAST", "AS", "TUPLE", "COLLATE", "INTERVAL",
+  "NANOSECOND", "MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR",
+  "NAN", "INF", "MOD", "DIV", "LIKE", "ILIKE", "BETWEEN", "GLOBAL",
+]);
+
+/**
+ * Returns a predicate that reports whether a token list names any column outside `readable`.
+ * When `definition` is available (26.8), it matches against the exact set of declared non-readable columns.
+ * When `definition` is withheld (26.11), it falls back to verifying every column identifier token against `readable`.
+ */
+function hiddenChecker(definition: string | null | undefined, readable: ReadonlySet<string>): (list: readonly Token[]) => boolean {
+  if (definition) {
+    const { columns } = declarationOf(definition);
+    const hidden = new Set(columns.filter((column) => !readable.has(column)));
+    if (hidden.size === 0) return () => false;
+    return (list: readonly Token[]): boolean => {
+      for (let i = 0; i < list.length; i++) {
+        const token = list[i]!;
+        if (token.kind !== "word" && token.kind !== "quoted") continue;
+        // A bare word immediately followed by `(` is a function call, not a column name.
+        if (token.kind === "word" && isPunct(list[i + 1], "(")) continue;
+        // `a.b.c` names a, a.b and a.b.c: a column, a Nested field as the server lists one, or an element of either.
+        let path = token.value;
+        if (hidden.has(path)) return true;
+        for (let j = i + 1; isPunct(list[j], ".") && (list[j + 1]?.kind === "word" || list[j + 1]?.kind === "quoted"); j += 2) {
+          path += `.${list[j + 1]!.value}`;
+          if (hidden.has(path)) return true;
+        }
+      }
+      return false;
+    };
+  }
+  return (list: readonly Token[]): boolean => {
     for (let i = 0; i < list.length; i++) {
       const token = list[i]!;
       if (token.kind !== "word" && token.kind !== "quoted") continue;
-      // `a.b.c` names a, a.b and a.b.c: a column, a Nested field as the server lists one, or an element of either.
+      if (token.kind === "word" && isPunct(list[i + 1], "(")) continue;
+      if (token.kind === "word" && KEY_SYNTAX.has(token.text.toUpperCase())) continue;
+      if (i > 0 && isPunct(list[i - 1], ".")) continue;
+      if (i > 1 && isPunct(list[i - 1], ":") && isPunct(list[i - 2], ":")) continue;
+      if (isPunct(list[i + 1], "-") && isPunct(list[i + 2], ">")) continue;
       let path = token.value;
-      if (hidden.has(path)) return true;
+      let ok = readable.has(path);
       for (let j = i + 1; isPunct(list[j], ".") && (list[j + 1]?.kind === "word" || list[j + 1]?.kind === "quoted"); j += 2) {
         path += `.${list[j + 1]!.value}`;
-        if (hidden.has(path)) return true;
+        if (readable.has(path)) ok = true;
       }
+      if (!ok) return true;
     }
     return false;
   };
+}
+
+/** Leading key expressions of `sorting_key`/`primary_key` that name no hidden column (truncated at the first hidden entry, #123). */
+function shownKeys(text: string | null | undefined, namesHidden: (list: readonly Token[]) => boolean): string[] {
+  if (!text) return [];
+  const out: string[] = [];
+  for (const part of parts(tokens(text))) {
+    if (!part.length) continue;
+    if (namesHidden(part)) break;
+    out.push(text.slice(part[0]!.from, part.at(-1)!.to));
+  }
+  return out;
+}
+
+/** A single key expression (`partition_key`/`sampling_key`), withheld if it names any hidden column (#123). */
+function shownKeyExpr(text: string | null | undefined, namesHidden: (list: readonly Token[]) => boolean): string | undefined {
+  if (!text) return undefined;
+  return namesHidden(tokens(text)) ? undefined : text;
+}
+
+export function shownConstraints(definition: string | null | undefined, readable: ReadonlySet<string>): Constraint[] {
+  if (!definition) return [];
+  const { constraints } = declarationOf(definition);
+  const namesHidden = hiddenChecker(definition, readable);
   return constraints.filter((constraint) => !namesHidden(constraint.tokens)).map(plain);
 }
 
@@ -755,7 +808,8 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     const names = new Set(own.map((column) => need(column, "name")));
     const hints = new Map((annotated.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
     for (const column of hints.keys()) if (!names.has(column)) throw new Error(`${key}: the annotation names a column ${JSON.stringify(column)} the table does not have`);
-    // Only what names no column this identity cannot read (spec §4.2): a server may hand over the whole definition.
+    // Only what names no column this identity cannot read (spec §4.2, #123): a server may hand over the whole definition or keys.
+    const namesHidden = hiddenChecker(row["definition"], names);
     const written = shownConstraints(row["definition"], names);
     const shapes = written.map((constraint) => (constraint.kind === "check" ? recognise(constraint.expression) : null));
     // What a constraint declares is relied on only when it is a CHECK of one of the four shapes; an ASSUME is shown (spec §4.2).
@@ -785,10 +839,10 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       table,
       engine: need(row, "engine"),
       ...optional("comment", row["comment"]),
-      sortingKey: keys(row["sorting_key"] ?? null),
-      primaryKey: keys(row["primary_key"] ?? null),
-      ...optional("partitionKey", row["partition_key"]),
-      ...optional("samplingKey", row["sampling_key"]),
+      sortingKey: shownKeys(row["sorting_key"] ?? null, namesHidden),
+      primaryKey: shownKeys(row["primary_key"] ?? null, namesHidden),
+      ...optional("partitionKey", shownKeyExpr(row["partition_key"], namesHidden)),
+      ...optional("samplingKey", shownKeyExpr(row["sampling_key"], namesHidden)),
       ...(stats ? { ...optional("rows", row["rows"]), ...optional("bytes", row["bytes"]) } : {}),
       columns,
       constraints,

@@ -434,6 +434,8 @@ interface Column {
   readonly windowed?: true;
   /** It mentions an optional parameter still unbound, behind its presence flag: it may only be moved in its stage (decision 0039, point 5). */
   readonly flagged?: true;
+  /** ClickHouse evaluates this Bool-typed expression as UInt8; wrap with toBool() at observable output boundaries (#78). */
+  readonly uint8Bool?: true;
 }
 
 /** A predicate where it restricts, with the plan node it came from. */
@@ -741,8 +743,8 @@ class Printer {
   }
 
   /** A stage over `source`, whose columns are `input`, each read by the name `as` gives it there: its own, for a table. */
-  #open(source: Frag, input: readonly Col[], opener: At, as: (c: Col, i: number) => string = (c) => c.name): Stage {
-    const cols = input.map((c, i): Column => ({ name: c.name, rt: c.rt, input: as(c, i), size: 1, named: opener }));
+  #open(source: Frag, input: readonly (Col & { readonly uint8Bool?: true })[], opener: At, as: (c: Col, i: number) => string = (c) => c.name): Stage {
+    const cols = input.map((c, i): Column => ({ name: c.name, rt: c.rt, input: as(c, i), size: 1, named: opener, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) }));
     return { source, alias: `${RESERVED}${this.#stages++}`, last: opener, inputs: new Set(cols.map((c) => c.input!)), cols, where: [], group: null, having: [], distinct: null, order: null, limit: null, verbs: 0 };
   }
 
@@ -1008,9 +1010,9 @@ class Printer {
         : raw;
       const aligned: Column[] = target.map((tCol) => {
         const c = this.#col(s, tCol.name);
-        return hasFloat(c.rt)
-          ? { ...c, input: undefined, sql: span(at, "materialize(", this.#value(c, s), ")") }
-          : c;
+        if (hasFloat(c.rt)) return { ...c, input: undefined, sql: span(at, "materialize(", this.#value(c, s), ")") };
+        if (c.rt.kind === "bool" && c.uint8Bool) return { ...c, input: undefined, sql: span(at, "toBool(", this.#value(c, s), ")"), uint8Bool: undefined };
+        return c;
       });
       return ["(", this.#print({ ...s, cols: aligned }, true, (i) => uNames[i]!), ")"];
     };
@@ -1161,7 +1163,7 @@ class Printer {
     const alias = `${RESERVED}${this.#stages++}`;
     const names = s.cols.map((c, i) => (i < own.length ? `${RESERVED}${letter}${i}` : c.name));
     const sql: Frag = ["(", this.#print(s, true, (i) => names[i]!), ")"];
-    const cols = new Map(own.map((c, i): [string, Column] => [c.name, { name: c.name, rt: c.rt, sql: new Ref(alias, names[i]!), size: 1, named: c.named }]));
+    const cols = new Map(own.map((c, i): [string, Column] => [c.name, { name: c.name, rt: c.rt, sql: new Ref(alias, names[i]!), size: 1, named: c.named, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) }]));
     return { sql, alias, cols, names, ...(seen ? { seen: new Ref(alias, SEEN) } : {}), extra: computed.map((c) => new Ref(alias, c.name)) };
   }
 
@@ -1185,10 +1187,10 @@ class Printer {
   #column(name: string, expr: Node, at: At, named: At, stage: Stage): Column {
     if (expr.kind === "col") {
       const c = this.#col(stage, expr.name);
-      return c.sql === undefined ? { name, rt: c.rt, input: c.input!, ref: at, size: 1, named } : { ...c, name, named };
+      return c.sql === undefined ? { name, rt: c.rt, input: c.input!, ref: at, size: 1, named, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) } : { ...c, name, named };
     }
-    const { sql, rt } = this.expr(expr, at, stage);
-    return { name, rt, sql, size: this.#size(expr, stage), named, ...(this.#flags(expr, stage) ? { flagged: true as const } : {}), ...(this.#windowed(expr, stage) ? { windowed: true as const } : {}) };
+    const { sql, rt, uint8Bool } = this.expr(expr, at, stage);
+    return { name, rt, sql, size: this.#size(expr, stage), named, ...(this.#flags(expr, stage) ? { flagged: true as const } : {}), ...(this.#windowed(expr, stage) ? { windowed: true as const } : {}), ...(uint8Bool ? { uint8Bool: true as const } : {}) };
   }
 
   /** Whether an expression is a simple leaf or uncomputed stage column (writing it twice never grows exponentially). */
@@ -1293,7 +1295,11 @@ class Printer {
       parts.push("*");
     } else {
       if (s.dynamic) parts.push("*, ");
-      s.cols.forEach((c, i) => parts.push(i ? ", " : "", span(c.named, this.#value(c, s), " AS ", quote(names ? names(i) : within ? inner(s, i) : c.name))));
+      s.cols.forEach((c, i) => {
+        const val = this.#value(c, s);
+        const out: Frag = !within && c.rt.kind === "bool" && c.uint8Bool ? ["toBool(", val, ")"] : val;
+        parts.push(i ? ", " : "", span(c.named, out, " AS ", quote(names ? names(i) : within ? inner(s, i) : c.name)));
+      });
     }
     parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias]));
     const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
@@ -1404,17 +1410,17 @@ class Printer {
    * written again in the span of the node that defined it: no reference inside a stage is by an output alias (decision 0039).
    * `compared` is whether the expression is an operand of a comparison, where the zone of an instant's type says nothing.
    */
-  expr(node: Node, at: At, stage: Stage, compared = false): { sql: Frag; rt: RType } {
+  expr(node: Node, at: At, stage: Stage, compared = false): Typed {
     if (node.kind === "col") {
       const c = this.#col(stage, node.name, node.side);
       // A column a join moved is read by its side's name: the reference is this node's text, as an input column's is.
-      return { sql: c.sql === undefined ? span(at, new Ref(stage.alias, c.input!)) : c.sql instanceof Ref ? span(at, c.sql) : c.sql, rt: c.rt };
+      return { sql: c.sql === undefined ? span(at, new Ref(stage.alias, c.input!)) : c.sql instanceof Ref ? span(at, c.sql) : c.sql, rt: c.rt, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) };
     }
-    const { sql, rt } = this.#node(node, at, stage, compared);
-    return { sql: span(at, sql), rt };
+    const out = this.#node(node, at, stage, compared);
+    return { ...out, sql: span(at, out.sql) };
   }
 
-  #node(node: Node, at: At, stage: Stage, compared: boolean): { sql: Frag; rt: RType } {
+  #node(node: Node, at: At, stage: Stage, compared: boolean): Typed {
     switch (node.kind) {
       case "lit": {
         const name = `${RESERVED}p${this.#literals++}`;
@@ -1454,18 +1460,18 @@ class Printer {
           const tested = this.expr(test.node.arg, this.#child(test.node, test.at, "arg"), stage);
           const lifted = !tested.rt.nullable && SCALAR.test(tested.rt.kind);
           const isNull: Frag = ["(", lifted ? ["toNullable(", tested.sql, ")"] : tested.sql, " IS NULL)"];
-          return node.op === "IS_NULL" ? { sql: isNull, rt: BOOL } : { sql: ["(NOT ", span(test.at, isNull), ")"], rt: BOOL };
+          return node.op === "IS_NULL" ? { sql: isNull, rt: BOOL, uint8Bool: true } : { sql: ["(NOT ", span(test.at, isNull), ")"], rt: BOOL, uint8Bool: true };
         }
         const arg = this.expr(node.arg, this.#child(node, at, "arg"), stage);
         switch (node.op) {
-          case "NOT": return { sql: ["(NOT ", arg.sql, ")"], rt: arg.rt };
+          case "NOT": return { sql: ["(NOT ", arg.sql, ")"], rt: arg.rt, uint8Bool: true };
           case "NEG": {
             // The server negates a UInt64 and a UInt128 in a signed type of the same width, which wraps. One size up does not.
             const rt = negatedType(arg.rt);
             return { sql: /^UInt(64|128)$/.test(arg.rt.text) ? [`negate(to${rt.text}(`, arg.sql, "))"] : ["negate(", arg.sql, ")"], rt };
           }
           case "ABS": return { sql: ["abs(", arg.sql, ")"], rt: absoluteType(arg.rt) };
-          case "IS_NAN": return { sql: ["isNaN(", arg.sql, ")"], rt: nullable(BOOL, arg.rt.nullable) };
+          case "IS_NAN": return { sql: ["isNaN(", arg.sql, ")"], rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
           case "NAN_TO_NULL": {
             const sql: Frag = this.#isSimple(node.arg, stage)
               ? (arg.rt.nullable ? ["if(isNaN(", arg.sql, "), NULL, ", arg.sql, ")"] : ["if(isNaN(", arg.sql, "), NULL, toNullable(", arg.sql, "))"])
@@ -1479,14 +1485,15 @@ class Printer {
         if (isFillNull(node)) {
           const base = this.expr(node.otherwise!, below(at, "otherwise"), stage);
           const fill = this.expr(node.branches[0]![1], below(at, "branches", 0, 1), stage);
-          return { sql: ["ifNull(", base.sql, ", ", fill.sql, ")"], rt: nullable(base.rt, fill.rt.nullable) };
+          return { sql: ["ifNull(", base.sql, ", ", fill.sql, ")"], rt: nullable(base.rt, fill.rt.nullable), ...(base.uint8Bool || fill.uint8Bool ? { uint8Bool: true as const } : {}) };
         }
         const pairs = node.branches.map(([c, v], i) => [this.expr(c, below(at, "branches", i, 0), stage), this.expr(v, below(at, "branches", i, 1), stage)] as const);
         const otherwise = node.otherwise !== null ? this.expr(node.otherwise, below(at, "otherwise"), stage) : undefined;
         const branchRt = pairs[0]![1].rt;
         const nulls = otherwise === undefined || otherwise.rt.nullable || pairs.some(([, v]) => v.rt.nullable);
         const args: Frag[] = [...pairs.flatMap(([c, v]) => [c.sql, v.sql]), otherwise ? otherwise.sql : "NULL"];
-        return { sql: ["multiIf(", ...joined(args, ", "), ")"], rt: nullable(branchRt, nulls) };
+        const u8b = pairs.some(([, v]) => v.uint8Bool) || otherwise?.uint8Bool;
+        return { sql: ["multiIf(", ...joined(args, ", "), ")"], rt: nullable(branchRt, nulls), ...(u8b ? { uint8Bool: true as const } : {}) };
       }
       case "at": {
         const base = this.expr(node.base, below(at, "base"), stage);
@@ -1505,7 +1512,7 @@ class Printer {
         const text = /FixedString\(/.test(hay.rt.text) ? ["substring(", hay.sql, ", 1)"] : hay.sql;
         const argAt = (i: number): Typed => this.expr(node.args[i]!, below(at, "args", i), stage);
         const call1 = (fn: string, a: Frag, rt: RType): Typed => ({ sql: [`${fn}(`, a, ")"], rt });
-        const call2 = (fn: string, a: Frag, rt: RType): Typed => ({ sql: [`${fn}(`, a, ", ", argAt(1).sql, ")"], rt });
+        const call2 = (fn: string, a: Frag, rt: RType, uint8Bool?: true): Typed => ({ sql: [`${fn}(`, a, ", ", argAt(1).sql, ")"], rt, ...(uint8Bool ? { uint8Bool } : {}) });
         const n = hay.rt.nullable;
         switch (node.name) {
           case "str.len": return call1("lengthUTF8", text, nullable(UINT64, n));
@@ -1513,10 +1520,10 @@ class Printer {
           case "str.upper": return call1("upperUTF8", text, nullable(t.String.rt, n));
           case "bytes.len": return call1("length", hay.sql, nullable(UINT64, n));
           case "arr.len": return call1("length", hay.sql, UINT64);
-          case "str.startsWith": return call2("startsWith", hay.sql, nullable(BOOL, n));
-          case "str.endsWith": return call2("endsWith", text, nullable(BOOL, n));
-          case "str.like": return call2("like", text, nullable(BOOL, n));
-          case "str.contains": return { sql: ["(position(", text, ", ", argAt(1).sql, ") > 0)"], rt: nullable(BOOL, n) };
+          case "str.startsWith": return call2("startsWith", hay.sql, nullable(BOOL, n), true);
+          case "str.endsWith": return call2("endsWith", text, nullable(BOOL, n), true);
+          case "str.like": return call2("like", text, nullable(BOOL, n), true);
+          case "str.contains": return { sql: ["(position(", text, ", ", argAt(1).sql, ") > 0)"], rt: nullable(BOOL, n), uint8Bool: true };
           case "str.slice":
           case "bytes.slice": {
             const len = node.args[2] ? argAt(2) : undefined;
@@ -1524,7 +1531,7 @@ class Printer {
             return { sql: [`${fn}(`, node.name === "str.slice" ? text : hay.sql, ", ", argAt(1).sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, n) };
           }
           case "arr.at": return call2("arrayElementOrNull", hay.sql, nullable(hay.rt.item ?? UNKNOWN));
-          case "arr.contains": return call2("has", hay.sql, BOOL);
+          case "arr.contains": return call2("has", hay.sql, BOOL, true);
           case "arr.map":
           case "arr.filter": {
             const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
@@ -1534,7 +1541,10 @@ class Printer {
             let body: Typed;
             try { body = this.expr(lam.body, below(at, "args", 1, "body"), stage); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
             const lp = `${RESERVED}${paramName}`;
-            if (node.name === "arr.map") return { sql: ["arrayMap(", lp, " -> ", body.sql, ", ", hay.sql, ")"], rt: arrayOf(body.rt) };
+            if (node.name === "arr.map") {
+              const mapped: Frag = body.rt.kind === "bool" && body.uint8Bool ? ["toBool(", body.sql, ")"] : body.sql;
+              return { sql: ["arrayMap(", lp, " -> ", mapped, ", ", hay.sql, ")"], rt: arrayOf(body.rt) };
+            }
             return { sql: ["arrayFilter(", lp, " -> ", body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql, ", ", hay.sql, ")"], rt: hay.rt };
           }
           case "keys": return call1("mapKeys", hay.sql, arrayOf(nullable(hay.rt.key ?? UNKNOWN, false)));
@@ -1578,13 +1588,18 @@ class Printer {
         if (!target) return defect(`cast target ${node.to}`);
         const resRt = nullable(target, resNull);
         if (target.text === "String") {
-          const base: Frag = /FixedString\(/.test(arg.rt.text) ? ["substring(", arg.sql, ", 1)"] : ["toString(", arg.sql, ")"];
+          const base: Frag = /FixedString\(/.test(arg.rt.text)
+            ? ["substring(", arg.sql, ", 1)"]
+            : arg.rt.kind === "bool" && arg.uint8Bool
+              ? ["toString(toBool(", arg.sql, "))"]
+              : ["toString(", arg.sql, ")"];
           return { sql: wrapNull(base), rt: resRt };
         }
         if (target.kind === "float" && arg.rt.kind !== "string") {
           return { sql: wrapNull([`to${target.text}(`, arg.sql, ")"]), rt: resRt };
         }
         if (arg.rt.text === target.text) {
+          if (target.kind === "bool" && arg.uint8Bool) return { sql: wrapNull(["toBool(", arg.sql, ")"]), rt: resRt };
           return { sql: resNull && !arg.rt.nullable ? ["toNullable(", arg.sql, ")"] : arg.sql, rt: resRt };
         }
         if (arg.rt.kind === "date" && target.text === "Date32") {
@@ -1625,7 +1640,7 @@ class Printer {
         const first = node.values[0];
         if (first?.kind === "param" && first.many) {
           const list = this.expr(first, below(at, "values", 0), stage, true).sql;
-          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable) };
+          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
         }
         // The empty written list is written as a bound one is: a parameter of the printer's own, typed as a bound list beside this
         // argument would be, sent empty. So the text names the argument, as every isIn does, and is no constant: a constant would drop
@@ -1636,7 +1651,7 @@ class Printer {
           const type = slotType(`Array(${nullable(arg.rt, false).text})`);
           this.params.push({ name, type, value: [] as unknown as Canonical });
           const list = slot(name, type);
-          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable) };
+          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
         }
         const float = arg.rt.kind === "float";
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
@@ -1654,13 +1669,16 @@ class Printer {
         // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
         // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
         if (float) node.values.forEach((v, i) => v.kind !== "lit" && terms.push(["(", arg.sql, " = ", this.expr(v, below(at, "values", i), stage, true).sql, ")"]));
-        return { sql: terms.reduce((all, term) => ["(", all, " OR ", term, ")"]), rt: nullable(BOOL, arg.rt.nullable) };
+        return { sql: terms.reduce((all, term) => ["(", all, " OR ", term, ")"]), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
       }
       case "agg":
         return this.#agg(node, at, stage);
       // A type stated is not converted (§5.5): the argument as it is, typed as stated.
-      case "as":
-        return { sql: this.expr(node.arg, below(at, "arg"), stage, compared).sql, rt: nodeType.get(node)! };
+      case "as": {
+        const inner = this.expr(node.arg, below(at, "arg"), stage, compared);
+        const rt = nodeType.get(node)!;
+        return { sql: inner.sql, rt, ...(rt.kind === "bool" && inner.uint8Bool ? { uint8Bool: true as const } : {}) };
+      }
       // A server function by its name, which pass 1 classified (§3.1 rule 8) and the grammar holds here again; an aggregate is one
       // of the stage it stands in, as a kernel is.
       case "window": {
@@ -1705,21 +1723,22 @@ class Printer {
         this.#joint = scope.support === "joint" && made.length > 1 ? this.#sample(made, below(at, "body"), stage) : undefined;
         try {
           const body = this.expr(node.body, below(at, "body"), stage);
-          if (scope.kind !== "roll") return { sql: new Windowed(body.sql, clause), rt: body.rt };
+          const u8b = body.uint8Bool ? { uint8Bool: true as const } : {};
+          if (scope.kind !== "roll") return { sql: new Windowed(body.sql, clause), rt: body.rt, ...u8b };
           // A rolling window is NULL below minPeriods values of its joint sample, whatever the support (S21), and NULL for rows
           // with NULL time column (decision 0087), and NULL can stand in it either way (§5.3).
           if (scope.minPeriods === 0) {
             const out: Frag = on?.rt.nullable
               ? ["if(isNull(", on.sql, "), NULL, ", body.sql, ")"]
               : body.rt.nullable ? body.sql : ["toNullable(", body.sql, ")"];
-            return { sql: new Windowed(out, clause), rt: nullable(body.rt) };
+            return { sql: new Windowed(out, clause), rt: nullable(body.rt), ...u8b };
           }
           const sample = this.#sample(made, below(at, "body"), stage);
           const counted: Frag = sample ? [CALL, "countIf(", sample, ")", OVER] : [CALL, "count()", OVER];
           const cond: Frag = on?.rt.nullable
             ? ["(NOT isNull(", on.sql, ")) AND (", counted, ` >= ${scope.minPeriods})`]
             : [counted, ` >= ${scope.minPeriods}`];
-          return { sql: new Windowed(["if(", cond, ", ", body.sql, ", NULL)"], clause), rt: nullable(body.rt) };
+          return { sql: new Windowed(["if(", cond, ", ", body.sql, ", NULL)"], clause), rt: nullable(body.rt), ...u8b };
         } finally {
           this.#joint = was;
         }
@@ -1744,7 +1763,7 @@ class Printer {
         const argNull: Frag = arg.rt.nullable ? arg.sql : ["toNullable(", arg.sql, ")"];
         const fn = node.n >= 0 ? "lagInFrame" : "leadInFrame";
         const offset = Math.abs(node.n);
-        return { sql: [fn, "(", argNull, `, ${offset}, NULL) OVER (`, ...partition, ...ordered, ")"], rt: nullable(arg.rt) };
+        return { sql: [fn, "(", argNull, `, ${offset}, NULL) OVER (`, ...partition, ...ordered, ")"], rt: nullable(arg.rt), ...(arg.uint8Bool ? { uint8Bool: true as const } : {}) };
       }
       case "call":
       case "aggCall":
@@ -1757,7 +1776,7 @@ class Printer {
     }
   }
 
-  #bin(node: Extract<Node, { kind: "bin" }>, at: At, stage: Stage): { sql: Frag; rt: RType } {
+  #bin(node: Extract<Node, { kind: "bin" }>, at: At, stage: Stage): Typed {
     // `between`/`inRange` over a compound expression writes the operand once via `let1` so nesting stays linear (L13),
     // while leaving plain table columns un-wrapped for primary-key index pruning.
     if (isBetween(node) && !this.#isSimple(node.lhs.lhs, stage)) {
@@ -1770,7 +1789,7 @@ class Printer {
       const rop = node.rhs.op as "LTE" | "LT";
       const gte = decimalCompared("GTE", ref, lo) ?? ["(", X, " >= ", lo.sql, ")"];
       const upper = decimalCompared(rop, ref, hi) ?? ["(", X, rop === "LTE" ? " <= " : " < ", hi.sql, ")"];
-      return { sql: let1(["(", span(lhsAt, gte), " AND ", span(rhsAt, upper), ")"], val.sql), rt: nullable(BOOL, val.rt.nullable || lo.rt.nullable || hi.rt.nullable) };
+      return { sql: let1(["(", span(lhsAt, gte), " AND ", span(rhsAt, upper), ")"], val.sql), rt: nullable(BOOL, val.rt.nullable || lo.rt.nullable || hi.rt.nullable), uint8Bool: true };
     }
     const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
     const left = this.expr(node.lhs, this.#child(node, at, "lhs"), stage, compared);
@@ -1787,10 +1806,10 @@ class Printer {
     }
     // A decimal beside an integer, or beside a decimal of other places, is compared so that nothing is rescaled past its width (S27).
     const beside = compared ? decimalCompared(node.op as Comparison, left, rhs) : undefined;
-    return { sql: beside ?? ["(", left.sql, ` ${symbol[node.op]} `, rhs.sql, ")"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable) };
+    return { sql: beside ?? ["(", left.sql, ` ${symbol[node.op]} `, rhs.sql, ")"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable), uint8Bool: true };
   }
 
-  #agg(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage): { sql: Frag; rt: RType } {
+  #agg(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage): Typed {
     // An omitted parameter removes its criterion here as in a filter, and a where left with nothing restricts nothing (S26).
     const kept = node.where && this.#kept(node.where, below(at, "where"));
     const own = kept ? this.#restrict(kept, stage) : undefined;
@@ -1844,8 +1863,8 @@ class Printer {
         return { sql: quotient(total(keyed[0]!, input.rt, fn("sum")), { sql: counted(), rt: UINT64 }, rt.scale ?? 0, false, magnitude(rt) > 127 ? 256 : 128), rt: nullable(rt) };
       }
       // The least and the greatest of the distinct values are those of the values.
-      case "min": return { sql: [CALL, "minOrNull(", arg, ")", OVER], rt: nullable(input.rt) };
-      case "max": return { sql: [CALL, "maxOrNull(", arg, ")", OVER], rt: nullable(input.rt) };
+      case "min": return { sql: [CALL, "minOrNull(", arg, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
+      case "max": return { sql: [CALL, "maxOrNull(", arg, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
       case "quantile": {
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
@@ -1896,7 +1915,7 @@ class Printer {
         // order does. A row whose argument is NULL is skipped, NaN is a value, and no row gives NULL (S4) (decision 0058).
         const { tuple, reversed } = this.#ordering(node, at, stage);
         const least = (node.kernel === "first") !== reversed;
-        return { sql: [CALL, least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")", OVER], rt: nullable(input.rt) };
+        return { sql: [CALL, least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
       }
       case "ewm": return { sql: this.#ewm(node, at, stage, arg, input.rt, canBeNull[0]!), rt: nullable(FLOAT) };
       default:
@@ -1981,13 +2000,18 @@ class Printer {
 
     const alias = `${RESERVED}${this.#stages++}`;
     const pickCol = inner(aggStage, 0);
-    const outCols: Column[] = inCols.map((c, i) => ({
-      name: c.name,
-      rt: c.rt,
-      sql: span(at, "tupleElement(", new Ref(alias, pickCol), `, ${i + 1})`),
-      size: 1,
-      named: at,
-    }));
+    const outCols: Column[] = inCols.map((c, i) => {
+      const elem: Frag = ["tupleElement(", new Ref(alias, pickCol), `, ${i + 1})`];
+      const val: Frag = !c.rt.nullable && !/^(array|map|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
+      return {
+        name: c.name,
+        rt: c.rt,
+        sql: span(at, val),
+        size: 1,
+        named: at,
+        ...(c.uint8Bool ? { uint8Bool: true as const } : {}),
+      };
+    });
     return {
       alias,
       source: span(at, "(", this.#print(aggStage, true), ")"),
@@ -2395,10 +2419,10 @@ class Printer {
           ? nullable(rt, true)
           : rt;
 
-    const outCols: Col[] = [
+    const outCols: (Col & { readonly uint8Bool?: true })[] = [
       { name: onName, rt: outRt },
-      ...groupedCols.map((c): Col => ({ name: c.name, rt: c.rt })),
-      ...measureCols.map((c): Col => ({ name: c.name, rt: filledRt(c.rt) })),
+      ...groupedCols.map((c) => ({ name: c.name, rt: c.rt, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) })),
+      ...measureCols.map((c) => ({ name: c.name, rt: filledRt(c.rt), ...(fill.policy !== "linear" && c.uint8Bool ? { uint8Bool: true as const } : {}) })),
     ];
     const outAliases = outCols.map((_, i) => `${RESERVED}f${i}`);
     const cte = `${RESERVED}r${this.#stages++}`;
@@ -2600,7 +2624,7 @@ function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
 // So every operand is first a decimal of a width in which the operation cannot leave: 128 bits where both have at most 64, and
 // otherwise 256, from which a result of at most 38 digits is brought back by a conversion that fails where it does not fit.
 
-interface Typed { readonly sql: Frag; readonly rt: RType }
+interface Typed { readonly sql: Frag; readonly rt: RType; readonly uint8Bool?: true }
 type Comparison = "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE";
 
 /** The variables of a function the printer writes around a lowering that reads an operand more than once: reserved names (§10). */

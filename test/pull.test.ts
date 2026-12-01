@@ -271,3 +271,65 @@ test("L8 [fixture]: a dictionary's type is a word and at most one bracket group,
     assert.throws(() => read(columns), Error, columns);
   }
 });
+
+test("issue #123: sorting, primary, partition and sampling keys never reveal a column the pulling identity cannot read (plain or expression, with or without definition)", () => {
+  const def =
+    "CREATE TABLE d.trades (`region` LowCardinality(String), `t` UInt64, `id` UInt64, `secret` String, `secret_ts` DateTime('UTC')) " +
+    "ENGINE = MergeTree PARTITION BY toYYYYMM(secret_ts) ORDER BY (secret, id) PRIMARY KEY (secret, id) SAMPLE BY intHash32(secret)";
+  const row = (overrides: Record<string, string | null> = {}): Record<string, string | null> => ({
+    database: "d",
+    name: "trades",
+    engine: "MergeTree",
+    comment: "",
+    sorting_key: "secret, id",
+    primary_key: "secret, id",
+    partition_key: "toYYYYMM(secret_ts)",
+    sampling_key: "intHash32(secret)",
+    rows: "10",
+    bytes: "100",
+    definition: def,
+    ...overrides,
+  });
+  const cols = listed("trades", [["region", "LowCardinality(String)"], ["t", "UInt64"], ["id", "UInt64"]]);
+
+  // 1) Leading hidden column truncates sorting/primary keys completely; hidden partition/sampling keys are withheld.
+  const s1 = snapshotOf({ serverVersion: "26.8.51.4", pulledAt: "2026-12-01T00:00:00Z", tables: [row()], columns: cols });
+  assert.deepEqual(s1.tables[0]!.sortingKey, []);
+  assert.deepEqual(s1.tables[0]!.primaryKey, []);
+  assert.equal(s1.tables[0]!.partitionKey, undefined);
+  assert.equal(s1.tables[0]!.samplingKey, undefined);
+
+  // 2) Readable leading key + hidden expression key (toDate(secret_ts)) keeps only the readable prefix.
+  const s2 = snapshotOf({
+    serverVersion: "26.8.51.4",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [row({ sorting_key: "region, toDate(secret_ts), id", primary_key: "region, toDate(secret_ts)", partition_key: "region", sampling_key: "intHash32(id)" })],
+    columns: cols,
+  });
+  assert.deepEqual(s2.tables[0]!.sortingKey, ["region"]);
+  assert.deepEqual(s2.tables[0]!.primaryKey, ["region"]);
+  assert.equal(s2.tables[0]!.partitionKey, "region");
+  assert.equal(s2.tables[0]!.samplingKey, "intHash32(id)");
+
+  // 3) Complex arithmetic key expressions like `t - (t % 60000)` keep readable prefix and drop hidden trailing entry.
+  const s3 = snapshotOf({
+    serverVersion: "26.8.51.4",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [row({ sorting_key: "t - (t % 60000), secret", primary_key: "t - (t % 60000)" })],
+    columns: cols,
+  });
+  assert.deepEqual(s3.tables[0]!.sortingKey, ["t - (t % 60000)"]);
+  assert.deepEqual(s3.tables[0]!.primaryKey, ["t - (t % 60000)"]);
+
+  // 4) Defense-in-depth when definition is withheld (e.g. 26.11): keys still filter against readable columns.
+  const s4 = snapshotOf({
+    serverVersion: "26.11.6.4",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [row({ definition: "", sorting_key: "region, toDate(secret_ts)", primary_key: "secret, id", partition_key: "toYYYYMM(secret_ts)", sampling_key: "intHash32(id)" })],
+    columns: cols,
+  });
+  assert.deepEqual(s4.tables[0]!.sortingKey, ["region"]);
+  assert.deepEqual(s4.tables[0]!.primaryKey, []);
+  assert.equal(s4.tables[0]!.partitionKey, undefined);
+  assert.equal(s4.tables[0]!.samplingKey, "intHash32(id)");
+});
