@@ -10,7 +10,8 @@
 // `node tools/pull.ts` pulls again after this file changes, and
 // test/catalog.test.ts fails until it has.
 
-import type { RoleOverlay } from "../src/index.ts";
+import { count, expr, fn, t, tableRef, where, type RoleOverlay, type TableSemanticsOverlay } from "../src/index.ts";
+import { semanticOverlay } from "../src/model.ts";
 import { MILESTONES } from "../tools/laws.ts";
 
 export const DATABASE = "chdf";
@@ -99,6 +100,94 @@ export const annotations: readonly RoleOverlay[] = [
     roles: { entityKeys: ["workflow"], eventTime: "created_at", tieBreakSeq: "id", measures: [["duration_s", { kind: "additive", unit: "s" }]], dimensions: [["conclusion", { values: ["success", "failure", "cancelled", "skipped"] }]] },
   },
 ];
+
+/**
+ * Declarative semantic layer for the project's own tables (spec §4.3, decision 0082):
+ * named measures, derived dimensions, and declared m:1 relations stored in `dogfood/catalog.json`
+ * and typed in `dogfood/catalog.d.ts` (`ChdfSemantics`) by `node tools/pull.ts`.
+ */
+const semanticFrames = {
+  [DATABASE]: {
+    issues: tableRef(DATABASE, "issues", {
+      number: t.UInt32,
+      state: t.Enum("open", "closed"),
+      kind: t.LowCardinality(t.String),
+      milestone: t.LowCardinality(t.String),
+      status: t.Enum("ready", "doing", "blocked", "done", "dropped"),
+      created_at: t.DateTime("UTC"),
+      closed_at: t.Nullable(t.DateTime("UTC")),
+    }),
+    pulls: tableRef(DATABASE, "pulls", {
+      number: t.UInt32,
+      title: t.String,
+      state: t.Enum("open", "merged", "closed"),
+      created_at: t.DateTime("UTC"),
+      merged_at: t.Nullable(t.DateTime("UTC")),
+      hours_open: t.Float64,
+      closes: t.Nullable(t.UInt32),
+      ci: t.Enum("passing", "failing", "pending", "none"),
+    }),
+    runs: tableRef(DATABASE, "runs", {
+      id: t.UInt64,
+      workflow: t.LowCardinality(t.String),
+      event: t.LowCardinality(t.String),
+      conclusion: t.LowCardinality(t.String),
+      created_at: t.DateTime("UTC"),
+      duration_s: t.UInt32,
+    }),
+    laws: tableRef(DATABASE, "laws", {
+      id: t.String,
+      law: t.String,
+      due: t.Enum(...MILESTONES),
+      checked: t.Bool,
+    }),
+  },
+};
+
+export const semantics: readonly TableSemanticsOverlay[] = semanticOverlay(semanticFrames, {
+  chdf: {
+    runs: {
+      measures: {
+        runs: count(),
+        failed: count().where(where`conclusion = 'failure'`),
+        fail_rate: expr`${count().where(where`conclusion = 'failure'`)} / count()`,
+        mean_s: expr`mean(duration_s)`,
+        p95_s: expr`quantile(duration_s, 0.95)`,
+        slowest_s: expr`max(duration_s)`,
+        range_ratio: expr`(max(duration_s) - min(duration_s)) / mean(duration_s)`,
+      },
+      dimensions: (r) => ({
+        hour: r.created_at.dt.hour(),
+      }),
+    },
+    pulls: {
+      measures: {
+        merged: count(),
+        median_hours: expr`median(hours_open)`,
+        slowest_hours: expr`max(hours_open)`,
+      },
+      relations: {
+        issue: { to: { table: "issues" }, on: { closes: "number" }, expect: "m:1" },
+      },
+    },
+    issues: {
+      measures: {
+        open: count(),
+        closed: count(),
+        opened: count(),
+      },
+      dimensions: (r) => ({
+        week: fn.toMonday!(r.created_at).as(t.Date),
+      }),
+    },
+    laws: {
+      measures: (r) => ({
+        checked: count().where(r.checked),
+        rows: count(),
+      }),
+    },
+  },
+});
 
 const quoted = (text: string): string => `'${text.replace(/[\\']/g, "\\$&")}'`;
 

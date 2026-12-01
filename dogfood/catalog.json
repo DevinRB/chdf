@@ -1,7 +1,7 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-11-29T13:23:38Z",
+  "pulledAt": "2026-11-30T23:48:30Z",
   "catalogVersion": "1f1784f4d0f378cfdc55f13776453458",
   "tables": [
     {
@@ -140,7 +140,13 @@
           "eventTime": "created_at",
           "entityKeys": ["number"]
         }
-      }
+      },
+      "measures": [
+        {"name":"open","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}},
+        {"name":"closed","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}},
+        {"name":"opened","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}}
+      ],
+      "dimensions": [{"name":"week","expr":{"kind":"as","arg":{"kind":"call","fn":"toMonday","params":[],"args":[{"kind":"col","name":"created_at"}]},"type":"Date"}}]
     },
     {
       "database": "chdf",
@@ -227,7 +233,11 @@
         }
       ],
       "constraints": [],
-      "roles": {"inferred":{"dimensions":[["part",{}],["kind",{}],["evidence",{}],["due",{}],["checked",{}]]},"annotated":{}}
+      "roles": {"inferred":{"dimensions":[["part",{}],["kind",{}],["evidence",{}],["due",{}],["checked",{}]]},"annotated":{}},
+      "measures": [
+        {"name":"checked","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":{"kind":"col","name":"checked"},"distinct":false}},
+        {"name":"rows","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}}
+      ]
     },
     {
       "database": "chdf",
@@ -372,7 +382,16 @@
       "roles": {
         "inferred": {"dimensions":[["state",{}],["ci",{}]]},
         "annotated": {"measures":[["hours_open",{"unit":"h","kind":"additive"}]],"uniqueOrder":true,"eventTime":"created_at","entityKeys":["number"]}
-      }
+      },
+      "measures": [
+        {"name":"merged","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}},
+        {
+          "name": "median_hours",
+          "expr": {"kind":"agg","kernel":"quantile","args":[{"kind":"col","name":"hours_open"}],"options":{"p":"0.5"},"where":null,"distinct":false}
+        },
+        {"name":"slowest_hours","expr":{"kind":"agg","kernel":"max","args":[{"kind":"col","name":"hours_open"}],"options":{},"where":null,"distinct":false}}
+      ],
+      "relations": [{"name":"issue","to":{"table":"issues"},"on":[["closes","number"]],"expect":"m:1"}]
     },
     {
       "database": "chdf",
@@ -440,7 +459,58 @@
           "eventTime": "created_at",
           "entityKeys": ["workflow"]
         }
-      }
+      },
+      "measures": [
+        {"name":"runs","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}},
+        {
+          "name": "failed",
+          "expr": {
+            "kind": "agg",
+            "kernel": "count",
+            "args": [],
+            "options": {},
+            "where": {"kind":"bin","op":"EQ","lhs":{"kind":"col","name":"conclusion"},"rhs":{"kind":"lit","type":"String","value":"failure"}},
+            "distinct": false
+          }
+        },
+        {
+          "name": "fail_rate",
+          "expr": {
+            "kind": "bin",
+            "op": "DIV",
+            "lhs": {
+              "kind": "agg",
+              "kernel": "count",
+              "args": [],
+              "options": {},
+              "where": {"kind":"bin","op":"EQ","lhs":{"kind":"col","name":"conclusion"},"rhs":{"kind":"lit","type":"String","value":"failure"}},
+              "distinct": false
+            },
+            "rhs": {"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}
+          }
+        },
+        {"name":"mean_s","expr":{"kind":"agg","kernel":"mean","args":[{"kind":"col","name":"duration_s"}],"options":{},"where":null,"distinct":false}},
+        {
+          "name": "p95_s",
+          "expr": {"kind":"agg","kernel":"quantile","args":[{"kind":"col","name":"duration_s"}],"options":{"p":"0.95"},"where":null,"distinct":false}
+        },
+        {"name":"slowest_s","expr":{"kind":"agg","kernel":"max","args":[{"kind":"col","name":"duration_s"}],"options":{},"where":null,"distinct":false}},
+        {
+          "name": "range_ratio",
+          "expr": {
+            "kind": "bin",
+            "op": "DIV",
+            "lhs": {
+              "kind": "bin",
+              "op": "SUB",
+              "lhs": {"kind":"agg","kernel":"max","args":[{"kind":"col","name":"duration_s"}],"options":{},"where":null,"distinct":false},
+              "rhs": {"kind":"agg","kernel":"min","args":[{"kind":"col","name":"duration_s"}],"options":{},"where":null,"distinct":false}
+            },
+            "rhs": {"kind":"agg","kernel":"mean","args":[{"kind":"col","name":"duration_s"}],"options":{},"where":null,"distinct":false}
+          }
+        }
+      ],
+      "dimensions": [{"name":"hour","expr":{"kind":"builtin","name":"dt.hour","args":[{"kind":"col","name":"created_at"}],"options":{}}}]
     }
   ],
   "dictionaries": [],

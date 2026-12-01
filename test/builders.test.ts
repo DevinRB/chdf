@@ -15,6 +15,7 @@ import { runInNewContext } from "node:vm";
 import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
 import * as sourceEntry from "../src/source.ts";
+import * as modelEntry from "../src/model.ts";
 import { syncMockConnection } from "../src/connect.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
@@ -305,6 +306,10 @@ test("issue #154: every member that is built refuses one argument more than its 
   // specify and the library builds (`npm run surface`, which proves each by its use in dogfood/uses.ts), so a member
   // built later is walked too, and fails here until it has a row.
   const plan = probe.limit(1).toIR();
+  const roledProbe = probe.withRoles({ measures: [["n", { kind: "additive" }]] });
+  const semModel = modelEntry.createModel({ probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } });
+  const semLib = modelEntry as unknown as Record<string, unknown>;
+  const sampleReq = { from: "listed", by: ["s"], measures: ["rows"] };
   const calls: Record<string, readonly [Receiver, ...unknown[]]> = {
     count: [() => lib],
     rowNumber: [() => lib, { orderBy: "n" }],
@@ -327,6 +332,20 @@ test("issue #154: every member that is built refuses one argument more than its 
     parseSource: [() => sourceEntry as unknown as Record<string, unknown>, sourceEntry.toSource(plan), { mode: "safe" }],
     planHash: [() => lib, plan],
     rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],
+    createModel: [() => semLib, model],
+    summarize: [() => semLib, probe, { by: "s", measures: { rows: count() } }],
+    rollup: [() => semLib, roledProbe, { by: "s" }],
+    validateRequest: [() => semLib, semModel, sampleReq],
+    fromRequest: [() => semLib, semModel, sampleReq],
+    semanticOverlay: [() => semLib, { probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } }],
+    "SemanticModel.summarize": [() => semModel, "listed", { by: "s", measures: ["rows"] }],
+    "SemanticModel.rollup": [() => semModel, "listed", { by: "s" }],
+    "SemanticModel.request": [() => semModel, sampleReq],
+    "SemanticModel.validateRequest": [() => semModel, sampleReq],
+    "SemanticModel.describe": [() => semModel],
+    "SemanticModel.toOverlay": [() => semModel],
+    "SemanticTable.summarize": [() => semModel.db.probe.listed, { by: "s", measures: ["rows"] }],
+    "SemanticTable.rollup": [() => semModel.db.probe.listed, { by: "s" }],
     "TypeSpecs.Decimal": [() => t, 18, 4],
     "TypeSpecs.FixedString": [() => t, 8],
     "TypeSpecs.DateTime": [() => t, "UTC"],

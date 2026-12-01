@@ -57,3 +57,23 @@ export type Chdf = {
     };
   };
 };
+
+export type ChdfSemantics = {
+  chdf: {
+    issues: {
+      readonly measures: "open" | "closed" | "opened";
+      readonly dimensions: "week";
+    };
+    laws: {
+      readonly measures: "checked" | "rows";
+    };
+    pulls: {
+      readonly measures: "merged" | "median_hours" | "slowest_hours";
+      readonly relations: { readonly issue: "chdf.issues" };
+    };
+    runs: {
+      readonly measures: "runs" | "failed" | "fail_rate" | "mean_s" | "p95_s" | "slowest_s" | "range_ratio";
+      readonly dimensions: "hour";
+    };
+  };
+};

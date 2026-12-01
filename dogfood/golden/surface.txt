@@ -24,6 +24,12 @@ specified toLocal                      M5 #49
 built     toSource (chdf/source)
 built     parseSource (chdf/source)
 built     guide (chdf/guide)
+built     createModel (chdf/model)
+built     summarize (chdf/model)
+built     rollup (chdf/model)
+built     validateRequest (chdf/model)
+built     fromRequest (chdf/model)
+built     semanticOverlay (chdf/model)
 built     DecimalValue.unscaled
 built     DecimalValue.scale
 built     DecimalValue.toString
@@ -259,3 +265,18 @@ specified LocalFrame.sortBy            M5 #49
 specified LocalFrame.head              M5 #49
 specified LocalFrame.groupBy           M5 #49
 specified LocalFrame.collect           M5 #49
+built     SemanticTable.database
+built     SemanticTable.table
+built     SemanticTable.frame
+built     SemanticTable.measures
+built     SemanticTable.dimensions
+built     SemanticTable.relations
+built     SemanticTable.summarize
+built     SemanticTable.rollup
+built     SemanticModel.db
+built     SemanticModel.summarize
+built     SemanticModel.rollup
+built     SemanticModel.request
+built     SemanticModel.validateRequest
+built     SemanticModel.describe
+built     SemanticModel.toOverlay

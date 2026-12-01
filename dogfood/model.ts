@@ -4,8 +4,17 @@
 // (`catalog.d.ts`, spec §4.6). `tables.ts` is what created the tables.
 
 import { catalog, type CatalogSnapshot } from "../src/index.ts";
-import type { Chdf } from "./catalog.d.ts";
+import { createModel } from "../src/model.ts";
+import type { Chdf, ChdfSemantics } from "./catalog.d.ts";
 import snapshot from "./catalog.json" with { type: "json" };
 
 export const model = catalog<Chdf>(snapshot as unknown as CatalogSnapshot);
 export const db = model.db;
+
+/** Declarative semantic model loaded from the same catalog snapshot (spec §4.3, decision 0082). */
+export const semantic = createModel<Chdf, ChdfSemantics>(model, {
+  chdf: {
+    issues: { unique: ["number"] },
+  },
+});
+export const sdb = semantic.db;

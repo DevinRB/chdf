@@ -13,7 +13,7 @@
 // fresh pull. The instant moves only when the model does.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import type { CatalogSnapshot, RoleOverlay } from "../spec/contracts.ts";
+import type { CatalogSnapshot, RoleOverlay, TableSemanticsOverlay } from "../spec/contracts.ts";
 import { STATEMENTS, snapshotOf, typesOf, type Row } from "../src/pull.ts";
 
 /** Anything that answers a statement with rows of text: `Engine` of dogfood/engine.ts is one. */
@@ -25,6 +25,7 @@ export interface Queryable {
 export interface PullOptions {
   readonly pulledAt: string;
   readonly annotations?: readonly RoleOverlay[];
+  readonly semantics?: readonly TableSemanticsOverlay[];
   readonly stats?: boolean;
 }
 
@@ -77,9 +78,9 @@ if (import.meta.main) {
   if (engine.target.url) throw new Error("The committed snapshots are pulled from the embedded engine: unset CHDF_ENGINE_URL.");
   const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
   /** The snapshot as it is now. It keeps the instant of the committed one while the model is the same. */
-  const again = (at: URL, databases: readonly string[], annotations?: readonly RoleOverlay[]): CatalogSnapshot => {
+  const again = (at: URL, databases: readonly string[], annotations?: readonly RoleOverlay[], semantics?: readonly TableSemanticsOverlay[]): CatalogSnapshot => {
     const before = existsSync(at) ? committed(at) : undefined;
-    const fresh = pull(engine, databases, { pulledAt: now, stats: false, ...(annotations ? { annotations } : {}) });
+    const fresh = pull(engine, databases, { pulledAt: now, stats: false, ...(annotations ? { annotations } : {}), ...(semantics ? { semantics } : {}) });
     const same = before !== undefined && JSON.stringify(model(before)) === JSON.stringify(model(fresh));
     const snapshot = same ? { ...fresh, pulledAt: before.pulledAt } : fresh;
     writeFileSync(at, written(snapshot));
@@ -87,7 +88,7 @@ if (import.meta.main) {
     return snapshot;
   };
   dogfood.create(engine);
-  writeFileSync(COMMITTED.dogfoodTypes, dogfoodTypes(again(COMMITTED.dogfood, [dogfood.DATABASE], dogfood.annotations)));
+  writeFileSync(COMMITTED.dogfoodTypes, dogfoodTypes(again(COMMITTED.dogfood, [dogfood.DATABASE], dogfood.annotations, dogfood.semantics)));
   load(engine, discovery.inputs);
   again(COMMITTED.discovery, [discovery.inputs.database]);
 }
