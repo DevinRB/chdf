@@ -17,7 +17,7 @@ const asPinned = (): Record<string, number> =>
 test("budgets §3.2: BUDGETS.md states every number the gates hold, and passes at what it states", () => {
   // Deleting a row is not a way to pass. The floor compiler's two rows are the owner's to add (BUDGETS.md).
   const optional = ["types.floor.instantiations", "types.floor.seconds.max"];
-  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "model.gzip", "sealed.gzip", "source.gzip", "types.current.instantiations", "types.current.seconds.max"]);
+  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "model.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip", "types.current.instantiations", "types.current.seconds.max"]);
   for (const { id, pinned, margin } of stated) {
     assert.ok(Number.isFinite(pinned) && pinned > 0, `${id} is a number`);
     assert.ok(margin === "ceiling" || (margin > 0 && margin <= 0.1), `${id} has a margin of at most 10 %`);
@@ -45,23 +45,24 @@ test("budgets §3.2: a core that grew past the margin fails, and one inside it p
   assert.equal(both.problems.length, 2, both.problems.join("; "));
 
   const inside = Math.floor(pinned * (1 + margin / 2));
-  assert.equal(verdict(stated, { ...asPinned(), "core.gzip": inside, "core.gzip.max": inside }).ok, true);
+  assert.equal(verdict(roomy, { ...asPinned(), "core.gzip": inside, "core.gzip.max": inside }).ok, true);
 });
 
-test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, and chdf/sealed are held like the core: grown past their margin they fail, and the core's rows do not hide them", () => {
-  for (const id of ["guide.gzip", "source.gzip", "arrow.gzip", "model.gzip", "sealed.gzip"] as const) {
+test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, chdf/sealed, and chdf/packs/ts are held like the core: grown past their margin they fail, and the core's rows do not hide them", () => {
+  for (const id of ["guide.gzip", "source.gzip", "arrow.gzip", "model.gzip", "sealed.gzip", "packs.ts.gzip"] as const) {
     const { pinned, margin } = at(id);
     assert.equal(margin, 0.1);
     const grown = Math.ceil(pinned * (1 + margin)) + 1;
     const worse = verdict(stated, { ...asPinned(), [id]: grown });
     assert.equal(worse.ok, false);
     assert.equal(worse.problems.length, 1);
-    assert.match(worse.problems[0]!, new RegExp(`^${id.replace(".", "\\.")}: .* over the .* pinned in BUDGETS\\.md`));
+    const esc = id.replaceAll(".", "\\.");
+    assert.match(worse.problems[0]!, new RegExp(`^${esc}: .* over the .* pinned in BUDGETS\\.md`));
     assert.equal(verdict(stated, { ...asPinned(), [id]: Math.floor(pinned * (1 + margin / 2)) }).ok, true);
-    assert.match(verdict(stated, { ...asPinned(), [id]: Math.floor(pinned * (1 - margin)) - 1 }).problems.join("\n"), new RegExp(`^${id.replace(".", "\\.")}: .* under the .* pinned in BUDGETS\\.md`));
+    assert.match(verdict(stated, { ...asPinned(), [id]: Math.floor(pinned * (1 - margin)) - 1 }).problems.join("\n"), new RegExp(`^${esc}: .* under the .* pinned in BUDGETS\\.md`));
     const unmeasured = { ...asPinned() };
     delete unmeasured[id];
-    assert.match(verdict(stated, unmeasured).problems.join("\n"), new RegExp(`^${id.replace(".", "\\.")}: BUDGETS\\.md states it, and no gate measures it`));
+    assert.match(verdict(stated, unmeasured).problems.join("\n"), new RegExp(`^${esc}: BUDGETS\\.md states it, and no gate measures it`));
   }
   // Moving the guide and canonical source out did not move the core's ceiling (decisions 0022, 0066, 0076). Rulings did, from 30 kB: a ceiling moves by a decision record and in no other way
   // (decisions 0032, 0043, 0056, 0074 and 0084).
@@ -69,11 +70,11 @@ test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, and chdf/s
 });
 
 test("budgets §3.2: every built entry point is measured by one method, and the core's ceiling reads the core alone", async () => {
-  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts" });
+  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts", "packs.ts": "src/packs/ts.ts" });
   const measured = await measureSize();
-  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "model.gzip", "sealed.gzip", "source.gzip"]);
+  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "model.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip"]);
   assert.equal(measured["core.gzip.max"], measured["core.gzip"]);
-  for (const entry of ["core", "guide", "source", "arrow", "model", "sealed"] as const) assert.equal(measured[`${entry}.gzip`], gzipBytes((await bundleEntry(entry)).code));
+  for (const entry of ["core", "guide", "source", "arrow", "model", "sealed", "packs.ts"] as const) assert.equal(measured[`${entry}.gzip`], gzipBytes((await bundleEntry(entry)).code));
 });
 
 test("budgets §3.2: a core over the ceiling fails even when the pin was moved to meet it", () => {

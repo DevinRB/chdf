@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, asc, catalog, count, denseRank, desc, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, asc, build, catalog, count, denseRank, desc, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -116,6 +116,11 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "law.unique": () => probe.expect(law.unique("n", "s"), { assume: true }),
   "law.notNull": () => probe.expect(law.notNull("n")),
   "law.causal": () => probe.expect(law.causal(), { check: true }),
+  "Builders.planOf": () => build.frame(build.planOf(probe.filter((r) => r.n.gt(1))), probe),
+  "Builders.exprOf": () => probe.filter((r) => build.row(build.exprOf(r.n.gt(1)), t.Bool)),
+  "Builders.frame": () => build.frame({ kind: "limit", source: build.planOf(probe), n: 5, offset: 0 }, probe),
+  "Builders.row": () => probe.select((r) => ({ v: build.row(build.exprOf(r.n.add(1)), t.UInt32) })),
+  "Builders.agg": () => probe.agg((r) => ({ v: build.agg(build.exprOf(r.n.sum()), t.UInt64) })),
 
   // ---- frames -----------------------------------------------------------------
   "Frame.c": () => probe.filter(probe.c.n.gt(1)),

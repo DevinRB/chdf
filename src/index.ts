@@ -12,11 +12,11 @@ import type * as C from "../spec/contracts.ts";
 import { catalog as catalogImpl } from "./catalog.ts";
 import { fnName, ident } from "./classify.ts";
 import { connectImpl } from "./connect.ts";
-import { ChdfError, notYet } from "./errors.ts";
-import { ago as agoImpl, ascSpec, count as countImpl, descSpec, law as lawImpl, literal, param as paramImpl, ranking, rawSql, serverCall, when as whenImpl } from "./expr.ts";
+import { ChdfError, fail } from "./errors.ts";
+import { Ex, ago as agoImpl, ascSpec, count as countImpl, descSpec, isDeferred, law as lawImpl, literal, param as paramImpl, ranking, rawSql, serverCall, typeSpec, when as whenImpl } from "./expr.ts";
 import { formula, whereFormula } from "./formula.ts";
-import { tableRef as tableRefImpl } from "./frame.ts";
-import { loadPlan as loadPlanImpl } from "./load.ts";
+import { Fr, frameFromNode, tableRef as tableRefImpl } from "./frame.ts";
+import { loadExpr, loadPlan as loadPlanImpl } from "./load.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
 import { takes } from "./takes.ts";
 import { t as tImpl } from "./types.ts";
@@ -41,11 +41,6 @@ export const ago = takes("ago", 1, agoImpl) as unknown as typeof C.ago;
 export const when = takes("when", 2, whenImpl) as unknown as typeof C.when;
 export const law = lawImpl as unknown as typeof C.law;
 
-// Specified, not built yet. Each exists so that what type-checks also loads,
-// and refuses by name instead of failing as "not a function". dogfood/coverage.ts
-// counts these, so nothing here is updated by hand when one is built.
-const later = <T>(name: string): T => ((): never => notYet(`${name}()`)) as unknown as T;
-
 /** The roles of a plan's output: the plan bound to the snapshot's tables, with the roles each has there (spec §8.1). */
 export const rolesOf = takes("rolesOf", 2, (plan: unknown, snapshot: unknown): unknown => (catalogImpl(snapshot) as { frame(plan: unknown): { roles(): unknown } }).frame(plan).roles()) as unknown as typeof C.rolesOf;
 export const expr = formula as unknown as typeof C.expr;
@@ -64,13 +59,22 @@ const calls = <T>(aggregate: boolean): T =>
   }) as T;
 export const fn = calls<C.FnNamespace>(false);
 export const aggFn = calls<C.AggFnNamespace>(true);
-/** The two classifiers are built (spec §3.1 rule 8); the constructors beside them are not yet. */
+/** The public constructors packs build on (spec §3.1 rule 8, §5.6; P2 #237). */
 export const build: C.Builders = Object.freeze({
-  planOf: later<C.Builders["planOf"]>("build.planOf"),
-  exprOf: later<C.Builders["exprOf"]>("build.exprOf"),
-  frame: later<C.Builders["frame"]>("build.frame"),
-  row: later<C.Builders["row"]>("build.row"),
-  agg: later<C.Builders["agg"]>("build.agg"),
+  planOf: takes("build.planOf", 1, (frame: unknown) => {
+    if (!(frame instanceof Fr)) fail("E-TYPE", "build.planOf takes a Frame.");
+    return frame.node;
+  }) as unknown as C.Builders["planOf"],
+  exprOf: takes("build.exprOf", 1, (value: unknown) => {
+    if (!(value instanceof Ex) || isDeferred(value)) fail("E-TYPE", "build.exprOf takes a bound expression or reduction.");
+    return value.node;
+  }) as unknown as C.Builders["exprOf"],
+  frame: takes("build.frame", 2, (node: unknown, like: unknown) => {
+    if (!(like instanceof Fr)) fail("E-TYPE", "build.frame takes a Frame as its second argument.");
+    return frameFromNode(node, like);
+  }) as unknown as C.Builders["frame"],
+  row: takes("build.row", 2, (node: unknown, type: unknown) => new Ex(loadExpr(node), "row", typeSpec(type, "build.row").rt)) as unknown as C.Builders["row"],
+  agg: takes("build.agg", 2, (node: unknown, type: unknown) => new Ex(loadExpr(node), "agg", typeSpec(type, "build.agg").rt)) as unknown as C.Builders["agg"],
   ident: takes("build.ident", 1, ident),
   fnName: takes("build.fnName", 1, fnName),
 });

@@ -20,7 +20,7 @@ import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { frameInfo } from "./info.ts";
-import { known, readRoles } from "./load.ts";
+import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
@@ -157,6 +157,8 @@ export let execOf: (frame: Fr) => FrameExecutor | undefined;
 export let cacheOf: (frame: Fr) => Cache | undefined;
 /** Apply a row bound to every leaf source of a frame, under all criteria (decision 0030, §4.5). */
 export let boundFrame: (frame: Fr, bound: number) => Fr;
+/** Construct a frame over `node` carrying `like`'s sources, bindings, cache and executor (`build.frame`, §5.6, #237). */
+export let frameFromNode: (node: unknown, like: Fr) => Fr;
 
 function boundLeaves(node: PlanNode, bound: number): PlanNode {
   if (node.kind === "scan" || node.kind === "view" || node.kind === "inline" || node.kind === "rawQuery") {
@@ -200,6 +202,11 @@ export class Fr {
     execOf = (frame) => frame.#exec;
     cacheOf = (frame) => frame.#cache;
     boundFrame = (frame, bound) => new Fr(boundLeaves(frame.node, bound), frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec);
+    frameFromNode = (node, like) => {
+      const checked = loadPlan({ irVersion: IR_VERSION, root: node }, { mode: "trusted" }).root;
+      const bound = bind(checked, like.#sources, like.#bindings, undefined, true);
+      return new Fr(checked, bound.cols, like.#sources, like.#bindings, undefined, like.#cache, bound.facts, bound.proof, like.#exec);
+    };
   }
 
   /** Without `facts` the frame is a scan, and its roles are the ones a catalog declared for its columns, or none. */

@@ -263,11 +263,11 @@ built     SealedClient.queries
 built     SealedClient.call
 built     SealedClient.run
 built     SealedClient.options
-specified Builders.planOf              P2 #237
-specified Builders.exprOf              P2 #237
-specified Builders.frame               P2 #237
-specified Builders.row                 P2 #237
-specified Builders.agg                 P2 #237
+built     Builders.planOf
+built     Builders.exprOf
+built     Builders.frame
+built     Builders.row
+built     Builders.agg
 built     Builders.ident
 built     Builders.fnName
 specified LocalFrame.filter            M5 #49

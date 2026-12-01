@@ -1,0 +1,19 @@
+-- ci-bars: For each workflow and day, what were the opening, slowest, fastest, and closing CI durations and run count?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .resample(every: 1d, fill: { policy: 'none' }, label: 'left', on: created_at).groupBy(workflow: workflow).agg(open: duration_s.first(orderBy: [created_at.asc(), id.asc()]), high: duration_s.max(), low: duration_s.min(), close: duration_s.last(orderBy: [created_at.asc(), id.asc()]), count: count())
+--     .sortBy(workflow.asc(), created_at.asc())
+-- plan 6f2ffa3b6780287f68efc783e9109240
+SELECT toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p0:String}), {_chdf_p0:String}) AS `created_at`, _chdf_0.`workflow` AS `workflow`, argMinOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `open`, maxOrNull(_chdf_0.`duration_s`) AS `high`, minOrNull(_chdf_0.`duration_s`) AS `low`, argMaxOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `close`, count() AS `count` FROM `chdf`.`runs` AS _chdf_0 GROUP BY toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p0:String}), {_chdf_p0:String}), _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST, toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p0:String}), {_chdf_p0:String}) ASC NULLS LAST
+-- _chdf_p0 String = "UTC"
+-- on the fixture:
+--   created_at	workflow	open	high	low	close	count
+--   2026-11-21 00:00:00	ci	48	52	48	52	2
+--   2026-11-22 00:00:00	ci	70	70	50	50	2
+--   2026-11-23 00:00:00	ci	62	62	62	62	1
+--   2026-11-25 00:00:00	ci	49	49	49	49	1
+--   2026-11-24 00:00:00	dependabot-updates	55	55	53	53	2
+--   2026-11-23 00:00:00	dogfood	30	30	30	30	1
+--   2026-11-24 00:00:00	dogfood	34	34	34	34	1

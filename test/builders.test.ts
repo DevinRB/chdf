@@ -547,6 +547,11 @@ test("issue #154: every member that is built refuses one argument more than its 
     "DateValue.toISOString": [() => new DateValueImpl(20_000)],
     "DynamicAccessors.inRange": [() => tableRef("probe", "dynamic").col("ts"), "2026-01-01T00:00:00Z", ago("1h")],
     "DynamicAccessors.at": [() => tableRef("probe", "dynamic").col("m"), "k"],
+    "Builders.planOf": [() => chdf.build, probe],
+    "Builders.exprOf": [() => chdf.build, probe.c.n],
+    "Builders.frame": [() => chdf.build, chdf.build.planOf(probe), probe],
+    "Builders.row": [() => chdf.build, chdf.build.exprOf(probe.c.n), t.UInt32],
+    "Builders.agg": [() => chdf.build, chdf.build.exprOf(probe.c.n.sum()), t.UInt64],
     "Builders.ident": [() => chdf.build, "n"],
     "Builders.fnName": [() => chdf.build, "abs"],
   };

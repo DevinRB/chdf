@@ -293,8 +293,8 @@ test("names: unknown, duplicate and reserved", () => {
 });
 
 test("what is specified and not built says so, and a terminal with no connection is E-OFFLINE", () => {
-  // A member the contracts specify and nothing builds refuses where it is called.
-  assert.equal(code(() => build.planOf(trades)), "E-CAPABILITY");
+  // Built pack constructors and causal checker succeed cleanly.
+  assert.equal(build.planOf(trades).kind, "scan");
   assert.equal(trades.checkCausal().ok, true);
   // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
   const leftTwoSided = trades.join(trades, { on: "symbol", how: "left", where: (l, r) => l.price.gt(r.price) });

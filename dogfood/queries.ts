@@ -10,6 +10,7 @@
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
 import { ago, count, desc, expr, law, lit, param, rank, t, where, type CausalCertificate, type CausalCheckOptions, type CompiledQuery, type Plan } from "../src/index.ts";
+import { ts } from "chdf/packs/ts";
 import { db, sdb } from "./model.ts";
 
 const { issues, members, pulls, runs } = db.chdf;
@@ -469,5 +470,21 @@ export const questions: readonly Question[] = [
         })
         .select("number", "title", "workflow", "conclusion", "ci_check")
         .sortBy("number"),
+  },
+  {
+    id: "ci-bars",
+    asks: "For each workflow and day, what were the opening, slowest, fastest, and closing CI durations and run count?",
+    frame: () =>
+      runs
+        .pipe(
+          ts.ohlcv({
+            on: "created_at",
+            every: "1d",
+            price: "duration_s",
+            by: "workflow",
+            orderBy: ["created_at", "id"],
+          }),
+        )
+        .sortBy("workflow", "created_at"),
   },
 ];
