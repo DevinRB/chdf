@@ -3931,6 +3931,60 @@ test("S20, S10, S8, S9 [fixture]: asofJoin() matches backward/forward, exact/str
   assert.equal(info.fields.find((c) => c.name === "status")?.origin, undefined);
 });
 
+test("T3, S18, L3 [fixture]: default by on ordered windows and Pass 2 widened scan predicate pushdown agree with rewrites: false on the engine (#231, decision 0090)", () => {
+  db.exec("DROP TABLE IF EXISTS market.t3_push");
+  db.exec("CREATE TABLE market.t3_push (sym String, ts DateTime64(3, 'UTC'), seq UInt64, v Int32) ENGINE = Memory");
+  db.exec(`INSERT INTO market.t3_push VALUES
+    ('A', '2026-01-10 00:00:00.000', 1, 100),
+    ('A', '2026-01-10 00:06:00.000', 2, 10),
+    ('A', '2026-01-10 00:10:00.000', 3, 20),
+    ('A', '2026-01-10 00:12:00.000', 4, 30),
+    ('A', '2026-01-10 00:25:00.000', 5, 999),
+    ('B', '2026-01-10 00:08:00.000', 6, 50),
+    ('B', '2026-01-10 00:11:00.000', 7, 60)
+  `);
+  const t3 = tableRef("market", "t3_push", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    v: t.Int32,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+
+  // 1. roll({ window: "5m" }) with default by ("sym") and default on ("ts"), filtered to [00:10, 00:15]:
+  //    row at 00:06 (in [00:05, 00:10)) MUST feed the 00:10 window (10 + 20 = 30), while 00:00 (outside 5m) and 00:25 (after upper bound) are pruned!
+  const qRoll = t3
+    .assign((r) => ({ r5: r.v.sum().roll({ window: "5m" }) }))
+    .filter((r) => r.sym.eq("A").and(r.ts.between("2026-01-10T00:10:00.000Z", "2026-01-10T00:15:00.000Z")))
+    .select("seq", "r5")
+    .sortBy("seq");
+  assert.deepEqual(db.run(qRoll), db.run(qRoll, undefined, { rewrites: false }));
+  assert.deepEqual(db.run(qRoll), [
+    { seq: "3", r5: "30" }, // 00:06 (10) + 00:10 (20)
+    { seq: "4", r5: "50" }, // 00:10 (20) + 00:12 (30) (00:06 is 6m earlier, outside 5m)
+  ]);
+
+  // 2. cum() with default by ("sym") and default orderBy (["ts", "seq"]): row at 00:00 (100) MUST still enter the cumulative sum!
+  const qCum = t3
+    .assign((r) => ({ c: r.v.sum().cum() }))
+    .filter((r) => r.sym.eq("A").and(r.ts.between("2026-01-10T00:10:00.000Z", "2026-01-10T00:15:00.000Z")))
+    .select("seq", "c")
+    .sortBy("seq");
+  assert.deepEqual(db.run(qCum), db.run(qCum, undefined, { rewrites: false }));
+  assert.deepEqual(db.run(qCum), [
+    { seq: "3", c: "130" }, // 100 + 10 + 20
+    { seq: "4", c: "160" }, // 100 + 10 + 20 + 30
+  ]);
+
+  // 3. over() without by stays unpartitioned (sum of all 7 rows across A and B = 1269).
+  const qOver = t3
+    .assign((r) => ({ total: r.v.sum().over() }))
+    .filter((r) => r.seq.eq(3))
+    .select("seq", "total");
+  assert.deepEqual(db.run(qOver), db.run(qOver, undefined, { rewrites: false }));
+  assert.deepEqual(db.run(qOver), [{ seq: "3", total: "1269" }]);
+});
+
+
 
 
 

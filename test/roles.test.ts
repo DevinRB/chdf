@@ -288,6 +288,31 @@ test("§8.1: E-ROLE: the sum of a snapshot, and the sum, mean and ewm of a ratio
   const plain = tableRef("m", "trades", { acct: t.String, bal: t.Float64 }).groupBy("acct").agg((r) => ({ total: r.bal.sum() }));
   assert.equal(plain.sql().sql.startsWith("SELECT "), true);
   assert.equal(refusal(() => model.frame(read(bytes(plain))))?.code, "E-ROLE");
+
+  // E-ROLE inside composite measures and inside every window scope (over, cum, roll; T3 #231, decision 0090).
+  assert.match(refused((r) => r.bal.sum().add(1))!, /^E-ROLE: The measure "m" sums "bal"/);
+  assert.match(refused((r) => r.px.mean().mul(2))!, /^E-ROLE: The measure "m" takes the mean of "px"/);
+  const winRefused = (build: (r: any) => unknown): string | undefined => refusal(() => frame.assign((r: any) => ({ m: build(r) })))?.message;
+  // Snapshot sum is refused under cum(), roll({ rows }), roll({ window }), over(), and over({ by: "sym" })...
+  assert.match(winRefused((r) => r.bal.sum().over())!, /^E-ROLE: The measure "m" sums "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().over({ by: "sym" }))!, /^E-ROLE: The measure "m" sums "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().cum())!, /^E-ROLE: The measure "m" sums "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().roll({ rows: 3 }))!, /^E-ROLE: The measure "m" sums "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().roll({ window: "1h", on: "ts" }))!, /^E-ROLE: The measure "m" sums "bal"/);
+  // ...but admitted at one instant under over({ by: "ts" }) where ts is eventTime, and mean/first/last are admitted everywhere.
+  assert.equal(winRefused((r) => r.bal.sum().over({ by: "ts" })), undefined);
+  assert.equal(winRefused((r) => r.bal.mean().roll({ window: "1h", on: "ts" })), undefined);
+  // Ratio sum, mean, ewm, and mis-weighted wavg are refused under every window scope; denominator-weighted wavg and min/max are admitted.
+  assert.match(winRefused((r) => r.px.sum().over({ by: "sym" }))!, /^E-ROLE: The measure "m" takes the sum of "px"/);
+  assert.match(winRefused((r) => r.px.mean().cum())!, /^E-ROLE: The measure "m" takes the mean of "px"/);
+  assert.match(winRefused((r) => r.px.mean().roll({ rows: 3 }))!, /^E-ROLE: The measure "m" takes the mean of "px"/);
+  assert.match(winRefused((r) => r.px.ewm({ halflife: "1h" }).roll({ window: "1h", on: "ts" }))!, /^E-ROLE: The measure "m" takes the ewm of "px"/);
+  assert.match(winRefused((r) => r.px.wavg(r.bal).over({ by: "sym" }))!, /^E-ROLE: The measure "m" takes the wavg of "px"/);
+  assert.equal(winRefused((r) => r.px.wavg(r.qty).over({ by: "sym" })), undefined);
+  assert.equal(winRefused((r) => r.px.min().roll({ rows: 3 })), undefined);
+  // Loaded plan with a windowed snapshot sum meets the same E-ROLE refusal against the catalog.
+  const plainWin = tableRef("m", "trades", { sym: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, bal: t.Float64 }).assign((r) => ({ total: r.bal.sum().cum({ by: "sym", orderBy: ["ts", "seq"] }) }));
+  assert.equal(refusal(() => model.frame(read(bytes(plainWin))))?.code, "E-ROLE");
 });
 
 test("§8.1: a join has the clocks of its left side and the measures and dimensions of each; a union what every input agrees on; latestBy folds revisions unless a filter held them to an instant", () => {

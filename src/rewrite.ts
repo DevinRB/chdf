@@ -36,6 +36,7 @@ export interface Rewritten {
 export interface Context {
   names(node: PlanNode): readonly string[];
   failable(predicate: Node): boolean;
+  colKind?(node: PlanNode, name: string): string | undefined;
   canSemi?(join: Join, deduped: boolean): boolean;
   canPruneAsofRight?(asof: AsofJoin): boolean;
 }
@@ -43,6 +44,7 @@ export interface Context {
 type Join = Extract<PlanNode, { kind: "join" }>;
 type AsofJoin = Extract<PlanNode, { kind: "asofJoin" }>;
 type Filter = Extract<PlanNode, { kind: "filter" }>;
+type Project = Extract<PlanNode, { kind: "project" }>;
 
 export interface Push {
   readonly left: readonly number[];
@@ -150,6 +152,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
   const ask: Context = {
     names: (node) => context.names(written(node)),
     failable: (predicate) => context.failable(predicate),
+    colKind: context.colKind ? (node, name) => context.colKind!(written(node), name) : undefined,
     canSemi: context.canSemi ? (join, deduped) => context.canSemi!(written(join) as Join, deduped) : undefined,
     canPruneAsofRight: context.canPruneAsofRight ? (asof) => context.canPruneAsofRight!(written(asof) as AsofJoin) : undefined,
   };
@@ -193,11 +196,189 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       } else if (key && below !== was) now = made({ ...node, [key]: below! } as PlanNode, node);
       if (now.kind === "filter" && now.source.kind === "join") now = pushed(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
       else if (now.kind === "filter" && now.source.kind === "asofJoin" && rules === RULES) now = pushedAsof(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
+      else if (now.kind === "filter" && now.source.kind === "project" && rules === RULES) now = pushedWindow(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
       if (seenNodes.has(now)) sharedNodes.add(now);
       else seenNodes.add(now);
       below = now;
     }
     return below!;
+  };
+  const DAY_NS = 86_400_000_000_000n;
+  const floorDiv = (a: bigint, b: bigint): bigint => {
+    const q = a / b;
+    return a % b !== 0n && a < 0n ? q - 1n : q;
+  };
+  const widenTimeLit = (litNode: Extract<Node, { kind: "lit" }>, subNs: bigint): Node | undefined => {
+    if (litNode.value === null) return undefined;
+    const v = String(litNode.value);
+    if (!/^-?\d+$/.test(v)) return undefined;
+    const { type } = litNode;
+    let tickNs: bigint, minTick: bigint, maxTick: bigint;
+    if (type === "Date" || type === "Date32") {
+      tickNs = DAY_NS;
+      [minTick, maxTick] = type === "Date32" ? [-25_567n, 120_529n] : [0n, 65_535n];
+    } else if (type.startsWith("DateTime64")) {
+      const m = /^DateTime64\((\d+)/.exec(type);
+      if (!m) return undefined;
+      const prec = Number(m[1]);
+      tickNs = 10n ** BigInt(9 - prec);
+      const unit = 10n ** BigInt(prec);
+      minTick = -2_208_988_800n * unit;
+      maxTick = prec === 9 ? 9_223_372_036_854_775_807n : 10_413_791_999n * unit;
+    } else if (type.startsWith("DateTime")) {
+      tickNs = 1_000_000_000n;
+      minTick = 0n;
+      maxTick = 4_294_967_295n;
+    } else return undefined;
+    const widened = floorDiv(BigInt(v) * tickNs - subNs, tickNs);
+    if (widened < minTick || widened > maxTick) return undefined;
+    const out: Node = Object.freeze({ kind: "lit", type, value: widened.toString() });
+    const rt = nodeType.get(litNode);
+    if (rt) nodeType.set(out, rt);
+    return out;
+  };
+  const unsafeCopy = (expr: Node): boolean =>
+    walkExpr(expr, (n) => {
+      const node = n as { kind?: string; optional?: boolean };
+      if (!node.kind) return false;
+      if (node.kind === "param") return node.optional === true;
+      return /^(relativeTime|window|shift|agg|call|aggCall|raw|as|lambda)$/.test(node.kind);
+    });
+  const splitAnd = (node: Node, place: At): (readonly [Node, At])[] =>
+    node.kind === "bin" && node.op === "AND"
+      ? [
+          ...splitAnd(node.lhs, { place: { up: place.place, key: "lhs" }, verb: place.verb }),
+          ...splitAnd(node.rhs, { place: { up: place.place, key: "rhs" }, verb: place.verb }),
+        ]
+      : [[node, place]];
+  /** Pass 2 widened scan predicate pushdown below a windowed projection (T3, S18, L3, decision 0090). */
+  const pushedWindow = (filter: Filter, here: At, project: Project, projAt: At): PlanNode => {
+    const windows: Extract<Node, { kind: "window" | "shift" }>[] = [];
+    for (const [, expr] of project.exprs) {
+      if (ask.failable(expr)) return filter;
+      walkExpr(expr, (n) => {
+        if (n.kind === "window" || n.kind === "shift") windows.push(n as Extract<Node, { kind: "window" | "shift" }>);
+      });
+    }
+    if (!windows.length) return filter;
+    const inNames = ask.names(project.source);
+    const passThrough = new Map<string, string>();
+    if (project.mode === "assign") {
+      const assigned = new Set(project.exprs.map(([n]) => n));
+      for (const c of inNames) if (!assigned.has(c)) passThrough.set(c, c);
+    }
+    for (const [name, expr] of project.exprs) {
+      if (expr.kind === "col" && !expr.side) passThrough.set(name, expr.name);
+    }
+    // Common non-float partition columns across every window/shift in this projection.
+    let commonBy: Set<string> | undefined;
+    for (const w of windows) {
+      const byList = w.kind === "window" ? w.scope.by : w.by;
+      const cols = new Set<string>();
+      for (const b of byList) {
+        if (b.kind === "col" && !b.side && ask.colKind?.(project.source, b.name) !== "float") cols.add(b.name);
+      }
+      commonBy = commonBy === undefined ? cols : new Set([...commonBy].filter((c) => cols.has(c)));
+      if (!commonBy.size) break;
+    }
+    // Check whether every window/shift is backward-causal on one common time column.
+    let backTimeCol: string | null | undefined;
+    let allBoundedTime = true;
+    let maxWindowNs = 0n;
+    for (const w of windows) {
+      let col: string | undefined;
+      if (w.kind === "window") {
+        const { scope } = w;
+        if (scope.kind === "roll" && scope.frame.kind === "time") {
+          col = scope.frame.on.kind === "col" && !scope.frame.on.side ? scope.frame.on.name : undefined;
+          const ns = BigInt(scope.frame.length.ns);
+          if (ns > maxWindowNs) maxWindowNs = ns;
+        } else if (scope.kind === "cum") {
+          allBoundedTime = false;
+          const first = scope.orderBy[0];
+          if (first && first.dir === "asc" && first.nulls === "last" && first.expr.kind === "col" && !first.expr.side) col = first.expr.name;
+        } else if (scope.kind === "roll" && scope.frame.kind === "rows") {
+          allBoundedTime = false;
+          const first = scope.frame.orderBy[0];
+          if (first && first.dir === "asc" && first.nulls === "last" && first.expr.kind === "col" && !first.expr.side) col = first.expr.name;
+        } else {
+          allBoundedTime = false;
+        }
+      } else {
+        allBoundedTime = false;
+        const first = w.orderBy[0];
+        if (w.n >= 0 && first && first.dir === "asc" && first.nulls === "last" && first.expr.kind === "col" && !first.expr.side) col = first.expr.name;
+      }
+      if (!col || (backTimeCol !== undefined && backTimeCol !== col)) {
+        backTimeCol = null;
+        allBoundedTime = false;
+        break;
+      }
+      backTimeCol = col;
+    }
+    const tsKind = backTimeCol ? ask.colKind?.(project.source, backTimeCol) : undefined;
+    if (tsKind !== "time" && tsKind !== "date") {
+      backTimeCol = null;
+      allBoundedTime = false;
+    }
+
+    const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
+    const placed = (i: number): At => origin.get(filter)?.below.get(`predicates/${i}`) ?? at(predicatesAt.place, i, here.verb);
+    const toPush: (readonly [Node, At])[] = [];
+
+    filter.predicates.forEach((predicate, i) => {
+      for (const [conj, conjAt] of splitAnd(predicate, placed(i))) {
+        if (ask.failable(conj) || unsafeCopy(conj)) continue;
+        const cols = reads(conj);
+        if (!cols || !cols.size) continue;
+        if (commonBy && commonBy.size && [...cols].every((c) => { const inc = passThrough.get(c); return inc !== undefined && commonBy!.has(inc); })) {
+          toPush.push([renamed(conj, passThrough), conjAt]);
+          continue;
+        }
+        if (!backTimeCol || conj.kind !== "bin") continue;
+        const { op, lhs, rhs } = conj;
+        const lCol = lhs.kind === "col" && !lhs.side ? passThrough.get(lhs.name) : undefined;
+        const rCol = rhs.kind === "col" && !rhs.side ? passThrough.get(rhs.name) : undefined;
+        const isLit = (n: Node): n is Extract<Node, { kind: "lit" }> => n.kind === "lit" && n.value !== null;
+        const colSide = lCol === backTimeCol && isLit(rhs) ? "lhs" : rCol === backTimeCol && isLit(lhs) ? "rhs" : undefined;
+        if (!colSide) continue;
+        const litNode = (colSide === "lhs" ? rhs : lhs) as Extract<Node, { kind: "lit" }>;
+        const colNode = Object.freeze({ kind: "col" as const, name: backTimeCol });
+        const mkBin = (binOp: "LT" | "LTE" | "GT" | "GTE", litVal: Node): Node =>
+          Object.freeze(colSide === "lhs" ? { kind: "bin" as const, op: binOp, lhs: colNode, rhs: litVal } : { kind: "bin" as const, op: binOp, lhs: litVal, rhs: colNode });
+        // Upper time bound (safe for all backward windows on ts ASC NULLS LAST).
+        const isUpper = (colSide === "lhs" && (op === "LT" || op === "LTE" || op === "EQ")) || (colSide === "rhs" && (op === "GT" || op === "GTE" || op === "EQ"));
+        if (isUpper) {
+          const upperOp = colSide === "lhs" ? (op === "LT" ? "LT" : "LTE") : op === "GT" ? "GT" : "GTE";
+          toPush.push([mkBin(upperOp, litNode), conjAt]);
+        }
+        // Widened lower time bound (safe when every window is a bounded roll({ window }) on ts).
+        const isLower = allBoundedTime && ((colSide === "lhs" && (op === "GT" || op === "GTE" || op === "EQ")) || (colSide === "rhs" && (op === "LT" || op === "LTE" || op === "EQ")));
+        if (isLower) {
+          const widened = widenTimeLit(litNode, maxWindowNs);
+          if (widened) toPush.push([mkBin(colSide === "lhs" ? "GTE" : "LTE", widened), conjAt]);
+        }
+      }
+    });
+
+    if (!toPush.length) return filter;
+    const projWhere = origin.get(project)?.at ?? projAt;
+    const projOriginBelow = origin.get(project)?.below;
+    const subSteps = new Map<string, At>(toPush.map(([, cAt], j) => [`predicates/${j}`, cAt]));
+    if (!origin.has(project.source)) {
+      subSteps.set("source", projOriginBelow?.get("source") ?? at(projWhere.place, "source", projWhere.verb - 1));
+    }
+    let sub: PlanNode = record({ kind: "filter", source: project.source, predicates: Object.freeze(toPush.map(([p]) => p)) }, project.source, here, subSteps);
+    // Cascade the pushed scan filter into an underlying join or asofJoin when directly adjacent.
+    if (sub.kind === "filter" && sub.source.kind === "join") {
+      const jAt = origin.get(sub.source)?.at ?? subSteps.get("source") ?? at(projWhere.place, "source", projWhere.verb - 1);
+      sub = pushed(sub, here, sub.source, jAt);
+    } else if (sub.kind === "filter" && sub.source.kind === "asofJoin") {
+      const aAt = origin.get(sub.source)?.at ?? subSteps.get("source") ?? at(projWhere.place, "source", projWhere.verb - 1);
+      sub = pushedAsof(sub, here, sub.source, aAt);
+    }
+    const nextProj = record({ ...project, source: sub }, project, projWhere, projOriginBelow);
+    return record({ ...filter, source: nextProj }, filter, here, origin.get(filter)?.below);
   };
   const pushedAsof = (filter: Filter, here: At, asof: AsofJoin, asofAt: At): PlanNode => {
     const leftNames = new Set(ask.names(asof.left));

@@ -728,6 +728,7 @@ test("S17 [property]: on generated tables of dates and times, roll() over time w
     "Date ticks": /\btoInt32\(/,
     "Nullable isolation": /\bisNull\(/,
     "minPeriods guard": / >= [123]\)/,
+    "widened scan pushdown": /\bWHERE\b[\s\S]+\) AS _chdf_1 WHERE\b/,
   };
   const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
   for (const [seed, c] of rollTimes) {
@@ -739,6 +740,10 @@ test("S17 [property]: on generated tables of dates and times, roll() over time w
     const verdict = lab.check(c);
     verdicts[verdict.kind]++;
     if (verdict.kind === "disagree") assert.fail(report(`${seed} of the roll-times`, c, (x) => lab.check(x)));
+    if (shapes["widened scan pushdown"]!.test(compiled.sql)) {
+      const unopt = lab.check(c, undefined, { rewrites: false });
+      if (unopt.kind === "disagree") assert.fail(report(`${seed} of the roll-times (rewrites: false)`, c, (x) => lab.check(x, undefined, { rewrites: false })));
+    }
   }
   assert.deepEqual(verdicts, { agree: rollTimes.length, open: 0, disagree: 0 });
   assert.ok(rollTimes.length * 2 >= CASES, `${rollTimes.length} of ${CASES} T3e roll-time cases were compared`);

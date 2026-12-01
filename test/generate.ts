@@ -1068,9 +1068,9 @@ class Drawing {
         if (sets.length && this.windows() < 0.6) {
           const orderBy = draw(sets).keys.map((key) => ({ by: key, dir: draw(["asc", "desc"] as const), nulls: draw(["first", "last"] as const) }));
           // Running, or rolling over a few rows, NULL below a count of them now and then (S21, #255).
-          if (this.windows() < 0.5) return call("cum", sub.measure(1), { o: { ...(by.length ? { by } : {}), orderBy, ...support } });
+          if (this.windows() < 0.5) return call("cum", sub.measure(1), { o: { by, orderBy, ...support } });
           const minPeriods: Readonly<Record<string, OptionValue>> = this.windows() < 0.4 ? { minPeriods: Math.floor(this.windows() * 4) } : {};
-          return call("roll", sub.measure(1), { o: { rows: 1 + Math.floor(this.windows() * 3), ...(by.length ? { by } : {}), orderBy, ...minPeriods, ...support } });
+          return call("roll", sub.measure(1), { o: { rows: 1 + Math.floor(this.windows() * 3), by, orderBy, ...minPeriods, ...support } });
         }
         return call("over", sub.measure(1), { o: { ...(by.length ? { by } : {}), ...support } });
       };
@@ -1995,8 +1995,20 @@ export function rollTimeCase(seed: number): Case {
     exprs.push(["u", call("roll", call("nunique", col("n")), { o: opt })]);
   }
   steps.push({ verb: "assign", exprs });
-  if (next() < 0.35) {
+  const postRoll = next();
+  if (postRoll < 0.25) {
     steps.push({ verb: "filter", predicates: [call("notNull", col(exprs[0]![0]))] });
+  } else if (postRoll < 0.65) {
+    // Post-window partition and/or time-range filters exercising Pass 2 widened scan pushdown (T3, S18, L3).
+    const preds: X[] = [];
+    if (useBy && byType !== "Nullable(Float64)" && next() < 0.6) {
+      preds.push(call("eq", col("g"), { v: byType === "Int32" ? pick([1, 2]) : pick(["a", "b"]) }));
+    }
+    const lo = pick(tsPool);
+    const hi = pick(tsPool);
+    if (next() < 0.7) preds.push(call("ge", col("ts"), { v: lo }));
+    if (next() < 0.7 || !preds.length) preds.push(call("le", col("ts"), { v: hi }));
+    steps.push({ verb: "filter", predicates: preds });
   }
 
   const c: Case = { ...data, steps };

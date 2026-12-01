@@ -916,6 +916,69 @@ test("S20, S10, L8 [fixture]: asofJoin() lowers to UNION ALL + argMaxIf/argMinIf
   assert.deepEqual(mapFaults(ch, ha.toIR()), []);
 });
 
+test("T3, S18, L3 [fixture]: Pass 2 pushes partition-key, upper-time, and widened roll({ window }) lower-time predicates below windows while preserving outer filter and source map (#231, decision 0090)", () => {
+  const tr = tableRef("market", "trades", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+    qty: t.UInt32,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+
+  // 1. roll({ window }) with default by ("sym") and default on ("ts"): pushes sym = 'AAPL', ts >= T_lo - 5m, and ts <= T_hi below the window stage!
+  const rolled = tr
+    .assign((r) => ({ ma5: r.px.mean().roll({ window: "5m" }), ma2: r.qty.sum().roll({ window: "2m" }) }))
+    .filter((r) => r.sym.eq("AAPL").and(r.ts.inRange("2026-01-10T00:10:00.000Z", "2026-01-10T01:00:00.000Z")));
+  const pushed = rolled.sql();
+  const unpushed = rolled.sql({ rewrites: false });
+  // Pushed scan filter contains widened lower bound 00:05:00.000Z (max window = 5m), upper bound 01:00:00.000Z, and sym = 'AAPL'.
+  const widenedMs = String(Date.parse("2026-01-10T00:05:00.000Z"));
+  const innerWhere = (sqlText: string): string => {
+    const m = /FROM `market`\.`trades` AS _chdf_0([\s\S]*?)\) AS _chdf_1/.exec(sqlText);
+    return m ? m[1]! : "";
+  };
+  assert.ok(pushed.params.some((p) => p.value === widenedMs), `expected widened lower bound 00:05:00Z in pushed params: ${JSON.stringify(pushed.params)}`);
+  assert.ok(!unpushed.params.some((p) => p.value === widenedMs), "rewrites: false skips widened scan pushdown");
+  assert.match(innerWhere(pushed.sql), /WHERE \(_chdf_0\.`sym` = .* AND \(_chdf_0\.`ts` >= .* AND \(_chdf_0\.`ts` < /);
+  assert.ok(!innerWhere(unpushed.sql).includes("WHERE"), `rewrites: false keeps inner scan unfiltered: ${unpushed.sql}`);
+  assert.match(pushed.sql, /\) AS _chdf_1 WHERE /);
+  assert.deepEqual(mapFaults(pushed, rolled.toIR()), []);
+
+  // 2. cum() pushes partition key and upper bound (ts <= T_hi) but NEVER pushes lower bound (ts >= T_lo).
+  const cummed = tr
+    .assign((r) => ({ running: r.qty.sum().cum() }))
+    .filter((r) => r.ts.between("2026-01-10T00:10:00.000Z", "2026-01-10T01:00:00.000Z"));
+  const cCum = cummed.sql();
+  const innerCum = innerWhere(cCum.sql);
+  assert.ok(innerCum.includes("WHERE") && innerCum.includes("<="), `upper bound pushed below cum: ${cCum.sql}`);
+  assert.ok(!innerCum.includes(">="), `lower bound must NOT push below cum: ${cCum.sql}`);
+  assert.deepEqual(mapFaults(cCum, cummed.toIR()), []);
+
+  // 3. over() (unpartitioned) pushes neither time nor non-partition filters below the window.
+  const overed = tr
+    .assign((r) => ({ total: r.qty.sum().over() }))
+    .filter((r) => r.sym.eq("AAPL").and(r.ts.le("2026-01-10T01:00:00.000Z")));
+  const cOver = overed.sql();
+  assert.ok(!innerWhere(cOver.sql).includes("WHERE"), `nothing pushes below unpartitioned over(): ${cOver.sql}`);
+
+  // 4. Descending order or forward shift(-1) never pushes time bounds below the window.
+  const descWin = tr
+    .assign((r) => ({ ahead: r.px.shift(-1) }))
+    .filter((r) => r.ts.le("2026-01-10T01:00:00.000Z"));
+  assert.ok(!innerWhere(descWin.sql().sql).includes("WHERE"), "forward shift blocks upper-time pushdown");
+
+  // 5. Partition + widened time pushdown cascades into an underlying join.
+  const qt = tableRef("market", "quotes", { sym: t.String, bid: t.Float64 });
+  const joinedRoll = tr
+    .join(qt, { on: "sym" })
+    .assign((r) => ({ ma5: r.px.mean().roll({ window: "5m", on: "ts", by: "sym" }) }))
+    .filter((r) => [r.sym.eq("AAPL"), r.ts.ge("2026-01-10T00:10:00.000Z")]);
+  const cJoin = joinedRoll.sql();
+  assert.ok(cJoin.params.some((p) => p.value === widenedMs), `widened bound cascades into join: ${JSON.stringify(cJoin.params)}`);
+  assert.deepEqual(mapFaults(cJoin, joinedRoll.toIR()), []);
+});
+
+
 
 
 
