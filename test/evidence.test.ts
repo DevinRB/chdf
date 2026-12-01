@@ -200,8 +200,13 @@ test("§8.3: a law is proved, or checked, or assumed, or it is E-LAW; a proved o
   const proved = plain.expect(law.notNull("qty"), { assume: true }).expect(law.notNull("qty"), { check: true });
   assert.deepEqual(ledger(proved).laws.map((one) => one.verdict), ["proved", "proved"]);
   assert.deepEqual(proved.sql().checks, []);
-  // The causal law is proved by checkCausal, which comes with the time verbs.
-  assert.match(refusal(() => plain.expect(law.causal()).sql())!.message, /^E-CAPABILITY: Compiling law\.causal\(\)/);
+  // The causal law is proved by checkCausal() (§8.2, R2 #236): clean frames prove it, non-causal frames refuse E-LAW unless assumed.
+  assert.deepEqual(ledger(plain.expect(law.causal())).laws, [{ law: { kind: "causal", granularity: "time" }, verdict: "proved" }]);
+  assert.equal(plain.expect(law.causal()).sql().sql, plain.sql().sql);
+  const nonCausal = plain.assign((r: any) => ({ m: r.px.mean().over() }));
+  assert.equal(refusal(() => nonCausal.expect(law.causal()).sql())?.code, "E-LAW");
+  assert.equal(refusal(() => nonCausal.expect(law.causal(), { check: true }).sql())?.code, "E-LAW");
+  assert.deepEqual(ledger(nonCausal.expect(law.causal(), { assume: true })).laws, [{ law: { kind: "causal", granularity: "time" }, verdict: "assumed" }]);
   // No law writes SQL, and an assumed uniqueness is evidence for an order later in the chain.
   assert.equal(plain.expect(law.notNull("qty")).expect(law.unique("sym", "ts"), { assume: true }).sql().sql, plain.sql().sql);
   assert.equal(compiled(plain.expect(law.unique("sym", "ts"), { assume: true }).groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: "ts" }) }))), "SQL");

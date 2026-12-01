@@ -16,8 +16,9 @@ import type { Advisory, Codec, Duration, FixedDuration } from "../spec/contracts
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
+import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, meets, picksUnique } from "./evidence.ts";
-import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
+import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
@@ -703,14 +704,29 @@ class Binder {
         const made = node.laws.reduce((m, { law, atLeast }) => m.expect({ law }, atLeast === "checked" ? { check: true } : atLeast === "assumed" ? { assume: true } : undefined), frame);
         const pending = proofOf(made).laws.slice(beforeCount).filter((entry) => entry.pending).map((entry) => entry.law);
         if (pending.length) this.pendingChecks.push({ source: node.source, laws: pending });
+        if (this.#advice) {
+          for (const { law } of node.laws) {
+            if (law.kind !== "causal") continue;
+            const res = checkCausalPlan(node.source, scanInfoFrom(this.#sources, DECLARED), { granularity: law.granularity });
+            for (const lag of res.assumedLags) {
+              this.#advice.push(
+                Object.freeze({
+                  code: "A-ASSUMED-LAG",
+                  message: `Causal check (${law.granularity}) rests on assumedLag (${durationText(lag)}) rather than an explicit knownAt column (§8.2).`,
+                  suggestion: fixFor("A-ASSUMED-LAG"),
+                }),
+              );
+            }
+          }
+        }
         return made;
       }
       case "join": {
         const right = this.frame(node.right);
-        const where = (): Ex[] => {
-          this.#sides = { left: frame.c, right: right.c };
+        const where = (leftNs: Fr["c"], rightNs: Fr["c"]): Ex[] => {
+          this.#sides = { left: leftNs, right: rightNs };
           try {
-            return node.where.map((one) => this.ex(one, frame.c, true));
+            return node.where.map((one) => this.ex(one, leftNs, true));
           } finally {
             this.#sides = undefined;
           }

@@ -15,7 +15,7 @@
 //
 // Like src/roles.ts, everything here is a pure function of a node and of what the frames it reads carry.
 
-import type { Law, LawRequirement, LawResult, Ledger, LedgerEntry } from "../spec/contracts.ts";
+import type { CausalCertificate, Law, LawRequirement, LawResult, Ledger, LedgerEntry } from "../spec/contracts.ts";
 import { ChdfError } from "./errors.ts";
 import type { Node } from "./expr.ts";
 import type { Named, PlanNode, SortKey } from "./plan.ts";
@@ -238,10 +238,38 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
 }
 
 /** A law, held to what the frame it is stated on proves: proved, or else what its author accepts, or `E-LAW`. */
-function hold(requirement: LawRequirement, unique: readonly Unique[], cols: readonly Col[], verb: number): { result: Stated; refused?: ChdfError; set?: Unique; entry?: LedgerEntry } {
+function hold(
+  requirement: LawRequirement,
+  unique: readonly Unique[],
+  cols: readonly Col[],
+  verb: number,
+  causal?: (granularity: "time" | "sequence") => CausalCertificate,
+): { result: Stated; refused?: ChdfError; set?: Unique; entry?: LedgerEntry } {
   const { law, atLeast } = requirement;
   const text = lawText(law);
-  if (law.kind === "causal") return { result: { law, verdict: "assumed", verb }, refused: new ChdfError("E-CAPABILITY", "Compiling law.causal() is specified but not implemented yet.", { suggestion: "It is proved by checkCausal, which comes with the time verbs (R2, https://github.com/DevinRB/chdf/issues/236)." }) };
+  if (law.kind === "causal") {
+    const cert = causal?.(law.granularity);
+    if (cert?.ok) return { result: { law, verdict: "proved", verb } };
+    if (atLeast === "assumed") return { result: { law, verdict: "assumed", verb }, entry: { verdict: "assumed", source: "law", what: text, verb } };
+    const why = cert
+      ? cert.violations.length
+        ? cert.violations[0]!.reason
+        : `the plan contains ${cert.opaque.length} opaque node(s) that checkCausal cannot verify`
+      : "checkCausal could not verify the plan";
+    return {
+      result: { law, verdict: "assumed", verb },
+      refused: new ChdfError(
+        "E-LAW",
+        `The law ${text} is not proved: ${why}`,
+        {
+          suggestion:
+            atLeast === "checked"
+              ? "Causality is checked statically against declared roles and has no run-time query check (§8.2, §8.3); fix the findings or state it with { assume: true }."
+              : "Fix the findings reported by checkCausal(), or state it with { assume: true } to rely on it unverified, which the ledger records.",
+        },
+      ),
+    };
+  }
   let proved: boolean;
   let why: string;
   if (law.kind === "unique") {
@@ -269,7 +297,14 @@ function hold(requirement: LawRequirement, unique: readonly Unique[], cols: read
  * the output and of its first input, and the verb's position on its chain. For an `expect` that joins the one before
  * it, `inputs[0]` is the proof of the frame that one was stated on.
  */
-export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly Facts[], cols: readonly Col[], verb: number): Proof {
+export function prove(
+  node: PlanNode,
+  inputs: readonly Proof[],
+  facts: readonly Facts[],
+  cols: readonly Col[],
+  verb: number,
+  causal?: (granularity: "time" | "sequence") => CausalCertificate,
+): Proof {
   const from = inputs[0] ?? NO_PROOF;
   const own = facts[0];
   let refused = inputs.find((input) => input.refused)?.refused;
@@ -327,7 +362,7 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
       before = from;
       const more: Unique[] = [];
       for (const requirement of node.laws) {
-        const held = hold(requirement, set, cols, verb);
+        const held = hold(requirement, set, cols, verb, causal);
         laws.push(held.result);
         if (held.refused) refused ??= held.refused;
         if (held.set) more.push(held.set);

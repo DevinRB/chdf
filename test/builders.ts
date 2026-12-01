@@ -58,7 +58,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "buckets of a quarter": () => probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).resample("1q", { on: "ts", tz: "UTC", fill: "linear" }).agg((r) => ({ last: r.x.last({ orderBy: ["ts", "n"] }) })),
   "buckets filled forward with no cap": () => probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).resample([15, "second"], { on: "ts", fill: { policy: "locf" } }).agg((r) => ({ last: r.x.last() })),
   "three laws on one node": () =>
-    probe.expect(law.unique("n")).expect(law.notNull("s", "n"), { check: true }).expect(law.causal({ granularity: "sequence" }), { assume: true }).expect(law.unique("n")),
+    probe.groupBy("n").agg((r) => ({ s: r.s.min() })).expect(law.unique("n")).expect(law.notNull("s", "n"), { check: true }).expect(law.causal({ granularity: "sequence" }), { assume: true }).expect(law.unique("n")),
   "every role": () =>
     probe.withRoles({
       entityKeys: ["s", "e"],

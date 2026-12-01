@@ -211,7 +211,7 @@ built     Frame.withRoles
 built     Frame.sql
 built     Frame.toIR
 built     Frame.advise
-specified Frame.checkCausal            R2 #236
+built     Frame.checkCausal
 built     Frame.roles
 built     Frame.ledger
 built     Frame.info

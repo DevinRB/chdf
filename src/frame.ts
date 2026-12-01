@@ -12,8 +12,9 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
+import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
+import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
@@ -125,7 +126,7 @@ const STATUS = t.Enum("valid", "invalid", "unmatched").rt;
  * The roles a catalog gives a table, by the columns it made for that table: a scan of those columns starts from them
  * (spec §8). A table nothing declared roles for, and every `tableRef`, starts from none.
  */
-const DECLARED = new WeakMap<readonly Col[], Facts>();
+export const DECLARED = new WeakMap<readonly Col[], Facts>();
 /** Declares them, and says why they do not fit the table if they do not: a column it does not have, or roles that do not hold together. */
 export function declareRoles(cols: readonly Col[], names: ReadonlySet<string>, table: TableRoles, overlays: readonly Roles[] = []): string | undefined {
   for (const roles of [table.inferred, table.annotated, ...overlays]) {
@@ -243,7 +244,11 @@ export class Fr {
     const once = node.kind === "join" && (node.validate || meets(node, others[0]!.#proof, others[0]!.#facts) !== undefined);
     facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c, once);
     // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
-    const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb);
+    const causalCheck =
+      node.kind === "expect" && node.laws.some((r) => r.law.kind === "causal")
+        ? (granularity: "time" | "sequence") => checkCausalPlan(node.source, scanInfoFrom(sources, DECLARED), { granularity }).certificate
+        : undefined;
+    const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck);
     return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts, proof, exec);
   }
 
@@ -870,6 +875,13 @@ export class Fr {
   info(): FrameInfo {
     return frameInfo(this.node, this.cols, this.#sources, report(this.#facts).roles);
   }
+
+  /** Causal check against declared roles across the full plan tree (spec §8.2; R2 #236). Pure, no network (L10). */
+  checkCausal(options?: { readonly asOf?: unknown; readonly granularity?: unknown }): CausalCertificate {
+    const asOf = options?.asOf === undefined ? undefined : this.#has(options.asOf).name;
+    const granularity = choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES) as "time" | "sequence";
+    return checkCausalPlan(this.node, scanInfoFrom(this.#sources, DECLARED), { ...(asOf === undefined ? {} : { asOf }), granularity }).certificate;
+  }
 }
 
 /** A scan of one table, by its name: what `tableRef` and a catalog both start from. */
@@ -980,8 +992,6 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
     configurable: true,
   });
 }
-// What the contracts specify and this build does not have yet: the causal check (§8).
-Object.defineProperty(Fr.prototype, "checkCausal", { value: () => notYet("checkCausal()") });
 // What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`,
 // `sortBy` and `union` take many: their contracts have a rest parameter.
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress";
@@ -993,7 +1003,7 @@ strict(Fr.prototype, {
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity", sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,
