@@ -16,7 +16,7 @@ import type { Advisory, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles
 import { bind, compile } from "./bind.ts";
 import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { frameInfo } from "./info.ts";
 import { known, readRoles } from "./load.ts";
@@ -26,7 +26,7 @@ import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
 import { FRAME_BRAND } from "./semantics.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
+import { ANY, castOneSide, comparable, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
 
 type Namespace = Readonly<Record<string, Ex>>;
@@ -438,16 +438,14 @@ export class Fr {
   }
 
   /**
-   * One row per bucket of `every` on the time column `on`, and per key (S16). The bucket keeps the name
+   * One row per bucket of `every` on the date or time column `on`, and per key (S16). The bucket keeps the name
    * of `on`, is never NULL and comes first: bucket, keys, reductions (spec §5.2).
    */
   resample(every: unknown, options: { on?: unknown; by?: unknown; tz?: unknown; label?: unknown; fill?: unknown }): { agg(build: unknown): Fr } {
     const step = duration(every);
     const on = this.#has(options?.on);
-    // The contracts give the bucket of a Date the type of a time, and which server type that is waits for the lowering.
-    if (on.rt.kind === "date") notYet("resample() on a Date column");
-    if (on.rt.kind !== "time") fail("E-TYPE", `resample needs a time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
-    if (options.tz === undefined && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && !on.rt.text.includes("'")) {
+    if (on.rt.kind !== "time" && on.rt.kind !== "date") fail("E-TYPE", `resample needs a date or time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
+    if (options.tz === undefined && on.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && !on.rt.text.includes("'")) {
       fail("E-TYPE", `A step of a day or more needs a time zone, and ${on.name} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
     }
     const fill = options.fill ?? "none";
@@ -461,7 +459,7 @@ export class Fr {
       fill: Object.freeze({ policy: choice(policy, "fill", ...FILLS), ...(stalenessCap === undefined ? {} : { stalenessCap: fixedDuration(stalenessCap) }) }),
     });
     const keyPairs = this.#names(options.by, "resample", 0).map((name) => [name, this.col(name)] as const);
-    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(keyPairs, build, false, bucket, { name: on.name, rt: nullable(on.rt, false) })) });
+    return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#aggregate(keyPairs, build, false, bucket, { name: on.name, rt: bucketRt(on.rt, step, bucket.tz, false) })) });
   }
 
   /**
@@ -496,7 +494,19 @@ export class Fr {
       })),
       dropNullKeys,
     };
-    return this.#make(node, [...(on ? [on] : []), ...keys.map(([name, ex]) => ({ name, rt: ex.rt })), ...made.map(([name, ex]) => ({ name, rt: ex.rt }))]);
+    const fill = bucket?.fill;
+    const measureCols = made.map(([name, ex]): Col => {
+      let rt = ex.rt;
+      if (fill && fill.policy !== "none") {
+        if ((fill.policy === "zero" || fill.policy === "linear") && rt.kind !== "any" && !isNumeric(rt)) {
+          fail("E-TYPE", `fill: ${JSON.stringify(fill.policy)} needs numeric measures, and ${JSON.stringify(name)} is ${rt.text || rt.kind}.`, { suggestion: 'Use fill: "locf" or fill: "none" for non-numeric measures.' });
+        }
+        if (fill.policy === "linear") rt = nullable(t.Float64.rt, rt.nullable || fill.stalenessCap !== undefined);
+        else if (fill.stalenessCap !== undefined) rt = nullable(rt, true);
+      }
+      return { name, rt };
+    });
+    return this.#make(node, [...(on ? [on] : []), ...keys.map(([name, ex]) => ({ name, rt: ex.rt })), ...measureCols]);
   }
 
   /**
@@ -669,6 +679,7 @@ export class Fr {
     const [mine, theirs] = [this.#facts.roles, other.#facts.roles];
     for (const [side, roles] of [["left", mine], ["right", theirs]] as const) {
       if (!roles.knownAt) fail("E-ROLE", `join({ knownAt: "later" }) takes the later of the two sides' knownAt columns, and the ${side} side has ${roles.assumedLag ? "only an assumedLag, which says no instant" : "none"}.`, { suggestion: `Declare the ${side} side's with withRoles({ knownAt: { column } }). ${meanwhile}` });
+      if (roles.knownAt.offset) fail("E-ROLE", `join({ knownAt: "later" }) needs a column of instants on each side, and the ${side} side's knownAt is ${JSON.stringify(roles.knownAt.column)} plus a bucket step.`, { suggestion: `Resample with label: "right", or assign the bucket end and declare it with withRoles({ knownAt: { column } }). ${meanwhile}` });
     }
     const pair = Object.freeze([mine.knownAt!.column, theirs.knownAt!.column] as const);
     // Of one type, NULL or not alike: the left side's column keeps its type, which can be NULL where the right side's can.

@@ -8,12 +8,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -21,12 +20,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -49,12 +47,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -62,12 +59,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -90,12 +86,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -103,12 +98,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -131,12 +125,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -144,12 +137,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -172,12 +164,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -185,12 +176,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -213,12 +203,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -226,12 +215,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -254,12 +242,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -267,12 +254,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -295,12 +281,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -308,12 +293,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -336,12 +320,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -349,12 +332,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -377,12 +359,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -390,12 +371,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -418,12 +398,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -431,12 +410,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -459,12 +437,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -472,12 +449,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -500,12 +476,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -513,12 +488,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -541,12 +515,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -554,12 +527,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -582,12 +554,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -595,12 +566,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -623,15 +593,29 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
-        "default"
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "min_count_to_compile_expression=0",
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
-        "default"
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "min_count_to_compile_expression=0",
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
       ]
     },
     "interpreter": {
@@ -652,12 +636,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -665,12 +648,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -693,12 +675,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -706,12 +687,50 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
+        "min_count_to_compile_expression=0",
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    }
+  },
+  "trades and quotes / one-second buckets": {
+    "pin": "d3b98c3438a24ff8",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    },
+    "baseline": {
+      "version": "26.8.51.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "min_count_to_compile_expression=0",
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.6.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -730,12 +749,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -743,12 +761,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -771,12 +788,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -784,12 +800,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -812,12 +827,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -825,12 +839,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -853,12 +866,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -866,12 +878,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -894,12 +905,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -907,12 +917,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -929,12 +938,11 @@
   "discovery / region, counted by the restricted identity": {
     "pin": "99fe4d12594226ea",
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -942,12 +950,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -972,12 +979,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -985,12 +991,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -1013,12 +1018,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -1026,12 +1030,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -1054,12 +1057,11 @@
       ]
     },
     "baseline": {
-      "version": "26.8.49.6",
+      "version": "26.8.51.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",
@@ -1067,12 +1069,11 @@
       ]
     },
     "newest": {
-      "version": "26.11.4.11",
+      "version": "26.11.6.4",
       "profiles": [
         "aggregate_functions_null_for_empty=0",
         "aggregate_functions_null_for_empty=1",
         "default",
-        "enable_analyzer=0",
         "min_count_to_compile_expression=0",
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
         "prefer_column_name_to_alias=0",

@@ -55,8 +55,8 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "a join of joins": () => probe.join(other.join(other.select("n", "seq").rename({ seq: "again" }), { on: "n" }), { on: "n" }),
   "a union of a union": () => probe.union(probe.union(probe.distinct())).limit(3),
   "buckets of a day on a column with a zone": () => probe.resample("1d", { on: "ts", fill: "zero" }).agg(() => ({ rows: count() })),
-  "buckets of a quarter": () => probe.resample("1q", { on: "ts", tz: "UTC", fill: "linear" }).agg((r) => ({ last: r.x.last({ orderBy: "ts" }) })),
-  "buckets filled forward with no cap": () => probe.resample([15, "second"], { on: "ts", fill: { policy: "locf" } }).agg((r) => ({ last: r.x.last() })),
+  "buckets of a quarter": () => probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).resample("1q", { on: "ts", tz: "UTC", fill: "linear" }).agg((r) => ({ last: r.x.last({ orderBy: ["ts", "n"] }) })),
+  "buckets filled forward with no cap": () => probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).resample([15, "second"], { on: "ts", fill: { policy: "locf" } }).agg((r) => ({ last: r.x.last() })),
   "three laws on one node": () =>
     probe.expect(law.unique("n")).expect(law.notNull("s", "n"), { check: true }).expect(law.causal({ granularity: "sequence" }), { assume: true }).expect(law.unique("n")),
   "every role": () =>
@@ -388,7 +388,7 @@ export function exercise(): string[] {
       try {
         // What has a lowering compiles, twice to the same bytes (L15), and what has none refuses by name.
         const compiled = frame.sql();
-        if (compiled.sql !== frame.sql().sql || !compiled.sql.startsWith("SELECT ")) wrong.push(`${name}: sql() is not one text`);
+        if (compiled.sql !== frame.sql().sql || !(compiled.sql.startsWith("SELECT ") || compiled.sql.startsWith("WITH "))) wrong.push(`${name}: sql() is not one text`);
         wireParams(compiled as never);
       } catch (error) {
         if (!(error instanceof ChdfError) || error.code !== "E-CAPABILITY") throw error;

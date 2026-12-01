@@ -80,7 +80,8 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
   ]);
   // 29 until decision 0045 lowered the numerics: the decimal quotients, with the one just below a tie, and the whole division by zero.
   // 31 until the join was lowered (decision 0050): the left join to venues, asked under each value of join_use_nulls.
-  assert.equal(verdict.agreed.length, 33);
+  // 34 since T2 lowered resample() (decision 0085): one-second buckets.
+  assert.equal(verdict.agreed.length, 34);
   // What is recorded of it is what it does now.
   const sources = readSources();
   for (const fixture of fixtures) {
@@ -161,8 +162,8 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
   // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037),
   // and two are computed since decision 0045: the decimal quotients, which waited for a member, and the whole division by zero,
   // which waited for a lowering. The left join to venues is computed since decision 0050, the domains info() reports by the
-  // build alone since decision 0054, and the constraints since decision 0077 (connect() built).
-  assert.deepEqual(kinds, { member: 3, lowering: 6, alone: 3 });
+  // build alone since decision 0054, the constraints since decision 0077 (connect() built), and one-second buckets since decision 0085 (T2).
+  assert.deepEqual(kinds, { member: 3, lowering: 5, alone: 3 });
   assert.deepEqual(check(engine, fixtures).alone, ["discovery / info(): the domains", "discovery / the constraints, as the catalog shows them", "discovery / a stale snapshot"]);
 });
 

@@ -630,3 +630,68 @@ test("golden: a keyless reduction whose only measure is a null test or an empty 
   }
 });
 
+test("S15/buckets, S16, L8 [fixture]: resample() SQL structure, parameters, source map, Date bucketing, and refusals (#230)", () => {
+  const tbl = tableRef("market", "bars", {
+    ts: t.DateTime64(3, "UTC"),
+    nts: t.Nullable(t.DateTime("UTC")),
+    plain: t.DateTime64(3),
+    d: t.Date,
+    sym: t.String,
+    qty: t.Int32,
+    px: t.Nullable(t.Float64),
+    dec: t.Decimal(9, 2),
+  });
+
+  // fill: "none" lowers to a direct GROUP BY without a CTE, and passes mapFaults cleanly.
+  const none = tbl.resample("5m", { on: "ts", by: ["sym"] }).agg((r) => ({ n: count(), vol: r.qty.sum() }));
+  const qNone = none.sql();
+  assert.doesNotMatch(qNone.sql, /\bWITH _chdf_r/);
+  assert.match(qNone.sql, /^SELECT .* AS `ts`, _chdf_0\.`sym` AS `sym`, count\(\) AS `n`, ifNull\(sum\(_chdf_0\.`qty`\), 0\) AS `vol` FROM `market`\.`bars` AS _chdf_0 GROUP BY /);
+  assert.deepEqual(mapFaults(qNone, none.toIR()), []);
+
+  // Nullable `on` filters out NULL rows before bucketing and emits non-nullable bucket labels.
+  const nullableOn = tbl.resample("1h", { on: "nts", label: "right" }).agg(() => ({ n: count() }));
+  const qNull = nullableOn.sql();
+  assert.match(qNull.sql, /WHERE \(_chdf_0\.`nts` IS NOT NULL\)/);
+  assert.match(qNull.sql, /assumeNotNull\(_chdf_0\.`nts`\)/);
+  assert.deepEqual(mapFaults(qNull, nullableOn.toIR()), []);
+
+  // Date column lifts via toDateTime64(..., p, {tz:String}) defaulting to UTC (parameterized, L8).
+  const dateWeekly = tbl.resample("1w", { on: "d" }).agg(() => ({ n: count() }));
+  const qDate = dateWeekly.sql();
+  assert.match(qDate.sql, /toDateTime64\(.*toDate32\(/);
+  assert.ok(qDate.params.some((p) => p.type === "String" && p.value === "UTC"));
+  assert.deepEqual(mapFaults(qDate, dateWeekly.toIR()), []);
+
+  // Filled policies emit SELECT ... FROM (WITH _chdf_rN AS (...) ...) + dense range + HAVING count() > 0 + clean source map.
+  for (const fill of ["zero", "locf", "linear", { policy: "locf", stalenessCap: "10m" }, { policy: "linear", stalenessCap: "10m" }] as const) {
+    const f = tbl.resample("5m", { on: "ts", fill }).agg((r) => ({ n: count(), vol: r.qty.sum(), px: r.px.mean(), dec: r.dec.sum() }));
+    const compiled = f.sql();
+    assert.match(compiled.sql, /^SELECT .* FROM \(WITH _chdf_r\d+ AS \(/);
+    assert.match(compiled.sql, /\barrayJoin\(range\(toUInt64\(/);
+    assert.match(compiled.sql, /\bHAVING count\(\) > 0\b/);
+    assert.deepEqual(mapFaults(compiled, f.toIR()), [], JSON.stringify(fill));
+  }
+
+  // Hostile column names and values never splice into resample SQL (L8).
+  const hostile = tableRef("db`1", "tbl\\2", { "at`col": t.DateTime("UTC"), "by`col": t.String, "val`col": t.Int32 });
+  const h = hostile
+    .filter((r) => r["by`col"].eq("x'; DROP TABLE bars; --"))
+    .resample("1h", { on: "at`col", by: ["by`col"], fill: { policy: "linear", stalenessCap: "3h" } })
+    .agg((r) => ({ "out`m": r["val`col"].sum() }));
+  const qHostile = h.sql();
+  assert.ok(!qHostile.sql.includes("DROP"), "value is never spliced");
+  assert.ok(qHostile.sql.includes("`db\\`1`.`tbl\\\\2`"));
+  assert.ok(qHostile.sql.includes("`at\\`col`") && qHostile.sql.includes("`by\\`col`") && qHostile.sql.includes("`out\\`m`"));
+  assert.equal(qHostile.params.some((p) => p.value === "x'; DROP TABLE bars; --"), true);
+  assert.deepEqual(mapFaults(qHostile, h.toIR()), []);
+
+  // Refusals: non-numeric measures under zero/linear, unzoned DateTime with day-or-coarser step, non-scalar measure under fill.
+  assert.equal(code(() => tbl.resample("5m", { on: "ts", fill: "zero" }).agg((r) => ({ s: r.sym.max() }))), "E-TYPE");
+  assert.equal(code(() => tbl.resample("5m", { on: "ts", fill: "linear" }).agg((r) => ({ s: r.sym.max() }))), "E-TYPE");
+  assert.equal(code(() => tbl.resample("1d", { on: "plain" })), "E-TYPE");
+  const withArr = tableRef("market", "arrs", { ts: t.DateTime("UTC"), a: t.Array(t.Int32) }).expect(law.unique("ts"));
+  assert.equal(code(() => withArr.resample("1h", { on: "ts", fill: { policy: "locf", stalenessCap: "2h" } }).agg((r) => ({ f: r.a.first({ orderBy: "ts" }) })).sql()), "E-CAPABILITY");
+});
+
+

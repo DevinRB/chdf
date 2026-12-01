@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, planData, reductionSample, reference, refusals, resampleSample, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -66,6 +66,8 @@ const joins = Array.from({ length: CASES }, (_, i) => [i + 1, joinSample(i + 1)]
 const exprs = Array.from({ length: CASES }, (_, i) => [i + 1, exprSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 /** The T5 temporal case of each seed (`temporalCase`): drawn here too, so that every T5 member is reached. */
 const temporals = Array.from({ length: CASES }, (_, i) => [i + 1, temporalSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
+/** The T2 resample case of each seed (`resampleCase`): drawn here too, so that Frame.resample, Resampled.agg and Frame.cached are reached. */
+const resamples = Array.from({ length: CASES }, (_, i) => [i + 1, resampleSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -221,14 +223,12 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  * compiles: the day a lowering lands, its line goes, and the generator and the interpreter take the verb on.
  */
 const NOT_COMPILED: readonly string[] = [
-  // Verbs: the as-of join, time buckets and row picks (M2).
-  "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg",
+  // Verbs: the as-of join, union and row picks (M2).
+  "Frame.asofJoin", "Frame.union", "Frame.latestBy",
   // The causal law, which checkCausal proves (M2).
   "law.causal",
   // What needs a window (M2): the scopes of decision 0041 that wait.
-  "CommonKernels.shift", "NumericKernels.diff",
-  // `cached` writes a grid that only a relative time reads, and its use resamples.
-  "Frame.cached", "NumericKernels.pctChange",
+  "CommonKernels.shift", "NumericKernels.diff", "NumericKernels.pctChange",
 ];
 
 /** Expression nodes of a generated expression. */
@@ -275,7 +275,7 @@ test("the generator reaches every built verb, expression, reduction, constructor
     const name = rest.length ? rest.join(".") : undefined;
     if (CONSTRUCTORS[member]) return reached.has(CONSTRUCTORS[member]);
     if (owner === "TypeSpecs") return types.has(name!);
-    if (owner === "Frame" || owner === "Grouped") return reached.has(member);
+    if (owner === "Frame" || owner === "Grouped" || owner === "Resampled") return reached.has(member);
     const offered = OFFERED[owner];
     return offered !== undefined && called.some(([grain, kind, method]) => grain === offered.grain && offered.kinds.test(kind ?? "") && method === name);
   };
@@ -648,6 +648,37 @@ test("S15 [property]: on generated tables of dates and zoned times, dt.year..sec
   assert.ok(temporals.length * 2 >= CASES, `${temporals.length} of ${CASES} T5 temporal cases were compared`);
   for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T5 temporal case held ${what}: ${JSON.stringify(held)}`);
   console.log(`T5 temporals compared: ${temporals.length} of ${CASES}; ${JSON.stringify(held)}`);
+});
+
+test("S15/buckets, S16 [property]: on generated tables of dates and times, resample() with left/right labels, zero/locf/linear fills, stalenessCap, and by keys agrees with the reference interpreter (#230)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "direct group (fill none)": /^(?!.*WITH _chdf_r).* GROUP BY /s,
+    "grid CTE (filled)": /\bWITH _chdf_r\d+ AS \(/,
+    "dense range": /\barrayJoin\(range\(toUInt64\(/,
+    "locf/linear argMaxIf": /\bargMaxIf\(tuple\(/,
+    "linear argMinIf": /\bargMinIf\(tuple\(/,
+    "stalenessCap guard": /\bmaxIf\(/,
+    "date bucket cast": /\btoDateTime64\(toDate32\(/,
+    "calendar step": /\baddMonths\(/,
+    "by-partitioned join": /tuple\(_chdf_g\d+\./,
+    "HAVING count() > 0": /\bHAVING count\(\) > 0\b/,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  for (const [seed, c] of resamples) {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    const faults = mapFaults(compiled, frame.toIR());
+    assert.deepEqual(faults, [], `seed ${seed} resample source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the resamples`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: resamples.length, open: 0, disagree: 0 });
+  assert.ok(resamples.length * 2 >= CASES, `${resamples.length} of ${CASES} T2 resample cases were compared`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T2 resample case held ${what}: ${JSON.stringify(held)}`);
+  console.log(`T2 resamples compared: ${resamples.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {

@@ -100,6 +100,19 @@ export type Step =
    * A join with the table the chain began with, read through the chain `right`; `where` reads the right side, and the left where a
    * column says so. The table is the case's: a join of the table with itself, each side as a chain draws it.
    */
+  /** `cached(ttl)`: sets the plan's quantize grid (§11.3). */
+  | { readonly verb: "cached"; readonly ttl: string }
+  /** `resample(every, { on, by, tz, label, fill }).agg(measures)`: time bucketing and gap filling (T2, S15/buckets, S16). */
+  | {
+      readonly verb: "resample";
+      readonly every: string;
+      readonly on: string;
+      readonly by?: readonly string[];
+      readonly tz?: string;
+      readonly label?: "left" | "right";
+      readonly fill?: "none" | "zero" | "locf" | "linear" | { readonly policy: "zero" | "locf" | "linear"; readonly stalenessCap: string };
+      readonly measures: readonly NamedX[];
+    }
   | {
       readonly verb: "join";
       readonly how: "inner" | "left" | "semi" | "anti";
@@ -446,6 +459,18 @@ export function applyStep(frame: Fr, step: Step): Fr {
       reached.add(`law.${step.law}`);
       return frame.expect(step.law === "unique" ? law.unique(...(step.columns as [string])) : law.notNull(...(step.columns as [string])), step.assume ? { assume: true } : undefined);
     case "bind": return frame.bind(Object.fromEntries(Object.entries(step.values).filter(([name]) => !step.late?.includes(name))));
+    case "cached": return frame.cached(step.ttl);
+    case "resample": {
+      reached.add("Resampled.agg");
+      const measures = (r: Row): Row => record(r, step.measures);
+      return frame.resample(step.every, {
+        on: step.on,
+        ...(step.by?.length ? { by: step.by } : {}),
+        ...(step.tz !== undefined ? { tz: step.tz } : {}),
+        ...(step.label !== undefined ? { label: step.label } : {}),
+        ...(step.fill !== undefined ? { fill: step.fill } : {}),
+      }).agg(measures);
+    }
     case "join":
       return frame.join(applySteps(tableOf(beneath(frame)), step.right), {
         on: [...step.on],
@@ -1423,12 +1448,14 @@ export function temporalCase(seed: number): Case {
   const zones = ["UTC", "America/New_York", "Asia/Kolkata", "Europe/Paris"] as const;
 
   const datePartExpr = (): X | undefined => {
-    const k = Math.floor(next() * 5);
+    const k = Math.floor(next() * 6);
     if (k === 0) return valid(call("dt.year", col("d")));
     if (k === 1) return valid(call("dt.month", col("d")));
     if (k === 2) return valid(call("dt.day", col("d")));
     if (k === 3) return valid(call("plus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
-    return valid(call("minus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
+    if (k === 4) return valid(call("minus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
+    const step = pick(["1d", "1w", "1mo", "1q", "1y", "1h"] as const);
+    return valid(next() < 0.5 ? call("dt.floor", col("d"), { v: step }) : call("dt.floor", col("d"), { v: step }, { o: { tz: pick(zones) } }));
   };
 
   const timePartExpr = (): X | undefined => {
@@ -1481,6 +1508,142 @@ export function temporalCase(seed: number): Case {
   } catch (error) {
     if (!(error instanceof ChdfError)) throw error;
     return empty;
+  }
+}
+
+/**
+ * A case exercising T2 `resample` buckets across Date/Date32/DateTime/DateTime64 (zoned & nullable),
+ * left & right labels, all four fill policies (`none`, `zero`, `locf`, `linear`), `stalenessCap`,
+ * `by` partitions (including Nullable and Float64 NaN/-0), `cached`, and downstream composition.
+ */
+export function resampleCase(seed: number): Case {
+  const next = rng(seed ^ 0x52e5a9b1);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const zones = ["UTC", "America/New_York", "Asia/Kolkata", "Europe/Paris"] as const;
+  const onKind = pick([
+    "DateTime('UTC')",
+    "Nullable(DateTime('UTC'))",
+    "DateTime('America/New_York')",
+    "DateTime64(3, 'UTC')",
+    "Nullable(DateTime64(3, 'UTC'))",
+    "DateTime64(3, 'America/New_York')",
+    "DateTime64(3, 'Asia/Kolkata')",
+    "Date",
+    "Date32",
+    "Nullable(Date)",
+  ] as const);
+  const isDate = onKind === "Date" || onKind === "Date32" || onKind === "Nullable(Date)";
+  const byType = pick(["String", "Nullable(String)", "Nullable(Float64)", "Int32"] as const);
+  const columns: [string, string][] = [
+    ["ts", onKind],
+    ["g", byType],
+    ["n", "Int32"],
+    ["v", "Nullable(Float64)"],
+    ["d", "Decimal(9, 2)"],
+    ["tag", "Nullable(String)"],
+  ];
+
+  // Pick step + matching tight value pool (2..8 buckets wide) so fill grids stay compact and exercise gaps & DST.
+  const stepChoice = isDate
+    ? pick([
+        { every: "1d", cap: "2d", pool: ["2026-03-06", "2026-03-07", "2026-03-08", "2026-03-10", "2026-03-12"] },
+        { every: "1w", cap: "14d", pool: ["2026-02-26", "2026-03-01", "2026-03-12", "2026-03-27", "2026-04-02"] },
+        { every: "1mo", cap: "40d", pool: ["2024-01-15", "2024-02-29", "2024-04-10", "2024-06-01"] },
+        { every: "1q", cap: "100d", pool: ["2024-01-10", "2024-04-15", "2024-10-20"] },
+        { every: "1y", cap: "400d", pool: onKind === "Date32" ? ["1968-06-01", "1970-01-01", "1972-05-05"] : ["2023-03-01", "2024-07-01", "2026-02-01"] },
+      ])
+    : pick([
+        {
+          every: "500ms",
+          cap: "1s",
+          pool: onKind.includes("DateTime64")
+            ? ["2026-03-08T07:00:00.100Z", "2026-03-08T07:00:00.600Z", "2026-03-08T07:00:02.200Z", "2026-03-08T07:00:03.700Z"]
+            : ["2026-03-08T07:00:00Z", "2026-03-08T07:00:01Z", "2026-03-08T07:00:03Z"],
+        },
+        {
+          every: "15m",
+          cap: "30m",
+          pool: ["2026-03-08T06:50:00Z", "2026-03-08T07:05:00Z", "2026-03-08T07:40:00Z", "2026-03-08T08:10:00Z"],
+        },
+        {
+          every: "1h",
+          cap: "2h",
+          pool: ["2026-11-01T04:15:00Z", "2026-11-01T05:30:00Z", "2026-11-01T06:45:00Z", "2026-11-01T09:10:00Z"],
+        },
+        {
+          every: "1d",
+          cap: "2d",
+          pool: ["2026-03-07T02:00:00Z", "2026-03-08T10:00:00Z", "2026-03-10T18:00:00Z", "2026-03-12T04:00:00Z"],
+        },
+        {
+          every: "1w",
+          cap: "14d",
+          pool: ["2026-02-26T00:00:00Z", "2026-03-03T12:00:00Z", "2026-03-19T06:00:00Z", "2026-04-02T01:00:00Z"],
+        },
+        {
+          every: "1mo",
+          cap: "40d",
+          pool: ["2024-01-15T05:00:00Z", "2024-02-29T23:00:00Z", "2024-04-10T10:00:00Z", "2024-06-01T00:00:00Z"],
+        },
+      ]);
+
+  const rowCount = next() < 0.08 ? 0 : 1 + Math.floor(next() * 7);
+  const rows: (V | null)[][] = [];
+  for (let i = 0; i < rowCount; i++) {
+    const tsVal: V | null = onKind.startsWith("Nullable(") && next() < 0.2 ? null : pick(stepChoice.pool);
+    const gVal: V | null =
+      byType === "String" ? pick(["a", "b"])
+      : byType === "Nullable(String)" ? pick(["a", "b", null])
+      : byType === "Nullable(Float64)" ? pick([0, -0, 1.5, NaN, null])
+      : pick([1, 2]);
+    const nVal = pick([-3, 0, 2, 5, 10]);
+    const vVal = pick([null, 1.5, 4.0, -2.5, 10.0]);
+    const dVal = pick(["1.25", "0.00", "5.50", "-2.00"]);
+    const tagVal = pick([null, "hi", "lo"]);
+    rows.push([tsVal, gVal, nVal, vVal, dVal, tagVal]);
+  }
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `rs${seed}`, columns, rows };
+  const col = (name: string): X => ({ x: "col", name });
+
+  const tz = next() < 0.5 ? undefined : pick(zones);
+  const label: "left" | "right" = next() < 0.6 ? "left" : "right";
+  const by = next() < 0.55 ? ["g"] : [];
+  const policy = pick(["none", "zero", "locf", "linear"] as const);
+  const useCap = policy !== "none" && next() < 0.45;
+  const fill = useCap ? ({ policy, stalenessCap: stepChoice.cap } as const) : policy;
+
+  const measures: NamedX[] = [["rows", { x: "count" }]];
+  if (next() < 0.7) measures.push(["tot", call("sum", col("n"))]);
+  if (next() < 0.6) measures.push(["avg_v", call("mean", col("v"))]);
+  if (next() < 0.45) measures.push(["dec_sum", call("sum", col("d"))]);
+  if ((policy === "none" || policy === "locf") && next() < 0.4) measures.push(["max_tag", call("max", col("tag"))]);
+
+  const steps: Step[] = [];
+  if (next() < 0.25) steps.push({ verb: "cached", ttl: "10m" });
+  steps.push({
+    verb: "resample",
+    every: stepChoice.every,
+    on: "ts",
+    ...(by.length ? { by } : {}),
+    ...(tz !== undefined ? { tz } : {}),
+    label,
+    fill,
+    measures,
+  });
+  if (next() < 0.3) {
+    steps.push({ verb: "filter", predicates: [call("ge", col("rows"), { v: 0 })] });
+  }
+  if (next() < 0.35) {
+    steps.push({ verb: "sortBy", keys: [{ by: "ts", dir: "asc", nulls: "last" }, ...(by.length ? [{ by: "g", dir: "asc" as const, nulls: "last" as const }] : [])] });
+  }
+
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps: [] };
   }
 }
 
@@ -1964,6 +2127,15 @@ function smallerStep(step: Step): Step[] {
       }
       if (step.dropNull) out.push({ ...step, dropNull: false });
       named(step.measures, (measures) => ({ ...step, measures }), step.keys ? 0 : 1);
+      break;
+    case "resample":
+      if (step.by?.length) out.push({ ...step, by: undefined });
+      if (step.label === "right") out.push({ ...step, label: "left" });
+      if (step.fill && step.fill !== "none") {
+        if (typeof step.fill === "object") out.push({ ...step, fill: step.fill.policy });
+        out.push({ ...step, fill: "none" });
+      }
+      named(step.measures, (measures) => ({ ...step, measures }), 1);
       break;
     case "sortBy":
       step.keys.forEach((key, i) => {

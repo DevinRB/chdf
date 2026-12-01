@@ -15,7 +15,7 @@
 import type { Advisory, Codec, Duration, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { typeOf } from "./load.ts";
@@ -125,7 +125,6 @@ function compiles(root: PlanNode, first = false): void {
       : node.kind === "window" && node.scope?.kind === "roll" ? "roll() over time"
       : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
       : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).size === 2) ? `a condition on both sides of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
-      : node.bucket ? "resample()"
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
       : node.kind !== "agg" ? undefined
       : reduction(node as Parameters<typeof reduction>[0]);
@@ -134,6 +133,11 @@ function compiles(root: PlanNode, first = false): void {
     if (node.kind === "relativeTime") continue;
     // The roles a declaration holds and the laws an `expect` states are data: a measure has a kind and so has a law, and neither is a node.
     if (node.kind === "annotate" || node.kind === "expect") todo.push((value as { source: unknown }).source);
+    // An aggregation's bucket holds Duration/Fill data beside its `on` expression: traverse only its AST children.
+    else if (node.kind === "aggregate") {
+      const a = value as Extract<PlanNode, { kind: "aggregate" }>;
+      todo.push(a.source, a.keys, a.measures, ...(a.bucket ? [a.bucket.on] : []));
+    }
     // What depends on the order of rows, passed over now, and every reduction have their expressions looked into, and not their scope
     // or their options, which are data. A built-in's options (durations, zones) are data too.
     else if (node.kind === "builtin") todo.push(...(value as Extract<Node, { kind: "builtin" }>).args);
@@ -447,10 +451,11 @@ class Binder {
           if (node.name === "dt.floor") {
             const step = node.options.every!;
             const built = node.options.tz !== undefined ? dyn["dt"]!["floor"]!(durationText(step), { tz: node.options.tz }) : dyn["dt"]!["floor"]!(durationText(step));
-            if (hay.rt.kind === "time" && step.kind === "fixed") {
+            if (step.kind === "fixed") {
               const ns = BigInt(step.ns);
-              const tickNs = 10n ** BigInt(9 - (hay.rt.precision ?? 0));
-              if (ns % DAY !== 0n && ns % tickNs !== 0n && tickNs % ns !== 0n) {
+              const prec = hay.rt.kind === "date" ? stepPrecision(step) : (hay.rt.precision ?? 0);
+              const tickNs = 10n ** BigInt(9 - prec);
+              if (hay.rt.kind === "time" && ns % DAY !== 0n && ns % tickNs !== 0n && tickNs % ns !== 0n) {
                 return notYet(`Compiling dt.floor() with step ${step.ns}ns on ${hay.rt.text}`);
               }
               if (ns % DAY === 0n && ns / DAY > INT64_MAX) return fail("E-TYPE", `dt.floor() step ${step.ns}ns exceeds Int64 days.`);
@@ -607,11 +612,50 @@ class Binder {
       case "drop": return frame.drop(...node.names);
       case "rename": return frame.rename(listed(node.pairs) as never);
       case "aggregate": {
+        if (node.bucket) {
+          const b = node.bucket;
+          if (b.on.kind !== "col") fail("E-TYPE", "resample needs a column for on.");
+          const onCol = ex(b.on);
+          const fillOpt = b.fill.stalenessCap ? { policy: b.fill.policy, stalenessCap: durationText(b.fill.stalenessCap) } : b.fill.policy;
+          const stepText = durationText(b.every);
+          if (b.every.kind === "fixed") {
+            const ns = BigInt(b.every.ns);
+            const outRt = bucketRt(onCol.rt, b.every, b.tz, false);
+            const tickNs = 10n ** BigInt(9 - (outRt.precision ?? 0));
+            if (ns % DAY === 0n && ns / DAY > INT64_MAX) fail("E-TYPE", `resample() step ${b.every.ns}ns exceeds Int64 days.`);
+            if (ns % DAY !== 0n && ns / tickNs > INT128_MAX) fail("E-TYPE", `resample() step ${b.every.ns}ns exceeds Int128 ticks.`);
+          }
+          if (b.fill.stalenessCap && BigInt(b.fill.stalenessCap.ns) > INT128_MAX) {
+            fail("E-TYPE", `resample() stalenessCap ${b.fill.stalenessCap.ns}ns exceeds Int128 nanoseconds.`);
+          }
+          const plainKeys = node.keys.every(([name, expr]) => expr.kind === "col" && expr.name === name);
+          const checkCap = (measures: readonly Col[]): void => {
+            if (b.fill.stalenessCap === undefined) return;
+            const bad = measures.find((col) => /^(array|map|opaque)$/.test(col.rt.kind));
+            if (bad) notYet(`Compiling resample() with stalenessCap on non-scalar measure ${bad.rt.text || bad.rt.kind} (${JSON.stringify(bad.name)})`, "ClickHouse cannot make an Array, Map, or Tuple column Nullable.");
+          };
+          if (plainKeys) {
+            const resampled = frame.resample(stepText, {
+              on: b.on.name,
+              ...(node.keys.length ? { by: node.keys.map(([name]) => name) } : {}),
+              ...(b.tz !== undefined ? { tz: b.tz } : {}),
+              label: b.label,
+              fill: fillOpt,
+            }).agg(record(node.measures));
+            checkCap(resampled.cols.slice(1 + node.keys.length));
+            return after(frame, node, resampled.cols);
+          }
+          const bucketOnly = frame.resample(stepText, { on: b.on.name, ...(b.tz !== undefined ? { tz: b.tz } : {}), label: b.label, fill: fillOpt }).agg(record(node.measures));
+          const keys = frame.select(record(node.keys)).cols;
+          const measures = bucketOnly.cols.slice(1);
+          checkCap(measures);
+          return after(frame, node, [bucketOnly.cols[0]!, ...keys, ...measures]);
+        }
         // The keys are row expressions and the measures reductions, each named once among them all.
         const keys = node.keys.length ? frame.select(record(node.keys)).cols : [];
         // Typed in their groups where there is no bucket: what a measure may be rests on the keys, a level
         // summed at one instant among them (decision 0057). The roles of the result are `after`'s.
-        const grouped = node.keys.length > 0 && !node.bucket;
+        const grouped = node.keys.length > 0;
         const measures = !node.measures.length && keys.length ? [] : grouped ? frame.groupBy(record(node.keys)).agg(record(node.measures)).cols.slice(node.keys.length) : frame.agg(record(node.measures)).cols;
         return after(frame, node, [...keys, ...measures]);
       }

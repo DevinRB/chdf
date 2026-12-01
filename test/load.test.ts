@@ -164,8 +164,8 @@ test("L11 [fixture]: what left the malicious list because a builder now writes i
     assert.notEqual(canonicalize(loaded), canonicalize(honest), what);
     // A grid is beside the root, not in it (decision 0037): the honest plan's root, which compiles.
     if (what === "a quantize") assert.equal(canonicalize(loaded.root as never), canonicalize(honest["root"] as never), what);
-    // A distinct reduction has a lowering since decision 0041, and compiles.
-    else if (what === "a distinct reduction") assert.doesNotThrow(() => compile(loaded.root as never, tradeSources, new Map()), what);
+    // A distinct reduction (decision 0041) and a bucket (T2, decision 0085) have lowerings, and compile.
+    else if (what === "a distinct reduction" || what === "a bucket") assert.doesNotThrow(() => compile(loaded.root as never, tradeSources, new Map()), what);
     // The whole quotient and what it leaves have one since decision 0045. Here they stand where a comparison of text stood: a type error.
     else if (/_OR_NULL$/.test(what)) assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: (floordiv|mod) needs numbers, not String/, what);
     // IS_NAN compiles since A18. Here it stands on a Bool predicate: a type error.

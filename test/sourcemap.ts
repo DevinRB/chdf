@@ -132,7 +132,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
       if (!r || !test(r)) fault(`${what} at ${m.index} maps to ${r ? `${String(r.node["kind"])} (verb ${r.verb})` : "nothing"}: ${JSON.stringify(sql.slice(m.index, m.index + 40))}`);
     }
   };
-  scan(/\{_chdf_p\d+:/, (r) => !r.isPlan && (r.node["kind"] === "lit" || (r.node["kind"] === "agg" && r.node["kernel"] === "quantile")), "a literal's slot");
+  scan(/\{_chdf_p\d+:/, (r) => (!r.isPlan && (r.node["kind"] === "lit" || r.node["kind"] === "builtin" || (r.node["kind"] === "agg" && r.node["kernel"] === "quantile"))) || planKind("aggregate")(r), "a literal's slot");
   scan(/\{_chdf_set_[A-Za-z0-9_]+:/, (r) => !r.isPlan, "a presence flag");
   scan(/\{(?!_chdf_)[A-Za-z_][A-Za-z0-9_]*:/, (r) => !r.isPlan && r.node["kind"] === "param", "a parameter's slot");
   scan(/\bSELECT\b/, (r) => r.isPlan, "SELECT");
@@ -140,10 +140,10 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\bDISTINCT\b/, planKind("distinct", "join"), "DISTINCT");
   scan(/\bWHERE\b/, planKind("filter", "aggregate", "join"), "WHERE");
   scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
-  scan(/ ON \(/, planKind("join"), "the keys of a join");
+  scan(/ ON \(/, planKind("join", "aggregate"), "the keys of a join");
   scan(/\bGROUP BY\b/, planKind("aggregate"), "GROUP BY");
-  scan(/\bHAVING\b/, planKind("filter", "join"), "HAVING");
-  // Inside the clause of a window (` OVER (`), its order is the window's, written beside each reduction it holds (decision 0070).
+  scan(/\bHAVING\b/, planKind("filter", "join", "aggregate"), "HAVING");
+  // Inside the clause of a window (` OVER (`), its order is the window's, written beside each reduction it holds (decision 0070), or a resample fill's (decision 0085).
   const inWindow = (offset: number): boolean => {
     for (let depth = 0, i = offset - 1; i >= 0; i--) {
       if (text[i] === ")") depth++;
@@ -151,7 +151,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
     }
     return false;
   };
-  const sortOrWindow = (offset: number) => (r: Resolved) => planKind("sort")(r) || (!r.isPlan && inWindow(offset));
+  const sortOrWindow = (offset: number) => (r: Resolved) => planKind("sort")(r) || ((!r.isPlan || planKind("aggregate")(r)) && inWindow(offset));
   for (const [re, what, skip] of [[/\bORDER BY\b/, "ORDER BY", 0], [/ (?:ASC|DESC) NULLS (?:FIRST|LAST)\b/, "the direction of a sort key", 1]] as const) {
     for (const m of text.matchAll(new RegExp(re.source, "g"))) {
       const r = kindAt(m.index + skip);
@@ -172,7 +172,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
 export function stagesOf(compiled: { readonly sql: string; readonly map: readonly SourceMapEntry[] }, plan: { readonly root: unknown }): { kinds: string[]; stage: number[]; keyless: boolean[] } {
   const chain: Obj[] = [];
   for (let node = plan.root as Obj | undefined; node; node = node["source"] as Obj | undefined) chain.unshift(node);
-  const selects = compiled.map.filter((e) => compiled.sql.startsWith("SELECT ", e.range[0]) && e.path.every((key, i) => (i === 0 ? key === "root" : key === "source")));
+  const selects = compiled.map.filter((e) => (compiled.sql.startsWith("SELECT ", e.range[0]) || compiled.sql.startsWith("WITH ", e.range[0])) && e.path.every((key, i) => (i === 0 ? key === "root" : key === "source")));
   const stage = chain.map((_, verb) => {
     const own = compiled.map.find((e) => e.verb === verb);
     if (!own) return -1;

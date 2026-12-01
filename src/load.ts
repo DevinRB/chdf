@@ -134,9 +134,11 @@ interface Written { readonly kind: string; readonly type?: string; readonly name
 interface Tuple { readonly p: readonly Type[] }
 /** The one value `q`, or else what `t` reads. `TEXT` for `q` is any text that is not empty. */
 interface Or { readonly q: unknown; readonly t: Type }
+/** Either a list/tuple type when the value is an array, or an object shape otherwise. */
+interface Choice { readonly arr: Type; readonly obj: Type }
 const TEXT = Symbol("text");
 /** A number is a node of that table of `TABLES`: 0 a plan node, 1 an expression, 2 a measure, 3 a law, 4 a scope. 5 is a server type, in the tables a catalog snapshot is read against (catalog.ts). */
-export type Type = Leaf | Shape | List | Tuple | Or | 0 | 1 | 2 | 3 | 4 | 5;
+export type Type = Leaf | Shape | List | Tuple | Or | Choice | 0 | 1 | 2 | 3 | 4 | 5;
 
 export const shape = (f: Record<string, Type>, o?: Record<string, Type>, z?: (made: never) => void): Shape => ({ f, o, n: Object.keys(f).length, z: z as Leaf | undefined });
 /** Each node's shape, with its own `kind` as a field of it. */
@@ -183,8 +185,8 @@ const ROLE: Record<string, Type> = {
   entityKeys: { l: id, c: true },
   eventTime: id,
   tieBreakSeq: id,
-  validInterval: { p: [id, id] },
-  knownAt: shape({ column: id }, { collapsed: among(true) }),
+  validInterval: { arr: { p: [id, id] }, obj: shape({ column: id, step: DURATION, label: among(...LABELS) }) },
+  knownAt: shape({ column: id }, { offset: DURATION, collapsed: among(true) }),
   assumedLag: FIXED,
   measures: { l: { p: [id, 2] } },
   dimensions: { l: { p: [id, shape({}, { values: { l: text, c: true }, labels: shape({ dictionary: text, attribute: text }), enabled: flag })] } },
@@ -388,6 +390,9 @@ export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: n
         continue;
       }
       type = type.t as Exclude<Type, Or>;
+    }
+    if (typeof type === "object" && "arr" in type) {
+      type = (Array.isArray(value) ? type.arr : type.obj) as Exclude<Type, Or | Choice>;
     }
     if (typeof type === "function") {
       into[key] = type(value);
