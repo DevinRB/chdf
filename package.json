@@ -18,7 +18,8 @@
     "./arrow": "./src/arrow.ts",
     "./model": "./src/model.ts",
     "./sealed": "./src/sealed.ts",
-    "./seal": "./src/seal.ts"
+    "./seal": "./src/seal.ts",
+    "./packs/ts": "./src/packs/ts.ts"
   },
   "scripts": {
     "gates": "node tools/gates.ts",

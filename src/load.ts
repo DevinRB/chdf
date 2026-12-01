@@ -16,7 +16,7 @@
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { allowedCalls, fnName, ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, BUILTINS, KERNELS, ROUNDINGS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, ROUNDINGS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -460,6 +460,15 @@ export function loadPlan(json: unknown, options: LoadOptions): Plan {
     return known(plan);
   } catch (error) {
     return fail("E-IR", `The plan was refused: ${reason(error)}.`);
+  }
+}
+
+/** Validates an `ExprNode` against the closed expression grammar for `build.row()` / `build.agg()` (§5.6, #237). */
+export function loadExpr(node: unknown): Node {
+  try {
+    return walk<Node>(node, 1, MAX_NODES, MAX_DEPTH);
+  } catch (error) {
+    return fail("E-IR", `The expression node was refused: ${reason(error)}.`);
   }
 }
 

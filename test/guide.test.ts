@@ -179,7 +179,7 @@ test("§3.2: guide() is a function of the data alone: the same text on every cal
 
 test("§3.2: guide is the one export of chdf/guide, and the core entry point does not have it", () => {
   const exports = (JSON.parse(read("package.json")) as { exports: Record<string, string> }).exports;
-  assert.deepEqual(exports, { ".": "./src/index.ts", "./guide": "./src/guide.ts", "./source": "./src/source.ts", "./arrow": "./src/arrow.ts", "./model": "./src/model.ts", "./sealed": "./src/sealed.ts", "./seal": "./src/seal.ts" });
+  assert.deepEqual(exports, { ".": "./src/index.ts", "./guide": "./src/guide.ts", "./source": "./src/source.ts", "./arrow": "./src/arrow.ts", "./model": "./src/model.ts", "./sealed": "./src/sealed.ts", "./seal": "./src/seal.ts", "./packs/ts": "./src/packs/ts.ts" });
   assert.deepEqual(Object.keys(entry), ["guide"]);
   assert.equal(typeof entry.guide, "function");
   assert.ok(!("guide" in core), "guide() is exported from chdf/guide, not from chdf (decision 0022)");
