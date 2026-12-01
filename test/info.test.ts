@@ -89,3 +89,88 @@ test("L10 [fixture]: chdf.info() lists every table with its engine, keys, totals
   assert.match(info.text, /^table +engine +sorting key +rows +columns +comment\ndiscovery\.orders +Memory +7\ndiscovery\.venues +Memory +2$/);
   assert.throws(() => model.info("orders"), /E-TYPE/);
 });
+
+test("R1, L12, §8.5 [fixture]: info() shows every inferred fact with its source on fixtures/discovery and MergeTree/SummingMergeTree tables, and annotations replace inferred facts (decisions/0092)", async () => {
+  // On fixtures/discovery: Enum status and LowCardinality region are inferred dimensions with their type sources.
+  const discInfo = orders.info();
+  assert.deepEqual(discInfo.inferred, [
+    { fact: "dimension", columns: ["status"], source: "type: Enum" },
+    { fact: "dimension", columns: ["region"], source: "type: LowCardinality" },
+  ]);
+  assert.match(discInfo.text, /\ninferred:\n  dimension \(status\): type: Enum\n  dimension \(region\): type: LowCardinality$/);
+
+  // Replacing an inferred dimension with an annotation removes it from info().inferred.
+  const overriddenDisc = orders.withRoles({ dimensions: [["region", { values: ["EU", "US", "APAC"] }]] }).info();
+  assert.deepEqual(overriddenDisc.inferred, [{ fact: "dimension", columns: ["status"], source: "type: Enum" }]);
+
+  // Richer catalog snapshot exercising eventTime (sortingKey + partitionKey), entityKeys, SummingMergeTree, and SimpleAggregateFunction(sum).
+  const richSnap = {
+    snapshotVersion: "0.5" as const,
+    serverVersion: "26.11.6.4",
+    pulledAt: "2026-12-01T00:00:00Z",
+    catalogVersion: "",
+    tables: [
+      {
+        database: "analytics",
+        table: "metrics",
+        engine: "SummingMergeTree",
+        sortingKey: ["service", "ts"],
+        primaryKey: ["service", "ts"],
+        columns: [
+          { name: "service", position: 1, typeText: "LowCardinality(String)", dtype: { kind: "lowCardinality" as const, inner: { kind: "string" as const } }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: {} },
+          { name: "ts", position: 2, typeText: "DateTime('UTC')", dtype: { kind: "datetime" as const, timezone: "UTC" }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: {} },
+          { name: "ts_alt", position: 3, typeText: "DateTime('UTC')", dtype: { kind: "datetime" as const, timezone: "UTC" }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+          { name: "bytes", position: 4, typeText: "UInt64", dtype: { kind: "int" as const, bits: 64 as const, signed: false }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+          { name: "extra", position: 5, typeText: "SimpleAggregateFunction(sum, UInt64)", dtype: { kind: "opaque" as const, text: "SimpleAggregateFunction(sum, UInt64)" }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+        ],
+        constraints: [],
+        roles: {
+          inferred: {
+            entityKeys: ["service"],
+            eventTime: "ts",
+            measures: [
+              ["bytes", { kind: "additive" }],
+              ["extra", { kind: "additive" }],
+            ] as const,
+            dimensions: [["service", {}]] as const,
+          },
+          annotated: {},
+        },
+      },
+    ],
+    dictionaries: [],
+  };
+  const { versionOf } = await import("../src/catalog.ts");
+  richSnap.catalogVersion = versionOf(richSnap.tables);
+  const cat = catalog(richSnap) as Any;
+  const metrics = cat.db.analytics.metrics;
+
+  // All inferred facts appear with their exact catalog sources.
+  const info = metrics.info();
+  assert.deepEqual(info.inferred, [
+    { fact: "eventTime", columns: ["ts"], source: "sortingKey" },
+    { fact: "entityKeys", columns: ["service"], source: "sortingKey prefix before eventTime" },
+    { fact: "measure", columns: ["bytes"], source: "SummingMergeTree" },
+    { fact: "measure", columns: ["extra"], source: "SimpleAggregateFunction(sum)" },
+    { fact: "dimension", columns: ["service"], source: "type: LowCardinality" },
+  ]);
+  assert.match(info.text, /eventTime \(ts\): sortingKey/);
+  assert.match(info.text, /measure \(bytes\): SummingMergeTree/);
+  assert.match(info.text, /measure \(extra\): SimpleAggregateFunction\(sum\)/);
+
+  // Inferred eventTime sets default `on` of `last("1h")` and writes it into the plan, but is NEVER evidence for total order or causality (§8.5).
+  const recentSql = metrics.last("1h").sql({ now: "2026-12-01T12:00:00Z" }).sql;
+  assert.match(recentSql, /`ts` >= \{_chdf_ago0/);
+  assert.throws(() => metrics.assign((r: Any) => ({ prev: r.bytes.shift(1) })).sql(), /E-ORDER/, "inferred entityKeys/eventTime never prove a total order");
+  assert.equal(metrics.assign((r: Any) => ({ tot: r.bytes.sum().over() })).checkCausal().ok, false, "unbounded over() fails checkCausal()");
+
+  // Annotating eventTime, entityKeys, or a measure replaces the inferred fact and removes it from info().inferred.
+  const annotated = metrics.withRoles({ eventTime: "ts_alt", entityKeys: ["service"], measures: [["bytes", { kind: "snapshot", entityKey: ["service"] }]] });
+  const annInfo = annotated.info();
+  assert.deepEqual(annInfo.inferred, [
+    { fact: "measure", columns: ["extra"], source: "SimpleAggregateFunction(sum)" },
+    { fact: "dimension", columns: ["service"], source: "type: LowCardinality" },
+  ]);
+  assert.equal(annotated.roles().roles.eventTime, "ts_alt");
+});
+

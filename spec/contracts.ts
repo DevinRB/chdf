@@ -2205,10 +2205,19 @@ export interface Field {
   readonly keys?: KeyFlags;
 }
 
+/** One inferred role currently in effect on a frame, with the catalog rule that produced it (§8.5, decisions/0092). */
+export interface InferredFact {
+  readonly fact: "eventTime" | "entityKeys" | "measure" | "dimension";
+  readonly columns: readonly string[];
+  readonly source: string;
+}
+
 export interface FrameInfo {
   readonly fields: readonly Field[];
   /** Constraints of the origin tables whose shape was not recognised, as text. */
   readonly constraints: readonly ConstraintInfo[];
+  /** Inferred roles still in effect on this frame, each with its source (§8.5). Replaced facts are omitted. */
+  readonly inferred: readonly InferredFact[];
   /** The same as a table, for a console. */
   readonly text: string;
 }

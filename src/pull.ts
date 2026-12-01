@@ -19,6 +19,7 @@
 import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
 import { specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
+import { inferRoles } from "./infer.ts";
 import { readRoles } from "./load.ts";
 import type { RType } from "./types.ts";
 import { canonical } from "./value.ts";
@@ -832,21 +833,25 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
         domain: domainOf(name, dtype, declaring, hints.get(name)),
       };
     });
-    // A dimension by its type: an Enum, a Bool or a LowCardinality column (spec §4.3, §8.5). The other rules of §8.5 are not built.
-    const dimensions = columns.filter((column) => column.dtype.kind === "lowCardinality" || /^(enum|bool)$/.test(bare(column.dtype).kind)).map((column) => [column.name, {}] as const);
+    const engine = need(row, "engine");
+    const sortingKey = shownKeys(row["sorting_key"] ?? null, namesHidden);
+    const primaryKey = shownKeys(row["primary_key"] ?? null, namesHidden);
+    const partitionKey = shownKeyExpr(row["partition_key"], namesHidden);
+    const samplingKey = shownKeyExpr(row["sampling_key"], namesHidden);
+    const inferred = inferRoles(engine, sortingKey, partitionKey, columns, row["definition"]);
     return [{
       database,
       table,
-      engine: need(row, "engine"),
+      engine,
       ...optional("comment", row["comment"]),
-      sortingKey: shownKeys(row["sorting_key"] ?? null, namesHidden),
-      primaryKey: shownKeys(row["primary_key"] ?? null, namesHidden),
-      ...optional("partitionKey", shownKeyExpr(row["partition_key"], namesHidden)),
-      ...optional("samplingKey", shownKeyExpr(row["sampling_key"], namesHidden)),
+      sortingKey,
+      primaryKey,
+      ...(partitionKey ? { partitionKey } : {}),
+      ...(samplingKey ? { samplingKey } : {}),
       ...(stats ? { ...optional("rows", row["rows"]), ...optional("bytes", row["bytes"]) } : {}),
       columns,
       constraints,
-      roles: { inferred: dimensions.length ? { dimensions } : {}, annotated },
+      roles: { inferred, annotated },
       ...(sem?.measures?.length ? { measures: sem.measures } : {}),
       ...(sem?.dimensions?.length ? { dimensions: sem.dimensions } : {}),
       ...(sem?.relations?.length ? { relations: sem.relations } : {}),

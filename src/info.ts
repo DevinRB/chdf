@@ -6,7 +6,9 @@
 // and the domain of its type.
 
 import type { CatalogInfo, CatalogSnapshot, ColumnOrigin, Domain, Field, FieldRole, FrameInfo, Roles } from "../spec/contracts.ts";
+import { describeInferred } from "./infer.ts";
 import type { PlanNode } from "./plan.ts";
+import type { Facts } from "./roles.ts";
 import { sourceKey, type Col } from "./sql.ts";
 import type { RType } from "./types.ts";
 
@@ -109,16 +111,23 @@ export function tabled(head: readonly string[], rows: readonly (readonly string[
   return [head, ...rows].map((row) => row.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd()).join("\n");
 }
 
-/** `frame.info()` (spec §4.4). */
-export function frameInfo(root: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, roles: Roles): FrameInfo {
+/** `frame.info()` (spec §4.4, §8.5). */
+export function frameInfo(root: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, facts: Facts): FrameInfo {
+  const roles = facts.roles;
   const from = origins(root, sources);
   const tables = new Set<Described>();
+  const originTableByCol = new Map<string, Described>();
+  const originColByCol = new Map<string, Described["columns"][number]>();
   const fields = cols.map((col): Field => {
     const origin = from.get(col.name);
     const source = origin && sources.get(sourceKey(origin.database, origin.table));
     const table = source && described.get(source);
     const column = table?.columns.find((one) => one.name === origin!.column);
-    if (table) tables.add(table);
+    if (table) {
+      tables.add(table);
+      originTableByCol.set(col.name, table);
+      if (column) originColByCol.set(col.name, column);
+    }
     // The catalog's type text and dtype, where the column still has the catalog column's type.
     const same = column && source!.find((one) => one.name === column.name)?.rt === col.rt;
     const text = col.rt.nullable && col.rt.kind !== "opaque" ? `Nullable(${col.rt.text})` : col.rt.text;
@@ -136,11 +145,15 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
     });
   });
   const constraints = [...tables].flatMap((table) => table.constraints.filter((one) => !one.recognised));
-  const text = tabled(
+  const inferred = describeInferred(roles, facts.inferred, (c) => originTableByCol.get(c), (c) => originColByCol.get(c));
+  const tableText = tabled(
     ["column", "type", "roles", "domain", "from", "comment"],
     fields.map((field) => [field.name, field.typeText ?? "", field.roles.join(", "), said(field.domain), field.origin ? `${field.origin.table}.${field.origin.column}` : "", field.comment ?? ""]),
   );
-  return Object.freeze({ fields: Object.freeze(fields), constraints: Object.freeze(constraints), text });
+  const text = inferred.length
+    ? `${tableText}\ninferred:\n${inferred.map((f) => `  ${f.fact} (${f.columns.join(", ")}): ${f.source}`).join("\n")}`
+    : tableText;
+  return Object.freeze({ fields: Object.freeze(fields), constraints: Object.freeze(constraints), inferred, text });
 }
 
 /** `chdf.info()` (spec §4.4): every table of the snapshot with its engine, keys, totals and comment, and every dictionary. */
