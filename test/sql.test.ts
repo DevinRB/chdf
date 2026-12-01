@@ -594,8 +594,13 @@ test("golden: a table with a column named as an expression could be is read in a
     trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(2)).sql().sql,
     "SELECT _chdf_1.`_chdf_a0` AS `n` FROM (SELECT count() AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt64})",
   );
+  const grouped = trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() }));
   assert.equal(
-    trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() })).sql().sql,
+    grouped.sql().sql,
+    "SELECT uniqExactIf(_chdf_1.`_chdf_a0`, (_chdf_1.`_chdf_a0` IS NOT NULL)) AS `u` FROM (SELECT _chdf_0.`venue` AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`venue`) AS _chdf_1",
+  );
+  assert.equal(
+    grouped.sql({ rewrites: false }).sql,
     "SELECT uniqExactIf(_chdf_1.`_chdf_a0`, (_chdf_1.`_chdf_a0` IS NOT NULL)) AS `u` FROM (SELECT _chdf_0.`venue` AS `_chdf_a0`, count() AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0 GROUP BY _chdf_0.`venue`) AS _chdf_1",
   );
 });

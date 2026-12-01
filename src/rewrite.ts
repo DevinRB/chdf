@@ -4,31 +4,24 @@
 // what it gives again and confirms what no result-preserving rewrite can change, the schema, the roles, the parameters and the
 // ledger (`confirm` in bind.ts), and `sql({ rewrites: false })` skips the pass so that the two can be compared (L3).
 //
-// A rewritten plan is made of the nodes it did not touch and fresh ones, never edited in place. Each fresh node records where
-// in the plan as written it stands (`Origin`), so that the source map still speaks of the chain the user wrote: a predicate
-// moved into a join's input maps to the filter that holds it there, at that filter's position.
+// Alongside predicate pushdown (`pushIntoJoin`), pass 2 lowers filter-only inner joins to semi-joins (§10) and computes per-node
+// live column sets (projection pushdown / column pruning) so inner stages and join inputs never project unused columns.
 
 import { allowedCalls } from "./classify.ts";
 import { nodeType, type Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
+import { named as roleColumns } from "./roles.ts";
 
-/** Where a node stands in the plan as written: its key below its parent, linked to its parent's place, so each costs one cell. */
 export interface Place {
   readonly up: Place | null;
   readonly key: string | number;
 }
 
-/** A place, with the position on its chain of the plan node it belongs to, the scan being 0 (spec §10). */
 export interface At {
   readonly place: Place;
   readonly verb: number;
 }
 
-/**
- * Where a node pass 2 moved stands in the plan as written: the node it stands for, and, below it, where each child it holds stands
- * when that is not the moved node's own place and the key: by its key, `source` or `predicates/2`. A node that only holds a
- * rewritten child is where it was, and is not recorded.
- */
 export interface Origin {
   readonly at: At;
   readonly below: ReadonlyMap<string, At>;
@@ -36,28 +29,19 @@ export interface Origin {
 
 export interface Rewritten {
   readonly root: PlanNode;
-  /** Every node pass 2 moved, and where it stands in the plan as written. Empty when no rule changed anything. */
   readonly origin: ReadonlyMap<object, Origin>;
+  readonly live?: ReadonlyMap<PlanNode, ReadonlySet<string>>;
 }
 
-/**
- * What a rule may ask of the plan, as pass 1 bound it. A rule may ask of a part pass 2 made: it is asked of the part of the plan as
- * written that has the same columns.
- */
 export interface Context {
-  /** The names of the columns of a part of the plan. */
   names(node: PlanNode): readonly string[];
-  /** Whether a predicate of a filter as written can make the query fail: decimal arithmetic, which S13 lets fail. */
   failable(predicate: Node): boolean;
+  canSemi?(join: Join, deduped: boolean): boolean;
 }
 
 type Join = Extract<PlanNode, { kind: "join" }>;
 type Filter = Extract<PlanNode, { kind: "filter" }>;
 
-/**
- * What a rule does to a filter that reads a join: the predicates, by index, that move into the join's left input; those that
- * move into its right input, each as it reads there; and the kind of join after, where it changes.
- */
 export interface Push {
   readonly left: readonly number[];
   readonly right: readonly (readonly [index: number, predicate: Node])[];
@@ -66,27 +50,40 @@ export interface Push {
 
 export type Rule = (filter: Filter, join: Join, context: Context) => Push | undefined;
 
+/** Iterative expression DAG walk (L13). Stops early when `visit` returns `true`. */
+export function walkExpr(root: Node, visit: (node: { kind?: string; name?: string; side?: string }) => boolean | void): boolean {
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const value = todo.pop();
+    if (value === null || typeof value !== "object" || seen.has(value)) continue;
+    seen.add(value);
+    if (visit(value as { kind?: string; name?: string; side?: string })) return true;
+    for (const part of Object.values(value)) todo.push(part);
+  }
+  return false;
+}
+
 /** The columns an expression reads by name, or nothing where it reads a side of a join (a reference only a join's `where` holds). */
 export function reads(root: Node): ReadonlySet<string> | undefined {
   const found = new Set<string>();
-  const todo: unknown[] = [root];
-  while (todo.length) {
-    const value = todo.pop();
-    if (value === null || typeof value !== "object") continue;
-    const node = value as { kind?: string; name?: string; side?: string };
-    if (node.kind === "col") {
-      if (node.side) return undefined;
-      found.add(node.name!);
-    }
-    for (const part of Object.values(value)) todo.push(part);
-  }
-  return found;
+  return walkExpr(root, (n) => {
+    if (n.kind !== "col") return;
+    if (n.side) return true;
+    found.add(n.name!);
+  }) ? undefined : found;
 }
 
-/**
- * An expression with each column it reads by a name in `names` read by the name given there instead. Each node is copied with the
- * type its builder gave it, which the printer reads (a literal's, for one).
- */
+function addCols(root: Node, targets: readonly Set<string>[], side?: "left" | "right"): void {
+  walkExpr(root, (n) => {
+    if (n.kind === "col" && (side ? n.side === side || (side === "left" && !n.side) : !n.side)) for (const s of targets) s.add(n.name!);
+  });
+}
+
+const NON_DROPPABLE = /^(param|relativeTime|window|call|aggCall|raw|as)$/;
+const isDroppable = (root: Node, failable: (expr: Node) => boolean, allowAgg = false): boolean =>
+  !walkExpr(root, (n) => n.kind !== undefined && (NON_DROPPABLE.test(n.kind) || (!allowAgg && n.kind === "agg"))) && !failable(root);
+
 function renamed(root: Node, names: ReadonlyMap<string, string>): Node {
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value !== "object") return value;
@@ -101,24 +98,13 @@ function renamed(root: Node, names: ReadonlyMap<string, string>): Node {
   return copy(root) as Node;
 }
 
-/**
- * Push predicates into join inputs (§10, pass 2). A predicate of a filter that reads a join and reads only columns of the join's
- * left side holds of a row exactly when it holds of that row's left side, which the join leaves as it is: the rows it removes
- * after the join are those that come from the left rows it removes before. That is so for every kind of join. In an inner join
- * the same holds of a predicate that reads only the right side's columns, read there by their own names; in a left join it does
- * not, since a left row that met nothing has NULL on the right and would come back. A predicate that can make the query fail
- * (S13) moves only where every row it would meet there meets it as written: into the left side of a left join, which keeps every
- * left row. Elsewhere it would meet rows the join removes, and could fail on one of them. A join that takes the later of the two
- * sides' `knownAt` columns writes it into the left side's column (decision 0062), which is then not the left side's value: a
- * predicate that reads it stays after the join (#246). The right side's column is as it was.
- */
+/** Push predicates into join inputs (§10, pass 2). */
 export const pushIntoJoin: Rule = (filter, join, context) => {
   const left = new Set(context.names(join.left));
   const outOfRight = new Map<string, string>();
   if (join.how === "inner" || join.how === "left") {
     for (const name of context.names(join.right)) if (!join.on.includes(name)) outOfRight.set(left.has(name) ? name + join.rightSuffix : name, name);
   }
-  // The later of the two is no column of either side as it was. Taken out after the right side's names are read, which it suffixes.
   if (join.knownAt) left.delete(join.knownAt[0]);
   const push: { left: number[]; right: (readonly [number, Node])[] } = { left: [], right: [] };
   filter.predicates.forEach((predicate, i) => {
@@ -127,36 +113,22 @@ export const pushIntoJoin: Rule = (filter, join, context) => {
     if ([...names].every((name) => left.has(name))) {
       if (join.how === "left" || !context.failable(predicate)) push.left.push(i);
     } else if (join.how === "inner" && names.size && [...names].every((name) => outOfRight.has(name))) {
-      // Renamed, a predicate has the types it had: an inner join changes no column's type.
       if (!context.failable(predicate)) push.right.push([i, renamed(predicate, outOfRight)]);
     }
   });
   return push.left.length || push.right.length ? push : undefined;
 };
 
-/** The rules pass 2 applies, in order, to each filter that reads a join. */
 export const RULES: readonly Rule[] = [pushIntoJoin];
-
-/**
- * For the tests alone, and never from the entry point: rules to apply in place of `RULES`, so that a deliberately wrong one
- * can be shown to be caught (issue #35).
- */
 export const testing: { rules: readonly Rule[] | undefined } = { rules: undefined };
 
-/** The key a chain goes on by below a plan node: its source, or a join's left side; none below a scan. */
 const next = (node: PlanNode): "source" | "left" | undefined => ("source" in node ? "source" : node.kind === "join" ? "left" : undefined);
 const child = (node: PlanNode, key: "source" | "left"): PlanNode => (node as unknown as Record<string, PlanNode>)[key]!;
-
 const at = (up: Place | null, key: string | number, verb: number): At => ({ place: { up, key }, verb });
 
-/**
- * Pass 2 over a plan. A chain is walked as a loop, from its scan up, so its length costs no stack (L13); the right side of a
- * join is a chain of its own. A node that only holds a rewritten child is copied and recorded nowhere: it is where it was. A node
- * that is not where it was, or whose predicates are not, records its origin as a place, which costs one cell (L13).
- */
+/** Pass 2 over a plan: predicate pushdown, filter-only join -> semi-join lowering, and projection pushdown (L3, L13). */
 export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context): Rewritten {
   const origin = new Map<object, Origin>();
-  // For each node pass 2 made, the node of the plan as written with the same columns, which is what pass 1 bound.
   const stands = new Map<object, PlanNode>();
   const written = (node: PlanNode): PlanNode => stands.get(node) ?? node;
   const made = <T extends PlanNode>(node: T, like: PlanNode): T => {
@@ -169,9 +141,14 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
     origin.set(frozen, Object.freeze({ at: where, below }));
     return frozen;
   };
-  const ask: Context = { names: (node) => context.names(written(node)), failable: (predicate) => context.failable(predicate) };
-  // The position of the top of each chain as written: a join's right side is numbered from its own scan.
+  const ask: Context = {
+    names: (node) => context.names(written(node)),
+    failable: (predicate) => context.failable(predicate),
+    canSemi: context.canSemi ? (join, deduped) => context.canSemi!(written(join) as Join, deduped) : undefined,
+  };
   const tops = new Map<PlanNode, number>();
+  const seenNodes = new WeakSet<PlanNode>();
+  const sharedNodes = new WeakSet<PlanNode>();
   const chain = (top: PlanNode, place: Place): PlanNode => {
     const nodes: PlanNode[] = [];
     const places: Place[] = [];
@@ -194,19 +171,15 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       if (node.kind === "join") {
         const right = chain(node.right, { up: places[i]!, key: "right" });
         if (below !== was || right !== node.right) now = made({ ...node, left: below!, right }, node);
-        // A right side pass 2 made longer is still numbered as written: the join says where its top stands, unless the top says so.
         if (right !== node.right && !origin.has(right)) origin.set(now, Object.freeze({ at: { place: places[i]!, verb }, below: new Map([["right", at(places[i]!, "right", tops.get(node.right)!)]]) }));
       } else if (key && below !== was) now = made({ ...node, [key]: below! } as PlanNode, node);
-      // A filter that reads a join, as pass 2 left it, and the rules on it. The join as written is the next node down the chain.
       if (now.kind === "filter" && now.source.kind === "join") now = pushed(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
+      if (seenNodes.has(now)) sharedNodes.add(now);
+      else seenNodes.add(now);
       below = now;
     }
     return below!;
   };
-  /**
-   * The rules on a filter at `here` that reads `join`, at `joinAt` unless a rule moved it. Each predicate is placed where it stands
-   * in the filter as written, through what an earlier rule recorded of it.
-   */
   const pushed = (filter: Filter, here: At, join: Join, joinAt: At): PlanNode => {
     const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
     for (const rule of rules) {
@@ -219,8 +192,6 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const into = (side: "left" | "right", predicates: readonly (readonly [number, Node])[]): PlanNode => {
         const input = join[side];
         if (!predicates.length) return input;
-        // The filter on the input stands for the filter as written, each predicate for itself there, and the input for the join's side:
-        // its left side is one down the join's chain, and its right side the top of a chain of its own.
         const steps = new Map<string, At>(predicates.map(([i], j) => [`predicates/${j}`, placed(i)]));
         if (!origin.has(input)) steps.set("source", at(where.place, side, side === "left" ? where.verb - 1 : tops.get((written(join) as Join).right)!));
         return record({ kind: "filter", source: input, predicates: Object.freeze(predicates.map(([, predicate]) => predicate)) }, input, here, steps);
@@ -229,14 +200,189 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const right = into("right", push.right);
       const joined: Join = { ...join, left, right, ...(push.how ? { how: push.how } : {}) };
       const kept = filter.predicates.map((predicate, i) => [i, predicate] as const).filter(([i]) => !moved.has(i));
-      // What the join recorded of its right side holds of the join after, whose right side says so itself if a rule changed it.
       const carried = origin.get(join)?.below;
       if (!kept.length) return record(joined, join, where, carried);
-      // The join stays where it was, below the filter; the filter's predicates that are left keep the places they had.
       join = origin.has(join) ? record(joined, join, where, carried) : made(joined, join);
       filter = record({ ...filter, source: join, predicates: Object.freeze(kept.map(([, predicate]) => predicate)) }, filter, here, new Map(kept.map(([i], j) => [`predicates/${j}`, placed(i)])));
     }
     return filter;
   };
-  return { root: chain(root, { up: null, key: "root" }), origin };
+
+  const afterPush = chain(root, { up: null, key: "root" });
+  if (rules !== RULES) return { root: afterPush, origin };
+
+  // Phase 2: projection pushdown (column pruning) + filter-only join -> semi-join lowering (§10).
+  const liveMap = new Map<PlanNode, ReadonlySet<string>>();
+  const pruneChain = (top: PlanNode, needed: Set<string>, mustExist: Set<string>, deduped: boolean, topNames?: readonly string[]): PlanNode => {
+    const nodes: PlanNode[] = [];
+    for (let node: PlanNode | undefined = top; node; ) {
+      nodes.push(node);
+      const key = next(node);
+      if (!key) break;
+      node = child(node, key);
+    }
+    const perLive: (ReadonlySet<string> | undefined)[] = new Array(nodes.length);
+    const perTotal: number[] = new Array(nodes.length);
+    const perForced: (string[] | undefined)[] = new Array(nodes.length);
+    const toSemi: boolean[] = new Array(nodes.length);
+    const rights: (PlanNode | undefined)[] = new Array(nodes.length);
+    const keepIfSmaller = (i: number, set: ReadonlySet<string>, total: number): void => {
+      perTotal[i] = total;
+      if (total > 0 && set.size < total) perLive[i] = set;
+    };
+
+    let knownNames = topNames;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!;
+      const all = knownNames ?? ask.names(node);
+      knownNames = undefined;
+      const allSet = new Set(all);
+      const own = new Set([...needed].filter((c) => allSet.has(c)));
+      if (!own.size && all.length && node.kind !== "project" && node.kind !== "aggregate") own.add(all[0]!);
+
+      if (node.kind === "distinct") {
+        needed = new Set(all);
+        mustExist = new Set(all);
+        deduped = true;
+        knownNames = all;
+      } else if (node.kind === "project" || node.kind === "aggregate") {
+        const nextN = new Set<string>(), nextM = new Set<string>(), kept = new Set<string>(), forcedHere: string[] = [];
+        const isAgg = node.kind === "aggregate";
+        let hasAgg = false;
+        if (isAgg) {
+          if (node.bucket) addCols(node.bucket.on, [nextN, nextM]);
+          for (const [name, expr] of node.keys) { kept.add(name); addCols(expr, [nextN, nextM]); }
+        } else if (node.mode === "assign") {
+          const assigned = new Set(node.exprs.map(([n]) => n));
+          for (const c of own) if (!assigned.has(c)) { kept.add(c); nextN.add(c); }
+          for (const c of mustExist) if (!assigned.has(c)) nextM.add(c);
+        }
+        const entries = isAgg ? node.measures : node.exprs;
+        for (const [name, expr] of entries) {
+          const keep = own.has(name) || !isDroppable(expr, ask.failable, isAgg);
+          if (keep) {
+            kept.add(name);
+            if (!own.has(name)) forcedHere.push(name);
+            if (isAgg && (expr.kind === "agg" || expr.kind === "aggCall")) hasAgg = true;
+          }
+          addCols(expr, keep ? [nextN, nextM] : [nextM]);
+        }
+        if (isAgg) {
+          if (!node.keys.length && !hasAgg && node.measures.length) {
+            const first = node.measures.find(([, e]) => e.kind === "agg" || e.kind === "aggCall") ?? node.measures[0]!;
+            kept.add(first[0]);
+            forcedHere.push(first[0]);
+            addCols(first[1], [nextN]);
+          }
+          deduped = false;
+        } else {
+          if (!kept.size && all.length) {
+            const first = all[0]!;
+            kept.add(first);
+            const found = node.exprs.find(([n]) => n === first);
+            if (found) addCols(found[1], [nextN]); else nextN.add(first);
+          }
+          if (deduped && node.exprs.some(([, e]) => walkExpr(e, (n) => n.kind === "window"))) deduped = false;
+        }
+        if (forcedHere.length) perForced[i] = forcedHere;
+        keepIfSmaller(i, kept, all.length);
+        needed = nextN;
+        mustExist = nextM;
+      } else if (node.kind === "join") {
+        const takesRight = node.how === "inner" || node.how === "left";
+        const lNames = takesRight ? ask.names(node.left) : all;
+        const lSet = takesRight ? new Set(lNames) : allSet;
+        const rNames = takesRight ? ask.names(node.right) : undefined;
+        const onSet = new Set(node.on);
+        const outName = (c: string): string => (lSet.has(c) ? c + node.rightSuffix : c);
+        const semi = node.how === "inner" && !rNames!.some((c) => !onSet.has(c) && (own.has(outName(c)) || mustExist.has(outName(c)))) && ask.canSemi?.(node, deduped) === true;
+        if (semi) toSemi[i] = true;
+        const how = semi ? "semi" : node.how;
+        keepIfSmaller(i, own, (semi ? lNames : all).length);
+
+        const lN = new Set(node.on), lM = new Set(node.on), rN = new Set(node.on), rM = new Set(node.on);
+        if (node.knownAt) { lN.add(node.knownAt[0]); lM.add(node.knownAt[0]); rN.add(node.knownAt[1]); rM.add(node.knownAt[1]); }
+        for (const w of node.where) { addCols(w, [lN, lM], "left"); addCols(w, [rN, rM], "right"); }
+        for (const c of own) if (lSet.has(c)) lN.add(c);
+        for (const c of mustExist) if (lSet.has(c)) lM.add(c);
+        if (how === "inner" || how === "left") {
+          for (const c of rNames!) if (!onSet.has(c)) {
+            const o = outName(c);
+            if (own.has(o)) rN.add(c);
+            if (mustExist.has(o)) rM.add(c);
+          }
+        }
+        rights[i] = pruneChain(node.right, rN, rM, how === "semi" || how === "anti" || deduped, rNames);
+        needed = lN;
+        mustExist = lM;
+        knownNames = lNames;
+      } else {
+        if (node.kind !== "annotate" && node.kind !== "expect") keepIfSmaller(i, own, all.length);
+        if (node.kind === "filter" || node.kind === "sort") {
+          needed = new Set(own);
+          mustExist = new Set(mustExist);
+          for (const e of node.kind === "filter" ? node.predicates : node.keys.map((k) => k.expr)) addCols(e, [needed, mustExist]);
+          knownNames = all;
+        } else if (node.kind === "rename") {
+          const rev = new Map(node.pairs.map(([a, b]) => [b, a]));
+          needed = new Set([...own].map((c) => rev.get(c) ?? c));
+          mustExist = new Set([...[...mustExist].map((c) => rev.get(c) ?? c), ...node.pairs.map(([a]) => a)]);
+        } else {
+          needed = own;
+          if (node.kind === "limit") { deduped = false; knownNames = all; }
+          else if (node.kind === "drop") mustExist = new Set([...mustExist, ...node.names]);
+          else if (node.kind === "annotate") { mustExist = new Set([...mustExist, ...roleColumns(node.roles)]); knownNames = all; }
+          else if (node.kind === "expect") {
+            mustExist = new Set(mustExist);
+            for (const req of node.laws) for (const c of req.law.kind === "unique" ? req.law.keys : req.law.kind === "notNull" ? req.law.columns : []) mustExist.add(c);
+            knownNames = all;
+          }
+        }
+      }
+    }
+
+    let below: PlanNode | undefined;
+    let forced: Set<string> | undefined;
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i]!;
+      const key = next(node);
+      const was = key ? child(node, key) : undefined;
+      if (node.kind === "join" || node.kind === "aggregate" || (node.kind === "project" && node.mode === "select")) forced = undefined;
+      else if (forced) {
+        if (node.kind === "rename") {
+          const fwd = new Map(node.pairs);
+          forced = new Set([...forced].map((c) => fwd.get(c) ?? c));
+        } else if (node.kind === "drop") {
+          for (const d of node.names) forced.delete(d);
+        }
+      }
+      if (perForced[i]) {
+        forced ??= new Set();
+        for (const c of perForced[i]!) forced.add(c);
+      }
+      let live = perLive[i];
+      if (live && forced?.size) {
+        const merged = new Set(live);
+        for (const c of forced) merged.add(c);
+        live = merged.size < perTotal[i]! ? merged : undefined;
+      }
+      let now: PlanNode = node;
+      const needClone = Boolean(live && sharedNodes.has(node));
+      const clone = node.kind === "join"
+        ? (below !== was || rights[i] !== node.right || toSemi[i] || needClone ? { ...node, left: below!, right: rights[i]!, ...(toSemi[i] ? { how: "semi" as const } : {}) } : undefined)
+        : (key && below !== was ? ({ ...node, [key]: below! } as PlanNode) : needClone ? { ...node } : undefined);
+      if (clone) {
+        const prev = origin.get(node);
+        now = prev ? record(clone, node, prev.at, prev.below) : made(clone, node);
+      }
+      if (live) liveMap.set(now, live);
+      below = now;
+    }
+    return below!;
+  };
+
+  const rootCols = ask.names(afterPush);
+  const rootNames = new Set(rootCols);
+  const finalRoot = pruneChain(afterPush, rootNames, rootNames, false, rootCols);
+  return liveMap.size ? { root: finalRoot, origin, live: liveMap } : { root: finalRoot, origin };
 }

@@ -177,15 +177,16 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
       };
     }
 
-    if (dtype.kind === "string" && dtype.fixed === undefined) {
+    if (dtype.kind === "string") {
+      const fixed = dtype.fixed;
       let offsets = new Int32Array(256);
-      let flat = new Uint8Array(1024);
+      let flat = new Uint8Array(fixed !== undefined ? Math.max(256, fixed * 64) : 1024);
       let n = 0;
       let total = 0;
       return {
         r() {
-          const len = leb();
-          if (p + len > end) truncated(`String of length ${len}`);
+          const len = fixed ?? leb();
+          if (p + len > end) truncated(fixed !== undefined ? `FixedString(${fixed})` : `String of length ${len}`);
           if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
           if (total + len > flat.length) flat = growBytes(flat, total + len);
           flat.set(bytes.subarray(p, p + len), total);
@@ -195,6 +196,10 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
         },
         z() {
           if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
+          if (fixed !== undefined) {
+            if (total + fixed > flat.length) flat = growBytes(flat, total + fixed);
+            total += fixed;
+          }
           offsets[++n] = total;
         },
         finish(count: number) {
@@ -206,46 +211,6 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
             nullCount: 0,
             readValue: (row) => {
               // Batched decode on first access when table is moderate, or slice directly for single point lookup.
-              if (cached) return cached[row]!;
-              if (count <= 16) return decodeUtf8Slice(finalBytes, finalOffsets[row]!, finalOffsets[row + 1]!);
-              cached = stringsFromOffsets(finalBytes, finalOffsets, count);
-              return cached[row]!;
-            },
-          };
-        },
-      };
-    }
-
-    if (dtype.kind === "string" && dtype.fixed !== undefined) {
-      const width = dtype.fixed;
-      let offsets = new Int32Array(256);
-      let flat = new Uint8Array(Math.max(256, width * 64));
-      let n = 0;
-      let total = 0;
-      return {
-        r() {
-          if (p + width > end) truncated(`FixedString(${width})`);
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
-          if (total + width > flat.length) flat = growBytes(flat, total + width);
-          flat.set(bytes.subarray(p, p + width), total);
-          p += width;
-          total += width;
-          offsets[++n] = total;
-        },
-        z() {
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
-          if (total + width > flat.length) flat = growBytes(flat, total + width);
-          total += width;
-          offsets[++n] = total;
-        },
-        finish(count: number) {
-          const finalOffsets = offsets.slice(0, count + 1);
-          const finalBytes = flat.slice(0, total);
-          let cached: string[] | undefined;
-          return {
-            storage: { kind: "utf8", offsets: finalOffsets, bytes: finalBytes },
-            nullCount: 0,
-            readValue: (row) => {
               if (cached) return cached[row]!;
               if (count <= 16) return decodeUtf8Slice(finalBytes, finalOffsets[row]!, finalOffsets[row + 1]!);
               cached = stringsFromOffsets(finalBytes, finalOffsets, count);

@@ -94,6 +94,46 @@ export function findExceptionBlock(bytes: Uint8Array, tag: string | null): { rea
   return { message: m[2]!, lengthOk: Number(m[3]) === m[2]!.length };
 }
 
+type ParsedFrame =
+  | { readonly kind: "bad"; readonly reason: string }
+  | { readonly kind: "exception"; readonly message: string }
+  | { readonly kind: "progress"; readonly progress?: QueryProgress; readonly resultRows?: number }
+  | { readonly kind: "data"; readonly bytes: Uint8Array }
+  | { readonly kind: "other"; readonly packet: string };
+
+function parseFramedLine(line: string): ParsedFrame {
+  let pkt: Record<string, unknown>;
+  try { pkt = JSON.parse(line) as Record<string, unknown>; } catch { return { kind: "bad", reason: "a framed packet line is not valid JSON" }; }
+  if (pkt === null || typeof pkt !== "object" || typeof pkt["packet"] !== "string" || !(pkt["packet"] in pkt)) {
+    return { kind: "bad", reason: "a framed line is not a ClickHouse packet" };
+  }
+  const kind = pkt["packet"] as string;
+  if (kind === "exception") return { kind: "exception", message: String(pkt["exception"]) };
+  if (kind === "progress") {
+    const p = pkt["progress"] as Record<string, string> | undefined;
+    if (!p) return { kind: "progress" };
+    const resultRows = p["result_rows"] !== undefined ? Number(p["result_rows"]) : 0;
+    return {
+      kind: "progress",
+      resultRows,
+      progress: Object.freeze({
+        source: "server",
+        elapsedMs: p["elapsed_ns"] ? Number(p["elapsed_ns"]) / 1e6 : 0,
+        rowsReceived: resultRows,
+        ...(p["read_rows"] !== undefined ? { rowsRead: BigInt(p["read_rows"]) } : {}),
+        ...(p["read_bytes"] !== undefined ? { bytesRead: BigInt(p["read_bytes"]) } : {}),
+        ...(p["total_rows_to_read"] !== undefined ? { totalRowsToRead: BigInt(p["total_rows_to_read"]) } : {}),
+      }),
+    };
+  }
+  if (kind === "data" || kind === "totals" || kind === "extremes") {
+    const decoded = decodeBase64Strict(pkt["data"] as string);
+    if (!decoded) return { kind: "bad", reason: "a framed data packet is not valid base64" };
+    return kind === "data" ? { kind: "data", bytes: decoded } : { kind: "other", packet: kind };
+  }
+  return { kind: "other", packet: kind };
+}
+
 /** §9.4 Rule 4: Unframe a `JSONEachPacketBase64` stream into payload bytes, progress packets, or errors. */
 export function unframeJsonPackets(bytes: Uint8Array): {
   readonly payload: Uint8Array;
@@ -104,8 +144,7 @@ export function unframeJsonPackets(bytes: Uint8Array): {
   readonly bad: string | null;
 } {
   const lines = decodeLatin1(bytes).split("\n");
-  let bad: string | null = null;
-  if (lines.pop() !== "") bad = "the last line of the framed stream has no newline";
+  let bad: string | null = lines.pop() !== "" ? "the last line of the framed stream has no newline" : null;
   const parts: Uint8Array[] = [];
   const progress: QueryProgress[] = [];
   let exception: string | null = null;
@@ -114,56 +153,18 @@ export function unframeJsonPackets(bytes: Uint8Array): {
 
   for (const line of lines) {
     if (!line) continue;
-    let pkt: Record<string, unknown>;
-    try {
-      pkt = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      bad ??= "a framed packet line is not valid JSON";
-      break;
-    }
-    if (pkt === null || typeof pkt !== "object" || typeof pkt["packet"] !== "string" || !(pkt["packet"] in pkt)) {
-      bad ??= "a framed line is not a ClickHouse packet";
-      break;
-    }
-    const kind = pkt["packet"] as string;
-    lastPacket = kind;
-    if (kind === "exception") {
-      exception = String(pkt["exception"]);
-      break;
-    }
-    if (kind === "progress") {
-      const p = pkt["progress"] as Record<string, string> | undefined;
-      if (p) {
-        // ClickHouse omits zero-valued fields (e.g. result_rows on a 0-row query), so absent result_rows means 0.
-        const resultRows = p["result_rows"] !== undefined ? Number(p["result_rows"]) : 0;
-        finalResultRows = resultRows;
-        progress.push(Object.freeze({
-          source: "server",
-          elapsedMs: p["elapsed_ns"] ? Number(p["elapsed_ns"]) / 1e6 : 0,
-          rowsReceived: resultRows,
-          ...(p["read_rows"] !== undefined ? { rowsRead: BigInt(p["read_rows"]) } : {}),
-          ...(p["read_bytes"] !== undefined ? { bytesRead: BigInt(p["read_bytes"]) } : {}),
-          ...(p["total_rows_to_read"] !== undefined ? { totalRowsToRead: BigInt(p["total_rows_to_read"]) } : {}),
-        }));
-      }
-    } else if (kind === "data" || kind === "totals" || kind === "extremes") {
-      const decoded = decodeBase64Strict(pkt["data"] as string);
-      if (!decoded) {
-        bad ??= "a framed data packet is not valid base64";
-        break;
-      }
-      if (kind === "data") parts.push(decoded);
+    const parsed = parseFramedLine(line);
+    if (parsed.kind === "bad") { bad ??= parsed.reason; break; }
+    lastPacket = parsed.kind === "other" ? parsed.packet : parsed.kind;
+    if (parsed.kind === "exception") { exception = parsed.message; break; }
+    if (parsed.kind === "progress" && parsed.progress) {
+      finalResultRows = parsed.resultRows!;
+      progress.push(parsed.progress);
+    } else if (parsed.kind === "data") {
+      parts.push(parsed.bytes);
     }
   }
-
-  return {
-    payload: concatBytes(parts),
-    progress,
-    finalResultRows,
-    lastPacket,
-    exception,
-    bad,
-  };
+  return { payload: concatBytes(parts), progress, finalResultRows, lastPacket, exception, bad };
 }
 
 /**
@@ -502,21 +503,14 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const caps = probedCaps;
       const framed = settings["framing_output_format"] === "JSONEachPacketBase64";
       const buffered = !framed && (request.small || codec === "row_binary");
+      const canSet = (name: string) => caps?.settings.find((s) => s.name === name)?.changeable;
       if (buffered) settings["wait_end_of_query"] = "1";
-      if (caps?.settings.find((s) => s.name === "enable_http_compression")?.changeable) {
-        settings["enable_http_compression"] = "1";
-      }
+      if (canSet("enable_http_compression")) settings["enable_http_compression"] = "1";
       if (codec !== "row_binary") {
-        if (caps?.settings.find((s) => s.name === "output_format_arrow_compression_method")?.changeable) {
-          settings["output_format_arrow_compression_method"] = "none";
-        }
-        if (caps?.dictionaryEncoding && caps.settings.find((s) => s.name === "output_format_arrow_low_cardinality_as_dictionary")?.changeable) {
-          settings["output_format_arrow_low_cardinality_as_dictionary"] = "1";
-        }
+        if (canSet("output_format_arrow_compression_method")) settings["output_format_arrow_compression_method"] = "none";
+        if (caps?.dictionaryEncoding && canSet("output_format_arrow_low_cardinality_as_dictionary")) settings["output_format_arrow_low_cardinality_as_dictionary"] = "1";
       }
-      if (caps?.settings.find((s) => s.name === "log_comment")?.changeable && q.planHash) {
-        settings["log_comment"] = `chdf:${q.planHash}`;
-      }
+      if (q.planHash && canSet("log_comment")) settings["log_comment"] = `chdf:${q.planHash}`;
 
       const sqlWithFormat = /\bFORMAT\s+\w+\s*$/i.test(q.wireSql) ? q.wireSql : `${q.wireSql} FORMAT ${format}`;
       const params = wireParams({ params: q.params, unbound: q.unbound });
@@ -542,148 +536,34 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         const tag = res.headers.get("x-clickhouse-exception-tag");
         const excCode = res.headers.get("x-clickhouse-exception-code");
         const sumHdr = res.headers.get("x-clickhouse-summary");
+        const verify = (body: Uint8Array, isFramed: boolean, isBuffered: boolean) =>
+          verifyResponsePayload({ status: res.status, exceptionCodeHeader: excCode, exceptionTagHeader: tag, summaryHeader: sumHdr, body, codec, framed: isFramed, buffered: isBuffered, queryId: request.queryId });
 
         // Rule 3: immediate HTTP >= 400 or X-ClickHouse-Exception-Code failure on any tier.
         if (res.status >= 400 || excCode !== null) {
-          const errBody = await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, framed);
-          verifyResponsePayload({
-            status: res.status,
-            exceptionCodeHeader: excCode,
-            exceptionTagHeader: tag,
-            summaryHeader: sumHdr,
-            body: errBody,
-            codec,
-            framed,
-            buffered,
-            queryId: request.queryId,
-          });
+          verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, framed), framed, buffered);
         }
 
         // Tier A: Buffered (wait_end_of_query=1) — RowBinary fallback & small interactive queries.
         if (buffered) {
-          const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, false);
-          const verified = verifyResponsePayload({
-            status: res.status,
-            exceptionCodeHeader: excCode,
-            exceptionTagHeader: tag,
-            summaryHeader: sumHdr,
-            body,
-            codec,
-            framed: false,
-            buffered: true,
-            queryId: request.queryId,
-          });
-          async function* oneBatch(): AsyncIterable<Uint8Array> {
-            yield verified.payload;
-          }
+          const verified = verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, false), false, true);
+          async function* oneBatch(): AsyncIterable<Uint8Array> { yield verified.payload; }
           const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
-          responseMeta.set(out, {
-            expectedRows: verified.expectedRows,
-            ...(verified.summary ? { summary: verified.summary } : {}),
-          });
+          responseMeta.set(out, { expectedRows: verified.expectedRows, ...(verified.summary ? { summary: verified.summary } : {}) });
           return out;
         }
 
-        // Tier B: Framed (JSONEachPacketBase64) — live progress packets + verified terminal progress (§9.4 rule 4).
-        if (framed) {
-          const pQueue = createProgressQueue();
-          const hdrSummary = parseSummaryHeader(sumHdr)?.summary;
-          const metaBox: WireResponseMeta = { expectedRows: null, ...(hdrSummary ? { summary: hdrSummary } : {}) };
-          keepCleanup = true;
-          async function* framedBatches(): AsyncIterable<Uint8Array> {
-            const reader = res.body?.getReader();
-            let tail: Uint8Array = new Uint8Array(0);
-            let pendingText = "";
-            let lastPacket: string | null = null;
-            let finalResultRows: number | null = null;
-            try {
-              if (reader) {
-                for (;;) {
-                  let readRes: ReadableStreamReadResult<Uint8Array>;
-                  try {
-                    readRes = await readChunkWithIdleTimeout(reader, idleTimeoutMs, controller);
-                  } catch (err) {
-                    throwReadFailure(err, tail, request.queryId, tag, true);
-                  }
-                  if (readRes.done) break;
-                  const chunk = readRes.value;
-                  if (!chunk || !chunk.length) continue;
-                  tail = appendTail(tail, chunk);
-                  pendingText += decodeLatin1(chunk);
-                  let nl: number;
-                  while ((nl = pendingText.indexOf("\n")) >= 0) {
-                    const line = pendingText.slice(0, nl);
-                    pendingText = pendingText.slice(nl + 1);
-                    if (!line) continue;
-                    let pkt: Record<string, unknown>;
-                    try {
-                      pkt = JSON.parse(line) as Record<string, unknown>;
-                    } catch {
-                      fail("E-STREAM-TRUNCATED", "Framed response failed verification: a framed packet line is not valid JSON.");
-                    }
-                    if (pkt === null || typeof pkt !== "object" || typeof pkt["packet"] !== "string" || !(pkt["packet"] in pkt)) {
-                      fail("E-STREAM-TRUNCATED", "Framed response failed verification: a framed line is not a ClickHouse packet.");
-                    }
-                    const kind = pkt["packet"] as string;
-                    lastPacket = kind;
-                    if (kind === "exception") {
-                      const exc = parseServerException(String(pkt["exception"]));
-                      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
-                    }
-                    if (kind === "progress") {
-                      const p = pkt["progress"] as Record<string, string> | undefined;
-                      if (p) {
-                        const resultRows = p["result_rows"] !== undefined ? Number(p["result_rows"]) : 0;
-                        finalResultRows = resultRows;
-                        const prog: QueryProgress = Object.freeze({
-                          source: "server",
-                          elapsedMs: p["elapsed_ns"] ? Number(p["elapsed_ns"]) / 1e6 : 0,
-                          rowsReceived: resultRows,
-                          ...(p["read_rows"] !== undefined ? { rowsRead: BigInt(p["read_rows"]) } : {}),
-                          ...(p["read_bytes"] !== undefined ? { bytesRead: BigInt(p["read_bytes"]) } : {}),
-                          ...(p["total_rows_to_read"] !== undefined ? { totalRowsToRead: BigInt(p["total_rows_to_read"]) } : {}),
-                        });
-                        pQueue.push(prog);
-                        metaBox.summary = Object.freeze({
-                          elapsedMs: prog.elapsedMs,
-                          ...(prog.rowsRead !== undefined ? { rowsRead: prog.rowsRead } : {}),
-                          ...(prog.bytesRead !== undefined ? { bytesRead: prog.bytesRead } : {}),
-                        });
-                      }
-                    } else if (kind === "data" || kind === "totals" || kind === "extremes") {
-                      const decoded = decodeBase64Strict(pkt["data"] as string);
-                      if (!decoded) fail("E-STREAM-TRUNCATED", "Framed response failed verification: a framed data packet is not valid base64.");
-                      if (kind === "data" && decoded.length) yield decoded;
-                    }
-                  }
-                }
-              }
-              if (pendingText.length > 0) {
-                fail("E-STREAM-TRUNCATED", "Framed response failed verification: the last line of the framed stream has no newline.");
-              }
-              if (lastPacket !== "progress" || finalResultRows === null) {
-                fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).");
-              }
-              metaBox.expectedRows = finalResultRows;
-            } finally {
-              pQueue.end();
-              if (reader) {
-                try { reader.releaseLock(); } catch { /* ignore */ }
-              }
-              cleanup();
-            }
-          }
-          const out: TransportResponse = Object.freeze({ codec, batches: framedBatches(), progress: pQueue.iterable });
-          responseMeta.set(out, metaBox);
-          return out;
-        }
-
-        // Tier C: Raw streaming ArrowStream — live chunk delivery, per-chunk idle timeout, rule 1 & rule 5 detection.
+        // Tier B (Framed JSONEachPacketBase64) & Tier C (Raw streaming ArrowStream).
         const hdrSummary = parseSummaryHeader(sumHdr)?.summary;
+        const metaBox: WireResponseMeta = { expectedRows: null, ...(hdrSummary ? { summary: hdrSummary } : {}) };
+        const pQueue = framed ? createProgressQueue() : undefined;
         keepCleanup = true;
-        async function* rawStreamBatches(): AsyncIterable<Uint8Array> {
+        async function* streamBatches(): AsyncIterable<Uint8Array> {
           const reader = res.body?.getReader();
           let tail: Uint8Array = new Uint8Array(0);
+          let pendingText = "";
+          let lastPacket: string | null = null;
+          let finalResultRows: number | null = null;
           try {
             if (reader) {
               for (;;) {
@@ -691,29 +571,59 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
                 try {
                   readRes = await readChunkWithIdleTimeout(reader, idleTimeoutMs, controller);
                 } catch (err) {
-                  throwReadFailure(err, tail, request.queryId, tag, false);
+                  throwReadFailure(err, tail, request.queryId, tag, framed);
                 }
                 if (readRes.done) break;
                 const chunk = readRes.value;
                 if (!chunk || !chunk.length) continue;
                 tail = appendTail(tail, chunk);
-                yield chunk;
+                if (!framed) { yield chunk; continue; }
+                pendingText += decodeLatin1(chunk);
+                let nl: number;
+                while ((nl = pendingText.indexOf("\n")) >= 0) {
+                  const line = pendingText.slice(0, nl);
+                  pendingText = pendingText.slice(nl + 1);
+                  if (!line) continue;
+                  const parsed = parseFramedLine(line);
+                  if (parsed.kind === "bad") fail("E-STREAM-TRUNCATED", `Framed response failed verification: ${parsed.reason}.`);
+                  lastPacket = parsed.kind === "other" ? parsed.packet : parsed.kind;
+                  if (parsed.kind === "exception") {
+                    const exc = parseServerException(parsed.message);
+                    fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
+                  }
+                  if (parsed.kind === "progress" && parsed.progress) {
+                    finalResultRows = parsed.resultRows!;
+                    pQueue!.push(parsed.progress);
+                    metaBox.summary = Object.freeze({
+                      elapsedMs: parsed.progress.elapsedMs,
+                      ...(parsed.progress.rowsRead !== undefined ? { rowsRead: parsed.progress.rowsRead } : {}),
+                      ...(parsed.progress.bytesRead !== undefined ? { bytesRead: parsed.progress.bytesRead } : {}),
+                    });
+                  } else if (parsed.kind === "data" && parsed.bytes.length) {
+                    yield parsed.bytes;
+                  }
+                }
               }
             }
-            const block = findExceptionBlock(tail, tag);
-            if (block) {
-              const exc = parseServerException(block.message);
-              fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
+            if (framed) {
+              if (pendingText.length > 0) fail("E-STREAM-TRUNCATED", "Framed response failed verification: the last line of the framed stream has no newline.");
+              if (lastPacket !== "progress" || finalResultRows === null) fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).");
+              metaBox.expectedRows = finalResultRows;
+            } else {
+              const block = findExceptionBlock(tail, tag);
+              if (block) {
+                const exc = parseServerException(block.message);
+                fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
+              }
             }
           } finally {
-            if (reader) {
-              try { reader.releaseLock(); } catch { /* ignore */ }
-            }
+            pQueue?.end();
+            if (reader) { try { reader.releaseLock(); } catch { /* ignore */ } }
             cleanup();
           }
         }
-        const out: TransportResponse = Object.freeze({ codec, batches: rawStreamBatches() });
-        responseMeta.set(out, { expectedRows: null, ...(hdrSummary ? { summary: hdrSummary } : {}) });
+        const out: TransportResponse = Object.freeze({ codec, batches: streamBatches(), ...(pQueue ? { progress: pQueue.iterable } : {}) });
+        responseMeta.set(out, metaBox);
         return out;
       } finally {
         if (!keepCleanup) cleanup();
