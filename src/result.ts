@@ -286,6 +286,8 @@ strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss" })
 
 export const WITH_META = Symbol("withMeta");
 export const SLICE = Symbol("slice");
+export const IS_DETACHED = Symbol("isDetached");
+export const BYTE_SIZE = Symbol("byteSize");
 
 function sliceStorage(storage: ColumnStorage, limit: number): ColumnStorage {
   switch (storage.kind) {
@@ -335,6 +337,21 @@ export class TableImpl {
     this.#columns = Object.freeze(this.#cols.map((c) => c.info));
     this.#byName = new Map(this.#cols.map((c) => [c.info.name, c]));
     this.#meta = Object.freeze(meta);
+  }
+
+  /** @internal True once `detach()` has invalidated this table's buffers (§9.7). */
+  [IS_DETACHED](): boolean {
+    return this.#state.detached;
+  }
+
+  /** @internal Approximate memory footprint in bytes for LRU cache budgeting (§11.2). */
+  [BYTE_SIZE](): number {
+    if (this.#state.detached) return 0;
+    const buffers = new Set<ArrayBuffer>();
+    for (const c of this.#cols) c.collectBuffers(buffers);
+    let total = 256 + this.#columns.length * 64;
+    for (const b of buffers) total += b.byteLength;
+    return total;
   }
 
   /** @internal Return a view over the same buffers and detach state with updated metadata (e.g. cache: "inflight"). */

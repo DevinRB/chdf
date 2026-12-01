@@ -152,6 +152,32 @@ export let after: (source: Fr, node: PlanNode, cols: readonly Col[]) => Fr;
 export let attachFrame: (frame: Fr, exec: FrameExecutor) => Fr;
 /** Read the attached executor of a frame, if any. */
 export let execOf: (frame: Fr) => FrameExecutor | undefined;
+/** Read the cache TTL/quantize specification attached to a frame, if any (§11.2, §11.3). */
+export let cacheOf: (frame: Fr) => Cache | undefined;
+/** Apply a row bound to every leaf source of a frame, under all criteria (decision 0030, §4.5). */
+export let boundFrame: (frame: Fr, bound: number) => Fr;
+
+function boundLeaves(node: PlanNode, bound: number): PlanNode {
+  if (node.kind === "scan" || node.kind === "view" || node.kind === "inline" || node.kind === "rawQuery") {
+    return Object.freeze({ kind: "limit", source: node, n: bound, offset: 0 });
+  }
+  if (node.kind === "limit") {
+    const s = node.source;
+    if (s.kind === "scan" || s.kind === "view" || s.kind === "inline" || s.kind === "rawQuery") {
+      return node.n <= bound && !node.offset
+        ? node
+        : Object.freeze({ ...node, source: Object.freeze({ kind: "limit", source: s, n: bound, offset: 0 }) });
+    }
+    return Object.freeze({ ...node, source: boundLeaves(s, bound) });
+  }
+  if (node.kind === "join" || node.kind === "asofJoin") {
+    return Object.freeze({ ...node, left: boundLeaves(node.left, bound), right: boundLeaves(node.right, bound) });
+  }
+  if (node.kind === "union") {
+    return Object.freeze({ ...node, inputs: Object.freeze(node.inputs.map((inp) => boundLeaves(inp, bound))) });
+  }
+  return Object.freeze({ ...node, source: boundLeaves(node.source, bound) });
+}
 
 export class Fr {
   readonly node: PlanNode;
@@ -171,6 +197,8 @@ export class Fr {
     after = (source, node, cols) => source.#make(node, cols);
     attachFrame = (frame, exec) => new Fr(frame.node, frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, exec);
     execOf = (frame) => frame.#exec;
+    cacheOf = (frame) => frame.#cache;
+    boundFrame = (frame, bound) => new Fr(boundLeaves(frame.node, bound), frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec);
   }
 
   /** Without `facts` the frame is a scan, and its roles are the ones a catalog declared for its columns, or none. */
@@ -946,6 +974,8 @@ strict(Fr.prototype, {
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,
+  values: `2 search match ignoreCase dropNull limit scan counts order ${EXEC_OPTS}`,
+  describe: `1 columns top exact scan ${EXEC_OPTS}`,
 });
 strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);

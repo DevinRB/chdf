@@ -30,6 +30,11 @@ const OVERFLOW_SPEC: readonly (readonly [OverflowMode, string, readonly string[]
   ] as const
 ).map(([m, ls, s]) => [m, s ?? `${m}_overflow_mode`, ls] as const);
 
+/** Setting name controlling each ClickHouse overflow mode (L6/overflow, §9.5). */
+export const OVERFLOW_SETTING_NAME: Readonly<Record<OverflowMode, string>> = Object.freeze(
+  Object.fromEntries(OVERFLOW_SPEC.map(([m, s]) => [m, s])) as Record<OverflowMode, string>,
+);
+
 const FEATURE_SETTINGS: readonly string[] = [
   "framing_output_format",
   "output_format_arrow_compression_method",

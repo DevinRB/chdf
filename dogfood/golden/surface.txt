@@ -218,8 +218,8 @@ built     Frame.info
 built     Frame.schema
 built     Frame.estimate
 built     Frame.explain
-specified Frame.values                 M3 #47
-specified Frame.describe               M3 #47
+built     Frame.values
+built     Frame.describe
 built     Frame.collect
 built     Frame.head
 built     Frame.show

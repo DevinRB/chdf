@@ -1,34 +1,55 @@
 // Live connection, catalog loading, dynamic/view/inline/query sources, and execution (spec §4.1, §5.5, §9).
 
 import type {
+  Auth,
+  CacheKey,
+  CanonicalText,
   Capabilities,
   Catalog,
   CatalogSnapshot,
+  ChDtype,
   Codec,
+  ColumnSummary,
   CompiledQuery,
+  Completeness,
   ConnectOptions,
   Connection,
+  DescribeOptions,
   DoctorReport,
+  DomainValue,
   Estimate,
   ExecOptions,
   Ledger,
   OverflowMode,
+  Profile,
+  QueryBudget,
   ResultColumn,
   ResultMeta,
   RoleOverlay,
   Table as ResultTable,
   Transport,
+  ValueItem,
+  ValueList,
+  ValuesOptions,
 } from "../spec/contracts.ts";
+import {
+  DEFAULT_DISCOVERY_ROWS,
+  MemoryCache,
+  identityOfAuth,
+  serializeCacheKey,
+  validateBudget,
+  validateCacheOptions,
+} from "./cache.ts";
 import { catalog as buildCatalog, specOf, versionOf } from "./catalog.ts";
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
-import { fail, notYet } from "./errors.ts";
+import { ChdfError, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
-import { Ex, lit, row, type Node } from "./expr.ts";
-import { Fr, Table, UnopenedTable, attachFrame, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { Ex, Placeholder, lit, row, type Node } from "./expr.ts";
+import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
-import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
-import { SLICE, WITH_META, type TableImpl } from "./result.ts";
+import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities } from "./probe.ts";
+import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, type TableImpl } from "./result.ts";
 import { walkExpr } from "./rewrite.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
@@ -372,18 +393,172 @@ async function introspectSnapshot(transport: Transport, capabilities: Capabiliti
   };
 }
 
+const quoteIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
+
+/** Format a decoded JS cell value as canonical text for `Profile` min/max/top (§3.1 rule 3, §4.4). */
+function canonicalTextValue(val: unknown): CanonicalText | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "number") return (Object.is(val, -0) ? "0" : String(val)) as CanonicalText;
+  if (typeof val === "bigint" || typeof val === "boolean" || typeof val === "string") return String(val) as CanonicalText;
+  if (val instanceof Uint8Array) return new TextDecoder().decode(val) as CanonicalText;
+  if (Array.isArray(val)) return `[${val.map((v) => canonicalTextValue(v) ?? "null").join(",")}]` as CanonicalText;
+  if (val instanceof Map) {
+    return `{${[...val.entries()].map(([k, v]) => `${JSON.stringify(canonicalTextValue(k))}:${JSON.stringify(canonicalTextValue(v))}`).join(",")}}` as CanonicalText;
+  }
+  if (typeof val === "object") {
+    if ("toISOString" in val && typeof (val as { toISOString: unknown }).toISOString === "function") {
+      return (val as { toISOString(): string }).toISOString() as CanonicalText;
+    }
+    return String(val) as CanonicalText;
+  }
+  return String(val) as CanonicalText;
+}
+
+function unwrapDtype(d: ChDtype): ChDtype {
+  let cur = d;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality") cur = cur.inner;
+  return cur;
+}
+
+const isOrderable = (d: ChDtype): boolean => {
+  const k = unwrapDtype(d).kind;
+  return k === "int" || k === "float" || k === "decimal" || k === "bool" || k === "string"
+    || k === "date" || k === "datetime" || k === "datetime64" || k === "uuid" || k === "ipv4" || k === "ipv6";
+};
+
+const isNumeric = (d: ChDtype): boolean => {
+  const k = unwrapDtype(d).kind;
+  return k === "int" || k === "float" || k === "decimal";
+};
+
+function mergeSettings(
+  base: readonly (readonly [string, string])[],
+  extras: readonly (readonly [string, string])[],
+): readonly (readonly [string, string])[] {
+  if (!extras.length) return base;
+  const map = new Map<string, string>(base);
+  for (const [k, v] of extras) map.set(k, v);
+  return Object.freeze([...map.entries()].map(([k, v]) => Object.freeze([k, v] as const)));
+}
+
+/** Override every changeable non-throw overflow mode that has a finite limit to `'throw'` (L6/overflow, §9.5). */
+function overflowThrowSettings(capabilities: Capabilities, skipRead: boolean): [string, string][] {
+  const out: [string, string][] = [];
+  for (const ov of capabilities.overflow) {
+    if (ov.value !== "throw" && ov.limit !== null && ov.changeable) {
+      if (skipRead && (ov.mode === "read" || ov.mode === "read_leaf")) continue;
+      out.push([OVERFLOW_SETTING_NAME[ov.mode], "throw"]);
+    }
+  }
+  return out;
+}
+
+/** Translate `QueryBudget` limits into changeable ClickHouse server settings (§11.1). */
+function budgetServerSettings(budget: QueryBudget, capabilities: Capabilities, isDiscoveryBounded: boolean): [string, string][] {
+  if (isDiscoveryBounded) return [];
+  const canChange = (name: string): boolean => capabilities.settings.some((s) => s.name === name && s.changeable);
+  const out: [string, string][] = [];
+  if (budget.maxScanRows !== undefined) {
+    if (canChange("max_rows_to_read")) out.push(["max_rows_to_read", String(budget.maxScanRows)]);
+    if (canChange("read_overflow_mode")) out.push(["read_overflow_mode", "throw"]);
+  }
+  if (budget.maxScanBytes !== undefined) {
+    if (canChange("max_bytes_to_read")) out.push(["max_bytes_to_read", String(budget.maxScanBytes)]);
+    if (canChange("read_overflow_mode")) out.push(["read_overflow_mode", "throw"]);
+  }
+  if (budget.maxSeconds !== undefined) {
+    if (canChange("max_execution_time")) out.push(["max_execution_time", String(budget.maxSeconds)]);
+    if (canChange("timeout_overflow_mode")) out.push(["timeout_overflow_mode", "throw"]);
+  }
+  if (budget.maxResultRows !== undefined) {
+    if (canChange("max_result_rows")) out.push(["max_result_rows", String(budget.maxResultRows)]);
+    if (canChange("result_overflow_mode")) out.push(["result_overflow_mode", "throw"]);
+  }
+  if (budget.maxResultBytes !== undefined) {
+    if (canChange("max_result_bytes")) out.push(["max_result_bytes", String(budget.maxResultBytes)]);
+    if (canChange("result_overflow_mode")) out.push(["result_overflow_mode", "throw"]);
+  }
+  return out;
+}
+
+function sortingKeyHint(frame: Fr, snapshot: CatalogSnapshot): string {
+  const keys: string[] = [];
+  const sources = new Set(collectSources(frame.node));
+  for (const tb of snapshot.tables) {
+    if (sources.has(`${tb.database}.${tb.table}`) && tb.sortingKey.length) {
+      keys.push(...tb.sortingKey);
+    }
+  }
+  const uniqueKeys = [...new Set(keys)];
+  const adv = frame.advise().filter((a) => a.code === "A-KEY-FILTER" || a.code === "A-KEY-WRAPPED").map((a) => a.message);
+  const parts: string[] = [];
+  if (uniqueKeys.length) parts.push(`Filter on leading sorting-key column(s): ${uniqueKeys.join(", ")}, or raise budget.maxScanRows for this query.`);
+  else parts.push("Filter on the leading sorting-key columns, or raise budget.maxScanRows for this query.");
+  if (adv.length) parts.push(adv.join(" "));
+  return parts.join(" ");
+}
+
+const SERVER_BUDGET_CODES = new Set([158, 159, 307, 396]);
+
+function enrichBudgetError(err: unknown, frame: Fr, snapshot: CatalogSnapshot): never {
+  if (err instanceof ChdfError && err.code === "E-SERVER" && err.server && SERVER_BUDGET_CODES.has(err.server.code)) {
+    throw new ChdfError("E-SERVER", err.message, {
+      server: err.server,
+      suggestion: sortingKeyHint(frame, snapshot),
+    });
+  }
+  throw err;
+}
+
+function allLeafTablesKnownUnder(root: PlanNode, snapshot: CatalogSnapshot, bound: number): boolean {
+  const byName = new Map(snapshot.tables.map((tb) => [`${tb.database}.${tb.table}`, tb]));
+  const sources = collectSources(root);
+  if (!sources.length) return false;
+  for (const s of sources) {
+    const tb = byName.get(s);
+    if (!tb || tb.rows === undefined) return false;
+    try {
+      if (BigInt(tb.rows) >= BigInt(bound)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Build a frozen `Connection` over a catalog snapshot, capabilities, and transport. */
 export function buildConnection(
   snapshot: CatalogSnapshot,
   capabilities: Capabilities,
   transport: Transport,
-  options: { readonly roles?: readonly RoleOverlay[]; readonly concurrency?: number; readonly databases?: readonly string[]; readonly now?: () => string } = {},
+  options: {
+    readonly roles?: readonly RoleOverlay[];
+    readonly concurrency?: number;
+    readonly databases?: readonly string[];
+    readonly now?: () => string;
+    readonly budget?: QueryBudget;
+    readonly cache?: { readonly memoryBytes?: number; readonly persistent?: boolean };
+    readonly endpoint?: string;
+    readonly identity?: string;
+    readonly auth?: Auth;
+  } = {},
 ): Connection {
+  const baseBudget: QueryBudget = options.budget ? validateBudget(options.budget) : Object.freeze({});
+  const cacheOpts = options.cache ? validateCacheOptions(options.cache) : validateCacheOptions(undefined);
+  const endpoint = options.endpoint ?? "direct";
+  const identity = identityOfAuth(options.auth, options.identity);
   const scheduler = new Scheduler(options.concurrency ?? 4);
   const schemaCache = new Map<string, readonly ResultColumn[]>();
+  const estimateCache = new Map<string, Estimate>();
+  const resultCache = new MemoryCache<ResultTable>(cacheOpts.memoryBytes);
+  const valuesCache = new MemoryCache<ValueList>(cacheOpts.memoryBytes);
+  const describeCache = new MemoryCache<Profile>(cacheOpts.memoryBytes);
   const nowClock = options.now ?? (() => new Date().toISOString());
   let disconnected = false;
   let inlineSeq = 0;
+
+  const baseCat = buildCatalog(snapshot, options.roles ? { roles: options.roles } : undefined) as Catalog;
+  const catalogVersion = baseCat.catalogVersion;
 
   const checkConnected = (): void => {
     if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
@@ -394,6 +569,66 @@ export function buildConnection(
 
   const activeCodec = (): Codec =>
     getArrowCodec() && capabilities.codec !== "row_binary" ? capabilities.codec : "row_binary";
+
+  const mergeBudget = (execBudget?: QueryBudget): QueryBudget =>
+    execBudget === undefined ? baseBudget : Object.freeze({ ...baseBudget, ...validateBudget(execBudget) });
+
+  const makeCacheKey = (compiled: Compiled, settings: readonly (readonly [string, string])[], extra = ""): string => {
+    const key: CacheKey = {
+      planHash: compiled.planHash,
+      params: compiled.params as unknown as CacheKey["params"],
+      endpoint,
+      identity,
+      catalogVersion,
+      settings,
+      compilerVersion: compiled.compilerVersion,
+    };
+    return serializeCacheKey(key, extra);
+  };
+
+  const canServerReadGuard = (): boolean => {
+    const rows = capabilities.settings.find((s) => s.name === "max_rows_to_read");
+    const mode = capabilities.settings.find((s) => s.name === "read_overflow_mode");
+    return rows?.changeable === true && (mode?.changeable === true || mode?.value === "throw");
+  };
+
+  async function runPreflightGuard(
+    frame: Fr,
+    compiled: Compiled,
+    budget: QueryBudget,
+    execOptions?: ExecOptions,
+  ): Promise<void> {
+    if (execOptions?.skipEstimate === true) return;
+    const mode = budget.guardMode ?? "auto";
+    const effective = mode === "auto" ? (canServerReadGuard() ? "server" : "preflight") : mode;
+    if (effective !== "preflight") return;
+    if (budget.maxScanRows === undefined && budget.onUnknown !== "deny" && budget.onUnknown !== "confirm") return;
+
+    const estKey = `${compiled.planHash}:${JSON.stringify(compiled.params)}`;
+    let est = estimateCache.get(estKey);
+    if (!est) {
+      est = await executeEstimateCompiled(frame, compiled, execOptions);
+      estimateCache.set(estKey, est);
+    }
+    if (est.unknown.length > 0 && budget.onUnknown === "deny") {
+      fail("E-BUDGET", `Cannot estimate scan cost for source(s): ${est.unknown.join(", ")} (budget.onUnknown = "deny").`, {
+        estimate: est,
+        suggestion: 'Pass { skipEstimate: true } or set budget.onUnknown to "allow".',
+      });
+    }
+    if (est.unknown.length > 0 && budget.onUnknown === "confirm") {
+      fail("E-BUDGET", `Scan estimate unavailable for source(s): ${est.unknown.join(", ")} (budget.onUnknown = "confirm").`, {
+        estimate: est,
+        suggestion: "Confirm execution by passing { skipEstimate: true }.",
+      });
+    }
+    if (budget.maxScanRows !== undefined && est.rows > BigInt(budget.maxScanRows)) {
+      fail("E-BUDGET", `Estimated scan of ${est.rows} rows exceeds budget.maxScanRows (${budget.maxScanRows}).`, {
+        estimate: est,
+        suggestion: sortingKeyHint(frame, snapshot),
+      });
+    }
+  }
 
   /** Shared execution path for `collect`, `head`, and `show` (L6, §9.4, §9.5, §9.6). */
   const makeMetaShared = (
@@ -444,6 +679,12 @@ export function buildConnection(
   const nonNeg = (v: unknown, what: string): number =>
     typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : fail("E-TYPE", `${what}, got ${String(v)}.`);
 
+  const tableNotDetached = (tbl: ResultTable): boolean =>
+    !(IS_DETACHED in (tbl as unknown as Record<symbol, unknown>)) || !(tbl as unknown as TableImpl)[IS_DETACHED]();
+
+  const tableBytes = (tbl: ResultTable): number =>
+    BYTE_SIZE in (tbl as unknown as Record<symbol, unknown>) ? (tbl as unknown as TableImpl)[BYTE_SIZE]() : 512;
+
   async function executeCollect(
     frame: Fr,
     execOptions: (ExecOptions & { readonly maxRows?: number }) | undefined,
@@ -451,26 +692,52 @@ export function buildConnection(
   ): Promise<ResultTable> {
     checkConnected();
     const maxRows = execOptions?.maxRows !== undefined ? nonNeg(execOptions.maxRows, "maxRows must be a non-negative integer") : undefined;
+    const budget = mergeBudget(execOptions?.budget);
 
     const codec = activeCodec();
     const nowIso = nowClock();
+    const nowMs = Date.parse(nowIso);
     const compiled = compileForExec(frame, codec, nowIso);
     const probeCompiled = maxRows !== undefined ? compileForExec(frame.limit(maxRows + 1), codec, nowIso) : compiled;
 
-    const queryId = makeQueryId();
+    const frameCache = cacheOf(frame);
+    const extraSettings: [string, string][] = [
+      ...overflowThrowSettings(capabilities, false),
+      ...budgetServerSettings(budget, capabilities, false),
+    ];
+    if (frameCache?.ttl && capabilities.serverQueryCache) {
+      extraSettings.push(["use_query_cache", "1"]);
+    }
     const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
-    const execQuery: CompiledQuery = useFramed
-      ? { ...probeCompiled, settings: [...probeCompiled.settings, ["framing_output_format", "JSONEachPacketBase64"]] } as unknown as CompiledQuery
-      : (probeCompiled as unknown as CompiledQuery);
+    if (useFramed) extraSettings.push(["framing_output_format", "JSONEachPacketBase64"]);
 
-    const dedupKey = execOptions?.onProgress || execOptions?.verify
-      ? undefined
-      : `${compiled.planHash}:${codec}:${maxRows ?? "all"}:${JSON.stringify(compiled.params)}`;
+    const effectiveSettings = mergeSettings(probeCompiled.settings, extraSettings);
+    const cacheKey = makeCacheKey(compiled, effectiveSettings, `collect:${codec}:${maxRows ?? "all"}`);
+
+    if (frameCache?.ttl && !execOptions?.verify && !execOptions?.onProgress) {
+      const hit = resultCache.get(cacheKey, nowMs, tableNotDetached);
+      if (hit) {
+        return WITH_META in (hit as unknown as Record<symbol, unknown>)
+          ? ((hit as unknown as TableImpl)[WITH_META]({ cache: "memory" }) as unknown as ResultTable)
+          : hit;
+      }
+    }
+
+    await runPreflightGuard(frame, compiled, budget, execOptions);
+
+    const queryId = makeQueryId();
+    const execQuery: CompiledQuery = { ...probeCompiled, settings: effectiveSettings } as unknown as CompiledQuery;
+    const dedupKey = execOptions?.onProgress || execOptions?.verify ? undefined : cacheKey;
 
     const runOne = async (query: CompiledQuery, signal: AbortSignal, runCompiledChecks: boolean, small: boolean): Promise<ResultTable> => {
       if (runCompiledChecks) await runChecks(transport, compiled.checks, signal);
       const startMs = Date.now();
-      const response = await transport.execute({ queryId, query, small, signal });
+      let response: Awaited<ReturnType<Transport["execute"]>>;
+      try {
+        response = await transport.execute({ queryId, query, small, signal });
+      } catch (err) {
+        enrichBudgetError(err, frame, snapshot);
+      }
 
       let serverProgressSeen = false;
       const progressTask =
@@ -483,8 +750,13 @@ export function buildConnection(
             })()
           : undefined;
 
-      const bytes = await readAllBatches(response.batches);
-      if (progressTask) await progressTask;
+      let bytes: Uint8Array;
+      try {
+        bytes = await readAllBatches(response.batches);
+        if (progressTask) await progressTask;
+      } catch (err) {
+        enrichBudgetError(err, frame, snapshot);
+      }
 
       const meta = makeMetaShared(queryId, frame, compiled, responseMeta.get(response));
       const decoded = decodeVerified(response, bytes, meta, expectedColumnsOf(frame));
@@ -513,7 +785,8 @@ export function buildConnection(
         if (execOptions?.verify === "differential") {
           const unrewrittenFrame = maxRows !== undefined ? frame.limit(maxRows + 1) : frame;
           const unrewritten = compileForExec(unrewrittenFrame, codec, nowIso, false);
-          const baseline = await runOne(unrewritten as unknown as CompiledQuery, signal, false, smallHint || codec === "row_binary");
+          const unrewrittenQuery: CompiledQuery = { ...unrewritten, settings: mergeSettings(unrewritten.settings, extraSettings) } as unknown as CompiledQuery;
+          const baseline = await runOne(unrewrittenQuery, signal, false, smallHint || codec === "row_binary");
           if (!tablesEqual(primary, baseline, primary.meta.order === "total")) {
             fail("E-INTERNAL", "Differential verification failed: rewritten and unrewritten queries returned different results (L3).");
           }
@@ -522,6 +795,11 @@ export function buildConnection(
       },
       { key: dedupKey, slot: execOptions?.slot, signal: execOptions?.signal },
     );
+
+    if (frameCache?.ttl && !deduped && !execOptions?.verify) {
+      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
+      if (ttlMs > 0) resultCache.set(cacheKey, decoded, tableBytes(decoded), nowMs + ttlMs);
+    }
 
     if (deduped && decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
       return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
@@ -549,13 +827,26 @@ export function buildConnection(
         });
       }
     }
+    const budget = mergeBudget(execOptions?.budget);
     const compiled = compileForExec(frame.limit(1), "row_binary", nowClock());
+    await runPreflightGuard(frame, compiled, budget, execOptions);
+    const settings = mergeSettings(compiled.settings, [
+      ...overflowThrowSettings(capabilities, false),
+      ...budgetServerSettings(budget, capabilities, false),
+    ]);
+    const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
     const { value } = await scheduler.run(
       async (signal) => {
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const response = await transport.execute({ queryId, query: compiled as unknown as CompiledQuery, small: true, signal });
-        const bytes = await readAllBatches(response.batches);
+        let response: Awaited<ReturnType<Transport["execute"]>>;
+        let bytes: Uint8Array;
+        try {
+          response = await transport.execute({ queryId, query: execQuery, small: true, signal });
+          bytes = await readAllBatches(response.batches);
+        } catch (err) {
+          enrichBudgetError(err, frame, snapshot);
+        }
         const table = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled, undefined, false), expectedColumnsOf(frame));
         verifyRowCount(response, table.numRows);
         if (column === undefined && table.columns.length !== 1) {
@@ -571,6 +862,7 @@ export function buildConnection(
 
   function executeStream(frame: Fr, execOptions?: ExecOptions): AsyncIterableIterator<ResultTable> {
     checkConnected();
+    const budget = mergeBudget(execOptions?.budget);
     const arrow = getArrowCodec();
     const codec = activeCodec();
     const expectedCols = expectedColumnsOf(frame);
@@ -578,12 +870,23 @@ export function buildConnection(
     return (async function* (): AsyncIterableIterator<ResultTable> {
       checkConnected();
       const compiled = compileForExec(frame, codec, nowClock());
+      await runPreflightGuard(frame, compiled, budget, execOptions);
+      const settings = mergeSettings(compiled.settings, [
+        ...overflowThrowSettings(capabilities, false),
+        ...budgetServerSettings(budget, capabilities, false),
+      ]);
+      const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
       const lease = await scheduler.acquire({ slot: execOptions?.slot, signal: execOptions?.signal });
       try {
         await runChecks(transport, compiled.checks, lease.signal);
         const queryId = makeQueryId();
         const startMs = Date.now();
-        const response = await transport.execute({ queryId, query: compiled as unknown as CompiledQuery, small: codec === "row_binary", signal: lease.signal });
+        let response: Awaited<ReturnType<Transport["execute"]>>;
+        try {
+          response = await transport.execute({ queryId, query: execQuery, small: codec === "row_binary", signal: lease.signal });
+        } catch (err) {
+          enrichBudgetError(err, frame, snapshot);
+        }
         const meta = makeMetaShared(queryId, frame, compiled);
 
         if (response.codec !== "row_binary" && response.codec !== "json_compact" && arrow?.createBatchDecoder) {
@@ -631,9 +934,7 @@ export function buildConnection(
     return value;
   }
 
-  async function executeEstimate(frame: Fr, execOptions?: ExecOptions): Promise<Estimate> {
-    checkConnected();
-    const compiled = compileForExec(frame, "row_binary", nowClock());
+  async function executeEstimateCompiled(frame: Fr, compiled: Compiled, execOptions?: ExecOptions): Promise<Estimate> {
     const sources = collectSources(frame.node);
     const { value } = await scheduler.run(
       async (signal) => {
@@ -653,6 +954,12 @@ export function buildConnection(
       { slot: execOptions?.slot, signal: execOptions?.signal },
     );
     return value;
+  }
+
+  async function executeEstimate(frame: Fr, execOptions?: ExecOptions): Promise<Estimate> {
+    checkConnected();
+    const compiled = compileForExec(frame, "row_binary", nowClock());
+    return executeEstimateCompiled(frame, compiled, execOptions);
   }
 
   async function executeExplain(frame: Fr, execOptions?: ExecOptions & { readonly indexes?: boolean }): Promise<string> {
@@ -680,6 +987,350 @@ export function buildConnection(
     return value;
   }
 
+  async function executeValues(
+    frame: Fr,
+    column: unknown,
+    rawOptions?: ValuesOptions & ExecOptions,
+  ): Promise<ValueList> {
+    checkConnected();
+    if (typeof column !== "string" || !column) fail("E-TYPE", `values() takes a column name string, not ${typeof column}.`);
+    const opts = rawOptions ?? {};
+    const counts = opts.counts === undefined ? true : typeof opts.counts === "boolean" ? opts.counts : fail("E-TYPE", "values({ counts }) must be true or false.");
+    const order = opts.order === undefined ? (counts ? "count" : "value") : opts.order === "count" || opts.order === "value" ? opts.order : fail("E-TYPE", `values({ order }) must be "count" or "value", not ${String(opts.order)}.`);
+    if (!counts && order === "count") fail("E-TYPE", 'values({ counts: false, order: "count" }) cannot order by count without counts.');
+    const limit = opts.limit === undefined ? 100 : nonNeg(opts.limit, "values({ limit }) must be a non-negative integer");
+    const scan = opts.scan === undefined ? "bounded" : opts.scan === "bounded" || opts.scan === "full" ? opts.scan : fail("E-TYPE", `values({ scan }) must be "bounded" or "full", not ${String(opts.scan)}.`);
+
+    const budget = mergeBudget(opts.budget);
+    const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
+    const base = scan === "bounded" ? boundFrame(frame, discoveryRows) : frame;
+
+    const searchOpts = {
+      ...(opts.search !== undefined ? { search: opts.search } : {}),
+      ...(opts.match !== undefined ? { match: opts.match } : {}),
+      ...(opts.ignoreCase !== undefined ? { ignoreCase: opts.ignoreCase } : {}),
+      ...(opts.dropNull !== undefined ? { dropNull: opts.dropNull } : {}),
+    };
+    const queryFrame = (
+      counts
+        ? base.valueCounts(column, { ...searchOpts, order })
+        : base.distinctValues(column, searchOpts)
+    ).limit(limit + 1);
+
+    const codec = activeCodec();
+    const nowIso = nowClock();
+    const nowMs = Date.parse(nowIso);
+    const compiled = compileForExec(queryFrame, codec, nowIso);
+    const frameCache = cacheOf(frame);
+    const isBounded = scan === "bounded";
+    const extraSettings: [string, string][] = [
+      ...overflowThrowSettings(capabilities, isBounded),
+      ...budgetServerSettings(budget, capabilities, isBounded),
+    ];
+    if (frameCache?.ttl && capabilities.serverQueryCache) extraSettings.push(["use_query_cache", "1"]);
+    const settings = mergeSettings(compiled.settings, extraSettings);
+    const cacheKey = makeCacheKey(compiled, settings, `values:${column}:${limit}:${counts}:${scan}`);
+
+    if (frameCache?.ttl && !opts.verify) {
+      const hit = valuesCache.get(cacheKey, nowMs);
+      if (hit) {
+        return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
+      }
+    }
+
+    if (!isBounded) await runPreflightGuard(queryFrame, compiled, budget, opts);
+
+    const queryId = makeQueryId();
+    const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
+    const { value: list, deduped } = await scheduler.run(
+      async (signal) => {
+        await runChecks(transport, compiled.checks, signal);
+        let response: Awaited<ReturnType<Transport["execute"]>>;
+        let bytes: Uint8Array;
+        try {
+          response = await transport.execute({ queryId, query: execQuery, small: true, signal });
+          bytes = await readAllBatches(response.batches);
+        } catch (err) {
+          enrichBudgetError(err, frame, snapshot);
+        }
+        const wireInfo = responseMeta.get(response);
+        const baseMeta = makeMetaShared(queryId, queryFrame, compiled, wireInfo);
+        const table = decodeVerified(response, bytes, baseMeta, expectedColumnsOf(queryFrame));
+        const limitHit = table.numRows > limit;
+        const takeRows = Math.min(table.numRows, limit);
+        const valCol = table.col("value" as never);
+        const cntCol = counts ? table.col("count" as never) : undefined;
+
+        let totalSeen = 0n;
+        if (cntCol) {
+          for (let r = 0; r < table.numRows; r++) totalSeen += BigInt(cntCol.get(r) as bigint | number);
+        }
+        const items: ValueItem<unknown>[] = [];
+        for (let r = 0; r < takeRows; r++) {
+          const val = valCol.get(r);
+          if (cntCol) {
+            items.push(Object.freeze({ value: val, count: BigInt(cntCol.get(r) as bigint | number) }));
+          } else {
+            items.push(Object.freeze({ value: val }));
+          }
+        }
+
+        const searchParam = opts.search instanceof Placeholder ? opts.search : undefined;
+        const hasActiveSearch =
+          opts.search !== undefined &&
+          !(searchParam !== undefined && !searchParam.required && !compiled.params.some((p) => p.name === searchParam.name));
+        const boundHit =
+          isBounded &&
+          ((wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)) ||
+            (counts && totalSeen >= BigInt(discoveryRows)));
+
+        let complete: Completeness;
+        if (limitHit || boundHit || hasActiveSearch) {
+          complete = false;
+        } else if (
+          baseMeta.complete === "unknown" ||
+          (isBounded && wireInfo?.summary?.rowsRead === undefined && !allLeafTablesKnownUnder(frame.node, snapshot, discoveryRows))
+        ) {
+          complete = "unknown";
+        } else {
+          complete = true;
+        }
+
+        const meta: ResultMeta = Object.freeze({
+          ...baseMeta,
+          complete,
+          ...(limitHit && !baseMeta.incomplete ? { incomplete: Object.freeze({ reason: "limit" as const }) } : {}),
+        });
+        const field = frame.info().fields.find((f) => f.name === column);
+        return Object.freeze({
+          column,
+          domain: field?.domain ?? Object.freeze({}),
+          values: Object.freeze(items),
+          complete,
+          readAt: nowIso,
+          meta,
+        });
+      },
+      { key: opts.verify ? undefined : cacheKey, slot: opts.slot, signal: opts.signal },
+    );
+
+    if (frameCache?.ttl && !deduped && !opts.verify) {
+      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
+      if (ttlMs > 0) valuesCache.set(cacheKey, list, 256 + list.values.length * 64, nowMs + ttlMs);
+    }
+
+    if (deduped) {
+      return Object.freeze({ ...list, meta: Object.freeze({ ...list.meta, cache: "inflight" as const }) });
+    }
+    return list;
+  }
+
+  async function executeDescribe(
+    frame: Fr,
+    rawOptions?: DescribeOptions<Record<string, never>> & ExecOptions,
+  ): Promise<Profile> {
+    checkConnected();
+    const opts = rawOptions ?? {};
+    const top = opts.top === undefined ? 5 : nonNeg(opts.top, "describe({ top }) must be a non-negative integer");
+    const exact = opts.exact === undefined ? false : typeof opts.exact === "boolean" ? opts.exact : fail("E-TYPE", "describe({ exact }) must be true or false.");
+    const scan = opts.scan === undefined ? "bounded" : opts.scan === "bounded" || opts.scan === "full" ? opts.scan : fail("E-TYPE", `describe({ scan }) must be "bounded" or "full", not ${String(opts.scan)}.`);
+
+    // Resolve schema columns (typed frame offline, or dynamic frame via DESCRIBE).
+    const allCols: readonly { readonly name: string; readonly typeText: string; readonly dtype: ChDtype }[] =
+      frame.cols.length > 0
+        ? frame.cols.map((c) => {
+            const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
+            return { name: c.name, typeText, dtype: parseDtype(typeText) };
+          })
+        : await executeSchema(frame, opts);
+
+    let targetCols = allCols;
+    if (opts.columns !== undefined) {
+      if (!Array.isArray(opts.columns) || !opts.columns.length) fail("E-TYPE", "describe({ columns }) must be a non-empty array of column names.");
+      const byName = new Map(allCols.map((c) => [c.name, c]));
+      targetCols = opts.columns.map((name) => {
+        if (typeof name !== "string") fail("E-TYPE", "describe({ columns }) entries must be strings.");
+        const found = byName.get(name);
+        if (!found) fail("E-NAME", `Frame has no column ${JSON.stringify(name)}.`, { suggestion: `Available columns: ${allCols.map((c) => c.name).join(", ")}.` });
+        return found;
+      });
+    }
+
+    const budget = mergeBudget(opts.budget);
+    const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
+    const isBounded = scan === "bounded";
+    const base = isBounded ? boundFrame(frame, discoveryRows) : frame;
+
+    const nowIso = nowClock();
+    const nowMs = Date.parse(nowIso);
+    const compiled = compileForExec(base, "row_binary", nowIso);
+    const frameCache = cacheOf(frame);
+    const extraSettings: [string, string][] = [
+      ...overflowThrowSettings(capabilities, isBounded),
+      ...budgetServerSettings(budget, capabilities, isBounded),
+    ];
+    if (frameCache?.ttl && capabilities.serverQueryCache) extraSettings.push(["use_query_cache", "1"]);
+    const settings = mergeSettings(compiled.settings, extraSettings);
+    const colKey = targetCols.map((c) => c.name).join(",");
+    const cacheKey = makeCacheKey(compiled, settings, `describe:${colKey}:${top}:${exact}:${scan}`);
+
+    if (frameCache?.ttl && !opts.verify) {
+      const hit = describeCache.get(cacheKey, nowMs);
+      if (hit) {
+        return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
+      }
+    }
+
+    if (!isBounded) await runPreflightGuard(base, compiled, budget, opts);
+
+    const loadFactor = Math.max(100, Math.min(top * 10, 10_000));
+    const exprs: string[] = ["count() AS `_chdf_rows`"];
+    for (let i = 0; i < targetCols.length; i++) {
+      const col = targetCols[i]!;
+      const ref = `_chdf_d.${quoteIdent(col.name)}`;
+      const core = unwrapDtype(col.dtype);
+      exprs.push(`countIf(isNull(${ref})) AS \`_chdf_null_${i}\``);
+      if (core.kind === "float") exprs.push(`countIf(isNaN(${ref})) AS \`_chdf_nan_${i}\``);
+      exprs.push(`${exact ? "uniqExact" : "uniq"}(${ref}) AS \`_chdf_dist_${i}\``);
+      if (isOrderable(core)) {
+        if (core.kind === "float") {
+          exprs.push(`minOrNull(if(isNaN(${ref}), NULL, ${ref})) AS \`_chdf_min_${i}\``);
+          exprs.push(`maxOrNull(if(isNaN(${ref}), NULL, ${ref})) AS \`_chdf_max_${i}\``);
+        } else {
+          exprs.push(`minOrNull(${ref}) AS \`_chdf_min_${i}\``);
+          exprs.push(`maxOrNull(${ref}) AS \`_chdf_max_${i}\``);
+        }
+      }
+      if (isNumeric(core)) exprs.push(`avgOrNull(toFloat64(${ref})) AS \`_chdf_mean_${i}\``);
+      if (top > 0 && core.kind !== "opaque") exprs.push(`topK(${top}, ${loadFactor}, 'counts')(${ref}) AS \`_chdf_top_${i}\``);
+    }
+
+    const sqlText = `SELECT ${exprs.join(", ")} FROM (${compiled.sql}) AS _chdf_d`;
+    const queryId = makeQueryId();
+    const execQuery: CompiledQuery = {
+      ...compiled,
+      sql: sqlText,
+      wireSql: `${sqlText} FORMAT RowBinaryWithNamesAndTypes`,
+      codec: "row_binary",
+      settings,
+    } as unknown as CompiledQuery;
+
+    const { value: profile, deduped } = await scheduler.run(
+      async (signal) => {
+        await runChecks(transport, compiled.checks, signal);
+        let response: Awaited<ReturnType<Transport["execute"]>>;
+        let bytes: Uint8Array;
+        try {
+          response = await transport.execute({ queryId, query: execQuery, small: true, signal });
+          bytes = await readAllBatches(response.batches);
+        } catch (err) {
+          enrichBudgetError(err, frame, snapshot);
+        }
+        const wireInfo = responseMeta.get(response);
+        const raw = decodeRowBinaryRaw(bytes);
+        verifyRowCount(response, raw.rows);
+        const byCol = new Map(raw.columns.map((c) => [c.info.name, c]));
+        const readCell = (name: string): unknown => {
+          const c = byCol.get(name);
+          if (!c || raw.rows === 0) return null;
+          if (c.validity && (c.validity[0]! & 1) === 0) return null;
+          return c.readValue(0);
+        };
+
+        const rows = BigInt((readCell("_chdf_rows") as bigint | number | null) ?? 0);
+        const summaries: ColumnSummary[] = targetCols.map((col, i) => {
+          const core = unwrapDtype(col.dtype);
+          const nulls = BigInt((readCell(`_chdf_null_${i}`) as bigint | number | null) ?? 0);
+          const nans = core.kind === "float" ? BigInt((readCell(`_chdf_nan_${i}`) as bigint | number | null) ?? 0) : undefined;
+          const distCount = BigInt((readCell(`_chdf_dist_${i}`) as bigint | number | null) ?? 0);
+          const minRaw = isOrderable(core) ? readCell(`_chdf_min_${i}`) : null;
+          const maxRaw = isOrderable(core) ? readCell(`_chdf_max_${i}`) : null;
+          const minVal = minRaw !== null ? canonicalTextValue(minRaw) : null;
+          const maxVal = maxRaw !== null ? canonicalTextValue(maxRaw) : null;
+          const meanRaw = isNumeric(core) ? readCell(`_chdf_mean_${i}`) : null;
+          const meanVal = meanRaw !== null ? Number(meanRaw) : undefined;
+
+          const topItems: { readonly value: CanonicalText | null; readonly count: CanonicalText; readonly _n: bigint }[] = [];
+          if (top > 0 && core.kind !== "opaque") {
+            const rawTop = readCell(`_chdf_top_${i}`) as readonly (readonly [unknown, bigint | number, bigint | number])[] | null;
+            if (Array.isArray(rawTop)) {
+              for (const tup of rawTop) {
+                const cnt = BigInt(tup[1]);
+                topItems.push({ value: canonicalTextValue(tup[0]), count: String(cnt) as CanonicalText, _n: cnt });
+              }
+            }
+            if (nulls > 0n) {
+              topItems.push({ value: null, count: String(nulls) as CanonicalText, _n: nulls });
+            }
+            topItems.sort((a, b) => {
+              if (b._n !== a._n) return b._n > a._n ? 1 : -1;
+              if (a.value === b.value) return 0;
+              if (a.value === null) return 1;
+              if (b.value === null) return -1;
+              return a.value < b.value ? -1 : 1;
+            });
+          }
+          const topFinal: readonly DomainValue[] = Object.freeze(
+            topItems.slice(0, top).map(({ value, count }) => Object.freeze({ value, count })),
+          );
+
+          return Object.freeze({
+            column: col.name,
+            typeText: col.typeText,
+            nulls,
+            ...(nans !== undefined ? { nans } : {}),
+            distinct: Object.freeze({ count: distCount, exact }),
+            ...(minVal !== null ? { min: minVal } : {}),
+            ...(maxVal !== null ? { max: maxVal } : {}),
+            ...(meanVal !== undefined ? { mean: meanVal } : {}),
+            top: topFinal,
+          });
+        });
+
+        const baseMeta = makeMetaShared(queryId, base, compiled, wireInfo);
+        const boundHit =
+          isBounded &&
+          (rows >= BigInt(discoveryRows) ||
+            (wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)));
+        let complete: Completeness;
+        if (boundHit) {
+          complete = false;
+        } else if (
+          baseMeta.complete === "unknown" ||
+          (isBounded && wireInfo?.summary?.rowsRead === undefined && !allLeafTablesKnownUnder(frame.node, snapshot, discoveryRows))
+        ) {
+          complete = "unknown";
+        } else {
+          complete = true;
+        }
+        const approx: readonly ("distinct" | "top")[] = Object.freeze([
+          ...(exact ? ([] as const) : (["distinct"] as const)),
+          ...(top > 0 ? (["top"] as const) : ([] as const)),
+        ]);
+        const meta: ResultMeta = Object.freeze({ ...baseMeta, complete });
+        return Object.freeze({
+          rows,
+          columns: Object.freeze(summaries),
+          complete,
+          approximate: approx,
+          readAt: nowIso,
+          meta,
+        });
+      },
+      { key: opts.verify ? undefined : cacheKey, slot: opts.slot, signal: opts.signal },
+    );
+
+    if (frameCache?.ttl && !deduped && !opts.verify) {
+      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
+      if (ttlMs > 0) describeCache.set(cacheKey, profile, 512 + profile.columns.length * 256, nowMs + ttlMs);
+    }
+
+    if (deduped) {
+      return Object.freeze({ ...profile, meta: Object.freeze({ ...profile.meta, cache: "inflight" as const }) });
+    }
+    return profile;
+  }
+
   const exec: FrameExecutor = {
     collect: (frame, execOptions) => executeCollect(frame, execOptions, false),
 
@@ -702,32 +1353,50 @@ export function buildConnection(
           return executeEstimate(frame, args[0] as ExecOptions | undefined);
         case "explain":
           return executeExplain(frame, args[0] as (ExecOptions & { readonly indexes?: boolean }) | undefined);
+        case "values":
+          return executeValues(frame, args[0], args[1] as (ValuesOptions & ExecOptions) | undefined);
+        case "describe":
+          return executeDescribe(frame, args[0] as (DescribeOptions<Record<string, never>> & ExecOptions) | undefined);
         case "toArrow": {
           checkConnected();
           const arrow = getArrowCodec();
           if (!arrow) notYet("Frame.toArrow()", 'Import "chdf/arrow" to enable ArrowStream encoding and decoding.');
           const execOptions = args[0] as ExecOptions | undefined;
+          const budget = mergeBudget(execOptions?.budget);
           const codec = activeCodec();
           const compiled = compileForExec(frame, codec, nowClock());
           const queryId = makeQueryId();
-          return scheduler
-            .run(
-              async (signal) => {
-                await runChecks(transport, compiled.checks, signal);
-                const response = await transport.execute({ queryId, query: compiled as unknown as CompiledQuery, small: codec === "row_binary", signal });
-                const bytes = await readAllBatches(response.batches);
-                if (response.codec !== "row_binary" && response.codec !== "json_compact") {
-                  const bad = arrow.checkFraming(bytes);
-                  if (bad) fail("E-STREAM-TRUNCATED", bad);
-                  return bytes;
-                }
-                const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled));
-                verifyRowCount(response, tbl.numRows);
-                return arrow.encode(tbl);
-              },
-              { slot: execOptions?.slot, signal: execOptions?.signal },
-            )
-            .then((r) => r.value);
+          const settings = mergeSettings(compiled.settings, [
+            ...overflowThrowSettings(capabilities, false),
+            ...budgetServerSettings(budget, capabilities, false),
+          ]);
+          const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
+          return runPreflightGuard(frame, compiled, budget, execOptions).then(() =>
+            scheduler
+              .run(
+                async (signal) => {
+                  await runChecks(transport, compiled.checks, signal);
+                  let response: Awaited<ReturnType<Transport["execute"]>>;
+                  let bytes: Uint8Array;
+                  try {
+                    response = await transport.execute({ queryId, query: execQuery, small: codec === "row_binary", signal });
+                    bytes = await readAllBatches(response.batches);
+                  } catch (err) {
+                    enrichBudgetError(err, frame, snapshot);
+                  }
+                  if (response.codec !== "row_binary" && response.codec !== "json_compact") {
+                    const bad = arrow.checkFraming(bytes);
+                    if (bad) fail("E-STREAM-TRUNCATED", bad);
+                    return bytes;
+                  }
+                  const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled));
+                  verifyRowCount(response, tbl.numRows);
+                  return arrow.encode(tbl);
+                },
+                { slot: execOptions?.slot, signal: execOptions?.signal },
+              )
+              .then((r) => r.value),
+          );
         }
         default:
           return notYet(`Frame.${name}()`);
@@ -736,9 +1405,9 @@ export function buildConnection(
   };
 
   // Build underlying offline Catalog and attach our executor to every table and derived frame.
-  const wrapCatalog = (baseCat: Catalog, roles?: readonly RoleOverlay[]): Connection => {
+  const wrapCatalog = (cat: Catalog, roles?: readonly RoleOverlay[]): Connection => {
     const db = Object.create(null) as Record<string, Record<string, Table | UnopenedTable>>;
-    const baseDb = baseCat.db as unknown as Record<string, Record<string, Table>>;
+    const baseDb = cat.db as unknown as Record<string, Record<string, Table>>;
     for (const dbName of Object.keys(baseDb)) {
       const tblMap = Object.create(null) as Record<string, Table | UnopenedTable>;
       const srcTbls = baseDb[dbName]!;
@@ -752,7 +1421,7 @@ export function buildConnection(
 
     const conn: Record<string, unknown> = {
       db: frozenDb,
-      catalogVersion: baseCat.catalogVersion,
+      catalogVersion: cat.catalogVersion,
       capabilities,
 
       table: takes("table", 2, (database: unknown, tableName: unknown) => {
@@ -772,14 +1441,14 @@ export function buildConnection(
         });
       }),
 
-      frame: takes("frame", 1, (plan: unknown) => attachFrame((baseCat.frame as unknown as (p: unknown) => Fr)(plan), exec)),
+      frame: takes("frame", 1, (plan: unknown) => attachFrame((cat.frame as unknown as (p: unknown) => Fr)(plan), exec)),
 
       annotate: takes("annotate", 1, (overlays: unknown) => {
-        const nextCat = (baseCat.annotate as (o: unknown) => Catalog)(overlays);
+        const nextCat = (cat.annotate as (o: unknown) => Catalog)(overlays);
         return wrapCatalog(nextCat, [...(roles ?? []), ...((overlays as readonly RoleOverlay[]) ?? [])]);
       }),
 
-      info: takes("info", 0, () => baseCat.info()),
+      info: takes("info", 0, () => cat.info()),
 
       attach: takes("attach", 1, (frame: unknown) => {
         if (!(frame instanceof Fr)) fail("E-TYPE", "attach() takes a Frame.");
@@ -843,6 +1512,11 @@ export function buildConnection(
 
       disconnect: takes("disconnect", 0, async (): Promise<void> => {
         disconnected = true;
+        resultCache.clear();
+        valuesCache.clear();
+        describeCache.clear();
+        estimateCache.clear();
+        schemaCache.clear();
         scheduler.abortAll();
       }),
     };
@@ -850,7 +1524,6 @@ export function buildConnection(
     return Object.freeze(conn) as unknown as Connection;
   };
 
-  const baseCat = buildCatalog(snapshot, options.roles ? { roles: options.roles } : undefined) as Catalog;
   return wrapCatalog(baseCat, options.roles);
 }
 
@@ -860,6 +1533,8 @@ export function connectImpl(options: unknown): Promise<Connection> {
     fail("E-TYPE", "connect() takes an options record with { url }.");
   }
   const opts = options as ConnectOptions;
+  const validatedBudget = opts.budget !== undefined ? validateBudget(opts.budget) : undefined;
+  const validatedCache = opts.cache !== undefined ? validateCacheOptions(opts.cache) : undefined;
   const transport =
     opts.transport ??
     createDirectTransport({
@@ -878,6 +1553,10 @@ export function connectImpl(options: unknown): Promise<Connection> {
       ...(opts.roles ? { roles: opts.roles } : {}),
       ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
       ...(opts.databases ? { databases: opts.databases } : {}),
+      ...(validatedBudget ? { budget: validatedBudget } : {}),
+      ...(validatedCache ? { cache: validatedCache } : {}),
+      ...(opts.url ? { endpoint: opts.url } : {}),
+      ...(opts.auth ? { auth: opts.auth } : {}),
     });
   })();
 }

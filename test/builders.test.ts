@@ -514,6 +514,8 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Frame.schema": [() => syncMockConnection(snapshot).attach(probe)],
     "Frame.estimate": [() => syncMockConnection(snapshot).attach(probe)],
     "Frame.explain": [() => syncMockConnection(snapshot).attach(probe)],
+    "Frame.values": [() => syncMockConnection(snapshot).attach(probe), "s"],
+    "Frame.describe": [() => syncMockConnection(snapshot).attach(probe)],
     "Frame.collect": [() => syncMockConnection(snapshot).attach(probe)],
     "Frame.head": [() => syncMockConnection(snapshot).attach(probe), 5],
     "Frame.show": [() => syncMockConnection(snapshot).attach(probe), 5],
