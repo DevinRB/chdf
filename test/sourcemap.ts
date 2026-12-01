@@ -141,7 +141,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\bWHERE\b/, planKind("filter", "aggregate", "join"), "WHERE");
   scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
   scan(/ ON \(/, planKind("join", "aggregate"), "the keys of a join");
-  scan(/\bGROUP BY\b/, planKind("aggregate"), "GROUP BY");
+  scan(/\bGROUP BY\b/, planKind("aggregate", "latestBy"), "GROUP BY");
   scan(/\bHAVING\b/, planKind("filter", "join", "aggregate"), "HAVING");
   // Inside the clause of a window (` OVER (`), its order is the window's, written beside each reduction it holds (decision 0070), or a resample fill's (decision 0085).
   const inWindow = (offset: number): boolean => {

@@ -1,0 +1,16 @@
+-- ci-latest: How did each workflow's latest run end, and how did its duration change from the run before it?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .assign(delta_s: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])))
+--     .latestBy(key: [workflow], orderBy: [created_at.asc(), id.asc()])
+--     .select(workflow: workflow, id: id, created_at: created_at, conclusion: conclusion, duration_s: duration_s, delta_s: delta_s)
+--     .sortBy(workflow.asc())
+-- plan 346c1ffcd5aae3fc4f5cdc10ea14feab
+SELECT tupleElement(_chdf_2.`_chdf_b0`, 2) AS `workflow`, tupleElement(_chdf_2.`_chdf_b0`, 1) AS `id`, tupleElement(_chdf_2.`_chdf_b0`, 5) AS `created_at`, tupleElement(_chdf_2.`_chdf_b0`, 4) AS `conclusion`, tupleElement(_chdf_2.`_chdf_b0`, 6) AS `duration_s`, tupleElement(_chdf_2.`_chdf_b0`, 7) AS `delta_s` FROM (SELECT argMax(tuple(_chdf_1.`_chdf_a0`, _chdf_1.`_chdf_a1`, _chdf_1.`_chdf_a2`, _chdf_1.`_chdf_a3`, _chdf_1.`_chdf_a4`, _chdf_1.`_chdf_a5`, _chdf_1.`_chdf_a6`), tuple(_chdf_1.`_chdf_a4`, _chdf_1.`_chdf_a0`)) AS `_chdf_b0` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`event` AS `_chdf_a2`, _chdf_0.`conclusion` AS `_chdf_a3`, _chdf_0.`created_at` AS `_chdf_a4`, _chdf_0.`duration_s` AS `_chdf_a5`, (_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS `_chdf_a6` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 GROUP BY _chdf_1.`_chdf_a1`) AS _chdf_2 ORDER BY tupleElement(_chdf_2.`_chdf_b0`, 2) ASC NULLS LAST
+-- on the fixture:
+--   workflow	id	created_at	conclusion	duration_s	delta_s
+--   ci	111	2026-11-25 08:00:00	success	49	-13
+--   dependabot-updates	109	2026-11-24 07:00:00	success	53	-2
+--   dogfood	106	2026-11-24 06:00:00	success	34	4

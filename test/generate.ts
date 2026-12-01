@@ -113,6 +113,19 @@ export type Step =
       readonly fill?: "none" | "zero" | "locf" | "linear" | { readonly policy: "zero" | "locf" | "linear"; readonly stalenessCap: string };
       readonly measures: readonly NamedX[];
     }
+  /** `latestBy({ key, orderBy })`: one whole row per key, last in `orderBy` (T4, S10). */
+  | {
+      readonly verb: "latestBy";
+      readonly key: readonly string[];
+      readonly orderBy: readonly SortSpec[];
+    }
+  /** `withRoles({ entityKey, eventTime, tieBreakSeq })`: sets frame roles for §8.5 defaults. It writes no SQL. */
+  | {
+      readonly verb: "setRoles";
+      readonly entityKey?: readonly string[];
+      readonly eventTime?: string;
+      readonly tieBreakSeq?: string;
+    }
   | {
       readonly verb: "join";
       readonly how: "inner" | "left" | "semi" | "anti";
@@ -471,6 +484,23 @@ export function applyStep(frame: Fr, step: Step): Fr {
         ...(step.fill !== undefined ? { fill: step.fill } : {}),
       }).agg(measures);
     }
+    case "latestBy":
+      return frame.latestBy({
+        key: step.key.length === 1 ? step.key[0]! : [...step.key],
+        orderBy: step.orderBy.map((key) =>
+          typeof key.by !== "string"
+            ? { by: build(key.by, frame.c), ...(key.dir ? { dir: key.dir } : {}), ...(key.nulls ? { nulls: key.nulls } : {}) }
+            : !key.dir && !key.nulls
+              ? key.by
+              : { by: key.by, ...(key.dir ? { dir: key.dir } : {}), ...(key.nulls ? { nulls: key.nulls } : {}) },
+        ),
+      });
+    case "setRoles":
+      return frame.withRoles({
+        ...(step.entityKey ? { entityKeys: [...step.entityKey] } : {}),
+        ...(step.eventTime ? { eventTime: step.eventTime } : {}),
+        ...(step.tieBreakSeq ? { tieBreakSeq: step.tieBreakSeq } : {}),
+      });
     case "join":
       return frame.join(applySteps(tableOf(beneath(frame)), step.right), {
         on: [...step.on],
@@ -1648,6 +1678,148 @@ export function resampleCase(seed: number): Case {
 }
 
 /**
+ * A case exercising T4 ordered row operations: `shift`, `diff`, `pctChange` (S1, §8.5 default `by`/`orderBy`,
+ * lag/lead, S2 `NULL`/`NaN` ordering, S5 partitions, S18 filter-after-shift staging) and `latestBy` (S10
+ * single-row atomicity, unique & fallback tie-break across `NULL`/`NaN`/`Array`/`Map`, mixed directions, empty input).
+ */
+export function orderedRowCase(seed: number): Case {
+  const next = rng(seed ^ 0x7410b9e3);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const isLatest = next() < 0.45;
+  const keyType = pick(["String", "Nullable(String)", "Nullable(Float64)", "LowCardinality(Nullable(String))", "Int32"] as const);
+  const ordType = pick(["DateTime64(3, 'UTC')", "Nullable(DateTime64(3, 'UTC'))", "Nullable(Float64)", "Int32", "Nullable(Int32)"] as const);
+  const valType = pick(["Int32", "Nullable(Int32)", "Float64", "Nullable(Float64)", "Decimal(9, 2)"] as const);
+  const extraType = isLatest
+    ? pick(["Nullable(String)", "Nullable(Float64)", "Array(Nullable(Int32))", "Map(String, Nullable(String))", "LowCardinality(Nullable(String))"] as const)
+    : pick(["Nullable(String)", "LowCardinality(Nullable(String))", "Date", "Enum8('open' = 1, 'paid' = 2, 'it\\'s' = 3)", "UUID"] as const);
+  const columns: [string, string][] = [
+    ["g", keyType],
+    ["ts", ordType],
+    ["seq", "Int32"],
+    ["v", valType],
+    ["x", extraType],
+  ];
+
+  const rowCount = next() < 0.08 ? 0 : 1 + Math.floor(next() * 7);
+  const tsPool: readonly V[] =
+    ordType.includes("DateTime64")
+      ? ["2026-01-01T00:00:00.000Z", "2026-01-01T00:00:01.250Z", "2026-01-01T00:00:02.500Z", "2026-01-01T00:00:05.000Z"]
+      : ordType.includes("Float")
+        ? [-2.5, -0, 0, 1.5, NaN, 10]
+        : [-5, 0, 1, 2, 7];
+  const rows: (V | null)[][] = [];
+  for (let i = 0; i < rowCount; i++) {
+    const gVal: V | null =
+      keyType === "String" ? pick(["a", "b"])
+      : keyType === "Int32" ? pick([1, 2])
+      : keyType === "Nullable(Float64)" ? pick([0, -0, 1.5, NaN, null])
+      : pick(["a", "b", null]);
+    const tsVal: V | null = ordType.startsWith("Nullable(") && next() < 0.25 ? null : pick(tsPool);
+    // In latestBy, allow deliberate ties on seq so fallback tie-break is exercised; in shift, unique seq ensures S1 total order.
+    const seqVal: V = isLatest ? pick([1, 1, 2, 3]) : i + 1;
+    const vVal: V | null =
+      valType.startsWith("Nullable(") && next() < 0.25 ? null
+      : valType.includes("Decimal") ? pick(["-2.50", "0.00", "1.25", "4.00", "10.00"])
+      : valType.includes("Float") ? pick([-2.5, -0, 0, 1.5, 4.0, NaN])
+      : pick([-3, 0, 1, 2, 5, 10]);
+    const xRt = spec(extraType).rt;
+    const xPool = pool(xRt);
+    const xVal: V | null = xRt.nullable && next() < 0.25 ? null : next() < 0.25 && xPool.edge.length ? pick(xPool.edge) : pick(xPool.common);
+    rows.push([gVal, tsVal, seqVal, vVal, xVal]);
+  }
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `ord${seed}`, columns, rows };
+  const col = (name: string): X => ({ x: "col", name });
+  const steps: Step[] = [];
+
+  if (isLatest) {
+    const dir1 = pick(["asc", "desc"] as const);
+    const nulls1 = pick(["first", "last"] as const);
+    const dir2 = next() < 0.35 ? (dir1 === "asc" ? "desc" : "asc") : dir1;
+    const nulls2 = pick(["first", "last"] as const);
+    const withSeq = next() < 0.5;
+    const orderBy: SortSpec[] = [
+      { by: "ts", dir: dir1, nulls: nulls1 },
+      ...(withSeq ? [{ by: "seq", dir: dir2, nulls: nulls2 }] : []),
+    ];
+    // Prove uniqueness on a subset of seeds where seq is forced distinct per row so both unique and fallback paths run.
+    if (withSeq && next() < 0.25) {
+      for (let i = 0; i < rows.length; i++) rows[i]![2] = i + 1;
+      steps.push({ verb: "expect", law: "unique", columns: ["g", "ts", "seq"], assume: true });
+    }
+    const key = next() < 0.2 ? ["g", "seq"] : ["g"];
+    steps.push({ verb: "latestBy", key, orderBy });
+    if (next() < 0.3) steps.push({ verb: "filter", predicates: [call("ge", col("seq"), { v: 1 })] });
+    if (next() < 0.35) steps.push({ verb: "sortBy", keys: [{ by: "g", dir: "asc", nulls: "last" }, { by: "seq", dir: "asc", nulls: "last" }] });
+  } else {
+    const useRoles = next() < 0.35 && ordType.includes("DateTime64") && !ordType.startsWith("Nullable(");
+    const dir1 = pick(["asc", "desc"] as const);
+    const nulls1 = pick(["first", "last"] as const);
+    const dir2 = next() < 0.4 ? (dir1 === "asc" ? "desc" : "asc") : dir1;
+    const nulls2 = pick(["first", "last"] as const);
+    const orderSpec = [
+      { by: "ts", dir: dir1, nulls: nulls1 },
+      { by: "seq", dir: dir2, nulls: nulls2 },
+    ];
+    if (useRoles) {
+      steps.push({ verb: "setRoles", entityKey: ["g"], eventTime: "ts", tieBreakSeq: "seq" });
+    } else {
+      steps.push({ verb: "expect", law: "unique", columns: ["seq"], assume: true });
+    }
+    const clearBy = useRoles && next() < 0.3;
+    if (clearBy) {
+      steps.push({ verb: "expect", law: "unique", columns: ["seq"], assume: true });
+    }
+    const mode = Math.floor(next() * 4);
+    const exprs: NamedX[] = [];
+    const optFor = (): Readonly<Record<string, OptionValue>> => {
+      if (useRoles) {
+        // Exercise §8.5 default by/orderBy AND explicit by: [] override.
+        return clearBy ? { by: [] } : {};
+      }
+      return next() < 0.65 ? { by: ["g"], orderBy: orderSpec } : { orderBy: orderSpec };
+    };
+    if (mode === 0) {
+      const n = pick([-2, -1, 0, 1, 2, 10]);
+      const opt = optFor();
+      exprs.push(["sv", Object.keys(opt).length ? call("shift", col("v"), { v: n }, { o: opt }) : call("shift", col("v"), { v: n })]);
+      exprs.push(["sx", Object.keys(opt).length ? call("shift", col("x"), { v: pick([-1, 1]) }, { o: opt }) : call("shift", col("x"), { v: pick([-1, 1]) })]);
+    } else if (mode === 1) {
+      const n = pick([1, 2, -1]);
+      const opt = optFor();
+      exprs.push(["dv", Object.keys(opt).length ? call("diff", col("v"), { v: n }, { o: opt }) : call("diff", col("v"))]);
+    } else if (mode === 2) {
+      const n = pick([1, 2, -1]);
+      const opt = optFor();
+      exprs.push(["pv", Object.keys(opt).length ? call("pctChange", col("v"), { v: n }, { o: opt }) : call("pctChange", col("v"))]);
+    } else {
+      const opt = optFor();
+      exprs.push(["sv", Object.keys(opt).length ? call("shift", col("v"), { v: 1 }, { o: opt }) : call("shift", col("v"), { v: 1 })]);
+      exprs.push(["dv", Object.keys(opt).length ? call("diff", col("v"), { v: 1 }, { o: opt }) : call("diff", col("v"))]);
+      exprs.push(["pv", Object.keys(opt).length ? call("pctChange", col("v"), { v: 1 }, { o: opt }) : call("pctChange", col("v"))]);
+    }
+    steps.push({ verb: "assign", exprs });
+    if (next() < 0.3 && exprs[0]![0] === "sv") {
+      // Sequential shift over shifted column (exercises stage split).
+      const opt = optFor();
+      steps.push({ verb: "assign", exprs: [["sv2", Object.keys(opt).length ? call("shift", col("sv"), { v: 1 }, { o: opt }) : call("shift", col("sv"), { v: 1 })]] });
+    }
+    if (next() < 0.35) {
+      // Filter after shift (S18 staging).
+      steps.push({ verb: "filter", predicates: [call("notNull", col(exprs[0]![0]))] });
+    }
+  }
+
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps: [] };
+  }
+}
+
+/**
  * A case whose chain holds a join of its table with itself (S6 to S9), from streams of its own: perhaps a chain on the left before it,
  * a chain on the right, keys among the columns both sides have with types that compare, each kind of join, a condition on the right
  * side and, in an inner join, one on both, NULL-safe keys, a stated cardinality and a suffix, and perhaps a chain after it. The
@@ -2136,6 +2308,13 @@ function smallerStep(step: Step): Step[] {
         out.push({ ...step, fill: "none" });
       }
       named(step.measures, (measures) => ({ ...step, measures }), 1);
+      break;
+    case "latestBy":
+      step.key.forEach((_, i) => step.key.length > 1 && out.push({ ...step, key: without(step.key, i) }));
+      step.orderBy.forEach((key, i) => {
+        if (step.orderBy.length > 1) out.push({ ...step, orderBy: without(step.orderBy, i) });
+        if (key.dir || key.nulls) out.push({ ...step, orderBy: replaced(step.orderBy, i, { by: key.by }) });
+      });
       break;
     case "sortBy":
       step.keys.forEach((key, i) => {

@@ -80,7 +80,7 @@ function addCols(root: Node, targets: readonly Set<string>[], side?: "left" | "r
   });
 }
 
-const NON_DROPPABLE = /^(param|relativeTime|window|call|aggCall|raw|as)$/;
+const NON_DROPPABLE = /^(param|relativeTime|window|shift|call|aggCall|raw|as)$/;
 const isDroppable = (root: Node, failable: (expr: Node) => boolean, allowAgg = false): boolean =>
   !walkExpr(root, (n) => n.kind !== undefined && (NON_DROPPABLE.test(n.kind) || (!allowAgg && n.kind === "agg"))) && !failable(root);
 
@@ -240,10 +240,10 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const own = new Set([...needed].filter((c) => allSet.has(c)));
       if (!own.size && all.length && node.kind !== "project" && node.kind !== "aggregate") own.add(all[0]!);
 
-      if (node.kind === "distinct") {
+      if (node.kind === "distinct" || node.kind === "latestBy") {
         needed = new Set(all);
         mustExist = new Set(all);
-        deduped = true;
+        deduped = node.kind === "distinct";
         knownNames = all;
       } else if (node.kind === "project" || node.kind === "aggregate") {
         const nextN = new Set<string>(), nextM = new Set<string>(), kept = new Set<string>(), forcedHere: string[] = [];
@@ -285,7 +285,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
             const found = node.exprs.find(([n]) => n === first);
             if (found) addCols(found[1], [nextN]); else nextN.add(first);
           }
-          if (deduped && node.exprs.some(([, e]) => walkExpr(e, (n) => n.kind === "window"))) deduped = false;
+          if (deduped && node.exprs.some(([, e]) => walkExpr(e, (n) => n.kind === "window" || n.kind === "shift"))) deduped = false;
         }
         if (forcedHere.length) perForced[i] = forcedHere;
         keepIfSmaller(i, kept, all.length);
@@ -350,7 +350,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const node = nodes[i]!;
       const key = next(node);
       const was = key ? child(node, key) : undefined;
-      if (node.kind === "join" || node.kind === "aggregate" || (node.kind === "project" && node.mode === "select")) forced = undefined;
+      if (node.kind === "join" || node.kind === "aggregate" || node.kind === "latestBy" || (node.kind === "project" && node.mode === "select")) forced = undefined;
       else if (forced) {
         if (node.kind === "rename") {
           const fwd = new Map(node.pairs);

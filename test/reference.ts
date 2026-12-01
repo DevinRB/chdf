@@ -402,6 +402,7 @@ class Machine {
       case "agg": return node.args.some((arg) => this.#mentionsOmitted(arg)) || (node.where !== null && this.#mentionsOmitted(node.where));
       case "builtin": return node.args.some((arg) => this.#mentionsOmitted(arg));
       case "window": return this.#mentionsOmitted(node.body) || node.scope.by.some((key) => this.#mentionsOmitted(key));
+      case "shift": return this.#mentionsOmitted(node.arg) || node.by.some((key) => this.#mentionsOmitted(key)) || node.orderBy.some((key) => this.#mentionsOmitted(key.expr));
       default: return false;
     }
   }
@@ -420,6 +421,7 @@ class Machine {
       case "builtin": return node.args.some((arg) => this.#loose(arg, cols));
       case "agg": return /^(var|std|cov|corr)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));
       case "window": return this.#loose(node.body, cols);
+      case "shift": return this.#loose(node.arg, cols);
       default: return false;
     }
   }
@@ -608,6 +610,7 @@ class Machine {
       case "in": return this.#in(node, cols);
       case "agg": return this.#reduction(node, cols);
       case "window": return this.#window(node, cols);
+      case "shift": return this.#shift(node, cols);
       // A type stated is not converted: the values are the argument's, of the stated type, which a generated case states truly (§5.5).
       case "as": {
         const arg = this.prepare(node.arg, cols);
@@ -1109,6 +1112,50 @@ class Machine {
    * leaf has a value (S21). A running one (`cum`) over the rows of the partition from its first in the order to the row itself, and a
    * rolling one over rows from n − 1 rows back, NULL below minPeriods rows of its joint sample.
    */
+  #shift(node: Extract<Node, { kind: "shift" }>, cols: readonly Col[]): Prepared {
+    const relation = this.#relation;
+    if (!relation) return refuse("a shift outside a projection");
+    const arg = this.prepare(node.arg, cols);
+    const by = node.by.map((key) => this.prepare(key, cols));
+    const order = node.orderBy.map((key) => ({ key, by: this.prepare(key.expr, cols) }));
+    const id = (row: Row): string => by.map((key) => this.#identity(key.at(row, null))).join("\u0000");
+    const compare = (a: readonly Value[], b: readonly Value[]): number => {
+      for (let i = 0; i < order.length; i++) {
+        const c = this.#sortKey(a[i]!, b[i]!, order[i]!.key, order[i]!.by.ty);
+        if (c !== 0) return c;
+      }
+      return 0;
+    };
+    const results = new Map<Row, Value>();
+    let computed = false;
+    return {
+      ty: orNull(arg.ty),
+      at: (row) => {
+        if (!computed) {
+          computed = true;
+          const partitions = new Map<string, { row: Row; keys: Value[] }[]>();
+          for (const r of relation) {
+            const k = id(r);
+            let list = partitions.get(k);
+            if (!list) partitions.set(k, (list = []));
+            list.push({ row: r, keys: order.map(({ by: b }) => b.at(r, null)) });
+          }
+          for (const entries of partitions.values()) {
+            entries.sort((a, b) => compare(a.keys, b.keys));
+            for (let i = 1; i < entries.length; i++) {
+              if (compare(entries[i - 1]!.keys, entries[i]!.keys) === 0) this.indeterminate.add("order-ties");
+            }
+            for (let i = 0; i < entries.length; i++) {
+              const target = i - node.n;
+              results.set(entries[i]!.row, target >= 0 && target < entries.length ? arg.at(entries[target]!.row, null) : null);
+            }
+          }
+        }
+        return results.get(row!) ?? null;
+      },
+    };
+  }
+
   #window(node: Extract<Node, { kind: "window" }>, cols: readonly Col[]): Prepared {
     const { scope } = node;
     if (scope.kind === "roll" && scope.frame.kind !== "rows") return refuse("the reference interpreter does not know roll() over time yet");
@@ -1769,6 +1816,61 @@ class Machine {
         return { cols: source.cols, rows: source.rows.slice(from, to), ranks: source.ranks && source.ranks.slice(from, to) };
       }
       case "join": return this.#join(node);
+      case "latestBy": {
+        const source = this.run(node.source);
+        const keyPreps = node.key.map((k) => this.prepare(k, source.cols));
+        const ordPreps = node.orderBy.map((key) => ({ key, ...this.prepare(key.expr, source.cols) }));
+        const reversed = node.orderBy[0]!.dir === "desc";
+        // Returns > 0 if `a` beats `b` in the fallback tie-break direction:
+        // finite > NaN > NULL in both argMax (!reversed) and argMin (reversed), matching ClickHouse's nan_direction_hint.
+        const beatsVal = (a: Value, b: Value, ty: Ty): number => {
+          if (a === null || b === null) return a === null && b === null ? 0 : a === null ? -1 : 1;
+          if (ty.kind === "float") {
+            const an = Number.isNaN(a as number), bn = Number.isNaN(b as number);
+            if (an || bn) return an && bn ? 0 : an ? -1 : 1;
+          }
+          if (ty.kind === "array") {
+            const [aa, bb] = [a as Value[], b as Value[]];
+            for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
+              const c = beatsVal(aa[i]!, bb[i]!, ty.item!);
+              if (c !== 0) return c;
+            }
+            const d = aa.length - bb.length;
+            return reversed ? -d : d;
+          }
+          if (ty.kind === "map") {
+            const [aa, bb] = [a as [Value, Value][], b as [Value, Value][]];
+            for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
+              const ck = beatsVal(aa[i]![0], bb[i]![0], ty.key!);
+              if (ck !== 0) return ck;
+              const cv = beatsVal(aa[i]![1], bb[i]![1], ty.item!);
+              if (cv !== 0) return cv;
+            }
+            const d = aa.length - bb.length;
+            return reversed ? -d : d;
+          }
+          const c = this.#order(a, b, ty);
+          return reversed ? -c : c;
+        };
+        const beats = (cand: Row, best: Row): boolean => {
+          for (const { key, at, ty } of ordPreps) {
+            const c = this.#sortKey(cand ? at(cand, null) : null, best ? at(best, null) : null, key, ty);
+            if (c !== 0) return c > 0;
+          }
+          for (let i = 0; i < source.cols.length; i++) {
+            const c = beatsVal(cand[i]!, best[i]!, source.cols[i]!.ty);
+            if (c !== 0) return c > 0;
+          }
+          return false;
+        };
+        const winners = new Map<string, Row>();
+        for (const row of source.rows) {
+          const gid = keyPreps.map((k) => this.#identity(k.at(row, null))).join("\u0000");
+          const prev = winners.get(gid);
+          if (!prev || beats(row, prev)) winners.set(gid, row);
+        }
+        return { cols: source.cols, rows: [...winners.values()], ranks: null };
+      }
       // Roles write no SQL, and change no row.
       case "annotate": return this.run(node.source);
       default: return refuse(`the reference interpreter does not know the verb ${(node as { kind: string }).kind}`);

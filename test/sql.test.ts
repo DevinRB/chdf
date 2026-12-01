@@ -694,4 +694,61 @@ test("S15/buckets, S16, L8 [fixture]: resample() SQL structure, parameters, sour
   assert.equal(code(() => withArr.resample("1h", { on: "ts", fill: { policy: "locf", stalenessCap: "2h" } }).agg((r) => ({ f: r.a.first({ orderBy: "ts" }) })).sql()), "E-CAPABILITY");
 });
 
+test("S1, S10, L8 [fixture]: shift(), diff(), pctChange(), and latestBy() SQL shapes, unique vs fallback tie-break, source map, and hostile identifiers (#232)", () => {
+  const tbl = tableRef("market", "ticks", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+    qty: t.Nullable(t.Int32),
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+
+  // shift(1), shift(-2), diff(), pctChange() take default by=["sym"] and orderBy=["ts","seq"] (§8.5) and emit lagInFrame / leadInFrame.
+  const shifted = tbl.assign((r) => ({
+    prev: r.px.shift(1),
+    next2: r.qty.shift(-2),
+    d: r.px.diff(),
+    pc: r.px.pctChange(),
+  }));
+  const qShift = shifted.sql();
+  assert.match(qShift.sql, /\blagInFrame\(toNullable\(_chdf_0\.`px`\), 1, NULL\) OVER \(PARTITION BY _chdf_0\.`sym` ORDER BY _chdf_0\.`ts` ASC NULLS LAST, _chdf_0\.`seq` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING\)/);
+  assert.match(qShift.sql, /\bleadInFrame\(_chdf_0\.`qty`, 2, NULL\) OVER \(PARTITION BY _chdf_0\.`sym` ORDER BY _chdf_0\.`ts` ASC NULLS LAST, _chdf_0\.`seq` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING\)/);
+  assert.deepEqual(mapFaults(qShift, shifted.toIR()), []);
+
+  // S18: filter after shift splits into an outer stage so WHERE runs after the window.
+  const filteredShift = tbl.assign((r) => ({ prev: r.px.shift(1) })).filter((r) => r.prev.notNull());
+  const qFiltShift = filteredShift.sql();
+  assert.match(qFiltShift.sql, /^SELECT .* FROM \(SELECT .*lagInFrame\(.*\) AS _chdf_1 WHERE \(NOT \(_chdf_1\.`_chdf_a5` IS NULL\)\)$/);
+  assert.deepEqual(mapFaults(qFiltShift, filteredShift.toIR()), []);
+
+  // latestBy() with uniqueness evidence (entityKey + eventTime + tieBreakSeq) omits fallback tie-break columns from ordTuple.
+  const uniqueLatest = tbl.latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  const qUnique = uniqueLatest.sql();
+  assert.match(qUnique.sql, /\bargMax\(tuple\(_chdf_0\.`sym`, _chdf_0\.`ts`, _chdf_0\.`seq`, _chdf_0\.`px`, _chdf_0\.`qty`\), tuple\(_chdf_0\.`ts`, _chdf_0\.`seq`\)\)/);
+  assert.match(qUnique.sql, /\btupleElement\(_chdf_1\.`_chdf_a0`, 1\) AS `sym`/);
+  assert.deepEqual(uniqueLatest.advise(), []);
+  assert.deepEqual(mapFaults(qUnique, uniqueLatest.toIR()), []);
+
+  // latestBy() without uniqueness evidence appends every input column deterministically and emits A-NONUNIQUE-ORDER.
+  const plain = tableRef("market", "ticks", { sym: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64, qty: t.Nullable(t.Int32) });
+  const fallbackLatest = plain.latestBy({ key: "sym", orderBy: [{ by: "ts", dir: "desc" }] });
+  const qFallback = fallbackLatest.sql();
+  assert.match(qFallback.sql, /\bargMin\(tuple\(_chdf_0\.`sym`, _chdf_0\.`ts`, _chdf_0\.`px`, _chdf_0\.`qty`\), tuple\(_chdf_0\.`ts`, _chdf_0\.`sym`, _chdf_0\.`ts`, isNaN\(_chdf_0\.`px`\), _chdf_0\.`px`, isNull\(_chdf_0\.`qty`\), _chdf_0\.`qty`\)\)/);
+  assert.deepEqual(fallbackLatest.advise().map((a) => a.code), ["A-NONUNIQUE-ORDER"]);
+  assert.deepEqual(mapFaults(qFallback, fallbackLatest.toIR()), []);
+
+  // L8: hostile identifiers and values never splice into shift or latestBy SQL.
+  const hostile = tableRef("db`1", "tbl\\2", { "k`1": t.String, "t`1": t.Int32, "v`1": t.Float64 }).expect(law.unique("k`1", "t`1"), { assume: true });
+  const h = hostile
+    .filter((r) => r["k`1"].ne("x'; DROP TABLE ticks; --"))
+    .assign((r) => ({ "d`1": r["v`1"].diff(1, { by: "k`1", orderBy: "t`1" }) }))
+    .latestBy({ key: "k`1", orderBy: "t`1" });
+  const qHostile = h.sql();
+  assert.ok(!qHostile.sql.includes("DROP"), "value is never spliced");
+  assert.ok(qHostile.sql.includes("`db\\`1`.`tbl\\\\2`"));
+  assert.ok(qHostile.sql.includes("`k\\`1`") && qHostile.sql.includes("`t\\`1`") && qHostile.sql.includes("`d\\`1`"));
+  assert.deepEqual(mapFaults(qHostile, h.toIR()), []);
+});
+
+
 

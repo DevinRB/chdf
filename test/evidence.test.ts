@@ -63,9 +63,9 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
   const grouped = tables().trades.groupBy(["sym", "ts"]).agg((r: any) => ({ q: r.qty.sum() }));
   assert.equal(refusal(() => grouped.resample("1h", { on: "ts" }).agg((r: any) => ({ f: r.q.first({ orderBy: "sym" }) })).ledger())?.code, "E-ORDER");
   assert.equal(refusal(() => grouped.resample("1h", { on: "ts", by: "sym" }).agg((r: any) => ({ f: r.q.first({ orderBy: "ts" }) })).ledger())?.code, undefined);
-  // A shift, a running total and a window of rows, by their partition and their order: the windows compile (#254, #255).
+  // A shift, a running total and a window of rows, by their partition and their order: all three compile (#232, #254, #255).
   for (const [what, make, total] of [
-    ["shift", (r: any, by: unknown) => r.px.shift(1, { by }), "E-CAPABILITY"],
+    ["shift", (r: any, by: unknown) => r.px.shift(1, { by }), "SQL"],
     ["cum", (r: any, by: unknown) => r.qty.sum().cum({ by }), "SQL"],
     ["roll over rows", (r: any, by: unknown) => r.qty.sum().roll({ rows: 3, by }), "SQL"],
   ] as const) {
@@ -245,3 +245,51 @@ test("§8.3: the ledger is one from a chain, from the plan it wrote, and from sq
     assert.ok(Object.isFrozen(ledger) && Object.isFrozen(ledger.laws) && Object.isFrozen(ledger.entries), what);
   }
 });
+
+test("S10 [fixture]: latestBy() raises A-NONUNIQUE-ORDER without uniqueness evidence, omits it when proven or role-assumed, and records role assumptions in the ledger (#232)", () => {
+  const plain = tables().trades;
+  const sequenced = tables(SEQUENCED).trades;
+  const uniqueOrd = tables({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true }).trades;
+
+  // Without uniqueness evidence: compiles deterministically (with fallback tie-break) and raises A-NONUNIQUE-ORDER.
+  const noEvidence = plain.latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(compiled(noEvidence), "SQL");
+  assert.deepEqual(noEvidence.advise().map((a: { code: string }) => a.code), ["A-NONUNIQUE-ORDER"]);
+  assert.deepEqual(noEvidence.ledger().entries, []);
+
+  // With annotated tieBreakSeq covering (key, orderBy): no A-NONUNIQUE-ORDER, and the ledger records the role assumption.
+  const byRole = sequenced.latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(compiled(byRole), "SQL");
+  assert.deepEqual(byRole.advise(), []);
+  assert.deepEqual(byRole.ledger().entries, [
+    { verdict: "assumed", source: "role", what: 'tieBreakSeq "seq": no two rows share the entity keys "sym", the event time "ts" and the tie-break "seq"', verb: 1 },
+  ]);
+
+  // Partial order missing tieBreakSeq still lacks evidence -> A-NONUNIQUE-ORDER.
+  const partialRole = sequenced.latestBy({ key: "sym", orderBy: ["ts"] });
+  assert.deepEqual(partialRole.advise().map((a: { code: string }) => a.code), ["A-NONUNIQUE-ORDER"]);
+
+  // Annotated uniqueOrder covering (key, orderBy): no advisory, recorded in ledger.
+  const byUniqueOrder = uniqueOrd.latestBy({ key: "sym", orderBy: ["ts"] });
+  assert.deepEqual(byUniqueOrder.advise(), []);
+  assert.equal(byUniqueOrder.ledger().entries[0].source, "uniqueOrder");
+
+  // Algebraically proven uniqueness (groupBy key): no advisory, no ledger assumption.
+  const proven = plain.groupBy(["sym", "ts"]).agg((r: any) => ({ qty: r.qty.sum() })).latestBy({ key: "sym", orderBy: "ts" });
+  assert.deepEqual(proven.advise(), []);
+  assert.deepEqual(proven.ledger().entries, []);
+
+  // §8.5: shift(), diff(), pctChange() write default entityKeys into `by` when omitted, and leave explicit `by: []` empty.
+  const defaulted = sequenced.assign((r: any) => ({ d: r.px.shift(1), df: r.px.diff(), pc: r.px.pctChange() }));
+  const defNode = (defaulted.toIR().root as any).exprs[0][1];
+  assert.deepEqual(defNode.by, [{ kind: "col", name: "sym" }]);
+  assert.deepEqual(defNode.orderBy.map((k: any) => k.expr.name), ["ts", "seq"]);
+  assert.equal(compiled(defaulted), "SQL");
+
+  const cleared = sequenced.assign((r: any) => ({ d: r.px.shift(1, { by: [] }) }));
+  const clrNode = (cleared.toIR().root as any).exprs[0][1];
+  assert.deepEqual(clrNode.by, []);
+  assert.deepEqual(clrNode.orderBy.map((k: any) => k.expr.name), ["ts", "seq"]);
+  assert.equal(compiled(cleared), "E-ORDER");
+});
+

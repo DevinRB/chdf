@@ -584,6 +584,45 @@
       "profiles": []
     }
   },
+  "trades and quotes / the latest quote of each symbol": {
+    "pin": "ecf8c73ae8e6c967",
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    },
+    "baseline": {
+      "version": "26.8.51.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "min_count_to_compile_expression=0",
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1"
+      ]
+    },
+    "newest": {
+      "version": "26.11.6.4",
+      "profiles": [
+        "aggregate_functions_null_for_empty=0",
+        "aggregate_functions_null_for_empty=1",
+        "default",
+        "min_count_to_compile_expression=0",
+        "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
+        "prefer_column_name_to_alias=0",
+        "prefer_column_name_to_alias=1",
+        "sql_compatible_division_for_integers=0",
+        "sql_compatible_division_for_integers=1"
+      ]
+    }
+  },
   "trades and quotes / left join to venues": {
     "pin": "bcba29b41e7bfab2",
     "embedded": {

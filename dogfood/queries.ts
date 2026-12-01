@@ -372,6 +372,19 @@ export const questions: readonly Question[] = [
         .sortBy("workflow", "place", "id"),
   },
 
+  {
+    id: "ci-latest",
+    asks: "How did each workflow's latest run end, and how did its duration change from the run before it?",
+    // Exercises T4 `diff()` (taking `by: ["workflow"]` and `orderBy: ["created_at", "id"]` from roles, §8.5)
+    // composed with `latestBy()` (taking every attribute from one winning row, S10).
+    frame: () =>
+      runs
+        .assign((r) => ({ delta_s: r.duration_s.diff() }))
+        .latestBy({ key: "workflow", orderBy: ["created_at", "id"] })
+        .select("workflow", "id", "created_at", "conclusion", "duration_s", "delta_s")
+        .sortBy("workflow"),
+  },
+
   // ---- Not compiled yet. The report says what each waits for. ------------------
   {
     id: "throughput",

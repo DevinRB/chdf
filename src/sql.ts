@@ -19,7 +19,7 @@
 import type { Codec, Duration, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node } from "./expr.ts";
+import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -74,6 +74,8 @@ export interface Bound {
   readonly seen: Seen;
   /** Pending runtime law and join validation checks to compile into `sql().checks`. */
   readonly pendingChecks: readonly PendingCheckSpec[];
+  /** `latestBy` nodes lacking uniqueness evidence, which append input columns as a deterministic fallback tie-break (S10). */
+  readonly fallbackTieBreak?: ReadonlySet<PlanNode>;
 }
 
 /**
@@ -197,12 +199,12 @@ const placed = (node: Node): { readonly leaf: Node; readonly keys: readonly (str
   return found;
 };
 
-/** Whether an expression holds a window node. A loop (L13). */
+/** Whether an expression holds a window or shift node. A loop (L13). */
 const holdsWindow = (node: Node): boolean => {
   const todo: Node[] = [node];
   while (todo.length) {
     const next = todo.pop()!;
-    if (next.kind === "window") return true;
+    if (next.kind === "window" || next.kind === "shift") return true;
     todo.push(...inside(next));
   }
   return false;
@@ -603,6 +605,11 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
         if (node.scope.support === "joint" && made.length > 1) for (const leaf of made) for (const part of (leaf as { args: readonly Node[] }).args) visit(part, n * made.length);
         break;
       }
+      case "shift":
+        visit(node.arg, n);
+        for (const part of node.by) visit(part, n * 2);
+        for (const key of node.orderBy) visit(key.expr, n);
+        break;
       default: break;
     }
   };
@@ -954,6 +961,8 @@ class Printer {
         return stage;
       case "join":
         return this.#joined(node, at, stage);
+      case "latestBy":
+        return this.#latestBy(stage, node, at);
       default:
         return defect(node.kind);
     }
@@ -1137,7 +1146,7 @@ class Printer {
     return c.sql === undefined || c.sql instanceof Ref;
   }
 
-  /** Whether an expression holds a window, itself or in a column it uses. A loop (L13). */
+  /** Whether an expression holds a window or shift, itself or in a column it uses. A loop (L13). */
   #windowed(node: Node, stage: Stage): boolean {
     const todo: Node[] = [node];
     const seen = new WeakSet<Node>();
@@ -1145,7 +1154,7 @@ class Printer {
       const next = todo.pop()!;
       if (seen.has(next)) continue;
       seen.add(next);
-      if (next.kind === "window" || (next.kind === "col" && this.#col(stage, next.name, next.side).windowed)) return true;
+      if (next.kind === "window" || next.kind === "shift" || (next.kind === "col" && this.#col(stage, next.name, next.side).windowed)) return true;
       todo.push(...inside(next));
     }
     return false;
@@ -1165,7 +1174,7 @@ class Printer {
       case "case": return isFillNull(node)
         ? this.#flags(node.otherwise!, stage) || this.#flags(node.branches[0]![1], stage)
         : inside(node).some((part) => this.#flags(part, stage));
-      case "at": case "lambda": return inside(node).some((part) => this.#flags(part, stage));
+      case "at": case "lambda": case "shift": return inside(node).some((part) => this.#flags(part, stage));
       case "agg": return parts(node).some((part) => this.#flags(part, stage));
       case "window": return scoped(node).some((part) => this.#flags(part, stage));
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).some((part) => this.#flags(part, stage));
@@ -1209,7 +1218,7 @@ class Printer {
       case "case": return isFillNull(node)
         ? 1 + this.#size(node.otherwise!, stage) + this.#size(node.branches[0]![1], stage)
         : inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
-      case "at": case "lambda": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "at": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
@@ -1634,6 +1643,28 @@ class Printer {
           this.#joint = was;
         }
       }
+      case "shift": {
+        stage.windowed = true;
+        const arg = this.expr(node.arg, below(at, "arg"), stage);
+        const by = node.by.map((key, i) => this.expr(key, below(at, "by", i), stage));
+        const partition: Frag[] = by.length ? ["PARTITION BY ", ...joined(by.map((key) => identity(key.sql, key.rt)), ", ")] : [];
+        const ordered: Frag[] = [
+          by.length ? " " : "",
+          "ORDER BY ",
+          ...joined(
+            node.orderBy.map((key, i): Frag => [
+              this.expr(key.expr, below(at, "orderBy", i, "expr"), stage).sql,
+              ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`,
+            ]),
+            ", ",
+          ),
+          " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        ];
+        const argNull: Frag = arg.rt.nullable ? arg.sql : ["toNullable(", arg.sql, ")"];
+        const fn = node.n >= 0 ? "lagInFrame" : "leadInFrame";
+        const offset = Math.abs(node.n);
+        return { sql: [fn, "(", argNull, `, ${offset}, NULL) OVER (`, ...partition, ...ordered, ")"], rt: nullable(arg.rt) };
+      }
       case "call":
       case "aggCall":
         return { sql: [...(node.kind === "aggCall" ? [CALL] : []), fnName(node.fn), "(", ...joined(node.args.map((part, i) => this.expr(part, below(at, "args", i), stage).sql), ", "), ")", ...(node.kind === "aggCall" ? [OVER] : [])], rt: UNKNOWN };
@@ -1807,18 +1838,89 @@ class Printer {
    * as they do not turn with the direction (S2).
    */
   #ordering(node: Extract<Node, { kind: "agg" }>, at: At, stage: Stage): { tuple: Frag; reversed: boolean; keys: readonly Typed[] } {
-    const order = node.options.orderBy!;
+    const { parts, reversed, keys } = this.#orderParts(node.options.orderBy!, below(at, "options", "orderBy"), stage, node.kernel!);
+    return { tuple: ["tuple(", ...parts.flatMap((part, i) => [i ? ", " : "", part]), ")"], reversed, keys };
+  }
+
+  #orderParts(order: readonly SortKey[], orderAt: At, stage: Stage, label: string): { parts: Frag[]; reversed: boolean; keys: readonly Typed[] } {
     const reversed = order[0]!.dir === "desc";
-    const keys = order.map((key, i) => this.expr(key.expr, below(at, "options", "orderBy", i, "expr"), stage));
+    const keys = order.map((key, i) => this.expr(key.expr, below(orderAt, i, "expr"), stage));
     const parts = keys.flatMap((key, i): Frag[] => {
       const plain = order[i]!.nulls === (reversed ? "first" : "last");
       return [
         ...(key.rt.nullable ? [[plain ? "isNull(" : "isNotNull(", key.sql, ")"] as Frag] : []),
         ...(key.rt.kind === "float" ? [[plain ? "isNaN(" : "NOT isNaN(", key.sql, ")"] as Frag] : []),
-        order[i]!.dir === order[0]!.dir ? key.sql : against(key, node.kernel!),
+        order[i]!.dir === order[0]!.dir ? key.sql : against(key, label),
       ];
     });
-    return { tuple: ["tuple(", ...parts.flatMap((part, i) => [i ? ", " : "", part]), ")"], reversed, keys };
+    return { parts, reversed, keys };
+  }
+
+  /**
+   * `latestBy({ key, orderBy })` (S10, decision 0086): one row per key, the last in `orderBy`, with every column taken
+   * from that single winning row (`argMax`/`argMin` over `tuple(cols)`). Evaluates `argMax`/`argMin` once per group and
+   * projects `tupleElement` in an outer stage so SQL grows linearly in column count (L13). When `(key, orderBy)` lacks
+   * uniqueness evidence (`fallbackTieBreak`), appends all input columns in schema order to the order tuple deterministically.
+   */
+  #latestBy(stage: Stage, node: Extract<PlanNode, { kind: "latestBy" }>, at: At): Stage {
+    const fallback = this.bound.fallbackTieBreak?.has(node) === true;
+    const used = new Map<string, number>();
+    for (const c of stage.cols) used.set(c.name, fallback ? 4 : 1);
+    uses(node.key, 2, used);
+    uses(node.orderBy.map((k) => k.expr), 3, used);
+    const aggStage = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit && !stage.windowed, used, () => false);
+    const inCols = aggStage.cols;
+    const keyExprs = node.key.map((k, i) => this.expr(k, below(at, "key", i), aggStage));
+    const groupKeys = keyExprs.map((k) => identity(k.sql, k.rt));
+    const { parts: ordParts, reversed } = this.#orderParts(node.orderBy, below(at, "orderBy"), aggStage, "latestBy");
+    const tieParts: Frag[] = fallback
+      ? inCols.flatMap((c): Frag[] => {
+          const ref = this.#value(c, aggStage);
+          if (!reversed) {
+            return [
+              ...(c.rt.nullable ? [["isNotNull(", ref, ")"] as Frag] : []),
+              ...(c.rt.kind === "float" ? [(c.rt.nullable ? ["ifNull(NOT isNaN(", ref, "), 0)"] : ["NOT isNaN(", ref, ")"]) as Frag] : []),
+              ref,
+            ];
+          }
+          return [
+            ...(c.rt.nullable ? [["isNull(", ref, ")"] as Frag] : []),
+            ...(c.rt.kind === "float" ? [(c.rt.nullable ? ["ifNull(isNaN(", ref, "), 0)"] : ["isNaN(", ref, ")"]) as Frag] : []),
+            ref,
+          ];
+        })
+      : [];
+    const allOrd = [...ordParts, ...tieParts];
+    const valTuple: Frag = ["tuple(", ...joined(inCols.map((c) => this.#value(c, aggStage)), ", "), ")"];
+    const ordTuple: Frag = ["tuple(", ...joined(allOrd, ", "), ")"];
+    const pickSql: Frag = span(at, reversed ? "argMin(" : "argMax(", valTuple, ", ", ordTuple, ")");
+    aggStage.group = { at, keys: groupKeys };
+    aggStage.cols = [{ name: `${RESERVED}lb`, rt: UNKNOWN, sql: pickSql, size: 1, named: at, measure: true }];
+    delete aggStage.dynamic;
+
+    const alias = `${RESERVED}${this.#stages++}`;
+    const pickCol = inner(aggStage, 0);
+    const outCols: Column[] = inCols.map((c, i) => ({
+      name: c.name,
+      rt: c.rt,
+      sql: span(at, "tupleElement(", new Ref(alias, pickCol), `, ${i + 1})`),
+      size: 1,
+      named: at,
+    }));
+    return {
+      alias,
+      source: span(at, "(", this.#print(aggStage, true), ")"),
+      last: at,
+      inputs: new Set([pickCol]),
+      cols: outCols,
+      where: [],
+      group: null,
+      having: [],
+      distinct: null,
+      order: null,
+      limit: null,
+      verbs: 1,
+    };
   }
 
   /**

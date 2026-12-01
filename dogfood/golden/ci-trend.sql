@@ -1,5 +1,5 @@
 -- ci-trend: How does each workflow's run time move: the mean of the week up to each run, and the change from the run before it?
--- rung 1, written. Waits for: Compiling shift()
+-- rung 1, written. Waits for: Compiling roll() over time
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)

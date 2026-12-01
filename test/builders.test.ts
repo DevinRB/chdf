@@ -1585,19 +1585,22 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling a condition on both sides of a left join": probe.join(other, { on: "n", how: "left", where: (l, r) => l.n.lt(r.n) }),
     "Compiling asofJoin()": probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique" }),
     "Compiling union()": probe.union(probe),
-    "Compiling latestBy()": probe.latestBy({ key: "s", orderBy: "ts" }),
-    "Compiling shift()": ordered.select((r) => ({ v: r.n.diff() })),
     "Compiling roll() over time": probe.select((r) => ({ v: r.n.sum().roll({ window: "1h", on: "ts" }) })),
-    // A window is over the rows of a projection's stage (#253): elsewhere it waits to be staged.
+    // A window or shift is over the rows of a projection's stage (#232, #253): elsewhere it waits to be staged.
     "Compiling a window in a filter": probe.filter((r) => r.n.gt(r.n.sum().over() as never)),
     "Compiling a window in an aggregation": probe.agg((r) => ({ v: (r.n.sum().over() as any).max() })),
     "Compiling a window in a reduction over a window": probe.select((r) => ({ v: (r.n.sum().over() as any).sum().over() })),
+    "Compiling a shift in a filter": ordered.filter((r) => r.n.gt(r.n.shift(1) as never)),
+    "Compiling a shift in an aggregation": ordered.agg((r) => ({ v: (r.n.shift(1) as any).max() })),
+    "Compiling a shift in a reduction over a window": ordered.select((r) => ({ v: (r.n.shift(1) as any).sum().over() })),
+    "Compiling shift() on Array(Int32)": tableRef("x", "arr", { a: t.Array(t.Int32), seq: t.Int32 }).expect(law.unique("seq"), { assume: true }).select((r) => ({ v: r.a.shift(1, { orderBy: "seq" }) })),
     // The whole quotient of a decimal waits for the owner (decisions/0045 point 7): of an integer and of a float it is lowered.
     "Compiling floordiv() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).floordiv(r.n) })),
     "Compiling mod() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).mod(2) })),
-    // A key against the first key's direction is turned over, which a text cannot be (#210).
+    // A key against the first key's direction is turned over, which a text cannot be (#210, #232).
     "Compiling first() over an order whose keys go in both directions, with String against the first key's direction": ordered.agg((r) => ({ v: r.s.first({ orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }) })),
     "Compiling ewm() over an order whose keys go in both directions, with String against the first key's direction": ordered.agg((r) => ({ v: r.x.ewm({ halflife: "1h", orderBy: [{ by: "ts", dir: "desc" }, "s"] }) })),
+    "Compiling latestBy() over an order whose keys go in both directions, with String against the first key's direction": probe.latestBy({ key: "n", orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }),
     // Casts to non-scalar / FixedString / LowCardinality targets stay refused by name (A18).
     "Compiling a cast to FixedString(4) from String": probe.select((r) => ({ v: r.s.cast(t.FixedString(4)) })),
     "Compiling a cast to Array(UInt8) from UInt32": probe.select((r) => ({ v: r.n.cast(t.Array(t.UInt8)) })),

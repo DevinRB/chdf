@@ -3402,5 +3402,161 @@ test("S15/buckets, S16 [fixture]: resample() fill policies (zero, locf, linear) 
   }
 });
 
+test("S1, S10 [fixture]: shift(), diff(), pctChange(), and latestBy() hold S1 order, S2 NULL/NaN placement, S5 key identity, S10 single-row atomicity + fallback tie-break, and S18 staging (#232)", () => {
+  // 1) shift(), diff(), pctChange(): lag/lead/0/huge, mixed-direction orderBy, S2 NULL/NaN, S5 partitions, decimals, floats (-0/NaN/0), LowCardinality, Enum, §8.5 defaults, S18 filter-after-shift, sequential shift.
+  db.exec(
+    "CREATE TABLE market.t4_shift (grp Nullable(Float64), ts Nullable(Float64), seq Int32, px Float64, dec Decimal(9, 2), tag LowCardinality(Nullable(String)), side Enum8('BUY' = 1, 'SELL' = 2)) ENGINE = Memory",
+  );
+  db.exec(`INSERT INTO market.t4_shift VALUES
+    (0.0,  1.0,  1,  10.0, CAST('10.00' AS Decimal(9, 2)), 'a',  'BUY'),
+    (-0.0, 2.0,  2,  15.0, CAST('12.50' AS Decimal(9, 2)), NULL, 'SELL'),
+    (0.0,  nan,  3,   0.0, CAST('0.00'  AS Decimal(9, 2)), 'b',  'BUY'),
+    (0.0,  NULL, 4,  -0.0, CAST('5.00'  AS Decimal(9, 2)), 'c',  'SELL'),
+    (nan,  1.0,  5,  20.0, CAST('20.00' AS Decimal(9, 2)), 'n1', 'BUY'),
+    (nan,  2.0,  6,  nan,  CAST('25.00' AS Decimal(9, 2)), 'n2', 'SELL'),
+    (NULL, 1.0,  7,   4.0, CAST('4.00'  AS Decimal(9, 2)), NULL, 'BUY'),
+    (NULL, 2.0,  8,   6.0, CAST('6.00'  AS Decimal(9, 2)), 'u2', 'SELL')`);
+  const sTbl = tableRef("market", "t4_shift", {
+    grp: t.Nullable(t.Float64),
+    ts: t.Nullable(t.Float64),
+    seq: t.Int32,
+    px: t.Float64,
+    dec: t.Decimal(9, 2),
+    tag: t.LowCardinality(t.Nullable(t.String)),
+    side: t.Enum("BUY", "SELL"),
+  }).expect(law.unique("seq"), { assume: true });
+
+  const qShift = sTbl
+    .assign((r) => {
+      const o = { by: ["grp"], orderBy: [{ by: "ts", dir: "asc" as const, nulls: "last" as const }, "seq"] };
+      return {
+        lag1: r.px.shift(1, o),
+        lead1: r.tag.shift(-1, o),
+        same0: r.side.shift(0, o),
+        far: r.px.shift(99, o),
+        d_dec: r.dec.diff(1, o),
+        pc_px: r.px.pctChange(1, o),
+      };
+    })
+    .select("seq", "lag1", "lead1", "same0", "far", "d_dec", "pc_px")
+    .sortBy("seq");
+
+  // S5 merges grp=0.0 and -0.0 in order ts ASC NULLS LAST => seq 1 (1.0), 2 (2.0), 3 (nan), 4 (NULL).
+  // seq=4 has prev px=0.0 and cur px=-0.0 => (-0 - 0) / 0 = nan.
+  assert.deepEqual(db.run(qShift), [
+    { seq: "1", lag1: null, lead1: null, same0: "BUY", far: null, d_dec: null, pc_px: null },
+    { seq: "2", lag1: "10", lead1: "b", same0: "SELL", far: null, d_dec: "2.5", pc_px: "0.5" },
+    { seq: "3", lag1: "15", lead1: "c", same0: "BUY", far: null, d_dec: "-12.5", pc_px: "-1" },
+    { seq: "4", lag1: "0", lead1: null, same0: "SELL", far: null, d_dec: "5", pc_px: "nan" },
+    { seq: "5", lag1: null, lead1: "n2", same0: "BUY", far: null, d_dec: null, pc_px: null },
+    { seq: "6", lag1: "20", lead1: null, same0: "SELL", far: null, d_dec: "5", pc_px: "nan" },
+    { seq: "7", lag1: null, lead1: "u2", same0: "BUY", far: null, d_dec: null, pc_px: null },
+    { seq: "8", lag1: "4", lead1: null, same0: "SELL", far: null, d_dec: "2", pc_px: "0.5" },
+  ]);
+
+  // S18 staging (filter after shift) + sequential shift over shifted column + §8.5 default roles.
+  db.exec("CREATE TABLE market.t4_seq (sym String, ts DateTime64(3, 'UTC'), seq UInt64, px Int32) ENGINE = Memory");
+  db.exec(`INSERT INTO market.t4_seq VALUES
+    ('A', '2026-01-01 00:00:01.000', 1, 10),
+    ('A', '2026-01-01 00:00:02.000', 2, 13),
+    ('A', '2026-01-01 00:00:03.000', 3, 20),
+    ('B', '2026-01-01 00:00:01.000', 4, 100),
+    ('B', '2026-01-01 00:00:02.000', 5, 105)`);
+  const rTbl = tableRef("market", "t4_seq", { sym: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, px: t.Int32 })
+    .withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+  const qStaged = rTbl
+    .assign((r) => ({ d1: r.px.diff() }))
+    .assign((r) => ({ prev_d1: r.d1.shift(1) }))
+    .filter((r) => r.prev_d1.notNull())
+    .select("sym", "seq", "d1", "prev_d1")
+    .sortBy("seq");
+  assert.deepEqual(db.run(qStaged), [{ sym: "A", seq: "3", d1: "7", prev_d1: "3" }]);
+
+  // Explicit `by: []` overrides entityKey and shifts across the whole table.
+  const qGlobal = rTbl
+    .expect(law.unique("ts", "seq"), { assume: true })
+    .assign((r) => ({ prev_sym: r.sym.shift(1, { by: [] }) }))
+    .sortBy("ts", "seq")
+    .select("sym", "seq", "prev_sym");
+  assert.deepEqual(db.run(qGlobal), [
+    { sym: "A", seq: "1", prev_sym: null },
+    { sym: "B", seq: "4", prev_sym: "A" },
+    { sym: "A", seq: "2", prev_sym: "B" },
+    { sym: "B", seq: "5", prev_sym: "A" },
+    { sym: "A", seq: "3", prev_sym: "B" },
+  ]);
+
+  // 2) latestBy(): S10 atomicity (winning row's NULLs & -0 preserved), S5 key identity (0/-0, NaN, NULL),
+  //    mixed-direction orderBy, fallback tie-break across NULL/NaN/Array/Map independent of row order, empty input.
+  db.exec(
+    "CREATE TABLE market.t4_lb (k Nullable(Float64), ord Nullable(Float64), seq Int32, val Nullable(Float64), note Nullable(String), arr Array(Nullable(Int32)), mp Map(String, Nullable(String))) ENGINE = Memory",
+  );
+  // k=0 and -0 merge: ord=2.0 has val=NULL, note=NULL (must NOT inherit earlier non-NULL val=99 / note='old').
+  // k=NaN: two tied rows at (ord=1.0, seq=1) with (val=NULL, arr=[NULL]) vs (val=5.0, arr=[1]) -> finite beats NULL under both asc & desc!
+  // k=NULL: two rows at ord=nan vs ord=NULL -> under ASC NULLS LAST, NULL is last; under ASC NULLS FIRST, nan is last!
+  db.exec(`INSERT INTO market.t4_lb VALUES
+    (0.0,  1.0,  1, 99.0, 'old',  [1, 2],  map('a', 'x')),
+    (-0.0, 2.0,  2, NULL, NULL,   [],      map()),
+    (nan,  1.0,  1, NULL, NULL,   [NULL],  map('k', NULL)),
+    (nan,  1.0,  1, 5.0,  'win',  [1],     map('k', 'v')),
+    (NULL, nan,  1, -0.0, 'nan',  [3],     map('m', '1')),
+    (NULL, NULL, 2, 7.0,  'null', [4],     map('m', '2'))`);
+  const lbTbl = tableRef("market", "t4_lb", {
+    k: t.Nullable(t.Float64),
+    ord: t.Nullable(t.Float64),
+    seq: t.Int32,
+    val: t.Nullable(t.Float64),
+    note: t.Nullable(t.String),
+    arr: t.Array(t.Nullable(t.Int32)),
+    mp: t.Map(t.String, t.Nullable(t.String)),
+  });
+
+  const qLbAscLast = lbTbl
+    .latestBy({ key: "k", orderBy: [{ by: "ord", dir: "asc", nulls: "last" }, { by: "seq", dir: "desc", nulls: "last" }] })
+    .select("k", "seq", "val", "note", "arr", "mp")
+    .sortBy("k");
+  assert.deepEqual(qLbAscLast.advise().map((a) => a.code), ["A-NONUNIQUE-ORDER"]);
+  assert.deepEqual(db.run(qLbAscLast), [
+    // S5 merged k=0.0 and k=-0.0 into one group; S10 preserved every column of the winning row (seq=2), including k=-0 and NULLs.
+    { k: "-0", seq: "2", val: null, note: null, arr: "[]", mp: "{}" },
+    { k: "nan", seq: "1", val: "5", note: "win", arr: "[1]", mp: "{'k':'v'}" },
+    { k: null, seq: "2", val: "7", note: "null", arr: "[4]", mp: "{'m':'2'}" },
+  ]);
+
+  // DESC NULLS LAST: for k=0/-0, last row in DESC is ord=1.0 (smallest finite); for k=NULL, last in DESC NULLS LAST is NULL (seq=2);
+  // for k=nan, tied at (1.0, 1) -> argMin fallback still prefers finite val=5.0 over NULL!
+  const qLbDescLast = lbTbl
+    .latestBy({ key: "k", orderBy: [{ by: "ord", dir: "desc", nulls: "last" }, { by: "seq", dir: "asc", nulls: "last" }] })
+    .select("k", "seq", "val", "note")
+    .sortBy("k");
+  assert.deepEqual(db.run(qLbDescLast), [
+    { k: "0", seq: "1", val: "99", note: "old" },
+    { k: "nan", seq: "1", val: "5", note: "win" },
+    { k: null, seq: "2", val: "7", note: "null" },
+  ]);
+
+  // ASC NULLS FIRST: for k=NULL, order is [NULL, nan], so last is ord=nan (seq=1, val=-0 preserved!).
+  const qLbAscFirst = lbTbl
+    .filter((r) => r.k.isNull())
+    .latestBy({ key: "k", orderBy: [{ by: "ord", dir: "asc", nulls: "first" }] })
+    .select("seq", "val", "note");
+  assert.deepEqual(db.run(qLbAscFirst), [{ seq: "1", val: "-0", note: "nan" }]);
+
+  // Empty input returns 0 rows.
+  assert.deepEqual(db.run(lbTbl.filter((r) => r.seq.gt(999)).latestBy({ key: "k", orderBy: "ord" })), []);
+
+  // Downstream composition: filter + join on latestBy output.
+  const qLbDown = rTbl
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] })
+    .filter((r) => r.px.gt(15))
+    .select("sym", "seq", "px")
+    .sortBy("sym");
+  assert.deepEqual(db.run(qLbDown), [
+    { sym: "A", seq: "3", px: "20" },
+    { sym: "B", seq: "5", px: "105" },
+  ]);
+});
+
+
 
 
