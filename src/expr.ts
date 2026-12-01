@@ -283,15 +283,15 @@ export const ORDERED = /^(first|last|ewm)$/;
 /** The ranks: a row's place in the order of its partition, kernels only under `over` (decision 0065, decision 0073). */
 export const RANKED = /^(rowNumber|rank|denseRank)$/;
 
-/** Shift nodes built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5). */
-const OMITTED_BY = new WeakSet<Node>();
+/** Shift nodes and ordered window scopes (`cum`, `roll`) built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5, decision 0090). */
+const OMITTED_BY = new WeakSet<object>();
 /** Time-roll frames built with `on` omitted so the verb can fill `eventTime` before storing into a plan (§8.5, decision 0087). */
 const OMITTED_ON = new WeakSet<object>();
 
 /**
  * `root` with every `first`, `last`, `ewm`, `cum`, `roll` over rows, rank and `shift` that has no order given the order `keys`
- * (`shift` with `by` omitted given `defaultBy`, and `roll` over time with `on` omitted given `eventTime`): what a verb writes
- * into the plan when it is called, so the plan says which columns it used (spec §8.5, decisions 0058, 0086 and 0087). A reduction
+ * (`shift`, `cum`, and `roll` with `by` omitted given `defaultBy`, and `roll` over time with `on` omitted given `eventTime`): what a verb writes
+ * into the plan when it is called, so the plan says which columns it used (spec §8.5, decisions 0058, 0086, 0087 and 0090). A reduction
  * holds no reduction, so the walk stops at each one; it does not enter a lambda, which holds row expressions. A node is made again
  * only where something below it changed. A loop over an explicit stack (L13).
  */
@@ -311,15 +311,25 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
     const node = value as { kind?: string; kernel?: string; options?: Options };
     if (node.kind === "lambda") return set(value);
     if (node.kind === "agg") return set(keys.length && (ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
-    // A running reduction given no order takes it too (§8.5, #254), and what it reduces is looked into as well.
+    // Ordered windows (`cum`, `roll`) take default orderBy/on from eventTime/tieBreakSeq and default by from entityKeys when omitted (§8.5, decision 0090).
     const scope = (node as { scope?: Scope }).scope;
-    if (keys.length && node.kind === "window" && scope?.kind === "cum" && scope.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, orderBy: keys }) });
-    // And so does a window of rows (#255).
-    if (keys.length && node.kind === "window" && scope?.kind === "roll" && scope.frame.kind === "rows" && scope.frame.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, frame: freeze({ ...scope.frame, orderBy: keys }) }) });
-    // A time window given no `on` takes the frame's event time, written into the plan here (§8.5, #259).
-    if (node.kind === "window" && scope?.kind === "roll" && scope.frame.kind === "time" && OMITTED_ON.has(scope.frame)) {
-      if (eventTime === undefined) fail("E-TYPE", "roll over time needs a time column, and this frame has no event time.", { suggestion: "Pass { on }, or declare the eventTime role." });
-      value = freeze({ ...(node as object), scope: freeze({ ...scope, frame: freeze({ ...scope.frame, on: eventTime }) }) });
+    if (node.kind === "window" && scope) {
+      let nextScope = scope;
+      const needBy = defaultBy.length > 0 && (scope.kind === "cum" || scope.kind === "roll") && OMITTED_BY.has(scope);
+      if (scope.kind === "cum") {
+        const needOrder = keys.length > 0 && scope.orderBy.length === 0;
+        if (needOrder || needBy) nextScope = freeze({ ...scope, ...(needBy ? { by: defaultBy } : {}), ...(needOrder ? { orderBy: keys } : {}) });
+      } else if (scope.kind === "roll") {
+        let nextFrame = scope.frame;
+        if (scope.frame.kind === "rows" && keys.length > 0 && scope.frame.orderBy.length === 0) {
+          nextFrame = freeze({ ...scope.frame, orderBy: keys });
+        } else if (scope.frame.kind === "time" && OMITTED_ON.has(scope.frame)) {
+          if (eventTime === undefined) fail("E-TYPE", "roll over time needs a time column, and this frame has no event time.", { suggestion: "Pass { on }, or declare the eventTime role." });
+          nextFrame = freeze({ ...scope.frame, on: eventTime });
+        }
+        if (needBy || nextFrame !== scope.frame) nextScope = freeze({ ...scope, ...(needBy ? { by: defaultBy } : {}), frame: nextFrame });
+      }
+      if (nextScope !== scope) value = freeze({ ...(node as object), scope: nextScope });
     }
     // A shift takes default orderBy from eventTime/tieBreakSeq and default by from entityKeys when omitted (§8.5, #232).
     if (node.kind === "shift") {
@@ -1101,12 +1111,15 @@ export class Ex {
       ? freeze({ kind: "time" as const, on: omitOn ? freeze({ kind: "col" as const, name: "" }) : timeColumn(all["on"]), length: fixedDuration(all["window"]), closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both") })
       : freeze({ kind: "rows" as const, orderBy: order(all["orderBy"]), n: natural(all["rows"], "A window of rows", 1) });
     if (omitOn) OMITTED_ON.add(frame);
-    const scope = { kind: "roll" as const, by: keys(all["by"]), frame, minPeriods: natural(all["minPeriods"] ?? 0, "minPeriods"), support: support(all) };
+    const scope: Scope = { kind: "roll", by: keys(all["by"]), frame, minPeriods: natural(all["minPeriods"] ?? 0, "minPeriods"), support: support(all) };
+    if (all["by"] === undefined) OMITTED_BY.add(scope);
     return this.#scope(scope, nullable(this.rt));
   }
   cum(options?: { by?: unknown; orderBy?: unknown; support?: unknown }): Ex {
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).cum(options), "row", this.rt);
-    return this.#scope({ kind: "cum", by: keys(options?.by), orderBy: order(options?.orderBy), support: support(options) });
+    const scope: Scope = { kind: "cum", by: keys(options?.by), orderBy: order(options?.orderBy), support: support(options) };
+    if (options?.by === undefined) OMITTED_BY.add(scope);
+    return this.#scope(scope);
   }
   over(options?: { by?: unknown; support?: unknown }): Ex {
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).over(options), "row", this.rt);

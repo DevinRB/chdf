@@ -1010,6 +1010,7 @@ export function compile(
       const cols = frames.get(node);
       return cols ? cols.map((col) => col.name) : fail("E-INTERNAL", `Pass 2 asked for the columns of a ${node.kind} that pass 1 did not bind.`, { suggestion: fixFor("E-INTERNAL") });
     },
+    colKind: (node, name) => frames.get(node)?.find((col) => col.name === name)?.rt.kind,
     failable: (predicate) => failable(predicate, (part) => types.get(part)),
     canSemi: (join, deduped) => {
       if (join.how !== "inner" || join.knownAt !== undefined) return false;

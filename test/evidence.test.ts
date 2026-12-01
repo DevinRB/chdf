@@ -86,6 +86,14 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
   assert.equal(compiled(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", on: "ts", by: [] }) }))), "SQL");
   assert.equal(compiled(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", by: [] }) }))), "SQL");
   assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })).toIR().root.exprs[0][1].scope.frame.on, { kind: "col", name: "ts" });
+  // Ordered windows (`cum`, `roll`) default `by` to `entityKeys` when omitted, with `by: []` opting out; `over()` stays unpartitioned (decision 0090).
+  assert.equal(compiled(trades.select((r: any) => ({ v: r.qty.sum().cum() }))), "SQL");
+  assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().cum() })).toIR().root.exprs[0][1].scope.by, [{ kind: "col", name: "sym" }]);
+  assert.equal(compiled(trades.select((r: any) => ({ v: r.qty.sum().roll({ rows: 3 }) }))), "SQL");
+  assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().roll({ rows: 3 }) })).toIR().root.exprs[0][1].scope.by, [{ kind: "col", name: "sym" }]);
+  assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })).toIR().root.exprs[0][1].scope.by, [{ kind: "col", name: "sym" }]);
+  assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", by: [] }) })).toIR().root.exprs[0][1].scope.by, []);
+  assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().over() })).toIR().root.exprs[0][1].scope.by, []);
   assert.equal(refusal(() => tables().trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })))?.code, "E-TYPE");
 });
 

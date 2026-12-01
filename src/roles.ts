@@ -274,6 +274,49 @@ function admit(name: string, kernel: string, weight: Node | undefined, column: s
   fail("E-ROLE", `The measure ${quote(name)} takes the ${kernel} of ${quote(column)}, which is the ratio of ${quote(measure.numerator)} to ${quote(measure.denominator)}.`);
 }
 
+/** Check every `agg` leaf inside `root` against `measures` for `E-ROLE` (§8.1, decision 0090). */
+function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measure>, instant: boolean): void {
+  if (!measures.size) return;
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object" || seen.has(part)) continue;
+    seen.add(part);
+    const n = part as Node;
+    if (n.kind === "lambda" || n.kind === "window") continue;
+    if (n.kind === "agg") {
+      const [arg, weight] = n.args;
+      const column = columnOf(arg);
+      const of = column === undefined ? undefined : measures.get(column);
+      if (of) admit(name, n.kernel, weight, column!, of, instant);
+      continue;
+    }
+    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+}
+
+/** Check every `window` expression inside a projection for `E-ROLE` (§8.1, decision 0090). */
+function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string, Measure>, eventTime: string | undefined): void {
+  if (!measures.size) return;
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object" || seen.has(part)) continue;
+    seen.add(part);
+    const n = part as Node;
+    if (n.kind === "lambda") continue;
+    if (n.kind === "window") {
+      // Snapshot sum is admitted at one instant only: over({ by }) partitioned on eventTime (decision 0057, 0090).
+      const instant = n.scope.kind === "over" && eventTime !== undefined && n.scope.by.some((b) => columnOf(b) === eventTime);
+      checkAggs(name, n.body, measures, instant);
+      continue;
+    }
+    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+}
+
 function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, verb: number): Facts {
   const { roles } = from;
   // A key that is a column and nothing else is that column, under the key's name.
@@ -321,11 +364,11 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   const carried = new Set<string>();
   const measures: (readonly [string, Measure])[] = [];
   for (const [name, m] of node.measures) {
+    checkAggs(name, m, before, asKey);
     if (m.kind !== "agg") continue;
-    const [arg, weight] = m.args;
+    const [arg] = m.args;
     const column = columnOf(arg);
     const of = column === undefined ? undefined : before.get(column);
-    if (of) admit(name, m.kernel, weight, column!, of, asKey);
     const leaves: string[] = [];
     const sum = m.kernel === "sum" && !m.distinct && arg ? additive(arg, before, leaves) : undefined;
     const level = of?.kind === "snapshot" && /^(mean|first|last)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? moved(of, of.entityKey.map((key) => kept.get(key)!)) : undefined;
@@ -347,7 +390,9 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
   // first. In `assign`, unless it is given a value that is not its own.
   const kept = new Map<string, string>();
   const assigned = new Set<string>();
+  const before = new Map(from.roles.measures ?? []);
   for (const [name, value] of node.exprs) {
+    checkWindowRoles(name, value, before, from.roles.eventTime);
     const column = columnOf(value);
     if (!select) {
       if (column !== name) assigned.add(name);
@@ -360,7 +405,6 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
     (column) => (select ? `${quote(column)} is not selected.` : `${quote(column)} is assigned a new value.`),
   );
   // A new column that is a sum or a difference of additive measures is one (§8.1). Everything else new has no role.
-  const before = new Map(from.roles.measures ?? []);
   const measures = new Map(out.measures ?? []);
   for (const [name, value] of node.exprs) {
     const leaves: string[] = [];
