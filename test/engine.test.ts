@@ -3661,6 +3661,83 @@ test("S17 [fixture]: roll() over time holds (t - w, t] vs [t - w, t], same-times
   ]);
 });
 
+test("§5.2 [fixture]: union() aligns columns to first input, preserves -0 vs 0 on Float64/Float32/Nullable/Array/Map (#181), handles 3-way, nested, empty, ORDER/LIMIT/DISTINCT branches, and info() origins (#234)", () => {
+  db.exec(`CREATE TABLE market.u_left (id Int32, sym LowCardinality(String), px Float64, f32 Float32, nf Nullable(Float64), arr Array(Float64), mp Map(String, Float64)) ENGINE = Memory`);
+  db.exec(`CREATE TABLE market.u_right (px Float64, sym LowCardinality(String), id Int32, nf Nullable(Float64), f32 Float32, mp Map(String, Float64), arr Array(Float64)) ENGINE = Memory`);
+  db.exec(`CREATE TABLE market.u_empty (id Int32, sym LowCardinality(String), px Float64, f32 Float32, nf Nullable(Float64), arr Array(Float64), mp Map(String, Float64)) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.u_left VALUES (1, 'SPY', -0.0, -0.0, -0.0, [-0.0], map('a', -0.0)), (2, 'QQQ', nan, 1.5, NULL, [1.0], map('b', 1.0))`);
+  db.exec(`INSERT INTO market.u_right VALUES (0.0, 'SPY', 3, 0.0, 0.0, map('a', 0.0), [0.0]), (-0.0, 'IWM', 4, NULL, -0.0, map('c', -0.0), [-0.0])`);
+
+  const uLeft = tableRef("market", "u_left", {
+    id: t.Int32, sym: t.LowCardinality(t.String), px: t.Float64, f32: t.Float32, nf: t.Nullable(t.Float64), arr: t.Array(t.Float64), mp: t.Map(t.String, t.Float64),
+  });
+  const uRight = tableRef("market", "u_right", {
+    px: t.Float64, sym: t.LowCardinality(t.String), id: t.Int32, nf: t.Nullable(t.Float64), f32: t.Float32, mp: t.Map(t.String, t.Float64), arr: t.Array(t.Float64),
+  });
+  const uEmpty = tableRef("market", "u_empty", {
+    id: t.Int32, sym: t.LowCardinality(t.String), px: t.Float64, f32: t.Float32, nf: t.Nullable(t.Float64), arr: t.Array(t.Float64), mp: t.Map(t.String, t.Float64),
+  });
+
+  // 1) Reordered columns aligned to first input + 3-way union with empty branch + signed zeros preserved.
+  const q3 = uLeft.union(uRight, uEmpty).sortBy("id");
+  const r3 = db.run(q3);
+  assert.deepEqual(Object.keys(r3[0]!), ["id", "sym", "px", "f32", "nf", "arr", "mp"]);
+  assert.deepEqual(r3, [
+    { id: "1", sym: "SPY", px: "-0", f32: "-0", nf: "-0", arr: "[-0]", mp: "{'a':-0}" },
+    { id: "2", sym: "QQQ", px: "nan", f32: "1.5", nf: null, arr: "[1]", mp: "{'b':1}" },
+    { id: "3", sym: "SPY", px: "0", f32: "0", nf: "0", arr: "[0]", mp: "{'a':0}" },
+    { id: "4", sym: "IWM", px: "-0", f32: "-0", nf: null, arr: "[-0]", mp: "{'c':-0}" },
+  ]);
+
+  // 2) #181 exact repro: constant -0.0 and 0.0 across UNION ALL branches (Float64, Float32, Nullable, Array, Map), including under ORDER BY / LIMIT.
+  const cNeg = uLeft.sortBy("id").limit(1).select((r) => ({
+    tag: lit(1, t.Int32),
+    px: lit(-0.0, t.Float64),
+    f32: lit(-0.0, t.Float32),
+    nf: lit(-0.0, t.Float64).cast(t.Nullable(t.Float64)),
+    arr: r.arr,
+    mp: r.mp,
+  }));
+  const cPos = uRight.sortBy("id").limit(1).select((r) => ({
+    mp: r.mp,
+    arr: r.arr,
+    nf: lit(0.0, t.Float64).cast(t.Nullable(t.Float64)),
+    f32: lit(0.0, t.Float32),
+    px: lit(0.0, t.Float64),
+    tag: lit(2, t.Int32),
+  }));
+  const q181 = cNeg.union(cPos).sortBy("tag");
+  assert.deepEqual(db.run(q181), [
+    { tag: "1", px: "-0", f32: "-0", nf: "-0", arr: "[-0]", mp: "{'a':-0}" },
+    { tag: "2", px: "0", f32: "0", nf: "0", arr: "[0]", mp: "{'a':0}" },
+  ]);
+  // Rewrites off vs on (L3) agree.
+  const pruned = uLeft.union(uRight).select("id", "px").sortBy("id");
+  assert.deepEqual(db.run(pruned), db.query(pruned.sql({ rewrites: false }).sql, wireParams(pruned.sql({ rewrites: false }))));
+
+  // 3) Nested union + branch DISTINCT + downstream groupBy.
+  const nested = uLeft
+    .select("sym", "px")
+    .distinct()
+    .union(uRight.select("px", "sym"))
+    .union(uLeft.filter((r) => r.id.eq(1)).select("sym", "px"))
+    .groupBy("sym")
+    .agg((r) => ({ n: count(), s: r.px.sum() }))
+    .sortBy("sym");
+  assert.deepEqual(db.run(nested), [
+    { sym: "IWM", n: "1", s: "0" },
+    { sym: "QQQ", n: "1", s: "nan" },
+    { sym: "SPY", n: "3", s: "0" },
+  ]);
+
+  // 4) info() origin rule (§8.1): shared catalog origin stays, differing tables drop origin.
+  const model = catalog(pull(db, ["market"], { pulledAt: "2026-12-01T00:00:00Z", stats: false })) as any;
+  const sameOrigin = model.db.market.u_left.filter((r: any) => r.id.eq(1)).union(model.db.market.u_left.filter((r: any) => r.id.eq(2))).info();
+  assert.deepEqual(sameOrigin.fields.find((f: any) => f.name === "sym")?.origin, { database: "market", table: "u_left", column: "sym" });
+  const diffOrigin = model.db.market.u_left.union(model.db.market.u_right).info();
+  assert.equal(diffOrigin.fields.find((f: any) => f.name === "sym")?.origin, undefined);
+});
+
 
 
 

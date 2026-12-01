@@ -37,7 +37,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
 const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second)|arr\.(len|at|contains|map|filter)|keys|plus|minus)$/;
 const DAY = 86_400_000_000_000n;
@@ -601,8 +601,8 @@ class Binder {
   frame(root: PlanNode): Fr {
     const chain: PlanNode[] = [];
     let node = root;
-    // A join is on the chain of its left side, as the printer reads it; its right side is a chain of its own.
-    for (; "source" in node || node.kind === "join"; node = "source" in node ? node.source : node.left) chain.push(node);
+    // A join is on the chain of its left side and a union on its first input, as the printer reads it; other branches are chains of their own.
+    for (; "source" in node || node.kind === "join" || node.kind === "union"; node = "source" in node ? node.source : node.kind === "join" ? node.left : node.inputs[0]!) chain.push(node);
     let cols: readonly Col[];
     const emptyNs = Object.freeze(Object.create(null)) as Fr["c"];
     if (node.kind === "scan") {
@@ -769,6 +769,10 @@ class Binder {
           }
         }
         return frame.latestBy({ key: keyNames, orderBy: orderKeys });
+      }
+      case "union": {
+        const others = node.inputs.slice(1).map((inp) => this.frame(inp));
+        return frame.union(...others);
       }
       default: return notYet(`Compiling ${node.kind}()`);
     }

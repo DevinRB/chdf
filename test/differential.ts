@@ -11,7 +11,7 @@ import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import type { RType } from "../src/types.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, orderedRowCase, reached, reductionCase, resampleCase, rollTimeCase, sentOf, show, spec, tableOf, temporalCase, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, orderedRowCase, reached, reductionCase, resampleCase, rollTimeCase, sentOf, show, spec, tableOf, temporalCase, typeOf, unionCase, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, wallParts, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -563,6 +563,7 @@ function expressions(c: Case): X[] {
         step.where.forEach(walk);
         steps(step.right);
       }
+      if (step.verb === "union") step.others.forEach(steps);
     }
   };
   steps(c.steps);
@@ -706,6 +707,14 @@ export function rollTimeSample(seed: number): Case | undefined {
   const id = `rollTimes:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = rollTimeCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The J3 union case of a seed (`unionCase`), as the comparison accepts it, or none. */
+export function unionSample(seed: number): Case | undefined {
+  const id = `unions:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = unionCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 
