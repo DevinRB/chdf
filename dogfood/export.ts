@@ -144,6 +144,7 @@ export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[
       assignee: issue.assignee?.login ?? issue.assignees?.[0]?.login ?? "",
       pull: (openPull ?? merged)?.number ?? null,
       owner: labels.includes("owner"),
+      labels: labels.filter(Boolean),
       created_at: created,
       active_at: Math.max(seconds(issue.updated_at) ?? created ?? 0, seconds(openPull?.updated_at) ?? 0),
       closed_at: seconds(issue.closed_at),

@@ -83,7 +83,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
     }),
   "the latest by an expression": () => probe.latestBy({ key: "s", orderBy: probe.c.ts }),
   "reductions with every option left out": () =>
-    probe.agg((r) => ({ a: r.n.sum(), b: r.s.nunique(), c: r.x.quantile(0.5, { approx: true }), d: r.x.cov(r.n, { ddof: 0 }), e: r.x.ewm({ halflife: { rows: 10 } }), f: r.s.first(), g: r.n.count().where(r.b).distinct(), h: r.x.std({ ddof: 0 }) })),
+    probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).agg((r) => ({ a: r.n.sum(), b: r.s.nunique(), c: r.x.quantile(0.5, { approx: true }), d: r.x.cov(r.n, { ddof: 0 }), e: r.x.ewm({ halflife: { rows: 10 } }), f: r.s.first(), g: r.n.count().where(r.b).distinct(), h: r.x.std({ ddof: 0 }) })),
   // With no orderBy the order is the event time and the tie-break (S1), which the frame declares.
   "scopes with every option left out": () =>
     probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).assign((r) => ({ ahead: r.n.shift(-2), back: r.n.shift(), running: r.n.sum().cum(), share: r.n.sum().over(), beta: r.x.cov(r.n).div(r.n.var()).over({ by: "s" }), change: r.x.diff() })),

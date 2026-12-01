@@ -1,6 +1,6 @@
-// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 1f1784f4d0f378cfdc55f13776453458). Do not edit: pull again.
+// Written by chdf pull: the static types of a catalog snapshot (catalogVersion e50de6ef8fde665c9a27734cecd71b5b). Do not edit: pull again.
 
-import type { ColType, TBool, TEnum, TFloat, TInt, TStr, TTime } from "../src/index.ts";
+import type { ColType, TArray, TBool, TEnum, TFloat, TInt, TStr, TTime } from "../src/index.ts";
 
 export type Chdf = {
   chdf: {
@@ -15,6 +15,7 @@ export type Chdf = {
       readonly assignee: ColType<TStr, false>;
       readonly pull: ColType<TInt<32, false>, true>;
       readonly owner: ColType<TBool, false>;
+      readonly labels: ColType<TArray<TStr, false>, false>;
       readonly created_at: ColType<TTime, false>;
       readonly active_at: ColType<TTime, false>;
       readonly closed_at: ColType<TTime, true>;

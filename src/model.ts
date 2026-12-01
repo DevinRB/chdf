@@ -399,6 +399,24 @@ function evalDefRecord(
 
 // ---- relation expansion + §8.4 fan-out refusal ---------------------------------------------
 
+/** Collects every column name referenced by a closed IR expression node (iterative, L13-safe). */
+function nodeCols(root: Node): Set<string> {
+  const out = new Set<string>();
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    const n = cur as Node;
+    if (n.kind === "col") out.add(n.name);
+    else for (const v of Object.values(n)) stack.push(v);
+  }
+  return out;
+}
+
 interface JoinedContext {
   readonly frame: Fr;
   /** Maps dotted path (e.g. "customer.region") -> resolved expression on `frame`. */
@@ -413,6 +431,30 @@ function expandRelations(
   startFrame: Fr,
   dottedPaths: readonly string[],
 ): JoinedContext {
+  // Pre-collect referenced leaves and child-relation left keys per hop prefix so each target
+  // frame is projected down to only the columns needed before joining (keeps SQL lean and avoids
+  // dragging unreferenced Array/Map/Opaque columns across LEFT JOINs under S8).
+  const splitPaths: (readonly string[])[] = [];
+  const leavesByPrefix = new Map<string, Set<string>>();
+  const childrenByPrefix = new Map<string, Set<string>>();
+  for (const path of dottedPaths) {
+    const parts = path.split(".");
+    if (parts.length < 2 || parts.some((p) => !p)) {
+      fail("E-NAME", `Invalid relation path ${JSON.stringify(path)}.`);
+    }
+    splitPaths.push(parts);
+    const leafPrefix = parts.slice(0, -1).join(".");
+    let leaves = leavesByPrefix.get(leafPrefix);
+    if (!leaves) leavesByPrefix.set(leafPrefix, (leaves = new Set()));
+    leaves.add(parts[parts.length - 1]!);
+    for (let i = 1; i < parts.length - 1; i++) {
+      const parentPrefix = parts.slice(0, i).join(".");
+      let children = childrenByPrefix.get(parentPrefix);
+      if (!children) childrenByPrefix.set(parentPrefix, (children = new Set()));
+      children.add(parts[i]!);
+    }
+  }
+
   let current = startFrame;
   // Maps relation prefix (e.g. "customer" or "lease.property") -> { entry, colMap: targetCol -> colNameOnCurrent }
   const joined = new Map<string, { readonly entry: ModelTableEntry; readonly colMap: ReadonlyMap<string, string> }>();
@@ -435,6 +477,25 @@ function expandRelations(
     if (!target) {
       return fail("E-NAME", `Relation ${JSON.stringify(relName)} targets unknown table ${JSON.stringify(tableKey(rel.targetDb, rel.targetTable))}.`);
     }
+    // Determine the minimal column set needed from `target.frame` at this hop.
+    const needed = new Set<string>();
+    for (const [, rk] of rel.on) needed.add(rk);
+    for (const leaf of leavesByPrefix.get(prefix) ?? []) {
+      const dim = target.dimensions.get(leaf);
+      if (dim) for (const col of nodeCols(dim.node)) needed.add(col);
+      else needed.add(leaf);
+    }
+    for (const childRelName of childrenByPrefix.get(prefix) ?? []) {
+      const childRel = target.relations.get(childRelName);
+      if (childRel) for (const [lk] of childRel.on) needed.add(lk);
+    }
+    const available = new Set(target.frame.cols.map((c) => c.name));
+    const keep = target.frame.cols.map((c) => c.name).filter((name) => needed.has(name));
+    const rightFrame =
+      target.frame.cols.length > 0 && keep.length > 0 && keep.length < target.frame.cols.length && rel.on.every(([, rk]) => available.has(rk))
+        ? target.frame.select(...keep)
+        : target.frame;
+
     // Build mapped-key join on current frame's column names.
     const onMap: Record<string, string> = Object.create(null);
     const rightKeyToLeft = new Map<string, string>();
@@ -445,9 +506,9 @@ function expandRelations(
     }
     const suffix = `__${prefix.replaceAll(".", "__")}`;
     const leftNames = new Set(current.cols.map((c) => c.name));
-    // §8.4 / #168 Part 4: probe without `expect` so bind.ts checks target.frame's actual uniqueness evidence;
+    // §8.4 / #168 Part 4: probe without `expect` so bind.ts checks rightFrame's actual uniqueness evidence;
     // refuse any potential fan-out join with E-LAW instead of advising.
-    const probe = current.join(target.frame, { on: onMap, how: rel.how, suffix });
+    const probe = current.join(rightFrame, { on: onMap, how: rel.how, suffix });
     const fanout = probe.advise().find((a) => a.code === "A-FANOUT");
     if (fanout) {
       const rkList = rel.on.map(([, rk]) => rk).join(", ");
@@ -457,9 +518,9 @@ function expandRelations(
         { suggestion: `Declare uniqueness on ${target.table} with unique: [${JSON.stringify(rel.on.map(([, rk]) => rk))}] in createModel(), or prove it with law.unique() / latestBy().` },
       );
     }
-    current = current.join(target.frame, { on: onMap, how: rel.how, expect: rel.expect, suffix });
+    current = current.join(rightFrame, { on: onMap, how: rel.how, expect: rel.expect, suffix });
     const colMap = new Map<string, string>();
-    for (const col of target.frame.cols) {
+    for (const col of rightFrame.cols) {
       if (rightKeyToLeft.has(col.name)) {
         colMap.set(col.name, rightKeyToLeft.get(col.name)!);
       } else {
@@ -471,15 +532,11 @@ function expandRelations(
     return rec;
   };
 
-  for (const path of dottedPaths) {
-    const parts = path.split(".");
-    if (parts.length < 2 || parts.some((p) => !p)) {
-      fail("E-NAME", `Invalid relation path ${JSON.stringify(path)}.`);
-    }
+  for (const parts of splitPaths) {
     const { entry, colMap } = ensureHop(parts.slice(0, -1));
     const leaf = parts[parts.length - 1]!;
     if (!colMap.has(leaf) && !entry.dimensions.has(leaf)) {
-      const avail = [...colMap.keys(), ...entry.dimensions.keys()];
+      const avail = [...entry.frame.cols.map((c) => c.name), ...entry.dimensions.keys()];
       const near = nearest(leaf, avail);
       fail("E-NAME", `Related table ${tableKey(entry.database, entry.table)} has no column or dimension ${JSON.stringify(leaf)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
     }

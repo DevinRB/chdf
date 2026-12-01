@@ -452,7 +452,7 @@ const DAY = 86_400_000_000_000n;
 export const zoneOf = (rt: RType): string | undefined => /'([^']*)'\)$/.exec(rt.text)?.[1];
 
 /** An array of `item`: `Array(T)`, or `Array(Nullable(T))`. Of unknown type when its item is: an element type with no text, such as a relative time's, is an unknown one. */
-const arrayOf = (item: RType): RType =>
+export const arrayOf = (item: RType): RType =>
   freeze({ kind: "array", nullable: false, text: item.kind === "any" || !item.text ? "" : `Array(${item.nullable ? `Nullable(${item.text})` : item.text})`, item: item.text ? item : ANY });
 
 /** The start and the length of a slice: positions count from 1, and a length is 0 or more (spec §5.1). Each is an `Int64` literal. */
@@ -970,10 +970,11 @@ export class Ex {
   max(): Ex { return this.#reduce("max", rankedType(this.rt, "max")); }
   /** R-7 interpolation, exact unless `approx` (S11). */
   quantile(p: number, options?: { approx?: unknown }): Ex {
-    if (this.rt.kind === "decimal") notYet("Exact quantiles of a Decimal (O-5)");
+    const opt = approx(options);
+    if (this.rt.kind === "decimal" && !opt.approx) notYet("Exact quantiles of a Decimal (O-5)");
     if (!isNumeric(this.rt)) fail("E-TYPE", `quantile needs a number, not ${this.rt.text}.`);
     if (typeof p !== "number" || !(p >= 0 && p <= 1)) fail("E-TYPE", `A quantile level is from 0 to 1, not ${String(p)}.`);
-    return this.#reduce("quantile", nullable(FLOAT), { p: String(p), ...approx(options) });
+    return this.#reduce("quantile", nullable(FLOAT), { p: String(p), ...opt });
   }
   median(options?: { approx?: unknown }): Ex { return this.quantile(0.5, options); }
   /** Sample statistics unless `ddof: 0`; NULL for fewer than ddof + 1 values (S12). */
@@ -1390,7 +1391,7 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
     return freeze([test.node, same(row(value, "A branch of when")).node] as const);
   });
   if (!rt) return fail("E-TYPE", "when takes at least one [condition, value] pair.");
-  const last = nulls ? null : same(otherwise instanceof Ex ? row(otherwise, "The otherwise of when") : new Ex(lit(otherwise, rt), "row", nullable(rt, false), false)).node;
+  const last = otherwise === undefined || otherwise === null ? null : same(otherwise instanceof Ex ? row(otherwise, "The otherwise of when") : new Ex(lit(otherwise, rt), "row", nullable(rt, false), false)).node;
   return new Ex(freeze({ kind: "case", branches: freeze(made), otherwise: last }), "row", nullable(rt, nulls), false);
 }
 

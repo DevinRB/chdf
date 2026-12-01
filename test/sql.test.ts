@@ -303,7 +303,8 @@ test("what is specified and not built says so, and a terminal with no connection
   // 0058), and so has a window of rows (decision 0072); a window of time has none yet.
   const ordered = trades.expect(law.unique("ts"), { assume: true }).withRoles({ eventTime: "ts" });
   assert.equal(code(() => ordered.agg((r) => ({ s: r.price.first() })).sql()), "no error");
-  assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => trades.select((r) => ({ s: r.symbol.str.len() })).sql()), "no error");
+  assert.equal(code(() => trades.select((r) => ({ s: r.ts.dt.hour() })).sql()), "E-CAPABILITY");
   assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ rows: 3 }) })).sql()), "no error");
   assert.equal(code(() => ordered.select((r) => ({ s: r.price.sum().roll({ window: "1h", on: "ts" }) })).sql()), "E-CAPABILITY");
   // A relative time compiles (#229), and on a Date, where a date begins at 00:00 in UTC or in the zone given (#249). A zone is

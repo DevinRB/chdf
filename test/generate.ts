@@ -7,7 +7,7 @@
 // it in a child process. What it draws is decided by the seed alone.
 
 import { ChdfError } from "../src/errors.ts";
-import { Ex, ago, count, law, literal, param, ranking } from "../src/expr.ts";
+import { Ex, ago, count, law, literal, param, ranking, when } from "../src/expr.ts";
 import { formula, within } from "../src/formula.ts";
 import { proofOf, tableRef, type Fr } from "../src/frame.ts";
 import { canonicalize } from "../src/plan.ts";
@@ -28,12 +28,14 @@ export function rng(seed: number): () => number {
 // ---- a case, as data ---------------------------------------------------------------------
 
 /** A value as a caller writes it. */
-export type V = number | bigint | string | boolean;
+export type V = number | bigint | string | boolean | readonly (V | null)[] | readonly (readonly [V, V | null])[];
 
 /** An expression: which builders to call, on what. */
 export type X =
   /** A column; in a join's condition, of the right side, or of the left where `left` is set. */
   | { readonly x: "col"; readonly name: string; readonly left?: true }
+  /** Lambda element parameter inside `arr.map` or `arr.filter`. */
+  | { readonly x: "var" }
   /** `lit(value, type)`. */
   | { readonly x: "lit"; readonly value: V; readonly type: string }
   /** `param(name, type)`, or `param.optional`. */
@@ -44,6 +46,10 @@ export type X =
   | { readonly x: "rank"; readonly kernel: "rowNumber" | "rank" | "denseRank"; readonly orderBy: readonly SortSpec[] }
   /** `ago(back)`: now minus a length, measured from `REFERENCE_NOW` (§11.3). */
   | { readonly x: "ago"; readonly back: string }
+  /** `when([[c, v], ...], otherwise?)`. */
+  | { readonly x: "when"; readonly branches: readonly (readonly [X, X])[]; readonly otherwise?: X }
+  /** `arr.map(x => body)` or `arr.filter(x => body)`. */
+  | { readonly x: "lambda"; readonly op: "map" | "filter"; readonly on: X; readonly body: X }
   /** `column.is.label`. */
   | { readonly x: "is"; readonly on: X; readonly label: string }
   | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
@@ -76,6 +82,8 @@ export type Step =
   | ({ readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean } & Search)
   /** `pipe((f) => f.untyped().typed())`: three verbs that change nothing. */
   | { readonly verb: "pipe" }
+  /** `nanToNull(...columns)`: turns Float NaN into NULL across float columns (A18). */
+  | { readonly verb: "nanToNull"; readonly columns?: readonly string[] }
   /** `withRoles({ knownAt: { column } })`: when each row is known, which a join may keep (§8.1). It writes no SQL. */
   | { readonly verb: "knownAt"; readonly column: string }
   /** `last(back, { on })`: the rows of the last `back` of time on a time column, measured from `REFERENCE_NOW` (§11.3). */
@@ -140,8 +148,20 @@ const REGISTRY = new Map<string, TypeSpecImpl>();
 for (const spec of BASE) for (const made of [spec, t.Nullable(spec)]) REGISTRY.set(made.text, made);
 for (const made of [t.LowCardinality(t.String), t.LowCardinality(t.Nullable(t.String))]) REGISTRY.set(made.text, made);
 
-/** The types a generated column may have, by their text. */
+/** The types a generated column may have, by their text (unchanged so existing seeds stay identical). */
 export const TYPES: readonly string[] = [...REGISTRY.keys()];
+
+// Composite types registered for `exprCase` (A18) without altering `TYPES` for existing seeds.
+for (const made of [
+  t.Array(t.Int32),
+  t.Array(t.Nullable(t.Int32)),
+  t.Array(t.String),
+  t.Array(t.Float64),
+  t.Array(t.LowCardinality(t.String)),
+  t.Map(t.String, t.Int32),
+  t.Map(t.String, t.Nullable(t.String)),
+  t.Map(t.String, t.Float64),
+]) REGISTRY.set(made.text, made);
 /** Drawn more often than the rest: most of what is built is arithmetic and reductions. */
 const FAVOURED = ["Int32", "Nullable(Int32)", "UInt8", "Int64", "UInt32", "Float64", "Nullable(Float64)", "String", "Nullable(String)", "Int8", "UInt64", "Bool"];
 
@@ -183,6 +203,20 @@ export function pool(rt: RType, strings: readonly string[] = STRINGS): { readonl
         : { common: ["2026-01-01T00:00:00Z", "1999-12-31T23:59:59Z"], edge: ["1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"] };
     case "uuid": return { common: ["61f0c404-5cb3-11e7-907b-a6006ad3dba0", "0189abcd-0000-7000-8000-00000000000f"], edge: ["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"] };
     case "ip": return rt.text === "IPv4" ? { common: ["192.168.0.1", "10.0.0.2"], edge: ["0.0.0.0", "255.255.255.255"] } : { common: ["2001:db8::1", "::1"], edge: ["::", "::ffff:1.2.3.4"] };
+    case "array": {
+      const inner = pool(rt.item!, strings);
+      const [c0, c1, c2] = [inner.common[0]!, inner.common[1] ?? inner.common[0]!, inner.common[2] ?? inner.common[0]!];
+      const common: V[] = [[], [c0], [c0, c1], [c1, c2, c0]];
+      const edge: V[] = rt.item!.nullable ? [[null], [c0, null, c1]] : inner.edge.length ? [[inner.edge[0]!], [c0, inner.edge[0]!]] : [];
+      return { common, edge };
+    }
+    case "map": {
+      const vals = pool(rt.item!, strings);
+      const [v0, v1] = [vals.common[0]!, vals.common[1] ?? vals.common[0]!];
+      const common: V[] = [[], [["a", v0]], [["a", v0], ["b", v1]], [["SPY", v1], ["", v0]]];
+      const edge: V[] = rt.item!.nullable ? [[["a", null]], [["a", null], ["b", v0]]] : [[["été", v0], ["b", v1]]];
+      return { common, edge };
+    }
     default: return { common: [], edge: [] };
   }
 }
@@ -194,13 +228,16 @@ export const reached = new Set<string>();
 
 type Row = Record<string, any>;
 
-function build(x: X, row: Row, left?: Row): any {
+function build(x: X, row: Row, left?: Row, lam?: Ex): any {
   switch (x.x) {
     case "col": {
       const found = (x.left ? left ?? {} : row)[x.name];
       if (!(found instanceof Ex)) throw new ChdfError("E-NAME", `There is no column ${JSON.stringify(x.name)}.`);
       return found;
     }
+    case "var":
+      if (!lam) throw new ChdfError("E-IR", "var outside lambda");
+      return lam;
     case "lit":
       reached.add("lit");
       return literal(x.value, spec(x.type));
@@ -212,23 +249,34 @@ function build(x: X, row: Row, left?: Row): any {
       return count();
     case "rank":
       reached.add(x.kernel);
-      return ranking(x.kernel, { orderBy: x.orderBy.map((key) => ({ ...key, by: typeof key.by === "string" ? key.by : build(key.by, row, left) })) });
+      return ranking(x.kernel, { orderBy: x.orderBy.map((key) => ({ ...key, by: typeof key.by === "string" ? key.by : build(key.by, row, left, lam) })) });
     case "ago":
       reached.add("ago");
       return ago(x.back);
+    case "when": {
+      reached.add("when");
+      const branches = x.branches.map(([c, v]) => [build(c, row, left, lam), build(v, row, left, lam)] as const);
+      return x.otherwise ? when(branches as never, build(x.otherwise, row, left, lam)) : when(branches as never);
+    }
+    case "lambda": {
+      const on = build(x.on, row, left, lam) as Ex & { arr: { map(f: (e: Ex) => Ex): Ex; filter(f: (e: Ex) => Ex): Ex } };
+      const made = on.arr[x.op]((el: Ex) => build(x.body, row, left, el));
+      reached.add(`${on.grain}:${on.rt.kind}:arr.${x.op}`);
+      return made;
+    }
     case "is": {
-      const made = build(x.on, row, left).is?.[x.label];
+      const made = build(x.on, row, left, lam).is?.[x.label];
       if (!(made instanceof Ex)) throw new ChdfError("E-NAME", `There is no label ${JSON.stringify(x.label)}.`);
       reached.add("is");
       return made;
     }
     case "call": {
       if (x.method === "expr") return written(x.on, row, left);
-      const on = build(x.on, row, left) as Ex & Record<string, (...args: unknown[]) => unknown>;
+      const on = build(x.on, row, left, lam) as Ex & Record<string, (...args: unknown[]) => unknown>;
       // A built-in is a method of a namespace: `str.lower` is `on.str.lower`.
       const [space, method] = x.method.includes(".") ? (x.method.split(".") as [string, string]) : [undefined, x.method];
       const target = (space ? (on as unknown as Record<string, Record<string, (...args: unknown[]) => unknown>>)[space] : on)!;
-      const args = x.args.map((arg) => argument(arg, row, left));
+      const args = x.args.map((arg) => argument(arg, row, left, lam));
       const made = target[method]!(...args);
       if (before0045 && refusedBefore(x.method, on, args[0])) throw new ChdfError("E-CAPABILITY", `${x.method} with a decimal was specified and not built before decision 0045`);
       reached.add(`${on.grain}:${on.rt.kind}:${x.method}`);
@@ -238,8 +286,8 @@ function build(x: X, row: Row, left?: Row): any {
 }
 
 /** What an argument is given to its method as. */
-function argument(arg: Arg, row: Row, left?: Row): unknown {
-  if ("x" in arg) return build(arg, row, left);
+function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
+  if ("x" in arg) return build(arg, row, left, lam);
   if ("v" in arg) return arg.v;
   if ("o" in arg) return arg.o;
   if ("t" in arg) return spec(arg.t);
@@ -384,6 +432,8 @@ export function applyStep(frame: Fr, step: Step): Fr {
     case "pipe":
       reached.add("Frame.untyped").add("Frame.typed");
       return frame.pipe((f) => f.untyped().typed());
+    case "nanToNull":
+      return frame.nanToNull();
     case "knownAt": return frame.withRoles({ knownAt: { column: step.column } });
     case "last": return frame.last(step.back, { on: step.on });
     case "expect":
@@ -1147,6 +1197,174 @@ export function numericCase(seed: number, options: Omit<Options, "accept" | "typ
   }
 }
 
+/** Types drawn for `exprCase` (A18): strings, FixedString, floats, ints, decimals, bool, dates, arrays and maps. */
+const EXPR_TYPES: readonly string[] = [
+  "Int32", "Nullable(Int32)", "UInt8", "Int64", "Float64", "Nullable(Float64)", "Float32",
+  "Decimal(9, 2)", "String", "Nullable(String)", "FixedString(3)", "Bool", "Date",
+  "Array(Int32)", "Array(Nullable(Int32))", "Array(String)", "Map(String, Int32)", "Map(String, Nullable(String))",
+];
+
+/**
+ * A case exercising A18 expressions over a mixed scalar + Array + Map table: string/byte built-ins,
+ * array built-ins (incl. map/filter lambdas), map at/keys, when/fillNull, isNaN/nanToNull + Frame.nanToNull,
+ * checked narrowing/conversion casts, and approximate nunique/quantile reductions.
+ */
+export function exprCase(seed: number, options: Omit<Options, "accept" | "types"> = {}): Case {
+  const next = rng(seed ^ 0xa18e7b31);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  // Guarantee rich coverage across string, float, int, array and map columns in every batch of seeds.
+  const fixedTypes: [string, string][] = [
+    ["s", pick(["String", "Nullable(String)", "FixedString(3)"])],
+    ["f", pick(["Float64", "Nullable(Float64)", "Float32"])],
+    ["n", pick(["Int32", "Nullable(Int32)", "Int64", "UInt8"])],
+    ["a", pick(["Array(Int32)", "Array(Nullable(Int32))", "Array(String)"])],
+    ["m", pick(["Map(String, Int32)", "Map(String, Nullable(String))"])],
+    ["x", pick(EXPR_TYPES)],
+  ];
+  const ascii = ["", "a", "b", "SPY", "aa", "A", "2024", "127", "-5", "1.5", "true", "false"];
+  const strings = next() < 0.4 ? ascii : STRINGS;
+  const colsSpec = fixedTypes.map(([, ty]) => ({ rt: spec(ty).rt, values: pool(spec(ty).rt, strings), wild: next() < 0.4 }));
+  const rowCount = next() < 0.08 ? 0 : 1 + Math.floor(next() * 7);
+  const rows: (V | null)[][] = [];
+  for (let i = 0; i < rowCount; i++) {
+    rows.push(colsSpec.map(({ rt, values, wild }) => (rt.nullable && next() < 0.25 ? null : wild && values.edge.length && next() < 0.3 ? pick(values.edge) : pick(values.common))));
+  }
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `e${seed}`, columns: fixedTypes, rows };
+  const frame = tableOf(data);
+  const empty: Case = { ...data, steps: [] };
+  const valid = (x: X): X | undefined => {
+    try {
+      build(x, frame.c);
+      return x;
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      return undefined;
+    }
+  };
+  const col = (name: string): X => ({ x: "col", name });
+  const sRt = frame.cols.find((c) => c.name === "s")!.rt;
+  const aRt = frame.cols.find((c) => c.name === "a")!.rt;
+  const nRt = frame.cols.find((c) => c.name === "n")!.rt;
+  const xRt = frame.cols.find((c) => c.name === "x")!.rt;
+
+  const strExpr = (): X | undefined => {
+    const k = Math.floor(next() * 7);
+    if (k === 0) return valid(call("str.len", col("s")));
+    if (k === 1) return valid(call("str.upper", col("s")));
+    if (k === 2) {
+      const start = pick([-2, 0, 1, 2, 5]);
+      return valid(next() < 0.5 ? call("str.slice", col("s"), { v: start }) : call("str.slice", col("s"), { v: start }, { v: pick([0, 1, 2, 4]) }));
+    }
+    if (k === 3) return valid(call("str.endsWith", col("s"), { v: pick(["a", "b", "Y", "日本", "", "\0"]) }));
+    if (k === 4) return valid(call("str.like", col("s"), { v: pick(["a%", "%a", "_a%", "S_Y", "a\\_%", "a\\%%", "%"]) }));
+    if (k === 5) return valid(call("bytes.len", col("s")));
+    // Keep bytes.slice on valid UTF-8 boundaries (ASCII strings or FixedString).
+    if (strings === ascii || sRt.text.startsWith("FixedString")) {
+      const start = pick([1, 2, -1, 0]);
+      return valid(next() < 0.5 ? call("bytes.slice", col("s"), { v: start }) : call("bytes.slice", col("s"), { v: start }, { v: pick([1, 2, 3]) }));
+    }
+    return valid(call("bytes.len", col("s")));
+  };
+
+  const arrExpr = (): X | undefined => {
+    const k = Math.floor(next() * 5);
+    if (k === 0) return valid(call("arr.len", col("a")));
+    if (k === 1) return valid(call("arr.at", col("a"), { v: pick([-2, -1, 0, 1, 2, 5]) }));
+    if (k === 2) {
+      const needle = aRt.item!.kind === "string" ? pick(["a", "b", "SPY", "missing"]) : pick([0, 1, 2, 99]);
+      return valid(call("arr.contains", col("a"), { v: needle }));
+    }
+    if (k === 3) {
+      const body: X =
+        aRt.item!.kind === "string"
+          ? call("str.upper", { x: "var" })
+          : aRt.item!.nullable
+            ? call("fillNull", { x: "var" }, { v: 0 })
+            : call("add", { x: "var" }, { v: 1 });
+      return valid({ x: "lambda", op: "map", on: col("a"), body });
+    }
+    const pred: X =
+      aRt.item!.kind === "string"
+        ? call("ne", { x: "var" }, { v: "" })
+        : call("gt", { x: "var" }, { v: 0 });
+    return valid({ x: "lambda", op: "filter", on: col("a"), body: pred });
+  };
+
+  const mapExpr = (): X | undefined => {
+    if (next() < 0.45) return valid(call("keys", col("m")));
+    return valid(call("at", col("m"), { v: pick(["a", "b", "SPY", "été", "missing", ""]) }));
+  };
+
+  const condNanExpr = (): X | undefined => {
+    const k = Math.floor(next() * 4);
+    if (k === 0) return valid(call("isNaN", col("f")));
+    if (k === 1) return valid(call("nanToNull", col("f")));
+    if (k === 2) {
+      const target = next() < 0.5 ? col("n") : col("s");
+      const fill = target.x === "col" && target.name === "n" ? { v: 0 } : { v: "fallback" };
+      return valid(call("fillNull", target, fill));
+    }
+    const c1 = call("gt", col("n"), { v: 2 });
+    const c2 = call("eq", col("n"), { v: 0 });
+    const branches: (readonly [X, X])[] = [
+      [c1, { x: "lit", value: "high", type: "String" }],
+      [c2, { x: "lit", value: "zero", type: "String" }],
+    ];
+    return valid(
+      next() < 0.5
+        ? { x: "when", branches, otherwise: { x: "lit", value: "other", type: "String" } }
+        : { x: "when", branches },
+    );
+  };
+
+  const castExpr = (): X | undefined => {
+    const k = Math.floor(next() * 6);
+    if (k === 0) return valid(call("cast", col("f"), { t: "Float32" }));
+    if (k === 1) return valid(call("cast", col("n"), { t: pick(["Int8", "UInt16", "Int32", "Float64", "Bool", "String"]) }));
+    if (k === 2 && !sRt.text.startsWith("FixedString")) return valid(call("cast", col("s"), { t: pick(["Int32", "Float64", "Decimal(9, 2)", "Bool"]) }));
+    if (k === 3 && xRt.kind === "decimal") return valid(call("cast", col("x"), { t: pick(["Int32", "Float64", "Decimal(18, 4)", "String"]) }));
+    if (k === 4 && xRt.kind === "date") return valid(call("cast", col("x"), { t: "Date32" }));
+    if (k === 5 && xRt.kind === "bool") return valid(call("cast", col("x"), { t: pick(["Int32", "Float64", "String"]) }));
+    return valid(call("cast", col("n"), { t: nRt.bits === 8 ? "Int32" : "Int8" }));
+  };
+
+  const roll = next();
+  let steps: Step[];
+  if (roll < 0.14) {
+    // Frame.nanToNull (converts NaN to NULL across every float column).
+    steps = [
+      { verb: "nanToNull" },
+      { verb: "selectAs", exprs: [["f", col("f")], ["was_nan", call("isNaN", col("f"))]] },
+    ];
+  } else if (roll < 0.30) {
+    // Approximate reductions: nunique({ approx: true }), quantile(p, { approx: true }), median({ approx: true }).
+    const measures: [string, X][] = [
+      ["u", call("nunique", pick([col("n"), col("s"), col("f")]), { o: { approx: true } })],
+      ["q", next() < 0.5
+        ? call("quantile", pick([col("n"), col("f")]), { v: pick([0.25, 0.5, 0.95]) }, { o: { approx: true } })
+        : call("median", pick([col("n"), col("f")]), { o: { approx: true } })],
+    ];
+    steps = [{ verb: "agg", keys: next() < 0.4 ? [pick(["n", "s"])] : null, dropNull: false, measures }];
+  } else {
+    const makers = [strExpr, arrExpr, mapExpr, condNanExpr, castExpr];
+    const exprs: [string, X][] = [];
+    for (let i = 0; i < 3; i++) {
+      const made = pick(makers)();
+      if (made) exprs.push([`z${i}`, made]);
+    }
+    if (!exprs.length) return empty;
+    steps = [{ verb: "selectAs", exprs }];
+  }
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return empty;
+  }
+}
+
 /**
  * A case whose chain holds a join of its table with itself (S6 to S9), from streams of its own: perhaps a chain on the left before it,
  * a chain on the right, keys among the columns both sides have with types that compare, each kind of join, a condition on the right
@@ -1581,6 +1799,13 @@ export function tailSteps(seed: number, frame: Fr, options: Omit<Options, "accep
 /** Every expression one step smaller than `x`: an operand in its place, or one of its operands made smaller. */
 function smallerX(x: X): X[] {
   if (x.x === "is") return [x.on];
+  if (x.x === "when") {
+    const out: X[] = [...x.branches.map(([, v]) => v), ...(x.otherwise ? [x.otherwise] : [])];
+    if (x.branches.length > 1) x.branches.forEach((_, i) => out.push({ ...x, branches: without(x.branches, i) }));
+    if (x.otherwise) out.push({ x: "when", branches: x.branches });
+    return out;
+  }
+  if (x.x === "lambda") return [x.on];
   if (x.x !== "call") return [];
   const out: X[] = [x.on, ...x.args.filter((arg): arg is X => "x" in arg)];
   for (const on of smallerX(x.on)) out.push({ ...x, on });
@@ -1671,6 +1896,8 @@ function smallerStep(step: Step): Step[] {
 function leftIn(x: X): boolean {
   if (x.x === "col") return x.left === true;
   if (x.x === "is") return leftIn(x.on);
+  if (x.x === "when") return x.branches.some(([c, v]) => leftIn(c) || leftIn(v)) || (x.otherwise !== undefined && leftIn(x.otherwise));
+  if (x.x === "lambda") return leftIn(x.on) || leftIn(x.body);
   return x.x === "call" && (leftIn(x.on) || x.args.some((arg) => "x" in arg && leftIn(arg)));
 }
 

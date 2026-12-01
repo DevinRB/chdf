@@ -262,7 +262,7 @@ test("SYN1 [fixture]: live ClickHouse execution of all SYN1 ergonomics over dogf
     const { issues, pulls } = db.chdf;
     const mappedClosing = pulls
       .filter({ state: "open" }, (r) => r.closes.notNull())
-      .leftJoin(issues, { on: { closes: "number" }, expect: "m:1" })
+      .leftJoin(issues.select("number", "status", "milestone"), { on: { closes: "number" }, expect: "m:1" })
       .select({ pull: "number", title: "title", issue: "closes", status: "status", milestone: "milestone" })
       .sortBy((r) => [r.pull.asc()]);
     const tb1 = await conn.attach(mappedClosing as never).collect();

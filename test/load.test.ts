@@ -168,6 +168,8 @@ test("L11 [fixture]: what left the malicious list because a builder now writes i
     else if (what === "a distinct reduction") assert.doesNotThrow(() => compile(loaded.root as never, tradeSources, new Map()), what);
     // The whole quotient and what it leaves have one since decision 0045. Here they stand where a comparison of text stood: a type error.
     else if (/_OR_NULL$/.test(what)) assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: (floordiv|mod) needs numbers, not String/, what);
+    // IS_NAN compiles since A18. Here it stands on a Bool predicate: a type error.
+    else if (what === "the unary operator IS_NAN") assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: isNaN needs a float, not Bool/, what);
     else assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
   }
 });

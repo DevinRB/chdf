@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ago, aggFn, canonicalize, catalog, count, denseRank, fn, law, lit, loadPlan, param, rank, rowNumber, sql, t, tableRef, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ago, aggFn, canonicalize, catalog, connect, count, denseRank, fn, law, lit, loadPlan, param, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -2515,3 +2515,201 @@ test("S1, S5 [fixture]: an order by a float key that grouping proved unique is t
   // Proved by the algebra: the order rested on nothing assumed.
   assert.deepEqual(of("x").agg(picks("x") as never).ledger(), { laws: [], entries: [] });
 });
+
+// ---- A18: remaining expression lowerings, casts, and approximate reductions (#240) ----
+
+test("S19 [fixture]: A18 string and byte built-ins operate by character vs byte and keep FixedString padding (#240)", () => {
+  db.exec("CREATE TABLE market.a18_str (k UInt8, s String, ns Nullable(String), fs FixedString(4)) ENGINE = Memory");
+  db.exec("INSERT INTO market.a18_str VALUES (1, 'café', 'été 日本', 'ab'), (2, 'a_b%c.d', NULL, 'xy\\0z')");
+  const tbl = tableRef("market", "a18_str", { k: t.UInt8, s: t.String, ns: t.Nullable(t.String), fs: t.FixedString(4) });
+  const q = tbl
+    .select((r) => ({
+      k: r.k,
+      slen: r.s.str.len(),
+      blen: r.s.bytes.len(),
+      up: r.s.str.upper(),
+      sl: r.s.str.slice(2, 3),
+      bsl: r.s.bytes.slice(1, 3),
+      ew: r.s.str.endsWith("é"),
+      lk1: r.s.str.like("caf_"),
+      lk2: r.s.str.like("caf__"),
+      lk_esc: r.s.str.like("a\\_b\\%c.d"),
+      nlen: r.ns.str.len(),
+      nup: r.ns.str.upper(),
+      fslen: r.fs.str.len(),
+      fblen: r.fs.bytes.len(),
+      fup: r.fs.str.upper(),
+      few: r.fs.str.endsWith("\0\0"),
+      fsl: r.fs.str.slice(1, 3),
+      fbsl: r.fs.bytes.slice(1, 3),
+    }))
+    .sortBy("k");
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(q, settings), [
+      { k: "1", slen: "4", blen: "5", up: "CAFÉ", sl: "afé", bsl: "caf", ew: "1", lk1: "1", lk2: "0", lk_esc: "0", nlen: "6", nup: "ÉTÉ 日本", fslen: "4", fblen: "4", fup: "AB\0\0", few: "1", fsl: "ab\0", fbsl: "ab\0" },
+      { k: "2", slen: "7", blen: "7", up: "A_B%C.D", sl: "_b%", bsl: "a_b", ew: "0", lk1: "0", lk2: "0", lk_esc: "1", nlen: null, nup: null, fslen: "4", fblen: "4", fup: "XY\0Z", few: "0", fsl: "xy\0", fbsl: "xy\0" },
+    ], JSON.stringify(settings));
+  }
+});
+
+test("S27 [fixture]: A18 array built-ins (incl. lambdas with outer captures and column named v0) and map at()/keys() (#240)", () => {
+  db.exec("CREATE TABLE market.a18_comp (k UInt8, v0 Int32, a Array(Int32), na Array(Nullable(Int32)), fa Array(Float64), m Map(String, Int32), nm Map(String, Nullable(String))) ENGINE = Memory");
+  db.exec("INSERT INTO market.a18_comp VALUES (1, 10, [1, 2, 3], [1, NULL, 5], [1.0, -0.0, nan], map('a', 7, 'b', 9), map('x', 'hi', 'y', NULL)), (2, 20, [], [], [], map(), map())");
+  const tbl = tableRef("market", "a18_comp", {
+    k: t.UInt8,
+    v0: t.Int32,
+    a: t.Array(t.Int32),
+    na: t.Array(t.Nullable(t.Int32)),
+    fa: t.Array(t.Float64),
+    m: t.Map(t.String, t.Int32),
+    nm: t.Map(t.String, t.Nullable(t.String)),
+  });
+  const q = tbl
+    .select((r) => ({
+      k: r.k,
+      alen: r.a.arr.len(),
+      a1: r.a.arr.at(1),
+      alast: r.a.arr.at(-1),
+      a0: r.a.arr.at(0),
+      aoob: r.a.arr.at(9),
+      has2: r.a.arr.contains(2),
+      has9: r.a.arr.contains(9),
+      hasZero: r.fa.arr.contains(0.0),
+      mapped: r.a.arr.map((x) => x.add(r.v0)),
+      filtered: r.na.arr.filter((x) => x.gt(2)),
+      mhit: r.m.at("a"),
+      mmiss: r.m.at("missing"),
+      nmhit: r.nm.at("x"),
+      nmnull: r.nm.at("y"),
+      nmmiss: r.nm.at("z"),
+      mks: r.m.keys(),
+    }))
+    .sortBy("k");
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(q, settings), [
+      { k: "1", alen: "3", a1: "1", alast: "3", a0: null, aoob: null, has2: "1", has9: "0", hasZero: "1", mapped: "[11,12,13]", filtered: "[5]", mhit: "7", mmiss: null, nmhit: "hi", nmnull: null, nmmiss: null, mks: "['a','b']" },
+      { k: "2", alen: "0", a1: null, alast: null, a0: null, aoob: null, has2: "0", has9: "0", hasZero: "0", mapped: "[]", filtered: "[]", mhit: null, mmiss: null, nmhit: null, nmnull: null, nmmiss: null, mks: "[]" },
+    ], JSON.stringify(settings));
+  }
+});
+
+test("A18 [fixture]: when(), fillNull(), isNaN(), nanToNull(), and Frame.nanToNull() preserve exact nullability and NaN/NULL rules (#240)", () => {
+  db.exec("CREATE TABLE market.a18_cond (k UInt8, n Nullable(Int32), f Float64, nf Nullable(Float64)) ENGINE = Memory");
+  db.exec("INSERT INTO market.a18_cond VALUES (1, 10, 1.5, nan), (2, NULL, nan, -0.0), (3, 0, inf, NULL)");
+  const tbl = tableRef("market", "a18_cond", { k: t.UInt8, n: t.Nullable(t.Int32), f: t.Float64, nf: t.Nullable(t.Float64) });
+  const q = tbl
+    .select((r) => ({
+      k: r.k,
+      filled: r.n.fillNull(-1),
+      w1: when([[r.n.gt(5), lit("big", t.String)], [r.n.eq(0), lit("zero", t.String)]], lit("else", t.String)),
+      w2: when([[r.n.gt(5), lit("big", t.String)]]),
+      // Nullable first branch + non-null otherwise must NOT drop otherwise (regression test for expr.ts when()).
+      w3: when([[r.k.eq(1), r.n]], lit(99, t.Int32)),
+      fnan: r.f.isNaN(),
+      nfnan: r.nf.isNaN(),
+      fc: r.f.nanToNull(),
+      nfc: r.nf.nanToNull(),
+    }))
+    .sortBy("k");
+  const compiled = q.sql();
+  const described = db.typed(compiled.sql, wireParams(compiled));
+  assert.equal(described.types["filled"], "Int32", "fillNull with non-null fill returns non-nullable Int32");
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(q, settings), [
+      { k: "1", filled: "10", w1: "big", w2: "big", w3: "10", fnan: "0", nfnan: "1", fc: "1.5", nfc: null },
+      { k: "2", filled: "-1", w1: "else", w2: null, w3: "99", fnan: "1", nfnan: "0", fc: null, nfc: "-0" },
+      { k: "3", filled: "0", w1: "zero", w2: null, w3: "99", fnan: "0", nfnan: null, fc: "inf", nfc: null },
+    ], JSON.stringify(settings));
+  }
+  assert.deepEqual(db.run(tbl.nanToNull().sortBy("k")), [
+    { k: "1", n: "10", f: "1.5", nf: null },
+    { k: "2", n: null, f: null, nf: "-0" },
+    { k: "3", n: "0", f: "inf", nf: null },
+  ]);
+});
+
+test("A18 [fixture]: casts beyond widening (Float32, narrowing ints, string->number, Date->Date32) fail loudly past range and refuse silent-clamp casts by name (#240)", () => {
+  db.exec("CREATE TABLE market.a18_cast (k UInt8, i Int32, ni Nullable(Int32), f Float64, s String, ns Nullable(String), d Decimal(9, 2), dt Date, dt32 Date32) ENGINE = Memory");
+  db.exec("INSERT INTO market.a18_cast VALUES (1, 100, 127, 1.5, '42', '3.5', 12.75, '2026-01-01', '1969-12-31'), (2, 200, NULL, 1e300, 'abc', 'aa', -3.25, '1970-01-01', '2026-01-01')");
+  const tbl = tableRef("market", "a18_cast", { k: t.UInt8, i: t.Int32, ni: t.Nullable(t.Int32), f: t.Float64, s: t.String, ns: t.Nullable(t.String), d: t.Decimal(9, 2), dt: t.Date, dt32: t.Date32 });
+  const ok = tbl
+    .filter((r) => r.k.eq(1))
+    .select((r) => ({
+      i8: r.i.cast(t.Int8),
+      ni8: r.ni.cast(t.Int8),
+      f32: r.f.cast(t.Float32),
+      si: r.s.cast(t.Int32),
+      sf: r.s.cast(t.Float64),
+      nsf: r.ns.cast(t.Float64),
+      sd: r.s.cast(t.Decimal(9, 2)),
+      di: r.d.cast(t.Int32),
+      dstr: r.d.cast(t.String),
+      d32: r.dt.cast(t.Date32),
+      b: r.i.cast(t.Bool),
+    }));
+  for (const keep of both) {
+    assert.deepEqual(db.run(ok, { cast_keep_nullable: keep }), [
+      { i8: "100", ni8: "127", f32: "1.5", si: "42", sf: "42", nsf: "3.5", sd: "42", di: "12", dstr: "12.75", d32: "2026-01-01", b: "true" },
+    ], `cast_keep_nullable=${keep}`);
+  }
+  // Float64 -> Float32 overflows to +inf; NULL stays NULL under Nullable cast.
+  const row2 = tbl.filter((r) => r.k.eq(2)).select((r) => ({ ni8: r.ni.cast(t.Int8), f32: r.f.cast(t.Float32) }));
+  assert.deepEqual(db.run(row2), [{ ni8: null, f32: "inf" }]);
+  // Past range or unparseable fails loudly on ClickHouse instead of silently wrapping or returning NULL.
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.i.cast(t.Int8) }))), /Code: 70\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(1)).select((r) => ({ bad: r.f.cast(t.Int32) }))), /Code: 70\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Int32) }))), /Code: 6\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Float64) }))), /Code: 72\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.ns.cast(t.Float64) }))), /Code: 72\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.ns.cast(t.Int32) }))), /Code: 6\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.ns.cast(t.Decimal(9, 2)) }))), /Code: 6\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Nullable(t.Float64)) }))), /Code: 72\b/);
+  // Under-NULL garbage (e.g. out-of-range Int32 stored under a NULL bit) must stay NULL on narrowing cast, even on 26.8.
+  db.exec("INSERT INTO market.a18_cast SELECT 3, 200, nullIf(toInt32(200), 200), 1.0, '1', nullIf('aa', 'aa'), 1.00, '2026-01-01', '2026-01-01'");
+  assert.deepEqual(
+    db.run(tbl.filter((r) => r.k.eq(3)).select((r) => ({ ni8: r.ni.cast(t.Int8), nsf: r.ns.cast(t.Float64) }))),
+    [{ ni8: null, nsf: null }],
+  );
+  // Silent-clamping/wrapping casts stay refused by name with their reason.
+  assert.throws(() => tbl.select((r) => ({ bad: r.dt32.cast(t.Date) })).sql(), /E-CAPABILITY: Compiling a cast to Date from Date32.*silently wraps/s);
+  assert.throws(() => tbl.select((r) => ({ bad: r.s.cast(t.Date) })).sql(), /E-CAPABILITY: Compiling a cast to Date from String.*silently clamps/s);
+});
+
+test("S11 [fixture]: nunique({ approx }) and quantile({ approx }) agree within error bounds on 100k rows and populate ResultMeta.approximate (#240)", async () => {
+  db.exec("CREATE TABLE market.a18_approx (n UInt32, d Decimal(18, 2), w Int128) ENGINE = Memory");
+  db.exec("INSERT INTO market.a18_approx SELECT number, toDecimal64(number, 2), toInt128(number) FROM numbers(100000)");
+  const tbl = tableRef("market", "a18_approx", { n: t.UInt32, d: t.Decimal(18, 2), w: t.Int128 });
+  const q = tbl.agg((r) => ({
+    exact_u: r.n.nunique(),
+    approx_u: r.n.nunique({ approx: true }),
+    approx_p50: r.n.quantile(0.5, { approx: true }),
+    approx_p95: r.n.quantile(0.95, { approx: true }),
+    approx_dec: r.d.median({ approx: true }),
+    approx_wide: r.w.quantile(0.5, { approx: true }),
+  }));
+  const row = db.run(q)[0]!;
+  assert.equal(row["exact_u"], "100000");
+  const u = Number(row["approx_u"]);
+  assert.ok(Math.abs(u - 100_000) / 100_000 < 0.03, `approx nunique ${u} should be within 3% of 100000`);
+  const p50 = Number(row["approx_p50"]);
+  assert.ok(Math.abs(p50 - 50_000) / 50_000 < 0.03, `approx p50 ${p50} should be within 3% of 50000`);
+  const p95 = Number(row["approx_p95"]);
+  assert.ok(Math.abs(p95 - 95_000) / 95_000 < 0.03, `approx p95 ${p95} should be within 3% of 95000`);
+  const dec = Number(row["approx_dec"]);
+  assert.ok(Math.abs(dec - 50_000) / 50_000 < 0.03, `approx decimal median ${dec} should be within 3% of 50000`);
+  const wideQ = Number(row["approx_wide"]);
+  assert.ok(Math.abs(wideQ - 50_000) / 50_000 < 0.03, `approx Int128 quantile ${wideQ} should be within 3% of 50000`);
+  // Empty set: nunique = 0, quantile = NULL.
+  const emptyRow = db.run(tbl.filter((r) => r.n.gt(200_000)).agg((r) => ({ u: r.n.nunique({ approx: true }), q: r.n.quantile(0.5, { approx: true }) })))[0]!;
+  assert.deepEqual(emptyRow, { u: "0", q: null });
+  // ResultMeta.approximate via connect().attach().collect().
+  const snap = snapshotOf([table("market", "a18_approx", [["n", "UInt32"], ["d", "Decimal(18, 2)"], ["w", "Int128"]])]);
+  const conn = await connect({ url: "http://engine.invalid", transport: db.transport(), snapshot: snap });
+  try {
+    const res = await conn.attach(q).collect();
+    assert.deepEqual(res.meta.approximate, ["approx_u", "approx_p50", "approx_p95", "approx_dec", "approx_wide"]);
+  } finally {
+    await conn.disconnect();
+  }
+});
+

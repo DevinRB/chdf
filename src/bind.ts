@@ -15,7 +15,7 @@
 import type { Advisory, Codec, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { ledgerOf, meets } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { typeOf } from "./load.ts";
@@ -37,13 +37,13 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|agg|call|aggCall|raw)$/;
-/** The built-ins the printer lowers: what `search` writes (spec §4.4). Every other one refuses by name. */
-const BUILT = /^(str\.lower|str\.startsWith|str\.contains)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|call|aggCall|raw)$/;
+/** The built-ins the printer lowers (spec §5.1, A18). Temporal built-ins wait for T2. */
+const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|arr\.(len|at|contains|map|filter)|keys)$/;
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
 const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank)$/;
-/** The options a lowered kernel may carry. `approx` (S11) has no lowering. */
-const OPTIONS = /^(p|ddof|minCount|orderBy|halflife)$/;
+/** The options a lowered kernel may carry (including `approx` on nunique and quantile, S11). */
+const OPTIONS = /^(p|ddof|minCount|orderBy|halflife|approx)$/;
 /**
  * The established cells of scope `none` (spec §5.3): `ok`, or an error with its code, from spec/data/cells.json, which is generated
  * from reductions.json. A reduction whose cell is not established refuses by name, whatever the printer could write, until a run of
@@ -85,7 +85,7 @@ function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean;
   return option && `${node.kernel}({ ${option} })`;
 }
 /** The verb or operator a user wrote, where the node does not carry its name. */
-const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles", case: "when() and fillNull", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
+const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles" };
 const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
 
 /**
@@ -96,11 +96,16 @@ function compiles(root: PlanNode, first = false): void {
   const todo: unknown[] = [root];
   // The ranks that stand alone under over, where alone they mean something (decision 0073).
   const ranks = new WeakSet<object>();
+  const seen = new WeakSet<object>();
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const at = value as { kind?: string; kernel?: string; body?: { kind?: string; kernel?: string }; scope?: { kind: string }; where?: unknown; distinct?: boolean; options?: { orderBy?: readonly SortKey[] } };
     if (at.kind === "window" && at.scope?.kind === "over" && at.body?.kind === "agg" && RANKED.test(at.body.kernel!)) ranks.add(at.body);
+    if (at.kind !== "agg") {
+      if (seen.has(value)) continue;
+      seen.add(value);
+    }
     if (at.kind === "agg" && RANKED.test(at.kernel!)) {
       if (!ranks.has(value) || at.where || at.distinct) fail("E-COMBO", `${at.kernel}() is a row's place among the rows of its partition: it stands alone under over, with no combinator (spec §5.3, decision 0073).`);
       if (!first && !at.options?.orderBy?.length) fail("E-ORDER", `${at.kernel}() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).`, { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
@@ -147,9 +152,12 @@ const PLAN_KINDS: Readonly<Record<string, string>> = {
  */
 function placesWindows(root: PlanNode): void {
   const todo: (readonly [unknown, string])[] = [[root, "a plan"]];
+  const seen = new WeakMap<object, string>();
   while (todo.length) {
     const [value, where] = todo.pop()!;
     if (value === null || typeof value !== "object") continue;
+    if (seen.get(value) === where) continue;
+    seen.set(value, where);
     if (Array.isArray(value)) {
       for (const part of value) todo.push([part, where]);
       continue;
@@ -195,7 +203,25 @@ function expressionsOf(node: Node): unknown[] {
 }
 
 /** The method of an expression that makes each operator. */
-const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
+const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
+const SCALAR_KIND = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
+/** Returns undefined when a cast from `from` to `to` has a verified ClickHouse lowering (A18), or a refusal reason. */
+function castRefusal(from: RType, to: RType, rawTo: string): string | undefined {
+  if (from.kind === "any" || to.kind === "any") return "both source and target types must be known";
+  if (/^(LowCardinality|FixedString)\(/.test(rawTo) || /^FixedString\(/.test(to.text)) return "target wrapper or FixedString width has no checked lowering";
+  if (from.text === to.text) return SCALAR_KIND.test(to.kind) ? undefined : "non-scalar target";
+  if (to.text === "String") return SCALAR_KIND.test(from.kind) ? undefined : "non-scalar source";
+  if (from.kind === "string") {
+    if (to.kind === "date") return "ClickHouse silently clamps out-of-range calendar strings when casting to Date/Date32";
+    return /^(int|float|decimal|bool|uuid|ip)$/.test(to.kind) ? undefined : "unsupported string conversion";
+  }
+  if (/^(int|float|decimal)$/.test(from.kind)) return /^(int|float|decimal|bool)$/.test(to.kind) ? undefined : "unsupported numeric conversion";
+  if (from.kind === "bool") return /^(int|float|decimal)$/.test(to.kind) ? undefined : "unsupported Bool conversion";
+  if (from.kind === "date" && to.kind === "date") {
+    return from.text === "Date" && to.text === "Date32" ? undefined : "ClickHouse silently wraps out-of-range Date32 values when casting to Date";
+  }
+  return "unsupported conversion";
+}
 /** A comparison with its sides exchanged, where that is another operator. */
 const TURNED: Readonly<Record<string, string>> = { LT: "GT", LTE: "GTE", GT: "LT", GTE: "LTE" };
 type Call = Record<string, (...args: unknown[]) => Ex>;
@@ -217,6 +243,8 @@ class Binder {
   readonly #advice: Advisory[] | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
   #sides: { readonly left: Fr["c"]; readonly right: Fr["c"] } | undefined;
+  /** Bound lambda element variables currently in scope during arr.map/arr.filter binding. */
+  readonly #vars = new Map<string, Ex>();
   /** What pass 2 asks of the plan, as this pass bound it: the columns of each plan node, and the type of each expression node. */
   readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap() };
 
@@ -295,6 +323,10 @@ class Binder {
         const near = nearest(node.name, Object.keys(named));
         return fail("E-NAME", `There is no column ${JSON.stringify(node.name)} here.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
       }
+      case "var": {
+        const bound = this.#vars.get(node.name);
+        return bound ?? fail("E-IR", `Unbound lambda variable ${JSON.stringify(node.name)}.`);
+      }
       case "lit": {
         const rt = nodeType.get(node) ?? ANY;
         this.declared(rt.hint ? rt : peer, node.value);
@@ -309,12 +341,14 @@ class Binder {
       case "unary":
         return (ex(node.arg) as unknown as Call)[METHOD[node.op]!]!();
       case "cast": {
-        // What is pinned on the engine is what `widen()` writes, the next size up, and the text of an Enum, which `search`
-        // writes (spec §4.4). Any other cast waits for its own lowering.
         const arg = ex(node.arg);
+        const target = typeOf(node.to);
+        nodeType.set(node, target);
         if (arg.rt.kind === "enum" && node.to === "String") return arg.cast(t.String);
-        if (!/int|float|decimal/.test(arg.rt.kind) || widenedType(arg.rt).text !== node.to) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`);
-        return arg.widen();
+        if (/int|float|decimal/.test(arg.rt.kind) && widenedType(arg.rt).text === node.to) return arg.widen();
+        const reason = castRefusal(arg.rt, target, node.to);
+        if (reason) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`, reason);
+        return arg.cast({ rt: target, text: node.to });
       }
       case "as": {
         // A type stated, not converted: the argument as it is, typed as the plan says (§5.5). A ledger entry.
@@ -329,17 +363,106 @@ class Binder {
         return serverCall(node.fn, node.args.map((arg) => ex(arg)), node.kind === "aggCall");
       case "raw":
         return rawFrom(node.parts.map((part) => (typeof part === "string" ? part : ex(part))));
-      case "builtin": {
-        // The lower case of a string, and a string's prefix or needle: a literal, or what `search` writes, a parameter of
-        // String or the lower case of one (spec §5.1). A parameter there is matched as text and has no domain (S25).
-        const hay = ex(node.args[0]!);
-        if (node.name === "str.lower") return (hay as unknown as { str: { lower(): Ex } }).str.lower();
-        let needle = node.args[1]!;
-        if (needle.kind === "param" && needle.type === undefined) {
-          needle = Object.freeze({ ...needle, type: "String" });
-          nodeType.set(needle, t.String.rt);
+      case "case": {
+        // Recognise `fillNull` (`when([[x.isNull(), fill]], x)`) so non-nullable `fill` yields a non-nullable result.
+        if (
+          node.branches.length === 1 &&
+          node.otherwise !== null &&
+          node.branches[0]![0].kind === "unary" &&
+          node.branches[0]![0].op === "IS_NULL" &&
+          (node.branches[0]![0].arg === node.otherwise || canonicalText(node.branches[0]![0].arg) === canonicalText(node.otherwise))
+        ) {
+          const base = ex(node.otherwise);
+          return base.fillNull(ex(node.branches[0]![1], base));
         }
-        return stringTest(node.name as "str.startsWith" | "str.contains", hay, ex(needle));
+        const branches = node.branches.map(([cond, val]) => [this.ex(cond, c, false), ex(val)] as const);
+        const otherwise = node.otherwise !== null ? ex(node.otherwise) : undefined;
+        const made = when(branches, otherwise);
+        if (node.otherwise === null && !SCALAR_KIND.test(made.rt.kind)) {
+          return notYet(`Compiling when() without otherwise for ${made.rt.text || made.rt.kind}`);
+        }
+        return made;
+      }
+      case "at": {
+        const base = ex(node.base);
+        if (base.rt.kind === "any") {
+          this.ex(node.key, c, false);
+          return new Ex(node, base.grain, ANY, false);
+        }
+        if (base.rt.kind !== "map") return fail("E-TYPE", `at needs a Map, not ${base.rt.text || base.rt.kind}.`);
+        const item = base.rt.item!;
+        if (!SCALAR_KIND.test(item.kind)) return notYet(`Compiling at() on Map with non-scalar value ${item.text || item.kind}`);
+        const key = this.ex(node.key, c, false, base.rt.key);
+        if (base.rt.key!.kind !== "any" && key.rt.text !== base.rt.key!.text) {
+          return fail("E-TYPE", `at key must be ${base.rt.key!.text}, not ${key.rt.text || key.rt.kind}.`);
+        }
+        return new Ex(node, base.grain, nullable(item), false);
+      }
+      case "builtin": {
+        const hay = ex(node.args[0]!);
+        const dyn = hay as unknown as Record<string, Call>;
+        switch (node.name) {
+          case "str.len":
+          case "str.lower":
+          case "str.upper":
+            return dyn["str"]![node.name.slice(4)]!();
+          case "str.slice":
+          case "bytes.slice": {
+            const [ns, method] = node.name.split(".") as [string, string];
+            const start = BigInt((node.args[1] as Extract<Node, { kind: "lit" }>).value as string);
+            const len = node.args[2] ? BigInt((node.args[2] as Extract<Node, { kind: "lit" }>).value as string) : undefined;
+            return dyn[ns]![method]!(start, len);
+          }
+          case "str.startsWith":
+          case "str.contains": {
+            let needle = node.args[1]!;
+            if (needle.kind === "param" && needle.type === undefined) {
+              needle = Object.freeze({ ...needle, type: "String" });
+              nodeType.set(needle, t.String.rt);
+            }
+            return stringTest(node.name, hay, ex(needle));
+          }
+          case "str.endsWith":
+          case "str.like":
+            return dyn["str"]![node.name.slice(4)]!((node.args[1] as Extract<Node, { kind: "lit" }>).value);
+          case "bytes.len":
+            return dyn["bytes"]!["len"]!();
+          case "arr.len":
+            return dyn["arr"]!["len"]!();
+          case "arr.at": {
+            if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+            if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !SCALAR_KIND.test(hay.rt.item!.kind)) return notYet(`Compiling arr.at() on Array of non-scalar ${hay.rt.item!.text || hay.rt.item!.kind}`);
+            return dyn["arr"]!["at"]!(BigInt((node.args[1] as Extract<Node, { kind: "lit" }>).value as string));
+          }
+          case "arr.contains": {
+            if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+            const item = hay.rt.item ?? ANY;
+            const val = this.ex(node.args[1]!, c, false, item);
+            if (item.kind !== "any" && val.rt.text !== item.text) {
+              return fail("E-TYPE", `arr.contains value must be ${item.text}, not ${val.rt.text || val.rt.kind}.`);
+            }
+            return new Ex(node, hay.grain, t.Bool.rt, false);
+          }
+          case "arr.map":
+          case "arr.filter": {
+            const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
+            const paramName = lam.params[0]!;
+            return dyn["arr"]![node.name.slice(4)]!((elem: Ex) => {
+              const prev = this.#vars.get(paramName);
+              this.#vars.set(paramName, elem);
+              try {
+                return this.ex(lam.body, c, false);
+              } finally {
+                if (prev === undefined) this.#vars.delete(paramName);
+                else this.#vars.set(paramName, prev);
+              }
+            });
+          }
+          case "keys":
+            return hay.keys();
+          default:
+            return notYet(`Compiling ${node.name}()`);
+        }
       }
       case "decimalDiv": {
         // The node states what `div` works out from the types: a quotient the builders did not write, at another scale or
@@ -351,6 +474,20 @@ class Binder {
         return made;
       }
       case "bin": {
+        // `between`/`inRange` share the same LHS node on both halves of AND: bind it once so deep nesting stays O(depth) (L13).
+        if (
+          node.op === "AND" &&
+          node.lhs.kind === "bin" && node.rhs.kind === "bin" &&
+          node.lhs.op === "GTE" && (node.rhs.op === "LTE" || node.rhs.op === "LT") &&
+          node.lhs.lhs === node.rhs.lhs && !untyped(node.lhs.lhs)
+        ) {
+          const a = ex(node.lhs.lhs);
+          const side = (half: Extract<Node, { kind: "bin" }>): Ex => {
+            for (const part of [half.lhs, half.rhs]) if (part.kind === "param") this.compared.add(part.name);
+            return (a as unknown as Call)[METHOD[half.op]!]!(untyped(half.rhs) ? this.#use(half.rhs, a.rt, criterion) : ex(half.rhs, a));
+          };
+          return side(node.lhs).and(side(node.rhs));
+        }
         // An untyped parameter takes the type of what it is compared with (S25). Only a plan that arrived as data has one on the left.
         const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
         if (compared) for (const side of [node.lhs, node.rhs]) if (side.kind === "param") this.compared.add(side.name);
@@ -380,7 +517,7 @@ class Binder {
         // The condition first: it is written first.
         const where = node.where && this.ex(node.where, c, true);
         const [arg, other] = node.args.map((part) => ex(part));
-        const { p, ddof, minCount, orderBy, halflife } = node.options;
+        const { p, ddof, minCount, orderBy, halflife, approx } = node.options;
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
         const order = orderBy && { orderBy: orderBy.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })) };
         const made =
@@ -388,7 +525,8 @@ class Binder {
           : !arg ? count()
           : node.kernel === "first" || node.kernel === "last" ? arg[node.kernel](order)
           : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })
-          : node.kernel === "quantile" ? arg.quantile(Number(p))
+          : node.kernel === "quantile" ? arg.quantile(Number(p), approx ? { approx } : undefined)
+          : node.kernel === "nunique" ? arg.nunique(approx ? { approx } : undefined)
           : node.kernel === "sum" && minCount !== undefined ? arg.sum({ minCount })
           : node.kernel === "std" || node.kernel === "var" ? arg[node.kernel]({ ddof })
           : node.kernel === "cov" ? arg.cov(other, { ddof })
@@ -679,9 +817,11 @@ export function compile(
  */
 function failable(root: Node, typeOf: (part: Node) => RType | null | undefined): boolean {
   const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
   while (todo.length) {
     const value = todo.pop();
-    if (value === null || typeof value !== "object") continue;
+    if (value === null || typeof value !== "object" || seen.has(value)) continue;
+    seen.add(value);
     const node = value as Node & { kind: string; op?: string; lhs?: Node; rhs?: Node };
     if (node.kind === "decimalDiv") return true;
     // A sum, a difference or a product with a decimal on either side and no float is a decimal (S13).
