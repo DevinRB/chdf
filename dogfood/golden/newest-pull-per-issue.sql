@@ -1,0 +1,18 @@
+-- newest-pull-per-issue: Which were the two most recent pull requests linked to each issue?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(closes.isNull().not())
+--     .sortBy(created_at.desc(), number.desc())
+--     .limitBy(2, by: ['closes'])
+--     .select(closes: closes, number: number, title: title, state: state, created_at: created_at)
+-- plan d1945298ec73c910ffeab618535c4938
+SELECT _chdf_1.`_chdf_a4` AS `closes`, _chdf_1.`_chdf_a0` AS `number`, _chdf_1.`_chdf_a1` AS `title`, _chdf_1.`_chdf_a2` AS `state`, _chdf_1.`_chdf_a3` AS `created_at` FROM (SELECT _chdf_0.`number` AS `_chdf_a0`, _chdf_0.`title` AS `_chdf_a1`, _chdf_0.`state` AS `_chdf_a2`, _chdf_0.`created_at` AS `_chdf_a3`, _chdf_0.`closes` AS `_chdf_a4`, _chdf_0.`created_at` AS `_chdf_a5`, _chdf_0.`number` AS `_chdf_a6` FROM `chdf`.`pulls` AS _chdf_0 WHERE (NOT (_chdf_0.`closes` IS NULL)) ORDER BY _chdf_0.`created_at` DESC NULLS LAST, _chdf_0.`number` DESC NULLS LAST LIMIT 2 BY _chdf_0.`closes`) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a5` DESC NULLS LAST, _chdf_1.`_chdf_a6` DESC NULLS LAST
+-- on the fixture:
+--   closes	number	title	state	created_at
+--   4	23	E2: codecs	open	2026-11-25 08:00:00
+--   3	14	E1: namespaces	open	2026-11-24 10:00:00
+--   5	15	Abandoned	closed	2026-11-23 10:00:00
+--   2	13	B3: harness	merged	2026-11-22 08:00:00
+--   1	12	B1: scaffold	merged	2026-11-21 09:00:00

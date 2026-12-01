@@ -420,6 +420,19 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
   return after(from, verb, out, inferred, drops);
 }
 
+const sameVal = (a: unknown, b: unknown): boolean => canonicalText(a ?? null) === canonicalText(b ?? null);
+const knownKey = (k: Roles["knownAt"]): unknown => (k ? [k.column, k.offset ?? null] : undefined);
+const clockCol = (k: Key, r: Roles): string | undefined =>
+  k === "knownAt" ? r.knownAt?.column : k === "eventTime" || k === "tieBreakSeq" ? (r[k] as string | undefined) : k === "validInterval" && r.validInterval && !Array.isArray(r.validInterval) ? (r.validInterval as { readonly column: string }).column : undefined;
+const clockCols = (k: Key, r: Roles): readonly string[] => {
+  const v = r[k];
+  if (v === undefined) return [];
+  if (k === "entityKeys") return v as readonly string[];
+  if (k === "validInterval" && Array.isArray(v)) return v as readonly string[];
+  const c = clockCol(k, r);
+  return c === undefined ? [] : [c];
+};
+
 /**
  * The roles of a join: the clocks of the left side, and the measures and dimensions of each (§8.1). `taken` says whether the
  * left has a column of a name; `once`, that the right side's keys tell its rows apart or the join validates that they do (S7,
@@ -436,17 +449,66 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     delete out[key];
     drops.push(lost(key, verb, reason, key === "knownAt" ? left.roles.knownAt!.column : key === "tieBreakSeq" ? left.roles.tieBreakSeq : undefined));
   };
-  // The row is known when both halves are, which is a column of neither side: and a row of a semi join is there once a
-  // match is known. A row of an anti join has nothing beside it, and was there from when it was known.
-  // `assumedLag` stands in for a `knownAt`, on either side.
-  // With `knownAt: "later"` the join writes the later of the two into the left side's column, and the role stays on it (decision 0062).
   const later = node.kind === "join" && node.knownAt !== undefined;
+  const again = { left: !asof && !none && !once && node.expect !== "1:1" && node.expect !== "m:1", right: asof || (node.expect !== "1:1" && node.expect !== "1:m") };
+  if (!asof && node.how === "full") {
+    const onSet = new Set(node.on);
+    const fOut: Out = {};
+    const fInf = new Set<string>();
+    const fDrops: RoleDrop[] = [];
+    const rTo = (c: string): string => (onSet.has(c) ? c : taken(c) ? c + node.rightSuffix : c);
+    for (const k of ORDER) {
+      if (k === "measures" || k === "dimensions") continue;
+      const [lv, rv] = [left.roles[k], right.roles[k]];
+      if (lv === undefined && rv === undefined) continue;
+      const agree = k === "knownAt" ? sameVal(knownKey(left.roles.knownAt), knownKey(right.roles.knownAt)) : sameVal(lv, rv);
+      if (!IDENTIFY.includes(k) && !(ARRIVING as readonly Key[]).includes(k) && lv !== undefined && rv !== undefined && agree && clockCols(k, left.roles).every((c) => onSet.has(c)) && (k !== "assumedLag" || fOut.eventTime !== undefined)) {
+        (fOut as Record<string, unknown>)[k] = lv;
+        if (left.inferred.has(k) && right.inferred.has(k)) fInf.add(k);
+      } else {
+        fDrops.push(lost(k, verb, "A full join keeps a clock only when both sides agree on join keys, and drops tieBreakSeq, uniqueOrder, appendOnly and lateness.", clockCol(k, left.roles) ?? clockCol(k, right.roles)));
+      }
+    }
+    for (const kind of ["measures", "dimensions"] as const) {
+      const [lm, rm] = [new Map<string, Measure | Dimension>(left.roles[kind] ?? []), new Map<string, Measure | Dimension>(right.roles[kind] ?? [])];
+      const kept = new Map<string, Measure | Dimension>();
+      for (const [src, side, facts] of [[lm, "left", left], [rm, "right", right]] as const) {
+        for (const [col, val] of src) {
+          if (onSet.has(col)) continue;
+          if (kind === "measures" && again[side] && (val as Measure).kind === "additive") {
+            fDrops.push(lost("measures", verb, `The join can repeat a row of its ${side} side, so the column no longer adds up.`, col));
+            continue;
+          }
+          const name = side === "left" ? col : rTo(col);
+          const remap = (c: string): string => (side === "left" ? c : rTo(c));
+          const m = val as Measure;
+          kept.set(
+            name,
+            kind !== "measures" ? val
+            : m.kind === "ratio" ? Object.freeze({ ...m, numerator: remap(m.numerator), denominator: remap(m.denominator) })
+            : m.kind === "snapshot" ? Object.freeze({ ...m, entityKey: Object.freeze(m.entityKey.map(remap)) })
+            : val,
+          );
+          if (facts.inferred.has(mark(kind, col))) fInf.add(mark(kind, name));
+        }
+      }
+      for (const key of node.on) {
+        const [lv, rv] = [lm.get(key), rm.get(key)];
+        if (lv === undefined && rv === undefined) continue;
+        const addDrop = kind === "measures" && (lv as Measure | undefined)?.kind === "additive" && (again.left || again.right);
+        if (lv !== undefined && rv !== undefined && sameVal(lv, rv) && !addDrop) {
+          kept.set(key, lv);
+          if (left.inferred.has(mark(kind, key)) && right.inferred.has(mark(kind, key))) fInf.add(mark(kind, key));
+        } else {
+          fDrops.push(lost(kind, verb, addDrop ? "The join can repeat a row, so the column no longer adds up." : "A full join keeps a role on a key column only when both sides agree.", key));
+        }
+      }
+      (fOut as Record<string, unknown>)[kind] = listOf(kept);
+    }
+    return after(left, verb, fOut, fInf, fDrops, left.bounded && right.bounded, left.folded || right.folded);
+  }
   if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) if (!(later && key === "knownAt")) go(key, "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.");
   go("lateness", "A row of the right side that arrives adds to the rows of any event time, or changes them.");
-  // A row that meets several of the other side is there once for each: nothing tells its copies apart, and what it adds
-  // up to is counted once for each. An as-of join gives a left row one match at most, and a right row to any number; and a
-  // left row meets one right row at most where the join expects as much, or the right side's keys tell its rows apart.
-  const again = { left: !asof && !none && !once && node.expect !== "1:1" && node.expect !== "m:1", right: asof || (node.expect !== "1:1" && node.expect !== "1:m") };
   if (again.left) for (const key of IDENTIFY) go(key, "The join can repeat a row of its left side.");
   const counted = (side: "left" | "right", list: Roles["measures"]): readonly (readonly [string, Measure])[] | undefined =>
     list?.filter(([column, measure]) => {
@@ -455,15 +517,12 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
       return false;
     });
   out.measures = counted("left", out.measures);
-  // A row that was there stays as it was only where no later row of either side can change it or take it away.
   const append = !asof && (node.how === "inner" || node.how === "semi") && left.roles.appendOnly === true && right.roles.appendOnly === true;
   if (!append && (left.roles.appendOnly || right.roles.appendOnly)) {
     delete out.appendOnly;
     const why = asof ? "A row of the right side that arrives late can change which one matches." : node.how === "left" || node.how === "anti" ? `A row of the right side that arrives later changes a row of ${node.how === "anti" ? "an anti" : "a left"} join, or takes it away.` : "Both sides must be append-only, and one is not.";
     drops.push(lost("appendOnly", verb, why));
   }
-  // The right side: its measures and dimensions under the names the join gives its columns (S9), and nothing else. A key is
-  // one column of the result, the left side's, with the left side's roles: in a left join it holds values the right side never had.
   const there = (column: string): string | undefined => (none || node.on.includes(column) ? undefined : taken(column) ? column + node.rightSuffix : column);
   const clocks = "It is the right side's, and a join keeps the clocks of its left side.";
   const mine = carry(
@@ -472,7 +531,6 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     (column, role) => (role === "measures" || role === "dimensions" ? there(column) : undefined),
     (column, role) => (role !== "measures" && role !== "dimensions" ? clocks : none ? `It is the right side's, and ${node.how === "anti" ? "an anti" : "a semi"} join has no column of its right side.` : `It is the right side's, and ${quote(column)} is a key of the join: the left side's column.`),
   );
-  // What is about the right side's event time went with it, for the one reason.
   for (const drop of mine.drops) drops.push(TIMED.includes(drop.role) ? lost(drop.role, verb, clocks, drop.column) : drop);
   for (const key of ["measures", "dimensions"] as const) {
     const list = new Map<string, Measure | Dimension>(out[key] ?? []);
@@ -482,7 +540,6 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     }
     (out as Record<string, unknown>)[key] = listOf(list);
   }
-  // Revisions folded on either side are folded in what is joined of them. The later of two instants is held to one where both are.
   return after(left, verb, out, inferred, drops, left.bounded && (!later || right.bounded), left.folded || right.folded);
 }
 
@@ -493,13 +550,12 @@ function union(inputs: readonly Facts[], verb: number): Facts {
   const inferred = new Set<string>();
   const drops: RoleDrop[] = [];
   const differ = "The inputs of the union do not agree on it.";
-  const same = (a: unknown, b: unknown): boolean => canonicalText(a ?? null) === canonicalText(b ?? null);
   for (const key of ORDER) {
     if (key === "measures" || key === "dimensions") {
       const lists = inputs.map((input) => new Map<string, Measure | Dimension>(input.roles[key] ?? []));
       const list: (readonly [string, Measure | Dimension])[] = [];
       for (const column of new Set(lists.flatMap((one) => [...one.keys()]))) {
-        if (!lists.every((one) => one.has(column) && same(one.get(column), lists[0]!.get(column)))) drops.push(lost(key, verb, differ, column));
+        if (!lists.every((one) => one.has(column) && sameVal(one.get(column), lists[0]!.get(column)))) drops.push(lost(key, verb, differ, column));
         else {
           list.push(Object.freeze([column, lists[0]!.get(column)!] as const));
           if (inputs.every((input) => input.inferred.has(mark(key, column)))) inferred.add(mark(key, column));
@@ -509,32 +565,21 @@ function union(inputs: readonly Facts[], verb: number): Facts {
       continue;
     }
     if (inputs.every((input) => input.roles[key] === undefined)) continue;
-    // Two inputs can each hold a row, so nothing tells its copies apart. Whether `knownAt` is folded is the frame's to say, below.
-    const knownKey = (k: Roles["knownAt"]): unknown => (k ? [k.column, k.offset ?? null] : undefined);
     const value = key === "knownAt" ? knownKey(first.roles.knownAt) : first.roles[key];
     const twice = IDENTIFY.includes(key);
-    const agree = !twice && rest.every((input) => same(key === "knownAt" ? knownKey(input.roles.knownAt) : input.roles[key], value));
-    if (!agree) {
+    if (twice || !rest.every((input) => sameVal(key === "knownAt" ? knownKey(input.roles.knownAt) : input.roles[key], value))) {
       const held = inputs.find((input) => input.roles[key] !== undefined)!.roles;
-      const col =
-        key === "knownAt" ? held.knownAt!.column
-        : key === "eventTime" || key === "tieBreakSeq" ? held[key]
-        : key === "validInterval" && held.validInterval && "column" in held.validInterval ? held.validInterval.column
-        : undefined;
-      drops.push(lost(key, verb, twice ? "Two inputs of a union can each hold a row." : differ, col));
+      drops.push(lost(key, verb, twice ? "Two inputs of a union can each hold a row." : differ, clockCol(key, held)));
     } else {
       (out as Record<string, unknown>)[key] = first.roles[key];
-      // It rests on inference alone where it does in every input.
       if (inputs.every((input) => input.inferred.has(key))) inferred.add(key);
     }
   }
-  // What is about the event time goes with it.
   for (const key of TIMED) {
     if (out[key] === undefined || out.eventTime !== undefined) continue;
     drops.push(lost(key, verb, "It is about the event time, and the result has none.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
     delete out[key];
   }
-  // A fold in one input is a fold in the whole.
   return after(first, verb, out, inferred, drops, inputs.every((input) => input.bounded), inputs.some((input) => input.folded));
 }
 
@@ -579,6 +624,7 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
     case "aggregate":
       return aggregate(node, from, verb);
     case "limit":
+    case "limitBy":
       return without("A limit lets a row go as rows arrive.");
     case "latestBy":
       // The latest row of each key, and so of every revision of it, unless a filter beneath held them to an instant (§8.1).

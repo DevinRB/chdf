@@ -29,7 +29,7 @@ const BIN: Readonly<Record<string, string>> = { ADD: "add", SUB: "sub", MUL: "mu
 const UN: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
 const OP = Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>;
 const NAMESPACES = new Set(["str", "dt", "arr", "bytes"]);
-const PLAN_KINDS = new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
+const PLAN_KINDS = new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
 const FIXED: readonly (readonly [string, bigint])[] = [["w", 604_800_000_000_000n], ["d", 86_400_000_000_000n], ["h", 3_600_000_000_000n], ["m", 60_000_000_000n], ["s", 1_000_000_000n], ["ms", 1_000_000n], ["us", 1000n], ["ns", 1n]];
 const NUMBER_LIKE = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 /** Deeper than this the printer stops rather than run out of stack; no plan the loader reads is near it. */
@@ -118,6 +118,7 @@ function verb(node: Obj, depth: number): string {
     case "distinct": return ".distinct()";
     case "sort": return `.sortBy(${(node["keys"] as Json[]).map((k) => val(k, d)).join(", ")})`;
     case "limit": return `.limit(${args(String(node["n"]), node["offset"] ? `offset: ${node["offset"]}` : undefined)})`;
+    case "limitBy": return `.limitBy(${args(String(node["n"]), `by: ${val(node["by"]!, d)}`, node["offset"] ? `offset: ${node["offset"]}` : undefined)})`;
     case "latestBy": return `.latestBy(key: ${val(node["key"]!, d)}, orderBy: ${val(node["orderBy"]!, d)})`;
     case "annotate": return `.withRoles(${val(node["roles"]!, d)})`;
     case "expect": return `.expect(${val(node["laws"]!, d)})`;
@@ -433,6 +434,11 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           const [n, offset, ...more] = given;
           if (!n || n.name !== undefined || (offset && offset.name !== "offset") || more.length) refuse("limit takes a number, then offset");
           return { kind: "limit", source, n: json(n!.value), offset: offset ? json(offset.value) : 0 };
+        }
+        case "limitBy": {
+          const [n, by, offset, ...more] = given;
+          if (!n || n.name !== undefined || !by || by.name !== "by" || (offset && offset.name !== "offset") || more.length) refuse("limitBy takes a number, by, then optional offset");
+          return { kind: "limitBy", source, n: json(n!.value), by: json(by!.value), offset: offset ? json(offset.value) : 0 };
         }
         case "latestBy": return { kind: "latestBy", source, ...record(given, method) };
         case "withRoles": return { kind: "annotate", source, roles: one() };

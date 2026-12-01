@@ -1857,6 +1857,43 @@ class Machine {
         }
         return { cols: source.cols, rows: source.rows.slice(from, to), ranks: source.ranks && source.ranks.slice(from, to) };
       }
+      case "limitBy": {
+        const source = this.run(node.source);
+        const byIdx = node.by.map((name) => source.cols.findIndex((c) => c.name === name));
+        const groups = new Map<string, { rows: Row[]; ranks: number[] }>();
+        source.rows.forEach((row, idx) => {
+          const gid = byIdx.map((i) => this.#identity(row[i]!)).join("\u0000");
+          let g = groups.get(gid);
+          if (!g) { g = { rows: [], ranks: [] }; groups.set(gid, g); }
+          g.rows.push(row);
+          g.ranks.push(source.ranks ? source.ranks[idx]! : 0);
+        });
+        for (const g of groups.values()) {
+          for (const at of [node.offset, node.offset + node.n]) {
+            if (node.n === 0 || at <= 0 || at >= g.rows.length) continue;
+            const rank = g.ranks[at]!;
+            if (g.ranks[at - 1] === rank) {
+              const tied = g.rows.filter((_, i) => g.ranks[i] === rank);
+              if (new Set(tied.map((r) => r.map((v) => (v === null ? "null" : `${typeof v} ${Object.is(v, -0) ? "-0" : String(v)}`)).join("\u0000"))).size > 1) {
+                this.indeterminate.add("limit-arbitrary");
+              }
+            }
+          }
+        }
+        const counts = new Map<string, number>();
+        const rows: Row[] = [];
+        const ranks: number[] | null = source.ranks ? [] : null;
+        source.rows.forEach((row, idx) => {
+          const gid = byIdx.map((i) => this.#identity(row[i]!)).join("\u0000");
+          const seen = counts.get(gid) ?? 0;
+          counts.set(gid, seen + 1);
+          if (seen >= node.offset && seen < node.offset + node.n) {
+            rows.push(row);
+            if (ranks) ranks.push(source.ranks![idx]!);
+          }
+        });
+        return { cols: source.cols, rows, ranks };
+      }
       case "join": return this.#join(node);
       case "asofJoin": return this.#asofJoin(node);
       case "union": {
@@ -2098,23 +2135,90 @@ class Machine {
     const added = node.how === "semi" || node.how === "anti" ? [] : right.cols.map((col, i) => ({ col, i })).filter(({ col }) => !node.on.includes(col.name));
     // knownAt: "later": the left side's knownAt column is the later of the two, NULL where either is (§8.1, decision 0062).
     const later = node.knownAt ? ([at(left.cols, node.knownAt[0]), at(right.cols, node.knownAt[1])] as const) : undefined;
-    const cols: Col[] = [...left.cols, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" ? orNull(col.ty) : col.ty }))];
+    const onSet = new Set(node.on);
+    const fullKeyTy = (a: Ty, b: Ty): Ty => {
+      const nulls = a.nullable || b.nullable;
+      if (a.text === b.text) return orNull(a, nulls);
+      const kinds = `${a.kind} ${b.kind}`;
+      if (kinds === "float float") return parseType(nulls ? "Nullable(Float64)" : "Float64");
+      if (kinds === "int int") {
+        const bits = Math.max(a.bits, b.bits);
+        const to = a.signed === b.signed ? `${a.signed ? "Int" : "UInt"}${bits}` : (() => { const w = Math.max(bits, (a.signed ? b : a).bits * 2); return w <= 256 ? `Int${w}` : undefined; })();
+        if (!to) return refuse("no common int type");
+        return parseType(nulls ? `Nullable(${to})` : to);
+      }
+      if (kinds === "int float" || kinds === "float int") {
+        const intSide = a.kind === "int" ? a : b;
+        if (intSide.bits > 32) return refuse("no lossless int+float full key type");
+        return parseType(nulls ? "Nullable(Float64)" : "Float64");
+      }
+      if (kinds === "decimal decimal") {
+        const s = Math.max(a.scale, b.scale);
+        const p = Math.max(a.bits - a.scale, b.bits - b.scale) + s;
+        const w = p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : p <= 76 ? 76 : 0;
+        if (!w) return refuse("no common decimal type");
+        return parseType(nulls ? `Nullable(Decimal(${w}, ${s}))` : `Decimal(${w}, ${s})`);
+      }
+      if (kinds === "decimal int" || kinds === "int decimal") {
+        const [d, n] = a.kind === "decimal" ? [a, b] : [b, a];
+        const digits = n.bits <= 8 ? 3 : n.bits <= 16 ? 5 : n.bits <= 32 ? 10 : n.bits <= 64 ? 20 : n.bits <= 128 ? 39 : 78;
+        const p = Math.max(d.bits - d.scale, digits) + d.scale;
+        const w = p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : p <= 76 ? 76 : 0;
+        if (!w) return refuse("no common decimal+int type");
+        return parseType(nulls ? `Nullable(Decimal(${w}, ${d.scale}))` : `Decimal(${w}, ${d.scale})`);
+      }
+      if (kinds === "enum string" || kinds === "string enum") return parseType(nulls ? "Nullable(String)" : "String");
+      if (kinds === "date date") return parseType(nulls ? "Nullable(Date32)" : "Date32");
+      if (kinds === "time time") {
+        const p = Math.max(a.scale, b.scale);
+        const tz = /'([^']*)'/.exec(a.text)?.[1] ?? /'([^']*)'/.exec(b.text)?.[1];
+        const base = tz ? `DateTime64(${p}, '${tz}')` : `DateTime64(${p})`;
+        return parseType(nulls ? `Nullable(${base})` : base);
+      }
+      return refuse(`no full key type for ${a.text} and ${b.text}`);
+    };
+    const leftColsOut: readonly Col[] = node.how === "full"
+      ? left.cols.map((col) => {
+          if (!onSet.has(col.name)) return { ...col, ty: orNull(col.ty) };
+          const rCol = right.cols[at(right.cols, col.name)]!;
+          return { ...col, ty: fullKeyTy(col.ty, rCol.ty) };
+        })
+      : left.cols;
+    const cols: Col[] = [...leftColsOut, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" || node.how === "full" ? orNull(col.ty) : col.ty }))];
+    const castKey = (v: Value, fromTy: Ty, toTy: Ty): Value => (fromTy.text === toTy.text ? v : castValue(v, fromTy, toTy));
+    const leftRowOut = (l: Row): Row =>
+      node.how === "full"
+        ? l.map((v, i) => (onSet.has(left.cols[i]!.name) ? castKey(v, left.cols[i]!.ty, leftColsOut[i]!.ty) : v))
+        : l;
     const joinedLeft = (l: Row, r: Row): Row => {
-      if (!later) return l;
+      if (!later) return leftRowOut(l);
       const [a, b] = [l[later[0]]!, r[later[1]]!];
       const out = [...l];
       out[later[0]] = a === null || b === null ? null : this.#order(a, b, left.cols[later[0]]!.ty) >= 0 ? a : b;
       return out;
     };
     const rows: Row[] = [];
+    const matchedRight = node.how === "full" ? new Set<number>() : undefined;
     for (const l of left.rows) {
-      const met = right.rows.filter((r) => meets(l, r));
+      const met: { r: Row; ri: number }[] = [];
+      right.rows.forEach((r, ri) => { if (meets(l, r)) { met.push({ r, ri }); matchedRight?.add(ri); } });
       if (node.how === "semi" || node.how === "anti") {
         if ((met.length > 0) === (node.how === "semi")) rows.push(l);
         continue;
       }
-      for (const r of met) rows.push([...joinedLeft(l, r), ...added.map(({ i }) => r[i]!)]);
-      if (!met.length && node.how === "left") rows.push([...l, ...added.map(() => null)]);
+      for (const { r } of met) rows.push([...joinedLeft(l, r), ...added.map(({ i }) => r[i]!)]);
+      if (!met.length && (node.how === "left" || node.how === "full")) rows.push([...leftRowOut(l), ...added.map(() => null)]);
+    }
+    if (node.how === "full") {
+      const rKeyAt = new Map(node.on.map((k) => [k, at(right.cols, k)] as const));
+      right.rows.forEach((r, ri) => {
+        if (matchedRight!.has(ri)) return;
+        const leftPart: Value[] = left.cols.map((col, i) => {
+          const rki = rKeyAt.get(col.name);
+          return rki === undefined ? null : castKey(r[rki]!, right.cols[rki]!.ty, leftColsOut[i]!.ty);
+        });
+        rows.push([...leftPart, ...added.map(({ i }) => r[i]!)]);
+      });
     }
     // A condition that reads one side the server may test on every row of that side, before the join, and fail on one the join
     // removes: the plan's rows do not fail, and the query may (S13, decision 0064).
@@ -2390,6 +2494,9 @@ function castValue(v: Value, from: Ty, target: Ty): Value {
   }
   if (target.kind === "date" && from.kind === "date" && from.text === "Date" && target.text === "Date32") {
     return v as bigint;
+  }
+  if (target.kind === "time" && from.kind === "time") {
+    return target.scale >= from.scale ? (v as bigint) * 10n ** BigInt(target.scale - from.scale) : (v as bigint) / 10n ** BigInt(from.scale - target.scale);
   }
   if (target.kind === "uuid" && from.kind === "string") {
     const s = v as string;

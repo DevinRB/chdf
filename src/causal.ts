@@ -685,6 +685,7 @@ export function checkCausalPlan(
       }
       case "distinct":
       case "limit":
+      case "limitBy":
       case "expect": {
         const src = analyze(node.source, [...path, "source"]);
         const facts = step(node, [src.facts]);

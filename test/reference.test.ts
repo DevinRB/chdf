@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, asofSample, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, unionSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, asofSample, compare, exprSample, joinSample, limitBySample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, unionSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -76,6 +76,8 @@ const rollTimes = Array.from({ length: CASES }, (_, i) => [i + 1, rollTimeSample
 const unions = Array.from({ length: CASES }, (_, i) => [i + 1, unionSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 /** The J2 as-of join case of each seed (`asofCase`): drawn here too, so that Frame.asofJoin is reached and held to the interpreter. */
 const asofs = Array.from({ length: CASES }, (_, i) => [i + 1, asofSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
+/** The V1 limitBy case of each seed (`limitByCase`): drawn here too, so that Frame.limitBy is reached and held to the interpreter. */
+const limitBys = Array.from({ length: CASES }, (_, i) => [i + 1, limitBySample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -477,6 +479,7 @@ test("S6, S7, S8, S9, S27 [property]: on generated tables, a join of the table w
   const drawn: Readonly<Record<string, number>> = {
     "an inner join": steps.filter((step) => step.how === "inner").length,
     "a left join": steps.filter((step) => step.how === "left").length,
+    "a full join": steps.filter((step) => step.how === "full").length,
     "a semi join": steps.filter((step) => step.how === "semi").length,
     "an anti join": steps.filter((step) => step.how === "anti").length,
     "NULL-safe keys": steps.filter((step) => step.nullsEqual).length,
@@ -809,6 +812,31 @@ test("S20 [property]: on generated tables, asofJoin() across left/inner, backwar
   assert.ok(asofs.length * 2 >= CASES, `${asofs.length} of ${CASES} J2 asofJoin cases were compared`);
   for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no J2 asofJoin case held ${what}: ${JSON.stringify(held)}`);
   console.log(`J2 asofJoins compared: ${asofs.length} of ${CASES}; ${JSON.stringify(held)}`);
+});
+
+test("§5.2, S5 [property]: on generated tables, limitBy() across single/multi by, offset, n=0..3, Nullable and float (-0/0/NaN) keys, and downstream limit/filter/agg agrees with the reference interpreter (#243)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "LIMIT n BY": /\bLIMIT \d+ BY /,
+    "LIMIT n OFFSET m BY": /\bLIMIT \d+ OFFSET \d+ BY /,
+    "S5 float key": /\bLIMIT \d+(?: OFFSET \d+)? BY [^;]*if\(isNaN\(/,
+    "LIMIT BY then LIMIT": /\bLIMIT \d+(?: OFFSET \d+)? BY .*\bLIMIT \d+(?: OFFSET \d+)?$/,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  for (const [seed, c] of limitBys) {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    const faults = mapFaults(compiled, frame.toIR());
+    assert.deepEqual(faults, [], `seed ${seed} limitBy source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the limitBys`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: limitBys.length, open: 0, disagree: 0 });
+  assert.ok(limitBys.length * 2 >= CASES, `${limitBys.length} of ${CASES} V1 limitBy cases were compared`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no V1 limitBy case held ${what}: ${JSON.stringify(held)}`);
+  console.log(`V1 limitBys compared: ${limitBys.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {

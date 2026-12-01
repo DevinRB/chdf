@@ -17,7 +17,7 @@
 
 import type { SourceMapEntry } from "../spec/contracts.ts";
 
-const PLAN_NODES = new Set(["scan", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
+const PLAN_NODES = new Set(["scan", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
 
 type Obj = Record<string | number, unknown>;
 
@@ -164,7 +164,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\bDISTINCT\b/, planKind("distinct", "join"), "DISTINCT");
   scan(/\bWHERE\b/, planKind("filter", "aggregate", "join", "asofJoin"), "WHERE");
   scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
-  scan(/\bUNION ALL\b/, planKind("union", "asofJoin"), "UNION ALL");
+  scan(/\bUNION ALL\b/, planKind("union", "asofJoin", "join"), "UNION ALL");
   scan(/ ON \(/, planKind("join", "aggregate"), "the keys of a join");
   scan(/\bGROUP BY\b/, planKind("aggregate", "latestBy", "asofJoin"), "GROUP BY");
   scan(/\bHAVING\b/, planKind("filter", "join", "aggregate"), "HAVING");
@@ -183,7 +183,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
       if (!r || !sortOrWindow(m.index)(r)) fault(`${what} at ${m.index} maps to ${r ? `${String(r.node["kind"])} (verb ${r.verb})` : "nothing"}: ${JSON.stringify(sql.slice(m.index, m.index + 40))}`);
     }
   }
-  scan(/\bLIMIT\b/, planKind("limit"), "LIMIT");
+  scan(/\bLIMIT\b/, planKind("limit", "limitBy"), "LIMIT");
   scan(/FROM `_*`\.`_*`/, planKind("scan"), "the table", 5);
   scan(/ AS `_*`/, (r) => r.isPlan, "an output's alias", 4);
   scan(/_chdf_\d+\.`/, (r) => r.isPlan || r.node["kind"] === "col", "a qualified column");

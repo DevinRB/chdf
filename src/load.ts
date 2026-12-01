@@ -225,6 +225,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     distinct: shape({ source: 0 }),
     sort: shape({ source: 0, keys: order }),
     limit: shape({ source: 0, n: natural, offset: natural }),
+    limitBy: shape({ source: 0, n: natural, offset: natural, by: { l: id, c: true } }, undefined, (made: { by: string[] }) => void some(made.by, "a limitBy by")),
     join: shape({ how: among(...JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text }, { knownAt: { p: [id, id] } }, (made: { on: string[] }) => void some(made.on, "a join on")),
     asofJoin: shape({
       how: among(...ASOF_JOINS),

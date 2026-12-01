@@ -887,9 +887,10 @@ export type PlanNode =
   | { readonly kind: "distinct"; readonly source: PlanNode }
   | { readonly kind: "sort"; readonly source: PlanNode; readonly keys: readonly SortKey[] }
   | { readonly kind: "limit"; readonly source: PlanNode; readonly n: number; readonly offset: number }
+  | { readonly kind: "limitBy"; readonly source: PlanNode; readonly n: number; readonly offset: number; readonly by: readonly Ident[] }
   | {
       readonly kind: "join";
-      readonly how: "inner" | "left" | "semi" | "anti";
+      readonly how: "inner" | "left" | "full" | "semi" | "anti";
       readonly left: PlanNode;
       readonly right: PlanNode;
       /** Equality on same-named columns; keys merge in the output (S9). */
@@ -1989,7 +1990,7 @@ export type NumericKey<S extends Schema> = {
   [K in keyof S & string]: S[K]["dtype"] extends NumLike ? K : never;
 }[keyof S & string];
 
-export type JoinHow = "inner" | "left" | "semi" | "anti";
+export type JoinHow = "inner" | "left" | "full" | "semi" | "anti";
 
 /** Mapped join keys: `{ leftKey: "rightKey" }`. Left key names stay; right keys merge and drop (S9, decision 0080). */
 export type JoinOnMap<L extends Schema, R extends Schema> = {
@@ -2002,11 +2003,52 @@ export type JoinOn<L extends Schema, R extends Schema> =
   | readonly (keyof L & keyof R & string)[]
   | JoinOnMap<L, R>;
 
+type LeftKeys<On> =
+  On extends string ? On :
+  On extends readonly (infer K extends string)[] ? K :
+  On extends Record<string, unknown> ? keyof On & string :
+  never;
+
 type RightKeys<On> =
   On extends string ? On :
   On extends readonly (infer K extends string)[] ? K :
   On extends Record<string, infer RK> ? Exclude<RK, undefined> & string :
   never;
+
+type RightKeyOf<On, K extends string> =
+  On extends string ? K :
+  On extends readonly string[] ? K :
+  On extends Record<string, unknown> ? (K extends keyof On ? Exclude<On[K], undefined> & string : K) :
+  K;
+
+type NextSignedBits<B extends IntWidth> = B extends 8 ? 16 : B extends 16 ? 32 : B extends 32 ? 64 : B extends 64 ? 128 : 256;
+type MaxIntBits<A extends IntWidth, B extends IntWidth> =
+  A extends B ? A : A extends 256 ? 256 : B extends 256 ? 256 : A extends 128 ? 128 : B extends 128 ? 128
+  : A extends 64 ? 64 : B extends 64 ? 64 : A extends 32 ? 32 : B extends 32 ? 32 : A extends 16 ? 16 : B extends 16 ? 16 : 8;
+type FullInt<A extends TInt, B extends TInt> =
+  A extends TInt<infer AB, infer AS>
+    ? B extends TInt<infer BB, infer BS>
+      ? AS extends BS
+        ? TInt<MaxIntBits<AB, BB>, AS>
+        : AS extends true
+          ? AB extends MaxIntBits<AB, BB>
+            ? AB extends BB ? TInt<NextSignedBits<BB>, true> : TInt<AB, true>
+            : TInt<NextSignedBits<BB>, true>
+          : BB extends MaxIntBits<AB, BB>
+            ? BB extends AB ? TInt<NextSignedBits<AB>, true> : TInt<BB, true>
+            : TInt<NextSignedBits<AB>, true>
+      : TInt
+    : TInt;
+
+type FullKeyDType<A extends ValidType, B extends ValidType> =
+  [A] extends [TAny] ? TAny :
+  [B] extends [TAny] ? TAny :
+  A extends TInt ? (B extends TInt ? FullInt<A, B> : B extends TFloat ? TFloat : B extends TDecimal ? TDecimal : A) :
+  A extends TFloat ? (B extends TInt ? TFloat : A) :
+  A extends TDecimal ? (B extends TInt ? TDecimal : A) :
+  A extends TEnum ? (B extends TStr ? TStr : A) :
+  A extends TStr ? (B extends TEnum ? TStr : A) :
+  A;
 
 /** Options shared by filtering joins (`semiJoin`, `antiJoin`) and full joins. */
 export interface FilterJoinOptions<
@@ -2091,12 +2133,25 @@ export type Joined<
   RS extends string,
 > = How extends "semi" | "anti"
   ? L
-  : Simplify<
-      L & {
-        readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
-          How extends "left" ? ColType<R[K]["dtype"], true> : R[K];
-      }
-    >;
+  : How extends "full"
+    ? Simplify<
+        {
+          readonly [K in keyof L & string]: K extends LeftKeys<On>
+            ? RightKeyOf<On, K> extends keyof R
+              ? ColType<FullKeyDType<L[K]["dtype"], R[RightKeyOf<On, K>]["dtype"]>, Or<L[K]["nullable"], R[RightKeyOf<On, K>]["nullable"]>>
+              : L[K]
+            : ColType<L[K]["dtype"], true>;
+        } & {
+          readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
+            ColType<R[K]["dtype"], true>;
+        }
+      >
+    : Simplify<
+        L & {
+          readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
+            How extends "left" ? ColType<R[K]["dtype"], true> : R[K];
+        }
+      >;
 
 export type ResampleFill =
   | "none"
@@ -2387,6 +2442,11 @@ export interface Frame<S extends Schema = DynamicSchema> {
   assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Assigned<S, R>>;
   sortBy(...keys: readonly SortSpec<S>[]): Frame<S>;
   limit(n: number, options?: { readonly offset?: number }): Frame<S>;
+  /**
+   * First `n` rows of each group of `by` in the frame's order (`LIMIT n BY`, O-26, decision 0093).
+   * Needs a total order within `by` or raises `A-NONUNIQUE-ORDER`; proves uniqueness on `by` when `n` is 1.
+   */
+  limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): Frame<S>;
   distinct(): Frame<S>;
   /**
    * Distinct values of `column` ordered by value, without counts (§4.4, §12.2).

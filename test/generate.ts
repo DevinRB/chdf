@@ -75,6 +75,7 @@ export type Step =
   | { readonly verb: "rename"; readonly pairs: readonly (readonly [from: string, to: string])[] }
   | { readonly verb: "sortBy"; readonly keys: readonly SortSpec[] }
   | { readonly verb: "limit"; readonly n: number; readonly offset: number }
+  | { readonly verb: "limitBy"; readonly n: number; readonly by: readonly string[]; readonly offset: number }
   | { readonly verb: "distinct" }
   /** `groupBy(keys).agg(...)`, or `agg(...)` when `keys` is null. */
   | { readonly verb: "agg"; readonly keys: readonly string[] | null; readonly dropNull: boolean; readonly measures: readonly NamedX[] }
@@ -128,7 +129,7 @@ export type Step =
     }
   | {
       readonly verb: "join";
-      readonly how: "inner" | "left" | "semi" | "anti";
+      readonly how: "inner" | "left" | "full" | "semi" | "anti";
       readonly on: readonly string[];
       readonly right: readonly Step[];
       readonly where: readonly X[];
@@ -472,6 +473,7 @@ export function applyStep(frame: Fr, step: Step): Fr {
         }),
       );
     case "limit": return frame.limit(step.n, { offset: step.offset });
+    case "limitBy": return frame.limitBy(step.n, { by: step.by.length === 1 ? step.by[0]! : [...step.by], ...(step.offset ? { offset: step.offset } : {}) });
     case "distinct": return frame.distinct();
     case "agg": {
       reached.add("Grouped.agg");
@@ -2275,6 +2277,62 @@ export function asofCase(seed: number): Case {
 }
 
 /**
+ * A case exercising `limitBy(n, { by, offset })` (V1, O-26, decision 0093): nullable, float (-0/0/NaN), string and integer
+ * group keys, total ordering via `id`, `n` in 0..3, `offset` in 0..2, and optional downstream `limit`, `filter`, `select` or `agg`.
+ */
+export function limitByCase(seed: number): Case {
+  const next = rng(seed ^ 0x6f31b7d5);
+  const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)]!;
+  const g1Type = pick(["LowCardinality(String)", "Nullable(String)", "Int32", "Nullable(Int32)", "Float64", "Nullable(Float64)"] as const);
+  const g2Type = pick(["UInt8", "Nullable(String)", "Float32"] as const);
+  const columns: (readonly [string, string])[] = [
+    ["id", "Int32"],
+    ["g1", g1Type],
+    ["g2", g2Type],
+    ["v", "Float64"],
+    ["s", "Nullable(String)"],
+  ];
+  const poolOf = (ty: string): readonly (V | null)[] =>
+    ty === "LowCardinality(String)" ? ["a", "b", "c"]
+    : ty === "Nullable(String)" ? ["a", "b", null]
+    : ty === "Int32" ? [1, 2, 3]
+    : ty === "Nullable(Int32)" ? [1, 2, null]
+    : ty === "UInt8" ? [0, 1]
+    : ty === "Float32" ? [-0, 0, 1.5, NaN]
+    : ty === "Float64" ? [-0, 0, 1.5, NaN]
+    : [-0, 0, 1.5, NaN, null];
+  const p1 = poolOf(g1Type);
+  const p2 = poolOf(g2Type);
+  const rowCount = next() < 0.08 ? 0 : 4 + Math.floor(next() * 7);
+  const rows: (readonly (V | null)[])[] = [];
+  for (let i = 0; i < rowCount; i++) {
+    rows.push([i + 1, pick(p1), pick(p2), pick([-0, 0, 1.5, 2.5, 4]), pick(["x", "y", null])]);
+  }
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `lb_${seed}`, columns, rows };
+  const steps: Step[] = [];
+  const dir1 = pick(["asc", "desc"] as const);
+  const dir2 = pick(["asc", "desc"] as const);
+  steps.push({ verb: "sortBy", keys: [{ by: "v", dir: dir1 }, { by: "id", dir: dir2 }] });
+  const by = next() < 0.65 ? ["g1"] : ["g1", "g2"];
+  const n = pick([0, 1, 2, 3]);
+  const offset = next() < 0.55 ? 0 : pick([1, 2]);
+  steps.push({ verb: "limitBy", n, by, offset });
+  const after = next();
+  if (after < 0.25) steps.push({ verb: "limit", n: pick([1, 3, 5]), offset: next() < 0.5 ? 0 : 1 });
+  else if (after < 0.45) steps.push({ verb: "select", names: ["id", "g1", "v"] });
+  else if (after < 0.6) steps.push({ verb: "filter", predicates: [call("ge", { x: "col", name: "id" }, { v: 2 })] });
+  else if (after < 0.75) steps.push({ verb: "agg", keys: ["g1"], dropNull: false, measures: [["cnt", { x: "count" }]] });
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps: [] };
+  }
+}
+
+/**
  * A case whose chain holds a join of its table with itself (S6 to S9), from streams of its own: perhaps a chain on the left before it,
  * a chain on the right, keys among the columns both sides have with types that compare, each kind of join, a condition on the right
  * side and, in an inner join, one on both, NULL-safe keys, a stated cardinality and a suffix, and perhaps a chain after it. The
@@ -2405,6 +2463,8 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
     const pairs = rng(seed ^ 0x2f8f9f17);
     // And one for when rows are known (decision 0062).
     const clocks = rng(seed ^ 0x4a7484aa);
+    // And one for full outer joins (J4, decision 0093).
+    const fullStream = rng(seed ^ 0x5c4b3a29);
 
     const generated = generateData(seed, `t${seed}`, options);
     // A table in four with no time gets one, so that when its rows are known has a column to say it by.
@@ -2480,7 +2540,8 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
           if (!(error instanceof ChdfError)) throw error;
         }
       }
-      const how = pick(["inner", "inner", "left", "left", "semi", "anti"] as const);
+      const baseHow = pick(["inner", "inner", "left", "left", "semi", "anti"] as const);
+      const how = fullStream() < 0.22 ? "full" : baseHow;
       const float = on.some((name) => leftFrame.cols.find((c) => c.name === name)!.rt.kind === "float" || other(name)!.kind === "float");
       const where: X[] = [];
       if (next() < 0.35) {
@@ -2781,6 +2842,11 @@ function smallerStep(step: Step): Step[] {
     case "limit":
       if (step.offset > 0) out.push({ ...step, offset: 0 }, { ...step, offset: step.offset - 1 });
       if (step.n > 0) out.push({ ...step, n: step.n - 1 });
+      break;
+    case "limitBy":
+      if (step.offset > 0) out.push({ ...step, offset: 0 }, { ...step, offset: step.offset - 1 });
+      if (step.n > 0) out.push({ ...step, n: step.n - 1 });
+      step.by.forEach((_, i) => step.by.length > 1 && out.push({ ...step, by: without(step.by, i) }));
       break;
     case "valueCounts": case "distinctValues": {
       if (step.dropNull) out.push({ ...step, dropNull: false });

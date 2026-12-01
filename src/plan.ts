@@ -37,9 +37,10 @@ export type PlanNode =
   | { readonly kind: "distinct"; readonly source: PlanNode }
   | { readonly kind: "sort"; readonly source: PlanNode; readonly keys: readonly SortKey[] }
   | { readonly kind: "limit"; readonly source: PlanNode; readonly n: number; readonly offset: number }
+  | { readonly kind: "limitBy"; readonly source: PlanNode; readonly n: number; readonly offset: number; readonly by: readonly string[] }
   | {
       readonly kind: "join";
-      readonly how: "inner" | "left" | "semi" | "anti";
+      readonly how: "inner" | "left" | "full" | "semi" | "anti";
       readonly left: PlanNode;
       readonly right: PlanNode;
       readonly on: readonly string[];

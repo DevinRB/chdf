@@ -484,6 +484,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Frame.assign": [() => probe, (row: typeof r) => ({ twice: row.n.mul(2) })],
     "Frame.sortBy": [() => probe, "s", { by: "n", dir: "desc", nulls: "first" }, r.x],
     "Frame.limit": [() => probe, 10, { offset: 5 }],
+    "Frame.limitBy": [() => probe, 10, { by: "n", offset: 5 }],
     "Frame.distinct": [() => probe],
     "Frame.distinctValues": [() => probe, "s", { dropNull: true }],
     "Frame.valueCounts": [() => probe, "s", { order: "value", dropNull: true }],

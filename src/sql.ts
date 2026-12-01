@@ -24,7 +24,7 @@ import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, joinKeys, meetsNothing, nullable, t, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, fullKeyType, joinKeys, meetsNothing, nullable, t, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 export interface Col {
@@ -440,6 +440,7 @@ interface Column {
 
 /** A predicate where it restricts, with the plan node it came from. */
 interface Clause { readonly at: At; readonly sql: Frag }
+interface Side { readonly sql: Frag; readonly alias: string; readonly cols: ReadonlyMap<string, Column>; readonly names: readonly string[]; readonly seen?: Frag; readonly extra: readonly Frag[] }
 
 /** One SELECT. Its slots in the order SQL evaluates them: WHERE, GROUP BY, HAVING, the projection, DISTINCT, ORDER BY, LIMIT. */
 interface Stage {
@@ -466,6 +467,7 @@ interface Stage {
   order: { readonly at: At; readonly keys: readonly Frag[]; readonly parts?: readonly { readonly sql: Frag; readonly rt: RType; readonly suffix: string }[] } | null;
   /** Its rows come in an order a stage before gave, which a projection and a filter keep and a window does not (#253). */
   ordered?: true;
+  limitBy: { readonly at: At; readonly n: number; readonly offset: number; readonly by: readonly Frag[] } | null;
   limit: { readonly at: At; readonly n: number; readonly offset: number } | null;
   /** How many verbs have joined it. */
   verbs: number;
@@ -749,7 +751,7 @@ class Printer {
   /** A stage over `source`, whose columns are `input`, each read by the name `as` gives it there: its own, for a table. */
   #open(source: Frag, input: readonly (Col & { readonly uint8Bool?: true })[], opener: At, as: (c: Col, i: number) => string = (c) => c.name): Stage {
     const cols = input.map((c, i): Column => ({ name: c.name, rt: c.rt, input: as(c, i), size: 1, named: opener, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) }));
-    return { source, alias: `${RESERVED}${this.#stages++}`, last: opener, inputs: new Set(cols.map((c) => c.input!)), cols, where: [], group: null, having: [], distinct: null, order: null, limit: null, verbs: 0 };
+    return { source, alias: `${RESERVED}${this.#stages++}`, last: opener, inputs: new Set(cols.map((c) => c.input!)), cols, where: [], group: null, having: [], distinct: null, order: null, limitBy: null, limit: null, verbs: 0 };
   }
 
   /**
@@ -843,7 +845,7 @@ class Printer {
   #hidden(s: Stage): string | undefined {
     const hiding = s.cols.filter((c) => c.sql !== undefined && s.inputs.has(c.name) && !this.#reads(c.sql).has(c.name));
     if (!hiding.length) return undefined;
-    const rest: Frag[] = [...s.where.map((w) => w.sql), ...(s.group?.keys ?? []), ...s.having.map((h) => h.sql), ...(s.order?.keys ?? [])];
+    const rest: Frag[] = [...s.where.map((w) => w.sql), ...(s.group?.keys ?? []), ...s.having.map((h) => h.sql), ...(s.order?.keys ?? []), ...(s.limitBy?.by ?? [])];
     return hiding.find((c) => [...rest, ...s.cols.filter((other) => other !== c).map((other) => this.#value(other, s))].some((part) => this.#reads(part).has(c.name)))?.name;
   }
 
@@ -927,9 +929,9 @@ class Printer {
         const mark = { verbs: stage.verbs, last: stage.last };
         const windows = kept.some(([, expr]) => holdsWindow(expr));
         if (windows && stage.ordered && !stage.order && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
-        const joined = windows && (stage.distinct || stage.group || stage.limit || stage.order || !this.#aggregates(stage, carried))
+        const joined = windows && (stage.distinct || stage.group || stage.limit || stage.limitBy || stage.order || !this.#aggregates(stage, carried))
           ? this.#closeForWindow(stage, at)
-          : this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(kept.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name) && (!live || live.has(c.name)), inside, true);
+          : this.#join(stage, at, !stage.distinct && !stage.limitBy && this.#aggregates(stage, carried), uses(kept.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name) && (!live || live.has(c.name)), inside, true);
         return this.#naming(joined, s0, mark, at, (s) => {
           const made = kept.map(([name, expr, i]) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
           if (node.mode === "select") { s.cols = made; delete s.dynamic; }
@@ -953,7 +955,7 @@ class Printer {
         for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
         uses(keptMeasures.map(([, expr]) => expr), 1, used, (name) => this.#col(s1, name).rt.kind === "decimal");
         const mark = { verbs: stage.verbs, last: stage.last };
-        const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
+        const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit && !stage.limitBy, used, () => false);
         return this.#naming(joined, s1, mark, at, (s) => {
           const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
           if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
@@ -970,7 +972,7 @@ class Printer {
       case "distinct":
         return this.#distinct(stage, at);
       case "sort": {
-        stage = this.#join(stage, at, !stage.limit && !stage.windowed && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
+        stage = this.#join(stage, at, !stage.limit && !stage.limitBy && !stage.windowed && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
         const s = stage;
         const parts = node.keys.map((key, i) => ({ ...this.expr(key.expr, below(at, "keys", i, "expr"), s), suffix: ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}` }));
         stage.order = { at, keys: parts.map((part) => [part.sql, part.suffix]), parts };
@@ -979,6 +981,21 @@ class Printer {
       case "limit": {
         stage = this.#join(stage, at, !stage.limit, undefined, undefined, undefined, true);
         stage.limit = { at, n: node.n, offset: node.offset };
+        return stage;
+      }
+      case "limitBy": {
+        const used = new Map<string, number>();
+        for (const name of node.by) {
+          const c = this.#col(stage, name);
+          uses([{ kind: "col", name }], c.rt.kind === "float" && !c.keyed ? 3 : 1, used);
+        }
+        stage = this.#join(stage, at, !stage.limit && !stage.limitBy && !stage.windowed, used, () => true, used, true);
+        const by = node.by.map((name) => {
+          const c = this.#col(stage!, name);
+          const val = this.#value(c, stage!);
+          return c.rt.kind === "float" && !c.keyed ? identity(val, c.rt) : val;
+        });
+        stage.limitBy = { at, n: node.n, offset: node.offset, by };
         return stage;
       }
       // A declaration of roles says what the columns mean, and a law that is proved or assumed what is true of the rows: neither
@@ -1082,7 +1099,7 @@ class Printer {
         : [0n, 4_294_967_295n];
     const baseType = slotType(nullable(rRt, false).text);
     const preds: Frag[] = [];
-    const target = right.sealed || right.sides || right.group || right.distinct || right.limit || right.windowed ? this.#close(right, at) : right;
+    const target = right.sealed || right.sides || right.group || right.distinct || right.limit || right.limitBy || right.windowed ? this.#close(right, at) : right;
     const rRef = this.#value(this.#col(target, rTimeName), target);
     if (rLoNs !== undefined) {
       const t = floorDiv(rLoNs, tickNs);
@@ -1114,7 +1131,7 @@ class Printer {
     });
 
     const needsClose = (s: Stage): boolean =>
-      Boolean(s.sealed || s.sides || s.group || s.distinct || s.order || s.limit || s.windowed || s.cols.some((c) => c.sql !== undefined));
+      Boolean(s.sealed || s.sides || s.group || s.distinct || s.order || s.limit || s.limitBy || s.windowed || s.cols.some((c) => c.sql !== undefined));
     const lIn = needsClose(left) ? this.#close(left, at) : left;
     const rIn = needsClose(right) ? this.#close(right, at) : right;
 
@@ -1321,6 +1338,7 @@ class Printer {
       having: [],
       distinct: null,
       order: null,
+      limitBy: null,
       limit: null,
       verbs: 1,
     };
@@ -1366,7 +1384,7 @@ class Printer {
     const kept = predicates.map((predicate, i) => (only(predicate) ? this.#kept(predicate, node ? this.#down(node, at, i, predicate, field) : below(at, field, i)) : null)).filter((p): p is readonly [Node, At] => p !== null);
     if (!kept.length) return stage;
     // After a window it restricts the window's output, so it is the WHERE of the next stage (S18).
-    stage = this.#join(stage, at, !stage.distinct && !stage.limit && !stage.windowed && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true, undefined, true);
+    stage = this.#join(stage, at, !stage.distinct && !stage.limit && !stage.limitBy && !stage.windowed && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true, undefined, true);
     for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
     return stage;
   }
@@ -1374,7 +1392,7 @@ class Printer {
   /** The columns of a stage but those `dropped`, each under the name `renamed` gives it, if any. */
   #move(stage: Stage, at: At, dropped: ReadonlySet<string>, renamed: ReadonlyMap<string, string>): Stage {
     const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
-    const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))), undefined, undefined, undefined, true);
+    const joined = this.#join(stage, at, !stage.distinct && !stage.limitBy && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))), undefined, undefined, undefined, true);
     return this.#naming(joined, before, mark, at, (s) => {
       s.cols = s.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
     }, true);
@@ -1385,13 +1403,138 @@ class Printer {
     // The S5 key writes a float three times, so a computed float past the bound, or one that holds a presence flag, is not
     // wrapped in place: the stage closes and the key is over a column read by name.
     const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
-    const joined = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
+    const joined = this.#join(stage, at, !stage.distinct && !stage.order && !stage.limit && !stage.limitBy && stage.cols.every((c) => !this.#wrapped(c) || (!c.flagged && c.size <= REWRITE_MOST)));
     // The key makes a moved float column a computed one, which can hide an input column as a projection can, so distinct is held
     // to the same rule (point 9).
     return this.#naming(joined, before, mark, at, (s) => {
       s.cols = s.cols.map((c) => this.#keyed(c, s, at));
       s.distinct = at;
     });
+  }
+
+  /** Build the two sides and ON expressions for a join between `aStage` and `bStage` (`swap` flips `forms` for the right-anti branch of a full join). */
+  #joinLegs(
+    aStage: Stage,
+    bStage: Stage,
+    on: readonly string[],
+    forms: readonly (readonly [KeyForm, KeyForm])[],
+    nullsEqual: boolean,
+    aConds: readonly (readonly [Node, At])[],
+    bSeenAlways: boolean,
+    at: At,
+    swap = false,
+  ): { readonly a: Side; readonly b: Side; readonly ons: readonly Frag[] } {
+    const ax: ((s: Stage) => Frag)[] = [];
+    const bx: ((s: Stage) => Frag)[] = [];
+    const valueOf = (s: Stage, key: string): Frag => this.#value(this.#col(s, key), s);
+    const add = (into: ((s: Stage) => Frag)[], make: (s: Stage) => Frag): number => into.push(make) - 1;
+    // NULL-safe, a key that can be a value meeting nothing is NULL there, and one more key tells it from NULL: 1 for a value or NULL,
+    // 0 where the left side's meets nothing, and 2 where the right side's does. A side whose key cannot reads its column of 1s.
+    const plan = on.map((key, i) => {
+      const [mine, theirs] = swap ? [forms[i]![1], forms[i]![0]] : forms[i]!;
+      const tag = nullsEqual && (meetsNothing(mine) || meetsNothing(theirs));
+      return {
+        key: [mine.as === "it" ? undefined : add(ax, (s) => keyed(mine, valueOf(s, key))), theirs.as === "it" ? undefined : add(bx, (s) => keyed(theirs, valueOf(s, key)))] as const,
+        tag: tag ? ([meetsNothing(mine) ? add(ax, (s) => ["if(", voidOf(mine, valueOf(s, key)), ", 0, 1)"]) : -1, meetsNothing(theirs) ? add(bx, (s) => ["if(", voidOf(theirs, valueOf(s, key)), ", 2, 1)"]) : -1] as const) : undefined,
+      };
+    });
+    const conditions = aConds.map((kept) => add(ax, (s) => ["toUInt8(ifNull(", this.#restrict(kept, s), ", 0))"]));
+    const a = this.#side(aStage, swap ? "r" : "l", plan.some((p) => p.tag?.[0] === -1), at, ax);
+    const b = this.#side(bStage, swap ? "l" : "r", bSeenAlways || conditions.length > 0 || plan.some((p) => p.tag?.[1] === -1), at, bx);
+    const ons: Frag[] = on.map((key, i) => {
+      const { key: [mk, tk], tag } = plan[i]!;
+      const [ak, bk] = [mk === undefined ? a.cols.get(key)!.sql! : a.extra[mk]!, tk === undefined ? b.cols.get(key)!.sql! : b.extra[tk]!];
+      const equal: Frag = nullsEqual ? ["isNotDistinctFrom(", ak, ", ", bk, ")"] : ["(", ak, " = ", bk, ")"];
+      return tag ? [equal, " AND (", tag[0] === -1 ? a.seen! : a.extra[tag[0]]!, " = ", tag[1] === -1 ? b.seen! : b.extra[tag[1]]!, ")"] : equal;
+    });
+    for (const j of conditions) ons.push(["(", a.extra[j]!, " = ", b.seen!, ")"]);
+    return { a, b, ons };
+  }
+
+  /** Cast a full-join key value `val` of type `from` to lossless merged key type `to` (S9, decision 0093). */
+  #castFullKey(val: Frag, from: RType, to: RType, u8b?: true): Frag {
+    const base = from.kind === "bool" && u8b ? ["toBool(", val, ")"] : val;
+    const baseTo = nullable(to, false);
+    const out: Frag = nullable(from, false).text === baseTo.text
+      ? (to.nullable && !from.nullable ? ["toNullable(", base, ")"] : base)
+      : ["CAST(", base, " AS ", typeText(to.nullable ? `Nullable(${baseTo.text})` : baseTo.text), ")"];
+    return hasFloat(to) ? ["materialize(", out, ")"] : out;
+  }
+
+  /**
+   * Full outer join (`how: "full"`, O-26, S6–S9, decision 0093): lowers as CTEs for each input (L13) feeding
+   * Branch 1 (`left ALL LEFT JOIN right_filtered`) `UNION ALL` Branch 2 (`right ALL LEFT JOIN DISTINCT(left_filtered_keys) WHERE NOT ifNull(_chdf_seen = 1, 0)`),
+   * using only `ALL LEFT JOIN` with S8 `_chdf_seen` sentinels so it executes identically under every `join_algorithm` and `join_use_nulls`.
+   */
+  #fullJoin(node: Extract<PlanNode, { kind: "join" }>, at: At, left: Stage, right: Stage, forms: readonly (readonly [KeyForm, KeyForm])[]): Stage {
+    const keys = new Set(node.on);
+    const onLeft = (one: Node): boolean => sidesOf(one).has("left");
+    const lefts = node.where.flatMap((one, i) => (onLeft(one) ? [this.#kept(one, below(at, "where", i))] : [])).filter((k) => k !== null);
+    const rights = node.where.flatMap((one, i) => (!onLeft(one) ? [this.#kept(one, below(at, "where", i))] : [])).filter((k) => k !== null);
+    const mergedKeyRt = new Map<string, RType>(node.on.map((key) => {
+      const merged = fullKeyType(this.#col(left, key).rt, this.#col(right, key).rt);
+      return [key, typeof merged === "string" ? defect(merged) : merged];
+    }));
+    const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : undefined;
+    const rName = (name: string): string => ((leftSchema?.size ? leftSchema.has(name) : left.cols.some((c) => c.name === name)) ? name + node.rightSuffix : name);
+    const fullSchema = [
+      ...left.cols.map((c) => ({ name: c.name, rt: keys.has(c.name) ? mergedKeyRt.get(c.name)! : nullable(c.rt), src: (keys.has(c.name) ? "key" : "left") as "key" | "left", col: c })),
+      ...right.cols.filter((c) => !keys.has(c.name)).map((c) => ({ name: rName(c.name), rt: nullable(c.rt), src: "right" as const, col: c })),
+    ];
+    const live = this.#live?.get(node);
+    const outSpec = live && fullSchema.length > 1 ? (fullSchema.filter((s) => live.has(s.name)).length ? fullSchema.filter((s) => live.has(s.name)) : [fullSchema[0]!]) : fullSchema;
+    const packNull = (sql: Frag, rt: RType, u8b?: true): Frag => {
+      let out: Frag = rt.kind === "bool" && u8b ? ["toBool(", sql, ")"] : sql;
+      if (!rt.nullable) out = ["toNullable(", out, ")"];
+      return hasFloat(rt) ? ["materialize(", out, ")"] : out;
+    };
+    const [lCte, rCte] = [`${RESERVED}fl${this.#stages++}`, `${RESERVED}fr${this.#stages++}`];
+    const cAlias = (_: unknown, i: number): string => `${RESERVED}c${i}`;
+    const openCte = (cte: string, cols: readonly Column[]): Stage => this.#open(cte, cols, at, cAlias);
+    const uNames = outSpec.map((_, i) => `${RESERVED}${Number(left.alias.slice(RESERVED.length)) % 2 ? "v" : "u"}${i}`);
+    const mkJoinStage = (a: Side, b: Side, ons: readonly Frag[], cols: Column[], where: Clause[]): Stage => ({
+      source: span(at, a.sql, " AS ", a.alias, " ALL LEFT JOIN ", b.sql, " AS ", b.alias, " ON ", ...joined(ons, " AND ")),
+      alias: `${RESERVED}${this.#stages++}`, last: at, inputs: new Set([...a.names, ...b.names]), sides: { left: a.cols, right: b.cols },
+      cols, where, group: null, having: [], distinct: null, order: null, limitBy: null, limit: null, verbs: 1,
+    });
+
+    // Branch 1: left ALL LEFT JOIN right_filtered
+    const r1In = openCte(rCte, right.cols);
+    for (const kept of rights) r1In.where.push({ at, sql: this.#restrict(kept, r1In) });
+    const leg1 = this.#joinLegs(openCte(lCte, left.cols), r1In, node.on, forms, node.nullsEqual, lefts, true, at);
+    const b1Cols: Column[] = outSpec.map((spec) => {
+      if (spec.src === "right") {
+        const rc = leg1.b.cols.get(spec.col.name)!;
+        const body: Frag = ["if(", leg1.b.seen!, " = 1, ", packNull(rc.sql!, rc.rt, rc.uint8Bool), ", NULL)"];
+        return { name: spec.name, rt: spec.rt, sql: span(at, hasFloat(spec.rt) ? ["materialize(", body, ")"] : body), size: 2, named: at };
+      }
+      const lc = leg1.a.cols.get(spec.name)!;
+      return { name: spec.name, rt: spec.rt, sql: span(at, spec.src === "key" ? this.#castFullKey(lc.sql!, lc.rt, spec.rt, lc.uint8Bool) : packNull(lc.sql!, lc.rt, lc.uint8Bool)), size: 2, named: at };
+    });
+
+    // Branch 2: right ALL LEFT JOIN DISTINCT(left_filtered_keys) WHERE NOT seen
+    const l2In = openCte(lCte, left.cols);
+    for (const kept of lefts) l2In.where.push({ at, sql: this.#restrict(kept, l2In) });
+    const l2Keys = this.#distinct(this.#move(l2In, at, new Set(l2In.cols.filter((c) => !keys.has(c.name)).map((c) => c.name)), new Map()), at);
+    const leg2 = this.#joinLegs(openCte(rCte, right.cols), l2Keys, node.on, forms, node.nullsEqual, rights, true, at, true);
+    const b2Cols: Column[] = outSpec.map((spec) => {
+      if (spec.src === "left") {
+        const body: Frag = ["CAST(NULL AS ", typeText(`Nullable(${nullable(spec.col.rt, false).text})`), ")"];
+        return { name: spec.name, rt: spec.rt, sql: span(at, hasFloat(spec.rt) ? ["materialize(", body, ")"] : body), size: 1, named: at };
+      }
+      const rc = leg2.a.cols.get(spec.src === "key" ? spec.name : spec.col.name)!;
+      return { name: spec.name, rt: spec.rt, sql: span(at, spec.src === "key" ? this.#castFullKey(rc.sql!, rc.rt, spec.rt, rc.uint8Bool) : packNull(rc.sql!, rc.rt, rc.uint8Bool)), size: 2, named: at };
+    });
+
+    const b1 = mkJoinStage(leg1.a, leg1.b, leg1.ons, b1Cols, []);
+    const b2 = mkJoinStage(leg2.a, leg2.b, leg2.ons, b2Cols, [{ at, sql: span(at, "(NOT ifNull(", leg2.b.seen!, " = 1, 0))") }]);
+    const unionBody: Frag = [
+      "WITH ", lCte, " AS (", this.#print(left, true, (i) => cAlias(0, i)), "), ", rCte, " AS (", this.#print(right, true, (i) => cAlias(0, i)), ") ",
+      this.#print(b1, true, (i) => uNames[i]!), " UNION ALL ", this.#print(b2, true, (i) => uNames[i]!),
+    ];
+    const next = this.#open(span(at, ["(", unionBody, ")"]), outSpec.map((s) => ({ name: s.name, rt: s.rt })), at, (_, i) => uNames[i]!);
+    next.verbs = 1;
+    return next;
   }
 
   /**
@@ -1409,43 +1552,17 @@ class Printer {
     const keys = new Set(node.on);
     const onLeft = (one: Node): boolean => sidesOf(one).has("left");
     let right = this.#stage(node.right, this.#down(node, at, "right", node.right));
-    // A condition names the columns of the right side by side, which in a join of its own would mean that join's right side.
-    if (node.how !== "inner" && node.where.some((one) => !onLeft(one))) right = this.#filter(right.sides ? this.#close(right, at) : right, at, node.where, "where", undefined, (one) => !onLeft(one));
-    if (node.how === "semi" || node.how === "anti") right = this.#distinct(this.#move(right, at, new Set(right.cols.filter((c) => !keys.has(c.name)).map((c) => c.name)), new Map()), at);
-    const lefts = node.how === "inner" ? [] : node.where.flatMap((one, i) => (onLeft(one) ? [this.#kept(one, below(at, "where", i))] : [])).filter((kept) => kept !== null);
     const forms = node.on.map((key) => {
       const [mine, theirs] = [this.#col(left, key).rt, this.#col(right, key).rt];
       const made = joinKeys(mine, theirs);
       return typeof made === "string" ? defect(`the keys ${mine.text} and ${theirs.text}`) : made;
     });
-    // A key not compared as it is, a tag and a condition on the left side are each a column of its side, computed in that side's own
-    // SELECT: the old analyzer computes an expression in ON as a column of its side's block, so a constant in it, such as a scale,
-    // is a column again where the SELECT above writes the same constant where a constant must be (error 44).
-    const lx: ((s: Stage) => Frag)[] = [];
-    const rx: ((s: Stage) => Frag)[] = [];
-    const valueOf = (s: Stage, key: string): Frag => this.#value(this.#col(s, key), s);
-    const add = (into: ((s: Stage) => Frag)[], make: (s: Stage) => Frag): number => into.push(make) - 1;
-    // NULL-safe, a key that can be a value meeting nothing is NULL there, and one more key tells it from NULL: 1 for a value or NULL,
-    // 0 where the left side's meets nothing, and 2 where the right side's does. A side whose key cannot reads its column of 1s.
-    const plan = node.on.map((key, i) => {
-      const [mine, theirs] = forms[i]!;
-      const tag = node.nullsEqual && (meetsNothing(mine) || meetsNothing(theirs));
-      return {
-        key: [mine.as === "it" ? undefined : add(lx, (s) => keyed(mine, valueOf(s, key))), theirs.as === "it" ? undefined : add(rx, (s) => keyed(theirs, valueOf(s, key)))] as const,
-        tag: tag ? ([meetsNothing(mine) ? add(lx, (s) => ["if(", voidOf(mine, valueOf(s, key)), ", 0, 1)"]) : -1, meetsNothing(theirs) ? add(rx, (s) => ["if(", voidOf(theirs, valueOf(s, key)), ", 2, 1)"]) : -1] as const) : undefined,
-      };
-    });
-    // A condition on the left side holds or it does not: NULL does not.
-    const conditions = lefts.map((kept) => add(lx, (s) => ["toUInt8(ifNull(", this.#restrict(kept, s), ", 0))"]));
-    const l = this.#side(left, "l", plan.some((one) => one.tag?.[0] === -1), at, lx);
-    const r = this.#side(right, "r", node.how === "left" || node.how === "anti" || conditions.length > 0 || plan.some((one) => one.tag?.[1] === -1), at, rx);
-    const ons: Frag[] = node.on.map((key, i) => {
-      const { key: [mk, tk], tag } = plan[i]!;
-      const [lk, rk] = [mk === undefined ? l.cols.get(key)!.sql! : l.extra[mk]!, tk === undefined ? r.cols.get(key)!.sql! : r.extra[tk]!];
-      const equal: Frag = node.nullsEqual ? ["isNotDistinctFrom(", lk, ", ", rk, ")"] : ["(", lk, " = ", rk, ")"];
-      return tag ? [equal, " AND (", tag[0] === -1 ? l.seen! : l.extra[tag[0]]!, " = ", tag[1] === -1 ? r.seen! : r.extra[tag[1]]!, ")"] : equal;
-    });
-    for (const j of conditions) ons.push(["(", l.extra[j]!, " = ", r.seen!, ")"]);
+    if (node.how === "full") return this.#fullJoin(node, at, left, right, forms);
+    // A condition names the columns of the right side by side, which in a join of its own would mean that join's right side.
+    if (node.how !== "inner" && node.where.some((one) => !onLeft(one))) right = this.#filter(right.sides ? this.#close(right, at) : right, at, node.where, "where", undefined, (one) => !onLeft(one));
+    if (node.how === "semi" || node.how === "anti") right = this.#distinct(this.#move(right, at, new Set(right.cols.filter((c) => !keys.has(c.name)).map((c) => c.name)), new Map()), at);
+    const lefts = node.how === "inner" ? [] : node.where.flatMap((one, i) => (onLeft(one) ? [this.#kept(one, below(at, "where", i))] : [])).filter((kept) => kept !== null);
+    const { a: l, b: r, ons } = this.#joinLegs(left, right, node.on, forms, node.nullsEqual, lefts, node.how === "left" || node.how === "anti", at);
     // The left side's columns, the keys among them; then, but in a semi or an anti join, the right side's other columns, each under
     // its own name or with the suffix where the left side has the name (S9), and NULL where the row met nothing (S8). With
     // `knownAt: "later"` the left side's knownAt column is the later of the two: NULL where either is, whatever the server does
@@ -1466,7 +1583,7 @@ class Printer {
       }
     }
     const stage: Stage = {
-      source: [],
+      source: span(at, l.sql, " AS ", l.alias, " ", node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN", " ", r.sql, " AS ", r.alias, " ON ", ...joined(ons, " AND ")),
       alias: `${RESERVED}${this.#stages++}`,
       last: at,
       inputs: new Set([...l.names, ...r.names]),
@@ -1477,10 +1594,10 @@ class Printer {
       having: [],
       distinct: null,
       order: null,
+      limitBy: null,
       limit: null,
       verbs: 1,
     };
-    (stage as { source: Frag }).source = span(at, l.sql, " AS ", l.alias, " ", node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN", " ", r.sql, " AS ", r.alias, " ON ", ...joined(ons, " AND "));
     if (node.how === "inner") for (const criterion of node.where.map((one, i) => this.#kept(one, below(at, "where", i)))) if (criterion) stage.where.push({ at, sql: this.#restrict(criterion, stage) });
     // The rows of an anti join are those that met nothing.
     if (node.how === "anti") stage.where.push({ at, sql: span(at, "(NOT ifNull(", r.seen!, " = 1, 0))") });
@@ -1625,7 +1742,7 @@ class Printer {
     const hiding = within ? undefined : this.#hidden(s);
     if (hiding !== undefined) fail("E-INTERNAL", `The output ${JSON.stringify(hiding)} hides an input column its stage reads (decision 0039, point 9).`);
     // A table read under unsafe names is only moved; and no HAVING follows a grouping with no key (point 10).
-    if (s.sealed && (s.where.length || s.group || s.having.length || s.distinct || s.order || s.limit || s.cols.some((c) => c.sql !== undefined))) fail("E-INTERNAL", "A stage that reads a table with a column named as an expression could be does more than move its columns (decision 0039, point 10).");
+    if (s.sealed && (s.where.length || s.group || s.having.length || s.distinct || s.order || s.limitBy || s.limit || s.cols.some((c) => c.sql !== undefined))) fail("E-INTERNAL", "A stage that reads a table with a column named as an expression could be does more than move its columns (decision 0039, point 10).");
     if (s.group && s.group.keys.length === 0 && s.having.length) fail("E-INTERNAL", "A HAVING after a grouping with no key (decision 0039, point 10).");
     const parts: Frag[] = ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
@@ -1645,6 +1762,7 @@ class Printer {
     if (s.group?.keys.length) clause(s.group.at, "GROUP BY ", s.group.keys, ", ");
     if (s.having.length) clause(s.having.at(-1)!.at, "HAVING ", s.having.map((h) => h.sql), " AND ");
     if (s.order) clause(s.order.at, "ORDER BY ", s.order.keys, ", ");
+    if (s.limitBy) parts.push(" ", span(s.limitBy.at, `LIMIT ${s.limitBy.n}${s.limitBy.offset ? ` OFFSET ${s.limitBy.offset}` : ""} BY `, ...joined(s.limitBy.by, ", ")));
     if (s.limit) parts.push(" ", span(s.limit.at, `LIMIT ${s.limit.n}${s.limit.offset ? ` OFFSET ${s.limit.offset}` : ""}`));
     return span(s.last, parts);
   }
@@ -2374,6 +2492,7 @@ class Printer {
       having: [],
       distinct: null,
       order: null,
+      limitBy: null,
       limit: null,
       verbs: 1,
     };

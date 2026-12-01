@@ -479,4 +479,29 @@ export const questions: readonly Question[] = [
         )
         .sortBy("workflow", "created_at"),
   },
+  {
+    id: "newest-pull-per-issue",
+    asks: "Which were the two most recent pull requests linked to each issue?",
+    frame: () =>
+      pulls
+        .filter((r) => r.closes.notNull())
+        .sortBy(desc("created_at"), desc("number"))
+        .limitBy(2, { by: "closes" })
+        .select("closes", "number", "title", "state", "created_at"),
+  },
+  {
+    id: "issue-pull-coverage",
+    asks: "Across open issues in a milestone and open pull requests linked to an issue, which appear on both sides or on only one?",
+    frame: () =>
+      issues
+        .filter({ state: "open" }, (r) => r.milestone.ne(""))
+        .select({ issue: "number", title: "title", status: "status" })
+        .join(
+          pulls
+            .filter({ state: "open" }, (r) => r.closes.notNull())
+            .select({ issue: "closes", pull: "number", ci: "ci" }),
+          { on: "issue", how: "full" },
+        )
+        .sortBy("issue", "pull"),
+  },
 ];

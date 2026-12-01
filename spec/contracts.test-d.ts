@@ -431,6 +431,29 @@ assert<Equal<JoinedS["lot"], ColType<TInt<16, false>, true>>>();
 const semi = trades.join(refs, { on: "symbol", how: "semi" });
 assert<Equal<typeof semi, typeof trades>>();
 
+// V1: limitBy preserves schema and checks column names.
+const top2PerSym = trades.sortBy("ts", "seq").limitBy(2, { by: "symbol", offset: 1 });
+assert<Equal<typeof top2PerSym, typeof trades>>();
+const top1Multi = trades.sortBy("ts", "seq").limitBy(1, { by: ["symbol", "venue"] });
+assert<Equal<typeof top1Multi, typeof trades>>();
+// @ts-expect-error unknown by column in limitBy
+trades.limitBy(1, { by: "nope" });
+
+// J4: how: "full" merges keys with lossless widening and makes non-key columns nullable on both sides.
+const fullRight = tableRef("market", "full_right", {
+  symbol: t.Nullable(t.String),
+  venue: t.String,
+  lot: t.UInt16,
+  qty: t.Int64,
+});
+const fullJoined = trades.join(fullRight, { on: ["symbol", "qty"], how: "full" });
+type FullJoinedS = typeof fullJoined extends Frame<infer S> ? S : never;
+assert<Equal<FullJoinedS["symbol"], ColType<TStr, true>>>();           // non-nullable left + nullable right -> nullable merged key
+assert<Equal<FullJoinedS["qty"], ColType<TInt<64, true>, false>>>();   // UInt32 + Int64 -> Int64, both non-nullable -> non-nullable merged key
+assert<Equal<FullJoinedS["venue"], ColType<TStr, true>>>();            // non-key left column becomes nullable
+assert<Equal<FullJoinedS["venue_right"], ColType<TStr, true>>>();      // collision takes suffix and becomes nullable
+assert<Equal<FullJoinedS["lot"], ColType<TInt<16, false>, true>>>();   // non-key right column becomes nullable
+
 // @ts-expect-error the key must exist on both sides
 trades.join(refs, { on: "qty" });
 

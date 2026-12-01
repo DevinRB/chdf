@@ -57,7 +57,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
 test("L12, L12/time [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, read the oracle against it, and then pin the new hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "c7fd30004240c2491774d9deebebc6e6", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "b606c017976b4f5f560b75b3d9b22b85", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.

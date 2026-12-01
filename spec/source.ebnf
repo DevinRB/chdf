@@ -28,6 +28,7 @@ step           = "filter", ws, values
                | "distinct", ws, none
                | "sortBy", ws, values
                | "limit", ws, "(", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
+               | "limitBy", ws, "(", ws, value, ws, ",", ws, "by", ws, ":", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
                | "latestBy", ws, named
                | ( "withRoles" | "expect" ), ws, one
                | "union", ws, "(", ws, [ plan, { ws, ",", ws, plan } ], ws, ")"

@@ -42,6 +42,8 @@ export interface Proof {
   readonly before?: Proof;
   /** True when a sort made the row order total and nothing after it broke that order (S2). */
   readonly totalOrder?: boolean;
+  /** Column names from the active sortBy order (present when an explicit sort is still in force). */
+  readonly orderCols?: readonly string[];
 }
 
 export const NO_PROOF: Proof = Object.freeze({ unique: Object.freeze([]), laws: Object.freeze([]), entries: Object.freeze([]), refused: undefined, totalOrder: false });
@@ -193,6 +195,14 @@ export function asofPicksUnique(node: Extract<PlanNode, { kind: "asofJoin" }>, r
   return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(sets, columns);
 }
 
+/** Whether a `limitBy` has a total order within each `by` group (S1, §8.4, decision 0093). */
+export function limitByTotal(node: Extract<PlanNode, { kind: "limitBy" }>, input: Proof, facts: Facts): boolean {
+  if (input.orderCols === undefined) return false;
+  const columns = new Set([...node.by, ...input.orderCols]);
+  const sets = [...input.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
+  return cover(sets, columns) !== undefined;
+}
+
 /**
  * How surely a join repeats no row of its left side: what its `expect` says, what a validation checks of the right side's keys
  * (§8.4, whatever it expects), or what those keys are, the strongest.
@@ -208,6 +218,7 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
   const from = inputs[0]?.unique ?? [];
   switch (node.kind) {
     case "filter": case "sort": case "limit": case "annotate": case "expect": return from;
+    case "limitBy": return node.n <= 1 ? [...from, { keys: [...node.by], verdict: "proved" }] : from;
     case "project": return projected(node, from);
     case "drop": {
       const gone = new Set(node.names);
@@ -227,8 +238,18 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
     // A left row that a join cannot repeat is there once still, under its own names: a semi or an anti join and an as-of join
     // give each left row once by what they are. A join that expects 1:1 or m:1 says so, and so do keys that tell the rows of
     // the right side apart; a row is once only as surely as the stronger of the two is (§8.4).
+    // A full join keeps uniqueness only on its join keys when both sides are unique on them (and unmatched NULLs cannot collide).
     case "join": {
       if (node.how === "semi" || node.how === "anti") return from;
+      if (node.how === "full") {
+        const rVerdict = once(node, inputs, facts);
+        const lStated: Strength | undefined = node.expect === "1:1" || node.expect === "1:m" ? "assumed" : undefined;
+        const lFound = inputs[0] && facts[0] ? meets(node, inputs[0], facts[0])?.verdict : undefined;
+        const lVerdict = !lStated ? lFound : !lFound ? lStated : RANK[lFound] < RANK[lStated] ? lFound : lStated;
+        if (!lVerdict || !rVerdict) return [];
+        const noNullDup = node.nullsEqual || node.on.every((k) => cols.find((c) => c.name === k)?.rt.nullable === false);
+        return noNullDup ? [{ keys: [...node.on], verdict: weakest(lVerdict, rVerdict) }] : [];
+      }
       const verdict = once(node, inputs, facts);
       return verdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, verdict) })) : [];
     }
@@ -374,7 +395,7 @@ export function prove(
     case "join": {
       if (node.expect !== "m:m" && !node.validate) rely({ verdict: "assumed", source: "joinExpect", what: `The join on ${listed(node.on)} expects ${node.expect}, and nothing validates it.`, verb });
       // Where the right side's roles are what say its keys tell its rows apart, the join relies on them, as an order does (S7).
-      const found = node.how === "inner" || node.how === "left" ? (inputs[1] && facts[1] ? meets(node, inputs[1], facts[1]) : undefined) : undefined;
+      const found = node.how === "inner" || node.how === "left" || node.how === "full" ? (inputs[1] && facts[1] ? meets(node, inputs[1], facts[1]) : undefined) : undefined;
       if (found?.source && node.expect !== "1:1" && node.expect !== "m:1") rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
       break;
     }
@@ -403,14 +424,39 @@ export function prove(
     }
   }
   let totalOrder = false;
+  let orderCols: readonly string[] | undefined;
   if (node.kind === "sort") {
-    const sortCols = new Set(node.keys.flatMap((k) => columnOf(k.expr) ?? []));
+    const sortCols = node.keys.flatMap((k) => columnOf(k.expr) ?? []);
     const roles = own ? declared(own).map((one) => ({ ...one, verdict: "assumed" as const })) : [];
-    totalOrder = cover([...from.unique, ...roles], sortCols) !== undefined;
-  } else if (node.kind === "limit" || node.kind === "project" || node.kind === "drop" || node.kind === "rename" || node.kind === "expect" || node.kind === "annotate") {
+    orderCols = Object.freeze(sortCols);
+    totalOrder = cover([...from.unique, ...roles], new Set(sortCols)) !== undefined;
+  } else if (node.kind === "filter" || node.kind === "limit" || node.kind === "limitBy" || node.kind === "expect" || node.kind === "annotate") {
     totalOrder = from.totalOrder === true;
+    orderCols = from.orderCols;
+  } else if (node.kind === "project" || node.kind === "drop" || node.kind === "rename") {
+    totalOrder = from.totalOrder === true;
+    if (from.orderCols !== undefined) {
+      if (node.kind === "drop") {
+        const gone = new Set(node.names);
+        orderCols = from.orderCols.every((c) => !gone.has(c)) ? from.orderCols : undefined;
+      } else if (node.kind === "rename") {
+        const to = new Map(node.pairs);
+        orderCols = Object.freeze(from.orderCols.map((c) => to.get(c) ?? c));
+      } else if (node.mode === "assign") {
+        const changed = new Set(node.exprs.filter(([name, value]) => columnOf(value) !== name).map(([name]) => name));
+        orderCols = from.orderCols.every((c) => !changed.has(c)) ? from.orderCols : undefined;
+      } else {
+        const to = new Map<string, string>();
+        for (const [name, value] of node.exprs) {
+          const col = columnOf(value);
+          if (col !== undefined && (!to.has(col) || name === col)) to.set(col, name);
+        }
+        const mapped = from.orderCols.map((c) => to.get(c));
+        orderCols = mapped.every((c) => c !== undefined) ? Object.freeze(mapped as string[]) : undefined;
+      }
+    }
   }
-  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder });
+  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder, ...(orderCols !== undefined ? { orderCols } : {}) });
 }
 
 const capital = (text: string): string => text[0]!.toUpperCase() + text.slice(1);

@@ -1,0 +1,26 @@
+-- issue-pull-coverage: Across open issues in a milestone and open pull requests linked to an issue, which appear on both sides or on only one?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)), milestone.ne('':String))
+--     .select(issue: number, title: title, status: status)
+--     .join(scan(chdf, pulls).filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), closes.isNull().not()).select(issue: closes, pull: number, ci: ci), on: ['issue'], how: 'full')
+--     .sortBy(issue.asc(), pull.asc())
+-- plan c8a06fa62465f2f996922053c0d617a6
+SELECT _chdf_14.`_chdf_u0` AS `issue`, _chdf_14.`_chdf_u1` AS `title`, _chdf_14.`_chdf_u2` AS `status`, _chdf_14.`_chdf_u3` AS `pull`, _chdf_14.`_chdf_u4` AS `ci` FROM (WITH _chdf_fl2 AS (SELECT _chdf_0.`number` AS `_chdf_c0`, _chdf_0.`title` AS `_chdf_c1`, _chdf_0.`status` AS `_chdf_c2` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND (_chdf_0.`milestone` != {_chdf_p1:String})), _chdf_fr3 AS (SELECT _chdf_1.`closes` AS `_chdf_c0`, _chdf_1.`number` AS `_chdf_c1`, _chdf_1.`ci` AS `_chdf_c2` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p2:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}) AND (NOT (_chdf_1.`closes` IS NULL))) SELECT toNullable(_chdf_6.`_chdf_l0`) AS `_chdf_u0`, toNullable(_chdf_6.`_chdf_l1`) AS `_chdf_u1`, toNullable(_chdf_6.`_chdf_l2`) AS `_chdf_u2`, if(_chdf_7.`_chdf_seen` = 1, toNullable(_chdf_7.`_chdf_r1`), NULL) AS `_chdf_u3`, if(_chdf_7.`_chdf_seen` = 1, toNullable(_chdf_7.`_chdf_r2`), NULL) AS `_chdf_u4` FROM (SELECT _chdf_5.`_chdf_c0` AS `_chdf_l0`, _chdf_5.`_chdf_c1` AS `_chdf_l1`, _chdf_5.`_chdf_c2` AS `_chdf_l2` FROM _chdf_fl2 AS _chdf_5) AS _chdf_6 ALL LEFT JOIN (SELECT _chdf_4.`_chdf_c0` AS `_chdf_r0`, _chdf_4.`_chdf_c1` AS `_chdf_r1`, _chdf_4.`_chdf_c2` AS `_chdf_r2`, toUInt8(1) AS `_chdf_seen` FROM _chdf_fr3 AS _chdf_4) AS _chdf_7 ON (_chdf_6.`_chdf_l0` = _chdf_7.`_chdf_r0`) UNION ALL SELECT _chdf_10.`_chdf_r0` AS `_chdf_u0`, CAST(NULL AS Nullable(String)) AS `_chdf_u1`, CAST(NULL AS Nullable(Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))) AS `_chdf_u2`, toNullable(_chdf_10.`_chdf_r1`) AS `_chdf_u3`, toNullable(_chdf_10.`_chdf_r2`) AS `_chdf_u4` FROM (SELECT _chdf_9.`_chdf_c0` AS `_chdf_r0`, _chdf_9.`_chdf_c1` AS `_chdf_r1`, _chdf_9.`_chdf_c2` AS `_chdf_r2` FROM _chdf_fr3 AS _chdf_9) AS _chdf_10 ALL LEFT JOIN (SELECT DISTINCT _chdf_8.`_chdf_c0` AS `_chdf_l0`, toUInt8(1) AS `_chdf_seen` FROM _chdf_fl2 AS _chdf_8) AS _chdf_11 ON (_chdf_10.`_chdf_r0` = _chdf_11.`_chdf_l0`) WHERE (NOT ifNull(_chdf_11.`_chdf_seen` = 1, 0))) AS _chdf_14 ORDER BY _chdf_14.`_chdf_u0` ASC NULLS LAST, _chdf_14.`_chdf_u3` ASC NULLS LAST
+-- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"
+-- _chdf_p1 String = ""
+-- _chdf_p2 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "open"
+-- on the fixture:
+--   issue	title	status	pull	ci
+--   3	E1: Namespaces and completion	doing	14	pending
+--   4	E2: Codecs	ready	23	passing
+--   5	E7: Plan hash	ready	\N	\N
+--   6	A1: Canonical values	ready	\N	\N
+--   7	A2: Plan nodes and loadPlan	blocked	\N	\N
+--   8	A6: Pass 1, bind and type	blocked	\N	\N
+--   11	Choose a licence	ready	\N	\N
+--   17	E3: The type table	doing	\N	\N
+--   19	E4: Wire formats	ready	\N	\N
+--   21	A7: Pass 2, lower	blocked	\N	\N
