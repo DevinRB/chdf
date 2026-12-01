@@ -126,7 +126,7 @@ export function verdict(budgets: readonly Budget[], measured: Readonly<Record<st
 // ---------------------------------------------------------------------------
 
 /** The entry points that are built, each with the file a bundler starts from (spec §3.2; package.json `exports`). */
-export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts" } as const;
+export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts" } as const;
 export type EntryPoint = keyof typeof ENTRY_POINTS;
 
 /** One entry point as a user's bundler would ship it: one minified ES module. The same method for each. */
@@ -254,7 +254,7 @@ export async function sizeGate(): Promise<GateResult> {
   const measured = await measureSize();
   const result = verdict(budgets, measured);
   const kB = (bytes: number): string => (bytes / 1000).toFixed(1);
-  const note = `core is ${kB(measured["core.gzip"]!)} kB gzip: pinned at ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}; chdf/guide is ${kB(measured["guide.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "guide.gzip"))}; chdf/source is ${kB(measured["source.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "source.gzip"))}; chdf/arrow is ${kB(measured["arrow.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "arrow.gzip"))}`;
+  const note = `core is ${kB(measured["core.gzip"]!)} kB gzip: pinned at ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}; chdf/guide is ${kB(measured["guide.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "guide.gzip"))}; chdf/source is ${kB(measured["source.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "source.gzip"))}; chdf/arrow is ${kB(measured["arrow.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "arrow.gzip"))}; chdf/model is ${kB(measured["model.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "model.gzip"))}`;
   return { ok: result.ok, note, output: [note, ...result.problems].join("\n") };
 }
 

@@ -23,6 +23,7 @@ import { known, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
+import { FRAME_BRAND } from "./semantics.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
@@ -164,6 +165,7 @@ export class Fr {
   readonly #exec: FrameExecutor | undefined;
 
   static {
+    Object.defineProperty(Fr.prototype, FRAME_BRAND, { value: true });
     factsOf = (frame) => frame.#facts;
     proofOf = (frame) => frame.#proof;
     after = (source, node, cols) => source.#make(node, cols);

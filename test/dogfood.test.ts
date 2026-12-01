@@ -15,7 +15,7 @@ import { fixture, NOW } from "../dogfood/fixture.ts";
 import { model } from "../dogfood/model.ts";
 import { questions } from "../dogfood/queries.ts";
 import { ask, golden, load, render, type Answer } from "../dogfood/report.ts";
-import { DATABASE, annotations, spec } from "../dogfood/tables.ts";
+import { DATABASE, annotations, semantics, spec } from "../dogfood/tables.ts";
 import { COMMITTED, asCommitted, committed, dogfoodTypes, pull } from "../tools/pull.ts";
 
 const dir = new URL("../dogfood/golden/", import.meta.url).pathname;
@@ -89,7 +89,7 @@ test("the catalog the questions are typed from is what a pull of the engine give
   // The engine holds the tables dogfood/tables.ts creates, with the fixture's rows in them. What is committed is the
   // snapshot of that model: the same but for the server's version, which says what it was pulled from, and the instant.
   const snapshot = committed(COMMITTED.dogfood);
-  const fresh = pull(engine, [DATABASE], { pulledAt: snapshot.pulledAt, stats: false, annotations });
+  const fresh = pull(engine, [DATABASE], { pulledAt: snapshot.pulledAt, stats: false, annotations, semantics });
   assert.deepEqual(asCommitted(fresh, snapshot), snapshot, "dogfood/catalog.json is stale. Run: node tools/pull.ts");
   assert.equal(readFileSync(COMMITTED.dogfoodTypes, "utf8"), dogfoodTypes(snapshot), "dogfood/catalog.d.ts is stale. Run: node tools/pull.ts");
   // The questions meet the tables through it: `db.chdf.issues`, with the version of what was pulled.

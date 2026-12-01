@@ -25,6 +25,7 @@ import { Fr, Table, declareRoles } from "./frame.ts";
 import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, walk, type Type } from "./load.ts";
 import { catalogInfo, described } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
+import { registerCatalogSemantics } from "./semantics.ts";
 import { sourceKey, type Col } from "./sql.ts";
 import { takes } from "./takes.ts";
 import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
@@ -80,6 +81,12 @@ const COLUMN = shape(
   { name, position: natural, typeText: text, dtype: 5, keys: shape({ sorting: flag, primary: flag, partition: flag, sampling: flag }), domain: DOMAIN },
   { comment: text, defaultKind: among("DEFAULT", "MATERIALIZED", "ALIAS"), compressedBytes: text, statistics: many(text) },
 );
+const NAMED_MEASURE = shape({ name, expr: 1 }, { description: text, unit: text });
+const NAMED_DIMENSION = shape({ name, expr: 1 }, { description: text });
+const RELATION = shape(
+  { name, to: shape({ table: name }, { database: name }), on: many({ p: [name, name] }), expect: among("1:1", "m:1") },
+  { how: among("left", "inner") },
+);
 const TABLE = shape(
   {
     database: name,
@@ -91,7 +98,7 @@ const TABLE = shape(
     constraints: many(shape({ name: text, kind: among("check", "assume"), expression: text, recognised: flag })),
     roles: shape({ inferred: ANY_ROLES, annotated: ANY_ROLES }),
   },
-  { comment: text, partitionKey: text, samplingKey: text, rows: text, bytes: text },
+  { comment: text, partitionKey: text, samplingKey: text, rows: text, bytes: text, measures: many(NAMED_MEASURE), dimensions: many(NAMED_DIMENSION), relations: many(RELATION) },
 );
 const STAMP = shape({ at: text, identity: text, complete: among(true, false, "unknown") });
 const SNAPSHOT = shape(
@@ -204,6 +211,7 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     const read = walk<CatalogSnapshot>(snapshot, SNAPSHOT, MAX_ENTRIES, MAX_DEPTH, READ);
     const pulled = read.pulledAt.slice(0, 10);
     const seen = new Set<string>();
+    const byKey = new Map<string, Described>();
     for (const table of read.tables) {
       const key = sourceKey(table.database, table.table);
       if (seen.has(key)) refuse(`the table ${JSON.stringify(table.table)} twice in one database`);
@@ -221,7 +229,35 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       if (said) refuse(`the table ${JSON.stringify(table.table)} with an inferred ${said}, which is never inferred`);
       const why = declareRoles(cols, names, table.roles);
       if (why) refuse(`the table ${JSON.stringify(table.table)} with ${why}`);
-      tables.push({ database: table.database, table: table.table, cols, names, roles: table.roles, read: table });
+      for (const [kind, entries] of [["measure", table.measures], ["dimension", table.dimensions]] as const) {
+        if (!entries) continue;
+        const used = new Set<string>();
+        for (const entry of entries) {
+          if (used.has(entry.name)) refuse(`the table ${JSON.stringify(table.table)} with the ${kind} ${JSON.stringify(entry.name)} twice`);
+          used.add(entry.name);
+          if (hasRaw(entry.expr)) refuse(`the table ${JSON.stringify(table.table)} with a raw SQL fragment in ${kind} ${JSON.stringify(entry.name)}`);
+        }
+      }
+      if (table.relations) {
+        const used = new Set<string>();
+        for (const rel of table.relations) {
+          if (used.has(rel.name)) refuse(`the table ${JSON.stringify(table.table)} with the relation ${JSON.stringify(rel.name)} twice`);
+          used.add(rel.name);
+          if (!rel.on.length) refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} naming no join key`);
+          for (const [leftKey] of rel.on) if (!names.has(leftKey)) refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} on unknown column ${JSON.stringify(leftKey)}`);
+        }
+      }
+      const desc: Described = { database: table.database, table: table.table, cols, names, roles: table.roles, read: table };
+      tables.push(desc);
+      byKey.set(key, desc);
+    }
+    for (const table of tables) {
+      for (const rel of table.read.relations ?? []) {
+        const targetDb = rel.to.database ?? table.database;
+        const target = byKey.get(sourceKey(targetDb, rel.to.table));
+        if (!target) return refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} to unknown table ${JSON.stringify(`${targetDb}.${rel.to.table}`)}`);
+        for (const [, rightKey] of rel.on) if (!target.names.has(rightKey)) refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} on unknown target column ${JSON.stringify(rightKey)}`);
+      }
     }
     catalogVersion = read.catalogVersion;
     dictionaries = read.dictionaries;
@@ -234,6 +270,23 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     return fail(size ? "E-CATALOG-SIZE" : "E-IR", `The snapshot was refused: ${why}.`, { suggestion: size ? "Pull fewer databases into the snapshot." : "Write the snapshot again with this version's chdf pull." });
   }
   return model(tables, catalogVersion, dictionaries, functions, new Map(), options?.roles);
+}
+
+/** Explicit-stack check rejecting raw SQL fragment nodes inside snapshot-stored expressions (L8, L11, L13). */
+function hasRaw(root: unknown): boolean {
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      continue;
+    }
+    const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "raw") return true;
+    for (const value of Object.values(obj)) if (value !== null && typeof value === "object") stack.push(value);
+  }
+  return false;
 }
 
 /**
@@ -260,7 +313,7 @@ function model(tables: readonly Described[], catalogVersion: string, dictionarie
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).
   for (const database in db) Object.freeze(db[database]);
-  return Object.freeze({
+  const built = Object.freeze({
     db: Object.freeze(db),
     catalogVersion,
     table: takes("table", 2, (database: unknown, table: unknown): Table => {
@@ -281,4 +334,6 @@ function model(tables: readonly Described[], catalogVersion: string, dictionarie
     /** Every table and dictionary the snapshot describes (spec §4.4). No request. */
     info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries)),
   });
+  registerCatalogSemantics(built, Object.freeze(tables.map((table) => table.read)));
+  return built;
 }

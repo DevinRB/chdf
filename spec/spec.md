@@ -148,6 +148,7 @@ One package, `chdf`, with one entry point per row (decision 0003). An entry poin
 | Core | `chdf/guide` | `guide()`, and the data files it is rendered from (§14). Imports nothing from `chdf`, and `chdf` imports nothing from it: the core carries each code's fix and no other part of those files (decision 0022). | 8.7 kB measured (decision 0022). The `size` gate holds the current figure, which is in `BUDGETS.md` |
 | Core | `chdf/source` | `toSource()` and `parseSource()` (§5.4). `chdf` imports nothing from it (decisions 0066, 0076). | 26.2 kB measured standalone (decision 0076). The `size` gate holds the current figure, which is in `BUDGETS.md` |
 | Core | `chdf/arrow` | The ArrowStream framing check (§9.4), Flechette decode and encode (`Table.toArrow`, `Frame.toArrow`), strings decoded per batch (§9.3), built-in LZ4 Frame decompression. `chdf` imports nothing from it (decisions 0011, 0029, 0078). | 26.9 kB measured standalone (decision 0078). The `size` gate holds the current figure, which is in `BUDGETS.md` |
+| Core | `chdf/model` | Declarative semantic model over a catalog: named measures, derived dimensions, declared m:1 relations, `summarize()`, role-driven `rollup()`, and validated JSON requests (`fromRequest()`, `validateRequest()`). `chdf` imports nothing from it (decision 0082). | Measured standalone (decision 0082). The `size` gate holds the current figure, which is in `BUDGETS.md` |
 | Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | 2–4 KB **[HYP]** |
 | Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
 | Next | `chdf/console` | Custom element, safe evaluator, grid, and filter controls drawn from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
@@ -285,6 +286,8 @@ const annotated = chdf.annotate([{
 ```
 
 When `frame.withRoles({ dimensions: [...] })` declares inline string `values` on a `TStr` column in TypeScript (`as const` or tuple literal), the returned `Frame` statically narrows that column's hint union (`TStr<"new" | "filled" | "cancelled">`), enabling editor completion and `.is.<label>` immediately on offline frames. A dimension annotation changes no query result, so it is never a ledger entry (§8.3).
+
+**Declarative semantic model (`chdf/model`).** A table in a `CatalogSnapshot` may also carry optional `measures` (`NamedMeasure`), derived `dimensions` (`NamedDimension`) stored as validated closed IR expression trees (L8, L11; raw SQL fragments refused), and declared `m:1` or `1:1` `relations` (`TableRelation`, decision 0082). `chdf/model` exposes `createModel()`, `summarize()`, role-driven `rollup()`, `validateRequest()`, `fromRequest()`, and `semanticOverlay()`. Every declarative request expands to core plan nodes (§3.1 rule 7): `summarize()` resolves derived dimensions and declared relations, refusing any join whose target lacks §8.4 uniqueness evidence (`E-LAW`); `rollup()` re-aggregates `additive`, `ratio` (via numerator/denominator sums or `wavg`, never averaging a ratio), and `snapshot` measures by their §8.1 roles (`E-ROLE` on unroled columns or cross-entity snapshots); and `fromRequest()` validates untrusted JSON `AnalyticalRequest` objects against the model and an optional `RequestPolicy` (L8, L11).
 
 ### 4.4 Where the catalog shows up
 

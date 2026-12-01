@@ -287,6 +287,41 @@ export interface ConstraintInfo {
   readonly recognised: boolean;
 }
 
+/** A named aggregate measure stored in a catalog snapshot as a validated IR expression node (§4.3, decision 0082). */
+export interface NamedMeasure {
+  readonly name: string;
+  /** Validated core IR expression node (same closed grammar as `loadPlan`, no raw SQL fragments). */
+  readonly expr: unknown;
+  readonly description?: string;
+  readonly unit?: string;
+}
+
+/** A named derived row dimension stored in a catalog snapshot as a validated IR expression node (§4.3, decision 0082). */
+export interface NamedDimension {
+  readonly name: string;
+  /** Validated core IR row expression node (same closed grammar as `loadPlan`, no raw SQL fragments). */
+  readonly expr: unknown;
+  readonly description?: string;
+}
+
+/** A declared m:1 or 1:1 relation from this table to another catalog table (§4.3, decision 0082). */
+export interface TableRelation {
+  readonly name: string;
+  readonly to: { readonly database?: string; readonly table: string };
+  readonly on: readonly (readonly [left: string, right: string])[];
+  readonly expect: "1:1" | "m:1";
+  readonly how?: "left" | "inner";
+}
+
+/** Semantic model overlay passed to `chdf pull` to bake measures, derived dimensions, and relations into a snapshot. */
+export interface TableSemanticsOverlay {
+  readonly database: string;
+  readonly table: string;
+  readonly measures?: readonly NamedMeasure[];
+  readonly dimensions?: readonly NamedDimension[];
+  readonly relations?: readonly TableRelation[];
+}
+
 export interface TableInfo {
   readonly database: string;
   readonly table: string;
@@ -303,6 +338,10 @@ export interface TableInfo {
   readonly columns: readonly ColumnInfo[];
   readonly constraints: readonly ConstraintInfo[];
   readonly roles: TableRoles;
+  /** Optional declarative model entries stored as validated IR trees / relation specs (§4.3, decision 0082). */
+  readonly measures?: readonly NamedMeasure[];
+  readonly dimensions?: readonly NamedDimension[];
+  readonly relations?: readonly TableRelation[];
 }
 
 /** A dictionary: the source of labels for a code column (§4.3). */
@@ -3175,6 +3214,210 @@ export declare function parseSource(source: string, options: LoadOptions): Plan;
  * a model to read in one pass.
  */
 export declare function guide(): string;
+
+// ============================================================================
+// 11. Declarative semantic model (`chdf/model`, decision 0082)
+// ============================================================================
+
+/** TypeScript-level relation declaration for `createModel` / `semanticOverlay`. */
+export interface RelationDef {
+  readonly to: string | { readonly database?: string; readonly table: string };
+  readonly on: string | readonly string[] | Readonly<Record<string, string>>;
+  readonly expect: "1:1" | "m:1";
+  readonly how?: "left" | "inner";
+}
+
+/** Per-table semantic declarations supplied inline in TypeScript. */
+export interface TableSemanticDef<S extends Schema = Schema> {
+  readonly measures?: ((r: RowOf<S>) => AggRecord) | AggRecord;
+  readonly dimensions?: ((r: RowOf<S>) => ExprRecord) | ExprRecord;
+  readonly relations?: Readonly<Record<string, RelationDef>>;
+  /** Columns known unique on this table, establishing §8.4 uniqueness for m:1 relation joins. */
+  readonly unique?: readonly (string | readonly string[])[];
+}
+
+/** Inline semantic overlay keyed by database -> table (or table name for single-database models). */
+export type ModelOverlay<C extends CatalogTypes = CatalogTypes> = {
+  readonly [DB in keyof C]?: {
+    readonly [T in keyof C[DB]]?: TableSemanticDef<C[DB][T]>;
+  };
+};
+
+/** Static shape emitted by `chdf pull` (`typesOf`) for autocomplete of declared measures, dimensions, and relations. */
+export type SemanticCatalogTypes = {
+  readonly [database: string]: {
+    readonly [table: string]: {
+      readonly measures?: string;
+      readonly dimensions?: string;
+      readonly relations?: Readonly<Record<string, string>>;
+    };
+  };
+};
+
+/** Declarative summary specification (§4.3, decision 0082). Expands to core plan nodes (§3.1 rule 7). */
+export interface SummarizeSpec<S extends Schema = Schema, M extends string = string, D extends string = string> {
+  readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}) | Readonly<Record<string, RowValue>>)[];
+  readonly measures: readonly (M | AggRecord)[] | AggRecord;
+  readonly where?: Predicate<S> | Readonly<Record<string, unknown>> | readonly (Predicate<S> | Readonly<Record<string, unknown>>)[];
+  readonly last?: FixedDurationInput;
+  readonly every?: DurationInput;
+  readonly on?: string;
+  readonly tz?: string;
+  readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+/** Role-driven roll-up specification (§4.3, §8.1, decision 0082). */
+export interface RollupSpec<S extends Schema = Schema> {
+  readonly by?: string | readonly string[];
+  readonly every?: DurationInput;
+  readonly on?: string;
+  readonly tz?: string;
+  readonly where?: Predicate<S> | Readonly<Record<string, unknown>> | readonly (Predicate<S> | Readonly<Record<string, unknown>>)[];
+  readonly last?: FixedDurationInput;
+  /** Optional subset of measure columns to roll up; any listed column lacking a measure role is `E-ROLE`. */
+  readonly columns?: readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+/** Closed operator set for validated JSON analytical requests (L8, L11). */
+export type WhereOp =
+  | "eq"
+  | "ne"
+  | "lt"
+  | "lte"
+  | "gt"
+  | "gte"
+  | "in"
+  | "isNull"
+  | "notNull"
+  | "contains"
+  | "startsWith"
+  | "endsWith"
+  | "between";
+
+/** One validated filter clause of an `AnalyticalRequest`. */
+export interface WhereClause {
+  readonly col: string;
+  readonly op: WhereOp;
+  readonly value?: unknown;
+  readonly values?: readonly unknown[];
+  readonly low?: unknown;
+  readonly high?: unknown;
+}
+
+/** Validated JSON analytical request for UI controls, AI agents, and M4 sealing (L8, L11). */
+export interface AnalyticalRequest {
+  readonly from: string;
+  readonly by?: readonly string[];
+  readonly measures?: readonly string[];
+  readonly rollup?: boolean | readonly string[];
+  readonly where?: readonly WhereClause[];
+  readonly last?: string;
+  readonly every?: string;
+  readonly on?: string;
+  readonly tz?: string;
+  readonly orderBy?: readonly (
+    | string
+    | { readonly by: string; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
+  )[];
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+/** Least-authority allow-list for `validateRequest` / `fromRequest` (ready for M4 sealing §12.2). */
+export interface RequestPolicy {
+  readonly allowTables?: readonly string[];
+  readonly allowMeasures?: readonly string[];
+  readonly allowDimensions?: readonly string[];
+  readonly allowRelations?: readonly string[];
+  readonly maxLimit?: number;
+}
+
+/** Discovery summary of a semantic model for UI controls and AI agents. */
+export interface ModelDescription {
+  readonly tables: readonly {
+    readonly database: string;
+    readonly table: string;
+    readonly columns: readonly string[];
+    readonly measures: readonly { readonly name: string; readonly description?: string; readonly unit?: string }[];
+    readonly dimensions: readonly { readonly name: string; readonly description?: string }[];
+    readonly relations: readonly { readonly name: string; readonly to: string; readonly expect: "1:1" | "m:1" }[];
+  }[];
+}
+
+/** One table on a `SemanticModel`, carrying its underlying `Frame` and declarative verbs. */
+export interface SemanticTable<S extends Schema = Schema, M extends string = string, D extends string = string> {
+  readonly database: string;
+  readonly table: string;
+  readonly frame: Frame<S>;
+  readonly measures: readonly M[];
+  readonly dimensions: readonly D[];
+  readonly relations: readonly string[];
+  summarize(spec: SummarizeSpec<S, M, D>): Frame<Schema>;
+  rollup(spec?: RollupSpec<S>): Frame<Schema>;
+}
+
+type TableMeasures<Sem extends SemanticCatalogTypes, DB extends PropertyKey, T extends PropertyKey> =
+  DB extends keyof Sem ? (T extends keyof Sem[DB] ? (Sem[DB][T] extends { readonly measures?: infer M extends string } ? M : string) : string) : string;
+type TableDimensions<Sem extends SemanticCatalogTypes, DB extends PropertyKey, T extends PropertyKey> =
+  DB extends keyof Sem ? (T extends keyof Sem[DB] ? (Sem[DB][T] extends { readonly dimensions?: infer D extends string } ? D : string) : string) : string;
+
+/** A semantic model over a `Catalog` (`chdf/model`, decision 0082). */
+export interface SemanticModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes> {
+  readonly db: {
+    readonly [DB in keyof C]: {
+      readonly [T in keyof C[DB]]: SemanticTable<C[DB][T], TableMeasures<Sem, DB, T>, TableDimensions<Sem, DB, T>>;
+    };
+  };
+  summarize(table: string, spec: SummarizeSpec<Schema, string, string>): Frame<Schema>;
+  rollup(table: string, spec?: RollupSpec<Schema>): Frame<Schema>;
+  request(raw: unknown, policy?: RequestPolicy): Frame<Schema>;
+  validateRequest(raw: unknown, policy?: RequestPolicy): AnalyticalRequest;
+  describe(): ModelDescription;
+  toOverlay(): readonly TableSemanticsOverlay[];
+}
+
+/** Extracts a `CatalogTypes` schema map from a nested record of `Frame` values. */
+export type CatalogOfFrames<M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>> = {
+  readonly [DB in keyof M]: {
+    readonly [T in keyof M[DB]]: M[DB][T] extends Frame<infer S> ? S : Schema;
+  };
+};
+
+/** `chdf/model` (§3.2, §4.3, decision 0082): build a semantic model over a catalog or table map. */
+export declare function createModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
+  source: Catalog<C>,
+  overlay?: ModelOverlay<C>,
+): SemanticModel<C, Sem>;
+export declare function createModel<
+  M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
+  Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
+>(source: M, overlay?: ModelOverlay<CatalogOfFrames<M>>): SemanticModel<CatalogOfFrames<M>, Sem>;
+
+/** `chdf/model` (§4.3, decision 0082): expand a declarative summary directly or as a pipeable pack function. */
+export declare function summarize<S extends Schema>(frame: Frame<S>, spec: SummarizeSpec<S>): Frame<Schema>;
+export declare function summarize<S extends Schema>(spec: SummarizeSpec<S>): (frame: Frame<S>) => Frame<Schema>;
+
+/** `chdf/model` (§4.3, §8.1, decision 0082): role-driven safe roll-up directly or as a pipeable pack function. */
+export declare function rollup<S extends Schema>(frame: Frame<S>, spec?: RollupSpec<S>): Frame<Schema>;
+export declare function rollup<S extends Schema>(spec?: RollupSpec<S>): (frame: Frame<S>) => Frame<Schema>;
+
+/** `chdf/model` (§4.3, L8, L11, decision 0082): validate an untrusted JSON analytical request against a model. */
+export declare function validateRequest(model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy): AnalyticalRequest;
+
+/** `chdf/model` (§4.3, L8, L11, decision 0082): validate and expand an untrusted JSON analytical request into a core `Frame`. */
+export declare function fromRequest(model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy): Frame<Schema>;
+
+/** `chdf/model` (§4.3, decision 0082): serialize a TypeScript semantic overlay into snapshot-ready `TableSemanticsOverlay[]`. */
+export declare function semanticOverlay<C extends CatalogTypes>(source: Catalog<C>, overlay: ModelOverlay<C>): readonly TableSemanticsOverlay[];
+export declare function semanticOverlay<M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>>(
+  source: M,
+  overlay: ModelOverlay<CatalogOfFrames<M>>,
+): readonly TableSemanticsOverlay[];
 
 /** Strength of the evidence behind one of chdf's own laws (§2, §14). */
 export type Evidence = "proof" | "property" | "fixture" | "review";

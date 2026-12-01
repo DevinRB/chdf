@@ -9,10 +9,10 @@
 // `last()` (§11.3). Nothing here reads a clock: the report gives every question
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
-import { ago, count, desc, expr, fn, law, param, rank, t, where, type CompiledQuery, type Plan } from "../src/index.ts";
-import { db } from "./model.ts";
+import { ago, count, desc, expr, law, param, rank, where, type CompiledQuery, type Plan } from "../src/index.ts";
+import { db, sdb } from "./model.ts";
 
-const { issues, laws, members, pulls, runs } = db.chdf;
+const { issues, members, pulls, runs } = db.chdf;
 
 /** Any frame, whatever its schema. `AnyFrame` has no `sql()`, so the questions say what they need (friction: see dogfood/README.md). */
 export interface Compilable {
@@ -223,31 +223,15 @@ export const questions: readonly Question[] = [
     id: "ci",
     asks: "Is CI fast and green?",
     frame: () =>
-      runs
-        .groupBy("workflow")
-        .agg({
-          runs: expr`count()`,
-          failed: count().where(where`conclusion = 'failure'`),
-          mean_s: expr`mean(duration_s)`,
-          p95_s: expr`quantile(duration_s, 0.95)`,
-          slowest_s: expr`max(duration_s)`,
-        })
+      sdb.chdf.runs
+        .summarize({ by: "workflow", measures: ["runs", "failed", "mean_s", "p95_s", "slowest_s"] })
         // One row a workflow: the grouping proves it, and a later change that breaks it is E-LAW where the plan compiles (§8.3).
-        .expect(law.unique("workflow"))
-        .sortBy("workflow"),
+        .expect(law.unique("workflow")),
   },
   {
     id: "ci-rates",
     asks: "What is each workflow's failure rate and duration spread relative to its mean?",
-    frame: () =>
-      runs
-        .groupBy("workflow")
-        .agg({
-          runs: expr`count()`,
-          fail_rate: expr`${count().where(where`conclusion = 'failure'`)} / count()`,
-          range_ratio: expr`(max(duration_s) - min(duration_s)) / mean(duration_s)`,
-        })
-        .sortBy("workflow"),
+    frame: () => sdb.chdf.runs.summarize({ by: "workflow", measures: ["runs", "fail_rate", "range_ratio"] }),
   },
   {
     id: "ci-spread",
@@ -261,10 +245,18 @@ export const questions: readonly Question[] = [
   {
     id: "review",
     asks: "How long does a pull request stay open?",
+    frame: () => sdb.chdf.pulls.summarize({ where: { state: "merged" }, measures: ["merged", "median_hours", "slowest_hours"] }),
+  },
+  {
+    id: "pulls-by-milestone",
+    asks: "How many merged pull requests landed in each milestone, and how long did they stay open?",
+    // Exercises SYN3 declared m:1 relation summarization (`pulls.issue -> issues`) with §8.4 uniqueness proof.
     frame: () =>
-      pulls
-        .filter({ state: "merged" })
-        .agg({ merged: expr`count()`, median_hours: expr`median(hours_open)`, slowest_hours: expr`max(hours_open)` }),
+      sdb.chdf.pulls.summarize({
+        where: [{ state: "merged" }, (r) => r.closes.notNull()],
+        by: "issue.milestone",
+        measures: ["merged", "median_hours"],
+      }),
   },
   {
     id: "off-budget",
@@ -304,11 +296,7 @@ export const questions: readonly Question[] = [
   {
     id: "laws",
     asks: "How many rows of LAWS.md are checked at their recorded evidence, by the milestone that needs them?",
-    frame: () =>
-      laws
-        .groupBy("due")
-        .agg((r) => ({ checked: count().where(r.checked), rows: count() }))
-        .sortBy("due"),
+    frame: () => sdb.chdf.laws.summarize({ by: "due", measures: ["checked", "rows"] }),
   },
 
   {
@@ -378,27 +366,19 @@ export const questions: readonly Question[] = [
   {
     id: "throughput",
     asks: "How many issues close each week?",
-    frame: () =>
-      issues
-        .filter({ state: "closed" })
-        .resample("1w", { on: "closed_at", tz: "UTC" })
-        .agg({ closed: count() }),
+    frame: () => sdb.chdf.issues.summarize({ where: { state: "closed" }, every: "1w", on: "closed_at", tz: "UTC", measures: ["closed"] }),
   },
   {
     id: "ci-week",
     asks: "How has CI behaved over the last seven days?",
     // The seven days are of the time a run happened at, which the model says is `created_at` (dogfood/tables.ts): the
     // verb takes the event-time role and writes the column into the plan (spec §8.5).
-    frame: () => runs.last("7d").groupBy("conclusion").agg({ runs: count() }),
+    frame: () => sdb.chdf.runs.summarize({ last: "7d", by: "conclusion", measures: ["runs"] }),
   },
   {
     id: "ci-hours",
     asks: "At which hour of the day, in UTC, do CI runs start, and how many of them fail?",
-    frame: () =>
-      runs
-        .groupBy({ hour: expr`dt.hour(created_at)` })
-        .agg({ runs: expr`count()`, failed: count().where(where`conclusion = 'failure'`) })
-        .sortBy("hour"),
+    frame: () => sdb.chdf.runs.summarize({ by: "hour", measures: ["runs", "failed"] }),
   },
   {
     id: "ci-trend",
@@ -416,9 +396,10 @@ export const questions: readonly Question[] = [
     id: "spec-pulls",
     asks: "How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?",
     frame: () =>
-      pulls
-        .filter({ state: "merged" }, where`str.startsWith(title, 'spec:')`)
-        .agg({ merged: expr`count()`, median_hours: expr`median(hours_open)` }),
+      sdb.chdf.pulls.summarize({
+        where: [{ state: "merged" }, where`str.startsWith(title, 'spec:')`],
+        measures: ["merged", "median_hours"],
+      }),
   },
   {
     id: "slow-days",
@@ -434,10 +415,6 @@ export const questions: readonly Question[] = [
     asks: "How many issues were opened in each week, by the Monday it begins on?",
     // chdf lists no function for the start of a week, so the question calls the server's own (spec §5.5), which the catalog's
     // list of the server's functions vouches for, and states the type it gives.
-    frame: () =>
-      issues
-        .groupBy((r) => ({ week: fn.toMonday!(r.created_at).as(t.Date) }))
-        .agg({ opened: count() })
-        .sortBy("week"),
+    frame: () => sdb.chdf.issues.summarize({ by: "week", measures: ["opened"] }),
   },
 ];

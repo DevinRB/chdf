@@ -4,9 +4,9 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .groupBy(workflow: workflow).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)), mean_s: duration_s.mean(), p95_s: duration_s.quantile(p: '0.95'), slowest_s: duration_s.max())
---     .expect([{ atLeast: 'proved', law: { keys: ['workflow'], kind: 'unique' } }])
 --     .sortBy(workflow.asc())
--- plan 9f5d63fc1526051e9767aef60c4018cc
+--     .expect([{ atLeast: 'proved', law: { keys: ['workflow'], kind: 'unique' } }])
+-- plan dc5cb40cdb9096762b4c0baaa9395f7b
 SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p0:String})) AS `failed`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) AS `mean_s`, quantileExactInclusiveOrNull({_chdf_p1:Float64})(_chdf_0.`duration_s`) AS `p95_s`, maxOrNull(_chdf_0.`duration_s`) AS `slowest_s` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
 -- _chdf_p0 String = "failure"
 -- _chdf_p1 Float64 = "0.95"

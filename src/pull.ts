@@ -16,7 +16,7 @@
 // constraint that names a column the pulling identity cannot read is dropped,
 // and so is the domain it would declare: `shownConstraints`.
 
-import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo } from "../spec/contracts.ts";
+import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
 import { specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
 import { readRoles } from "./load.ts";
@@ -60,6 +60,8 @@ export interface Pulled {
    * `roles.annotated`, and the declared values of a dimension become that column's declared list.
    */
   readonly annotations?: readonly RoleOverlay[];
+  /** Optional declarative model overlays (named measures, derived dimensions, declared m:1 relations, decision 0082). */
+  readonly semantics?: readonly TableSemanticsOverlay[];
   /** False leaves out what changes as data arrives: row and byte totals, compressed sizes. */
   readonly stats?: boolean;
 }
@@ -734,6 +736,7 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
   const stats = pulled.stats !== false;
   const optional = (name: string, value: string | null | undefined): Record<string, string> => (value ? { [name]: value } : {});
   const annotations = new Map((pulled.annotations ?? []).map((overlay) => [`${JSON.stringify(overlay.database)}.${JSON.stringify(overlay.table)}`, readRoles(overlay.roles)]));
+  const semantics = new Map((pulled.semantics ?? []).map((overlay) => [`${JSON.stringify(overlay.database)}.${JSON.stringify(overlay.table)}`, overlay]));
   const used = new Set<string>();
   const dictionaries: DictionaryInfo[] = [];
   const tables = pulled.tables.flatMap((row): TableInfo[] => {
@@ -747,6 +750,7 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     if (!own.length) return [];
     const key = `${JSON.stringify(database)}.${JSON.stringify(table)}`;
     const annotated: Roles = annotations.get(key) ?? {};
+    const sem = semantics.get(key);
     used.add(key);
     const names = new Set(own.map((column) => need(column, "name")));
     const hints = new Map((annotated.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
@@ -789,9 +793,13 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       columns,
       constraints,
       roles: { inferred: dimensions.length ? { dimensions } : {}, annotated },
+      ...(sem?.measures?.length ? { measures: sem.measures } : {}),
+      ...(sem?.dimensions?.length ? { dimensions: sem.dimensions } : {}),
+      ...(sem?.relations?.length ? { relations: sem.relations } : {}),
     }];
   });
   for (const key of annotations.keys()) if (!used.has(key)) throw new Error(`the annotation of ${key} is of a table the server did not list with a column`);
+  for (const key of semantics.keys()) if (!used.has(key)) throw new Error(`the semantic overlay of ${key} is of a table the server did not list with a column`);
   const listed = (aggregate: string): string[] => (pulled.functions ?? []).filter((row) => row["aggregate"] === aggregate).map((row) => need(row, "name"));
   const functions = pulled.functions && { scalar: listed("0"), aggregate: listed("1"), combinators: (pulled.combinators ?? []).map((row) => need(row, "name")) };
   return { snapshotVersion: "0.5", serverVersion: pulled.serverVersion, pulledAt: pulled.pulledAt, catalogVersion: versionOf(tables), tables, dictionaries, ...(functions ? { functions: functions as never } : {}) };
@@ -840,19 +848,35 @@ const property = (name: string): string => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(na
  * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
  * the type `name`: what `catalog<name>(snapshot)` is given. `contracts` is where the contracts'
  * types are imported from. A closed domain is a union the compiler enforces; a declared list is a
- * union that suggests (spec §4.4).
+ * union that suggests (spec §4.4). When any table carries named measures, derived dimensions, or
+ * declared relations, also emits `<name>Semantics` for `createModel<name, nameSemantics>` (decision 0082).
  */
 export function typesOf(snapshot: CatalogSnapshot, name: string, contracts: string): string {
   const used = new Set<string>();
   const databases = new Map<string, string[]>();
+  const semDatabases = new Map<string, string[]>();
+  let hasSemantics = false;
   for (const table of snapshot.tables) {
     const columns = table.columns.map((column) => `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used)};`);
     const lines = databases.get(table.database) ?? [];
     databases.set(table.database, lines);
     lines.push(`    ${property(table.table)}: {\n${columns.join("\n")}\n    };`);
+    if (table.measures?.length || table.dimensions?.length || table.relations?.length) {
+      hasSemantics = true;
+      const entries: string[] = [];
+      if (table.measures?.length) entries.push(`      readonly measures: ${union(table.measures.map((m) => m.name))};`);
+      if (table.dimensions?.length) entries.push(`      readonly dimensions: ${union(table.dimensions.map((d) => d.name))};`);
+      if (table.relations?.length) {
+        const rels = table.relations.map((r) => `readonly ${property(r.name)}: ${JSON.stringify(`${r.to.database ?? table.database}.${r.to.table}`)}`);
+        entries.push(`      readonly relations: { ${rels.join("; ")} };`);
+      }
+      const semLines = semDatabases.get(table.database) ?? [];
+      semDatabases.set(table.database, semLines);
+      semLines.push(`    ${property(table.table)}: {\n${entries.join("\n")}\n    };`);
+    }
   }
   const body = [...databases].map(([database, lines]) => `  ${property(database)}: {\n${lines.join("\n")}\n  };`);
-  return [
+  const out = [
     `// Written by chdf pull: the static types of a catalog snapshot (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
     "",
     `import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`,
@@ -860,6 +884,11 @@ export function typesOf(snapshot: CatalogSnapshot, name: string, contracts: stri
     `export type ${name} = {`,
     ...body,
     "};",
-    "",
-  ].join("\n");
+  ];
+  if (hasSemantics) {
+    const semBody = [...semDatabases].map(([database, lines]) => `  ${property(database)}: {\n${lines.join("\n")}\n  };`);
+    out.push("", `export type ${name}Semantics = {`, ...semBody, "};");
+  }
+  out.push("");
+  return out.join("\n");
 }

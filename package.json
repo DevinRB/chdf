@@ -12,7 +12,8 @@
     ".": "./src/index.ts",
     "./guide": "./src/guide.ts",
     "./source": "./src/source.ts",
-    "./arrow": "./src/arrow.ts"
+    "./arrow": "./src/arrow.ts",
+    "./model": "./src/model.ts"
   },
   "scripts": {
     "gates": "node tools/gates.ts",

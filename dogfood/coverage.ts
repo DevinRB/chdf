@@ -26,6 +26,7 @@ import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
 import { syncMockConnection } from "../src/connect.ts";
+import * as modelEntry from "../src/model.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import * as sourceEntry from "../src/source.ts";
 import { surface } from "../tools/surface.ts";
@@ -50,6 +51,7 @@ export interface Coverage {
 const offline = probe as unknown as Record<string, (...args: unknown[]) => unknown>;
 const lib = chdf as unknown as Record<string, unknown>;
 const mockConn = () => syncMockConnection(snapshot);
+const semanticSample = () => modelEntry.createModel(model);
 const sampleTable = () =>
   new TableImpl(
     1,
@@ -86,6 +88,8 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   Catalog: ["Catalog and connection", () => model],
   Connection: ["Catalog and connection", mockConn],
   TableHandle: ["Catalog and connection", () => model.table("probe", "listed")],
+  SemanticModel: ["Catalog and connection", semanticSample],
+  SemanticTable: ["Catalog and connection", () => semanticSample().db["probe"]!["listed"]],
   Table: ["Results", sampleTable],
   Column: ["Results", () => sampleTable().col("n")],
   DecimalValue: ["Results", () => new DecimalValueImpl(1234n, 2)],
@@ -107,6 +111,12 @@ const elsewhere: Record<string, { readonly entry: string; readonly group: string
   guide: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
   toSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
   parseSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
+  createModel: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
+  summarize: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
+  rollup: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
+  validateRequest: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
+  fromRequest: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
+  semanticOverlay: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
 };
 /** Namespaces whose members are counted one by one, so the namespace itself is not. */
 const namespaces = new Set(["t", "law", "build"]);

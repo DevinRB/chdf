@@ -19,23 +19,30 @@ import {
   catalog,
   connect,
   count,
+  createModel,
   desc,
   expr,
   fn,
+  fromRequest,
   law,
   lit,
   loadPlan,
   param,
   parseSource,
   planHash,
+  rollup,
+  semanticOverlay,
   sql,
+  summarize,
   t,
   tableRef,
   toLocal,
   toSource,
+  validateRequest,
   when,
   where,
   type Agg,
+  type AnalyticalRequest,
   type AnyConnection,
   type AnyFrame,
   type CatalogSnapshot,
@@ -55,6 +62,7 @@ import {
   type LedgerSource,
   type Lit,
   type MeanCol,
+  type ModelDescription,
   type NumericKey,
   type OptionalPlaceholder,
   type ParameterOptions,
@@ -62,7 +70,10 @@ import {
   type Plan,
   type PlanNode,
   type PreserveCol,
+  type RequestPolicy,
   type Schema,
+  type SemanticModel,
+  type TableSemanticsOverlay,
   type SealManifest,
   type Simplify,
   type SumCol,
@@ -1183,6 +1194,75 @@ assert<Equal<typeof syn2When.c.tier, Expr<TStr, boolean>>>();
 
 const syn2 = [syn2Pred, syn2Filtered, syn2Agg, syn2When];
 
+// ---------------------------------------------------------------------------
+// SYN3: Declarative semantic model, summarize(), rollup(), validated JSON requests (decision 0082)
+// ---------------------------------------------------------------------------
+
+type Syn3Catalog = {
+  market: {
+    orders: typeof orders extends Frame<infer S> ? S : never;
+    ref_map: typeof refMap extends Frame<infer S> ? S : never;
+  };
+};
+type Syn3Semantics = {
+  market: {
+    orders: {
+      readonly measures: "trades" | "notional" | "vwap";
+      readonly dimensions: "day";
+      readonly relations: { readonly ref: "market.ref_map" };
+    };
+  };
+};
+
+const syn3Cat = catalog<Syn3Catalog>(snapshot);
+const syn3Model = createModel<Syn3Catalog, Syn3Semantics>(syn3Cat, {
+  market: {
+    orders: {
+      measures: (r) => ({ trades: count(), notional: r.px.sum() }),
+      dimensions: (r) => ({ day: r.ts.dt.floor("1d", { tz: "UTC" }) }),
+      relations: { ref: { to: { table: "ref_map" }, on: { symbol: "ticker" }, expect: "m:1" } },
+    },
+    ref_map: { unique: ["ticker"] },
+  },
+});
+assert<Equal<typeof syn3Model, SemanticModel<Syn3Catalog, Syn3Semantics>>>();
+
+const syn3Sum1 = syn3Model.db.market.orders.summarize({
+  by: ["symbol", "day", "ref.sector"],
+  measures: ["trades", "vwap"],
+  where: { side: "BUY" },
+  orderBy: desc("trades"),
+  limit: 20,
+});
+const syn3Sum2 = summarize(orders, { by: "symbol", measures: { n: count() } });
+const syn3Piped = orders.pipe(summarize({ by: "symbol", measures: { n: count() } }));
+const syn3Roll1 = syn3Model.db.market.orders.rollup({ by: "symbol", columns: ["px"] });
+const syn3Roll2 = rollup(orders, { by: "symbol" });
+const syn3RollPiped = orders.pipe(rollup({ by: "symbol" }));
+
+const syn3Policy: RequestPolicy = {
+  allowTables: ["market.orders"],
+  allowMeasures: ["trades", "vwap"],
+  allowDimensions: ["symbol", "day", "ref.sector"],
+  allowRelations: ["ref"],
+  maxLimit: 100,
+};
+const syn3Validated: AnalyticalRequest = validateRequest(syn3Model, { from: "orders", by: ["symbol"], measures: ["trades"] }, syn3Policy);
+const syn3FromReq = fromRequest(syn3Model, syn3Validated, syn3Policy);
+const syn3Desc: ModelDescription = syn3Model.describe();
+const syn3Overlay: readonly TableSemanticsOverlay[] = semanticOverlay(syn3Cat, {
+  market: { orders: { measures: { trades: count() } } },
+});
+
+// @ts-expect-error unknown declared measure rejected on typed SemanticTable
+syn3Model.db.market.orders.summarize({ measures: ["nope"] });
+// @ts-expect-error relation expect cannot be fan-out m:m
+createModel(syn3Cat, { market: { orders: { relations: { bad: { to: { table: "ref_map" }, on: "symbol", expect: "m:m" } } } } });
+// @ts-expect-error unknown column rejected in rollup() columns
+syn3Model.db.market.orders.rollup({ columns: ["nope"] });
+
+const syn3 = [syn3Model, syn3Sum1, syn3Sum2, syn3Piped, syn3Roll1, syn3Roll2, syn3RollPiped, syn3Validated, syn3FromReq, syn3Desc, syn3Overlay];
+
 export {
   forged,
   staleManifest,
@@ -1224,4 +1304,5 @@ export {
   distinctSymbols,
   syn1,
   syn2,
+  syn3,
 };
