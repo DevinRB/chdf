@@ -572,7 +572,7 @@ class Binder {
         if (frame.kind === "time") {
           const on = ex(frame.on);
           if (on.rt.kind !== "time" && on.rt.kind !== "date" && on.rt.kind !== "any") {
-            fail("E-TYPE", `A window runs over a time or date column, not ${on.rt.text || on.rt.kind}.`);
+            fail("E-TYPE", `A window runs over a date or time column, not ${on.rt.text || on.rt.kind}.`);
           }
           if (on.rt.kind === "time" || on.rt.kind === "date") {
             const tickNs = on.rt.kind === "date" ? DAY : 10n ** BigInt(9 - (on.rt.precision ?? 0));

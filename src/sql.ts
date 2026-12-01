@@ -2353,8 +2353,8 @@ class Printer {
     const g = `${RESERVED}g${this.#stages++}`;
     const r = `${RESERVED}j${this.#stages++}`;
     const gridSql = bAliases.length
-      ? `SELECT ${bAliases.join(", ")}, min(${kAlias}) + toInt64(arrayJoin(range(toUInt64(max(${kAlias}) - min(${kAlias}) + 1)))) AS ${kAlias} FROM ${cte} GROUP BY ${bAliases.join(", ")}`
-      : `SELECT min(${kAlias}) + toInt64(arrayJoin(range(toUInt64(max(${kAlias}) - min(${kAlias}) + 1)))) AS ${kAlias} FROM ${cte} HAVING count() > 0`;
+      ? `SELECT ${bAliases.join(", ")}, assumeNotNull(min(${kAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kAlias})) - assumeNotNull(min(${kAlias})) + 1)))) AS ${kAlias} FROM ${cte} GROUP BY ${bAliases.join(", ")}`
+      : `SELECT assumeNotNull(min(${kAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kAlias})) - assumeNotNull(min(${kAlias})) + 1)))) AS ${kAlias} FROM ${cte} HAVING count() > 0`;
     const joinOn = bAliases.length
       ? `(${g}.${kAlias} = ${r}.${kAlias}) AND (tuple(${bAliases.map((a) => `${g}.${a}`).join(", ")}) = tuple(${bAliases.map((a) => `${r}.${a}`).join(", ")}))`
       : `(${g}.${kAlias} = ${r}.${kAlias})`;
@@ -2396,7 +2396,7 @@ class Printer {
       const present = `${s}.${pAlias} = 1`;
       const capSlot = cap ? this.#litParam("Int128", cap.ns) : undefined;
       const tNs = cap ? this.#instantNs(`${s}.${tAlias}`, outRt) : undefined;
-      const withinCap: Frag | undefined = cap ? ["(", tNs!, " - maxIf(", tNs!, `, ${present}) ${wp}) <= `, capSlot!] : undefined;
+      const withinCap: Frag | undefined = cap ? ["(", tNs!, " - assumeNotNull(maxIf(", tNs!, `, ${present}) ${wp})) <= `, capSlot!] : undefined;
 
       const outerItems: Frag[] = [
         `${s}.${tAlias} AS ${outAliases[0]!}`,
@@ -2409,17 +2409,19 @@ class Printer {
             const z: Frag = ["toNullable(", this.#zeroLit(m.rt), ")"];
             return [`if(${present}, `, wrapNull(ref), ", if(", withinCap!, ", ", z, `, NULL)) AS ${alias}`];
           }
+          const unwrapScalar = (expr: string): string =>
+            !m.rt.nullable && !/^(array|map|opaque)$/.test(m.rt.kind) ? `assumeNotNull(${expr})` : expr;
           if (fill.policy === "locf") {
-            const prevM = `tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1)`;
+            const prevM = unwrapScalar(`tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1)`);
             if (!cap) return `if(${present}, ${ref}, ${prevM}) AS ${alias}`;
             return [`if(${present}, `, wrapNull(ref), ", if(", withinCap!, ", ", wrapNull(prevM), `, NULL)) AS ${alias}`];
           }
           // fill.policy === "linear"
           const curF = `toFloat64(${ref})`;
-          const prevM = `toFloat64(tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1))`;
-          const nextM = `toFloat64(tupleElement(argMinIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wn}, 1))`;
-          const prevK = `maxIf(${s}.${kAlias}, ${present}) ${wp}`;
-          const nextK = `minIf(${s}.${kAlias}, ${present}) ${wn}`;
+          const prevM = `toFloat64(${unwrapScalar(`tupleElement(argMaxIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wp}, 1)`)})`;
+          const nextM = `toFloat64(${unwrapScalar(`tupleElement(argMinIf(tuple(${ref}), ${s}.${kAlias}, ${present}) ${wn}, 1)`)})`;
+          const prevK = `assumeNotNull(maxIf(${s}.${kAlias}, ${present}) ${wp})`;
+          const nextK = `assumeNotNull(minIf(${s}.${kAlias}, ${present}) ${wn})`;
           const interp = `(${prevM} + (${nextM} - ${prevM}) * (toFloat64(${s}.${kAlias} - ${prevK}) / toFloat64(${nextK} - ${prevK})))`;
           if (!cap) return `if(${present}, ${curF}, ${interp}) AS ${alias}`;
           return [`if(${present}, `, wrapNull(curF), ", if(", withinCap!, ", ", wrapNull(interp), `, NULL)) AS ${alias}`];

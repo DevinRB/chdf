@@ -1780,7 +1780,7 @@ test("L8, L11 [fixture]: fn, aggFn and sql lower to the server function they nam
     // A stated Bool filters, and a stated number takes the operators of its type.
     assert.deepEqual(values(run(ours.filter((r: any) => fn.startsWith!(r.symbol, "Q").as(t.Bool)).select((r: any) => ({ twice: fn.toYYYYMM!(r.ts).as(t.UInt32).mul(2) }))), "twice"), ["405220", "405220"]);
     // A server aggregate, with combinators after it; and a fragment over a reduction, which is one.
-    const reduced = ours.groupBy("symbol").agg((r: any) => ({ venues: aggFn.uniqExact!(r.venue).as(t.UInt64), big: aggFn.sumIf!(r.qty, r.qty.gt(2)), none: aggFn.sumOrNull!(r.price), half: sql`${r.qty.sum()} / 2`.as(t.Float64) })).sortBy("symbol");
+    const reduced = ours.groupBy("symbol").agg((r: any) => ({ venues: aggFn.uniqExact!(r.venue).as(t.UInt64), big: aggFn.sumIf!(r.qty, r.qty.gt(2)), none: aggFn.sumOrNull!(r.price), half: sql`${r.qty.sum()} / 2.0`.as(t.Float64) })).sortBy("symbol");
     assert.deepEqual(run(reduced), [{ symbol: "QQQ", venues: "0", big: "3", none: "70", half: "2.5" }, { symbol: "SPY", venues: "2", big: "5", none: "30", half: "3" }]);
     // A fragment is the program's text; what it interpolates is a node, and a value a parameter: no value is in the text (L8).
     // A lone surrogate has no UTF-8 encoding, and is refused as a value anywhere: the rest arrive as they are.

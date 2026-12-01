@@ -241,7 +241,7 @@ function timeColumn(on: unknown): Node {
   if (typeof on === "string") return freeze({ kind: "col", name: ident(on) });
   const column = row(on, "The column of a window");
   if (column.node.kind !== "col") fail("E-TYPE", "A window runs over one time column, not an expression.");
-  if (column.rt.kind !== "time" && column.rt.kind !== "date" && column.rt.kind !== "any") fail("E-TYPE", `A window runs over a time or date column, not ${column.rt.text || column.rt.kind}.`);
+  if (column.rt.kind !== "time" && column.rt.kind !== "date" && column.rt.kind !== "any") fail("E-TYPE", `A window runs over a date or time column, not ${column.rt.text || column.rt.kind}.`);
   return column.node;
 }
 
