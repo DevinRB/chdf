@@ -121,7 +121,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "AsofOptions", "ExecOptions"]);
+const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "AsofOptions", "ExecOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2). One
  * that is built is probed in its own module and listed under its entry point,

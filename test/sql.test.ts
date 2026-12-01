@@ -356,9 +356,9 @@ const staged = {
     fromSource(`scan(market, trades).select(symbol: symbol, qty: qty).rename(qty: q).filter(q.gt(1:UInt32)).sortBy(q.asc())`),
     "SELECT _chdf_0.`symbol` AS `symbol`, _chdf_0.`qty` AS `q` FROM `market`.`trades` AS _chdf_0 WHERE (_chdf_0.`qty` > {_chdf_p0:UInt32}) ORDER BY _chdf_0.`qty` ASC NULLS LAST",
   ],
-  "a filter after a limit opens a stage": [
+  "a filter after a limit opens a stage and repeats ORDER BY on the outer stage (decisions/0091)": [
     fromSource(`scan(market, trades).select(qty: qty).sortBy(qty.asc()).limit(2).filter(qty.gt(1:UInt32))`),
-    "SELECT _chdf_1.`_chdf_a0` AS `qty` FROM (SELECT _chdf_0.`qty` AS `_chdf_a0` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` ASC NULLS LAST LIMIT 2) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt32})",
+    "SELECT _chdf_1.`_chdf_a0` AS `qty` FROM (SELECT _chdf_0.`qty` AS `_chdf_a0`, _chdf_0.`qty` AS `_chdf_a1` FROM `market`.`trades` AS _chdf_0 ORDER BY _chdf_0.`qty` ASC NULLS LAST LIMIT 2) AS _chdf_1 WHERE (_chdf_1.`_chdf_a0` > {_chdf_p0:UInt32}) ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST",
   ],
   "a reduction with a presence flag is read by name from the next stage, never written again: it could stand under a not (§10, pass 3)": [
     fromSource(`scan(market, trades).agg(n: count().where(symbol.eq($s?))).filter(n.gt(1:UInt64))`),

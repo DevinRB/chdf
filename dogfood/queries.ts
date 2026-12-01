@@ -9,24 +9,16 @@
 // `last()` (§11.3). Nothing here reads a clock: the report gives every question
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
-import { ago, count, desc, expr, law, lit, param, rank, t, where, type CausalCertificate, type CausalCheckOptions, type CompiledQuery, type Plan } from "../src/index.ts";
+import { ago, count, desc, expr, law, lit, param, rank, t, where, type AnyFrame } from "../src/index.ts";
 import { ts } from "chdf/packs/ts";
 import { db, sdb } from "./model.ts";
 
 const { issues, members, pulls, runs } = db.chdf;
 
-/** Any frame, whatever its schema. `AnyFrame` has no `sql()`, so the questions say what they need (friction: see dogfood/README.md). */
-export interface Compilable {
-  /** `now` is an instant with a zone designator, such as `2026-11-25T12:00:00Z` (S15): the relative times are resolved to it. */
-  sql(options?: { readonly now?: string }): CompiledQuery;
-  toIR(): Plan;
-  checkCausal(options?: CausalCheckOptions): CausalCertificate;
-}
-
 export interface Question {
   readonly id: string;
   readonly asks: string;
-  readonly frame: () => Compilable;
+  readonly frame: () => AnyFrame;
 }
 
 /** A claim with no activity for this long is stale. */

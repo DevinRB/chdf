@@ -19,9 +19,8 @@ import { model, other, probe, snapshot, uses } from "../dogfood/uses.ts";
 interface Built extends AnyFrame {
   readonly c: Readonly<Record<string, unknown>>;
   readonly cols: readonly { readonly name: string }[];
-  sql(): { readonly sql: string; readonly params: readonly unknown[] };
 }
-const built = (frame: AnyFrame): Built => frame as Built;
+const built = (frame: AnyFrame): Built => frame as unknown as Built;
 
 /** The two rows a join's callback was handed, kept for L2: they are namespaces too. */
 const handed: Readonly<Record<string, unknown>>[] = [];

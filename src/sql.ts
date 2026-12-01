@@ -758,7 +758,7 @@ class Printer {
    * `used` is how often the verb names each column, and `kept` whether a column is still an output after it, where it
    * is written once more. Written again means more often than the once it is written now, as an output.
    */
-  #join(stage: Stage, at: At, fits: boolean, used?: ReadonlyMap<string, number>, kept?: (c: Column) => boolean, inside: ReadonlyMap<string, number> | undefined = used): Stage {
+  #join(stage: Stage, at: At, fits: boolean, used?: ReadonlyMap<string, number>, kept?: (c: Column) => boolean, inside: ReadonlyMap<string, number> | undefined = used, keepOrder = false): Stage {
     const large = used && [...used].some(([name, n]) => {
       const c = this.#col(stage, name);
       return c.sql !== undefined && (c.size > REWRITE_MOST || c.flagged) && n + (kept!(c) ? 1 : 0) > 1;
@@ -774,7 +774,7 @@ class Printer {
       stage.last = at;
       return stage;
     }
-    return this.#close(stage, at);
+    return keepOrder && stage.order ? this.#closeKeepingOrder(stage, at) : this.#close(stage, at);
   }
 
   /** A new stage, opened by the verb at `at`, that reads `stage` under internal names. */
@@ -786,15 +786,12 @@ class Printer {
   }
 
   /**
-   * A stage for a window over `stage`'s rows, which keeps their order (#253): a window gives its rows in the order it computed them
-   * in, so the order of `stage` leaves it as hidden columns and is the next stage's ORDER BY, evaluated after the window. An order
-   * given stages before, whose keys this stage no longer has, is refused by name.
+   * A new stage that preserves `stage`'s `ORDER BY` across the stage boundary (#109, #253): the sort keys leave `stage` as
+   * hidden columns and become the next stage's `ORDER BY`, so SQL guarantees §5.2's order preservation after `sortBy().limit().filter()`
+   * and after windows.
    */
-  #closeForWindow(stage: Stage, at: At): Stage {
-    if (!stage.order) {
-      if (stage.ordered && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
-      return this.#close(stage, at);
-    }
+  #closeKeepingOrder(stage: Stage, at: At): Stage {
+    if (!stage.order) return this.#close(stage, at);
     // The keys and the ORDER BY that carries them are the sort's words, wherever they are written (§10).
     const sorted = stage.order.at;
     const parts = stage.order.parts ?? defect("an order without its keys");
@@ -807,12 +804,20 @@ class Printer {
     return next;
   }
 
+  #closeForWindow(stage: Stage, at: At): Stage {
+    if (!stage.order) {
+      if (stage.ordered && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
+      return this.#close(stage, at);
+    }
+    return this.#closeKeepingOrder(stage, at);
+  }
+
   /**
    * A verb that gives names (a projection, `rename`, an aggregation) or makes a moved column a computed one (`distinct`), `apply`, on the stage `#join` gave it. Where it joined
    * and then a computed column has the name of an input column that the rest of the stage reads and it does not
    * (`#hidden`), the verb is taken back, parameters and all, and applied again in a stage of its own (decision 0039, point 9).
    */
-  #naming(stage: Stage, before: Stage, mark: { readonly verbs: number; readonly last: At }, at: At, apply: (s: Stage) => void): Stage {
+  #naming(stage: Stage, before: Stage, mark: { readonly verbs: number; readonly last: At }, at: At, apply: (s: Stage) => void, keepOrder = false): Stage {
     if (stage !== before) {
       apply(stage);
       return stage;
@@ -824,7 +829,7 @@ class Printer {
     stage.where.length = saved.where;
     this.params.length = saved.params;
     this.#literals = saved.literals;
-    const next = this.#close(stage, at);
+    const next = keepOrder && stage.order ? this.#closeKeepingOrder(stage, at) : this.#close(stage, at);
     apply(next);
     return next;
   }
@@ -924,7 +929,7 @@ class Printer {
         if (windows && stage.ordered && !stage.order && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
         const joined = windows && (stage.distinct || stage.group || stage.limit || stage.order || !this.#aggregates(stage, carried))
           ? this.#closeForWindow(stage, at)
-          : this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(kept.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name) && (!live || live.has(c.name)), inside);
+          : this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(kept.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name) && (!live || live.has(c.name)), inside, true);
         return this.#naming(joined, s0, mark, at, (s) => {
           const made = kept.map(([name, expr, i]) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
           if (node.mode === "select") { s.cols = made; delete s.dynamic; }
@@ -935,7 +940,7 @@ class Printer {
               ? order.flatMap((col) => { const c = byName.get(col.name); return c ? [c] : []; })
               : [...s.cols.map((c) => byName.get(c.name) ?? c), ...made.filter((c) => !s.cols.some((old) => old.name === c.name))];
           }
-        });
+        }, true);
       }
       case "drop":
       case "rename":
@@ -972,7 +977,7 @@ class Printer {
         return stage;
       }
       case "limit": {
-        stage = this.#join(stage, at, !stage.limit);
+        stage = this.#join(stage, at, !stage.limit, undefined, undefined, undefined, true);
         stage.limit = { at, n: node.n, offset: node.offset };
         return stage;
       }
@@ -1361,7 +1366,7 @@ class Printer {
     const kept = predicates.map((predicate, i) => (only(predicate) ? this.#kept(predicate, node ? this.#down(node, at, i, predicate, field) : below(at, field, i)) : null)).filter((p): p is readonly [Node, At] => p !== null);
     if (!kept.length) return stage;
     // After a window it restricts the window's output, so it is the WHERE of the next stage (S18).
-    stage = this.#join(stage, at, !stage.distinct && !stage.limit && !stage.windowed && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true);
+    stage = this.#join(stage, at, !stage.distinct && !stage.limit && !stage.windowed && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true, undefined, true);
     for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
     return stage;
   }
@@ -1369,10 +1374,10 @@ class Printer {
   /** The columns of a stage but those `dropped`, each under the name `renamed` gives it, if any. */
   #move(stage: Stage, at: At, dropped: ReadonlySet<string>, renamed: ReadonlyMap<string, string>): Stage {
     const [before, mark] = [stage, { verbs: stage.verbs, last: stage.last }];
-    const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))));
+    const joined = this.#join(stage, at, !stage.distinct && this.#aggregates(stage, stage.cols.some((c) => c.measure && !dropped.has(c.name))), undefined, undefined, undefined, true);
     return this.#naming(joined, before, mark, at, (s) => {
       s.cols = s.cols.filter((c) => !dropped.has(c.name)).map((c) => (renamed.has(c.name) ? { ...c, name: renamed.get(c.name)!, named: at } : c));
-    });
+    }, true);
   }
 
   /** One row for each set of rows whose values are one value: every NaN is one, and -0 is 0 (S5). */
@@ -2201,8 +2206,21 @@ class Printer {
       case "quantile": {
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
+        const wideInt = input.rt.kind === "int" && (input.rt.bits ?? 0) >= 128;
+        if (wideInt && distinct && !node.options.approx) {
+          // ClickHouse's quantileExactInclusive refuses 128/256-bit integers (error 43), and converting to Float64 before
+          // deduplicating would merge distinct wide integers above 2^53 (S5, S11). Collect distinct values in full width first,
+          // then apply R-7 linear interpolation on the sorted Float64 values.
+          const arr: Frag = [`arraySort(arrayMap(${Y} -> toFloat64(${Y}), `, CALL, "groupUniqArray(", arg, ")", OVER, "))"];
+          const interp: Frag = [
+            `arrayMap(${Y} -> if(toUInt64(floor(${Y})) + 1 >= length(${X}), ${X}[length(${X})], ${X}[toUInt64(floor(${Y})) + 1] + (${Y} - floor(${Y})) * (${X}[toUInt64(floor(${Y})) + 2] - ${X}[toUInt64(floor(${Y})) + 1])), [(length(${X}) - 1) * `,
+            slot(name, "Float64"),
+            "])[1]",
+          ];
+          return { sql: let1([`if(empty(${X}), CAST(NULL AS Nullable(Float64)), `, interp, ")"], arr), rt: nullable(FLOAT) };
+        }
         const qfn = node.options.approx ? "quantile" : "quantileExactInclusive";
-        const qarg = node.options.approx && (input.rt.kind === "decimal" || (input.rt.kind === "int" && (input.rt.bits ?? 0) >= 128)) ? float(keyed[0]!, input.rt) : keyed[0]!;
+        const qarg = wideInt || (node.options.approx && input.rt.kind === "decimal") ? float(keyed[0]!, input.rt) : keyed[0]!;
         return { sql: [CALL, `${fn(qfn)}OrNull(${slot(name, "Float64")})(`, qarg, ")", OVER], rt: nullable(FLOAT) };
       }
       // NULL below ddof + 1 values (S12); the thresholds are the printer's own constants, written as they are (decision 0041).

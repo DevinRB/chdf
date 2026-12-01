@@ -45,7 +45,9 @@ import {
   type AnalyticalRequest,
   type AnyConnection,
   type AnyFrame,
+  type AnyTable,
   type CatalogSnapshot,
+  type CausalCertificate,
   type ColType,
   type CompiledQuery,
   type CountCol,
@@ -1058,6 +1060,12 @@ assert<Equal<typeof loadedHash, string>>();
 
 // A frame is invariant in its schema, so "a frame" is an `AnyFrame`.
 const anyFrames: readonly AnyFrame[] = [trades, bars, untyped, orders];
+const firstCompiled: CompiledQuery = anyFrames[0]!.bind({ k: "v" }).cached("30s").sql();
+const firstCausal = anyFrames[0]!.checkCausal();
+assert<Equal<typeof firstCompiled, CompiledQuery>>();
+assert<Equal<typeof firstCausal, CausalCertificate>>();
+const firstCollected: Promise<AnyTable> = anyFrames[0]!.collect();
+void firstCollected;
 const barsNode = build.planOf(bars);
 const rebuilt = build.frame<Bars>(barsNode, bars);
 assert<Equal<typeof rebuilt, typeof bars>>();

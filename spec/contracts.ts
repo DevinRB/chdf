@@ -2321,11 +2321,28 @@ export type BindValue =
 /**
  * Any frame, whatever its schema. `Frame<S>` is invariant in `S`, so no frame
  * is assignable to `Frame<Schema>`: code that takes "a frame" and does not
- * need its columns takes this instead (§5.6).
+ * need its columns takes this instead (§5.6, decisions/0091).
  */
 export interface AnyFrame {
   readonly then?: never;
+  untyped(): Frame<DynamicSchema>;
+  cached(ttl: FixedDurationInput, options?: { readonly quantize?: FixedDurationInput }): AnyFrame;
+  bind(values: { readonly [param: string]: BindValue }): AnyFrame;
+  sql(options?: { readonly codec?: Codec; readonly now?: string; readonly rewrites?: boolean }): CompiledQuery;
   toIR(): Plan;
+  advise(): readonly Advisory[];
+  checkCausal(options?: CausalCheckOptions): CausalCertificate;
+  roles(): FrameRoles;
+  ledger(): Ledger;
+  info(): FrameInfo;
+  schema(options?: ExecOptions): Promise<readonly ResultColumn[]>;
+  estimate(options?: ExecOptions): Promise<Estimate>;
+  explain(options?: ExecOptions & { readonly indexes?: boolean }): Promise<string>;
+  collect(options?: ExecOptions & { readonly maxRows?: number }): Promise<AnyTable>;
+  head(n?: number, options?: ExecOptions): Promise<AnyTable>;
+  show(n?: number, options?: ExecOptions): Promise<AnyTable>;
+  stream(options?: ExecOptions): AsyncIterableIterator<AnyTable>;
+  toArrow(options?: ExecOptions): Promise<Uint8Array>;
 }
 
 /** Options of `expect`: at most one of the two ways to accept a law that is not proved (§8.3). */
@@ -2781,6 +2798,20 @@ export interface Column<C extends ColType = ColType> {
 export type RowJs<S extends Schema> = {
   readonly [K in keyof S]: JsOf<S[K]>;
 };
+
+/**
+ * Any columnar result, whatever its static schema. `Table<S>` is invariant in `S`;
+ * schema-erased terminals on `AnyFrame` return this instead (decisions/0091).
+ */
+export interface AnyTable {
+  readonly numRows: number;
+  /** The schema that arrived with the data. Authoritative (§6.2). */
+  readonly columns: readonly ResultColumn[];
+  readonly meta: ResultMeta;
+  rows(): IterableIterator<Readonly<Record<string, unknown>>>;
+  toArrow(): Uint8Array;
+  detach(): readonly ArrayBuffer[];
+}
 
 /** An immutable columnar result. Equal under every codec (L4). */
 export interface Table<S extends Schema = DynamicSchema> {

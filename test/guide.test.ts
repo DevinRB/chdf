@@ -36,8 +36,10 @@ const under = (heading: string): string[] => {
  * Issue #114 added functions.json and the section that renders it, and
  * re-measured (decisions/0037). Issue #29 restated the rows of §8.1 so that
  * each says what its verb does on its own, and re-measured (decisions/0047).
+ * Issue #83 added signatures.json (version, built surface, call signatures and
+ * a canonical runnable example) and re-measured (decisions/0091).
  */
-const MEASURED = { chars: 22_468, gzip: 8_250, entry: 10_591, besideCore: 10_146 };
+const MEASURED = { chars: 30_608, gzip: 11_046, entry: 13_952, besideCore: 13_691 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() names every verb of verbs.json, with its schema, order and role effect", () => {
@@ -157,6 +159,7 @@ test("§14: guide() is generated from the data: a change to any data file is a c
       { name: "errors.json", from: "Use one of the values the column's type lists.", to: "Pick a listed value.", gone: "Fix: Use one of the values the column's type lists.", there: "E-VALUE. A literal or a bound parameter outside a closed domain (S25). Fix: Pick a listed value." },
       { name: "rules.json", from: "NULL is a group key and forms a group", to: "NULL is a group key", gone: "S5. NULL is a group key and forms a group", there: "S5. NULL is a group key, unless" },
       { name: "types.json", from: '"uuid": ["as", ', to: '"uuid": ["as", "between", ', gone: "uuid, ip, opaque: nothing more", there: "uuid: between" },
+      { name: "signatures.json", from: '"version": "0.0.0"', to: '"version": "9.9.9"', gone: "chdf v0.0.0", there: "chdf v9.9.9" },
     ];
     for (const edit of edits) {
       const changed = await generated(edit);
@@ -172,9 +175,31 @@ test("§3.2: guide() is a function of the data alone: the same text on every cal
   assert.equal(guide(), text);
   assert.ok(text.startsWith("# chdf guide\n") && text.endsWith("\n"));
   assert.ok(!/undefined|\[object|[:;] null\b/.test(text), "a missing cell was rendered");
+  assert.ok(!/\$[^$\n]+\$/.test(text), "raw LaTeX leaked into guide()");
   // Every law, rule and code a line mentions is one the guide itself explains.
   for (const id of new Set(text.match(/(?<![\w/])[LS]\d{1,2}\b(?!-)/g))) assert.ok(lines.some((l) => l.startsWith(`${id}. `)), `${id} is mentioned and not explained`);
   for (const code of new Set(text.match(/\b[EA]-[A-Z][A-Z-]*[A-Z]\b/g))) assert.ok(lines.some((l) => l.startsWith(`${code}. `)), `${code} is mentioned and not explained`);
+});
+
+test("§3.2: guide() includes version, built surface, call signatures and a runnable example that compiles (#83)", () => {
+  const pkg = JSON.parse(read("package.json")) as { version: string };
+  assert.ok(text.includes(`chdf v${pkg.version}`), "guide() prints the installed version");
+  assert.ok(text.includes("Built surface:"), "guide() states the built surface");
+  assert.ok(text.includes("Call: join(") && text.includes("ewm(") && text.includes("widen()") && text.includes("inRange("), "guide() prints verb and operator signatures");
+  assert.ok(text.includes("tableRef(") && text.includes("param.optional(") && text.includes("collect("), "guide() prints constructor and terminal signatures");
+  // Extract the guide's own Quickstart example and compile it against live `chdf` exports.
+  const match = /## Quickstart\n```ts\n([\s\S]*?)\n```/.exec(text);
+  assert.ok(match?.[1], "guide() contains a Quickstart ts code fence");
+  const code = match[1]!;
+  const imported = /^import\s*\{([^}]+)\}\s*from\s*"chdf";\n/.exec(code);
+  assert.ok(imported?.[1], "Quickstart imports from chdf");
+  const names = imported[1]!.split(",").map((s) => s.trim()).filter(Boolean);
+  const body = `${code.slice(imported[0].length)}\nreturn compiled;`;
+  const run = new Function(...names, body) as (...args: unknown[]) => core.CompiledQuery;
+  const compiled = run(...names.map((n) => (core as Record<string, unknown>)[n]));
+  assert.match(compiled.sql, /SELECT .* FROM `analytics`\.`orders` .* WHERE .* GROUP BY .* ORDER BY .* DESC NULLS LAST LIMIT 10/);
+  assert.ok(compiled.params.some((p) => p.name === "sym" && p.value === "AAPL"), "bound param sym=AAPL emitted");
+  assert.deepEqual(compiled.unbound.map((p) => [p.name, p.required]), [["minPx", false]], "optional minPx stays unbound with required: false (S26)");
 });
 
 test("§3.2: guide is the one export of chdf/guide, and the core entry point does not have it", () => {
@@ -197,9 +222,9 @@ test("O-19: the guide's size is what was measured, within a tenth, and the core 
   // What the guide costs the core is no longer a difference to estimate. It is
   // nothing, by the bundler's own account of what each bundle carries: the core
   // has the fixes and the established cells of reductions.json (decision 0041)
-  // and no other data, and the five files the guide renders travel with the guide.
+  // and no other data, and the six files the guide renders travel with the guide.
   assert.deepEqual(size.coreData, ["cells.json", "fixes.json"]);
-  assert.deepEqual(size.entryData, ["errors.json", "functions.json", "rules.json", "types.json", "verbs.json"]);
+  assert.deepEqual(size.entryData, ["errors.json", "functions.json", "rules.json", "signatures.json", "types.json", "verbs.json"]);
   // The two entry points share no bytes, so both together cost about their sum.
   assert.ok(size.both > size.core && size.both <= size.core + size.entry);
 });
