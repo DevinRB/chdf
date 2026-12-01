@@ -1,8 +1,22 @@
 -- ci-trend: How does each workflow's run time move: the mean of the week up to each run, and the change from the run before it?
--- rung 1, written. Waits for: Compiling roll() over time
+-- rung 4, native
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .assign(week_mean_s: duration_s.mean().window({ by: [workflow], frame: { closed: 'right', kind: 'time', length: 1w, on: created_at }, kind: 'roll', minPeriods: 0, support: 'joint' }), change: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])).div(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])))
 --     .select(id: id, workflow: workflow, created_at: created_at, duration_s: duration_s, week_mean_s: week_mean_s, change: change)
 --     .sortBy(workflow.asc(), created_at.asc(), id.asc())
+-- plan 5a49975aecaa5a5d1580ccf9ec76c6ae
+SELECT _chdf_1.`_chdf_a0` AS `id`, _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a2` AS `created_at`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `week_mean_s`, _chdf_1.`_chdf_a5` AS `change` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`created_at` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY toInt64(toUInt32(_chdf_0.`created_at`)) ASC NULLS LAST RANGE BETWEEN 604799 PRECEDING AND CURRENT ROW) AS `_chdf_a4`, (toFloat64((_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))) / toFloat64(lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))) AS `_chdf_a5` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST
+-- on the fixture:
+--   id	workflow	created_at	duration_s	week_mean_s	change
+--   101	ci	2026-11-21 09:00:00	48	48	\N
+--   102	ci	2026-11-21 11:00:00	52	50	0.08333333333333333
+--   103	ci	2026-11-22 08:00:00	70	56.666666666666664	0.34615384615384615
+--   104	ci	2026-11-22 13:00:00	50	55	-0.2857142857142857
+--   110	ci	2026-11-23 10:00:00	62	56.4	0.24
+--   111	ci	2026-11-25 08:00:00	49	55.166666666666664	-0.20967741935483872
+--   108	dependabot-updates	2026-11-24 07:00:00	55	54	\N
+--   109	dependabot-updates	2026-11-24 07:00:00	53	54	-0.03636363636363636
+--   105	dogfood	2026-11-23 06:00:00	30	30	\N
+--   106	dogfood	2026-11-24 06:00:00	34	32	0.13333333333333333

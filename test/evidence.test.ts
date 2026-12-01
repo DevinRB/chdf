@@ -83,7 +83,10 @@ test("L7 [fixture]: an order-dependent operation compiles only where its order i
   assert.equal(compiled(trades.select((r: any) => ({ v: r.px.first().over({ by: "sym" }) }))), "SQL");
   assert.deepEqual(trades.select((r: any) => ({ v: r.px.first().over({ by: "sym" }) })).toIR().root.exprs[0][1].body.options.orderBy.map((key: any) => key.expr.name), ["ts", "seq"]);
   assert.equal(compiled(trades.select((r: any) => ({ v: r.px.first().over() }))), "E-ORDER");
-  assert.equal(refusal(() => trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", on: "ts", by: [] }) })).sql())?.code, "E-CAPABILITY");
+  assert.equal(compiled(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", on: "ts", by: [] }) }))), "SQL");
+  assert.equal(compiled(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", by: [] }) }))), "SQL");
+  assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })).toIR().root.exprs[0][1].scope.frame.on, { kind: "col", name: "ts" });
+  assert.equal(refusal(() => tables().trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })))?.code, "E-TYPE");
 });
 
 test("S1 [fixture]: with no orderBy and no event time there is no order at all, and an order that is not total is the same refusal through the builders, as a plan, and from a catalog", () => {

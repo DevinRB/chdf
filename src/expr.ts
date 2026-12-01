@@ -241,8 +241,7 @@ function timeColumn(on: unknown): Node {
   if (typeof on === "string") return freeze({ kind: "col", name: ident(on) });
   const column = row(on, "The column of a window");
   if (column.node.kind !== "col") fail("E-TYPE", "A window runs over one time column, not an expression.");
-  if (column.rt.kind === "date") notYet("roll() over a Date column");
-  if (column.rt.kind !== "time" && column.rt.kind !== "any") fail("E-TYPE", `A window runs over a time column, not ${column.rt.text || column.rt.kind}.`);
+  if (column.rt.kind !== "time" && column.rt.kind !== "date" && column.rt.kind !== "any") fail("E-TYPE", `A window runs over a time or date column, not ${column.rt.text || column.rt.kind}.`);
   return column.node;
 }
 
@@ -286,15 +285,17 @@ export const RANKED = /^(rowNumber|rank|denseRank)$/;
 
 /** Shift nodes built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5). */
 const OMITTED_BY = new WeakSet<Node>();
+/** Time-roll frames built with `on` omitted so the verb can fill `eventTime` before storing into a plan (§8.5, decision 0087). */
+const OMITTED_ON = new WeakSet<object>();
 
 /**
  * `root` with every `first`, `last`, `ewm`, `cum`, `roll` over rows, rank and `shift` that has no order given the order `keys`
- * (and `shift` with `by` omitted given `defaultBy`): what a verb writes into the plan when it is called, so the plan says which
- * columns it used (spec §8.5, decisions 0058 and 0086). A reduction holds no reduction, so the walk stops at each one; it does
- * not enter a lambda, which holds row expressions. A node is made again only where something below it changed. A loop over an
- * explicit stack (L13).
+ * (`shift` with `by` omitted given `defaultBy`, and `roll` over time with `on` omitted given `eventTime`): what a verb writes
+ * into the plan when it is called, so the plan says which columns it used (spec §8.5, decisions 0058, 0086 and 0087). A reduction
+ * holds no reduction, so the walk stops at each one; it does not enter a lambda, which holds row expressions. A node is made again
+ * only where something below it changed. A loop over an explicit stack (L13).
  */
-export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: readonly Node[] = []): Node {
+export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: readonly Node[] = [], eventTime?: Node): Node {
   interface Frame {
     readonly value: object;
     readonly names: readonly string[] | null;
@@ -315,6 +316,11 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
     if (keys.length && node.kind === "window" && scope?.kind === "cum" && scope.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, orderBy: keys }) });
     // And so does a window of rows (#255).
     if (keys.length && node.kind === "window" && scope?.kind === "roll" && scope.frame.kind === "rows" && scope.frame.orderBy.length === 0) value = freeze({ ...(node as object), scope: freeze({ ...scope, frame: freeze({ ...scope.frame, orderBy: keys }) }) });
+    // A time window given no `on` takes the frame's event time, written into the plan here (§8.5, #259).
+    if (node.kind === "window" && scope?.kind === "roll" && scope.frame.kind === "time" && OMITTED_ON.has(scope.frame)) {
+      if (eventTime === undefined) fail("E-TYPE", "roll over time needs a time column, and this frame has no event time.", { suggestion: "Pass { on }, or declare the eventTime role." });
+      value = freeze({ ...(node as object), scope: freeze({ ...scope, frame: freeze({ ...scope.frame, on: eventTime }) }) });
+    }
     // A shift takes default orderBy from eventTime/tieBreakSeq and default by from entityKeys when omitted (§8.5, #232).
     if (node.kind === "shift") {
       const sh = node as Extract<Node, { kind: "shift" }>;
@@ -1084,11 +1090,12 @@ export class Ex {
     if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
     // What one form takes and the other does not is refused, never dropped: `closed` with rows, `orderBy` with a window.
     given(all, timed ? "roll over a window of time" : "roll over rows", ...(timed ? ["window", "on", "closed"] : ["rows", "orderBy"]), "by", "minPeriods", "support");
-    // A time window's default column is the event-time role, which only roles can give (spec §8.4).
-    if (timed && all["on"] === undefined) notYet("roll() over time without on");
+    // A time window's default column is the event-time role, written into the plan at the verb (spec §8.5, decision 0087).
+    const omitOn = timed && all["on"] === undefined;
     const frame = timed
-      ? freeze({ kind: "time" as const, on: timeColumn(all["on"]), length: fixedDuration(all["window"]), closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both") })
+      ? freeze({ kind: "time" as const, on: omitOn ? freeze({ kind: "col" as const, name: "" }) : timeColumn(all["on"]), length: fixedDuration(all["window"]), closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both") })
       : freeze({ kind: "rows" as const, orderBy: order(all["orderBy"]), n: natural(all["rows"], "A window of rows", 1) });
+    if (omitOn) OMITTED_ON.add(frame);
     const scope = { kind: "roll" as const, by: keys(all["by"]), frame, minPeriods: natural(all["minPeriods"] ?? 0, "minPeriods"), support: support(all) };
     return this.#scope(scope, nullable(this.rt));
   }

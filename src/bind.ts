@@ -128,8 +128,7 @@ function compiles(root: PlanNode, first = false): void {
     const waits =
       node.kind === undefined || Array.isArray(value) || ordered ? undefined
       : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
-      : node.kind === "window" && (node.scope?.kind === "over" || node.scope?.kind === "cum" || (node.scope as { frame?: { kind: string } }).frame?.kind === "rows") ? undefined
-      : node.kind === "window" && node.scope?.kind === "roll" ? "roll() over time"
+      : node.kind === "window" ? undefined
       : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
       : node.kind === "join" && node.how !== "inner" && node.where!.some((one) => sidesOf(one).size === 2) ? `a condition on both sides of ${node.how === "anti" ? "an" : "a"} ${node.how} join`
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
@@ -570,8 +569,25 @@ class Binder {
         if (scope.kind === "over") return body.over({ by, support: scope.support });
         if (scope.kind === "cum") return body.cum({ by, orderBy: sorted(scope.orderBy), support: scope.support });
         const { frame } = scope;
-        const shape = frame.kind === "rows" ? { rows: frame.n, orderBy: sorted(frame.orderBy) } : { window: `${frame.length.ns}ns`, on: ex(frame.on), closed: frame.closed };
-        return body.roll({ ...shape, by, minPeriods: scope.minPeriods, support: scope.support });
+        if (frame.kind === "time") {
+          const on = ex(frame.on);
+          if (on.rt.kind !== "time" && on.rt.kind !== "date" && on.rt.kind !== "any") {
+            fail("E-TYPE", `A window runs over a time or date column, not ${on.rt.text || on.rt.kind}.`);
+          }
+          if (on.rt.kind === "time" || on.rt.kind === "date") {
+            const tickNs = on.rt.kind === "date" ? DAY : 10n ** BigInt(9 - (on.rt.precision ?? 0));
+            const wNs = BigInt(frame.length.ns);
+            const offset = frame.closed === "both" ? wNs / tickNs : (wNs - 1n) / tickNs;
+            if (offset > 2_147_483_646n) {
+              return notYet(
+                `Compiling roll() over time with a window wider than 2,147,483,646 ticks of ${on.rt.text || on.rt.kind}`,
+                "ClickHouse RANGE frames cap numeric offsets at 2,147,483,646 ticks (INT32_MAX - 1). Use a shorter window or a coarser timestamp precision.",
+              );
+            }
+          }
+          return body.roll({ window: `${frame.length.ns}ns`, on, closed: frame.closed, by, minPeriods: scope.minPeriods, support: scope.support });
+        }
+        return body.roll({ rows: frame.n, orderBy: sorted(frame.orderBy), by, minPeriods: scope.minPeriods, support: scope.support });
       }
       default:
         return notYet(`Compiling ${node.kind}`);

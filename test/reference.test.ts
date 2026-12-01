@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -70,6 +70,8 @@ const temporals = Array.from({ length: CASES }, (_, i) => [i + 1, temporalSample
 const resamples = Array.from({ length: CASES }, (_, i) => [i + 1, resampleSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 /** The T4 ordered-row case of each seed (`orderedRowCase`): drawn here too, so that Frame.latestBy, shift, diff and pctChange are reached. */
 const orderedRows = Array.from({ length: CASES }, (_, i) => [i + 1, orderedRowSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
+/** The T3e rolling-time-window case of each seed (`rollTimeCase`): drawn here too, covering Date, DateTime, DateTime64, Nullable, and S17. */
+const rollTimes = Array.from({ length: CASES }, (_, i) => [i + 1, rollTimeSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -715,6 +717,33 @@ test("S1, S10 [property]: on generated tables, shift(), diff(), pctChange(), and
   for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T4 ordered-row case held ${what}: ${JSON.stringify(held)}`);
   assert.ok(advised >= 1 && uniquePick >= 1, `latestBy advice split: advised=${advised}, unique=${uniquePick}`);
   console.log(`T4 ordered-rows compared: ${orderedRows.length} of ${CASES}; advised=${advised}, unique=${uniquePick}; ${JSON.stringify(held)}`);
+});
+
+test("S17 [property]: on generated tables of dates and times, roll() over time with closed right/both, Nullable times, by partitions, minPeriods, and joint/perLeaf agrees with the reference interpreter (#259)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "RANGE frame": /\bASC NULLS LAST RANGE BETWEEN \d+ PRECEDING AND CURRENT ROW\)/,
+    "DateTime64 ticks": /\breinterpretAsInt64\(/,
+    "DateTime ticks": /\btoInt64\(toUInt32\(/,
+    "Date ticks": /\btoInt32\(/,
+    "Nullable isolation": /\bisNull\(/,
+    "minPeriods guard": / >= [123]\)/,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  for (const [seed, c] of rollTimes) {
+    const frame = frameOf(c);
+    const compiled = frame.sql();
+    const faults = mapFaults(compiled, frame.toIR());
+    assert.deepEqual(faults, [], `seed ${seed} roll.time source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the roll-times`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: rollTimes.length, open: 0, disagree: 0 });
+  assert.ok(rollTimes.length * 2 >= CASES, `${rollTimes.length} of ${CASES} T3e roll-time cases were compared`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T3e roll-time case held ${what}: ${JSON.stringify(held)}`);
+  console.log(`T3e roll-times compared: ${rollTimes.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
