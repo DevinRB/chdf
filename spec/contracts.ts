@@ -3122,6 +3122,67 @@ export interface SealOutput {
   readonly warnings: readonly string[];
 }
 
+export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
+
+export interface EndpointTransportOptions {
+  readonly manifest: SealManifest;
+  readonly url: string;
+  readonly auth?: Auth;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly idleTimeoutMs?: number;
+}
+
+export interface SealedClientOptions {
+  readonly transport?: Transport;
+  readonly url?: string;
+  readonly auth?: Auth;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly idleTimeoutMs?: number;
+}
+
+/** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decision 0083). */
+export interface SealedClient {
+  readonly manifest: SealManifest;
+  readonly queries: Readonly<Record<string, SealedEntry>>;
+  call(aliasOrHash: string, params?: Readonly<Record<string, BindValue>>): SealedCall;
+  run(aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, options?: ExecOptions): Promise<Table>;
+  options(aliasOrHash: string, paramName: string, params?: Readonly<Record<string, BindValue>>, options?: ExecOptions): Promise<Table>;
+}
+
+export interface SealOptions {
+  readonly target: SealTarget;
+  readonly snapshot?: CatalogSnapshot;
+  readonly catalog?: Catalog<any>;
+  readonly parameterOptions?: ParameterOptions;
+  readonly viewDatabase?: string;
+  readonly viewDefiner?: string;
+  readonly readerRole?: string;
+  readonly allowRaw?: boolean;
+  readonly acknowledgeCountDisclosure?: boolean;
+  readonly publicOrigin?: boolean;
+  readonly now?: string;
+}
+
+export type SealableQuery = AnyFrame | ((cat: Catalog<any>) => AnyFrame);
+
+/** `chdf/sealed` (§12.2, L11, decision 0083): validate an untrusted `SealManifest`. */
+export declare function verifyManifest(raw: unknown): SealManifest;
+
+/** `chdf/sealed` (§12.2, S23, S25, S26, decision 0083): validate and bind parameters for a sealed entry before sending. */
+export declare function bindSealedParams(entry: SealedEntry, values?: Readonly<Record<string, BindValue>>): SealedCall;
+
+/** `chdf/sealed` (§12.2, decision 0083): compiler-free `endpoint` transport executing manifest-locked `SealedCall`s only. */
+export declare function createEndpointTransport(options: EndpointTransportOptions): Transport;
+
+/** `chdf/sealed` (§12.2, decision 0083): compiler-free client over a `SealManifest`. */
+export declare function createSealedClient(manifest: SealManifest, options: SealedClientOptions): SealedClient;
+
+/** `chdf/seal` (§12.2, decision 0083): compile frames at build time into a `SealManifest` and target server artifact. */
+export declare function seal(queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput;
+
+/** `chdf/seal` (§12.2, decision 0083): list deployed hashes not referenced by any manifest (`chdf seal --prune`). */
+export declare function pruneHashes(manifests: readonly SealManifest[], deployedHashes: readonly string[]): readonly string[];
+
 // ============================================================================
 // 12. Packs, local execution, fixtures
 // ============================================================================

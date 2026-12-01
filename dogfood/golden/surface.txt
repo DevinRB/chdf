@@ -20,6 +20,12 @@ built     sql
 built     catalog
 built     connect
 built     tableRef
+built     verifyManifest (chdf/sealed)
+built     bindSealedParams (chdf/sealed)
+built     createEndpointTransport (chdf/sealed)
+built     createSealedClient (chdf/sealed)
+built     seal (chdf/seal)
+built     pruneHashes (chdf/seal)
 specified toLocal                      M5 #49
 built     toSource (chdf/source)
 built     parseSource (chdf/source)
@@ -252,6 +258,11 @@ built     Connection.inline
 specified Connection.observe           M3 #47
 built     Connection.doctor
 built     Connection.disconnect
+built     SealedClient.manifest
+built     SealedClient.queries
+built     SealedClient.call
+built     SealedClient.run
+built     SealedClient.options
 specified Builders.planOf              P2 #237
 specified Builders.exprOf              P2 #237
 specified Builders.frame               P2 #237

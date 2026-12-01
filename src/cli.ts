@@ -1,0 +1,276 @@
+#!/usr/bin/env node
+// The `chdf` command-line tool: `pull`, `seal`, `check`, and `doctor` (spec §3.2, §4.6, §12.2).
+
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Auth, Catalog, CatalogSnapshot, CompiledQuery, ParameterOptions, SealTarget, Transport } from "../spec/contracts.ts";
+import { catalog } from "./catalog.ts";
+import { fail } from "./errors.ts";
+import { Fr } from "./frame.ts";
+import { buildDoctorReport } from "./probe.ts";
+import { STATEMENTS, snapshotOf, typesOf, type Row } from "./pull.ts";
+import { decodeRowBinaryRaw } from "./rowbinary.ts";
+import { pruneHashes, seal, type SealableQuery } from "./seal.ts";
+import { concatBytes, createDirectTransport } from "./transport.ts";
+
+export interface CliIo {
+  stdout(text: string): void;
+  stderr(text: string): void;
+}
+
+const DEFAULT_IO: CliIo = {
+  stdout: (t) => process.stdout.write(`${t}\n`),
+  stderr: (t) => process.stderr.write(`${t}\n`),
+};
+
+function parseFlags(args: readonly string[]): { readonly positional: string[]; readonly flags: Record<string, string | true> } {
+  const positional: string[] = [];
+  const flags: Record<string, string | true> = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") { positional.push(...args.slice(i + 1)); break; }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq >= 0) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const key = a.slice(2);
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith("--")) { flags[key] = next; i++; }
+        else flags[key] = true;
+      }
+    } else {
+      positional.push(a);
+    }
+  }
+  return { positional, flags };
+}
+
+const strFlag = (flags: Record<string, string | true>, name: string): string | undefined => {
+  const v = flags[name];
+  return typeof v === "string" ? v : undefined;
+};
+
+function authFromFlags(flags: Record<string, string | true>): Auth | undefined {
+  const user = strFlag(flags, "user") ?? process.env["CHDF_USER"];
+  const password = strFlag(flags, "password") ?? process.env["CHDF_PASSWORD"];
+  const key = strFlag(flags, "key") ?? process.env["CHDF_KEY"];
+  const token = strFlag(flags, "token") ?? process.env["CHDF_TOKEN"];
+  if (token) return { token: async () => token };
+  if (user && key !== undefined) return { headers: { user, key } };
+  if (user) return { basic: { user, password: password ?? "" } };
+  return undefined;
+}
+
+async function queryTextRows(
+  transport: Transport,
+  sql: string,
+  params: readonly { readonly name: string; readonly type: string; readonly value: unknown }[] = [],
+): Promise<Row[]> {
+  const query: CompiledQuery = {
+    planHash: "cli",
+    irVersion: "0.5.0",
+    compilerVersion: "0.0.0",
+    sql,
+    wireSql: `${sql} FORMAT RowBinaryWithNamesAndTypes`,
+    codec: "row_binary",
+    params: params as CompiledQuery["params"],
+    unbound: [],
+    settings: [],
+    opaque: [],
+    map: [],
+    relative: [],
+    checks: [],
+    ledger: { laws: [], entries: [] },
+  };
+  const res = await transport.execute({ queryId: `chdf-cli-${randomUUID()}`, query, small: true });
+  const chunks: Uint8Array[] = [];
+  for await (const c of res.batches) chunks.push(c);
+  const decoded = decodeRowBinaryRaw(concatBytes(chunks));
+  const out: Row[] = [];
+  for (let r = 0; r < decoded.rows; r++) {
+    const row: Record<string, string | null> = {};
+    for (let c = 0; c < decoded.columns.length; c++) {
+      const col = decoded.columns[c]!;
+      const isNull = col.validity && ((col.validity[r >> 3]! >> (r & 7)) & 1) === 0;
+      row[col.info.name] = isNull ? null : String(col.readValue(r));
+    }
+    out.push(row);
+  }
+  return out;
+}
+
+async function loadQueryModule(entryPath: string): Promise<{
+  readonly queries: Record<string, SealableQuery>;
+  readonly parameterOptions?: ParameterOptions;
+}> {
+  const mod = (await import(pathToFileURL(resolve(entryPath)).href)) as Record<string, unknown>;
+  const parameterOptions = mod["parameterOptions"] as ParameterOptions | undefined;
+  const candidate = (mod["queries"] ?? mod["default"]) as unknown;
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate) && !(candidate instanceof Fr)) {
+    return { queries: candidate as Record<string, SealableQuery>, ...(parameterOptions ? { parameterOptions } : {}) };
+  }
+  const queries: Record<string, SealableQuery> = {};
+  for (const [k, v] of Object.entries(mod)) {
+    if (k === "parameterOptions" || k === "default") continue;
+    if (v instanceof Fr || typeof v === "function") queries[k] = v as SealableQuery;
+  }
+  if (!Object.keys(queries).length) fail("E-TYPE", `Module ${entryPath} exported no Frame queries.`);
+  return { queries, ...(parameterOptions ? { parameterOptions } : {}) };
+}
+
+const USAGE = [
+  "Usage: chdf <command> [options]",
+  "",
+  "Commands:",
+  "  pull   --url <url> [--db <d1,d2>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats]",
+  "  seal   <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
+  "  check  <module> [--snapshot <catalog.json>] [--now <iso>]",
+  "  doctor --url <url>",
+  "",
+  "Auth flags (or CHDF_USER / CHDF_PASSWORD / CHDF_KEY / CHDF_TOKEN env):",
+  "  --user <u> --password <p> | --user <u> --key <k> | --token <t>",
+].join("\n");
+
+/** Programmatic entry point for the `chdf` CLI. Returns process exit code (`0` on success). */
+export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
+  const [cmd, ...rest] = argv;
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
+    io.stdout(USAGE);
+    return 0;
+  }
+
+  const { positional, flags } = parseFlags(rest);
+  try {
+    if (cmd === "doctor") {
+      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
+      if (!url) fail("E-TYPE", "chdf doctor requires --url <url> (or CHDF_URL).");
+      const auth = authFromFlags(flags);
+      const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
+      const { capabilities } = await transport.probe();
+      io.stdout(buildDoctorReport(capabilities).text);
+      return 0;
+    }
+
+    if (cmd === "pull") {
+      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
+      if (!url) fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL).");
+      const auth = authFromFlags(flags);
+      const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
+      const { capabilities } = await transport.probe();
+      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
+      let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      if (!databases.length) {
+        const cur = await queryTextRows(transport, "SELECT currentDatabase() AS db");
+        databases = [cur[0]?.["db"] ?? "default"];
+      }
+      const dbsParam = [{ name: "databases", type: "Array(String)", value: databases }];
+      const [tables, columns, functions, combinators] = await Promise.all([
+        queryTextRows(transport, STATEMENTS.tables, dbsParam),
+        queryTextRows(transport, STATEMENTS.columns, dbsParam),
+        queryTextRows(transport, STATEMENTS.functions),
+        queryTextRows(transport, STATEMENTS.combinators),
+      ]);
+      const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
+      const snapshot = snapshotOf({
+        serverVersion: capabilities.serverVersion,
+        pulledAt,
+        tables,
+        columns,
+        functions,
+        combinators,
+        stats: flags["no-stats"] !== true,
+      });
+      const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+      const typesPath = strFlag(flags, "types");
+      if (typesPath) {
+        const resolvedTypes = resolve(typesPath);
+        mkdirSync(dirname(resolvedTypes), { recursive: true });
+        writeFileSync(resolvedTypes, typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "chdf"), "utf8");
+      }
+      io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies) -> ${outPath} (version ${snapshot.catalogVersion})`);
+      return 0;
+    }
+
+    if (cmd === "seal") {
+      const entryPath = positional[0];
+      if (!entryPath) fail("E-TYPE", "chdf seal requires a query module path: chdf seal <module> --target <target>.");
+      const target = strFlag(flags, "target") as SealTarget | undefined;
+      if (!target) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct>.");
+      const snapPath = strFlag(flags, "snapshot");
+      const snapshot = snapPath ? (JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot) : undefined;
+      const { queries, parameterOptions } = await loadQueryModule(entryPath);
+      const output = seal(queries, {
+        target,
+        ...(snapshot ? { snapshot } : {}),
+        ...(parameterOptions ? { parameterOptions } : {}),
+        ...(strFlag(flags, "view-db") ? { viewDatabase: strFlag(flags, "view-db")! } : {}),
+        ...(strFlag(flags, "view-definer") ? { viewDefiner: strFlag(flags, "view-definer")! } : {}),
+        ...(strFlag(flags, "reader-role") ? { readerRole: strFlag(flags, "reader-role")! } : {}),
+        ...(strFlag(flags, "now") ? { now: strFlag(flags, "now")! } : {}),
+        ...(flags["allow-raw"] === true ? { allowRaw: true } : {}),
+        ...(flags["public-origin"] === true ? { publicOrigin: true } : {}),
+        ...(flags["acknowledge-count-disclosure"] === true ? { acknowledgeCountDisclosure: true } : {}),
+      });
+      const outDir = resolve(strFlag(flags, "out") ?? "sealed");
+      mkdirSync(outDir, { recursive: true });
+      const manifestPath = resolve(outDir, "manifest.json");
+      const artifactFile = target === "handlers" ? "handlers.xml" : target === "endpoints" ? "endpoints.json" : target === "views" ? "views.sql" : "direct.sql";
+      const artifactPath = resolve(outDir, artifactFile);
+      writeFileSync(manifestPath, `${JSON.stringify(output.manifest, null, 2)}\n`, "utf8");
+      writeFileSync(artifactPath, output.serverArtifact, "utf8");
+      for (const w of output.warnings) io.stderr(`WARNING: ${w}`);
+      io.stdout(`Sealed ${output.manifest.queries.length} query(ies) [${target}] -> ${manifestPath}, ${artifactPath}`);
+      const prunePath = strFlag(flags, "prune");
+      if (prunePath) {
+        const deployed = JSON.parse(readFileSync(resolve(prunePath), "utf8")) as readonly string[];
+        const dead = pruneHashes([output.manifest], deployed);
+        io.stdout(dead.length ? `Unreferenced hashes to prune (${dead.length}):\n${dead.join("\n")}` : "No unreferenced hashes to prune.");
+      }
+      return 0;
+    }
+
+    if (cmd === "check") {
+      const entryPath = positional[0];
+      if (!entryPath) fail("E-TYPE", "chdf check requires a query module path: chdf check <module>.");
+      const snapPath = strFlag(flags, "snapshot");
+      const cat = snapPath ? (catalog(JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot) as Catalog) : undefined;
+      const now = strFlag(flags, "now");
+      const { queries } = await loadQueryModule(entryPath);
+      let ok = 0;
+      let failed = 0;
+      for (const alias of Object.keys(queries).sort()) {
+        try {
+          const raw = queries[alias]!;
+          const frame = typeof raw === "function" ? (cat ? raw(cat) : fail("E-TYPE", `${alias} requires --snapshot`)) : raw;
+          if (!(frame instanceof Fr)) fail("E-TYPE", `${alias} is not a Frame.`);
+          const compiled = frame.sql(now ? { now } : {});
+          const advice = frame.advise();
+          io.stdout(`ok   ${alias}  plan=${compiled.planHash.slice(0, 12)}  params=${compiled.unbound.length}  advisories=${advice.length}`);
+          ok++;
+        } catch (err) {
+          io.stderr(`FAIL ${alias}: ${err instanceof Error ? err.message : String(err)}`);
+          failed++;
+        }
+      }
+      io.stdout(`Checked ${ok + failed} query(ies): ${ok} ok, ${failed} failed.`);
+      return failed ? 1 : 0;
+    }
+
+    io.stderr(`Unknown command ${JSON.stringify(cmd)}.\n${USAGE}`);
+    return 1;
+  } catch (err) {
+    io.stderr(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  runCli(process.argv.slice(2)).then((code) => {
+    if (code !== 0) process.exit(code);
+  });
+}

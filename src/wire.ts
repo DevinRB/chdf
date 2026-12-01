@@ -4,9 +4,8 @@
 
 import type { Auth } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
-import { civilDate, daysFromCivil, instantISO, instantWire as rawInstantWire } from "./dtype.ts";
+import { civilDate, daysFromCivil, instantISO, instantWire as rawInstantWire, parseDtype } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
-import { typeOf } from "./load.ts";
 import type { BoundParam, ParamInfo } from "./sql.ts";
 import type { Canonical } from "./value.ts";
 
@@ -54,10 +53,11 @@ function one(type: string, value: Canonical): unknown {
  * A value the type holds, for a parameter that is omitted: the server reads every substitution, and uses this one
  * for nothing (spec §10).
  */
-function zero(type: string): Canonical {
+export function zeroWireValue(type: string): Canonical {
   if (type.startsWith("Array(")) return [];
-  const { kind, labels } = typeOf(type);
-  return kind === "enum" ? labels![0]! : kind === "bool" ? "false" : kind === "string" ? "" : kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : kind === "ip" ? (type === "IPv4" ? "0.0.0.0" : "::") : "0";
+  let d = parseDtype(type);
+  while (d.kind === "nullable" || d.kind === "lowCardinality") d = d.inner;
+  return d.kind === "enum" ? d.members[0]![0] : d.kind === "bool" ? "false" : d.kind === "string" ? "" : d.kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : d.kind === "ipv4" ? "0.0.0.0" : d.kind === "ipv6" ? "::" : "0";
 }
 
 /**
@@ -70,7 +70,7 @@ export function wireParams(query: { readonly params: readonly BoundParam[]; read
   for (const p of query.unbound ?? []) {
     if (p.required) continue;
     out[`_chdf_set_${p.name}`] = "0";
-    out[p.name] = one(p.type, zero(p.type));
+    out[p.name] = one(p.type, zeroWireValue(p.type));
   }
   return out;
 }
@@ -153,6 +153,22 @@ export interface EncodedHttpRequest {
   readonly multipart: boolean;
 }
 
+/** Build §9.2 headers-only authentication headers (never URL credentials). */
+export async function authHeaders(auth?: Auth): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (auth) {
+    if ("basic" in auth) {
+      headers["authorization"] = `Basic ${base64Utf8(`${auth.basic.user}:${auth.basic.password}`)}`;
+    } else if ("headers" in auth) {
+      headers["x-clickhouse-user"] = auth.headers.user;
+      headers["x-clickhouse-key"] = auth.headers.key;
+    } else if ("token" in auth) {
+      headers["authorization"] = `Bearer ${await auth.token()}`;
+    }
+  }
+  return headers;
+}
+
 /** Build a §9.2 HTTP request: POST with SQL in body (or multipart when URL exceeds threshold), headers-only auth, redirect: "error". */
 export async function encodeHttpRequest(options: {
   readonly baseUrl: URL;
@@ -163,18 +179,7 @@ export async function encodeHttpRequest(options: {
   readonly auth?: Auth;
   readonly multipartThreshold?: number;
 }): Promise<EncodedHttpRequest> {
-  const headers: Record<string, string> = {};
-  if (options.auth) {
-    if ("basic" in options.auth) {
-      headers["authorization"] = `Basic ${base64Utf8(`${options.auth.basic.user}:${options.auth.basic.password}`)}`;
-    } else if ("headers" in options.auth) {
-      headers["x-clickhouse-user"] = options.auth.headers.user;
-      headers["x-clickhouse-key"] = options.auth.headers.key;
-    } else if ("token" in options.auth) {
-      const tok = await options.auth.token();
-      headers["authorization"] = `Bearer ${tok}`;
-    }
-  }
+  const headers = await authHeaders(options.auth);
 
   const pairs: [string, string][] = [];
   if (options.queryId) pairs.push(["query_id", options.queryId]);

@@ -8,12 +8,17 @@
   "engines": {
     "node": ">=22.18"
   },
+  "bin": {
+    "chdf": "./src/cli.ts"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./guide": "./src/guide.ts",
     "./source": "./src/source.ts",
     "./arrow": "./src/arrow.ts",
-    "./model": "./src/model.ts"
+    "./model": "./src/model.ts",
+    "./sealed": "./src/sealed.ts",
+    "./seal": "./src/seal.ts"
   },
   "scripts": {
     "gates": "node tools/gates.ts",

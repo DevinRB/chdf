@@ -194,6 +194,17 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "SemanticTable.relations": "declared relation names on a semantic table",
   "SemanticTable.summarize": "declarative summarization over a semantic table (decision 0082): test/model.test.ts holds it",
   "SemanticTable.rollup": "role-driven roll-up over a semantic table (decision 0082): test/model.test.ts holds it",
+  "verifyManifest (chdf/sealed)": "strict sealed manifest validator (L11; decision 0083): test/sealed.test.ts holds it",
+  "bindSealedParams (chdf/sealed)": "client-side sealed parameter validator and binder (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "createEndpointTransport (chdf/sealed)": "compiler-free sealed HTTP endpoint transport (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "createSealedClient (chdf/sealed)": "compiler-free sealed query client (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "seal (chdf/seal)": "build-time query sealer emitting manifests and server artifacts (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "pruneHashes (chdf/seal)": "build-time deployed hash pruner (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "SealedClient.manifest": "verified sealed manifest property (decision 0083): test/sealed.test.ts holds it",
+  "SealedClient.queries": "indexed sealed query map property (decision 0083): test/sealed.test.ts holds it",
+  "SealedClient.call": "pure sealed parameter binder returning SealedCall (L10; decision 0083): test/sealed.test.ts holds it",
+  "SealedClient.run": "executes a sealed query by alias or hash (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "SealedClient.options": "executes a sealed parameter options query (§12.2; decision 0083): test/sealed.test.ts holds it",
 };
 
 /**

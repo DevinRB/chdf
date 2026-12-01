@@ -28,6 +28,8 @@ import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/in
 import { syncMockConnection } from "../src/connect.ts";
 import * as modelEntry from "../src/model.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
+import * as sealEntry from "../src/seal.ts";
+import * as sealedEntry from "../src/sealed.ts";
 import * as sourceEntry from "../src/source.ts";
 import { surface } from "../tools/surface.ts";
 import { model, probe, snapshot, uses } from "./uses.ts";
@@ -52,6 +54,25 @@ const offline = probe as unknown as Record<string, (...args: unknown[]) => unkno
 const lib = chdf as unknown as Record<string, unknown>;
 const mockConn = () => syncMockConnection(snapshot);
 const semanticSample = () => modelEntry.createModel(model);
+const sealedSample = () =>
+  sealedEntry.createSealedClient(
+    {
+      sealVersion: "0.5",
+      target: "handlers",
+      queries: [
+        {
+          hash: "0".repeat(64),
+          planHash: "probe",
+          alias: "probe",
+          compilerVersion: "0.0.0",
+          parameters: [],
+          columns: [{ name: "n", type: "Int32" }],
+          route: `/q/${"0".repeat(64)}`,
+        },
+      ],
+    },
+    { url: "https://example.invalid" },
+  );
 const sampleTable = () =>
   new TableImpl(
     1,
@@ -90,6 +111,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   TableHandle: ["Catalog and connection", () => model.table("probe", "listed")],
   SemanticModel: ["Catalog and connection", semanticSample],
   SemanticTable: ["Catalog and connection", () => semanticSample().db["probe"]!["listed"]],
+  SealedClient: ["Catalog and connection", sealedSample],
   Table: ["Results", sampleTable],
   Column: ["Results", () => sampleTable().col("n")],
   DecimalValue: ["Results", () => new DecimalValueImpl(1234n, 2)],
@@ -117,6 +139,12 @@ const elsewhere: Record<string, { readonly entry: string; readonly group: string
   validateRequest: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
   fromRequest: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
   semanticOverlay: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
+  verifyManifest: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  bindSealedParams: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  createEndpointTransport: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  createSealedClient: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  seal: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
+  pruneHashes: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
 };
 /** Namespaces whose members are counted one by one, so the namespace itself is not. */
 const namespaces = new Set(["t", "law", "build"]);
