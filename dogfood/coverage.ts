@@ -187,7 +187,7 @@ const WAITS: Waits = [
   [230, "T2", ["DateAccessors.dt.floor"]],
   [236, "R2", ["Frame.checkCausal"]],
   [237, "P2", ["Builders.planOf", "Builders.exprOf", "Builders.frame", "Builders.row", "Builders.agg"]],
-  [47, "M3", ["Frame.values", "Frame.describe", "Connection.observe"]],
+  [47, "M3", ["Connection.observe"]],
   [49, "M5", ["toLocal", "LocalFrame.*"]],
 ];
 

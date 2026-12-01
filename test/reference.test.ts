@@ -116,6 +116,8 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.schema": "asks the server for the result schema, not a part of a plan: test/terminals.test.ts holds it",
   "Frame.estimate": "asks the server for a query cost estimate, not a part of a plan: test/terminals.test.ts holds it",
   "Frame.explain": "asks the server for an EXPLAIN plan, not a part of a plan: test/terminals.test.ts holds it",
+  "Frame.values": "bounded discovery terminal returning distinct/counted column values (§4.4, §4.5): test/m3.test.ts holds it",
+  "Frame.describe": "bounded discovery terminal returning per-column summary profile (§4.4, §4.5): test/m3.test.ts holds it",
   "Frame.collect": "executes a plan and returns a Table, not a part of a plan: test/terminals.test.ts holds it",
   "Frame.head": "executes a bounded prefix of a plan, not a part of a plan: test/terminals.test.ts holds it to L6",
   "Frame.show": "prints a bounded preview of a plan, not a part of a plan: test/terminals.test.ts holds it to L6",
