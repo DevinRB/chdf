@@ -83,6 +83,8 @@ export interface Bound {
 export interface Seen {
   readonly frames: WeakMap<object, readonly Col[]>;
   readonly types: WeakMap<object, RType | null>;
+  readonly facts: WeakMap<object, Facts>;
+  readonly proofs: WeakMap<object, Proof>;
 }
 
 export interface Compiled {
@@ -651,11 +653,31 @@ class Printer {
   /** The plan as written, and where each node pass 2 made stands in it: the source map speaks of that plan (spec §10). */
   readonly #written: PlanNode;
   readonly #origin: ReadonlyMap<object, Origin>;
+  /** Per-node live output columns from pass 2 projection pushdown; absent when rewrites are off or no column is pruned. */
+  readonly #live: ReadonlyMap<PlanNode, ReadonlySet<string>> | undefined;
 
-  constructor(bound: Bound, written: PlanNode = bound.root, origin: ReadonlyMap<object, Origin> = new Map()) {
+  constructor(
+    bound: Bound,
+    written: PlanNode = bound.root,
+    origin: ReadonlyMap<object, Origin> = new Map(),
+    live?: ReadonlyMap<PlanNode, ReadonlySet<string>>,
+  ) {
     this.bound = bound;
     this.#written = written;
     this.#origin = origin;
+    this.#live = live;
+  }
+
+  /** Prune dead columns from `stage.cols` using pass 2 liveness, preserving DISTINCT and keyless-aggregation invariants. */
+  #prune(stage: Stage, node: PlanNode): void {
+    const live = this.#live?.get(node);
+    if (!live || stage.distinct || stage.dynamic || stage.cols.length <= 1) return;
+    const kept = stage.cols.filter((c) => live.has(c.name));
+    if (stage.group && stage.group.keys.length === 0 && !kept.some((c) => c.measure)) {
+      const m = stage.cols.find((c) => c.measure);
+      if (m) kept.push(m);
+    }
+    if (kept.length > 0 && kept.length < stage.cols.length) stage.cols = kept;
   }
 
   /** The SQL of a plan. */
@@ -688,7 +710,10 @@ class Printer {
     const ats: At[] = [top];
     for (let i = 1; i < chain.length; i++) ats.push(this.#down(chain[i - 1]!, ats[i - 1]!, chain[i - 1]!.kind === "join" ? "left" : "source", chain[i]!));
     let stage: Stage | undefined;
-    for (let i = chain.length - 1; i >= 0; i--) stage = this.#verb(chain[i]!, ats[i]!, stage);
+    for (let i = chain.length - 1; i >= 0; i--) {
+      stage = this.#verb(chain[i]!, ats[i]!, stage);
+      this.#prune(stage, chain[i]!);
+    }
     return stage!;
   }
 
@@ -807,15 +832,21 @@ class Printer {
   }
 
   #verb(node: PlanNode, at: At, stage: Stage | undefined): Stage {
+    const keepCols = (allCols: readonly Col[]): readonly Col[] => {
+      const live = this.#live?.get(node);
+      if (!live || allCols.length <= 1) return allCols;
+      const kept = allCols.filter((c) => live.has(c.name));
+      return kept.length ? kept : [allCols[0]!];
+    };
     if (node.kind === "scan") {
       const name = sourceKey(node.database, node.table);
-      const cols = this.bound.sources.get(name) ?? [];
-      const opened = this.#open(span(at, name), cols, at);
-      if (cols.length === 0) opened.dynamic = true;
+      const allCols = this.bound.sources.get(name) ?? [];
+      const opened = this.#open(span(at, name), keepCols(allCols), at);
+      if (allCols.length === 0) opened.dynamic = true;
       // On 26.8 without the analyzer, a filter that folds to a constant is named by its text (`0`, `false`, `_CAST(0, 'UInt8')`),
       // and a column of the table with that name is taken for it: wrong rows (experiment E16). A table with a column named as an
       // expression could be is read in a stage that only moves its columns to internal names (decision 0039, point 10).
-      if (opened.cols.some((c) => !SAFE.test(c.input!) || LITERAL.test(c.input!))) opened.sealed = true;
+      if (allCols.some((c) => !SAFE.test(c.name) || LITERAL.test(c.name))) opened.sealed = true;
       return opened;
     }
     if (node.kind === "view") {
@@ -834,7 +865,7 @@ class Printer {
       const tupleType = `Array(Tuple(${node.columns.map(([, typeStr]) => typeText(typeStr)).join(", ")}))`;
       const selectCols = node.columns.map(([colName], i) => `${i ? ", " : ""}_r.${i + 1} AS ${quote(colName)}`).join("");
       const source = span(at, `(SELECT ${selectCols} FROM (SELECT arrayJoin(${slot(node.param, tupleType)}) AS _r))`);
-      return this.#open(source, cols, at);
+      return this.#open(source, keepCols(cols), at);
     }
     if (node.kind === "rawQuery") {
       const empty = this.#open("", [], at);
@@ -846,34 +877,34 @@ class Printer {
       return opened;
     }
     if (!stage) return defect(node.kind);
+    const live = this.#live?.get(node);
+    const keepEntries = (list: readonly (readonly [string, Node])[]) =>
+      list.map((entry, i) => [entry[0], entry[1], i] as const).filter(([name]) => !live || live.has(name));
     switch (node.kind) {
-      case "filter": {
-        // Before a grouping a predicate is in WHERE, after one in HAVING. A filter after a sort joins: filtered and then ordered is the same rows.
-        // After a grouping with no key it opens a stage: 26.8 without the analyzer moves a HAVING that names no reduction in front of
-        // the aggregation, where the one row of no rows is still made (experiment E16, decision 0039, point 10).
+      case "filter":
         return this.#filter(stage, at, node.predicates, "predicates", node);
-      }
       case "project": {
-        // A projection changes neither which rows there are nor their order, so it joins after a sort or a limit.
+        const kept = keepEntries(node.exprs);
         const replaced = new Set(node.exprs.map(([name]) => name));
+        if (node.mode === "assign" && kept.length === 0) return stage;
         const s0 = stage;
-        const carried = node.exprs.some(([, expr]) => expr.kind === "col" && this.#col(s0, expr.name).measure) || (node.mode === "assign" && stage.cols.some((c) => c.measure && !replaced.has(c.name)));
-        // Named as it is, a column is moved; inside any other expression it is used.
-        const inside = uses(node.exprs.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1);
+        const carried = kept.some(([, expr]) => expr.kind === "col" && this.#col(s0, expr.name).measure) || (node.mode === "assign" && stage.cols.some((c) => c.measure && !replaced.has(c.name)));
+        const inside = uses(kept.flatMap(([, expr]) => (expr.kind === "col" ? [] : [expr])), 1);
         const mark = { verbs: stage.verbs, last: stage.last };
-        // A window is over the rows of its stage: after a grouping or a limit those are the next stage's (S17). After a sort too:
-        // the window gives its rows in another order, so the sort is carried to the next stage, after the window (#253).
-        const windows = node.exprs.some(([, expr]) => holdsWindow(expr));
+        const windows = kept.some(([, expr]) => holdsWindow(expr));
         if (windows && stage.ordered && !stage.order && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
         const joined = windows && (stage.distinct || stage.group || stage.limit || stage.order || !this.#aggregates(stage, carried))
           ? this.#closeForWindow(stage, at)
-          : this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(node.exprs.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name), inside);
+          : this.#join(stage, at, !stage.distinct && this.#aggregates(stage, carried), uses(kept.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name) && (!live || live.has(c.name)), inside);
         return this.#naming(joined, s0, mark, at, (s) => {
-          const made = node.exprs.map(([name, expr], i) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
+          const made = kept.map(([name, expr, i]) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
           if (node.mode === "select") { s.cols = made; delete s.dynamic; }
           else {
-            const byName = new Map(made.map((c) => [c.name, c]));
-            s.cols = [...s.cols.map((c) => byName.get(c.name) ?? c), ...made.filter((c) => !s.cols.some((old) => old.name === c.name))];
+            const byName = new Map([...s.cols.map((c) => [c.name, c] as const), ...made.map((c) => [c.name, c] as const)]);
+            const order = this.bound.seen.frames.get(node);
+            s.cols = order?.length
+              ? order.flatMap((col) => { const c = byName.get(col.name); return c ? [c] : []; })
+              : [...s.cols.map((c) => byName.get(c.name) ?? c), ...made.filter((c) => !s.cols.some((old) => old.name === c.name))];
           }
         });
       }
@@ -881,21 +912,20 @@ class Printer {
       case "rename":
         return this.#move(stage, at, new Set(node.kind === "drop" ? node.names : []), new Map(node.kind === "rename" ? node.pairs : []));
       case "aggregate": {
-        // A key is written in GROUP BY and in the projection, and in WHERE too when its NULLs are dropped and it can be NULL.
+        const keptMeasures = keepEntries(node.measures);
         const s1 = stage;
         const used = new Map<string, number>();
         for (const [, expr] of node.keys) uses([expr], node.dropNullKeys && (expr.kind !== "col" || this.#col(s1, expr.name).rt.nullable) ? 3 : 2, used);
-        uses(node.measures.map(([, expr]) => expr), 1, used, (name) => this.#col(s1, name).rt.kind === "decimal");
+        uses(keptMeasures.map(([, expr]) => expr), 1, used, (name) => this.#col(s1, name).rt.kind === "decimal");
         const mark = { verbs: stage.verbs, last: stage.last };
         const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit, used, () => false);
         return this.#naming(joined, s1, mark, at, (s) => {
           const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
           if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
-          const measures = node.measures.map(([name, expr], i): Column => {
+          const measures = keptMeasures.map(([name, expr, i]): Column => {
             const made = this.#column(name, expr, below(at, "measures", i, 1), at, s);
             return expr.kind === "agg" || expr.kind === "aggCall" ? { ...made, measure: true } : made;
           });
-          // A float key is grouped by what it means, not by its bits (S5).
           const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
           s.group = { at, keys: grouped.map((key) => this.#value(key, s)) };
           s.cols = [...grouped, ...measures];
@@ -905,13 +935,6 @@ class Printer {
       case "distinct":
         return this.#distinct(stage, at);
       case "sort": {
-        // A sort after a sort replaces it: the order among ties is arbitrary (S1, S2), so the earlier order cannot show.
-        // It joins a stage that holds DISTINCT only when every output is a scalar. With ORDER BY beside it, 26.8 tells the rows
-        // of DISTINCT apart by comparing them, so an array or a map that holds NaN or both zeros is fewer rows than DISTINCT alone
-        // makes, which tells them apart by their bits (conformance run 46043276978, decision 0039). A scalar float is written
-        // as its S5 key, where the two agree.
-        // After a window it opens a stage: 26.8 without the analyzer evaluates the windows of a SELECT in a step that does not
-        // carry what ORDER BY reads, and refuses an expression of it (error 47, conformance of #253).
         stage = this.#join(stage, at, !stage.limit && !stage.windowed && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
         const s = stage;
         const parts = node.keys.map((key, i) => ({ ...this.expr(key.expr, below(at, "keys", i, "expr"), s), suffix: ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}` }));
@@ -1032,9 +1055,10 @@ class Printer {
       return { ...c, sql: span(at, ...(node.how === "left" ? ["if(", r.seen!, " = 1, ", later, ", ", c.sql!, ")"] : [later])), size: 3, named: at };
     });
     if (node.how === "inner" || node.how === "left") {
+      const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : undefined;
       for (const c of r.cols.values()) {
         if (keys.has(c.name) || c.name === SEEN) continue;
-        const name = l.cols.has(c.name) ? c.name + node.rightSuffix : c.name;
+        const name = (leftSchema?.size ? leftSchema.has(c.name) : l.cols.has(c.name)) ? c.name + node.rightSuffix : c.name;
         cols.push(node.how === "left" ? { ...c, name, rt: nullable(c.rt), sql: span(at, "if(", r.seen!, " = 1, ", c.sql!, ", NULL)"), size: 2, named: at } : { ...c, name, named: at });
       }
     }
@@ -1415,30 +1439,29 @@ class Printer {
       case "builtin": {
         // UTF-8 aware (S19, §5.1): `.str` operates by character, `.bytes` by byte. FixedString keeps padding bytes via `substring(x, 1)` (#212).
         const hay = this.expr(node.args[0]!, below(at, "args", 0), stage);
-        const textOf = (e: Typed): Frag => (/FixedString\(/.test(e.rt.text) ? ["substring(", e.sql, ", 1)"] : e.sql);
+        const text = /FixedString\(/.test(hay.rt.text) ? ["substring(", hay.sql, ", 1)"] : hay.sql;
         const argAt = (i: number): Typed => this.expr(node.args[i]!, below(at, "args", i), stage);
+        const call1 = (fn: string, a: Frag, rt: RType): Typed => ({ sql: [`${fn}(`, a, ")"], rt });
+        const call2 = (fn: string, a: Frag, rt: RType): Typed => ({ sql: [`${fn}(`, a, ", ", argAt(1).sql, ")"], rt });
+        const n = hay.rt.nullable;
         switch (node.name) {
-          case "str.len": return { sql: ["lengthUTF8(", textOf(hay), ")"], rt: nullable(UINT64, hay.rt.nullable) };
-          case "str.lower": return { sql: ["lowerUTF8(", textOf(hay), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
-          case "str.upper": return { sql: ["upperUTF8(", textOf(hay), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
-          case "str.slice": {
-            const start = argAt(1);
-            const len = node.args[2] ? argAt(2) : undefined;
-            return { sql: ["substringUTF8(", textOf(hay), ", ", start.sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
-          }
-          case "str.startsWith": return { sql: ["startsWith(", hay.sql, ", ", argAt(1).sql, ")"], rt: nullable(BOOL, hay.rt.nullable) };
-          case "str.endsWith": return { sql: ["endsWith(", textOf(hay), ", ", argAt(1).sql, ")"], rt: nullable(BOOL, hay.rt.nullable) };
-          case "str.contains": return { sql: ["(position(", textOf(hay), ", ", argAt(1).sql, ") > 0)"], rt: nullable(BOOL, hay.rt.nullable) };
-          case "str.like": return { sql: ["like(", textOf(hay), ", ", argAt(1).sql, ")"], rt: nullable(BOOL, hay.rt.nullable) };
-          case "bytes.len": return { sql: ["length(", hay.sql, ")"], rt: nullable(UINT64, hay.rt.nullable) };
+          case "str.len": return call1("lengthUTF8", text, nullable(UINT64, n));
+          case "str.lower": return call1("lowerUTF8", text, nullable(t.String.rt, n));
+          case "str.upper": return call1("upperUTF8", text, nullable(t.String.rt, n));
+          case "bytes.len": return call1("length", hay.sql, nullable(UINT64, n));
+          case "arr.len": return call1("length", hay.sql, UINT64);
+          case "str.startsWith": return call2("startsWith", hay.sql, nullable(BOOL, n));
+          case "str.endsWith": return call2("endsWith", text, nullable(BOOL, n));
+          case "str.like": return call2("like", text, nullable(BOOL, n));
+          case "str.contains": return { sql: ["(position(", text, ", ", argAt(1).sql, ") > 0)"], rt: nullable(BOOL, n) };
+          case "str.slice":
           case "bytes.slice": {
-            const start = argAt(1);
             const len = node.args[2] ? argAt(2) : undefined;
-            return { sql: ["substring(", hay.sql, ", ", start.sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
+            const fn = node.name === "str.slice" ? "substringUTF8" : "substring";
+            return { sql: [`${fn}(`, node.name === "str.slice" ? text : hay.sql, ", ", argAt(1).sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, n) };
           }
-          case "arr.len": return { sql: ["length(", hay.sql, ")"], rt: UINT64 };
-          case "arr.at": return { sql: ["arrayElementOrNull(", hay.sql, ", ", argAt(1).sql, ")"], rt: nullable(hay.rt.item ?? UNKNOWN) };
-          case "arr.contains": return { sql: ["has(", hay.sql, ", ", argAt(1).sql, ")"], rt: BOOL };
+          case "arr.at": return call2("arrayElementOrNull", hay.sql, nullable(hay.rt.item ?? UNKNOWN));
+          case "arr.contains": return call2("has", hay.sql, BOOL);
           case "arr.map":
           case "arr.filter": {
             const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
@@ -1446,18 +1469,12 @@ class Printer {
             const prev = this.#vars.get(paramName);
             this.#vars.set(paramName, hay.rt.item ?? UNKNOWN);
             let body: Typed;
-            try {
-              body = this.expr(lam.body, below(at, "args", 1, "body"), stage);
-            } finally {
-              if (prev === undefined) this.#vars.delete(paramName);
-              else this.#vars.set(paramName, prev);
-            }
-            const lamParam = `${RESERVED}${paramName}`;
-            if (node.name === "arr.map") return { sql: ["arrayMap(", lamParam, " -> ", body.sql, ", ", hay.sql, ")"], rt: arrayOf(body.rt) };
-            const cond: Frag = body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql;
-            return { sql: ["arrayFilter(", lamParam, " -> ", cond, ", ", hay.sql, ")"], rt: hay.rt };
+            try { body = this.expr(lam.body, below(at, "args", 1, "body"), stage); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
+            const lp = `${RESERVED}${paramName}`;
+            if (node.name === "arr.map") return { sql: ["arrayMap(", lp, " -> ", body.sql, ", ", hay.sql, ")"], rt: arrayOf(body.rt) };
+            return { sql: ["arrayFilter(", lp, " -> ", body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql, ", ", hay.sql, ")"], rt: hay.rt };
           }
-          case "keys": return { sql: ["mapKeys(", hay.sql, ")"], rt: arrayOf(nullable(hay.rt.key ?? UNKNOWN, false)) };
+          case "keys": return call1("mapKeys", hay.sql, arrayOf(nullable(hay.rt.key ?? UNKNOWN, false)));
           default: return defect(node.name);
         }
       }
@@ -2128,8 +2145,9 @@ export function print(
   now?: bigint,
   codec: Codec = "row_binary",
   checks: readonly CompiledCheck[] = [],
+  live?: ReadonlyMap<PlanNode, ReadonlySet<string>>,
 ): Compiled {
-  const printer = new Printer(bound, written?.bound.root, written?.origin);
+  const printer = new Printer(bound, written?.bound.root, written?.origin, live);
   const { sql, spans } = render(printer.build(bound.root));
   const root = written?.bound.root ?? bound.root;
   // Stage 5 transport projection (§9.3): cast opaque output columns to text; identical to `sql` when none is opaque.

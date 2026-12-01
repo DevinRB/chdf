@@ -14,18 +14,21 @@ import { getArrowCodec } from "./codec.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 
 /** Overflow mode -> [settingName, limitSettingNames]. */
-const OVERFLOW_SPEC: readonly (readonly [OverflowMode, string, readonly string[]])[] = [
-  ["result", "result_overflow_mode", ["max_result_rows", "max_result_bytes"]],
-  ["read", "read_overflow_mode", ["max_rows_to_read", "max_bytes_to_read"]],
-  ["read_leaf", "read_overflow_mode_leaf", ["max_rows_to_read_leaf", "max_bytes_to_read_leaf"]],
-  ["timeout", "timeout_overflow_mode", ["max_execution_time"]],
-  ["group_by", "group_by_overflow_mode", ["max_rows_to_group_by", "max_bytes_before_external_group_by"]],
-  ["sort", "sort_overflow_mode", ["max_rows_to_sort", "max_bytes_to_sort"]],
-  ["join", "join_overflow_mode", ["max_rows_in_join", "max_bytes_in_join"]],
-  ["distinct", "distinct_overflow_mode", ["max_rows_in_distinct", "max_bytes_in_distinct"]],
-  ["set", "set_overflow_mode", ["max_rows_in_set", "max_bytes_in_set"]],
-  ["transfer", "transfer_overflow_mode", ["max_rows_to_transfer", "max_bytes_to_transfer"]],
-];
+const lim = (prep: "to" | "in", k: string): readonly string[] => [`max_rows_${prep}_${k}`, `max_bytes_${prep}_${k}`];
+const OVERFLOW_SPEC: readonly (readonly [OverflowMode, string, readonly string[]])[] = (
+  [
+    ["result", ["max_result_rows", "max_result_bytes"]],
+    ["read", lim("to", "read")],
+    ["read_leaf", lim("to", "read_leaf"), "read_overflow_mode_leaf"],
+    ["timeout", ["max_execution_time"]],
+    ["group_by", ["max_rows_to_group_by", "max_bytes_before_external_group_by"]],
+    ["sort", lim("to", "sort")],
+    ["join", lim("in", "join")],
+    ["distinct", lim("in", "distinct")],
+    ["set", lim("in", "set")],
+    ["transfer", lim("to", "transfer")],
+  ] as const
+).map(([m, ls, s]) => [m, s ?? `${m}_overflow_mode`, ls] as const);
 
 const FEATURE_SETTINGS: readonly string[] = [
   "framing_output_format",
@@ -169,76 +172,20 @@ export function defaultCapabilities(overrides: Partial<Capabilities> = {}): Capa
 /** Build `DoctorReport` with every fallback, its reason, and the ClickHouse profile statement to close it (§9.1). */
 export function buildDoctorReport(capabilities: Capabilities): DoctorReport {
   const fallbacks: { readonly capability: string; readonly using: string; readonly reason: string; readonly fix?: string }[] = [];
+  const add = (capability: string, using: string, reason: string, fix?: string): void => void fallbacks.push(Object.freeze({ capability, using, reason, ...(fix ? { fix } : {}) }));
+  const alter = (s: string): string => `ALTER SETTINGS PROFILE <profile> SETTINGS ${s}`;
 
-  if (!capabilities.headersReadable) {
-    fallbacks.push(Object.freeze({
-      capability: "Response headers",
-      using: "Structural failure detection without summary row count",
-      reason: "Origin cannot read X-ClickHouse-* headers (CORS Access-Control-Expose-Headers).",
-      fix: "Configure CORS Access-Control-Expose-Headers: X-ClickHouse-Summary, X-ClickHouse-Exception-Code, X-ClickHouse-Exception-Tag, X-ClickHouse-Query-Id, X-ClickHouse-Timezone",
-    }));
-  }
-  if (!capabilities.framedResponses) {
-    fallbacks.push(Object.freeze({
-      capability: "Framed responses",
-      using: "Tag scanning and buffered wait_end_of_query=1",
-      reason: "framing_output_format is absent or not changeable by this identity.",
-      fix: "ALTER SETTINGS PROFILE <profile> SETTINGS framing_output_format CHANGEABLE_IN_READONLY",
-    }));
-  }
-  if (!capabilities.exceptionTag) {
-    fallbacks.push(Object.freeze({
-      capability: "Exception tag",
-      using: "Structural exception block matching",
-      reason: "X-ClickHouse-Exception-Tag header was not readable.",
-      fix: "Expose X-ClickHouse-Exception-Tag in Access-Control-Expose-Headers",
-    }));
-  }
-  if (capabilities.codec === "row_binary") {
-    fallbacks.push(Object.freeze({
-      capability: "ArrowStream codec",
-      using: "RowBinaryWithNamesAndTypes (buffered)",
-      reason: getArrowCodec()
-        ? "Server Arrow compression setting could not be changed."
-        : 'Optional "chdf/arrow" entry point is not imported.',
-      fix: getArrowCodec()
-        ? "ALTER SETTINGS PROFILE <profile> SETTINGS output_format_arrow_compression_method = 'none' CHANGEABLE_IN_READONLY"
-        : 'import "chdf/arrow"',
-    }));
-  }
-  if (!capabilities.dictionaryEncoding) {
-    fallbacks.push(Object.freeze({
-      capability: "Dictionary-encoded LowCardinality",
-      using: "Plain UTF-8 strings",
-      reason: "output_format_arrow_low_cardinality_as_dictionary is not changeable.",
-      fix: "ALTER SETTINGS PROFILE <profile> SETTINGS output_format_arrow_low_cardinality_as_dictionary = 1 CHANGEABLE_IN_READONLY",
-    }));
-  }
-  if (!capabilities.serverQueryCache) {
-    fallbacks.push(Object.freeze({
-      capability: "Server query cache",
-      using: "Client cache only",
-      reason: "use_query_cache is not changeable by this identity.",
-      fix: "ALTER SETTINGS PROFILE <profile> SETTINGS use_query_cache CHANGEABLE_IN_READONLY",
-    }));
-  }
-  if (capabilities.cancel !== "on-disconnect") {
-    fallbacks.push(Object.freeze({
-      capability: "Cancel on disconnect",
-      using: capabilities.cancel === "kill-query" ? "KILL QUERY" : "Client abort only (query may still run)",
-      reason: "cancel_http_readonly_queries_on_client_close is off and not changeable.",
-      fix: "ALTER SETTINGS PROFILE <profile> SETTINGS cancel_http_readonly_queries_on_client_close = 1",
-    }));
-  }
+  if (!capabilities.headersReadable) add("Response headers", "Structural failure detection without summary row count", "Origin cannot read X-ClickHouse-* headers (CORS Access-Control-Expose-Headers).", "Configure CORS Access-Control-Expose-Headers: X-ClickHouse-Summary, X-ClickHouse-Exception-Code, X-ClickHouse-Exception-Tag, X-ClickHouse-Query-Id, X-ClickHouse-Timezone");
+  if (!capabilities.framedResponses) add("Framed responses", "Tag scanning and buffered wait_end_of_query=1", "framing_output_format is absent or not changeable by this identity.", alter("framing_output_format CHANGEABLE_IN_READONLY"));
+  if (!capabilities.exceptionTag) add("Exception tag", "Structural exception block matching", "X-ClickHouse-Exception-Tag header was not readable.", "Expose X-ClickHouse-Exception-Tag in Access-Control-Expose-Headers");
+  if (capabilities.codec === "row_binary") add("ArrowStream codec", "RowBinaryWithNamesAndTypes (buffered)", getArrowCodec() ? "Server Arrow compression setting could not be changed." : 'Optional "chdf/arrow" entry point is not imported.', getArrowCodec() ? alter("output_format_arrow_compression_method = 'none' CHANGEABLE_IN_READONLY") : 'import "chdf/arrow"');
+  if (!capabilities.dictionaryEncoding) add("Dictionary-encoded LowCardinality", "Plain UTF-8 strings", "output_format_arrow_low_cardinality_as_dictionary is not changeable.", alter("output_format_arrow_low_cardinality_as_dictionary = 1 CHANGEABLE_IN_READONLY"));
+  if (!capabilities.serverQueryCache) add("Server query cache", "Client cache only", "use_query_cache is not changeable by this identity.", alter("use_query_cache CHANGEABLE_IN_READONLY"));
+  if (capabilities.cancel !== "on-disconnect") add("Cancel on disconnect", capabilities.cancel === "kill-query" ? "KILL QUERY" : "Client abort only (query may still run)", "cancel_http_readonly_queries_on_client_close is off and not changeable.", alter("cancel_http_readonly_queries_on_client_close = 1"));
   for (const ov of capabilities.overflow) {
     if (ov.canTruncate) {
       const settingName = OVERFLOW_SPEC.find(([m]) => m === ov.mode)?.[1] ?? `${ov.mode}_overflow_mode`;
-      fallbacks.push(Object.freeze({
-        capability: `Overflow mode (${ov.mode})`,
-        using: `meta.complete = "unknown" (${ov.value}, limit ${ov.limit})`,
-        reason: `${settingName} is "${ov.value}" with finite limit ${ov.limit} and cannot be set to "throw".`,
-        fix: `ALTER SETTINGS PROFILE <profile> SETTINGS ${settingName} = 'throw'`,
-      }));
+      add(`Overflow mode (${ov.mode})`, `meta.complete = "unknown" (${ov.value}, limit ${ov.limit})`, `${settingName} is "${ov.value}" with finite limit ${ov.limit} and cannot be set to "throw".`, alter(`${settingName} = 'throw'`));
     }
   }
 

@@ -245,8 +245,8 @@ class Binder {
   #sides: { readonly left: Fr["c"]; readonly right: Fr["c"] } | undefined;
   /** Bound lambda element variables currently in scope during arr.map/arr.filter binding. */
   readonly #vars = new Map<string, Ex>();
-  /** What pass 2 asks of the plan, as this pass bound it: the columns of each plan node, and the type of each expression node. */
-  readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap() };
+  /** What pass 2 asks of the plan, as this pass bound it: columns, types, roles, and proofs of each plan node. */
+  readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap(), facts: new WeakMap(), proofs: new WeakMap() };
 
   /** The server's functions, as each catalog the plan's tables come from lists them (§3.1 rule 8). */
   readonly #functions: ReadonlySet<Functions>;
@@ -401,68 +401,39 @@ class Binder {
       case "builtin": {
         const hay = ex(node.args[0]!);
         const dyn = hay as unknown as Record<string, Call>;
-        switch (node.name) {
-          case "str.len":
-          case "str.lower":
-          case "str.upper":
-            return dyn["str"]![node.name.slice(4)]!();
-          case "str.slice":
-          case "bytes.slice": {
-            const [ns, method] = node.name.split(".") as [string, string];
-            const start = BigInt((node.args[1] as Extract<Node, { kind: "lit" }>).value as string);
-            const len = node.args[2] ? BigInt((node.args[2] as Extract<Node, { kind: "lit" }>).value as string) : undefined;
-            return dyn[ns]![method]!(start, len);
-          }
-          case "str.startsWith":
-          case "str.contains": {
-            let needle = node.args[1]!;
-            if (needle.kind === "param" && needle.type === undefined) {
-              needle = Object.freeze({ ...needle, type: "String" });
-              nodeType.set(needle, t.String.rt);
-            }
-            return stringTest(node.name, hay, ex(needle));
-          }
-          case "str.endsWith":
-          case "str.like":
-            return dyn["str"]![node.name.slice(4)]!((node.args[1] as Extract<Node, { kind: "lit" }>).value);
-          case "bytes.len":
-            return dyn["bytes"]!["len"]!();
-          case "arr.len":
-            return dyn["arr"]!["len"]!();
-          case "arr.at": {
-            if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
-            if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !SCALAR_KIND.test(hay.rt.item!.kind)) return notYet(`Compiling arr.at() on Array of non-scalar ${hay.rt.item!.text || hay.rt.item!.kind}`);
-            return dyn["arr"]!["at"]!(BigInt((node.args[1] as Extract<Node, { kind: "lit" }>).value as string));
-          }
-          case "arr.contains": {
-            if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
-            const item = hay.rt.item ?? ANY;
-            const val = this.ex(node.args[1]!, c, false, item);
-            if (item.kind !== "any" && val.rt.text !== item.text) {
-              return fail("E-TYPE", `arr.contains value must be ${item.text}, not ${val.rt.text || val.rt.kind}.`);
-            }
-            return new Ex(node, hay.grain, t.Bool.rt, false);
-          }
-          case "arr.map":
-          case "arr.filter": {
-            const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
-            const paramName = lam.params[0]!;
-            return dyn["arr"]![node.name.slice(4)]!((elem: Ex) => {
-              const prev = this.#vars.get(paramName);
-              this.#vars.set(paramName, elem);
-              try {
-                return this.ex(lam.body, c, false);
-              } finally {
-                if (prev === undefined) this.#vars.delete(paramName);
-                else this.#vars.set(paramName, prev);
-              }
-            });
-          }
-          case "keys":
-            return hay.keys();
-          default:
-            return notYet(`Compiling ${node.name}()`);
+        const [ns, method] = node.name.split(".") as [string, string | undefined];
+        const litVal = (i: number) => (node.args[i] as Extract<Node, { kind: "lit" }>).value;
+        if (/^(str\.(len|lower|upper)|bytes\.len|arr\.len)$/.test(node.name)) return dyn[ns]![method!]!();
+        if (node.name === "keys") return hay.keys();
+        if (node.name === "str.endsWith" || node.name === "str.like") return dyn[ns]![method!]!(litVal(1));
+        if (node.name === "str.slice" || node.name === "bytes.slice") return dyn[ns]![method!]!(BigInt(litVal(1) as string), node.args[2] ? BigInt(litVal(2) as string) : undefined);
+        if (node.name === "str.startsWith" || node.name === "str.contains") {
+          let needle = node.args[1]!;
+          if (needle.kind === "param" && needle.type === undefined) { needle = Object.freeze({ ...needle, type: "String" }); nodeType.set(needle, t.String.rt); }
+          return stringTest(node.name, hay, ex(needle));
         }
+        if (node.name === "arr.at") {
+          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+          if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !SCALAR_KIND.test(hay.rt.item!.kind)) return notYet(`Compiling arr.at() on Array of non-scalar ${hay.rt.item!.text || hay.rt.item!.kind}`);
+          return dyn["arr"]!["at"]!(BigInt(litVal(1) as string));
+        }
+        if (node.name === "arr.contains") {
+          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+          const item = hay.rt.item ?? ANY;
+          const val = this.ex(node.args[1]!, c, false, item);
+          if (item.kind !== "any" && val.rt.text !== item.text) return fail("E-TYPE", `arr.contains value must be ${item.text}, not ${val.rt.text || val.rt.kind}.`);
+          return new Ex(node, hay.grain, t.Bool.rt, false);
+        }
+        if (node.name === "arr.map" || node.name === "arr.filter") {
+          const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
+          const paramName = lam.params[0]!;
+          return dyn["arr"]![method!]!((elem: Ex) => {
+            const prev = this.#vars.get(paramName);
+            this.#vars.set(paramName, elem);
+            try { return this.ex(lam.body, c, false); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
+          });
+        }
+        return notYet(`Compiling ${node.name}()`);
       }
       case "decimalDiv": {
         // The node states what `div` works out from the types: a quotient the builders did not write, at another scale or
@@ -583,8 +554,13 @@ class Binder {
       return notYet(`Compiling ${node.kind}()`);
     }
     let frame = new Fr(node, cols, this.#sources, NONE);
-    this.seen.frames.set(node, frame.cols);
-    for (let next = chain.pop(); next; next = chain.pop()) this.seen.frames.set(next, (frame = this.#step(frame, next)).cols);
+    const recordSeen = (at: PlanNode, fr: Fr): void => {
+      this.seen.frames.set(at, fr.cols);
+      this.seen.facts.set(at, factsOf(fr));
+      this.seen.proofs.set(at, proofOf(fr));
+    };
+    recordSeen(node, frame);
+    for (let next = chain.pop(); next; next = chain.pop()) recordSeen(next, (frame = this.#step(frame, next)));
     return frame;
   }
 
@@ -789,13 +765,38 @@ export function compile(
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
   // A rule asks what pass 1 found, and is never answered by binding a part of the plan again: under other rules than the plan's,
   // that could refuse what the plan allows, and done for each filter it would cost the square of the plan's length (L13).
-  const { frames, types } = bound.seen;
+  const { frames, types, facts, proofs } = bound.seen;
   const rewritten = rewrite(root, testing.rules ?? RULES, {
     names: (node) => {
       const cols = frames.get(node);
       return cols ? cols.map((col) => col.name) : fail("E-INTERNAL", `Pass 2 asked for the columns of a ${node.kind} that pass 1 did not bind.`, { suggestion: fixFor("E-INTERNAL") });
     },
     failable: (predicate) => failable(predicate, (part) => types.get(part)),
+    canSemi: (join, deduped) => {
+      if (join.how !== "inner" || join.knownAt !== undefined) return false;
+      if (join.where.some((one) => sidesOf(one).size > 1 || failable(one, (part) => types.get(part)))) return false;
+      const lf = facts.get(join.left);
+      const rf = facts.get(join.right);
+      const lp = proofs.get(join.left);
+      const rp = proofs.get(join.right);
+      if (!lf || !rf || !lp || !rp) return false;
+      // Right-side measures/dimensions have different drop reasons in `inner` vs `semi` (roles.ts).
+      if (rf.roles.measures?.length || rf.roles.dimensions?.length) return false;
+      const found = meets(join, rp, rf);
+      if (found?.verdict === "proved") return true;
+      if (join.validate) {
+        if (found?.source && join.expect !== "1:1" && join.expect !== "m:1") return false;
+        return !lp.unique.some((u) => u.verdict === "proved");
+      }
+      if (!deduped) return false;
+      if (found?.source && join.expect !== "1:1" && join.expect !== "m:1") return false;
+      const againLeft = !found && join.expect !== "1:1" && join.expect !== "m:1";
+      if (againLeft) {
+        if (lf.roles.entityKeys || lf.roles.uniqueOrder || lf.roles.tieBreakSeq) return false;
+        if (lf.roles.measures?.some(([, m]) => m.kind === "additive")) return false;
+      }
+      return lp.unique.length === 0;
+    },
   });
   let again: Bound;
   try {
@@ -804,16 +805,17 @@ export function compile(
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
     return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.message})`, { suggestion: fixFor("E-INTERNAL") });
   }
-  if (again === bound) return print(bound, quantize, undefined, now, codec, checks);
+  if (again === bound) return print(bound, quantize, undefined, now, codec, checks, rewritten.live);
   confirm(bound, again);
-  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec, checks);
+  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec, checks, rewritten.live);
 }
 
 /**
  * Whether an expression can make the query fail, by what the printer writes for it: decimal arithmetic, which is exact or fails
- * (S13), and a comparison of a decimal of more than 38 digits with one of other places, which the newer servers can fail (spec §17,
- * S27). `typeOf` gives the type of a part of it, as pass 1 bound it; a part with none that can be relied on is taken to be able to
- * fail, so it stays where it was written. A loop over each node once (L13).
+ * (S13), checked casts (A18), decimal reductions that can overflow (S13), and a comparison of a decimal of more than 38 digits
+ * with one of other places, which the newer servers can fail (spec §17, S27). `typeOf` gives the type of a part of it, as pass 1
+ * bound it; a part with none that can be relied on is taken to be able to fail, so it stays where it was written. A loop over
+ * each node once (L13).
  */
 function failable(root: Node, typeOf: (part: Node) => RType | null | undefined): boolean {
   const todo: unknown[] = [root];
@@ -822,7 +824,7 @@ function failable(root: Node, typeOf: (part: Node) => RType | null | undefined):
     const value = todo.pop();
     if (value === null || typeof value !== "object" || seen.has(value)) continue;
     seen.add(value);
-    const node = value as Node & { kind: string; op?: string; lhs?: Node; rhs?: Node };
+    const node = value as Node & { kind: string; op?: string; lhs?: Node; rhs?: Node; arg?: Node; to?: string; kernel?: string; args?: readonly Node[] };
     if (node.kind === "decimalDiv") return true;
     // A sum, a difference or a product with a decimal on either side and no float is a decimal (S13).
     if (node.kind === "bin" && /^(ADD|SUB|MUL)$/.test(node.op!) && (typeOf(node)?.kind ?? "decimal") === "decimal") return true;
@@ -830,6 +832,19 @@ function failable(root: Node, typeOf: (part: Node) => RType | null | undefined):
       const [a, b] = [typeOf(node.lhs!), typeOf(node.rhs!)];
       if (!a || !b || (a.kind === "decimal" && b.kind === "decimal" && Math.max(a.bits ?? 0, b.bits ?? 0) > 38 && a.scale !== b.scale)) return true;
     }
+    if (node.kind === "cast") {
+      const arg = typeOf(node.arg!);
+      const to = nodeType.get(node);
+      if (!arg || !to) return true;
+      const safe =
+        to.text === "String" ||
+        (arg.kind === "date" && to.text === "Date32") ||
+        (to.kind === "float" && arg.kind !== "string") ||
+        arg.text === to.text ||
+        (/int|float|decimal/.test(arg.kind) && widenedType(arg).text === node.to);
+      if (!safe) return true;
+    }
+    if (node.kind === "agg" && /^(sum|mean|wavg)$/.test(node.kernel!) && node.args?.some((part) => (typeOf(part)?.kind ?? "decimal") === "decimal")) return true;
     for (const part of Object.values(value)) todo.push(part);
   }
   return false;

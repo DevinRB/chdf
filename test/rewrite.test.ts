@@ -187,8 +187,11 @@ test("L3 [fixture]: the parameters a query reports are in the order of the plan 
   assert.deepEqual(frame.sql().unbound.map((p) => p.name), ["late", "q", "early"]);
 });
 
+let sharedDb: ReturnType<typeof engine> | undefined;
+const getDb = () => (sharedDb ??= engine());
+
 test("L3, S13 [fixture]: a predicate that can fail stays after an inner join, where the plan as written answers when the server keeps filters where they are written; a rule that moved it would make that query fail", () => {
-  const db = engine();
+  const db = getDb();
   db.exec("CREATE TABLE market.dl (k UInt32, d Decimal(38, 2)) ENGINE = Memory");
   db.exec("CREATE TABLE market.dr (k UInt32) ENGINE = Memory");
   db.load("market.dl", [{ k: 1, d: "1.50" }, { k: 2, d: "99999999999999999999.99" }]);
@@ -294,3 +297,146 @@ test("L3 [fixture]: the kernel's check after pass 2 compares the schema, the rol
   const measured = l.withRoles({ measures: [["x", { kind: "additive" }]] });
   assert.equal(same(bound(measured.filter((row: Row) => row.k.gt(1)).distinct()), bound(measured.distinct().filter((row: Row) => row.k.gt(1)))), undefined);
 });
+
+test("L3 [fixture]: pass 2 projection pushdown prunes unused columns on wide tables across multi-stage subqueries and joins while preserving rightSuffix, failable expressions, keyless measures, and source maps (#268)", () => {
+  const cols: Record<string, typeof t.UInt32> = { k: t.UInt32 };
+  for (let i = 0; i < 200; i++) cols[`c${i}`] = t.UInt32;
+  const wideL = tableRef("db", "wide_l", cols);
+  const wideR = tableRef("db", "wide_r", cols);
+
+  const wideChain = wideL
+    .filter((w: Row) => w.c1.gt(5))
+    .sortBy("c2")
+    .limit(50)
+    .assign((w: Row) => ({ dead: w.c3.add(1), live: w.c0.add(w.c4) }))
+    .join(wideR.filter((w: Row) => w.c10.lt(9)), { on: "k", suffix: "_r" })
+    .select("k", "live", "c199_r");
+
+  const on = wideChain.sql();
+  const off = wideChain.sql({ rewrites: false });
+  assert.equal(on.planHash, off.planHash);
+  assert.deepEqual(on.ledger, off.ledger);
+  assert.ok(on.sql.length < off.sql.length / 10, `expected >10x shrink on 200-col join: ${on.sql.length} vs ${off.sql.length}`);
+  assert.doesNotMatch(on.sql, /`c50`|`c3`|`dead`/);
+  assert.match(off.sql, /`c50`/);
+  assert.match(on.sql, /`c199_r`/);
+  sameVerbs(wideChain, "200-column wide join chain");
+
+  // Colliding right-side name keeps its suffix even when the left side's colliding column is pruned.
+  const suffixed = l.join(r, { on: "k" }).select("k", "a_right");
+  const sufSql = suffixed.sql().sql;
+  assert.match(sufSql, /AS `a_right`/);
+  assert.doesNotMatch(sufSql, /_chdf_0\.`a`/);
+  sameVerbs(suffixed, "rightSuffix collision with pruned left column");
+
+  // Failable dead assign expression (decimal overflow) in an inner stage is NOT pruned so error semantics match L3.
+  const failAssign = l.assign((w: Row) => ({ boom: w.d.mul(w.d) })).limit(5).filter((w: Row) => w.k.gt(0)).select("k");
+  assert.match(failAssign.sql().sql, /\*/);
+  const safeAssign = l.assign((w: Row) => ({ safe: w.k.add(1) })).limit(5).filter((w: Row) => w.k.gt(0)).select("k");
+  assert.doesNotMatch(safeAssign.sql().sql, /\+/);
+  assert.match(safeAssign.sql({ rewrites: false }).sql, /\+/);
+
+  // Keyless agg retains a reduction column when outer stage drops all measures (decision 0039 point 6).
+  const keyless = l.agg((w: Row) => ({ a: w.x.sum(), b: w.x.mean() })).select((w: Row) => ({ one: w.a.isNull().not() }));
+  assert.match(keyless.sql().sql, /sum\(/);
+  assert.doesNotMatch(keyless.sql().sql, /avgOrNull/);
+  sameVerbs(keyless, "keyless agg dead measure pruned");
+
+  // Self-joins and shared sub-frames with different per-branch column needs must never collide in liveMap (L11).
+  const selfJoin = l.filter((w: Row) => w.x.gt(1)).join(l.select("k", "a"), { on: "k" });
+  assert.match(selfJoin.sql().sql, /_chdf_0\.`x`/);
+  assert.doesNotMatch(selfJoin.sql().sql, /_chdf_1\.`x`/);
+  sameVerbs(selfJoin, "self-join with shared table scan");
+  const shared = l.filter((w: Row) => w.x.gt(0));
+  const sharedJoin = shared.join(shared.select("k"), { on: "k" }).select("k", "a");
+  assert.match(sharedJoin.sql().sql, /_chdf_0\.`a`/);
+  assert.doesNotMatch(sharedJoin.sql().sql, /_chdf_1\.`a`/);
+  sameVerbs(sharedJoin, "shared sub-frame self-join");
+});
+
+test("L3 [fixture]: pass 2 lowers filter-only inner joins to semi-joins when uniqueness is proved, validated, or downstream-deduped, and leaves non-unique or value-reading joins inner (#268)", () => {
+  const uniqueR = r.groupBy("k").agg((w: Row) => ({ maxY: w.y.max() }));
+  // chdf lowers `how: "semi"` as `ALL INNER JOIN (SELECT DISTINCT <keys> FROM <right>)` so ClickHouse runs every join algorithm.
+  const SEMI_SQL = /ALL INNER JOIN \(SELECT DISTINCT /;
+
+  // Proved unique right side + filter pushed into right side + only left columns projected -> semi-join lowering.
+  const semiProved = l.join(uniqueR, { on: "k" }).filter((w: Row) => w.maxY.gt(2)).select("k", "x");
+  assert.match(semiProved.sql().sql, SEMI_SQL);
+  assert.doesNotMatch(semiProved.sql({ rewrites: false }).sql, SEMI_SQL);
+  assert.equal(semiProved.sql().sql, l.semiJoin(uniqueR.filter((w: Row) => w.maxY.gt(2)), { on: "k" }).select("k", "x").sql().sql);
+  assert.equal(semiProved.sql().planHash, semiProved.sql({ rewrites: false }).planHash);
+  sameVerbs(semiProved, "proved unique filter-only inner -> semi");
+
+  // Validated m:1 filter-only inner join lowers to semi while keeping runtime validation checks.
+  const semiValidated = l.join(r, { on: "k", expect: "m:1", validate: true }).select("k", "x");
+  assert.match(semiValidated.sql().sql, SEMI_SQL);
+  assert.doesNotMatch(semiValidated.sql({ rewrites: false }).sql, SEMI_SQL);
+  assert.equal(semiValidated.sql().checks.length, semiValidated.sql({ rewrites: false }).checks.length);
+  assert.equal(semiValidated.sql().checks.length, 1);
+  sameVerbs(semiValidated, "validated m:1 filter-only inner -> semi");
+
+  // Unproved m:m join followed by distinct() lowers to semi because distinct eliminates multiplicity.
+  const semiDeduped = l.join(r, { on: "k" }).select("k", "x").distinct();
+  assert.match(semiDeduped.sql().sql, SEMI_SQL);
+  assert.doesNotMatch(semiDeduped.sql({ rewrites: false }).sql, SEMI_SQL);
+  sameVerbs(semiDeduped, "m:m filter-only inner + distinct -> semi");
+
+  // Negative cases that must remain inner joins (no semi SELECT DISTINCT):
+  // 1. Unproved m:m / unvalidated m:1 without distinct (duplicate right keys change row multiplicity).
+  assert.doesNotMatch(l.join(r, { on: "k" }).select("k", "x").sql().sql, SEMI_SQL);
+  assert.doesNotMatch(l.join(r, { on: "k", expect: "m:1" }).select("k", "x").sql().sql, SEMI_SQL);
+  // 2. Right-side non-key column projected in output.
+  assert.doesNotMatch(l.join(uniqueR, { on: "k" }).select("k", "maxY").sql().sql, SEMI_SQL);
+  // 3. Cross-side join `where` predicate (semi join cannot reference both sides in ON/WHERE the same way).
+  assert.doesNotMatch(l.join(uniqueR, { on: "k", where: (ll: Row, rr: Row) => ll.x.gt(rr.maxY.widen()) }).select("k", "x").sql().sql, SEMI_SQL);
+  // 4. knownAt: "later" combines both sides' timestamps.
+  const kl = tableRef("db", "kl", { k: t.UInt32, at: t.Nullable(t.DateTime("UTC")) }).withRoles({ knownAt: { column: "at" } });
+  const kr = tableRef("db", "kr", { k: t.UInt32, at: t.DateTime("UTC") }).groupBy("k").agg((w: Row) => ({ at: w.at.max() })).withRoles({ knownAt: { column: "at" } });
+  assert.doesNotMatch(kl.join(kr, { on: "k", knownAt: "later" }).select("k", "at").sql().sql, SEMI_SQL);
+
+  // Live ClickHouse L3 verification: rewritten vs unrewritten match identically on duplicate-key & unique-key tables.
+  const db = getDb();
+  db.exec("CREATE TABLE market.pl (k UInt32, a String, x Float64, extra UInt32) ENGINE = Memory");
+  db.exec("CREATE TABLE market.pr (k UInt32, a String, y UInt8, extra UInt32) ENGINE = Memory");
+  db.load("market.pl", [
+    { k: 1, a: "l1", x: 10, extra: 100 },
+    { k: 2, a: "l2", x: 20, extra: 200 },
+    { k: 3, a: "l3", x: 30, extra: 300 },
+  ]);
+  db.load("market.pr", [
+    { k: 1, a: "r1a", y: 5, extra: 11 },
+    { k: 1, a: "r1b", y: 6, extra: 12 },
+    { k: 2, a: "r2", y: 1, extra: 21 },
+  ]);
+  const pl = tableRef("market", "pl", { k: t.UInt32, a: t.String, x: t.Float64, extra: t.UInt32 });
+  const pr = tableRef("market", "pr", { k: t.UInt32, a: t.String, y: t.UInt8, extra: t.UInt32 });
+  const queries = [
+    pl.join(pr.groupBy("k").agg((w: Row) => ({ maxY: w.y.max() })), { on: "k" }).filter((w: Row) => w.maxY.gt(2)).select("k", "x").sortBy("k"),
+    pl.join(pr, { on: "k" }).select("k", "x").distinct().sortBy("k"),
+    pl.join(pr, { on: "k" }).select("k", "x").sortBy("k"),
+    pl.join(pr, { on: "k" }).select("k", "a_right").sortBy("k", "a_right"),
+  ];
+  for (const q of queries) {
+    const onRows = db.run(q);
+    const offRows = db.run({ sql: () => q.sql({ rewrites: false }) });
+    assert.deepEqual(onRows, offRows);
+  }
+});
+
+test("L13 [fixture]: pass 2 projection pushdown makes wide multi-stage chains ending in narrow select scale linearly instead of quadratically (#170, #268)", () => {
+  const base = tableRef("db", "wide_chain", { id: t.UInt32 });
+  const measure = (n: number) => {
+    let f: Row = base;
+    for (let i = 0; i < n; i++) f = f.sortBy("id").limit(1000).assign((w: Row) => ({ [`c_${i}`]: w.id.add(i) }));
+    const narrow = f.select("id", `c_${n - 1}`);
+    return { on: narrow.sql().sql.length, off: narrow.sql({ rewrites: false }).sql.length };
+  };
+  const m40 = measure(40);
+  const m80 = measure(80);
+  const m160 = measure(160);
+  // Linear with Pass 2 (~2.0x per doubling) vs quadratic without Pass 2 (~4.0x per doubling).
+  assert.ok(m80.on < 2.2 * m40.on, `40->80 on: ${m40.on} -> ${m80.on}`);
+  assert.ok(m160.on < 2.2 * m80.on, `80->160 on: ${m80.on} -> ${m160.on}`);
+  assert.ok(m160.off > 20 * m160.on, `expected >20x shrink at 160 steps: on=${m160.on}, off=${m160.off}`);
+});
+
