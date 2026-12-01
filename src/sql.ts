@@ -665,17 +665,21 @@ class Printer {
   readonly #origin: ReadonlyMap<object, Origin>;
   /** Per-node live output columns from pass 2 projection pushdown; absent when rewrites are off or no column is pruned. */
   readonly #live: ReadonlyMap<PlanNode, ReadonlySet<string>> | undefined;
+  /** Whether compiler-synthesized scan bound pushdowns (e.g. ASOF tolerance bounds) are enabled (true unless `rewrites: false`). */
+  readonly #pushBounds: boolean;
 
   constructor(
     bound: Bound,
     written: PlanNode = bound.root,
     origin: ReadonlyMap<object, Origin> = new Map(),
     live?: ReadonlyMap<PlanNode, ReadonlySet<string>>,
+    pushBounds = true,
   ) {
     this.bound = bound;
     this.#written = written;
     this.#origin = origin;
     this.#live = live;
+    this.#pushBounds = pushBounds;
   }
 
   /** Prune dead columns from `stage.cols` using pass 2 liveness, preserving DISTINCT and keyless-aggregation invariants. */
@@ -727,12 +731,12 @@ class Printer {
     for (
       let node: PlanNode | undefined = root;
       node;
-      node = "source" in node ? node.source : node.kind === "join" ? node.left : node.kind === "union" ? node.inputs[0]! : undefined
+      node = "source" in node ? node.source : node.kind === "join" || node.kind === "asofJoin" ? node.left : node.kind === "union" ? node.inputs[0]! : undefined
     ) chain.push(node);
     const ats: At[] = [top];
     for (let i = 1; i < chain.length; i++) {
       const prev = chain[i - 1]!;
-      ats.push(prev.kind === "union" ? this.#downUnion(prev, ats[i - 1]!, 0, chain[i]!) : this.#down(prev, ats[i - 1]!, prev.kind === "join" ? "left" : "source", chain[i]!));
+      ats.push(prev.kind === "union" ? this.#downUnion(prev, ats[i - 1]!, 0, chain[i]!) : this.#down(prev, ats[i - 1]!, prev.kind === "join" || prev.kind === "asofJoin" ? "left" : "source", chain[i]!));
     }
     let stage: Stage | undefined;
     for (let i = chain.length - 1; i >= 0; i--) {
@@ -979,13 +983,342 @@ class Printer {
         return stage;
       case "join":
         return this.#joined(node, at, stage);
+      case "asofJoin":
+        return this.#asofJoin(node, at, stage);
       case "union":
         return this.#union(node, at, stage);
       case "latestBy":
         return this.#latestBy(stage, node, at);
       default:
-        return defect(node.kind);
+        return defect((node as { kind: string }).kind);
     }
+  }
+
+  /** Exact Int128 nanoseconds since the Unix epoch from a non-nullable Date, Date32, DateTime, or DateTime64 expression. */
+  #timelineNs(sql: Frag, rt: RType): Frag {
+    if (rt.kind === "date") {
+      return ["toInt128(toInt32(", rt.text === "Date32" ? sql : ["toDate32(", sql, ")"], ")) * 86400000000000"];
+    }
+    return this.#instantNs(sql, rt);
+  }
+
+  /**
+   * Extract literal time bounds on `lTime` from transparent filters on `leftNode`, widen by `tolerance`, and push
+   * range-safe parameterized bounds onto `right` so ClickHouse can prune the right scan (S20, decision 0089).
+   */
+  #pushAsofBounds(
+    right: Stage,
+    leftNode: PlanNode,
+    lTime: string,
+    rTimeName: string,
+    direction: "backward" | "forward",
+    tolNs: bigint,
+    at: At,
+  ): Stage {
+    const rTimeCol = this.#col(right, rTimeName);
+    const rRt = rTimeCol.rt;
+    const isDate = rRt.kind === "date";
+    const litNs = (node: Node): bigint | undefined => {
+      if (node.kind !== "lit" || node.value === null) return undefined;
+      const v = String(node.value);
+      if (!/^-?\d+$/.test(v)) return undefined;
+      if (node.type === "Date" || node.type === "Date32") return BigInt(v) * DAY_NS;
+      if (node.type.startsWith("DateTime64")) {
+        const m = /^DateTime64\((\d+)/.exec(node.type);
+        return m ? BigInt(v) * 10n ** BigInt(9 - Number(m[1])) : undefined;
+      }
+      if (node.type.startsWith("DateTime")) return BigInt(v) * 1_000_000_000n;
+      return undefined;
+    };
+    let loNs: bigint | undefined;
+    let hiNs: bigint | undefined;
+    const visitPred = (p: Node): void => {
+      if (p.kind !== "bin") return;
+      if (p.op === "AND") { visitPred(p.lhs); visitPred(p.rhs); return; }
+      const isCol = (n: Node): boolean => n.kind === "col" && !n.side && n.name === lTime;
+      let op = p.op;
+      let val: bigint | undefined;
+      if (isCol(p.lhs)) val = litNs(p.rhs);
+      else if (isCol(p.rhs)) {
+        val = litNs(p.lhs);
+        op = op === "LT" ? "GT" : op === "LTE" ? "GTE" : op === "GT" ? "LT" : op === "GTE" ? "LTE" : op;
+      }
+      if (val === undefined) return;
+      if (op === "GTE" || op === "GT" || op === "EQ") loNs = loNs === undefined || val > loNs ? val : loNs;
+      if (op === "LTE" || op === "LT" || op === "EQ") hiNs = hiNs === undefined || val < hiNs ? val : hiNs;
+    };
+    for (let cur: PlanNode | undefined = leftNode; cur; ) {
+      if (cur.kind === "filter") {
+        for (const p of cur.predicates) visitPred(p);
+        cur = cur.source;
+      } else if (cur.kind === "annotate" || cur.kind === "expect" || cur.kind === "sort" || cur.kind === "distinct") {
+        cur = cur.source;
+      } else break;
+    }
+    const rLoNs = direction === "backward" ? (loNs !== undefined ? loNs - tolNs : undefined) : loNs;
+    const rHiNs = direction === "forward" ? (hiNs !== undefined ? hiNs + tolNs : undefined) : hiNs;
+    if (rLoNs === undefined && rHiNs === undefined) return right;
+
+    const prec = rRt.precision ?? 0;
+    const tickNs = isDate ? DAY_NS : 10n ** BigInt(9 - prec);
+    const floorDiv = (a: bigint, b: bigint): bigint => {
+      const q = a / b;
+      return a % b !== 0n && a < 0n ? q - 1n : q;
+    };
+    const ceilDiv = (a: bigint, b: bigint): bigint => {
+      const q = a / b;
+      return a % b !== 0n && a > 0n ? q + 1n : q;
+    };
+    const unit = 10n ** BigInt(prec);
+    const [minTick, maxTick]: readonly [bigint, bigint] = isDate
+      ? rRt.text === "Date32" ? [-25_567n, 120_529n] : [0n, 65_535n]
+      : rRt.text.startsWith("DateTime64")
+        ? [-2_208_988_800n * unit, prec === 9 ? 9_223_372_036_854_775_807n : 10_413_791_999n * unit]
+        : [0n, 4_294_967_295n];
+    const baseType = slotType(nullable(rRt, false).text);
+    const preds: Frag[] = [];
+    const target = right.sealed || right.sides || right.group || right.distinct || right.limit || right.windowed ? this.#close(right, at) : right;
+    const rRef = this.#value(this.#col(target, rTimeName), target);
+    if (rLoNs !== undefined) {
+      const t = floorDiv(rLoNs, tickNs);
+      if (t >= minTick && t <= maxTick) preds.push(["(", rRef, " >= ", this.#litParam(baseType, t.toString()), ")"]);
+    }
+    if (rHiNs !== undefined) {
+      const t = ceilDiv(rHiNs, tickNs);
+      if (t >= minTick && t <= maxTick) preds.push(["(", rRef, " <= ", this.#litParam(baseType, t.toString()), ")"]);
+    }
+    for (const p of preds) target.where.push({ at, sql: span(at, p) });
+    return target;
+  }
+
+  /**
+   * `asofJoin(right, { on, time, how, direction, allowExact, tolerance, tieBreak, validateMatch, suffix })` (S20, S10, S8, decision 0089):
+   * lowers via right-side S10 dedup + `UNION ALL` over `Array(Tuple(...))` payloads + `argMaxIf`/`argMinIf` window, making it 100%
+   * independent of `join_algorithm`, `join_use_nulls`, `aggregate_functions_null_for_empty`, and `enable_nullable_tuple_type`.
+   */
+  #asofJoin(node: Extract<PlanNode, { kind: "asofJoin" }>, at: At, left: Stage): Stage {
+    let right = this.#stage(node.right, this.#down(node, at, "right", node.right));
+    if (this.#pushBounds && node.tolerance !== null) {
+      right = this.#pushAsofBounds(right, node.left, node.time[0], node.time[1], node.direction, BigInt(node.tolerance.ns), at);
+    }
+
+    const forms = node.on.map((key) => {
+      const [mine, theirs] = [this.#col(left, key).rt, this.#col(right, key).rt];
+      const made = joinKeys(mine, theirs);
+      return typeof made === "string" ? defect(`the keys ${mine.text} and ${theirs.text}`) : made;
+    });
+
+    const needsClose = (s: Stage): boolean =>
+      Boolean(s.sealed || s.sides || s.group || s.distinct || s.order || s.limit || s.windowed || s.cols.some((c) => c.sql !== undefined));
+    const lIn = needsClose(left) ? this.#close(left, at) : left;
+    const rIn = needsClose(right) ? this.#close(right, at) : right;
+
+    const packVal = (c: Column, s: Stage): Frag => {
+      const v = this.#value(c, s);
+      if (hasFloat(c.rt)) return ["materialize(", v, ")"];
+      if (c.rt.kind === "bool" && c.uint8Bool) return ["toBool(", v, ")"];
+      return v;
+    };
+
+    const onSet = new Set(node.on);
+    const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : new Set(lIn.cols.map((c) => c.name));
+    const rOutCols = rIn.cols.filter((c) => !onSet.has(c.name));
+    const rOutNames = rOutCols.map((c) => (leftSchema.has(c.name) ? c.name + node.rightSuffix : c.name));
+
+    // ---- left branch ----
+    const lTimeCol = this.#col(lIn, node.time[0]);
+    const lTimeSql = this.#value(lTimeCol, lIn);
+    const lTimeNs: Frag = lTimeCol.rt.nullable
+      ? ["if(isNull(", lTimeSql, "), toInt128(0), ", this.#timelineNs(["assumeNotNull(", lTimeSql, ")"], lTimeCol.rt), ")"]
+      : this.#timelineNs(lTimeSql, lTimeCol.rt);
+    const lKeys: Frag[] = node.on.map((key, i) => {
+      const raw = this.#value(this.#col(lIn, key), lIn);
+      return forms[i]![0].as === "it" ? raw : keyed(forms[i]![0], raw);
+    });
+    const lOkTests: Frag[] = [
+      ...(lTimeCol.rt.nullable ? [["isNotNull(", lTimeSql, ")"] as Frag] : []),
+      ...node.on.flatMap((key, i): Frag[] =>
+        this.#col(lIn, key).rt.nullable || meetsNothing(forms[i]![0]) ? [["isNotNull(", lKeys[i]!, ")"] as Frag] : [],
+      ),
+    ];
+    const lOkSql: Frag = lOkTests.length ? ["toUInt8(", ...joined(lOkTests, " AND "), ")"] : "toUInt8(1)";
+    const lTupleSql: Frag = ["[tuple(", ...joined(lIn.cols.map((c) => packVal(c, lIn)), ", "), ")]"];
+
+    // ---- right branch (filter NULL keys/time + validateMatch + S10 dedup) ----
+    const rTimeCol = this.#col(rIn, node.time[1]);
+    const rTimeSql = this.#value(rTimeCol, rIn);
+    if (rTimeCol.rt.nullable) rIn.where.push({ at, sql: span(at, "(", rTimeSql, " IS NOT NULL)") });
+    const rTimeNs: Frag = this.#timelineNs(rTimeCol.rt.nullable ? ["assumeNotNull(", rTimeSql, ")"] : rTimeSql, rTimeCol.rt);
+    const rKeys: Frag[] = node.on.map((key, i) => {
+      const raw = this.#value(this.#col(rIn, key), rIn);
+      return forms[i]![1].as === "it" ? raw : keyed(forms[i]![1], raw);
+    });
+    node.on.forEach((key, i) => {
+      if (this.#col(rIn, key).rt.nullable || meetsNothing(forms[i]![1])) {
+        rIn.where.push({ at, sql: span(at, "(", rKeys[i]!, " IS NOT NULL)") });
+      }
+    });
+
+    const rSided: Stage = { ...rIn, sides: { left: new Map(), right: new Map(rIn.cols.map((c) => [c.name, c])) } };
+    let rValidSql: Frag | undefined;
+    if (node.validate) {
+      const keptValid = this.#kept(node.validate.valid, below(at, "validate", "valid"));
+      rValidSql = keptValid ? ["toUInt8(ifNull(", this.#restrict(keptValid, rSided), ", 0))"] : "toUInt8(1)";
+    }
+    const rPayloadElems: Frag[] = [rTimeNs, ...(rValidSql ? [rValidSql] : []), ...rOutCols.map((c) => packVal(c, rIn))];
+    const rValTuple: Frag = ["tuple(", ...joined(rPayloadElems, ", "), ")"];
+    let rTupleSql: Frag;
+    if (node.tieBreak === "unique") {
+      rTupleSql = ["[", rValTuple, "]"];
+    } else {
+      const { parts: ordParts, reversed } = this.#orderParts(node.tieBreak, below(at, "tieBreak"), rSided, "asofJoin");
+      const fallback = this.bound.fallbackTieBreak?.has(node) === true;
+      const tieParts: Frag[] = fallback
+        ? rIn.cols.flatMap((c): Frag[] => {
+            const ref = this.#value(c, rIn);
+            if (!reversed) {
+              return [
+                ...(c.rt.nullable ? [["isNotNull(", ref, ")"] as Frag] : []),
+                ...(c.rt.kind === "float" ? [(c.rt.nullable ? ["ifNull(NOT isNaN(", ref, "), 0)"] : ["NOT isNaN(", ref, ")"]) as Frag] : []),
+                ref,
+              ];
+            }
+            return [
+              ...(c.rt.nullable ? [["isNull(", ref, ")"] as Frag] : []),
+              ...(c.rt.kind === "float" ? [(c.rt.nullable ? ["ifNull(isNaN(", ref, "), 0)"] : ["isNaN(", ref, ")"]) as Frag] : []),
+              ref,
+            ];
+          })
+        : [];
+      const ordTuple: Frag = ["tuple(", ...joined([...ordParts, ...tieParts], ", "), ")"];
+      rTupleSql = ["[", reversed ? "argMin(" : "argMax(", rValTuple, ", ", ordTuple, ")]"];
+      rIn.group = { at, keys: [...rKeys, rTimeNs] };
+    }
+
+    const kNames = node.on.map((_, i) => `${RESERVED}k${i}`);
+    const uNames = [`${RESERVED}s`, ...kNames, `${RESERVED}t`, `${RESERVED}ok`, `${RESERVED}lv`, `${RESERVED}rv`];
+    const mkCol = (name: string, sql: Frag, measure?: true): Column => ({ name, rt: UNKNOWN, sql: span(at, sql), size: 1, named: at, ...(measure ? { measure } : {}) });
+    const lBranchCols: Column[] = [
+      mkCol(uNames[0]!, "toUInt8(1)"),
+      ...lKeys.map((k, i) => mkCol(kNames[i]!, k)),
+      mkCol(`${RESERVED}t`, lTimeNs),
+      mkCol(`${RESERVED}ok`, lOkSql),
+      mkCol(`${RESERVED}lv`, lTupleSql),
+      mkCol(`${RESERVED}rv`, "[]"),
+    ];
+    const rBranchCols: Column[] = [
+      mkCol(uNames[0]!, "toUInt8(0)"),
+      ...rKeys.map((k, i) => mkCol(kNames[i]!, k)),
+      mkCol(`${RESERVED}t`, rTimeNs),
+      mkCol(`${RESERVED}ok`, "toUInt8(0)"),
+      mkCol(`${RESERVED}lv`, "[]"),
+      mkCol(`${RESERVED}rv`, rTupleSql, node.tieBreak !== "unique" ? true : undefined),
+    ];
+
+    const uAlias = `${RESERVED}${this.#stages++}`;
+    const uSql: Frag = [
+      "(",
+      this.#print({ ...lIn, cols: lBranchCols }, true, (i) => uNames[i]!),
+      ") UNION ALL (",
+      this.#print({ ...rIn, cols: rBranchCols }, true, (i) => uNames[i]!),
+      ")",
+    ];
+
+    const uRef = (col: string): Ref => new Ref(uAlias, col);
+    const partClause: Frag[] = kNames.length ? ["PARTITION BY ", ...joined(kNames.map((k) => uRef(k)), ", "), " "] : [];
+    const winFn = node.direction === "backward" ? "argMaxIf" : "argMinIf";
+    const tDir = node.direction === "backward" ? "ASC" : "DESC";
+    const sDir = node.allowExact ? "ASC" : "DESC";
+    const mrName = `${RESERVED}mr`;
+    const wSql: Frag = span(
+      at,
+      "SELECT ",
+      uRef(`${RESERVED}s`),
+      ` AS \`${RESERVED}s\`, `,
+      uRef(`${RESERVED}ok`),
+      ` AS \`${RESERVED}ok\`, `,
+      uRef(`${RESERVED}t`),
+      ` AS \`${RESERVED}t\`, `,
+      uRef(`${RESERVED}lv`),
+      ` AS \`${RESERVED}lv\`, `,
+      winFn,
+      "(",
+      uRef(`${RESERVED}rv`),
+      ", ",
+      uRef(`${RESERVED}t`),
+      ", ",
+      uRef(`${RESERVED}s`),
+      " = 0) OVER (",
+      ...partClause,
+      "ORDER BY ",
+      uRef(`${RESERVED}t`),
+      ` ${tDir}, `,
+      uRef(`${RESERVED}s`),
+      ` ${sDir} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS \`${mrName}\` FROM (`,
+      uSql,
+      ") AS ",
+      uAlias,
+    );
+
+    const outAlias = `${RESERVED}${this.#stages++}`;
+    const oRef = (col: string): Ref => new Ref(outAlias, col);
+    const baseMatch: Frag = ["(", oRef(`${RESERVED}ok`), " = 1) AND notEmpty(", oRef(mrName), ")"];
+    let matched: Frag = baseMatch;
+    if (node.tolerance !== null) {
+      const tolSlot = this.#litParam("Int128", node.tolerance.ns);
+      const rMatchT: Frag = ["ifNull(tupleElement(", oRef(mrName), "[1], 1), toInt128(0))"];
+      const diff: Frag = node.direction === "backward" ? ["(", oRef(`${RESERVED}t`), " - ", rMatchT, ")"] : ["(", rMatchT, " - ", oRef(`${RESERVED}t`), ")"];
+      matched = ["(", baseMatch, ") AND (", diff, " <= ", tolSlot, ")"];
+    }
+
+    const rOffset = 2 + (node.validate ? 1 : 0);
+    const outCols: Column[] = lIn.cols.map((c, i): Column => ({
+      name: c.name,
+      rt: c.rt,
+      sql: span(at, "tupleElement(", oRef(`${RESERVED}lv`), `[1], ${i + 1})`),
+      size: 1,
+      named: at,
+    }));
+    rOutCols.forEach((c, i) => {
+      const elem: Frag = ["tupleElement(", oRef(mrName), `[1], ${rOffset + i})`];
+      const name = rOutNames[i]!;
+      if (node.how === "inner") {
+        const val: Frag = !c.rt.nullable && !/^(array|map|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
+        outCols.push({ name, rt: c.rt, sql: span(at, val), size: 1, named: at });
+      } else {
+        const rhs: Frag = c.rt.nullable ? elem : ["toNullable(", elem, ")"];
+        outCols.push({ name, rt: nullable(c.rt), sql: span(at, "if(", matched, ", ", rhs, ", NULL)"), size: 2, named: at });
+      }
+    });
+    if (node.validate) {
+      const statusType = "Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)";
+      const rValidElem: Frag = ["ifNull(tupleElement(", oRef(mrName), "[1], 2), toUInt8(0))"];
+      const validSlot = this.#litParam(statusType, "valid");
+      const invalidSlot = this.#litParam(statusType, "invalid");
+      const statusSql: Frag = node.how === "inner"
+        ? ["if(", rValidElem, " = 1, ", validSlot, ", ", invalidSlot, ")"]
+        : ["if(", matched, ", if(", rValidElem, " = 1, ", validSlot, ", ", invalidSlot, "), ", this.#litParam(statusType, "unmatched"), ")"];
+      outCols.push({ name: node.validate.statusAs, rt: t.Enum("valid", "invalid", "unmatched").rt, sql: span(at, statusSql), size: 2, named: at });
+    }
+
+    const whereSql: Frag = node.how === "inner"
+      ? span(at, "(", oRef(`${RESERVED}s`), " = 1) AND (", matched, ")")
+      : span(at, "(", oRef(`${RESERVED}s`), " = 1)");
+
+    return {
+      alias: outAlias,
+      source: span(at, "(", wSql, ")"),
+      last: at,
+      inputs: new Set([`${RESERVED}s`, `${RESERVED}ok`, `${RESERVED}t`, `${RESERVED}lv`, mrName]),
+      cols: outCols,
+      where: [{ at, sql: whereSql }],
+      group: null,
+      having: [],
+      distinct: null,
+      order: null,
+      limit: null,
+      verbs: 1,
+    };
   }
 
   /**
@@ -2865,8 +3198,9 @@ export function print(
   codec: Codec = "row_binary",
   checks: readonly CompiledCheck[] = [],
   live?: ReadonlyMap<PlanNode, ReadonlySet<string>>,
+  pushBounds = true,
 ): Compiled {
-  const printer = new Printer(bound, written?.bound.root, written?.origin, live);
+  const printer = new Printer(bound, written?.bound.root, written?.origin, live, pushBounds);
   const { sql, spans } = render(printer.build(bound.root));
   const root = written?.bound.root ?? bound.root;
   // Stage 5 transport projection (§9.3): cast opaque output columns to text; identical to `sql` when none is opaque.
@@ -2994,7 +3328,7 @@ function lengthOf(root: PlanNode): number {
   for (
     let node: PlanNode | undefined = root;
     node;
-    node = "source" in node ? node.source : node.kind === "join" ? node.left : node.kind === "union" ? node.inputs[0]! : undefined
+    node = "source" in node ? node.source : node.kind === "join" || node.kind === "asofJoin" ? node.left : node.kind === "union" ? node.inputs[0]! : undefined
   ) length++;
   return length;
 }

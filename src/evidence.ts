@@ -182,6 +182,18 @@ export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input
 }
 
 /**
+ * The evidence that an `asofJoin`'s `(on, rightTime, tieBreak)` covers a unique key set of its right side (S10, S20, §8.4).
+ * When absent (and `tieBreak !== "unique"`), right-side deduplication appends all right columns as a deterministic fallback
+ * tie-break and raises `A-NONUNIQUE-ORDER`.
+ */
+export function asofPicksUnique(node: Extract<PlanNode, { kind: "asofJoin" }>, right: Proof, facts: Facts): (Unique & { source?: "role" | "uniqueOrder"; what?: string }) | undefined {
+  if (node.tieBreak === "unique") return { keys: [...node.on, node.time[1]], verdict: "assumed" };
+  const columns = new Set([...node.on, node.time[1], ...node.tieBreak.flatMap((k) => columnOf(k.expr) ?? [])]);
+  const sets = [...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
+  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(sets, columns);
+}
+
+/**
  * How surely a join repeats no row of its left side: what its `expect` says, what a validation checks of the right side's keys
  * (§8.4, whatever it expects), or what those keys are, the strongest.
  */
@@ -333,6 +345,10 @@ export function prove(node: PlanNode, inputs: readonly Proof[], facts: readonly 
     }
     case "asofJoin":
       if (node.tieBreak === "unique") rely({ verdict: "assumed", source: "tieBreak", what: `The as-of join on ${listed(node.on)} says no two right rows share its keys and time (tieBreak: "unique").`, verb });
+      else if (inputs[1] && facts[1]) {
+        const found = asofPicksUnique(node, inputs[1], facts[1]);
+        if (found?.source) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
+      }
       break;
     case "latestBy": {
       const found = own ? picksUnique(node, from, own) : undefined;

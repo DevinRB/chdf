@@ -37,9 +37,11 @@ export interface Context {
   names(node: PlanNode): readonly string[];
   failable(predicate: Node): boolean;
   canSemi?(join: Join, deduped: boolean): boolean;
+  canPruneAsofRight?(asof: AsofJoin): boolean;
 }
 
 type Join = Extract<PlanNode, { kind: "join" }>;
+type AsofJoin = Extract<PlanNode, { kind: "asofJoin" }>;
 type Filter = Extract<PlanNode, { kind: "filter" }>;
 
 export interface Push {
@@ -122,7 +124,8 @@ export const pushIntoJoin: Rule = (filter, join, context) => {
 export const RULES: readonly Rule[] = [pushIntoJoin];
 export const testing: { rules: readonly Rule[] | undefined } = { rules: undefined };
 
-const next = (node: PlanNode): "source" | "left" | "inputs" | undefined => ("source" in node ? "source" : node.kind === "join" ? "left" : node.kind === "union" ? "inputs" : undefined);
+const next = (node: PlanNode): "source" | "left" | "inputs" | undefined =>
+  "source" in node ? "source" : node.kind === "join" || node.kind === "asofJoin" ? "left" : node.kind === "union" ? "inputs" : undefined;
 const child = (node: PlanNode, key: "source" | "left" | "inputs"): PlanNode =>
   key === "inputs" ? (node as Extract<PlanNode, { kind: "union" }>).inputs[0]! : (node as unknown as Record<string, PlanNode>)[key]!;
 const childPlace = (here: Place, key: "source" | "left" | "inputs"): Place =>
@@ -148,6 +151,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
     names: (node) => context.names(written(node)),
     failable: (predicate) => context.failable(predicate),
     canSemi: context.canSemi ? (join, deduped) => context.canSemi!(written(join) as Join, deduped) : undefined,
+    canPruneAsofRight: context.canPruneAsofRight ? (asof) => context.canPruneAsofRight!(written(asof) as AsofJoin) : undefined,
   };
   const tops = new Map<PlanNode, number>();
   const seenNodes = new WeakSet<PlanNode>();
@@ -171,9 +175,9 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const was = key ? child(node, key) : undefined;
       const verb = nodes.length - 1 - i;
       let now: PlanNode = node;
-      if (node.kind === "join") {
+      if (node.kind === "join" || node.kind === "asofJoin") {
         const right = chain(node.right, { up: places[i]!, key: "right" });
-        if (below !== was || right !== node.right) now = made({ ...node, left: below!, right }, node);
+        if (below !== was || right !== node.right) now = made({ ...node, left: below!, right } as PlanNode, node);
         if (right !== node.right && !origin.has(right)) origin.set(now, Object.freeze({ at: { place: places[i]!, verb }, below: new Map([["right", at(places[i]!, "right", tops.get(node.right)!)]]) }));
       } else if (node.kind === "union") {
         const inputsPlace: Place = { up: places[i]!, key: "inputs" };
@@ -188,11 +192,34 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         }
       } else if (key && below !== was) now = made({ ...node, [key]: below! } as PlanNode, node);
       if (now.kind === "filter" && now.source.kind === "join") now = pushed(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
+      else if (now.kind === "filter" && now.source.kind === "asofJoin" && rules === RULES) now = pushedAsof(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
       if (seenNodes.has(now)) sharedNodes.add(now);
       else seenNodes.add(now);
       below = now;
     }
     return below!;
+  };
+  const pushedAsof = (filter: Filter, here: At, asof: AsofJoin, asofAt: At): PlanNode => {
+    const leftNames = new Set(ask.names(asof.left));
+    const pushLeft: number[] = [];
+    filter.predicates.forEach((predicate, i) => {
+      const names = reads(predicate);
+      if (names && [...names].every((name) => leftNames.has(name)) && (asof.how === "left" || !ask.failable(predicate))) pushLeft.push(i);
+    });
+    if (!pushLeft.length) return filter;
+    const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
+    const placed = (i: number): At => origin.get(filter)?.below.get(`predicates/${i}`) ?? at(predicatesAt.place, i, here.verb);
+    const where = origin.get(asof)?.at ?? asofAt;
+    const moved = new Set(pushLeft);
+    const steps = new Map<string, At>(pushLeft.map((i, j) => [`predicates/${j}`, placed(i)]));
+    if (!origin.has(asof.left)) steps.set("source", at(where.place, "left", where.verb - 1));
+    const left = record({ kind: "filter", source: asof.left, predicates: Object.freeze(pushLeft.map((i) => filter.predicates[i]!)) }, asof.left, here, steps);
+    const joined: AsofJoin = { ...asof, left };
+    const kept = filter.predicates.map((predicate, i) => [i, predicate] as const).filter(([i]) => !moved.has(i));
+    const carried = origin.get(asof)?.below;
+    if (!kept.length) return record(joined, asof, where, carried);
+    const nextAsof = origin.has(asof) ? record(joined, asof, where, carried) : made(joined, asof);
+    return record({ ...filter, source: nextAsof, predicates: Object.freeze(kept.map(([, predicate]) => predicate)) }, filter, here, new Map(kept.map(([i], j) => [`predicates/${j}`, placed(i)])));
   };
   const pushed = (filter: Filter, here: At, join: Join, joinAt: At): PlanNode => {
     const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
@@ -334,6 +361,35 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         needed = lN;
         mustExist = lM;
         knownNames = lNames;
+      } else if (node.kind === "asofJoin") {
+        const lNames = ask.names(node.left);
+        const lSet = new Set(lNames);
+        const rNames = ask.names(node.right);
+        const onSet = new Set(node.on);
+        const outName = (c: string): string => (lSet.has(c) ? c + node.rightSuffix : c);
+        keepIfSmaller(i, own, all.length);
+
+        const lN = new Set([...node.on, node.time[0]]), lM = new Set([...node.on, node.time[0]]);
+        for (const c of own) if (lSet.has(c)) lN.add(c);
+        for (const c of mustExist) if (lSet.has(c)) lM.add(c);
+
+        // When S10 fallback tie-break appends all right columns in schema order, keep all right columns alive so pruning never alters tie-break winner (L3).
+        const canPruneR = node.tieBreak === "unique" || ask.canPruneAsofRight?.(node) === true;
+        const rN = canPruneR ? new Set([...node.on, node.time[1]]) : new Set(rNames);
+        const rM = canPruneR ? new Set([...node.on, node.time[1]]) : new Set(rNames);
+        if (canPruneR) {
+          if (Array.isArray(node.tieBreak)) for (const k of node.tieBreak) addCols(k.expr, [rN, rM], "right");
+          if (node.validate) addCols(node.validate.valid, [rN, rM], "right");
+          for (const c of rNames) if (!onSet.has(c)) {
+            const o = outName(c);
+            if (own.has(o)) rN.add(c);
+            if (mustExist.has(o)) rM.add(c);
+          }
+        }
+        rights[i] = pruneChain(node.right, rN, rM, false, rNames);
+        needed = lN;
+        mustExist = lM;
+        knownNames = lNames;
       } else if (node.kind === "union") {
         keepIfSmaller(i, own, all.length);
         unionInputs[i] = node.inputs.slice(1).map((inp) => pruneChain(inp, new Set(own), new Set(mustExist), deduped, ask.names(inp)));
@@ -371,7 +427,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const node = nodes[i]!;
       const key = next(node);
       const was = key ? child(node, key) : undefined;
-      if (node.kind === "join" || node.kind === "union" || node.kind === "aggregate" || node.kind === "latestBy" || (node.kind === "project" && node.mode === "select")) forced = undefined;
+      if (node.kind === "join" || node.kind === "asofJoin" || node.kind === "union" || node.kind === "aggregate" || node.kind === "latestBy" || (node.kind === "project" && node.mode === "select")) forced = undefined;
       else if (forced) {
         if (node.kind === "rename") {
           const fwd = new Map(node.pairs);
@@ -394,9 +450,11 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const needClone = Boolean(live && sharedNodes.has(node));
       const clone = node.kind === "join"
         ? (below !== was || rights[i] !== node.right || toSemi[i] || needClone ? { ...node, left: below!, right: rights[i]!, ...(toSemi[i] ? { how: "semi" as const } : {}) } : undefined)
-        : node.kind === "union"
-          ? (below !== was || unionInputs[i]!.some((r, j) => r !== node.inputs[j + 1]) || needClone ? { ...node, inputs: Object.freeze([below!, ...unionInputs[i]!]) } : undefined)
-          : (key && below !== was ? ({ ...node, [key]: below! } as PlanNode) : needClone ? { ...node } : undefined);
+        : node.kind === "asofJoin"
+          ? (below !== was || rights[i] !== node.right || needClone ? { ...node, left: below!, right: rights[i]! } : undefined)
+          : node.kind === "union"
+            ? (below !== was || unionInputs[i]!.some((r, j) => r !== node.inputs[j + 1]) || needClone ? { ...node, inputs: Object.freeze([below!, ...unionInputs[i]!]) } : undefined)
+            : (key && below !== was ? ({ ...node, [key]: below! } as PlanNode) : needClone ? { ...node } : undefined);
       if (clone) {
         const prev = origin.get(node);
         now = prev ? record(clone, node, prev.at, prev.below) : made(clone, node);

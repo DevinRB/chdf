@@ -584,6 +584,81 @@
       "profiles": []
     }
   },
+  "trades and quotes / as-of join, exact matches allowed": {
+    "pin": "61fd0979768d15da",
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    },
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.51.4",
+      "profiles": [
+        "default"
+      ]
+    },
+    "newest": {
+      "version": "26.11.6.4",
+      "profiles": [
+        "default"
+      ]
+    }
+  },
+  "trades and quotes / as-of join, strictly before": {
+    "pin": "1406ae3759be317f",
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    },
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.51.4",
+      "profiles": [
+        "default"
+      ]
+    },
+    "newest": {
+      "version": "26.11.6.4",
+      "profiles": [
+        "default"
+      ]
+    }
+  },
+  "trades and quotes / as-of join, matched trades only": {
+    "pin": "afc788f38439f565",
+    "interpreter": {
+      "version": "test/reference.ts",
+      "profiles": []
+    },
+    "embedded": {
+      "version": "26.11.1.1",
+      "profiles": [
+        "default"
+      ]
+    },
+    "baseline": {
+      "version": "26.8.51.4",
+      "profiles": [
+        "default"
+      ]
+    },
+    "newest": {
+      "version": "26.11.6.4",
+      "profiles": [
+        "default"
+      ]
+    }
+  },
   "trades and quotes / the latest quote of each symbol": {
     "pin": "ecf8c73ae8e6c967",
     "embedded": {

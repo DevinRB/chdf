@@ -142,6 +142,20 @@ export type Step =
   | {
       readonly verb: "union";
       readonly others: readonly (readonly Step[])[];
+    }
+  /** `asofJoin(right, opts)`: as-of time join with exact/strict direction, tolerance, S10 tieBreak, and validateMatch (J2, S20). */
+  | {
+      readonly verb: "asofJoin";
+      readonly how: "inner" | "left";
+      readonly on: readonly string[];
+      readonly time: readonly [string, string];
+      readonly direction: "backward" | "forward";
+      readonly allowExact: boolean;
+      readonly tolerance?: string;
+      readonly tieBreak: "unique" | readonly string[];
+      readonly validateMatch?: { readonly valid: X; readonly as: string };
+      readonly suffix: string;
+      readonly right: readonly Step[];
     };
 
 export interface Case {
@@ -520,6 +534,18 @@ export function applyStep(frame: Fr, step: Step): Fr {
       const base = tableOf(beneath(frame));
       return frame.union(...step.others.map((branch) => applySteps(base, branch)));
     }
+    case "asofJoin":
+      return frame.asofJoin(applySteps(tableOf(beneath(frame)), step.right), {
+        ...(step.on.length ? { on: [...step.on] } : {}),
+        time: [...step.time],
+        how: step.how,
+        direction: step.direction,
+        allowExact: step.allowExact,
+        ...(step.tolerance !== undefined ? { tolerance: step.tolerance } : {}),
+        tieBreak: step.tieBreak === "unique" ? "unique" : [...step.tieBreak],
+        ...(step.validateMatch ? { validateMatch: { valid: (r: Row) => build(step.validateMatch!.valid, r), as: step.validateMatch.as } } : {}),
+        ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
+      });
   }
 }
 
@@ -2082,6 +2108,140 @@ export function unionCase(seed: number): Case {
     steps.push({ verb: "filter", predicates: [call("ge", col("id"), { v: 2 })] });
   } else if (after < 0.75 && mode !== 2) {
     steps.push({ verb: "agg", keys: ["sym"], dropNull: false, measures: [["n", call("count", col("id"))]] });
+  }
+
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return { ...data, steps: [] };
+  }
+}
+
+/**
+ * Generates a J2 `asofJoin()` case (S20, S10, S8, S9, #233): `left`/`inner`, `backward`/`forward`, `allowExact` true/false,
+ * inclusive `tolerance` (with left-filter scan bound pushdown), `tieBreak: "unique"` vs S10 fallback dedup, `validateMatch`,
+ * empty `on` vs 1 key (`LowCardinality(String)`, `Nullable(String)`, `Int32`, `Float64` with `-0`/`NaN`), Date/Date32/DateTime/
+ * DateTime64/Nullable time columns, and downstream pruning/filtering.
+ */
+export function asofCase(seed: number): Case {
+  const next = rng(seed ^ 0x2a50f19d);
+  const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)]!;
+  const symType = pick(["LowCardinality(String)", "Nullable(String)", "Int32", "Float64"] as const);
+  const tsType = pick([
+    "DateTime64(3, 'UTC')",
+    "DateTime64(9, 'UTC')",
+    "DateTime('UTC')",
+    "Nullable(DateTime64(3, 'UTC'))",
+    "Date",
+    "Date32",
+  ] as const);
+  const isDate = tsType === "Date" || tsType === "Date32";
+  const columns: (readonly [string, string])[] = [
+    ["id", "Int32"],
+    ["sym", symType],
+    ["ts", tsType],
+    ["seq", "Int32"],
+    ["px", "Float64"],
+    ["flag", "Nullable(Int32)"],
+  ];
+  const symPool: readonly (V | null)[] =
+    symType === "LowCardinality(String)" ? ["SPY", "QQQ"]
+    : symType === "Nullable(String)" ? ["SPY", "QQQ", null]
+    : symType === "Int32" ? [1, 2]
+    : [-0, 0, 1.5, NaN];
+
+  // Timestamps clustered within a few seconds (or days for Date/Date32) so exact, strict, and tolerance boundaries all hit.
+  const offsets = [0, 1, 2, 3, 5, 8];
+  const tsVal = (off: number): V =>
+    tsType === "Date" || tsType === "Date32" ? `2026-01-${String(1 + off).padStart(2, "0")}`
+    : tsType === "DateTime('UTC')" ? `2026-01-01T00:00:${String(off).padStart(2, "0")}Z`
+    : tsType === "DateTime64(9, 'UTC')" ? `2026-01-01T00:00:${String(off).padStart(2, "0")}.000000000Z`
+    : `2026-01-01T00:00:${String(off).padStart(2, "0")}.000Z`;
+
+  const uniqueMode = next() < 0.25;
+  const rowCount = next() < 0.08 ? 0 : 3 + Math.floor(next() * 7);
+  const rows: (readonly (V | null)[])[] = [];
+  const usedKeys = new Set<string>();
+  const on = next() < 0.25 ? [] : ["sym"];
+  for (let i = 0; i < rowCount; i++) {
+    const sym = pick(symPool);
+    let off = pick(offsets);
+    let ts: V | null = tsType.startsWith("Nullable") && next() < 0.18 ? null : tsVal(off);
+    if (uniqueMode && ts !== null) {
+      let tries = 0;
+      const keyOf = (t: V) => `${on.length ? (Object.is(sym, -0) ? "0" : String(sym)) : ""}|${String(t)}`;
+      while (usedKeys.has(keyOf(ts)) && tries < 12) {
+        off = tries;
+        ts = tsVal(off);
+        tries++;
+      }
+      if (usedKeys.has(keyOf(ts))) continue;
+      usedKeys.add(keyOf(ts));
+    }
+    const seq = uniqueMode ? i + 1 : pick([1, 2, 2, 3]);
+    const px = pick([-0, 0, 1.25, 2.5, NaN]);
+    const flag = pick([null, 0, 1, 2]);
+    rows.push([i + 1, sym, ts, seq, px, flag]);
+  }
+
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `af_${seed}`, columns, rows };
+  const col = (name: string): X => ({ x: "col", name });
+  const call = (method: string, onX: X, ...args: (X | { v: V })[]): X => ({ x: "call", method, on: onX, args });
+  const steps: Step[] = [];
+
+  if (next() < 0.45 && !tsType.startsWith("Nullable")) {
+    const lo = tsVal(1);
+    steps.push({ verb: "filter", predicates: [call("ge", col("ts"), { x: "lit", value: lo, type: tsType })] });
+  } else if (next() < 0.35) {
+    steps.push({ verb: "filter", predicates: [call("ge", col("id"), { v: 2 })] });
+  }
+
+  const rightSteps: Step[] = [];
+  const rMode = next();
+  if (rMode < 0.35) rightSteps.push({ verb: "filter", predicates: [call("le", col("id"), { v: 5 })] });
+  else if (rMode < 0.5) rightSteps.push({ verb: "filter", predicates: [call("lt", col("id"), { v: 0 })] });
+
+  const how = pick(["left", "inner"] as const);
+  const direction = pick(["backward", "forward"] as const);
+  const allowExact = pick([true, false] as const);
+  const tolerance =
+    next() < 0.25 ? undefined
+    : isDate ? pick(["0ns", "1d", "3d"] as const)
+    : pick(["0ns", "1s", "2s", "4s"] as const);
+  const tieBreak: "unique" | readonly string[] = uniqueMode ? "unique" : ["seq"];
+  const validateMatch = next() < 0.45 ? { valid: call("gt", col("flag"), { v: 0 }), as: "match_status" } : undefined;
+  const suffix = next() < 0.3 ? "_q" : "_right";
+
+  steps.push({
+    verb: "asofJoin",
+    how,
+    on,
+    time: ["ts", "ts"],
+    direction,
+    allowExact,
+    ...(tolerance !== undefined ? { tolerance } : {}),
+    tieBreak,
+    ...(validateMatch ? { validateMatch } : {}),
+    suffix,
+    right: rightSteps,
+  });
+
+  const after = next();
+  if (after < 0.3) {
+    const kept = ["id", "ts", `px${suffix}`, ...(validateMatch ? ["match_status"] : [])];
+    steps.push({ verb: "select", names: kept });
+  } else if (after < 0.55) {
+    steps.push({ verb: "filter", predicates: [call("ge", col("id"), { v: 2 })] });
+  } else if (after < 0.7) {
+    steps.push({
+      verb: "agg",
+      keys: on.length ? ["sym"] : null,
+      dropNull: false,
+      measures: [["n", call("count", col("id"))], ["max_px", call("max", col(`px${suffix}`))]],
+    });
   }
 
   const c: Case = { ...data, steps };

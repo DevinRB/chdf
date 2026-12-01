@@ -83,7 +83,8 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
   // 34 since T2 lowered resample() (decision 0085): one-second buckets.
   // 35 since T4 lowered latestBy() (decision 0086): the latest quote of each symbol.
   // 36 since T3e lowered roll() over time (decision 0087): a rolling quantity.
-  assert.equal(verdict.agreed.length, 36);
+  // 42 since J2 lowered asofJoin() (decision 0089): the three as-of join cases, each under both values of join_use_nulls.
+  assert.equal(verdict.agreed.length, 42);
   // What is recorded of it is what it does now.
   const sources = readSources();
   for (const fixture of fixtures) {
@@ -165,8 +166,9 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
   // and two are computed since decision 0045: the decimal quotients, which waited for a member, and the whole division by zero,
   // which waited for a lowering. The left join to venues is computed since decision 0050, the domains info() reports by the
   // build alone since decision 0054, the constraints since decision 0077 (connect() built), one-second buckets since decision 0085 (T2),
-  // the latest quote of each symbol since decision 0086 (T4), and a rolling quantity since decision 0087 (T3e).
-  assert.deepEqual(kinds, { member: 3, lowering: 3, alone: 3 });
+  // the latest quote of each symbol since decision 0086 (T4), a rolling quantity since decision 0087 (T3e),
+  // and the three as-of join cases since decision 0089 (J2).
+  assert.deepEqual(kinds, { member: 3, lowering: 0, alone: 3 });
   assert.deepEqual(check(engine, fixtures).alone, ["discovery / info(): the domains", "discovery / the constraints, as the catalog shows them", "discovery / a stale snapshot"]);
 });
 

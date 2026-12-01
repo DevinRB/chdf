@@ -69,7 +69,7 @@ What to notice:
   ```
   E-VALUE: "HOLD" is not a label of the column: BUY, SELL (S25).
   E-NAME: There is no column "prise". Did you mean "price"?
-  E-CAPABILITY: Compiling asofJoin() is specified but not implemented yet.
+  E-CAPABILITY: Compiling a condition on both sides of a left join is specified but not implemented yet.
   ```
 
 The line breaks in the SQL above are added for reading. `sql()` returns one line.

@@ -25,8 +25,8 @@ test("README: the errors shown are the errors raised", () => {
   const raised = [
     () => trades.filter((r) => r.side.eq("HOLD" as never)),
     () => trades.select("prise" as never),
-    // The as-of join is built: it has a plan, a schema and a hash. Its lowering is what is missing.
-    () => trades.asofJoin(trades, { on: "side", time: ["ts", "ts"], tieBreak: "unique" }).sql(),
+    // A left join with a condition on both sides is built: it has a plan, a schema and a hash. Its lowering is what is missing.
+    () => trades.join(trades, { on: "side", how: "left", where: (l, r) => l.price.gt(r.price) }).sql(),
   ].map((attempt) => {
     try {
       attempt();

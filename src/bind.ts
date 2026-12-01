@@ -16,7 +16,7 @@ import type { Advisory, Codec, Duration, FixedDuration } from "../spec/contracts
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
-import { ledgerOf, meets, picksUnique } from "./evidence.ts";
+import { asofPicksUnique, ledgerOf, meets, picksUnique } from "./evidence.ts";
 import { Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
@@ -37,7 +37,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
 const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second)|arr\.(len|at|contains|map|filter)|keys|plus|minus)$/;
 const DAY = 86_400_000_000_000n;
@@ -143,6 +143,9 @@ function compiles(root: PlanNode, first = false): void {
     else if (node.kind === "aggregate") {
       const a = value as Extract<PlanNode, { kind: "aggregate" }>;
       todo.push(a.source, a.keys, a.measures, ...(a.bucket ? [a.bucket.on] : []));
+    } else if (node.kind === "asofJoin") {
+      const a = value as Extract<PlanNode, { kind: "asofJoin" }>;
+      todo.push(a.left, a.right, ...(a.tieBreak === "unique" ? [] : a.tieBreak), ...(a.validate ? [a.validate.valid] : []));
     }
     // What depends on the order of rows, passed over now, and every reduction have their expressions looked into, and not their scope
     // or their options, which are data. A built-in's options (durations, zones) are data too.
@@ -601,8 +604,8 @@ class Binder {
   frame(root: PlanNode): Fr {
     const chain: PlanNode[] = [];
     let node = root;
-    // A join is on the chain of its left side and a union on its first input, as the printer reads it; other branches are chains of their own.
-    for (; "source" in node || node.kind === "join" || node.kind === "union"; node = "source" in node ? node.source : node.kind === "join" ? node.left : node.inputs[0]!) chain.push(node);
+    // A join or as-of join is on the chain of its left side and a union on its first input, as the printer reads it; other branches are chains of their own.
+    for (; "source" in node || node.kind === "join" || node.kind === "asofJoin" || node.kind === "union"; node = "source" in node ? node.source : node.kind === "join" || node.kind === "asofJoin" ? node.left : node.inputs[0]!) chain.push(node);
     let cols: readonly Col[];
     const emptyNs = Object.freeze(Object.create(null)) as Fr["c"];
     if (node.kind === "scan") {
@@ -620,7 +623,7 @@ class Binder {
       for (const part of node.parts) if (typeof part !== "string") this.ex(part, emptyNs, false);
       cols = Object.freeze([]);
     } else {
-      return notYet(`Compiling ${node.kind}()`);
+      return notYet(`Compiling ${(node as { kind: string }).kind}()`);
     }
     let frame = new Fr(node, cols, this.#sources, NONE);
     const recordSeen = (at: PlanNode, fr: Fr): void => {
@@ -736,6 +739,83 @@ class Binder {
             laws: [{ kind: "unique", keys: node.on.map((k) => ident(k)) }],
             ignoreNullKeys: !node.nullsEqual,
           });
+        }
+        return joined;
+      }
+      case "asofJoin": {
+        const right = this.frame(node.right);
+        const rightOnly = <T>(fn: () => T): T => {
+          this.#sides = { left: frame.c, right: right.c };
+          try {
+            return fn();
+          } finally {
+            this.#sides = undefined;
+          }
+        };
+        let tieBreakCols: string[] | undefined;
+        if (Array.isArray(node.tieBreak)) {
+          if (!node.tieBreak.length) fail("E-TYPE", "asofJoin tieBreak needs at least one column.");
+          const boundKeys = rightOnly(() =>
+            node.tieBreak === "unique"
+              ? []
+              : node.tieBreak.map((k) => {
+                  if (sidesOf(k.expr).has("left")) fail("E-NAME", "asofJoin tieBreak may only reference columns of the right side.");
+                  return { by: this.ex(k.expr, right.c, false), dir: k.dir, nulls: k.nulls };
+                }),
+          );
+          for (let i = 1; i < boundKeys.length; i++) {
+            const k = boundKeys[i]!;
+            if (k.dir !== boundKeys[0]!.dir && !(/^(int|float|decimal|bool|date|time|enum)$/.test(k.by.rt.kind) || k.by.rt.text === "IPv4")) {
+              notYet(
+                `Compiling asofJoin() over a tieBreak whose keys go in both directions, with ${k.by.rt.text || "a value of no known type"} against the first key's direction`,
+                "Give that key the first key's direction, or reverse every key.",
+              );
+            }
+          }
+          if (node.tieBreak.every((k) => k.expr.kind === "col" && k.dir === "asc" && k.nulls === "last")) {
+            tieBreakCols = node.tieBreak.map((k) => (k.expr as Extract<Node, { kind: "col" }>).name);
+          }
+        }
+        const validateMatch = node.validate
+          ? {
+              as: node.validate.statusAs,
+              valid: () =>
+                rightOnly(() => {
+                  if (sidesOf(node.validate!.valid).has("left")) fail("E-NAME", "asofJoin validateMatch may only reference columns of the right side.");
+                  return this.ex(node.validate!.valid, right.c, true);
+                }),
+            }
+          : undefined;
+        const builtAsof = frame.asofJoin(right, {
+          on: node.on,
+          time: node.time,
+          how: node.how,
+          direction: node.direction,
+          allowExact: node.allowExact,
+          ...(node.tolerance ? { tolerance: durationText(node.tolerance) } : {}),
+          tieBreak: node.tieBreak === "unique" ? "unique" : (tieBreakCols ?? "unique"),
+          ...(validateMatch ? { validateMatch } : {}),
+          suffix: node.rightSuffix,
+        });
+        const joined = node.tieBreak === "unique" || tieBreakCols ? builtAsof : after(frame, node, builtAsof.cols, [right]);
+        for (const key of node.on) {
+          const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
+          const meanwhile = joinKeys(mine, theirs);
+          if (typeof meanwhile === "string") notYet(`Compiling an as-of join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
+        }
+        const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
+        if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select the columns of the right side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
+        if (node.tieBreak !== "unique" && !asofPicksUnique(node, proofOf(right), factsOf(right))) {
+          this.fallbackTieBreak.add(node);
+          if (this.#advice) {
+            this.#advice.push(
+              Object.freeze({
+                code: "A-NONUNIQUE-ORDER",
+                message: `Nothing says the keys ${listed([...node.on, node.time[1]])} and tieBreak of asofJoin() tell right rows apart; all right columns are appended as a deterministic tie-break (S10, S20).`,
+                suggestion: fixFor("A-NONUNIQUE-ORDER"),
+              }),
+            );
+          }
         }
         return joined;
       }
@@ -903,7 +983,7 @@ export function compile(
   const checks = options?.skipChecks
     ? []
     : compileChecks(bound.pendingChecks, sources, bindings, quantize, { rewrites: options?.rewrites, now, codec });
-  if (options?.rewrites === false) return print(bound, quantize, undefined, now, codec, checks);
+  if (options?.rewrites === false) return print(bound, quantize, undefined, now, codec, checks, undefined, false);
   // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
   // A rule asks what pass 1 found, and is never answered by binding a part of the plan again: under other rules than the plan's,
@@ -940,6 +1020,7 @@ export function compile(
       }
       return lp.unique.length === 0;
     },
+    canPruneAsofRight: (asof) => !bound.fallbackTieBreak?.has(asof),
   });
   let again: Bound;
   try {
@@ -948,9 +1029,9 @@ export function compile(
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
     return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.message})`, { suggestion: fixFor("E-INTERNAL") });
   }
-  if (again === bound) return print(bound, quantize, undefined, now, codec, checks, rewritten.live);
+  if (again === bound) return print(bound, quantize, undefined, now, codec, checks, rewritten.live, true);
   confirm(bound, again);
-  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec, checks, rewritten.live);
+  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec, checks, rewritten.live, true);
 }
 
 /**

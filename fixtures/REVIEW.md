@@ -16,7 +16,7 @@ The table is the pinned answer, in order, as canonical text (contracts: `Canonic
 
 The sources are the embedded engine, ClickHouse 26.8 and the newest release over HTTP, and the reference interpreter (`test/reference.ts`). A source that declines a case has not agreed with it.
 
-**Every source agrees: 29 of 30 computed cases.**
+**Every source agrees: 32 of 33 computed cases.**
 
 - trades and quotes / group by venue
 - trades and quotes / group by venue, dropping NULL
@@ -33,6 +33,9 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - trades and quotes / decimal sums
 - trades and quotes / the sides, counted
 - trades and quotes / the venues, listed
+- trades and quotes / as-of join, exact matches allowed
+- trades and quotes / as-of join, strictly before
+- trades and quotes / as-of join, matched trades only
 - trades and quotes / the latest quote of each symbol
 - trades and quotes / left join to venues
 - trades and quotes / decimal quotients
@@ -58,11 +61,8 @@ The sources are the embedded engine, ClickHouse 26.8 and the newest release over
 - discovery / the constraints, as the catalog shows them
 - discovery / a stale snapshot
 
-**Stated by the spec, computed by no source: 6.**
+**Stated by the spec, computed by no source: 3.**
 
-- trades and quotes / as-of join, exact matches allowed: the chain builds a plan; compiling `asofJoin()` is not built
-- trades and quotes / as-of join, strictly before: the chain builds a plan; compiling `asofJoin()` is not built
-- trades and quotes / as-of join, matched trades only: the chain builds a plan; compiling `asofJoin()` is not built
 - discovery / values(): a complete list: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): a list cut by its limit: `values()` refuses when called, so the chain builds no plan
 - discovery / values(): no counts: `values()` refuses when called, so the chain builds no plan
@@ -136,7 +136,7 @@ Why each row is here:
 | `IEX` | `US` | `0` |
 | NULL | `ZZ` | `9` |
 
-### Cases: 21 computed, 3 stated
+### Cases: 24 computed, 0 stated
 
 #### group by venue
 
@@ -485,7 +485,7 @@ trades
   .sortBy("name")
 ```
 
-**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `asofJoin()` is not built.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.51.4); newest: agreed (26.11.6.4); reference interpreter: agreed.
 The same rows under each of: `join_use_nulls = 0`; `join_use_nulls = 1`.
 
 | name | ts_right | seq_right | bid | ask |
@@ -526,7 +526,7 @@ trades
   .sortBy("name")
 ```
 
-**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `asofJoin()` is not built.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.51.4); newest: agreed (26.11.6.4); reference interpreter: agreed.
 The same rows under each of: `join_use_nulls = 0`; `join_use_nulls = 1`.
 
 | name | ts_right | seq_right | bid | ask |
@@ -561,7 +561,7 @@ trades
   .sortBy("name")
 ```
 
-**Stated by the spec, not computed by any source.** Waits: the chain builds a plan; compiling `asofJoin()` is not built.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.51.4); newest: agreed (26.11.6.4); reference interpreter: agreed.
 The same rows under each of: `join_use_nulls = 0`; `join_use_nulls = 1`.
 
 | name | bid |

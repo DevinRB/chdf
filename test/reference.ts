@@ -1858,6 +1858,7 @@ class Machine {
         return { cols: source.cols, rows: source.rows.slice(from, to), ranks: source.ranks && source.ranks.slice(from, to) };
       }
       case "join": return this.#join(node);
+      case "asofJoin": return this.#asofJoin(node);
       case "union": {
         const inputs = node.inputs.map((inp) => this.run(inp));
         const cols = inputs[0]!.cols;
@@ -1877,44 +1878,13 @@ class Machine {
         const keyPreps = node.key.map((k) => this.prepare(k, source.cols));
         const ordPreps = node.orderBy.map((key) => ({ key, ...this.prepare(key.expr, source.cols) }));
         const reversed = node.orderBy[0]!.dir === "desc";
-        // Returns > 0 if `a` beats `b` in the fallback tie-break direction:
-        // finite > NaN > NULL in both argMax (!reversed) and argMin (reversed), matching ClickHouse's nan_direction_hint.
-        const beatsVal = (a: Value, b: Value, ty: Ty): number => {
-          if (a === null || b === null) return a === null && b === null ? 0 : a === null ? -1 : 1;
-          if (ty.kind === "float") {
-            const an = Number.isNaN(a as number), bn = Number.isNaN(b as number);
-            if (an || bn) return an && bn ? 0 : an ? -1 : 1;
-          }
-          if (ty.kind === "array") {
-            const [aa, bb] = [a as Value[], b as Value[]];
-            for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
-              const c = beatsVal(aa[i]!, bb[i]!, ty.item!);
-              if (c !== 0) return c;
-            }
-            const d = aa.length - bb.length;
-            return reversed ? -d : d;
-          }
-          if (ty.kind === "map") {
-            const [aa, bb] = [a as [Value, Value][], b as [Value, Value][]];
-            for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
-              const ck = beatsVal(aa[i]![0], bb[i]![0], ty.key!);
-              if (ck !== 0) return ck;
-              const cv = beatsVal(aa[i]![1], bb[i]![1], ty.item!);
-              if (cv !== 0) return cv;
-            }
-            const d = aa.length - bb.length;
-            return reversed ? -d : d;
-          }
-          const c = this.#order(a, b, ty);
-          return reversed ? -c : c;
-        };
         const beats = (cand: Row, best: Row): boolean => {
           for (const { key, at, ty } of ordPreps) {
             const c = this.#sortKey(cand ? at(cand, null) : null, best ? at(best, null) : null, key, ty);
             if (c !== 0) return c > 0;
           }
           for (let i = 0; i < source.cols.length; i++) {
-            const c = beatsVal(cand[i]!, best[i]!, source.cols[i]!.ty);
+            const c = this.#beatsVal(cand[i]!, best[i]!, source.cols[i]!.ty, reversed);
             if (c !== 0) return c > 0;
           }
           return false;
@@ -1931,6 +1901,173 @@ class Machine {
       case "annotate": return this.run(node.source);
       default: return refuse(`the reference interpreter does not know the verb ${(node as { kind: string }).kind}`);
     }
+  }
+
+  /**
+   * Returns > 0 if `a` beats `b` in the fallback S10 tie-break direction:
+   * finite > NaN > NULL in both argMax (!reversed) and argMin (reversed), matching ClickHouse's nan_direction_hint.
+   */
+  #beatsVal(a: Value, b: Value, ty: Ty, reversed: boolean): number {
+    if (a === null || b === null) return a === null && b === null ? 0 : a === null ? -1 : 1;
+    if (ty.kind === "float") {
+      const an = Number.isNaN(a as number), bn = Number.isNaN(b as number);
+      if (an || bn) return an && bn ? 0 : an ? -1 : 1;
+    }
+    if (ty.kind === "array") {
+      const [aa, bb] = [a as Value[], b as Value[]];
+      for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
+        const c = this.#beatsVal(aa[i]!, bb[i]!, ty.item!, reversed);
+        if (c !== 0) return c;
+      }
+      const d = aa.length - bb.length;
+      return reversed ? -d : d;
+    }
+    if (ty.kind === "map") {
+      const [aa, bb] = [a as [Value, Value][], b as [Value, Value][]];
+      for (let i = 0; i < Math.min(aa.length, bb.length); i++) {
+        const ck = this.#beatsVal(aa[i]![0], bb[i]![0], ty.key!, reversed);
+        if (ck !== 0) return ck;
+        const cv = this.#beatsVal(aa[i]![1], bb[i]![1], ty.item!, reversed);
+        if (cv !== 0) return cv;
+      }
+      const d = aa.length - bb.length;
+      return reversed ? -d : d;
+    }
+    const c = this.#order(a, b, ty);
+    return reversed ? -c : c;
+  }
+
+  /**
+   * An as-of join (S20, S10, S8, S9): for each left row, pick the closest right row on `on` keys in `direction`
+   * (`backward`: <= or <; `forward`: >= or >), deduplicating equal `(on..., rTime)` right rows by `tieBreak` with
+   * deterministic schema-order S10 fallback, then applying inclusive `tolerance` post-match and `validateMatch`.
+   */
+  #asofJoin(node: Extract<PlanNode, { kind: "asofJoin" }>): Rel {
+    const left = this.run(node.left);
+    const right = this.run(node.right);
+    const at = (cols: readonly Col[], name: string): number => cols.findIndex((col) => col.name === name);
+    const lTimeIdx = at(left.cols, node.time[0]);
+    const rTimeIdx = at(right.cols, node.time[1]);
+    const lTimeTy = left.cols[lTimeIdx]!.ty;
+    const rTimeTy = right.cols[rTimeIdx]!.ty;
+    const timeNs = (v: Value, ty: Ty): bigint | null =>
+      v === null ? null : ty.kind === "date" ? (v as bigint) * 86_400_000_000_000n : (v as bigint) * 10n ** BigInt(9 - ty.scale);
+
+    this.#sides = { left: left.cols, right: right.cols };
+    let keyTests: Prepared[];
+    let ordPreps: { readonly key: SortKey; readonly at: Prepared["at"]; readonly ty: Ty }[] = [];
+    let validPrep: Prepared | null = null;
+    try {
+      const both = [...left.cols, ...right.cols];
+      const keys = node.on.map((key): Node => ({ kind: "bin", op: "EQ", lhs: { kind: "col", name: key, side: "left" }, rhs: { kind: "col", name: key, side: "right" } }) as Node);
+      keyTests = keys.map((one) => this.prepare(one, both));
+      if (node.tieBreak !== "unique") {
+        ordPreps = node.tieBreak.map((key) => ({ key, ...this.prepare(key.expr, both) }));
+      }
+      if (node.validate) {
+        const kept = this.#criteria(node.validate.valid);
+        validPrep = kept ? this.prepare(kept, both) : null;
+      }
+    } finally {
+      this.#sides = undefined;
+    }
+
+    const lKeyIdxs = node.on.map((key) => at(left.cols, key));
+    const rKeyIdxs = node.on.map((key) => at(right.cols, key));
+    const leftFill = left.cols.map((): Value => null);
+
+    // Filter eligible right rows (non-null time and non-null, non-NaN join keys) and apply S10 dedup when tieBreak != "unique".
+    const eligibleRight: { readonly row: Row; readonly ns: bigint }[] = [];
+    for (const r of right.rows) {
+      const rNs = timeNs(r[rTimeIdx]!, rTimeTy);
+      if (rNs === null) continue;
+      if (rKeyIdxs.some((i) => r[i] === null || (typeof r[i] === "number" && Number.isNaN(r[i])))) continue;
+      eligibleRight.push({ row: r, ns: rNs });
+    }
+
+    let candidates: { readonly row: Row; readonly ns: bigint }[];
+    if (node.tieBreak === "unique") {
+      candidates = eligibleRight;
+    } else {
+      const reversed = node.tieBreak[0]!.dir === "desc";
+      const beats = (cand: Row, best: Row): boolean => {
+        const candPair = [...leftFill, ...cand];
+        const bestPair = [...leftFill, ...best];
+        for (const { key, at: evalOrd, ty } of ordPreps) {
+          const c = this.#sortKey(evalOrd(candPair, null), evalOrd(bestPair, null), key, ty);
+          if (c !== 0) return c > 0;
+        }
+        for (let i = 0; i < right.cols.length; i++) {
+          const c = this.#beatsVal(cand[i]!, best[i]!, right.cols[i]!.ty, reversed);
+          if (c !== 0) return c > 0;
+        }
+        return false;
+      };
+      const winners = new Map<string, { readonly row: Row; readonly ns: bigint }>();
+      for (const entry of eligibleRight) {
+        const gid = [...rKeyIdxs.map((i) => this.#identity(entry.row[i]!)), entry.ns.toString()].join("\u0000");
+        const prev = winners.get(gid);
+        if (!prev || beats(entry.row, prev.row)) winners.set(gid, entry);
+      }
+      candidates = [...winners.values()];
+    }
+
+    const added = right.cols.map((col, i) => ({ col, i })).filter(({ col }) => !node.on.includes(col.name));
+    const statusCol: Col[] = node.validate
+      ? [{ name: node.validate.statusAs, ty: parseType("Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)"), loose: false, approx: false }]
+      : [];
+    const cols: Col[] = [
+      ...left.cols,
+      ...added.map(({ col }) => ({
+        ...col,
+        name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name,
+        ty: node.how === "left" ? orNull(col.ty) : col.ty,
+      })),
+      ...statusCol,
+    ];
+
+    const tolNs = node.tolerance !== null ? BigInt(node.tolerance.ns) : null;
+    const rows: Row[] = [];
+    for (const l of left.rows) {
+      const lNs = timeNs(l[lTimeIdx]!, lTimeTy);
+      const lOk = lNs !== null && lKeyIdxs.every((i) => l[i] !== null && !(typeof l[i] === "number" && Number.isNaN(l[i])));
+      let best: { readonly row: Row; readonly ns: bigint } | undefined;
+      let tied = false;
+      if (lOk) {
+        for (const cand of candidates) {
+          const inDir =
+            node.direction === "backward"
+              ? node.allowExact ? cand.ns <= lNs! : cand.ns < lNs!
+              : node.allowExact ? cand.ns >= lNs! : cand.ns > lNs!;
+          if (!inDir) continue;
+          const pair = [...l, ...cand.row];
+          if (!keyTests.every((test) => test.at(pair, null) === true)) continue;
+          if (!best) {
+            best = cand;
+            tied = false;
+          } else if (cand.ns === best.ns) {
+            tied = true;
+          } else if (node.direction === "backward" ? cand.ns > best.ns : cand.ns < best.ns) {
+            best = cand;
+            tied = false;
+          }
+        }
+        if (best && tied) this.indeterminate.add("order-ties");
+        if (best && tolNs !== null) {
+          const diff = node.direction === "backward" ? lNs! - best.ns : best.ns - lNs!;
+          if (diff > tolNs) best = undefined;
+        }
+      }
+      if (best) {
+        const status: Value[] = node.validate
+          ? [!validPrep || validPrep.at([...l, ...best.row], null) === true ? "valid" : "invalid"]
+          : [];
+        rows.push([...l, ...added.map(({ i }) => best!.row[i]!), ...status]);
+      } else if (node.how === "left") {
+        rows.push([...l, ...added.map(() => null), ...(node.validate ? ["unmatched"] : [])]);
+      }
+    }
+    return { cols, rows, ranks: null };
   }
 
   /**

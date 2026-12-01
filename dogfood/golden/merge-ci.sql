@@ -1,0 +1,21 @@
+-- merge-ci: For each merged pull request, what was the latest CI run within a day before it merged, and did it pass?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
+--     .asofJoin(scan(chdf, runs), on: [], allowExact: true, direction: 'backward', how: 'left', tieBreak: [id@right.asc()], time: ['merged_at', 'created_at'], tolerance: 1d, validate: { statusAs: 'ci_check', valid: conclusion@right.eq('success':String) })
+--     .select(number: number, title: title, workflow: workflow, conclusion: conclusion, ci_check: ci_check)
+--     .sortBy(number.asc())
+-- plan 586ada14446b33aabed787a1ffbb2d28
+SELECT tupleElement(_chdf_3.`_chdf_lv`[1], 1) AS `number`, tupleElement(_chdf_3.`_chdf_lv`[1], 2) AS `title`, if(((_chdf_3.`_chdf_ok` = 1) AND notEmpty(_chdf_3.`_chdf_mr`)) AND ((_chdf_3.`_chdf_t` - ifNull(tupleElement(_chdf_3.`_chdf_mr`[1], 1), toInt128(0))) <= {_chdf_p2:Int128}), toNullable(tupleElement(_chdf_3.`_chdf_mr`[1], 4)), NULL) AS `workflow`, if(((_chdf_3.`_chdf_ok` = 1) AND notEmpty(_chdf_3.`_chdf_mr`)) AND ((_chdf_3.`_chdf_t` - ifNull(tupleElement(_chdf_3.`_chdf_mr`[1], 1), toInt128(0))) <= {_chdf_p2:Int128}), toNullable(tupleElement(_chdf_3.`_chdf_mr`[1], 6)), NULL) AS `conclusion`, if(((_chdf_3.`_chdf_ok` = 1) AND notEmpty(_chdf_3.`_chdf_mr`)) AND ((_chdf_3.`_chdf_t` - ifNull(tupleElement(_chdf_3.`_chdf_mr`[1], 1), toInt128(0))) <= {_chdf_p2:Int128}), if(ifNull(tupleElement(_chdf_3.`_chdf_mr`[1], 2), toUInt8(0)) = 1, {_chdf_p3:Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)}, {_chdf_p4:Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)}), {_chdf_p5:Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)}) AS `ci_check` FROM (SELECT _chdf_2.`_chdf_s` AS `_chdf_s`, _chdf_2.`_chdf_ok` AS `_chdf_ok`, _chdf_2.`_chdf_t` AS `_chdf_t`, _chdf_2.`_chdf_lv` AS `_chdf_lv`, argMaxIf(_chdf_2.`_chdf_rv`, _chdf_2.`_chdf_t`, _chdf_2.`_chdf_s` = 0) OVER (ORDER BY _chdf_2.`_chdf_t` ASC, _chdf_2.`_chdf_s` ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `_chdf_mr` FROM ((SELECT toUInt8(1) AS `_chdf_s`, if(isNull(_chdf_0.`merged_at`), toInt128(0), toInt128(toInt64(assumeNotNull(_chdf_0.`merged_at`))) * 1000000000) AS `_chdf_t`, toUInt8(isNotNull(_chdf_0.`merged_at`)) AS `_chdf_ok`, [tuple(_chdf_0.`number`, _chdf_0.`title`, _chdf_0.`merged_at`)] AS `_chdf_lv`, [] AS `_chdf_rv` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)})) UNION ALL (SELECT toUInt8(0) AS `_chdf_s`, toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000 AS `_chdf_t`, toUInt8(0) AS `_chdf_ok`, [] AS `_chdf_lv`, [argMax(tuple(toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000, toUInt8(ifNull((_chdf_1.`conclusion` = {_chdf_p1:String}), 0)), _chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`event`, _chdf_1.`conclusion`, _chdf_1.`created_at`, _chdf_1.`duration_s`), tuple(_chdf_1.`id`, _chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`event`, _chdf_1.`conclusion`, _chdf_1.`created_at`, _chdf_1.`duration_s`))] AS `_chdf_rv` FROM `chdf`.`runs` AS _chdf_1 GROUP BY toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000)) AS _chdf_2) AS _chdf_3 WHERE (_chdf_3.`_chdf_s` = 1) ORDER BY tupleElement(_chdf_3.`_chdf_lv`[1], 1) ASC NULLS LAST
+-- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "merged"
+-- _chdf_p1 String = "success"
+-- _chdf_p2 Int128 = "86400000000000"
+-- _chdf_p3 Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3) = "valid"
+-- _chdf_p4 Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3) = "invalid"
+-- _chdf_p5 Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3) = "unmatched"
+-- on the fixture:
+--   number	title	workflow	conclusion	ci_check
+--   12	B1: scaffold	ci	success	valid
+--   13	B3: harness	ci	success	valid
