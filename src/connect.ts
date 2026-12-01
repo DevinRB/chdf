@@ -43,6 +43,7 @@ import {
 import { catalog as buildCatalog, specOf, versionOf } from "./catalog.ts";
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
+import { inferRoles } from "./infer.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
 import { Ex, Placeholder, lit, row, type Node } from "./expr.ts";
@@ -320,7 +321,7 @@ async function introspectSnapshot(transport: Transport, capabilities: Capabiliti
 
   const tablesRes = await runMetadataQuery(
     transport,
-    "SELECT database, name, engine, comment, sorting_key, primary_key, partition_key, sampling_key, toString(ifNull(total_rows, 0)) AS rows, toString(ifNull(total_bytes, 0)) AS bytes " +
+    "SELECT database, name, engine, comment, sorting_key, primary_key, partition_key, sampling_key, toString(ifNull(total_rows, 0)) AS rows, toString(ifNull(total_bytes, 0)) AS bytes, create_table_query " +
       "FROM system.tables WHERE database IN {dbs:Array(String)} AND NOT is_temporary AND NOT startsWith(name, '.inner') AND NOT startsWith(name, '.tmp.inner') ORDER BY database, name",
     [{ name: "dbs", type: "Array(String)", value: targetDbs }],
     signal,
@@ -363,23 +364,27 @@ async function introspectSnapshot(transport: Transport, capabilities: Capabiliti
   const tables: CatalogSnapshot["tables"][number][] = [];
   for (let r = 0; r < tablesRes.rows; r++) {
     const db = strAt(tablesRes, 0, r), tbl = strAt(tablesRes, 1, r), engine = strAt(tablesRes, 2, r), comment = strAt(tablesRes, 3, r);
-    const partitionKey = strAt(tablesRes, 6, r), samplingKey = strAt(tablesRes, 7, r);
+    const partitionKey = strAt(tablesRes, 6, r) || undefined, samplingKey = strAt(tablesRes, 7, r) || undefined;
+    const definition = tablesRes.columns.length > 10 ? strAt(tablesRes, 10, r) : "";
     const columns = colsByTable.get(`${db}\0${tbl}`) ?? [];
     if (!columns.length) continue;
+    const sortingKey = strAt(tablesRes, 4, r).split(",").map((s) => s.trim()).filter(Boolean);
+    const primaryKey = strAt(tablesRes, 5, r).split(",").map((s) => s.trim()).filter(Boolean);
+    const inferred = inferRoles(engine, sortingKey, partitionKey, columns, definition);
     tables.push({
       database: db,
       table: tbl,
       engine,
       ...(comment ? { comment } : {}),
-      sortingKey: strAt(tablesRes, 4, r).split(",").map((s) => s.trim()).filter(Boolean),
-      primaryKey: strAt(tablesRes, 5, r).split(",").map((s) => s.trim()).filter(Boolean),
+      sortingKey,
+      primaryKey,
       ...(partitionKey ? { partitionKey } : {}),
       ...(samplingKey ? { samplingKey } : {}),
       rows: strAt(tablesRes, 8, r),
       bytes: strAt(tablesRes, 9, r),
       columns,
       constraints: [],
-      roles: { inferred: {}, annotated: {} },
+      roles: { inferred, annotated: {} },
     });
   }
 

@@ -764,20 +764,20 @@ An inferred role is never evidence (§8.5).
 
 ### 8.5 Model inference
 
-The data model is populated from the catalog by a closed table of rules, so two implementations infer the same model and the Discovery suite can test it (§14). An inferred fact is marked `inferred` and sets defaults only. It is never evidence: it cannot make an order total, prove a law or satisfy `checkCausal`. The rules marked † are **[HYP M2]**, to be checked against real catalogs before they are relied on.
+The data model is populated from the catalog by a closed table of rules, so two implementations infer the same model and the Discovery suite can test it (§14). An inferred fact is marked `inferred` and sets defaults only. It is never evidence: it cannot make an order total, prove a law or satisfy `checkCausal`. The rules below were tested against real catalogs and settled in decision 0092 (`experiments/R1/`).
 
 | Fact | Inferred from | Used for |
 | :-- | :-- | :-- |
 | closed domain | `Enum8`/`Enum16` labels, `Bool` (§4.2) | `E-VALUE`, controls |
 | declared domain | A recognised `CHECK` constraint (§4.2) | `A-VALUE-OUTSIDE`, controls |
 | `dimension` | The type is an `Enum`, a `Bool` or a `LowCardinality(...)`; or a loaded observation found at most 1 000 distinct values (§4.3) | Controls, `observe`, `describe` |
-| `eventTime` † | The only `Date`, `DateTime` or `DateTime64` column in the sorting key. If the sorting key has none, the only one the partition key refers to. With two or more candidates, none. | The default `on` of `last` and `roll`; the default `orderBy` |
-| `entityKeys` † | The sorting-key columns that precede the event-time column | The default `by` of ordered windows (`cum`, `roll`) and `shift`/`diff`/`pctChange` (decision 0090) |
-| `measure: additive` † | Columns a `SummingMergeTree` sums; `SimpleAggregateFunction(sum, T)` columns | `E-ROLE` checks, controls |
+| `eventTime` | The unique `Date`, `Date32`, `DateTime` or `DateTime64` column referenced by the sorting key (bare or inside a sorting-key expression). If the sorting key references none, the unique one referenced by the partition key. With two or more candidates, none. | The default `on` of `last` and `roll`; the default `orderBy` |
+| `entityKeys` | The sorting-key columns strictly preceding the first sorting-key entry that references `eventTime`, when non-empty and every preceding entry is a plain column name | The default `by` of ordered windows (`cum`, `roll`) and `shift`/`diff`/`pctChange` (decision 0090) |
+| `measure: additive` | Columns a `SummingMergeTree` sums (its explicit column list, or all non-key numeric columns when none is given); `SimpleAggregateFunction(sum, T)` columns | `E-ROLE` checks, controls |
 | `tieBreakSeq`, `uniqueOrder`, `knownAt`, `validInterval`, `assumedLag`, `lateness`, `appendOnly`, ratio and snapshot measures | Never inferred. Each is a claim about the data that only a person can make. | — |
 | labels | Never inferred: ClickHouse has no foreign keys (§4.3) | — |
 
-A rule that finds no single answer infers nothing. A default taken from an inferred role is written into the plan when the verb is called, so the plan says which column it used. `info()` shows every inferred fact with its source, and an annotation replaces an inferred fact of the same kind.
+A rule that finds no single answer infers nothing. A default taken from an inferred role is written into the plan when the verb is called, so the plan says which column it used. `info()` shows every inferred fact with its source (`FrameInfo.inferred` and `text`), and an annotation replaces an inferred fact of the same kind.
 
 ---
 

@@ -1,0 +1,972 @@
+{
+  "server": "26.11.6.4",
+  "systemTablesTotal": 154,
+  "systemTablesWithKeys": [
+    {
+      "table": "asynchronous_insert_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "database",
+        "`table`",
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "event_date",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "asynchronous_metric_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "metric",
+        "event_date",
+        "event_time",
+        "key"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "background_schedule_pool_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "error_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "part_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "processors_profile_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "query_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "text_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    },
+    {
+      "table": "trace_log",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_date",
+        "event_time"
+      ],
+      "partitionKey": "toYYYYMM(event_date)",
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: event_date, event_time"
+        ]
+      }
+    }
+  ],
+  "examples": [
+    {
+      "table": "uk_price_paid",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "postcode1",
+        "postcode2",
+        "addr1",
+        "addr2"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": null,
+        "entityKeys": null,
+        "additive": []
+      },
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "ontime",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "Year",
+        "Quarter",
+        "Month",
+        "DayofMonth",
+        "FlightDate",
+        "Reporting_Airline"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "FlightDate",
+        "entityKeys": [
+          "Year",
+          "Quarter",
+          "Month",
+          "DayofMonth"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "FlightDate",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "Year",
+          "Quarter",
+          "Month",
+          "DayofMonth"
+        ],
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "FlightDate",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "Year",
+          "Quarter",
+          "Month",
+          "DayofMonth"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "nyc_taxi",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "pickup_datetime",
+        "dropoff_datetime"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": null,
+        "entityKeys": null,
+        "additive": []
+      },
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: pickup_datetime, dropoff_datetime"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: pickup_datetime, dropoff_datetime"
+        ]
+      }
+    },
+    {
+      "table": "github_events",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "event_type",
+        "repo_name",
+        "created_at"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "created_at",
+        "entityKeys": [
+          "event_type",
+          "repo_name"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "created_at",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "event_type",
+          "repo_name"
+        ],
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "created_at",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "event_type",
+          "repo_name"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "clickbench_hits",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "CounterID",
+        "EventDate",
+        "intHash32(UserID)",
+        "EventTime"
+      ],
+      "partitionKey": "toYYYYMM(EventDate)",
+      "expected": {
+        "eventTime": null,
+        "entityKeys": null,
+        "additive": []
+      },
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: EventDate, EventTime"
+        ]
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "ambiguous sortingKey temporal columns: EventDate, EventTime"
+        ]
+      }
+    },
+    {
+      "table": "hackernews",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "type",
+        "time"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "time",
+        "entityKeys": [
+          "type"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "time",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "type"
+        ],
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "time",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "type"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "wikistat",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "path",
+        "time"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "time",
+        "entityKeys": [
+          "path"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "time",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "path"
+        ],
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "time",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "path"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "noaa",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "station_id",
+        "date"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "date",
+        "entityKeys": [
+          "station_id"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "date",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "station_id"
+        ],
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "date",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "station_id"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "otel_traces",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "ServiceName",
+        "SpanName",
+        "toUnixTimestamp(Timestamp)",
+        "TraceId"
+      ],
+      "partitionKey": "toDate(Timestamp)",
+      "expected": {
+        "eventTime": "Timestamp",
+        "entityKeys": [
+          "ServiceName",
+          "SpanName"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "Timestamp",
+        "eventTimeSource": "partitionKey",
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "Timestamp",
+        "eventTimeSource": "sortingKey expression",
+        "entityKeys": [
+          "ServiceName",
+          "SpanName"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "otel_logs",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "ServiceName",
+        "SeverityText",
+        "toUnixTimestamp(TimestampTime)",
+        "TimestampTime"
+      ],
+      "partitionKey": "toDate(TimestampTime)",
+      "expected": {
+        "eventTime": "TimestampTime",
+        "entityKeys": [
+          "ServiceName",
+          "SeverityText"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "TimestampTime",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": null,
+        "additive": [],
+        "notes": [
+          "non-bare expression precedes eventTime in sortingKey: ServiceName, SeverityText, toUnixTimestamp(TimestampTime)"
+        ]
+      },
+      "exprAware": {
+        "eventTime": "TimestampTime",
+        "eventTimeSource": "sortingKey expression",
+        "entityKeys": [
+          "ServiceName",
+          "SeverityText"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "cell_towers",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "radio",
+        "mcc",
+        "net",
+        "created"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "created",
+        "entityKeys": [
+          "radio",
+          "mcc",
+          "net"
+        ],
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "created",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "radio",
+          "mcc",
+          "net"
+        ],
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "created",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "radio",
+          "mcc",
+          "net"
+        ],
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "partition_only_time",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "(id)"
+      ],
+      "partitionKey": "toYYYYMM(ts)",
+      "expected": {
+        "eventTime": "ts",
+        "entityKeys": null,
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "ts",
+        "eventTimeSource": "partitionKey",
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "ts",
+        "eventTimeSource": "partitionKey",
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "rollup_summing_explicit",
+      "engine": "SummingMergeTree",
+      "sortingKey": [
+        "service",
+        "bucket"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "bucket",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          "bytes",
+          "requests"
+        ]
+      },
+      "strict": {
+        "eventTime": "bucket",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          {
+            "column": "bytes",
+            "source": "SummingMergeTree column list"
+          },
+          {
+            "column": "requests",
+            "source": "SummingMergeTree column list"
+          }
+        ],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "bucket",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          {
+            "column": "bytes",
+            "source": "SummingMergeTree column list"
+          },
+          {
+            "column": "requests",
+            "source": "SummingMergeTree column list"
+          }
+        ],
+        "notes": []
+      }
+    },
+    {
+      "table": "rollup_summing_implicit",
+      "engine": "SummingMergeTree",
+      "sortingKey": [
+        "service",
+        "bucket"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "bucket",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          "bytes",
+          "cost",
+          "ratio"
+        ]
+      },
+      "strict": {
+        "eventTime": "bucket",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          {
+            "column": "bytes",
+            "source": "SummingMergeTree non-key numeric"
+          },
+          {
+            "column": "cost",
+            "source": "SummingMergeTree non-key numeric"
+          },
+          {
+            "column": "ratio",
+            "source": "SummingMergeTree non-key numeric"
+          }
+        ],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "bucket",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          {
+            "column": "bytes",
+            "source": "SummingMergeTree non-key numeric"
+          },
+          {
+            "column": "cost",
+            "source": "SummingMergeTree non-key numeric"
+          },
+          {
+            "column": "ratio",
+            "source": "SummingMergeTree non-key numeric"
+          }
+        ],
+        "notes": []
+      }
+    },
+    {
+      "table": "rollup_simple_agg",
+      "engine": "AggregatingMergeTree",
+      "sortingKey": [
+        "service",
+        "bucket"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "bucket",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          "total_bytes"
+        ]
+      },
+      "strict": {
+        "eventTime": "bucket",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          {
+            "column": "total_bytes",
+            "source": "SimpleAggregateFunction(sum, ...)"
+          }
+        ],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "bucket",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": [
+          "service"
+        ],
+        "additive": [
+          {
+            "column": "total_bytes",
+            "source": "SimpleAggregateFunction(sum, ...)"
+          }
+        ],
+        "notes": []
+      }
+    },
+    {
+      "table": "time_first_key",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "ts",
+        "sym"
+      ],
+      "partitionKey": null,
+      "expected": {
+        "eventTime": "ts",
+        "entityKeys": null,
+        "additive": []
+      },
+      "strict": {
+        "eventTime": "ts",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": "ts",
+        "eventTimeSource": "sortingKey",
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    }
+  ],
+  "dogfood": [
+    {
+      "table": "issues",
+      "engine": "Memory",
+      "sortingKey": [],
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "laws",
+      "engine": "Memory",
+      "sortingKey": [],
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "members",
+      "engine": "Memory",
+      "sortingKey": [],
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "pulls",
+      "engine": "Memory",
+      "sortingKey": [],
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    },
+    {
+      "table": "runs",
+      "engine": "Memory",
+      "sortingKey": [],
+      "strict": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      },
+      "exprAware": {
+        "eventTime": null,
+        "eventTimeSource": null,
+        "entityKeys": null,
+        "additive": [],
+        "notes": []
+      }
+    }
+  ],
+  "discovery": []
+}

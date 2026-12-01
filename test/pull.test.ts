@@ -333,3 +333,119 @@ test("issue #123: sorting, primary, partition and sampling keys never reveal a c
   assert.equal(s4.tables[0]!.partitionKey, undefined);
   assert.equal(s4.tables[0]!.samplingKey, "intHash32(id)");
 });
+
+test("R1, §8.5 [fixture]: model inference derives eventTime, entityKeys and additive measures from sortingKey, partitionKey and engines, and infers nothing when ambiguous (decisions/0092)", () => {
+  const mk = (
+    name: string,
+    engine: string,
+    sortingKey: string,
+    partitionKey: string,
+    cols: readonly (readonly [string, string, boolean?])[],
+    definition = "",
+  ) => {
+    const colRows: Row[] = cols.map(([c, type, inKey], i) => ({
+      database: "r1",
+      table: name,
+      name: c,
+      ordinal: String(i + 1),
+      type,
+      comment: "",
+      default_kind: "",
+      sorting: inKey ? "1" : "0",
+      primary: inKey ? "1" : "0",
+      partition: "0",
+      sampling: "0",
+      compressed: "0",
+    }));
+    const tbl: Row = { database: "r1", name, engine, comment: "", sorting_key: sortingKey, primary_key: sortingKey, partition_key: partitionKey, sampling_key: "", rows: "0", bytes: "0", definition };
+    return snapshotOf({ serverVersion: "26.11.6.4", pulledAt: "2026-12-01T00:00:00Z", tables: [tbl], columns: colRows, stats: false }).tables[0]!;
+  };
+
+  // 1) Bare sortingKey: (sym, ts) -> eventTime=ts, entityKeys=[sym], dimension=[sym].
+  const t1 = mk("quotes", "MergeTree", "sym, ts", "", [["sym", "LowCardinality(String)", true], ["ts", "DateTime64(3, 'UTC')", true], ["px", "Float64"]]);
+  assert.deepEqual(t1.roles.inferred, { entityKeys: ["sym"], eventTime: "ts", dimensions: [["sym", {}]] });
+
+  // 2) Expression sortingKey (OTel pattern): (service, toUnixTimestamp(ts), ts, trace_id) -> deduplicated eventTime=ts, entityKeys=[service].
+  const t2 = mk("spans", "MergeTree", "service, toUnixTimestamp(ts), ts, trace_id", "toDate(ts)", [
+    ["service", "LowCardinality(String)", true],
+    ["ts", "DateTime64(9, 'UTC')", true],
+    ["trace_id", "String", true],
+  ]);
+  assert.deepEqual(t2.roles.inferred, { entityKeys: ["service"], eventTime: "ts", dimensions: [["service", {}]] });
+
+  // 3) Ambiguous sortingKey (system.*_log pattern: event_date + event_time) -> infers neither eventTime nor entityKeys.
+  const t3 = mk("query_log", "MergeTree", "metric, event_date, event_time", "toYYYYMM(event_date)", [
+    ["metric", "LowCardinality(String)", true],
+    ["event_date", "Date", true],
+    ["event_time", "DateTime('UTC')", true],
+  ]);
+  assert.deepEqual(t3.roles.inferred, { dimensions: [["metric", {}]] });
+
+  // 4) Partition-key fallback when sortingKey has no temporal column -> eventTime only, no entityKeys.
+  const t4 = mk("events", "MergeTree", "id", "toYYYYMM(created_at)", [["id", "UInt64", true], ["created_at", "DateTime('UTC')"]]);
+  assert.deepEqual(t4.roles.inferred, { eventTime: "created_at" });
+
+  // 5) Non-bare expression preceding eventTime -> eventTime inferred, entityKeys NOT inferred.
+  const t5 = mk("hashed", "MergeTree", "intHash32(uid), ts", "", [["uid", "UInt64", true], ["ts", "DateTime('UTC')", true]]);
+  assert.deepEqual(t5.roles.inferred, { eventTime: "ts" });
+
+  // 6) eventTime first in sortingKey -> no empty entityKeys.
+  const t6 = mk("time_first", "MergeTree", "ts, sym", "", [["ts", "DateTime('UTC')", true], ["sym", "String", true]]);
+  assert.deepEqual(t6.roles.inferred, { eventTime: "ts" });
+
+  // 7) SummingMergeTree with explicit column list -> only listed columns are additive measures.
+  const t7 = mk(
+    "roll_explicit",
+    "SummingMergeTree",
+    "service, bucket",
+    "",
+    [["service", "LowCardinality(String)", true], ["bucket", "DateTime('UTC')", true], ["bytes", "UInt64"], ["reqs", "UInt64"], ["lat_ms", "Float64"]],
+    "CREATE TABLE r1.roll_explicit (service LowCardinality(String), bucket DateTime('UTC'), bytes UInt64, reqs UInt64, lat_ms Float64) ENGINE = SummingMergeTree((bytes, reqs)) ORDER BY (service, bucket)",
+  );
+  assert.deepEqual(t7.roles.inferred, {
+    entityKeys: ["service"],
+    eventTime: "bucket",
+    measures: [["bytes", { kind: "additive" }], ["reqs", { kind: "additive" }]],
+    dimensions: [["service", {}]],
+  });
+
+  // 8) SummingMergeTree with no column list -> all non-key numeric columns (excluding Bool, Enum, String, Date/DateTime).
+  const t8 = mk(
+    "roll_implicit",
+    "ReplicatedSummingMergeTree",
+    "service, bucket",
+    "",
+    [
+      ["service", "LowCardinality(String)", true],
+      ["bucket", "DateTime('UTC')", true],
+      ["bytes", "UInt64"],
+      ["cost", "Decimal(18, 4)"],
+      ["ok", "Bool"],
+      ["status", "Enum8('ok' = 1, 'err' = 2)"],
+      ["note", "String"],
+    ],
+    "CREATE TABLE r1.roll_implicit (service LowCardinality(String), bucket DateTime('UTC'), bytes UInt64, cost Decimal(18, 4), ok Bool, status Enum8('ok' = 1, 'err' = 2), note String) ENGINE = ReplicatedSummingMergeTree('/ch/t', 'r1') ORDER BY (service, bucket)",
+  );
+  assert.deepEqual(t8.roles.inferred, {
+    entityKeys: ["service"],
+    eventTime: "bucket",
+    measures: [["bytes", { kind: "additive" }], ["cost", { kind: "additive" }]],
+    dimensions: [["service", {}], ["ok", {}], ["status", {}]],
+  });
+
+  // 9) SimpleAggregateFunction(sum, T) on AggregatingMergeTree -> additive measure; max and AggregateFunction(uniq) ignored.
+  const t9 = mk("agg_rollup", "AggregatingMergeTree", "service, bucket", "", [
+    ["service", "LowCardinality(String)", true],
+    ["bucket", "DateTime('UTC')", true],
+    ["total_bytes", "SimpleAggregateFunction(sum, UInt64)"],
+    ["max_ms", "SimpleAggregateFunction(max, Float64)"],
+    ["u", "AggregateFunction(uniq, UInt64)"],
+  ]);
+  assert.deepEqual(t9.roles.inferred, {
+    entityKeys: ["service"],
+    eventTime: "bucket",
+    measures: [["total_bytes", { kind: "additive" }]],
+    dimensions: [["service", {}]],
+  });
+});
+

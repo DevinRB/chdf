@@ -880,7 +880,7 @@ export class Fr {
 
   /** One entry per column, from the plan and the catalog: its type, roles, domain, comment, key flags and origin (spec §4.4). No request. */
   info(): FrameInfo {
-    return frameInfo(this.node, this.cols, this.#sources, report(this.#facts).roles);
+    return frameInfo(this.node, this.cols, this.#sources, this.#facts);
   }
 
   /** Causal check against declared roles across the full plan tree (spec §8.2; R2 #236). Pure, no network (L10). */

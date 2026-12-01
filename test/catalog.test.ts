@@ -705,8 +705,8 @@ test("a pull reads metadata only, in the server's own words: keys, comments, eng
   assert.deepEqual(typed.columns.filter((c) => c.keys.partition).map((c) => c.name), ["s"]);
   assert.deepEqual(typed.columns.filter((c) => c.keys.sampling).map((c) => c.name), ["z"]);
   assert.deepEqual(typed.columns.map((c) => c.position), typed.columns.map((_, i) => i + 1));
-  // A dimension by its type: Enum, Bool and LowCardinality columns (spec §4.3).
-  assert.deepEqual(typed.roles.inferred, { dimensions: [["b", {}], ["e", {}], ["q", {}]] });
+  // Model inference (§8.5, decisions/0092): eventTime from sortingKey `toDate(s)`, entityKeys prefix `k`, and dimensions by type.
+  assert.deepEqual(typed.roles.inferred, { entityKeys: ["k"], eventTime: "s", dimensions: [["b", {}], ["e", {}], ["q", {}]] });
   // It loads, and the frame's types are the server's.
   const frame = load(pulled).db[DB]!["typed"]!;
   assert.deepEqual(frame.cols.map((col) => typeOf(col.rt)), ["Nullable(DateTime64(3, 'UTC'))", "Nullable(String)", "Array(Nullable(Int64))", "Map(String, Array(UInt8))", "Enum16('x' = -5, 'it\\'s' = 300)", "FixedString(3)", "Decimal(38, 10)", "DateTime", "Date32", "IPv6", "UUID", "Tuple(UInt8, String)", "Tuple(a UInt8, `b c` String)", "JSON", "Float32", "Int256", "Bool", "DateTime('Europe/Paris')", "UInt32"]);
