@@ -454,4 +454,19 @@ export const questions: readonly Question[] = [
         )
         .sortBy({ by: "created_at", dir: "desc" }, "kind", "number"),
   },
+  {
+    id: "merge-ci",
+    asks: "For each merged pull request, what was the latest CI run within a day before it merged, and did it pass?",
+    frame: () =>
+      pulls
+        .filter((r) => r.state.is.merged)
+        .asofJoin(runs, {
+          time: ["merged_at", "created_at"],
+          tolerance: "24h",
+          tieBreak: "id",
+          validateMatch: { valid: (r) => r.conclusion.eq("success"), as: "ci_check" },
+        })
+        .select("number", "title", "workflow", "conclusion", "ci_check")
+        .sortBy("number"),
+  },
 ];

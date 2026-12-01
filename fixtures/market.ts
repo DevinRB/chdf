@@ -387,7 +387,7 @@ export const market: DatabaseFixture = {
             .asofJoin(quotes, { on: "symbol", time: ["ts", "ts"], tolerance: "2s", tieBreak: "seq" })
             .select("name", "ts_right", "seq_right", "bid", "ask")
             .sortBy("name"),
-        waits: { lowering: "asofJoin()" },
+        waits: null,
         under: [{ join_use_nulls: 0 }, { join_use_nulls: 1 }],
         why: "The 12 named trades each get one quote and the 2 boundary exclusions get NULLs, under both values of `join_use_nulls` (S8). `exact`, `peer` and `sub_ms_before` get sequence 3 of +1.0 s and not sequence 2 (S20). `sub_ms_after` gets the one-sided quote whole, its NULL ask included (S10). `big_seq` gets sequence 2^53 + 1, the lower bid. `dup_quote` and `near_tolerance` get the greater of the two duplicate rows (S10). `exact_first` gets the quote at its own time. The quote's time and sequence take the suffix, and both times stay (S9).",
         chose: [
@@ -423,7 +423,7 @@ export const market: DatabaseFixture = {
             .asofJoin(quotes, { on: "symbol", time: ["ts", "ts"], tolerance: "2s", tieBreak: "seq", allowExact: false })
             .select("name", "ts_right", "seq_right", "bid", "ask")
             .sortBy("name"),
-        waits: { lowering: "asofJoin()" },
+        waits: null,
         under: [{ join_use_nulls: 0 }, { join_use_nulls: 1 }],
         why: "Three rows differ from the case before. `exact` and `peer` fall back to the quote of +0 s, which is 1 s old. `exact_first` has no earlier quote and is unmatched. Every other trade is strictly after its quote already.",
       },
@@ -454,7 +454,7 @@ export const market: DatabaseFixture = {
             .asofJoin(quotes, { on: "symbol", time: ["ts", "ts"], how: "inner", tolerance: "2s", tieBreak: "seq" })
             .select("name", "bid")
             .sortBy("name"),
-        waits: { lowering: "asofJoin()" },
+        waits: null,
         under: [{ join_use_nulls: 0 }, { join_use_nulls: 1 }],
         why: "The 12 named trades, and neither boundary exclusion: `tolerance` removes `stale` after the latest quote is chosen, and `before_first_quote` never had one.",
       },

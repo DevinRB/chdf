@@ -296,9 +296,10 @@ test("what is specified and not built says so, and a terminal with no connection
   // A verb the contracts specify and nothing builds refuses where it is called.
   assert.equal(code(() => trades.checkCausal()), "E-CAPABILITY");
   // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
-  const asof = trades.asofJoin(trades, { on: "symbol", time: ["ts", "ts"], tieBreak: "unique" });
-  assert.equal(asof.toIR().root.kind, "asofJoin");
-  assert.equal(code(() => asof.sql()), "E-CAPABILITY");
+  const leftTwoSided = trades.join(trades, { on: "symbol", how: "left", where: (l, r) => l.price.gt(r.price) });
+  assert.equal(leftTwoSided.toIR().root.kind, "join");
+  assert.equal(code(() => leftTwoSided.sql()), "E-CAPABILITY");
+  assert.equal(code(() => trades.asofJoin(trades, { on: "symbol", time: ["ts", "ts"], tieBreak: "unique" }).sql()), "no error");
   // What depends on the order of rows, in an order that is total (S1): what refuses it is the lowering. first has one (decision
   // 0058), and so has a window of rows (decision 0072); a window of time has none yet.
   const ordered = trades.expect(law.unique("ts"), { assume: true }).withRoles({ eventTime: "ts" });
@@ -842,6 +843,78 @@ test("§5.2, L8 [fixture]: union() emits UNION ALL in first frame column order, 
   assert.ok(qh.sql.includes("`k\\`1`") && qh.sql.includes("`f\\`1`"));
   assert.deepEqual(mapFaults(qh, hu.toIR()), []);
 });
+
+test("S20, S10, L8 [fixture]: asofJoin() lowers to UNION ALL + argMaxIf/argMinIf window, pushes widened tolerance bounds, emits A-NONUNIQUE-ORDER on unproved tieBreak, maps source spans, and quotes hostile identifiers (#233)", () => {
+  const tr = tableRef("market", "tr", { sym: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64 });
+  const qt = tableRef("market", "qt", { sym: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, bid: t.Float64, ask: t.Nullable(t.Float64) });
+
+  // Backward exact with S10 tieBreak: emits argMax dedup + UNION ALL + argMaxIf OVER window + A-NONUNIQUE-ORDER advisory.
+  const q1 = tr.asofJoin(qt, { on: "sym", time: ["ts", "ts"], tolerance: "2s", tieBreak: "seq" });
+  const c1 = q1.sql();
+  assert.match(c1.sql, /\bUNION ALL\b/);
+  assert.match(c1.sql, /\bargMax\(tuple\(/);
+  assert.match(c1.sql, /\bargMaxIf\(/);
+  assert.match(c1.sql, /_chdf_s` ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW/);
+  assert.deepEqual(mapFaults(c1, q1.toIR()), []);
+  assert.ok(q1.advise().some((n) => n.code === "A-NONUNIQUE-ORDER"), "unproved tieBreak emits A-NONUNIQUE-ORDER");
+
+  // Forward strict with tieBreak: "unique" + validateMatch: emits argMinIf DESC, no S10 GROUP BY, and Enum8 status.
+  const q2 = tr.asofJoin(qt, {
+    on: "sym",
+    time: ["ts", "ts"],
+    how: "inner",
+    direction: "forward",
+    allowExact: false,
+    tieBreak: "unique",
+    validateMatch: { valid: (r) => r.ask.notNull(), as: "q_status" },
+  });
+  const c2 = q2.sql();
+  assert.match(c2.sql, /\bargMinIf\(/);
+  assert.match(c2.sql, /_chdf_s` DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW/);
+  assert.ok(!c2.sql.includes("argMax(tuple("), "tieBreak: unique skips right-side GROUP BY dedup");
+  assert.match(c2.sql, /Enum8\('valid' = 1, 'invalid' = 2, 'unmatched' = 3\)/);
+  assert.deepEqual(mapFaults(c2, q2.toIR()), []);
+  // Assumed right uniqueness is recorded in the proof ledger.
+  assert.ok(c2.ledger.entries.some((e) => e.source === "tieBreak" && e.verdict === "assumed"), `ledger records unique assumption: ${JSON.stringify(c2.ledger.entries)}`);
+
+  // Widened scan bound pushdown when left filters ts and tolerance is set (`rewrites: true` vs `rewrites: false`).
+  const bounded = tr
+    .filter((r) => r.ts.ge("2026-01-01T00:00:10.000Z").and(r.ts.le("2026-01-01T00:00:20.000Z")))
+    .asofJoin(qt, { on: "sym", time: ["ts", "ts"], tolerance: "2s", tieBreak: "unique" });
+  const pushed = bounded.sql();
+  const unpushed = bounded.sql({ rewrites: false });
+  assert.ok(pushed.params.some((p) => p.type === "DateTime64(3, 'UTC')" && p.value === String(Date.parse("2026-01-01T00:00:08.000Z"))), `expected widened lower bound 00:00:08 pushed to right scan: ${JSON.stringify(pushed.params)}`);
+  assert.ok(!unpushed.params.some((p) => p.value === String(Date.parse("2026-01-01T00:00:08.000Z"))), "rewrites: false disables scan bound pushdown");
+  assert.deepEqual(mapFaults(pushed, bounded.toIR()), []);
+
+  // Pass 2 pushes left-only post-join filters below asofJoin and prunes unused right columns when tieBreak: "unique".
+  const pruned = tr
+    .asofJoin(qt, { on: "sym", time: ["ts", "ts"], tieBreak: "unique" })
+    .filter((r) => r.px.gt(10))
+    .select("sym", "bid");
+  const cPruned = pruned.sql();
+  assert.ok(!cPruned.sql.includes("`ask`") && !cPruned.sql.includes("`seq`"), `unused right columns pruned under tieBreak: unique: ${cPruned.sql}`);
+  assert.deepEqual(mapFaults(cPruned, pruned.toIR()), []);
+
+  // L8: hostile identifiers and values never splice into SQL.
+  const hl = tableRef("db`1", "l\\1", { "k`1": t.String, "t`1": t.DateTime64(3, "UTC"), "v`1": t.Int32 });
+  const hr = tableRef("db`1", "r\\2", { "k`1": t.String, "t`1": t.DateTime64(3, "UTC"), "s`1": t.Int32, "p`1": t.String });
+  const ha = hl
+    .filter((r) => r["k`1"].ne("x'; DROP TABLE r; --"))
+    .asofJoin(hr, {
+      on: "k`1",
+      time: ["t`1", "t`1"],
+      tolerance: "5s",
+      tieBreak: "s`1",
+      validateMatch: { valid: (r) => r["p`1"].ne("'; DROP"), as: "st`1" },
+      suffix: "_r`1",
+    });
+  const ch = ha.sql();
+  assert.ok(!ch.sql.includes("DROP"), "value is never spliced");
+  assert.ok(ch.sql.includes("`k\\`1`") && ch.sql.includes("`t\\`1`") && ch.sql.includes("`st\\`1`") && ch.sql.includes("`t\\`1_r\\`1`"));
+  assert.deepEqual(mapFaults(ch, ha.toIR()), []);
+});
+
 
 
 

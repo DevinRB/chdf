@@ -147,7 +147,7 @@ export interface FrameExecutor {
 /** What a frame proves, and what it relied on: its uniqueness evidence, its laws, its ledger, and a refusal to raise where it compiles. */
 export let proofOf: (frame: Fr) => Proof;
 /** The frame `node` makes over `source`, with the columns given: for pass 1, which types the keys and the measures of an aggregation itself. */
-export let after: (source: Fr, node: PlanNode, cols: readonly Col[]) => Fr;
+export let after: (source: Fr, node: PlanNode, cols: readonly Col[], others?: readonly Fr[]) => Fr;
 /** Attach an offline frame to a connection, keeping its bindings, cache, roles and proof (§4.1). */
 export let attachFrame: (frame: Fr, exec: FrameExecutor) => Fr;
 /** Read the attached executor of a frame, if any. */
@@ -194,7 +194,7 @@ export class Fr {
     Object.defineProperty(Fr.prototype, FRAME_BRAND, { value: true });
     factsOf = (frame) => frame.#facts;
     proofOf = (frame) => frame.#proof;
-    after = (source, node, cols) => source.#make(node, cols);
+    after = (source, node, cols, others) => source.#make(node, cols, others);
     attachFrame = (frame, exec) => new Fr(frame.node, frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, exec);
     execOf = (frame) => frame.#exec;
     cacheOf = (frame) => frame.#cache;

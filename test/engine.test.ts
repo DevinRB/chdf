@@ -3804,6 +3804,134 @@ test("§6.1 [fixture]: computed Bool expressions carry ClickHouse Bool / Nullabl
   assert.deepEqual(db.run(lb), [{ big: "false", id: "1" }, { big: "true", id: "2" }]);
 });
 
+test("S20, S10, S8, S9 [fixture]: asofJoin() matches backward/forward, exact/strict, post-match inclusive tolerance + scan pushdown, S10 tieBreak, validateMatch, empty on, Nullable/NaN/-0 keys, mixed Date/DateTime/DateTime64 precisions & timezones, empty sides, and info() origins identically across all join_algorithm, join_use_nulls, and aggregate_functions_null_for_empty settings (#233)", () => {
+  db.exec(`CREATE TABLE market.af_l (
+    id UInt8, sym Nullable(String), fk Float64, ts Nullable(DateTime64(3, 'UTC')), d Date
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.af_l VALUES
+    (1, 'SPY', -0.0, '2026-01-01 00:00:00.000', '2026-01-01'),
+    (2, 'SPY',  0.0, '2026-01-01 00:00:01.000', '2026-01-02'),
+    (3, 'SPY',  1.5, '2026-01-01 00:00:05.000', '2026-01-05'),
+    (4, 'QQQ',  nan, '2026-01-01 00:00:02.000', '2026-01-03'),
+    (5, NULL,   0.0, '2026-01-01 00:00:02.000', '2026-01-02'),
+    (6, 'SPY',  0.0, NULL,                     '2026-01-02')`);
+
+  db.exec(`CREATE TABLE market.af_r (
+    sym Nullable(String), fk Float64, ts DateTime64(6, 'America/New_York'), d Date32, seq UInt32, px Float64, ok Nullable(Int32)
+  ) ENGINE = Memory`);
+  // America/New_York in January is UTC-5, so 2025-12-31 19:00:01.000000 NY == 2026-01-01 00:00:01.000000 UTC.
+  db.exec(`INSERT INTO market.af_r VALUES
+    ('SPY',  0.0, '2025-12-31 19:00:01.000000', '2026-01-01', 1, 100.0, 1),
+    ('SPY',  0.0, '2025-12-31 19:00:01.000000', '2026-01-02', 2, 101.0, 0),
+    ('SPY',  0.0, '2025-12-31 19:00:01.000000', '2026-01-02', 2, 102.0, 1),
+    ('SPY',  1.5, '2025-12-31 19:00:03.000000', '2026-01-03', 1, 103.0, NULL),
+    ('QQQ',  nan, '2025-12-31 19:00:02.000000', '2026-01-02', 1, 200.0, 1),
+    (NULL,   0.0, '2025-12-31 19:00:02.000000', '2026-01-02', 1, 300.0, 1)`);
+
+  const L = tableRef("market", "af_l", { id: t.UInt8, sym: t.Nullable(t.String), fk: t.Float64, ts: t.Nullable(t.DateTime64(3, "UTC")), d: t.Date });
+  const R = tableRef("market", "af_r", { sym: t.Nullable(t.String), fk: t.Float64, ts: t.DateTime64(6, "America/New_York"), d: t.Date32, seq: t.UInt32, px: t.Float64, ok: t.Nullable(t.Int32) });
+
+  // 1. Mixed precision + timezone, S10 dedup (seq=2 tie broken to px=102, ok=1), inclusive tolerance=2s, validateMatch,
+  //    Nullable sym and Nullable ts unmatched -> NULL right columns and 'unmatched' status across ALL JOIN_SETTINGS and REDUCTION_SETTINGS.
+  const q1 = L
+    .asofJoin(R, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tolerance: "2s",
+      tieBreak: "seq",
+      validateMatch: { valid: (r) => r.ok.gt(0), as: "status" },
+    })
+    .select("id", "px", "ok", "status")
+    .sortBy("id");
+  const due1 = [
+    { id: "1", px: null, ok: null, status: "unmatched" }, // 00:00:00 before earliest SPY 00:00:01
+    { id: "2", px: "102", ok: "1", status: "valid" },     // exact 00:00:01 -> S10 winner (seq=2, px=102, ok=1)
+    { id: "3", px: "103", ok: null, status: "invalid" },  // 00:00:05 matches 00:00:03 (diff == 2s inclusive), ok IS NULL -> invalid
+    { id: "4", px: "200", ok: "1", status: "valid" },     // exact QQQ 00:00:02
+    { id: "5", px: null, ok: null, status: "unmatched" }, // NULL sym never matches
+    { id: "6", px: null, ok: null, status: "unmatched" }, // NULL ts never matches
+  ];
+  for (const settings of [...JOIN_SETTINGS, ...REDUCTION_SETTINGS]) {
+    assert.deepEqual(db.run(q1, settings), due1, JSON.stringify(settings));
+  }
+  const c1 = q1.sql();
+  assert.deepEqual(db.typed(c1.sql, wireParams(c1)).types, {
+    id: "UInt8",
+    px: "Nullable(Float64)",
+    ok: "Nullable(Int32)",
+    status: "Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)",
+  });
+
+  // 2. Forward + allowExact: false + inner + exact DESCRIBE types under aggregate_functions_null_for_empty=1.
+  const q2 = L
+    .asofJoin(R, {
+      on: "sym",
+      time: ["ts", "ts"],
+      how: "inner",
+      direction: "forward",
+      allowExact: false,
+      tolerance: "2s",
+      tieBreak: "seq",
+      validateMatch: { valid: (r) => r.ok.gt(0), as: "status" },
+    })
+    .select("id", "px", "status")
+    .sortBy("id");
+  const due2 = [
+    { id: "1", px: "102", status: "valid" },   // 00:00:00 strictly before 00:00:01 (diff 1s <= 2s)
+    { id: "2", px: "103", status: "invalid" }, // 00:00:01 strictly before 00:00:03 (diff 2s <= 2s), ok IS NULL -> invalid
+  ];
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(q2, settings), due2, JSON.stringify(settings));
+  }
+  const c2 = q2.sql();
+  assert.deepEqual(db.typed(c2.sql, wireParams(c2)).types, {
+    id: "UInt8",
+    px: "Float64",
+    status: "Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)",
+  });
+
+  // 3. Float join key: -0.0 equals 0.0 (S27) and NaN never matches NaN; Date vs Date32 timeline; scan bound pushdown matches rewrites: false.
+  const q3 = L
+    .filter((r) => r.d.ge("2026-01-02"))
+    .asofJoin(R, { on: "fk", time: ["d", "d"], tolerance: "2d", tieBreak: "seq" })
+    .select("id", "px")
+    .sortBy("id");
+  assert.deepEqual(db.run(q3), db.run(q3, undefined, { rewrites: false }), "tolerance scan bound pushdown preserves exact results (L3)");
+  assert.deepEqual(db.run(q3), [
+    { id: "2", px: "102" }, // fk=0.0 matches d='2026-01-02' (seq=2 wins over seq=1, S10 fallback px=102)
+    { id: "3", px: "103" }, // fk=1.5 matches d='2026-01-03' (diff 2d inclusive)
+    { id: "4", px: null },  // fk=NaN never matches fk=NaN
+    { id: "5", px: "102" }, // fk=0.0
+    { id: "6", px: "102" }, // fk=0.0
+  ]);
+
+  // -0.0 on left matches 0.0 on right.
+  const qZero = L.filter((r) => r.id.eq(1)).asofJoin(R, { on: "fk", time: ["d", "d"], tieBreak: "seq" }).select("id", "px");
+  assert.deepEqual(db.run(qZero), [{ id: "1", px: "100" }]);
+
+  // 4. Empty on: [] matches across all symbols by time alone; empty left and empty right preserve exact schemas.
+  const qNoOn = L.filter((r) => r.id.eq(4)).asofJoin(R, { time: ["ts", "ts"], allowExact: false, tieBreak: "seq" }).select("id", "px");
+  assert.deepEqual(db.run(qNoOn), [{ id: "4", px: "102" }]); // QQQ at 00:00:02 strictly before -> SPY at 00:00:01!
+  const qEmptyR = L.filter((r) => r.id.eq(1)).asofJoin(R.filter((r) => r.seq.gt(999)), { on: "sym", time: ["ts", "ts"], tieBreak: "unique" }).select("id", "px");
+  assert.deepEqual(db.run(qEmptyR), [{ id: "1", px: null }]);
+  const qEmptyL = L.filter((r) => r.id.gt(99)).asofJoin(R, { on: "sym", time: ["ts", "ts"], tieBreak: "seq" }).select("id", "px");
+  assert.deepEqual(db.run(qEmptyL), []);
+
+  // 5. Single-column left & single-column right (empty rOutCols: time column is also the only column).
+  db.exec("CREATE TABLE market.af_1col (ts DateTime('UTC')) ENGINE = Memory");
+  db.exec("INSERT INTO market.af_1col VALUES ('2026-01-01 00:00:01'), ('2026-01-01 00:00:05')");
+  const one = tableRef("market", "af_1col", { ts: t.DateTime("UTC") });
+  const q1col = one.asofJoin(one, { on: "ts", time: ["ts", "ts"], how: "inner", tieBreak: "unique" }).sortBy("ts");
+  assert.deepEqual(db.run(q1col), [{ ts: "2026-01-01 00:00:01" }, { ts: "2026-01-01 00:00:05" }]);
+
+  // 6. info() traces column origins through asofJoin.
+  const info = q1.info();
+  assert.equal(info.fields.find((c) => c.name === "id")?.origin?.table, "af_l");
+  assert.equal(info.fields.find((c) => c.name === "px")?.origin?.table, "af_r");
+  assert.equal(info.fields.find((c) => c.name === "status")?.origin, undefined);
+});
+
+
 
 
 

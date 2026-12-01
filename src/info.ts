@@ -19,7 +19,7 @@ export const described = new WeakMap<readonly Col[], Described>();
 function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): Map<string, ColumnOrigin | undefined> {
   const chain: PlanNode[] = [];
   let node = root;
-  for (; "source" in node || node.kind === "join" || node.kind === "union"; node = "source" in node ? node.source : node.kind === "join" ? node.left : node.inputs[0]!) chain.push(node);
+  for (; "source" in node || node.kind === "join" || node.kind === "asofJoin" || node.kind === "union"; node = "source" in node ? node.source : node.kind === "join" || node.kind === "asofJoin" ? node.left : node.inputs[0]!) chain.push(node);
   let at = new Map<string, ColumnOrigin | undefined>();
   if (node.kind === "scan") for (const col of sources.get(sourceKey(node.database, node.table)) ?? []) at.set(col.name, { database: node.database, table: node.table, column: col.name });
   // A loop down the chain and back up, so a long chain costs no stack (L13).
@@ -55,6 +55,18 @@ function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): 
           });
           return [name, same ? from : undefined];
         }));
+        break;
+      }
+      case "asofJoin": {
+        const right = origins(next.right, sources);
+        const keys = new Set(next.on);
+        const merged = new Map(was);
+        for (const [name, origin] of right) {
+          if (keys.has(name)) continue;
+          merged.set(was.has(name) ? name + next.rightSuffix : name, origin);
+        }
+        if (next.validate) merged.set(next.validate.statusAs, undefined);
+        at = merged;
         break;
       }
       case "filter": case "sort": case "limit": case "distinct": case "latestBy": case "annotate": case "expect": break;
