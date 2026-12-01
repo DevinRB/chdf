@@ -690,6 +690,31 @@ export function buildConnection(
   const tableBytes = (tbl: ResultTable): number =>
     BYTE_SIZE in (tbl as unknown as Record<symbol, unknown>) ? (tbl as unknown as TableImpl)[BYTE_SIZE]() : 512;
 
+  const buildSettings = (compiled: Compiled, budget: QueryBudget, isBounded: boolean, frameCache?: ReturnType<typeof cacheOf>, framed = false): readonly (readonly [string, string])[] => {
+    const extra: [string, string][] = [...overflowThrowSettings(capabilities, isBounded), ...budgetServerSettings(budget, capabilities, isBounded)];
+    if (frameCache?.ttl && capabilities.serverQueryCache) extra.push(["use_query_cache", "1"]);
+    if (framed) extra.push(["framing_output_format", "JSONEachPacketBase64"]);
+    return mergeSettings(compiled.settings, extra);
+  };
+
+  const execAndRead = async (queryId: string, query: CompiledQuery, small: boolean, frame: Fr, signal: AbortSignal) => {
+    try {
+      const response = await transport.execute({ queryId, query, small, signal });
+      return { response, bytes: await readAllBatches(response.batches) };
+    } catch (err) {
+      enrichBudgetError(err, frame, snapshot);
+    }
+  };
+
+  const storeCached = <T>(cache: MemoryCache<T>, frameCache: ReturnType<typeof cacheOf>, deduped: boolean, verify: unknown, key: string, value: T, size: number, nowMs: number): void => {
+    if (!frameCache?.ttl || deduped || verify) return;
+    const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
+    if (ttlMs > 0) cache.set(key, value, size, nowMs + ttlMs);
+  };
+
+  const discoveryComplete = (baseMeta: ResultMeta, isBounded: boolean, incomplete: boolean, frame: Fr, wireInfo: ReturnType<typeof responseMeta.get>, discoveryRows: number): Completeness =>
+    incomplete ? false : baseMeta.complete === "unknown" || (isBounded && wireInfo?.summary?.rowsRead === undefined && !allLeafTablesKnownUnder(frame.node, snapshot, discoveryRows)) ? "unknown" : true;
+
   async function executeCollect(
     frame: Fr,
     execOptions: (ExecOptions & { readonly maxRows?: number }) | undefined,
@@ -706,17 +731,8 @@ export function buildConnection(
     const probeCompiled = maxRows !== undefined ? compileForExec(frame.limit(maxRows + 1), codec, nowIso) : compiled;
 
     const frameCache = cacheOf(frame);
-    const extraSettings: [string, string][] = [
-      ...overflowThrowSettings(capabilities, false),
-      ...budgetServerSettings(budget, capabilities, false),
-    ];
-    if (frameCache?.ttl && capabilities.serverQueryCache) {
-      extraSettings.push(["use_query_cache", "1"]);
-    }
     const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
-    if (useFramed) extraSettings.push(["framing_output_format", "JSONEachPacketBase64"]);
-
-    const effectiveSettings = mergeSettings(probeCompiled.settings, extraSettings);
+    const effectiveSettings = buildSettings(probeCompiled, budget, false, frameCache, useFramed);
     const cacheKey = makeCacheKey(compiled, effectiveSettings, `collect:${codec}:${maxRows ?? "all"}`);
 
     if (frameCache?.ttl && !execOptions?.verify && !execOptions?.onProgress) {
@@ -790,7 +806,7 @@ export function buildConnection(
         if (execOptions?.verify === "differential") {
           const unrewrittenFrame = maxRows !== undefined ? frame.limit(maxRows + 1) : frame;
           const unrewritten = compileForExec(unrewrittenFrame, codec, nowIso, false);
-          const unrewrittenQuery: CompiledQuery = { ...unrewritten, settings: mergeSettings(unrewritten.settings, extraSettings) } as unknown as CompiledQuery;
+          const unrewrittenQuery: CompiledQuery = { ...unrewritten, settings: buildSettings(unrewritten, budget, false, frameCache, useFramed) } as unknown as CompiledQuery;
           const baseline = await runOne(unrewrittenQuery, signal, false, smallHint || codec === "row_binary");
           if (!tablesEqual(primary, baseline, primary.meta.order === "total")) {
             fail("E-INTERNAL", "Differential verification failed: rewritten and unrewritten queries returned different results (L3).");
@@ -801,10 +817,7 @@ export function buildConnection(
       { key: dedupKey, slot: execOptions?.slot, signal: execOptions?.signal },
     );
 
-    if (frameCache?.ttl && !deduped && !execOptions?.verify) {
-      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
-      if (ttlMs > 0) resultCache.set(cacheKey, decoded, tableBytes(decoded), nowMs + ttlMs);
-    }
+    storeCached(resultCache, frameCache, deduped, execOptions?.verify, cacheKey, decoded, tableBytes(decoded), nowMs);
 
     if (deduped && decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
       return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
@@ -835,23 +848,12 @@ export function buildConnection(
     const budget = mergeBudget(execOptions?.budget);
     const compiled = compileForExec(frame.limit(1), "row_binary", nowClock());
     await runPreflightGuard(frame, compiled, budget, execOptions);
-    const settings = mergeSettings(compiled.settings, [
-      ...overflowThrowSettings(capabilities, false),
-      ...budgetServerSettings(budget, capabilities, false),
-    ]);
-    const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
+    const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false) } as unknown as CompiledQuery;
     const { value } = await scheduler.run(
       async (signal) => {
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        let response: Awaited<ReturnType<Transport["execute"]>>;
-        let bytes: Uint8Array;
-        try {
-          response = await transport.execute({ queryId, query: execQuery, small: true, signal });
-          bytes = await readAllBatches(response.batches);
-        } catch (err) {
-          enrichBudgetError(err, frame, snapshot);
-        }
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal);
         const table = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled, undefined, false), expectedColumnsOf(frame));
         verifyRowCount(response, table.numRows);
         if (column === undefined && table.columns.length !== 1) {
@@ -876,11 +878,7 @@ export function buildConnection(
       checkConnected();
       const compiled = compileForExec(frame, codec, nowClock());
       await runPreflightGuard(frame, compiled, budget, execOptions);
-      const settings = mergeSettings(compiled.settings, [
-        ...overflowThrowSettings(capabilities, false),
-        ...budgetServerSettings(budget, capabilities, false),
-      ]);
-      const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
+      const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false) } as unknown as CompiledQuery;
       const lease = await scheduler.acquire({ slot: execOptions?.slot, signal: execOptions?.signal });
       try {
         await runChecks(transport, compiled.checks, lease.signal);
@@ -1008,7 +1006,8 @@ export function buildConnection(
 
     const budget = mergeBudget(opts.budget);
     const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
-    const base = scan === "bounded" ? boundFrame(frame, discoveryRows) : frame;
+    const isBounded = scan === "bounded";
+    const base = isBounded ? boundFrame(frame, discoveryRows) : frame;
 
     const searchOpts = {
       ...(opts.search !== undefined ? { search: opts.search } : {}),
@@ -1027,20 +1026,12 @@ export function buildConnection(
     const nowMs = Date.parse(nowIso);
     const compiled = compileForExec(queryFrame, codec, nowIso);
     const frameCache = cacheOf(frame);
-    const isBounded = scan === "bounded";
-    const extraSettings: [string, string][] = [
-      ...overflowThrowSettings(capabilities, isBounded),
-      ...budgetServerSettings(budget, capabilities, isBounded),
-    ];
-    if (frameCache?.ttl && capabilities.serverQueryCache) extraSettings.push(["use_query_cache", "1"]);
-    const settings = mergeSettings(compiled.settings, extraSettings);
+    const settings = buildSettings(compiled, budget, isBounded, frameCache);
     const cacheKey = makeCacheKey(compiled, settings, `values:${column}:${limit}:${counts}:${scan}`);
 
     if (frameCache?.ttl && !opts.verify) {
       const hit = valuesCache.get(cacheKey, nowMs);
-      if (hit) {
-        return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
-      }
+      if (hit) return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
     }
 
     if (!isBounded) await runPreflightGuard(queryFrame, compiled, budget, opts);
@@ -1050,14 +1041,7 @@ export function buildConnection(
     const { value: list, deduped } = await scheduler.run(
       async (signal) => {
         await runChecks(transport, compiled.checks, signal);
-        let response: Awaited<ReturnType<Transport["execute"]>>;
-        let bytes: Uint8Array;
-        try {
-          response = await transport.execute({ queryId, query: execQuery, small: true, signal });
-          bytes = await readAllBatches(response.batches);
-        } catch (err) {
-          enrichBudgetError(err, frame, snapshot);
-        }
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal);
         const wireInfo = responseMeta.get(response);
         const baseMeta = makeMetaShared(queryId, queryFrame, compiled, wireInfo);
         const table = decodeVerified(response, bytes, baseMeta, expectedColumnsOf(queryFrame));
@@ -1073,11 +1057,7 @@ export function buildConnection(
         const items: ValueItem<unknown>[] = [];
         for (let r = 0; r < takeRows; r++) {
           const val = valCol.get(r);
-          if (cntCol) {
-            items.push(Object.freeze({ value: val, count: BigInt(cntCol.get(r) as bigint | number) }));
-          } else {
-            items.push(Object.freeze({ value: val }));
-          }
+          items.push(Object.freeze(cntCol ? { value: val, count: BigInt(cntCol.get(r) as bigint | number) } : { value: val }));
         }
 
         const searchParam = opts.search instanceof Placeholder ? opts.search : undefined;
@@ -1088,18 +1068,7 @@ export function buildConnection(
           isBounded &&
           ((wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)) ||
             (counts && totalSeen >= BigInt(discoveryRows)));
-
-        let complete: Completeness;
-        if (limitHit || boundHit || hasActiveSearch) {
-          complete = false;
-        } else if (
-          baseMeta.complete === "unknown" ||
-          (isBounded && wireInfo?.summary?.rowsRead === undefined && !allLeafTablesKnownUnder(frame.node, snapshot, discoveryRows))
-        ) {
-          complete = "unknown";
-        } else {
-          complete = true;
-        }
+        const complete = discoveryComplete(baseMeta, isBounded, limitHit || boundHit || hasActiveSearch, frame, wireInfo, discoveryRows);
 
         const meta: ResultMeta = Object.freeze({
           ...baseMeta,
@@ -1119,15 +1088,8 @@ export function buildConnection(
       { key: opts.verify ? undefined : cacheKey, slot: opts.slot, signal: opts.signal },
     );
 
-    if (frameCache?.ttl && !deduped && !opts.verify) {
-      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
-      if (ttlMs > 0) valuesCache.set(cacheKey, list, 256 + list.values.length * 64, nowMs + ttlMs);
-    }
-
-    if (deduped) {
-      return Object.freeze({ ...list, meta: Object.freeze({ ...list.meta, cache: "inflight" as const }) });
-    }
-    return list;
+    storeCached(valuesCache, frameCache, deduped, opts.verify, cacheKey, list, 256 + list.values.length * 64, nowMs);
+    return deduped ? Object.freeze({ ...list, meta: Object.freeze({ ...list.meta, cache: "inflight" as const }) }) : list;
   }
 
   async function executeDescribe(
@@ -1140,7 +1102,6 @@ export function buildConnection(
     const exact = opts.exact === undefined ? false : typeof opts.exact === "boolean" ? opts.exact : fail("E-TYPE", "describe({ exact }) must be true or false.");
     const scan = opts.scan === undefined ? "bounded" : opts.scan === "bounded" || opts.scan === "full" ? opts.scan : fail("E-TYPE", `describe({ scan }) must be "bounded" or "full", not ${String(opts.scan)}.`);
 
-    // Resolve schema columns (typed frame offline, or dynamic frame via DESCRIBE).
     const allCols: readonly { readonly name: string; readonly typeText: string; readonly dtype: ChDtype }[] =
       frame.cols.length > 0
         ? frame.cols.map((c) => {
@@ -1170,20 +1131,13 @@ export function buildConnection(
     const nowMs = Date.parse(nowIso);
     const compiled = compileForExec(base, "row_binary", nowIso);
     const frameCache = cacheOf(frame);
-    const extraSettings: [string, string][] = [
-      ...overflowThrowSettings(capabilities, isBounded),
-      ...budgetServerSettings(budget, capabilities, isBounded),
-    ];
-    if (frameCache?.ttl && capabilities.serverQueryCache) extraSettings.push(["use_query_cache", "1"]);
-    const settings = mergeSettings(compiled.settings, extraSettings);
+    const settings = buildSettings(compiled, budget, isBounded, frameCache);
     const colKey = targetCols.map((c) => c.name).join(",");
     const cacheKey = makeCacheKey(compiled, settings, `describe:${colKey}:${top}:${exact}:${scan}`);
 
     if (frameCache?.ttl && !opts.verify) {
       const hit = describeCache.get(cacheKey, nowMs);
-      if (hit) {
-        return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
-      }
+      if (hit) return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
     }
 
     if (!isBounded) await runPreflightGuard(base, compiled, budget, opts);
@@ -1198,13 +1152,8 @@ export function buildConnection(
       if (core.kind === "float") exprs.push(`countIf(isNaN(${ref})) AS \`_chdf_nan_${i}\``);
       exprs.push(`${exact ? "uniqExact" : "uniq"}(${ref}) AS \`_chdf_dist_${i}\``);
       if (isOrderable(core)) {
-        if (core.kind === "float") {
-          exprs.push(`minOrNull(if(isNaN(${ref}), NULL, ${ref})) AS \`_chdf_min_${i}\``);
-          exprs.push(`maxOrNull(if(isNaN(${ref}), NULL, ${ref})) AS \`_chdf_max_${i}\``);
-        } else {
-          exprs.push(`minOrNull(${ref}) AS \`_chdf_min_${i}\``);
-          exprs.push(`maxOrNull(${ref}) AS \`_chdf_max_${i}\``);
-        }
+        const vRef = core.kind === "float" ? `if(isNaN(${ref}), NULL, ${ref})` : ref;
+        exprs.push(`minOrNull(${vRef}) AS \`_chdf_min_${i}\``, `maxOrNull(${vRef}) AS \`_chdf_max_${i}\``);
       }
       if (isNumeric(core)) exprs.push(`avgOrNull(toFloat64(${ref})) AS \`_chdf_mean_${i}\``);
       if (top > 0 && core.kind !== "opaque") exprs.push(`topK(${top}, ${loadFactor}, 'counts')(${ref}) AS \`_chdf_top_${i}\``);
@@ -1223,23 +1172,14 @@ export function buildConnection(
     const { value: profile, deduped } = await scheduler.run(
       async (signal) => {
         await runChecks(transport, compiled.checks, signal);
-        let response: Awaited<ReturnType<Transport["execute"]>>;
-        let bytes: Uint8Array;
-        try {
-          response = await transport.execute({ queryId, query: execQuery, small: true, signal });
-          bytes = await readAllBatches(response.batches);
-        } catch (err) {
-          enrichBudgetError(err, frame, snapshot);
-        }
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal);
         const wireInfo = responseMeta.get(response);
         const raw = decodeRowBinaryRaw(bytes);
         verifyRowCount(response, raw.rows);
         const byCol = new Map(raw.columns.map((c) => [c.info.name, c]));
         const readCell = (name: string): unknown => {
           const c = byCol.get(name);
-          if (!c || raw.rows === 0) return null;
-          if (c.validity && (c.validity[0]! & 1) === 0) return null;
-          return c.readValue(0);
+          return !c || raw.rows === 0 || (c.validity && (c.validity[0]! & 1) === 0) ? null : c.readValue(0);
         };
 
         const rows = BigInt((readCell("_chdf_rows") as bigint | number | null) ?? 0);
@@ -1264,16 +1204,14 @@ export function buildConnection(
                 topItems.push({ value: canonicalTextValue(tup[0]), count: String(cnt) as CanonicalText, _n: cnt });
               }
             }
-            if (nulls > 0n) {
-              topItems.push({ value: null, count: String(nulls) as CanonicalText, _n: nulls });
-            }
-            topItems.sort((a, b) => {
-              if (b._n !== a._n) return b._n > a._n ? 1 : -1;
-              if (a.value === b.value) return 0;
-              if (a.value === null) return 1;
-              if (b.value === null) return -1;
-              return a.value < b.value ? -1 : 1;
-            });
+            if (nulls > 0n) topItems.push({ value: null, count: String(nulls) as CanonicalText, _n: nulls });
+            topItems.sort((a, b) =>
+              b._n !== a._n ? (b._n > a._n ? 1 : -1)
+              : a.value === b.value ? 0
+              : a.value === null ? 1
+              : b.value === null ? -1
+              : a.value < b.value ? -1 : 1,
+            );
           }
           const topFinal: readonly DomainValue[] = Object.freeze(
             topItems.slice(0, top).map(({ value, count }) => Object.freeze({ value, count })),
@@ -1297,17 +1235,7 @@ export function buildConnection(
           isBounded &&
           (rows >= BigInt(discoveryRows) ||
             (wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)));
-        let complete: Completeness;
-        if (boundHit) {
-          complete = false;
-        } else if (
-          baseMeta.complete === "unknown" ||
-          (isBounded && wireInfo?.summary?.rowsRead === undefined && !allLeafTablesKnownUnder(frame.node, snapshot, discoveryRows))
-        ) {
-          complete = "unknown";
-        } else {
-          complete = true;
-        }
+        const complete = discoveryComplete(baseMeta, isBounded, boundHit, frame, wireInfo, discoveryRows);
         const approx: readonly ("distinct" | "top")[] = Object.freeze([
           ...(exact ? ([] as const) : (["distinct"] as const)),
           ...(top > 0 ? (["top"] as const) : ([] as const)),
@@ -1325,15 +1253,8 @@ export function buildConnection(
       { key: opts.verify ? undefined : cacheKey, slot: opts.slot, signal: opts.signal },
     );
 
-    if (frameCache?.ttl && !deduped && !opts.verify) {
-      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
-      if (ttlMs > 0) describeCache.set(cacheKey, profile, 512 + profile.columns.length * 256, nowMs + ttlMs);
-    }
-
-    if (deduped) {
-      return Object.freeze({ ...profile, meta: Object.freeze({ ...profile.meta, cache: "inflight" as const }) });
-    }
-    return profile;
+    storeCached(describeCache, frameCache, deduped, opts.verify, cacheKey, profile, 512 + profile.columns.length * 256, nowMs);
+    return deduped ? Object.freeze({ ...profile, meta: Object.freeze({ ...profile.meta, cache: "inflight" as const }) }) : profile;
   }
 
   const exec: FrameExecutor = {
@@ -1371,24 +1292,13 @@ export function buildConnection(
           const codec = activeCodec();
           const compiled = compileForExec(frame, codec, nowClock());
           const queryId = makeQueryId();
-          const settings = mergeSettings(compiled.settings, [
-            ...overflowThrowSettings(capabilities, false),
-            ...budgetServerSettings(budget, capabilities, false),
-          ]);
-          const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
+          const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false) } as unknown as CompiledQuery;
           return runPreflightGuard(frame, compiled, budget, execOptions).then(() =>
             scheduler
               .run(
                 async (signal) => {
                   await runChecks(transport, compiled.checks, signal);
-                  let response: Awaited<ReturnType<Transport["execute"]>>;
-                  let bytes: Uint8Array;
-                  try {
-                    response = await transport.execute({ queryId, query: execQuery, small: codec === "row_binary", signal });
-                    bytes = await readAllBatches(response.batches);
-                  } catch (err) {
-                    enrichBudgetError(err, frame, snapshot);
-                  }
+                  const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", frame, signal);
                   if (response.codec !== "row_binary" && response.codec !== "json_compact") {
                     const bad = arrow.checkFraming(bytes);
                     if (bad) fail("E-STREAM-TRUNCATED", bad);

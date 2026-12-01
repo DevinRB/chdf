@@ -71,7 +71,7 @@ export const NULLS = ["first", "last"] as const;
 export const SUPPORTS = ["joint", "perLeaf"] as const;
 export const GRANULARITIES = ["time", "sequence"] as const;
 /** The kinds of join. The first is the default. */
-export const JOINS = ["inner", "left", "semi", "anti"] as const;
+export const JOINS = ["inner", "left", "full", "semi", "anti"] as const;
 export const ASOF_JOINS = ["left", "inner"] as const;
 export const CARDINALITIES = ["1:1", "m:1", "1:m", "m:m"] as const;
 export const DIRECTIONS = ["backward", "forward"] as const;

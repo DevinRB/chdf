@@ -265,3 +265,41 @@ export function castOneSide(a: RType, b: RType): string | undefined {
   if (/^(float decimal|decimal float)$/.test(kinds)) return "Cast one side: d.cast(t.Float64), or the float to a decimal.";
   return undefined;
 }
+
+const tzOf = (rt: RType): string | undefined => /'([^']*)'/.exec(rt.text)?.[1];
+const intDigits = (rt: RType): number => (rt.bits! <= 8 ? 3 : rt.bits! <= 16 ? 5 : rt.bits! <= 32 ? 10 : rt.bits! <= 64 ? 20 : rt.bits! <= 128 ? 39 : 78);
+
+/** Lossless common ClickHouse type holding both keys of a full outer join (S9, decision 0093), or refusal guidance. */
+export function fullKeyType(a: RType, b: RType): RType | string {
+  const nulls = a.nullable || b.nullable;
+  if (a.text === b.text) return nullable(a, nulls);
+  const kinds = `${a.kind} ${b.kind}`;
+  const dec = (p: number, s: number): RType => t.Decimal(p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : 76, s).rt;
+  switch (kinds) {
+    case "float float": return nullable(t.Float64.rt, nulls);
+    case "int int": {
+      const to = intCast(a, b);
+      return to ? nullable((t as unknown as Record<string, TypeSpecImpl>)[to]!.rt, nulls) : "Cast one side to a common integer type before the full join.";
+    }
+    case "int float": return a.bits! <= 32 ? nullable(t.Float64.rt, nulls) : `A full outer join merges its key into one column, and no type holds both ${a.text} and ${b.text} without precision loss: cast one side before the join.`;
+    case "float int": return fullKeyType(b, a);
+    case "decimal decimal": {
+      const s = Math.max(a.scale!, b.scale!);
+      const p = Math.max(a.bits! - a.scale!, b.bits! - b.scale!) + s;
+      return p <= 76 ? nullable(dec(p, s), nulls) : "Cast one side to a common Decimal type before the full join.";
+    }
+    case "decimal int": {
+      const p = Math.max(a.bits! - a.scale!, intDigits(b)) + a.scale!;
+      return p <= 76 ? nullable(dec(p, a.scale!), nulls) : "Cast one side to a common Decimal type before the full join.";
+    }
+    case "int decimal": return fullKeyType(b, a);
+    case "enum string": case "string enum": return fixed(a) || fixed(b) ? "Cast both keys to String before the full join." : nullable(t.String.rt, nulls);
+    case "date date": return nullable(t.Date32.rt, nulls);
+    case "time time": {
+      const p = Math.max(a.precision!, b.precision!);
+      const tz = tzOf(a) ?? tzOf(b);
+      return nullable(t.DateTime64(p, tz).rt, nulls);
+    }
+    default: return "Join on keys of one type: bring one side to the other's type before the full join.";
+  }
+}

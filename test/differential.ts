@@ -11,7 +11,7 @@ import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import type { RType } from "../src/types.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, asofCase, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, orderedRowCase, reached, reductionCase, resampleCase, rollTimeCase, sentOf, show, spec, tableOf, temporalCase, unionCase, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, asofCase, bindingsOf, exprCase, frameOf, generateCase, joinCase, limitByCase, numericCase, orderedRowCase, reached, reductionCase, resampleCase, rollTimeCase, sentOf, show, spec, tableOf, temporalCase, unionCase, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, wallParts, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
@@ -680,6 +680,14 @@ export function asofSample(seed: number): Case | undefined {
   const id = `asofs:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = asofCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The V1 limitBy case of a seed (`limitByCase`), as the comparison accepts it, or none. */
+export function limitBySample(seed: number): Case | undefined {
+  const id = `limitBys:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = limitByCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 

@@ -41,10 +41,18 @@ function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): 
         break;
       }
       case "join": {
-        // The right side's columns under the names the join gives them (S9), its keys the left side's; none past a semi or an anti join.
+        // The right side's columns under the names the join gives them (S9), its keys the left side's (or shared for full); none past a semi or an anti join.
         if (next.how === "semi" || next.how === "anti") break;
         at = new Map(was);
-        for (const [name, from] of origins(next.right, sources)) if (!next.on.includes(name)) at.set(was.has(name) ? name + next.rightSuffix : name, from);
+        const rOrigins = origins(next.right, sources);
+        if (next.how === "full") {
+          for (const key of next.on) {
+            const lo = was.get(key);
+            const ro = rOrigins.get(key);
+            if (!lo || !ro || lo.database !== ro.database || lo.table !== ro.table || lo.column !== ro.column) at.set(key, undefined);
+          }
+        }
+        for (const [name, from] of rOrigins) if (!next.on.includes(name)) at.set(was.has(name) ? name + next.rightSuffix : name, from);
         break;
       }
       case "union": {
@@ -71,7 +79,7 @@ function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): 
         at = merged;
         break;
       }
-      case "filter": case "sort": case "limit": case "distinct": case "latestBy": case "annotate": case "expect": break;
+      case "filter": case "sort": case "limit": case "limitBy": case "distinct": case "latestBy": case "annotate": case "expect": break;
       // What is not built has no origin traced through it yet.
       default: at = new Map([...was.keys()].map((name) => [name, undefined]));
     }

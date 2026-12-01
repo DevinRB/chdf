@@ -17,14 +17,14 @@ import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
-import { asofPicksUnique, ledgerOf, meets, picksUnique } from "./evidence.ts";
+import { asofPicksUnique, ledgerOf, limitByTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
 import { print, quote, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Seen, type UserParam } from "./sql.ts";
-import { ANY, joinKeys, nullable, t, type RType } from "./types.ts";
+import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -38,7 +38,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
 const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second)|arr\.(len|at|contains|map|filter)|keys|plus|minus)$/;
 const DAY = 86_400_000_000_000n;
@@ -160,7 +160,7 @@ function compiles(root: PlanNode, first = false): void {
 /** The plan nodes, which hold expressions and other plans: an expression in one of them stands in what it says here. */
 const PLAN_KINDS: Readonly<Record<string, string>> = {
   scan: "a scan", view: "a view", inline: "an inline table", rawQuery: "a raw query", filter: "a filter", project: "a projection", drop: "a drop", rename: "a rename", aggregate: "an aggregation", distinct: "a distinct",
-  sort: "a sort key", limit: "a limit", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", annotate: "roles", expect: "a law",
+  sort: "a sort key", limit: "a limit", limitBy: "a limitBy", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", annotate: "roles", expect: "a law",
 };
 
 /**
@@ -696,7 +696,26 @@ class Binder {
       }
       case "distinct": return frame.distinct();
       case "sort": return frame.sortBy(...node.keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })));
-      case "limit": return frame.limit(node.n, { offset: node.offset });
+      case "limit": {
+        if (this.#advice && !proofOf(frame).totalOrder) {
+          this.#advice.push(Object.freeze({
+            code: "A-NONUNIQUE-ORDER",
+            message: "Nothing says the order before limit() is total, so ties or unordered rows can be cut arbitrarily (S1, §8.4).",
+            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+          }));
+        }
+        return frame.limit(node.n, { offset: node.offset });
+      }
+      case "limitBy": {
+        if (this.#advice && !limitByTotal(node, proofOf(frame), factsOf(frame))) {
+          this.#advice.push(Object.freeze({
+            code: "A-NONUNIQUE-ORDER",
+            message: `Nothing says the order before limitBy() is total within ${listed(node.by)}, so ties can be cut arbitrarily (S1, §8.4).`,
+            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+          }));
+        }
+        return frame.limitBy(node.n, { by: node.by, offset: node.offset });
+      }
       case "annotate": return frame.withRoles(node.roles);
       // Laws, stated again in their order: one node, held to the frame they were stated on.
       case "expect": {
@@ -740,13 +759,19 @@ class Binder {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
           const meanwhile = joinKeys(mine, theirs);
           if (typeof meanwhile === "string") notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
+          if (node.how === "full") {
+            const merged = fullKeyType(mine, theirs);
+            if (typeof merged === "string") notYet(`Compiling a full join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, merged);
+          }
         }
         // The server makes no array, map or tuple NULL where no row met it: what S8 gives one waits for the owner (#194).
-        const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
-        if (held) notYet(`Compiling a left join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select the columns of the right side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
-        // An inner or left join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
+        const heldRight = (node.how === "left" || node.how === "full") && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
+        if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select the columns of the right side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
+        const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
+        if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select the columns of the left side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
+        // An inner, left or full join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
         // a validation, or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
-        if (this.#advice && (node.how === "inner" || node.how === "left") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
+        if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
           this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7).`, suggestion: fixFor("A-FANOUT") }));
         }
         if (node.validate) {

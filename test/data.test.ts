@@ -91,7 +91,7 @@ test("§14: fixes.json is each code's fix from errors.json and nothing else, and
 
 test("§14: verbs.json has one row per verb of §5.2 with the role effect of §8.1 (L12), and a change to either side is a disagreement", () => {
   assert.deepEqual(verbsProblems(spec, verbs), []);
-  assert.equal(verbs.verbs.length, 22);
+  assert.equal(verbs.verbs.length, 23);
   // What L12 iterates over: every verb has a role effect, the extension point included (decision 0027).
   assert.deepEqual(verbs.verbs.filter((row) => typeof row.clocks !== "string" || typeof row.measures !== "string" || !row.clocks || !row.measures).map((row) => row.name), []);
   const pipe = verbs.verbs.find((row) => row.name === "pipe(fn)")!;

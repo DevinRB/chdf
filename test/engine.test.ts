@@ -3984,6 +3984,110 @@ test("T3, S18, L3 [fixture]: default by on ordered windows and Pass 2 widened sc
   assert.deepEqual(db.run(qOver), [{ seq: "3", total: "1269" }]);
 });
 
+test("V1, S5 [fixture]: limitBy lowers to LIMIT n [OFFSET m] BY with S5 float key canonicalization, NULL grouping, offset, n=0, and order preservation (#243, decision 0093)", () => {
+  db.exec("DROP TABLE IF EXISTS market.v1_lb");
+  db.exec("CREATE TABLE market.v1_lb (id UInt32, grp Nullable(String), fk Float64, v Int32) ENGINE = Memory");
+  db.exec(`INSERT INTO market.v1_lb VALUES
+    (1, 'A', 0.0, 10),
+    (2, 'A', -0.0, 20),
+    (3, 'A', 0.0, 30),
+    (4, 'B', nan, 40),
+    (5, 'B', -nan, 50),
+    (6, NULL, 1.5, 60),
+    (7, NULL, 1.5, 70),
+    (8, NULL, 1.5, 80)
+  `);
+  const lb = tableRef("market", "v1_lb", { id: t.UInt32, grp: t.Nullable(t.String), fk: t.Float64, v: t.Int32 });
+  // S5: +0.0 and -0.0 are one group, NaN and -NaN are one group, NULLs are one group.
+  const qFloat = lb.sortBy({ by: "v", dir: "desc" }, "id").limitBy(1, { by: "fk" }).select("id", "v");
+  assert.deepEqual(db.run(qFloat), [
+    { id: "8", v: "80" }, // fk=1.5 max v=80
+    { id: "5", v: "50" }, // fk=NaN max v=50
+    { id: "3", v: "30" }, // fk=+/-0 max v=30
+  ]);
+  // Offset + multi-row per group + NULL key grouping + downstream limit.
+  const qOff = lb.sortBy("id").limitBy(2, { by: "grp", offset: 1 }).select("id", "grp");
+  assert.deepEqual(db.run(qOff), [
+    { id: "2", grp: "A" },
+    { id: "3", grp: "A" },
+    { id: "5", grp: "B" },
+    { id: "7", grp: null },
+    { id: "8", grp: null },
+  ]);
+  // limitBy followed by limit in one stage.
+  const qThenLimit = lb.sortBy("id").limitBy(2, { by: "grp" }).limit(3).select("id", "grp");
+  assert.deepEqual(db.run(qThenLimit), [
+    { id: "1", grp: "A" },
+    { id: "2", grp: "A" },
+    { id: "4", grp: "B" },
+  ]);
+  // n = 0 returns 0 rows.
+  assert.deepEqual(db.run(lb.sortBy("id").limitBy(0, { by: "grp" })), []);
+});
+
+test("J4, S6, S8, S9 [fixture]: how: 'full' outer join agrees across every join_algorithm and join_use_nulls with mixed key types, duplicates, NULLs, nullsEqual, and one-sided where (#244, decision 0093)", () => {
+  db.exec("DROP TABLE IF EXISTS market.j4_l");
+  db.exec("DROP TABLE IF EXISTS market.j4_r");
+  db.exec("CREATE TABLE market.j4_l (k Nullable(Int32), lv LowCardinality(String), lf Float64) ENGINE = Memory");
+  db.exec("CREATE TABLE market.j4_r (k Nullable(Int64), rv String, lf Int16) ENGINE = Memory");
+  db.exec(`INSERT INTO market.j4_l VALUES
+    (1, 'l1a', 1.5),
+    (1, 'l1b', 2.5),
+    (2, 'l2', -0.0),
+    (NULL, 'lnull', 0.0)
+  `);
+  db.exec(`INSERT INTO market.j4_r VALUES
+    (1, 'r1', 10),
+    (3, 'r3a', 30),
+    (3, 'r3b', 31),
+    (NULL, 'rnull', 99)
+  `);
+  const jl = tableRef("market", "j4_l", { k: t.Nullable(t.Int32), lv: t.LowCardinality(t.String), lf: t.Float64 });
+  const jr = tableRef("market", "j4_r", { k: t.Nullable(t.Int64), rv: t.String, lf: t.Int16 });
+
+  const qStd = jl.join(jr, { on: "k", how: "full" }).sortBy("k", "lv", "rv");
+  const expectedStd = [
+    { k: "1", lv: "l1a", lf: "1.5", rv: "r1", lf_right: "10" },
+    { k: "1", lv: "l1b", lf: "2.5", rv: "r1", lf_right: "10" },
+    { k: "2", lv: "l2", lf: "-0", rv: null, lf_right: null },
+    { k: "3", lv: null, lf: null, rv: "r3a", lf_right: "30" },
+    { k: "3", lv: null, lf: null, rv: "r3b", lf_right: "31" },
+    { k: null, lv: "lnull", lf: "0", rv: null, lf_right: null },
+    { k: null, lv: null, lf: null, rv: "rnull", lf_right: "99" },
+  ];
+  // NULL-safe: NULL keys match each other.
+  const qNullEq = jl.join(jr, { on: "k", how: "full", nullsEqual: true }).sortBy("k", "lv", "rv");
+  const expectedNullEq = [
+    { k: "1", lv: "l1a", lf: "1.5", rv: "r1", lf_right: "10" },
+    { k: "1", lv: "l1b", lf: "2.5", rv: "r1", lf_right: "10" },
+    { k: "2", lv: "l2", lf: "-0", rv: null, lf_right: null },
+    { k: "3", lv: null, lf: null, rv: "r3a", lf_right: "30" },
+    { k: "3", lv: null, lf: null, rv: "r3b", lf_right: "31" },
+    { k: null, lv: "lnull", lf: "0", rv: "rnull", lf_right: "99" },
+  ];
+  // One-sided where (left-only + right-only): unmatched rows from BOTH sides survive!
+  const qWhere = jl.join(jr, {
+    on: "k",
+    how: "full",
+    where: (l, r) => [l.lv.ne("l1b"), r.rv.ne("r3b")],
+  }).sortBy("k", "lv", "rv");
+  const expectedWhere = [
+    { k: "1", lv: "l1a", lf: "1.5", rv: "r1", lf_right: "10" },
+    { k: "1", lv: "l1b", lf: "2.5", rv: null, lf_right: null },
+    { k: "2", lv: "l2", lf: "-0", rv: null, lf_right: null },
+    { k: "3", lv: null, lf: null, rv: "r3a", lf_right: "30" },
+    { k: "3", lv: null, lf: null, rv: "r3b", lf_right: "31" },
+    { k: null, lv: "lnull", lf: "0", rv: null, lf_right: null },
+    { k: null, lv: null, lf: null, rv: "rnull", lf_right: "99" },
+  ];
+
+  for (const settings of JOIN_SETTINGS) {
+    assert.deepEqual(db.run(qStd, settings), expectedStd, `full std ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(qNullEq, settings), expectedNullEq, `full nullsEqual ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(qWhere, settings), expectedWhere, `full where ${JSON.stringify(settings)}`);
+  }
+});
+
 
 
 

@@ -186,6 +186,7 @@ built     Frame.rename
 built     Frame.assign
 built     Frame.sortBy
 built     Frame.limit
+built     Frame.limitBy
 built     Frame.distinct
 built     Frame.distinctValues
 built     Frame.valueCounts

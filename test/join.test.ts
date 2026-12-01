@@ -144,6 +144,38 @@ test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in 
   assert.match(validatedSql.checks[0]!.sql, /GROUP BY _chdf_chk\.`k` HAVING count\(\) > 1 LIMIT 1/);
   // An unsigned integer of 256 bits has no type with a signed one.
   assert.match(message(() => tableRef("db", "a", { k: t.UInt256 }).join(tableRef("db", "b", { k: t.Int8 }), { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is UInt256 on the left and Int8 on the right/);
+  // J4 full join refusals: left-side Array/Map, Int64+Float64 key, two-sided where, knownAt: "later".
+  assert.match(message(() => arrays.join(l, { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: Compiling a full join that carries Array\(String\) from its left side/);
+  assert.match(message(() => l.join(arrays, { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: Compiling a full join that carries Array\(String\) from its right side/);
+  assert.match(message(() => tableRef("db", "a", { k: t.Int64 }).join(tableRef("db", "b", { k: t.Float64 }), { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: .*full join/);
+  assert.match(message(() => l.join(r, { on: "k", how: "full", where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql())!, /^E-CAPABILITY: Compiling a condition on both sides of a full join/);
+  assert.match(message(() => l.join(r, { on: "k", how: "full", knownAt: "later" }).sql())!, /^E-ROLE: /);
+});
+
+test("V1, J4, S1, S7, §8.4 [fixture]: limitBy(1) proves uniqueness on by, unordered limit/limitBy raises A-NONUNIQUE-ORDER, and full join proves uniqueness on on when both sides are unique", () => {
+  const { trades, quotes } = tables({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+  const nonUnique = (frame: { advise(): readonly { code: string }[] }) => frame.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER");
+  // Unordered or partially ordered limit / limitBy raises A-NONUNIQUE-ORDER; total order suppresses it.
+  assert.equal(nonUnique(trades.limit(5)).length, 1);
+  assert.equal(nonUnique(trades.sortBy("ts").limit(5)).length, 1);
+  assert.equal(nonUnique(trades.sortBy("sym", "ts", "seq").limit(5)).length, 0);
+  assert.equal(nonUnique(trades.limitBy(2, { by: "sym" })).length, 1);
+  assert.equal(nonUnique(trades.sortBy("ts").limitBy(2, { by: "sym" })).length, 1);
+  assert.equal(nonUnique(trades.sortBy("ts", "seq").limitBy(2, { by: "sym" })).length, 0);
+  // limitBy(1, { by }) proves uniqueness on `by`; limitBy(2) does not.
+  assert.equal(trades.sortBy("ts", "seq").limitBy(1, { by: "sym" }).expect(law.unique("sym")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => trades.sortBy("ts", "seq").limitBy(2, { by: "sym" }).expect(law.unique("sym")).ledger())?.code, "E-LAW");
+  // Full join: raises A-FANOUT unless right side has uniqueness evidence; proves uniqueness on `on` when both sides prove it.
+  assert.equal(fanout(trades.join(quotes, { on: "sym", how: "full", suffix: "_q" })).length, 1);
+  assert.equal(fanout(trades.join(quotes.groupBy("sym").agg(() => ({ n: count() })), { on: "sym", how: "full" })).length, 0);
+  const uLeft = trades.groupBy("sym").agg(() => ({ n: count() }));
+  const uRight = quotes.groupBy("sym").agg(() => ({ m: count() }));
+  assert.equal(uLeft.join(uRight, { on: "sym", how: "full" }).expect(law.unique("sym")).ledger().laws[0]?.verdict, "proved");
+  // Full join SQL uses CTEs + ALL LEFT JOIN + UNION ALL, never FULL JOIN or ANY.
+  const fullSql = uLeft.join(uRight, { on: "sym", how: "full" }).sql().sql;
+  assert.match(fullSql, /\bWITH _chdf_fl\d+ AS \(/);
+  assert.match(fullSql, /\bALL LEFT JOIN\b.*\bUNION ALL\b.*\bALL LEFT JOIN\b/);
+  assert.doesNotMatch(fullSql, /\bFULL\b|\bANY\b/);
 });
 
 /**

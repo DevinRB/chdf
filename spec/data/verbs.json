@@ -60,7 +60,16 @@
       "name": "limit",
       "schema": "same",
       "order": "kept",
-      "notes": "On an unordered frame the result is arbitrary and flagged. The terminal `head(n)` is `limit(n)` with a truncation probe (§9.5).",
+      "notes": "On an unordered frame the result is arbitrary and flagged (`A-NONUNIQUE-ORDER`). The terminal `head(n)` is `limit(n)` with a truncation probe (§9.5).",
+      "clocks": "Kept, but for `appendOnly` and `lateness`.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "limitBy",
+      "schema": "same",
+      "order": "kept",
+      "notes": "First `n` rows of each group of `by` in the frame's order (`LIMIT n BY`, O-26, decision 0093). NULL keys group as one (S5). Needs a total order within `by` or raises `A-NONUNIQUE-ORDER`; proves uniqueness on `by` when `n` is 1.",
       "clocks": "Kept, but for `appendOnly` and `lateness`.",
       "measures": "Kept.",
       "staging": null
@@ -142,8 +151,8 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "The left side's, but for `tieBreakSeq` and `uniqueOrder` where the join can repeat a left row, for `lateness`, and for `appendOnly` unless the join is `inner` or `semi` and both sides have it. With `knownAt` on both sides, or the `assumedLag` that stands in for it, the row is known at the later of the two, which is a column of neither: the role is dropped, but by an `anti` join, whose rows have nothing beside them, and by an `inner` or `left` join with `knownAt: \"later\"`, which writes the later of the two into the left side's column. `knownAt` is `collapsed` where either side's is.",
-      "measures": "Each side's, the right side's under the names the join gives its columns (S9), but for an additive measure of a side whose rows the join can repeat. A key of the join has the left side's alone.",
+      "clocks": "The left side's, but for `tieBreakSeq` and `uniqueOrder` where the join can repeat a left row, for `lateness`, and for `appendOnly` unless the join is `inner` or `semi` and both sides have it. With `knownAt` on both sides, or the `assumedLag` that stands in for it, the row is known at the later of the two, which is a column of neither: the role is dropped, but by an `anti` join, whose rows have nothing beside them, and by an `inner` or `left` join with `knownAt: \"later\"`, which writes the later of the two into the left side's column. A `full` join keeps a clock only where every column it names is a join key and both sides agree, and drops `tieBreakSeq`, `uniqueOrder`, `appendOnly` and `lateness`. `knownAt` is `collapsed` where either side's is.",
+      "measures": "Each side's, the right side's under the names the join gives its columns (S9), but for an additive measure of a side whose rows the join can repeat. A key of an `inner`, `left`, `semi` or `anti` join has the left side's alone; of a `full` join, only where both sides agree.",
       "staging": null
     },
     {

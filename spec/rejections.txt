@@ -21,6 +21,7 @@ TS2769  not a declared label
 TS2345  unknown column
 TS2339  L2: the column record has no methods of its own
 TS2339  string accessors are not on numbers
+TS2322  unknown by column in limitBy
 TS2322  the key must exist on both sides
 TS2741  a tie-break is required: name one or assert uniqueness
 TS2339  the type of a formula is opaque until stated

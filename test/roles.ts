@@ -75,13 +75,14 @@ export type Step =
   | { readonly verb: "rename"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
   | { readonly verb: "limit" | "distinct" | "nanToNull" | "untyped" | "typed" | "cached" | "bind" }
+  | { readonly verb: "limitBy"; readonly by: readonly string[] }
   | { readonly verb: "last"; readonly on?: string }
   | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
   | { readonly verb: "valueCounts"; readonly column: string }
   | { readonly verb: "groupBy"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "agg"; readonly measures: readonly Reduction[] }
   | { readonly verb: "resample"; readonly on: string; readonly every: BucketStep; readonly label: "left" | "right"; readonly by: readonly string[]; readonly measures: readonly Reduction[] }
-  | { readonly verb: "join"; readonly how: "inner" | "left" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true }
+  | { readonly verb: "join"; readonly how: "inner" | "left" | "full" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true }
   | { readonly verb: "asofJoin"; readonly how: "left" | "inner"; readonly on: readonly string[]; readonly suffix: string }
   | { readonly verb: "union"; readonly others: readonly Roles[] }
   | { readonly verb: "latestBy"; readonly key: readonly string[]; readonly orderBy: readonly string[] }
@@ -151,6 +152,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "rename": return f.rename(Object.fromEntries(step.pairs));
     case "sortBy": return f.sortBy(step.by);
     case "limit": return f.limit(3);
+    case "limitBy": return f.limitBy(2, { by: step.by });
     case "distinct": return f.distinct();
     case "nanToNull": return f.nanToNull();
     case "untyped": return f.untyped();
@@ -414,7 +416,7 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   const later = step.verb === "join" && step.knownAt === true;
   const leftKnown = m.claims.find((claim) => claim.role === "knownAt");
   const rightKnown = right.claims.find((claim) => claim.role === "knownAt");
-  if (later && (none || !leftKnown || !rightKnown || hasOffset(leftKnown) || hasOffset(rightKnown))) return { error: "E-ROLE" };
+  if (later && (none || step.how === "full" || !leftKnown || !rightKnown || hasOffset(leftKnown) || hasOffset(rightKnown))) return { error: "E-ROLE" };
   const has = (model: Model, role: Key): boolean => model.claims.some((claim) => claim.role === role);
   const expect = step.verb === "join" ? step.expect : undefined;
   // A join can repeat a left row unless it gives it one match at most, and a right row unless one left row at most meets it.
@@ -423,6 +425,49 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   const repeatsRight = asof || (expect !== "1:1" && expect !== "1:m");
   /** A row that is there twice is counted twice: what its side said adds up no longer does. */
   const counted = (claim: Claim, twice: boolean): boolean => twice && measureIn(claim)?.kind === "additive";
+  if (!asof && step.how === "full") {
+    const onSet = new Set(step.on);
+    const kept: Claim[] = [];
+    const lost: Claim[] = [];
+    const clockRoles: readonly Key[] = ["entityKeys", "eventTime", "validInterval", "knownAt", "assumedLag", "tieBreakSeq", "uniqueOrder", "appendOnly", "lateness"];
+    const alwaysDrop = new Set<Key>(["tieBreakSeq", "uniqueOrder", "appendOnly", "lateness"]);
+    for (const role of clockRoles) {
+      const lc = m.claims.find((c) => c.role === role);
+      const rc = right.claims.find((c) => c.role === role);
+      if (!lc && !rc) continue;
+      const onOnly = lc !== undefined && lc.names.every((n) => onSet.has(n));
+      const sameVal = lc !== undefined && rc !== undefined && said(lc) === said(rc);
+      if (!alwaysDrop.has(role) && onOnly && sameVal && (role !== "assumedLag" || kept.some((c) => c.role === "eventTime"))) {
+        kept.push({ ...lc, inferred: lc.inferred && rc.inferred });
+      } else {
+        lost.push(lc ?? rc!);
+      }
+    }
+    const rTo = (col: string): string => (onSet.has(col) ? col : leftColumns.includes(col) ? col + step.suffix : col);
+    for (const kind of ["measures", "dimensions"] as const) {
+      const lList = m.claims.filter((c) => c.role === kind);
+      const rList = right.claims.filter((c) => c.role === kind);
+      for (const c of lList) {
+        if (onSet.has(c.column!)) continue;
+        if (counted(c, repeats)) lost.push(c);
+        else kept.push(c);
+      }
+      for (const c of rList) {
+        if (onSet.has(c.column!)) continue;
+        if (counted(c, repeatsRight)) lost.push(c);
+        else kept.push({ ...c, column: rTo(c.column!), names: c.names.map(rTo) });
+      }
+      for (const key of step.on) {
+        const lc = lList.find((c) => c.column === key);
+        const rc = rList.find((c) => c.column === key);
+        if (!lc && !rc) continue;
+        const addDrop = kind === "measures" && measureIn(lc ?? rc!)?.kind === "additive" && (repeats || repeatsRight);
+        if (lc && rc && said(lc) === said(rc) && !addDrop) kept.push({ ...lc, inferred: lc.inferred && rc.inferred });
+        else lost.push(lc ?? rc!);
+      }
+    }
+    return next(m, kept, lost, m.bounded && right.bounded, m.folded || right.folded);
+  }
   const append = !asof && (step.how === "inner" || step.how === "semi") && has(m, "appendOnly") && has(right, "appendOnly");
   // A row is known when both halves are, and a row of a semi join when a match is: no column says when. An anti join's rows have nothing beside them.
   // When a row is known: its `knownAt`, or the `assumedLag` that stands in for one. Where both sides say, the joined row is known at the later.
@@ -519,6 +564,7 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     // A limit lets a row go as rows arrive, of whatever event time.
     case "limit":
+    case "limitBy":
       return losing(m, (claim) => ARRIVING.includes(claim.role));
     // A row of the result stands for every row equal to it: a column that added up no longer does. A level and a ratio are what they were.
     case "distinct":
@@ -663,7 +709,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", select: "select", selectAs: "select", assign: "assign", drop: "drop", rename: "rename", sortBy: "sortBy", limit: "limit", distinct: "distinct",
+  filter: "filter", select: "select", selectAs: "select", assign: "assign", drop: "drop", rename: "rename", sortBy: "sortBy", limit: "limit", limitBy: "limitBy", distinct: "distinct",
   nanToNull: "nanToNull", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
   groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
@@ -748,7 +794,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       const of: Value = measured.length && next() < 0.3 ? { nan: pick(measured) } : floats.length && next() < 0.15 ? { nan: pick(floats) } : { c: column(numbers) };
       return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of, ...extra };
     });
-  const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union"];
+  const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union"];
   if (times.length) verbs.push("last", "resample", "resample");
   // Where there is a `knownAt`, more filters: one may hold it.
   if (!plain && model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
@@ -817,7 +863,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
         measures: reductions(),
       };
     }
-    case "join": return { verb, how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.3 ? { knownAt: true as const } : {}) };
+    case "limitBy": return { verb, by: some(names, 2) };
+    case "join": return { verb, how: pick(["inner", "left", "full", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.55 ? { knownAt: true as const } : {}) };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
     case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };

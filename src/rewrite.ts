@@ -104,6 +104,7 @@ function renamed(root: Node, names: ReadonlyMap<string, string>): Node {
 
 /** Push predicates into join inputs (§10, pass 2). */
 export const pushIntoJoin: Rule = (filter, join, context) => {
+  if (join.how === "full") return undefined;
   const left = new Set(context.names(join.left));
   const outOfRight = new Map<string, string>();
   if (join.how === "inner" || join.how === "left") {
@@ -515,7 +516,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         needed = nextN;
         mustExist = nextM;
       } else if (node.kind === "join") {
-        const takesRight = node.how === "inner" || node.how === "left";
+        const takesRight = node.how === "inner" || node.how === "left" || node.how === "full";
         const lNames = takesRight ? ask.names(node.left) : all;
         const lSet = takesRight ? new Set(lNames) : allSet;
         const rNames = takesRight ? ask.names(node.right) : undefined;
@@ -531,7 +532,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         for (const w of node.where) { addCols(w, [lN, lM], "left"); addCols(w, [rN, rM], "right"); }
         for (const c of own) if (lSet.has(c)) lN.add(c);
         for (const c of mustExist) if (lSet.has(c)) lM.add(c);
-        if (how === "inner" || how === "left") {
+        if (how === "inner" || how === "left" || how === "full") {
           for (const c of rNames!) if (!onSet.has(c)) {
             const o = outName(c);
             if (own.has(o)) rN.add(c);
@@ -583,6 +584,11 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
           needed = new Set(own);
           mustExist = new Set(mustExist);
           for (const e of node.kind === "filter" ? node.predicates : node.keys.map((k) => k.expr)) addCols(e, [needed, mustExist]);
+          knownNames = all;
+        } else if (node.kind === "limitBy") {
+          needed = new Set([...own, ...node.by]);
+          mustExist = new Set([...mustExist, ...node.by]);
+          deduped = false;
           knownNames = all;
         } else if (node.kind === "rename") {
           const rev = new Map(node.pairs.map(([a, b]) => [b, a]));

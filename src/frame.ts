@@ -27,7 +27,7 @@ import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
 import { FRAME_BRAND } from "./semantics.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, castOneSide, comparable, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
+import { ANY, castOneSide, comparable, fullKeyType, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
 
 type Namespace = Readonly<Record<string, Ex>>;
@@ -427,6 +427,11 @@ export class Fr {
     return this.#make({ kind: "limit", source: this.node, n: natural(n, "A limit"), offset: natural(options.offset ?? 0, "An offset") });
   }
 
+  limitBy(n: number, options: { by?: unknown; offset?: number }): Fr {
+    const by = this.#names(options?.by, "limitBy", 1);
+    return this.#make({ kind: "limitBy", source: this.node, n: natural(n, "A limit"), offset: natural(options?.offset ?? 0, "An offset"), by: Object.freeze(by) });
+  }
+
   distinct(): Fr {
     return this.#make({ kind: "distinct", source: this.node });
   }
@@ -593,8 +598,16 @@ export class Fr {
     const how = choice(options?.how ?? hows[0], "how", ...hows);
     const rightSuffix = options?.suffix ?? "_right";
     if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "A suffix is text.");
-    const added = how === "semi" || how === "anti" ? [] : right.cols.filter((c) => !on.includes(c.name)).map((c) => ({ name: c.name in this.c ? c.name + rightSuffix : c.name, rt: how === "left" ? nullable(c.rt) : c.rt }));
-    return { other: right, on: Object.freeze(on), how, rightSuffix, cols: added.length ? [...this.cols, ...added] : this.cols };
+    const leftCols = how === "full"
+      ? this.cols.map((c) => {
+          if (!on.includes(c.name)) return { name: c.name, rt: nullable(c.rt) };
+          const rCol = right.cols.find((r) => r.name === c.name)!;
+          const merged = fullKeyType(c.rt, rCol.rt);
+          return { name: c.name, rt: typeof merged === "string" ? nullable(c.rt, c.rt.nullable || rCol.rt.nullable) : merged };
+        })
+      : this.cols;
+    const added = how === "semi" || how === "anti" ? [] : right.cols.filter((c) => !on.includes(c.name)).map((c) => ({ name: c.name in this.c ? c.name + rightSuffix : c.name, rt: how === "left" || how === "full" ? nullable(c.rt) : c.rt }));
+    return { other: right, on: Object.freeze(on), how, rightSuffix, cols: how === "full" || added.length ? [...leftCols, ...added] : this.cols };
   }
 
   join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown }): Fr {
@@ -698,7 +711,7 @@ export class Fr {
    */
   #later(other: Fr, how: string): readonly [string, string] {
     const meanwhile = "Join without knownAt: the role is dropped and reported, and can be declared again after the join.";
-    if (how !== "inner" && how !== "left") fail("E-ROLE", `join({ knownAt: "later" }) is for an inner or a left join. ${how === "semi" ? "A row of a semi join is known at its earliest match, which takes an aggregation" : "A row of an anti join has nothing beside it, and is known when it was"}.`, { suggestion: meanwhile });
+    if (how !== "inner" && how !== "left") fail("E-ROLE", `join({ knownAt: "later" }) is for an inner or a left join. ${how === "semi" ? "A row of a semi join is known at its earliest match, which takes an aggregation" : how === "full" ? "An unmatched right row of a full join has no left knownAt column" : "A row of an anti join has nothing beside it, and is known when it was"}.`, { suggestion: meanwhile });
     const [mine, theirs] = [this.#facts.roles, other.#facts.roles];
     for (const [side, roles] of [["left", mine], ["right", theirs]] as const) {
       if (!roles.knownAt) fail("E-ROLE", `join({ knownAt: "later" }) takes the later of the two sides' knownAt columns, and the ${side} side has ${roles.assumedLag ? "only an assumedLag, which says no instant" : "none"}.`, { suggestion: `Declare the ${side} side's with withRoles({ knownAt: { column } }). ${meanwhile}` });
@@ -947,7 +960,7 @@ export class UnopenedTable {
 }
 
 for (const name of [
-  "col", "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "distinctValues",
+  "col", "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
   "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "latestBy", "pipe", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "sql", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",
@@ -1003,7 +1016,7 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
 // `sortBy` and `union` take many: their contracts have a rest parameter.
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress";
 strict(Fr.prototype, {
-  col: 1, rename: 1, assign: 1, limit: "2 offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
+  col: 1, rename: 1, assign: 1, limit: "2 offset", limitBy: "2 by offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt",
   leftJoin: "2 on where suffix nullsEqual expect validate knownAt",

@@ -115,7 +115,7 @@
       "fix": "Filter on the sorting key first, so FINAL reads less."
     },
     "A-FANOUT": {
-      "when": "An inner or left join whose right side has no uniqueness evidence for its keys (S7, §8.4)",
+      "when": "An inner, left or full join whose right side has no uniqueness evidence for its keys (S7, §8.4)",
       "fix": "State the join's cardinality with expect, or give the right side's keys uniqueness evidence."
     },
     "A-INT-WRAP": {
@@ -123,7 +123,7 @@
       "fix": "Call widen() on an operand to promote it before the arithmetic."
     },
     "A-NONUNIQUE-ORDER": {
-      "when": "A row pick made deterministic by a fallback tie-break (S10)",
+      "when": "A row pick made deterministic by a fallback tie-break (S10), or a `limit` or `limitBy` without a total order (S1, §8.4)",
       "fix": "Declare a tieBreakSeq or uniqueOrder role, or end the order in a unique column."
     },
     "A-ASSUMED-LAG": {

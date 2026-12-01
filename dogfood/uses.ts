@@ -132,6 +132,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.assign": () => probe.assign((r) => ({ twice: r.n.mul(2) })),
   "Frame.sortBy": () => probe.sortBy("s", { by: "n", dir: "desc", nulls: "first" }),
   "Frame.limit": () => probe.limit(10, { offset: 5 }),
+  "Frame.limitBy": () => probe.sortBy("ts", "n").limitBy(2, { by: "s", offset: 1 }),
   "Frame.distinct": () => probe.distinct(),
   "Frame.distinctValues": () => probe.distinctValues("s", { dropNull: true }),
   "Frame.valueCounts": () => probe.valueCounts("s"),
