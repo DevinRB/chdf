@@ -70,6 +70,16 @@ export const questions: readonly Question[] = [
         .sortBy("number"),
   },
   {
+    id: "owner-decisions",
+    asks: "Which issues carry both the owner and kind:decision labels, and how many labels does each have?",
+    // Exercises A18 Array lowerings (`arr.contains` and `arr.len`) on `issues.labels` (#152).
+    frame: () =>
+      issues
+        .filter((r) => [r.labels.arr.contains("owner"), r.labels.arr.contains("kind:decision")])
+        .select((r) => ({ number: r.number, title: r.title, status: r.status, label_count: r.labels.arr.len() }))
+        .sortBy("number"),
+  },
+  {
     id: "triage",
     asks: "What is open and not in the plan?",
     frame: () =>

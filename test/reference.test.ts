@@ -20,7 +20,7 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, allowances, compare, exprSample, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
 import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
@@ -62,23 +62,28 @@ const cases = Array.from({ length: CASES }, (_, i) => sample(i + 1));
 const REWRITES_FOUND_WITHIN = 1000;
 /** The join case of each seed the comparison accepts (`joinCase`): drawn here too, so that what it reaches is reached. */
 const joins = Array.from({ length: CASES }, (_, i) => [i + 1, joinSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
+/** The A18 expression case of each seed (`exprCase`): drawn here too, so that every A18 member is reached. */
+const exprs = Array.from({ length: CASES }, (_, i) => [i + 1, exprSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
   CoreOps: { grain: "row", kinds: /./ },
   OrderOps: { grain: "row", kinds: /./ },
   NumericOps: { grain: "row", kinds: /^(int|float|decimal)$/ },
+  FloatOps: { grain: "row", kinds: /^float$/ },
   BoolOps: { grain: "row", kinds: /^bool$/ },
   TimeAccessors: { grain: "row", kinds: /^time$/ },
   StringAccessors: { grain: "row", kinds: /^string$/ },
   DateAccessors: { grain: "row", kinds: /^date$/ },
+  ArrayAccessors: { grain: "row", kinds: /^array$/ },
+  MapAccessors: { grain: "row", kinds: /^map$/ },
   CommonKernels: { grain: "row", kinds: /./ },
   OrderKernels: { grain: "row", kinds: /./ },
   NumericKernels: { grain: "row", kinds: /^(int|float|decimal)$/ },
   BoolKernels: { grain: "row", kinds: /^bool$/ },
   AggOps: { grain: "agg", kinds: /./ },
 };
-const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank", ago: "ago", lit: "lit", expr: "expr", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
+const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank", ago: "ago", lit: "lit", expr: "expr", when: "when", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull" };
 
 /**
  * Built, and not something a generated plan can reach. Closed both ways: a name here that the generator
@@ -132,8 +137,6 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Builders.ident": "a classifier",
   "Builders.fnName": "a classifier",
   "TypeSpecs.Hint": "a String to the server: its suggestions never reach a plan",
-  "TypeSpecs.Array": "takes no literal, and no array operator is built",
-  "TypeSpecs.Map": "takes no literal, and its one operator, `at`, is built and not compiled",
   "TypeSpecs.opaque": "a type outside the modelled subset: the interpreter does not model it either",
   connect: "opens a live connection, not a part of a plan: test/wire.test.ts holds it to §9.1",
   "Connection.capabilities": "probed server capabilities, not a part of a plan: test/wire.test.ts holds it",
@@ -203,22 +206,16 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
  * compiles: the day a lowering lands, its line goes, and the generator and the interpreter take the verb on.
  */
 const NOT_COMPILED: readonly string[] = [
-  // Verbs: the as-of join, time buckets and row picks (M2), roles and laws (A7).
-  "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg", "Frame.nanToNull",
-  // Constructors whose nodes wait with them; and the causal law, which checkCausal proves (M2).
-  "when", "law.causal",
-  // Operators: the rest of pass 1 (A6).
-  "CoreOps.fillNull", "CoreOps.cast", "FloatOps.isNaN", "FloatOps.nanToNull", "MapAccessors.at",
+  // Verbs: the as-of join, time buckets and row picks (M2).
+  "Frame.asofJoin", "Frame.union", "Frame.latestBy", "Frame.resample", "Resampled.agg",
+  // The causal law, which checkCausal proves (M2).
+  "law.causal",
   // What needs a window (M2): the scopes of decision 0041 that wait.
   "CommonKernels.shift", "NumericKernels.diff",
-  // What issue #114 ruled (decisions/0037): windows (M2), and the built-ins, whose printer table is
-  // A8's, but for the three a value list's search writes (A14). `cached` writes a grid that only a relative time reads, and its use resamples.
+  // `cached` writes a grid that only a relative time reads, and its use resamples; temporal built-ins wait for T2.
   "Frame.cached", "NumericKernels.pctChange",
-  "StringAccessors.str.len", "StringAccessors.str.upper", "StringAccessors.str.slice", "StringAccessors.str.endsWith", "StringAccessors.str.like",
-  "StringAccessors.bytes.len", "StringAccessors.bytes.slice",
   "TimeAccessors.plus", "TimeAccessors.minus", "DateAccessors.plus", "DateAccessors.minus", "DateAccessors.dt.year", "DateAccessors.dt.month", "DateAccessors.dt.day",
   "TimeAccessors.dt.floor", "TimeAccessors.dt.year", "TimeAccessors.dt.month", "TimeAccessors.dt.day", "TimeAccessors.dt.hour", "TimeAccessors.dt.minute", "TimeAccessors.dt.second",
-  "MapAccessors.keys", "ArrayAccessors.arr.len", "ArrayAccessors.arr.at", "ArrayAccessors.arr.contains", "ArrayAccessors.arr.map", "ArrayAccessors.arr.filter",
 ];
 
 /** Expression nodes of a generated expression. */
@@ -258,7 +255,7 @@ function tableStage(c: Case): boolean {
 }
 
 test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
-  const types = new Set(cases.flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
+  const types = new Set([...cases, ...exprs.map(([, c]) => c)].flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
   const called = [...reached].map((entry) => entry.split(":"));
   const reaches = (member: string): boolean => {
     const [owner, ...rest] = member.split(".") as [string, ...string[]];
@@ -573,6 +570,43 @@ test("S15, S26 [property]: on generated tables of times, ago() beside a time and
   console.log(`relative times compared: ${verdicts.agree} agree, ${verdicts.open} open; ${JSON.stringify(held)}`);
 });
 
+test("S11, S19, S27 [property]: on generated tables with strings, floats, arrays, maps and casts, every A18 expression lowering and approximate reduction agrees with the reference interpreter (#240)", () => {
+  const verdicts = { agree: 0, open: 0, disagree: 0 };
+  const shapes: Readonly<Record<string, RegExp>> = {
+    "str.len": /lengthUTF8\(/,
+    "str.upper": /upperUTF8\(/,
+    "str.slice": /substringUTF8\(/,
+    "str.endsWith": /endsWith\(/,
+    "str.like": /like\(/,
+    "bytes.len or arr.len": /length\(/,
+    "bytes.slice": /substring\(/,
+    "arr.at": /arrayElementOrNull\(/,
+    "arr.contains": /has\(/,
+    "arr.map": /arrayMap\(/,
+    "arr.filter": /arrayFilter\(/,
+    "map.at": /mapContains\(/,
+    "map.keys": /mapKeys\(/,
+    "when": /multiIf\(/,
+    "fillNull": /ifNull\(/,
+    "isNaN": /isNaN\(/,
+    "cast": /(accurateCast|toFloat32|toString)\(/,
+    "approx nunique": /\buniq(If)?\(/,
+    "approx quantile": /\bquantileOrNull\(/,
+  };
+  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
+  for (const [seed, c] of exprs) {
+    const sql = frameOf(c).sql().sql;
+    for (const [what, shape] of Object.entries(shapes)) if (shape.test(sql)) held[what]!++;
+    const verdict = lab.check(c);
+    verdicts[verdict.kind]++;
+    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the A18 exprs`, c, (x) => lab.check(x)));
+  }
+  assert.deepEqual(verdicts, { agree: exprs.length, open: 0, disagree: 0 });
+  assert.ok(exprs.length * 2 >= CASES, `${exprs.length} of ${CASES} A18 expression cases were compared`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no A18 expression case held ${what}: ${JSON.stringify(held)}`);
+  console.log(`A18 expressions compared: ${exprs.length} of ${CASES}; ${JSON.stringify(held)}`);
+});
+
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
   for (const limit of LIMITS) {
     const frame = frameOf(limit.case);
@@ -795,7 +829,8 @@ test("the smallest case of each result that issue #110 found open is decided (de
 /** A row of the dogfood fixture, which is JSON as the engine is loaded with it, as canonical text. */
 function fixtureTable(columns: Readonly<Record<string, { readonly text: string }>>, rows: readonly object[]): Table {
   const types = Object.entries(columns).map(([name, type]) => ({ name, type: type.text, ty: parseType(type.text) }));
-  const cell = (value: unknown, kind: string): string | null => (value === null || value === undefined ? null : kind === "float" && Object.is(value, -0) ? "-0" : String(value));
+  const cell = (value: unknown, kind: string): string | null =>
+    value === null || value === undefined ? null : kind === "array" ? JSON.stringify(value) : kind === "float" && Object.is(value, -0) ? "-0" : String(value);
   return { columns: types.map(({ name, type }) => ({ name, type })), rows: rows.map((row) => types.map(({ name, ty }) => cell((row as Record<string, unknown>)[name], ty.kind))) };
 }
 

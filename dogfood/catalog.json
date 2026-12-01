@@ -1,8 +1,8 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-11-30T23:48:30Z",
-  "catalogVersion": "1f1784f4d0f378cfdc55f13776453458",
+  "pulledAt": "2026-12-01T00:39:34Z",
+  "catalogVersion": "e50de6ef8fde665c9a27734cecd71b5b",
   "tables": [
     {
       "database": "chdf",
@@ -106,8 +106,17 @@
           "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"true"},{"value":"false"}]}}
         },
         {
-          "name": "created_at",
+          "name": "labels",
           "position": 11,
+          "typeText": "Array(LowCardinality(String))",
+          "dtype": {"kind":"array","item":{"kind":"lowCardinality","inner":{"kind":"string"}}},
+          "comment": "All labels on the issue.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "created_at",
+          "position": 12,
           "typeText": "DateTime('UTC')",
           "dtype": {"kind":"datetime","timezone":"UTC"},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
@@ -115,7 +124,7 @@
         },
         {
           "name": "active_at",
-          "position": 12,
+          "position": 13,
           "typeText": "DateTime('UTC')",
           "dtype": {"kind":"datetime","timezone":"UTC"},
           "comment": "The last activity on the issue, or on the open pull request that closes it.",
@@ -124,7 +133,7 @@
         },
         {
           "name": "closed_at",
-          "position": 13,
+          "position": 14,
           "typeText": "Nullable(DateTime('UTC'))",
           "dtype": {"kind":"nullable","inner":{"kind":"datetime","timezone":"UTC"}},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},

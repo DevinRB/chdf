@@ -9,18 +9,26 @@ import { canonicalize, type Plan, type PlanNode } from "../src/plan.ts";
 import { reads, type Context, type Rule } from "../src/rewrite.ts";
 import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
+import type { RType } from "../src/types.ts";
 import { wireParams } from "../src/wire.ts";
-import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, applyStep, bindingsOf, exprCase, frameOf, generateCase, joinCase, numericCase, reached, reductionCase, sentOf, show, spec, tableOf, typeOf, type Case, type Options, type X } from "./generate.ts";
 import { interpret, parseType, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
+
+function cellCanonical(cell: unknown, rt: RType): string | null {
+  if (cell === null) return null;
+  if (rt.kind === "array") return JSON.stringify((cell as readonly unknown[]).map((el) => cellCanonical(el, rt.item!)));
+  if (rt.kind === "map") return JSON.stringify((cell as readonly (readonly [unknown, unknown])[]).map(([k, v]) => [cellCanonical(k, rt.key!), cellCanonical(v, rt.item!)]));
+  return canonical(cell, rt);
+}
 
 /** The case's table as the interpreter reads one: canonical text per cell. */
 export function tableData(c: Pick<Case, "columns" | "rows">): Table {
   const types = c.columns.map(([, type]) => spec(type).rt);
   return {
     columns: c.columns.map(([name, type]) => ({ name, type })),
-    rows: c.rows.map((row) => row.map((cell, i) => (cell === null ? null : canonical(cell, types[i]!)))),
+    rows: c.rows.map((row) => row.map((cell, i) => cellCanonical(cell, types[i]!))),
   };
 }
 
@@ -62,6 +70,14 @@ export function cellSql(text: string | null, ty: Ty): string {
     case "string": case "enum": return `CAST(unhex('${hex(new TextEncoder().encode(text))}') AS ${ty.text})`;
     case "date": return `CAST('${dayText(BigInt(text))}' AS ${ty.text})`;
     case "time": return `CAST('${instantText(BigInt(text), ty.scale)}' AS ${ty.text})`;
+    case "array": {
+      const items = JSON.parse(text) as (string | null)[];
+      return items.length ? `CAST([${items.map((el) => cellSql(el, ty.item!)).join(", ")}] AS ${ty.text})` : `CAST([] AS ${ty.text})`;
+    }
+    case "map": {
+      const pairs = JSON.parse(text) as [string, string | null][];
+      return pairs.length ? `CAST(map(${pairs.flatMap(([k, v]) => [cellSql(k, ty.key!), cellSql(v, ty.item!)]).join(", ")}) AS ${ty.text})` : `CAST(map() AS ${ty.text})`;
+    }
     default: return `CAST('${text}' AS ${ty.text})`;
   }
 }
@@ -94,6 +110,17 @@ function sameFloat(a: number, b: number, eitherZero = false): boolean {
   return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= TOLERANCE * Math.max(Math.abs(a), Math.abs(b));
 }
 
+/** One element formatted inside a ClickHouse TSV Array or Map literal (after outer TSV unescape). */
+function serverElement(v: Value, ty: Ty): string {
+  if (v === null) return "NULL";
+  if (ty.kind === "float") {
+    const x = v as number;
+    return Number.isNaN(x) ? "nan" : x === Infinity ? "inf" : x === -Infinity ? "-inf" : Object.is(x, -0) ? "-0" : String(x);
+  }
+  if (/^(string|enum|date|time|uuid|ip)$/.test(ty.kind)) return `'${serverText(v, ty)}'`;
+  return serverText(v, ty);
+}
+
 /** The server's text for a value that is not a float. */
 export function serverText(v: Exclude<Value, null>, ty: Ty): string {
   switch (ty.kind) {
@@ -105,6 +132,8 @@ export function serverText(v: Exclude<Value, null>, ty: Ty): string {
     }
     case "date": return dayText(v as bigint);
     case "time": return instantText(v as bigint, ty.scale);
+    case "array": return `[${(v as readonly Value[]).map((el) => serverElement(el, ty.item!)).join(",")}]`;
+    case "map": return `{${(v as readonly (readonly [Value, Value])[]).map(([k, val]) => `${serverElement(k, ty.key!)}:${serverElement(val, ty.item!)}`).join(",")}}`;
     default: return String(v);
   }
 }
@@ -127,16 +156,46 @@ export const allowances = { boolAsUInt8: true };
  * difference of the rest 7.4e-17 of their size. The bound is about thirty times that.
  */
 export const STATISTIC_TOLERANCE = 2e-15;
+/** Stated relative error tolerance for approximate reductions (`nunique({ approx })`, `quantile({ approx })`, A18). */
+export const APPROX_TOLERANCE = 0.05;
 /** The largest difference seen between a server's statistic and the reference's, relative to its size, over this process. */
 export const statistics = { compared: 0, exact: 0, largest: 0 };
 
-function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats?: Answer["floats"], record = false): boolean {
+function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats?: Answer["floats"], record = false, approx = false): boolean {
   if (text === null || v === null) return text === null && v === null;
   if (ty.kind === "bool" && allowances.boolAsUInt8 && (text === "1" || text === "0")) return (text === "1") === v;
+  if (approx && ty.kind === "int") {
+    const got = BigInt(text);
+    const want = v as bigint;
+    if (want === 0n) return got === 0n;
+    const diff = got >= want ? got - want : want - got;
+    return Number(diff) <= Math.max(1, Math.ceil(APPROX_TOLERANCE * Number(want < 0n ? -want : want)));
+  }
+  if (ty.kind === "array") {
+    const item = ty.item!;
+    const vals = v as readonly Value[];
+    if (item.kind === "float") {
+      if (!text.startsWith("[") || !text.endsWith("]")) return false;
+      const inner = text.slice(1, -1);
+      const parts = inner === "" ? [] : inner.split(",");
+      if (parts.length !== vals.length) return false;
+      return parts.every((part, i) => sameCell(part === "NULL" ? null : part, vals[i]!, item, reduced));
+    }
+    if (item.kind === "bool" && allowances.boolAsUInt8) {
+      const asBits = `[${vals.map((el) => (el === null ? "NULL" : el ? "1" : "0")).join(",")}]`;
+      return text === serverText(v, ty) || text === asBits;
+    }
+    return text === serverText(v, ty);
+  }
   if (ty.kind !== "float") return text === serverText(v, ty);
   const parsed = text === "nan" ? NaN : text === "inf" ? Infinity : text === "-inf" ? -Infinity : Number(text);
   const got = ty.bits === 32 ? Math.fround(parsed) : parsed;
   const want = v as number;
+  if (approx) {
+    if (Number.isNaN(got) || Number.isNaN(want)) return Number.isNaN(got) && Number.isNaN(want);
+    if (got === want) return true;
+    return Number.isFinite(got) && Number.isFinite(want) && Math.abs(got - want) <= APPROX_TOLERANCE * Math.max(1, Math.abs(got), Math.abs(want));
+  }
   const size = floats?.rounded.get(want);
   if (floats && Number.isFinite(want) && (size !== undefined || floats.exact.has(want))) {
     if (record) statistics.compared++;
@@ -171,8 +230,8 @@ export function compare(server: readonly Row[], answer: Answer): string | undefi
     while (to < server.length && (answer.ranks === null || answer.ranks[to] === answer.ranks[from])) to++;
     const left = server.slice(from, to);
     for (const row of answer.rows.slice(from, to)) {
-      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats)));
-      if (at >= 0) answer.columns.forEach((col, i) => sameCell(left[at]![col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, true));
+      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, false, col.approx === true)));
+      if (at >= 0) answer.columns.forEach((col, i) => sameCell(left[at]![col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, true, col.approx === true));
       if (at < 0) return `the reference has the row (${printed(row, answer)})${answer.ranks ? ` at ${from === to - 1 ? `position ${from}` : `positions ${from} to ${to - 1}`}` : ""}, and the server does not${both()}`;
       left.splice(at, 1);
     }
@@ -452,6 +511,11 @@ function expressions(c: Case): X[] {
   const walk = (x: X): void => {
     out.push(x);
     if (x.x === "is") walk(x.on);
+    if (x.x === "when") {
+      for (const [cond, val] of x.branches) walk(cond), walk(val);
+      if (x.otherwise) walk(x.otherwise);
+    }
+    if (x.x === "lambda") walk(x.on), walk(x.body);
     if (x.x === "call") {
       walk(x.on);
       for (const arg of x.args) if ("x" in arg) walk(arg);
@@ -571,6 +635,14 @@ export function numericSample(seed: number): Case | undefined {
   const id = `numerics:${seed}`;
   let found = drawn.get(id);
   if (!found) drawn.set(id, (found = numericCase(seed)));
+  return found.steps.length && accepts(found) ? found : undefined;
+}
+
+/** The A18 expression case of a seed (`exprCase`), as the comparison accepts it, or none. */
+export function exprSample(seed: number): Case | undefined {
+  const id = `exprs:${seed}`;
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = exprCase(seed)));
   return found.steps.length && accepts(found) ? found : undefined;
 }
 

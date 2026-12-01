@@ -289,7 +289,7 @@ const NEGATIVE: readonly Negative[] = [
       return frame.filter(side!.gt(1));
     },
   },
-  { what: "a conversion that is not a widening", code: "E-CAPABILITY", says: /Compiling a cast to String from UInt32/, built: () => frame.select((row: Row) => ({ x: row.qty.cast(t.String) })), loaded: project("select", [["x", { kind: "cast", arg: col("qty"), to: "String" }]]) },
+  { what: "a conversion with no checked lowering (String to Date silently clamps out-of-range dates)", code: "E-CAPABILITY", says: /Compiling a cast to Date from String/, built: () => frame.select((row: Row) => ({ x: row.symbol.cast(t.Date) })), loaded: project("select", [["x", { kind: "cast", arg: col("symbol"), to: "Date" }]]) },
   { what: "#210: first over an order with a text key against the first key's direction, which has no lowering yet, in an order that is total", code: "E-CAPABILITY", says: /Compiling first\(\) over an order whose keys go in both directions, with String against/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "symbol", dir: "desc" }] }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "symbol", dir: "desc" }] }) })) as Frame).toIR().root },
   // A distinct value stands in many rows, and so in no one place of an order (decision 0058).
   { what: "§5.3: first under distinct", code: "E-COMBO", says: /a distinct value stands in many rows/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }).distinct() })), loaded: distinctly((sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root) },

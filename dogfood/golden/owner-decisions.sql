@@ -1,0 +1,15 @@
+-- owner-decisions: Which issues carry both the owner and kind:decision labels, and how many labels does each have?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(labels.arr.contains('owner':String), labels.arr.contains('kind:decision':String))
+--     .select(number: number, title: title, status: status, label_count: labels.arr.len())
+--     .sortBy(number.asc())
+-- plan c4206abe0e979690a7d6fb25488e3d8e
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`status` AS `status`, length(_chdf_0.`labels`) AS `label_count` FROM `chdf`.`issues` AS _chdf_0 WHERE has(_chdf_0.`labels`, {_chdf_p0:String}) AND has(_chdf_0.`labels`, {_chdf_p1:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "owner"
+-- _chdf_p1 String = "kind:decision"
+-- on the fixture:
+--   number	title	status	label_count
+--   11	Choose a licence	ready	2

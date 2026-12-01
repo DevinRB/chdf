@@ -19,8 +19,8 @@
 import type { Codec, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { INSTANT, UNKNOWN, absoluteType, arithmeticType, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
-import { IR_VERSION, planHash, type PlanNode } from "./plan.ts";
+import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, magnitude, negatedType, nodeType, powerType, quotientType, sumType, widenedType, type Node } from "./expr.ts";
+import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
@@ -216,6 +216,7 @@ const leaves = (node: Node, found: Node[] = []): Node[] => {
     case "decimalDiv": leaves(node.num, found); leaves(node.den, found); break;
     case "in": for (const part of [node.arg, ...node.values]) leaves(part, found); break;
     case "case": for (const [when, then] of node.branches) { leaves(when, found); leaves(then, found); } if (node.otherwise) leaves(node.otherwise, found); break;
+    case "at": case "lambda": for (const part of inside(node)) leaves(part, found); break;
     case "builtin": case "raw": case "as": for (const part of held(node)) leaves(part, found); break;
     default: break;
   }
@@ -233,6 +234,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "bin": mentions(node.lhs, among, found); mentions(node.rhs, among, found); break;
     case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
+    case "case": case "at": case "lambda": for (const part of inside(node)) mentions(part, among, found); break;
     case "agg": for (const part of parts(node)) mentions(part, among, found); break;
     case "window": for (const part of scoped(node)) mentions(part, among, found); break;
     case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) mentions(part, among, found); break;
@@ -535,14 +537,46 @@ function decimalIn(node: Node, decimal: (column: string) => boolean): boolean {
  * and a reduction writes each argument, and its where, as often as `writes` says. `decimal` says which columns are decimals,
  * whose mean and wavg are written another way (S13): left out, any could be.
  */
+/** Whether a node is a leaf expression that writes no nested lambdas and never grows when repeated. */
+const isLeaf = (node: Node): boolean => node.kind === "lit" || node.kind === "param" || node.kind === "var" || node.kind === "relativeTime";
+
+/** Whether a `case` node is the canonical `fillNull` pattern `when([[x.isNull(), fill]], x)`. */
+const isFillNull = (node: Extract<Node, { kind: "case" }>): boolean =>
+  node.branches.length === 1 &&
+  node.otherwise !== null &&
+  node.branches[0]![0].kind === "unary" &&
+  node.branches[0]![0].op === "IS_NULL" &&
+  (node.branches[0]![0].arg === node.otherwise || canonicalText(node.branches[0]![0].arg) === canonicalText(node.otherwise));
+
+/** Whether a `bin` node is a `between`/`inRange` pattern `AND(GTE(x, lo), LTE|LT(x, hi))` over a compound expression with leaf bounds. */
+const isBetween = (node: Extract<Node, { kind: "bin" }>): node is Extract<Node, { kind: "bin" }> & {
+  lhs: Extract<Node, { kind: "bin" }>;
+  rhs: Extract<Node, { kind: "bin" }>;
+} =>
+  node.op === "AND" &&
+  node.lhs.kind === "bin" && node.rhs.kind === "bin" &&
+  node.lhs.op === "GTE" && (node.rhs.op === "LTE" || node.rhs.op === "LT") &&
+  !isLeaf(node.lhs.lhs) && node.lhs.lhs.kind !== "col" &&
+  isLeaf(node.lhs.rhs) && isLeaf(node.rhs.rhs) &&
+  (node.lhs.lhs === node.rhs.lhs || canonicalText(node.lhs.lhs) === canonicalText(node.rhs.lhs));
+
 function uses(nodes: readonly Node[], times: number, into = new Map<string, number>(), decimal: (column: string) => boolean = () => true): Map<string, number> {
   const visit = (node: Node, n: number): void => {
     switch (node.kind) {
       case "col": into.set(node.name, (into.get(node.name) ?? 0) + n); break;
+      // Compound NAN_TO_NULL, at, and between bind their operands via `let1`/`let2`, writing each once (L13).
       case "unary": case "cast": visit(node.arg, n); break;
-      // Each operand once: where a lowering reads one more than once it is handed to a function of its own (`let`).
-      case "bin": visit(node.lhs, n); visit(node.rhs, n); break;
+      case "bin":
+        if (isBetween(node)) { visit(node.lhs.lhs, n); visit(node.lhs.rhs, n); visit(node.rhs.rhs, n); }
+        else { visit(node.lhs, n); visit(node.rhs, n); }
+        break;
       case "decimalDiv": visit(node.num, n); visit(node.den, n); break;
+      case "case":
+        if (isFillNull(node)) { visit(node.otherwise!, n); visit(node.branches[0]![1], n); }
+        else for (const part of inside(node)) visit(part, n);
+        break;
+      case "at": visit(node.base, n); visit(node.key, n); break;
+      case "lambda": visit(node.body, n); break;
       case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) visit(part, n); break;
       case "in": {
         const listed = node.values.length === 0 || (node.values[0]!.kind === "param" && node.values[0]!.many === true);
@@ -603,6 +637,8 @@ class Printer {
   readonly params: BoundParam[] = [];
   /** Under a window over a composite whose sample is joint: the rows where every argument of every leaf has a value (S21). */
   #joint: Frag | undefined;
+  /** Bound lambda element variable types currently in scope inside arr.map / arr.filter. */
+  readonly #vars = new Map<string, RType>();
   /** The relative times, by the nanoseconds they go back: one parameter each, however often the plan holds it (§11.3). */
   readonly relative = new Map<string, RelativeParam>();
   #stages = 0;
@@ -1068,11 +1104,22 @@ class Printer {
     return { name, rt, sql, size: this.#size(expr, stage), named, ...(this.#flags(expr, stage) ? { flagged: true as const } : {}), ...(this.#windowed(expr, stage) ? { windowed: true as const } : {}) };
   }
 
+  /** Whether an expression is a simple leaf or uncomputed stage column (writing it twice never grows exponentially). */
+  #isSimple(node: Node, stage: Stage): boolean {
+    if (isLeaf(node)) return true;
+    if (node.kind !== "col") return false;
+    const c = this.#col(stage, node.name, node.side);
+    return c.sql === undefined || c.sql instanceof Ref;
+  }
+
   /** Whether an expression holds a window, itself or in a column it uses. A loop (L13). */
   #windowed(node: Node, stage: Stage): boolean {
     const todo: Node[] = [node];
+    const seen = new WeakSet<Node>();
     while (todo.length) {
       const next = todo.pop()!;
+      if (seen.has(next)) continue;
+      seen.add(next);
       if (next.kind === "window" || (next.kind === "col" && this.#col(stage, next.name, next.side).windowed)) return true;
       todo.push(...inside(next));
     }
@@ -1085,9 +1132,15 @@ class Printer {
       case "param": return this.bound.flagged.has(node.name);
       case "col": return this.#col(stage, node.name, node.side).flagged === true;
       case "unary": case "cast": return this.#flags(node.arg, stage);
-      case "bin": return this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
+      case "bin": return isBetween(node)
+        ? this.#flags(node.lhs.lhs, stage) || this.#flags(node.lhs.rhs, stage) || this.#flags(node.rhs.rhs, stage)
+        : this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
       case "decimalDiv": return this.#flags(node.num, stage) || this.#flags(node.den, stage);
       case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
+      case "case": return isFillNull(node)
+        ? this.#flags(node.otherwise!, stage) || this.#flags(node.branches[0]![1], stage)
+        : inside(node).some((part) => this.#flags(part, stage));
+      case "at": case "lambda": return inside(node).some((part) => this.#flags(part, stage));
       case "agg": return parts(node).some((part) => this.#flags(part, stage));
       case "window": return scoped(node).some((part) => this.#flags(part, stage));
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).some((part) => this.#flags(part, stage));
@@ -1123,9 +1176,15 @@ class Printer {
       case "col": return this.#col(stage, node.name, node.side).size;
       case "param": return 1;
       case "unary": case "cast": return 1 + this.#size(node.arg, stage);
-      case "bin": return 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
+      case "bin": return isBetween(node)
+        ? 1 + this.#size(node.lhs.lhs, stage) + this.#size(node.lhs.rhs, stage) + this.#size(node.rhs.rhs, stage)
+        : 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
       case "decimalDiv": return 1 + this.#size(node.num, stage) + this.#size(node.den, stage);
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
+      case "case": return isFillNull(node)
+        ? 1 + this.#size(node.otherwise!, stage) + this.#size(node.branches[0]![1], stage)
+        : inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "at": case "lambda": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
@@ -1296,6 +1355,8 @@ class Printer {
         this.params.push({ name: zone, type: "String", value: node.date as Canonical });
         return { sql: ["addDays(toDate32(subtractNanoseconds(", slot(made.name, made.type), ", 1), ", slot(zone, "String"), "), 1)"], rt: t.Date32.rt };
       }
+      case "var":
+        return { sql: `${RESERVED}${node.name}`, rt: this.#vars.get(node.name) ?? UNKNOWN };
       case "unary": {
         // isNull() and notNull() of an argument whose type is known, cannot hold NULL and can be made Nullable (a scalar) test it
         // over `toNullable`: the server then tests each row instead of folding the test to a constant by the type, and the text still
@@ -1317,34 +1378,139 @@ class Printer {
             return { sql: /^UInt(64|128)$/.test(arg.rt.text) ? [`negate(to${rt.text}(`, arg.sql, "))"] : ["negate(", arg.sql, ")"], rt };
           }
           case "ABS": return { sql: ["abs(", arg.sql, ")"], rt: absoluteType(arg.rt) };
+          case "IS_NAN": return { sql: ["isNaN(", arg.sql, ")"], rt: nullable(BOOL, arg.rt.nullable) };
+          case "NAN_TO_NULL": {
+            const sql: Frag = this.#isSimple(node.arg, stage)
+              ? (arg.rt.nullable ? ["if(isNaN(", arg.sql, "), NULL, ", arg.sql, ")"] : ["if(isNaN(", arg.sql, "), NULL, toNullable(", arg.sql, "))"])
+              : let1(arg.rt.nullable ? `if(isNaN(${X}), NULL, ${X})` : `if(isNaN(${X}), NULL, toNullable(${X}))`, arg.sql);
+            return { sql, rt: nullable(arg.rt) };
+          }
           default: return defect(node.op);
         }
       }
+      case "case": {
+        if (isFillNull(node)) {
+          const base = this.expr(node.otherwise!, below(at, "otherwise"), stage);
+          const fill = this.expr(node.branches[0]![1], below(at, "branches", 0, 1), stage);
+          return { sql: ["ifNull(", base.sql, ", ", fill.sql, ")"], rt: nullable(base.rt, fill.rt.nullable) };
+        }
+        const pairs = node.branches.map(([c, v], i) => [this.expr(c, below(at, "branches", i, 0), stage), this.expr(v, below(at, "branches", i, 1), stage)] as const);
+        const otherwise = node.otherwise !== null ? this.expr(node.otherwise, below(at, "otherwise"), stage) : undefined;
+        const branchRt = pairs[0]![1].rt;
+        const nulls = otherwise === undefined || otherwise.rt.nullable || pairs.some(([, v]) => v.rt.nullable);
+        const args: Frag[] = [...pairs.flatMap(([c, v]) => [c.sql, v.sql]), otherwise ? otherwise.sql : "NULL"];
+        return { sql: ["multiIf(", ...joined(args, ", "), ")"], rt: nullable(branchRt, nulls) };
+      }
+      case "at": {
+        const base = this.expr(node.base, below(at, "base"), stage);
+        const key = this.expr(node.key, below(at, "key"), stage);
+        const item = base.rt.item ?? UNKNOWN;
+        if (this.#isSimple(node.base, stage) && this.#isSimple(node.key, stage)) {
+          const val: Frag = item.nullable ? [base.sql, "[", key.sql, "]"] : ["toNullable(", base.sql, "[", key.sql, "])"];
+          return { sql: ["if(mapContains(", base.sql, ", ", key.sql, "), ", val, ", NULL)"], rt: nullable(item) };
+        }
+        const val = item.nullable ? `${X}[${Y}]` : `toNullable(${X}[${Y}])`;
+        return { sql: let2(`if(mapContains(${X}, ${Y}), ${val}, NULL)`, base.sql, key.sql), rt: nullable(item) };
+      }
       case "builtin": {
-        // UTF-8 aware, as S19 says of `.str`: the lower case is by character, and a prefix or a needle is matched by its bytes,
-        // which in UTF-8 is matching by character. NULL is NULL. The server lowers no FixedString, and finds no needle in one, so
-        // one is read as its text first, padding and all: `substring(x, 1)`, since toString and CAST drop the trailing zero bytes
-        // (#212; pinned in test/engine.test.ts).
-        const [hay, needle] = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
+        // UTF-8 aware (S19, §5.1): `.str` operates by character, `.bytes` by byte. FixedString keeps padding bytes via `substring(x, 1)` (#212).
+        const hay = this.expr(node.args[0]!, below(at, "args", 0), stage);
+        const textOf = (e: Typed): Frag => (/FixedString\(/.test(e.rt.text) ? ["substring(", e.sql, ", 1)"] : e.sql);
+        const argAt = (i: number): Typed => this.expr(node.args[i]!, below(at, "args", i), stage);
         switch (node.name) {
-          case "str.lower": return { sql: /FixedString\(/.test(hay!.rt.text) ? ["lowerUTF8(substring(", hay!.sql, ", 1))"] : ["lowerUTF8(", hay!.sql, ")"], rt: nullable(t.String.rt, hay!.rt.nullable) };
-          case "str.startsWith": return { sql: ["startsWith(", hay!.sql, ", ", needle!.sql, ")"], rt: nullable(BOOL, hay!.rt.nullable) };
-          case "str.contains": return { sql: /FixedString\(/.test(hay!.rt.text) ? ["(position(substring(", hay!.sql, ", 1), ", needle!.sql, ") > 0)"] : ["(position(", hay!.sql, ", ", needle!.sql, ") > 0)"], rt: nullable(BOOL, hay!.rt.nullable) };
+          case "str.len": return { sql: ["lengthUTF8(", textOf(hay), ")"], rt: nullable(UINT64, hay.rt.nullable) };
+          case "str.lower": return { sql: ["lowerUTF8(", textOf(hay), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
+          case "str.upper": return { sql: ["upperUTF8(", textOf(hay), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
+          case "str.slice": {
+            const start = argAt(1);
+            const len = node.args[2] ? argAt(2) : undefined;
+            return { sql: ["substringUTF8(", textOf(hay), ", ", start.sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
+          }
+          case "str.startsWith": return { sql: ["startsWith(", hay.sql, ", ", argAt(1).sql, ")"], rt: nullable(BOOL, hay.rt.nullable) };
+          case "str.endsWith": return { sql: ["endsWith(", textOf(hay), ", ", argAt(1).sql, ")"], rt: nullable(BOOL, hay.rt.nullable) };
+          case "str.contains": return { sql: ["(position(", textOf(hay), ", ", argAt(1).sql, ") > 0)"], rt: nullable(BOOL, hay.rt.nullable) };
+          case "str.like": return { sql: ["like(", textOf(hay), ", ", argAt(1).sql, ")"], rt: nullable(BOOL, hay.rt.nullable) };
+          case "bytes.len": return { sql: ["length(", hay.sql, ")"], rt: nullable(UINT64, hay.rt.nullable) };
+          case "bytes.slice": {
+            const start = argAt(1);
+            const len = node.args[2] ? argAt(2) : undefined;
+            return { sql: ["substring(", hay.sql, ", ", start.sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, hay.rt.nullable) };
+          }
+          case "arr.len": return { sql: ["length(", hay.sql, ")"], rt: UINT64 };
+          case "arr.at": return { sql: ["arrayElementOrNull(", hay.sql, ", ", argAt(1).sql, ")"], rt: nullable(hay.rt.item ?? UNKNOWN) };
+          case "arr.contains": return { sql: ["has(", hay.sql, ", ", argAt(1).sql, ")"], rt: BOOL };
+          case "arr.map":
+          case "arr.filter": {
+            const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
+            const paramName = lam.params[0]!;
+            const prev = this.#vars.get(paramName);
+            this.#vars.set(paramName, hay.rt.item ?? UNKNOWN);
+            let body: Typed;
+            try {
+              body = this.expr(lam.body, below(at, "args", 1, "body"), stage);
+            } finally {
+              if (prev === undefined) this.#vars.delete(paramName);
+              else this.#vars.set(paramName, prev);
+            }
+            const lamParam = `${RESERVED}${paramName}`;
+            if (node.name === "arr.map") return { sql: ["arrayMap(", lamParam, " -> ", body.sql, ", ", hay.sql, ")"], rt: arrayOf(body.rt) };
+            const cond: Frag = body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql;
+            return { sql: ["arrayFilter(", lamParam, " -> ", cond, ", ", hay.sql, ")"], rt: hay.rt };
+          }
+          case "keys": return { sql: ["mapKeys(", hay.sql, ")"], rt: arrayOf(nullable(hay.rt.key ?? UNKNOWN, false)) };
           default: return defect(node.name);
         }
       }
       case "cast": {
         // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
-        // What is pinned on the engine is what `widen()` writes: the next size up, and the text of an Enum, its label; pass 1
-        // lets no other cast through.
+        // Widening keeps `to<Type>` / `toDecimalN`; narrowing integers, string-to-typed, float-to-int, and decimal conversions
+        // use `accurateCast` so out-of-range values fail loudly rather than wrapping silently (A18).
         const arg = this.expr(node.arg, below(at, "arg"), stage);
-        if (arg.rt.kind === "enum") return { sql: ["toString(", arg.sql, ")"], rt: nullable(t.String.rt, arg.rt.nullable) };
-        if (arg.rt.kind === "decimal") {
-          // The next size at the same scale: a conversion that multiplies nothing, so it cannot leave the wider type.
+        const target = nodeType.get(node);
+        const resNull = arg.rt.nullable || (target?.nullable ?? false);
+        const wrapNull = (sql: Frag): Frag => (resNull && !arg.rt.nullable ? ["toNullable(", sql, ")"] : sql);
+        if (arg.rt.kind === "enum" && node.to === "String") return { sql: wrapNull(["toString(", arg.sql, ")"]), rt: nullable(t.String.rt, resNull) };
+        if (arg.rt.kind === "decimal" && widenedType(arg.rt).text === node.to && !target?.nullable) {
           const rt = widenedType(arg.rt);
           return { sql: [`toDecimal${magnitude(rt) + 1}(`, arg.sql, `, ${u8(rt.scale ?? 0)})`], rt };
         }
-        return { sql: [`to${node.to}(`, arg.sql, ")"], rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
+        if (/int|float/.test(arg.rt.kind) && widenedType(arg.rt).text === node.to && !target?.nullable) {
+          return { sql: [`to${node.to}(`, arg.sql, ")"], rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
+        }
+        if (!target) return defect(`cast target ${node.to}`);
+        const resRt = nullable(target, resNull);
+        if (target.text === "String") {
+          const base: Frag = /FixedString\(/.test(arg.rt.text) ? ["substring(", arg.sql, ", 1)"] : ["toString(", arg.sql, ")"];
+          return { sql: wrapNull(base), rt: resRt };
+        }
+        if (target.kind === "float" && arg.rt.kind !== "string") {
+          return { sql: wrapNull([`to${target.text}(`, arg.sql, ")"]), rt: resRt };
+        }
+        if (arg.rt.text === target.text) {
+          return { sql: resNull && !arg.rt.nullable ? ["toNullable(", arg.sql, ")"] : arg.sql, rt: resRt };
+        }
+        if (arg.rt.kind === "date" && target.text === "Date32") {
+          return { sql: wrapNull(["toDate32(", arg.sql, ")"]), rt: resRt };
+        }
+        const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+        const innerType = escapeType(typeText(target.text));
+        // On ClickHouse 26.8, `accurateCast(Nullable(T), 'Nullable(U)')` both reads hidden garbage stored under NULL bits
+        // (failing Code 70 on a NULL row!) and silently returns NULL for unparseable `Nullable(String)` values. Guard every
+        // nullable accurateCast with `if(isNull(x), NULL, accurateCast(ifNull(x, zero), 'U'))` via `let1` so NULL rows never
+        // inspect hidden data and invalid non-NULL values always fail loudly on every ClickHouse version.
+        if (arg.rt.nullable) {
+          const fallback =
+            arg.rt.kind === "string"
+              ? target.kind === "uuid" ? "toString(toUUIDOrZero(toString(0)))"
+              : target.kind === "ip" ? (target.text === "IPv4" ? "toString(toIPv4(0))" : "toString(toIPv6OrZero(toString(0)))")
+              : "toString(0)"
+            : arg.rt.kind === "decimal" ? constant(0, arg.rt)
+            : arg.rt.kind === "bool" ? "toBool(0)"
+            : `to${arg.rt.text}(0)`;
+          return { sql: let1(`if(isNull(${X}), NULL, accurateCast(ifNull(${X}, ${fallback}), '${innerType}'))`, arg.sql), rt: resRt };
+        }
+        if (resNull) return { sql: ["toNullable(accurateCast(", arg.sql, `, '${innerType}'))`], rt: resRt };
+        return { sql: ["accurateCast(", arg.sql, `, '${innerType}')`], rt: resRt };
       }
       case "decimalDiv": {
         const num = this.expr(node.num, this.#child(node, at, "num"), stage);
@@ -1444,6 +1610,20 @@ class Printer {
   }
 
   #bin(node: Extract<Node, { kind: "bin" }>, at: At, stage: Stage): { sql: Frag; rt: RType } {
+    // `between`/`inRange` over a compound expression writes the operand once via `let1` so nesting stays linear (L13),
+    // while leaving plain table columns un-wrapped for primary-key index pruning.
+    if (isBetween(node) && !this.#isSimple(node.lhs.lhs, stage)) {
+      const lhsAt = this.#child(node, at, "lhs");
+      const rhsAt = this.#child(node, at, "rhs");
+      const val = this.expr(node.lhs.lhs, below(lhsAt, "lhs"), stage, true);
+      const lo = this.expr(node.lhs.rhs, below(lhsAt, "rhs"), stage, true);
+      const hi = this.expr(node.rhs.rhs, below(rhsAt, "rhs"), stage, true);
+      const ref: Typed = { sql: X, rt: val.rt };
+      const rop = node.rhs.op as "LTE" | "LT";
+      const gte = decimalCompared("GTE", ref, lo) ?? ["(", X, " >= ", lo.sql, ")"];
+      const upper = decimalCompared(rop, ref, hi) ?? ["(", X, rop === "LTE" ? " <= " : " < ", hi.sql, ")"];
+      return { sql: let1(["(", span(lhsAt, gte), " AND ", span(rhsAt, upper), ")"], val.sql), rt: nullable(BOOL, val.rt.nullable || lo.rt.nullable || hi.rt.nullable) };
+    }
     const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
     const left = this.expr(node.lhs, this.#child(node, at, "lhs"), stage, compared);
     const rhs = this.expr(node.rhs, this.#child(node, at, "rhs"), stage, compared);
@@ -1521,7 +1701,9 @@ class Printer {
       case "quantile": {
         const name = `${RESERVED}p${this.#literals++}`;
         this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
-        return { sql: [CALL, `${fn("quantileExactInclusive")}OrNull(${slot(name, "Float64")})(`, keyed[0]!, ")", OVER], rt: nullable(FLOAT) };
+        const qfn = node.options.approx ? "quantile" : "quantileExactInclusive";
+        const qarg = node.options.approx && (input.rt.kind === "decimal" || (input.rt.kind === "int" && (input.rt.bits ?? 0) >= 128)) ? float(keyed[0]!, input.rt) : keyed[0]!;
+        return { sql: [CALL, `${fn(qfn)}OrNull(${slot(name, "Float64")})(`, qarg, ")", OVER], rt: nullable(FLOAT) };
       }
       // NULL below ddof + 1 values (S12); the thresholds are the printer's own constants, written as they are (decision 0041).
       case "var": case "std": {
@@ -1642,8 +1824,9 @@ class Printer {
    */
   #distinctCount(node: Extract<Node, { kind: "agg" }>, stage: Stage, key: Frag, rt: RType, condition: Frag | undefined): Frag {
     const first = node.args[0]!;
+    const uniq = node.options.approx ? "uniq" : "uniqExact";
     const bare = !condition && rt.nullable && rt.kind !== "float" && first.kind === "col" && this.#col(stage, first.name).sql === undefined;
-    return bare ? [CALL, "uniqExactIf(", key, ", (", key, " IS NOT NULL))", OVER] : [CALL, "uniqExact(", key, ")", OVER];
+    return bare ? [CALL, `${uniq}If(`, key, ", (", key, " IS NOT NULL))", OVER] : [CALL, `${uniq}(`, key, ")", OVER];
   }
 }
 
