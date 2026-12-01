@@ -1,7 +1,20 @@
 -- ci-hours: At which hour of the day, in UTC, do CI runs start, and how many of them fail?
--- rung 1, written. Waits for: Compiling dt.hour()
+-- rung 4, native
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .groupBy(hour: created_at.dt.hour()).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)))
 --     .sortBy(hour.asc())
+-- plan d7c7a108080e4a8ba6ece7449f80378b
+SELECT toHour(_chdf_0.`created_at`, {_chdf_p0:String}) AS `hour`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p1:String})) AS `failed` FROM `chdf`.`runs` AS _chdf_0 GROUP BY toHour(_chdf_0.`created_at`, {_chdf_p0:String}) ORDER BY toHour(_chdf_0.`created_at`, {_chdf_p0:String}) ASC NULLS LAST
+-- _chdf_p0 String = "UTC"
+-- _chdf_p1 String = "failure"
+-- on the fixture:
+--   hour	runs	failed
+--   6	2	0
+--   7	2	0
+--   8	2	1
+--   9	1	0
+--   10	1	1
+--   11	1	0
+--   13	1	0

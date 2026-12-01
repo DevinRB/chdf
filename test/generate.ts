@@ -161,6 +161,12 @@ for (const made of [
   t.Map(t.String, t.Int32),
   t.Map(t.String, t.Nullable(t.String)),
   t.Map(t.String, t.Float64),
+  // Additional temporal types for `temporalCase` (T5) without altering `TYPES` for existing seeds.
+  t.DateTime("America/New_York"),
+  t.DateTime64(3, "America/New_York"),
+  t.DateTime64(3, "Asia/Kolkata"),
+  t.DateTime64(9, "UTC"),
+  t.Nullable(t.DateTime64(9, "UTC")),
 ]) REGISTRY.set(made.text, made);
 /** Drawn more often than the rest: most of what is built is arithmetic and reductions. */
 const FAVOURED = ["Int32", "Nullable(Int32)", "UInt8", "Int64", "UInt32", "Float64", "Nullable(Float64)", "String", "Nullable(String)", "Int8", "UInt64", "Bool"];
@@ -1350,6 +1356,119 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
     const exprs: [string, X][] = [];
     for (let i = 0; i < 3; i++) {
       const made = pick(makers)();
+      if (made) exprs.push([`z${i}`, made]);
+    }
+    if (!exprs.length) return empty;
+    steps = [{ verb: "selectAs", exprs }];
+  }
+  const c: Case = { ...data, steps };
+  try {
+    frameOf(c).sql();
+    return c;
+  } catch (error) {
+    if (!(error instanceof ChdfError)) throw error;
+    return empty;
+  }
+}
+
+/**
+ * A case exercising T5 temporal built-ins over dates and zoned times across precisions and zones:
+ * `dt.year`..`dt.second` (with and without explicit `{ tz }`), `dt.floor` (sub-second, fixed sub-day,
+ * whole-day/week, and calendar steps), and `plus`/`minus` (fixed with precision promotion and calendar),
+ * both in projections and as grouping keys.
+ */
+export function temporalCase(seed: number): Case {
+  const next = rng(seed ^ 0x75a1e901);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
+  const fixedTypes: [string, string][] = [
+    ["ts", pick(["DateTime('UTC')", "Nullable(DateTime('UTC'))", "DateTime('America/New_York')"])],
+    ["ts64", pick(["DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "DateTime64(9, 'UTC')", "DateTime64(3, 'America/New_York')", "DateTime64(3, 'Asia/Kolkata')", "Nullable(DateTime64(3, 'UTC'))"])],
+    ["d", pick(["Date", "Date32", "Nullable(Date)", "Nullable(Date32)"])],
+    ["n", "Int32"],
+  ];
+  const datePool = (rt: RType): readonly V[] =>
+    rt.text === "Date"
+      ? ["2024-01-31", "2024-02-29", "2025-03-31", "2026-01-01", "2026-07-15"]
+      : ["1969-12-31", "1970-01-01", "2024-01-31", "2024-02-29", "2026-01-01", "2026-07-15"];
+  const timePool = (rt: RType): readonly V[] =>
+    rt.text.startsWith("DateTime64")
+      ? ["1969-12-31T23:59:59.250Z", "1970-01-01T00:00:00Z", "2024-01-31T14:35:45.750Z", "2026-03-08T08:30:15.125Z", "2026-07-01T05:45:30.500Z", "2026-11-01T05:30:00.250Z", "2026-11-01T06:30:00.250Z"]
+      : ["1975-06-15T12:00:00Z", "2024-01-31T14:35:45Z", "2026-03-08T08:30:15Z", "2026-07-01T05:45:30Z", "2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"];
+  const rowCount = next() < 0.08 ? 0 : 1 + Math.floor(next() * 6);
+  const rows: (V | null)[][] = [];
+  for (let i = 0; i < rowCount; i++) {
+    rows.push(
+      fixedTypes.map(([, ty]) => {
+        const rt = spec(ty).rt;
+        if (rt.nullable && next() < 0.25) return null;
+        if (rt.kind === "date") return pick(datePool(rt));
+        if (rt.kind === "time") return pick(timePool(rt));
+        return pick([1, 2, 3, 5, 10]);
+      }),
+    );
+  }
+  const data: Pick<Case, "table" | "columns" | "rows"> = { table: `tm${seed}`, columns: fixedTypes, rows };
+  const frame = tableOf(data);
+  const empty: Case = { ...data, steps: [] };
+  const valid = (x: X): X | undefined => {
+    try {
+      build(x, frame.c);
+      return x;
+    } catch (error) {
+      if (!(error instanceof ChdfError)) throw error;
+      return undefined;
+    }
+  };
+  const col = (name: string): X => ({ x: "col", name });
+  const zones = ["UTC", "America/New_York", "Asia/Kolkata", "Europe/Paris"] as const;
+
+  const datePartExpr = (): X | undefined => {
+    const k = Math.floor(next() * 5);
+    if (k === 0) return valid(call("dt.year", col("d")));
+    if (k === 1) return valid(call("dt.month", col("d")));
+    if (k === 2) return valid(call("dt.day", col("d")));
+    if (k === 3) return valid(call("plus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
+    return valid(call("minus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
+  };
+
+  const timePartExpr = (): X | undefined => {
+    const target = next() < 0.5 ? col("ts") : col("ts64");
+    const method = pick(["dt.year", "dt.month", "dt.day", "dt.hour", "dt.minute", "dt.second"] as const);
+    if (method === "dt.minute" || method === "dt.second") return valid(call(method, target));
+    return valid(next() < 0.5 ? call(method, target) : call(method, target, { o: { tz: pick(zones) } }));
+  };
+
+  const floorExpr = (): X | undefined => {
+    const target = next() < 0.35 ? col("ts") : col("ts64");
+    const is64 = target.x === "col" && target.name === "ts64";
+    const step = is64
+      ? pick(["500ms", "5s", "15m", "1h", "90m", "6h", "1d", "1w", "1mo", "2mo", "1q", "1y"] as const)
+      : pick(["500ms", "5s", "15m", "1h", "6h", "1d", "1w", "1mo", "3mo", "1y"] as const);
+    return valid(next() < 0.5 ? call("dt.floor", target, { v: step }) : call("dt.floor", target, { v: step }, { o: { tz: pick(zones) } }));
+  };
+
+  const shiftExpr = (): X | undefined => {
+    const target = next() < 0.45 ? col("ts") : col("ts64");
+    const op = next() < 0.5 ? "plus" : "minus";
+    const len = pick(["500ms", "1.5s", "5ms", "250us", "10ns", "30s", "2h", "1d", "1mo", "1q", "1y"] as const);
+    return valid(call(op, target, { v: len }));
+  };
+
+  const roll = next();
+  let steps: Step[];
+  if (roll < 0.2) {
+    // Grouping by a floored time bucket or extracted hour (mirrors dogfood `ci-hours` and `resample`).
+    const keyExpr = next() < 0.5 ? floorExpr() : valid(call("dt.hour", col("ts64"), { o: { tz: pick(zones) } }));
+    if (!keyExpr) return empty;
+    steps = [
+      { verb: "assign", exprs: [["bucket", keyExpr]] },
+      { verb: "agg", keys: ["bucket"], dropNull: false, measures: [["rows", { x: "count" }], ["total", call("sum", col("n"))]] },
+    ];
+  } else {
+    const makers = [datePartExpr, timePartExpr, floorExpr, shiftExpr];
+    const exprs: [string, X][] = [];
+    for (let i = 0; i < 4; i++) {
+      const made = makers[i]!();
       if (made) exprs.push([`z${i}`, made]);
     }
     if (!exprs.length) return empty;
