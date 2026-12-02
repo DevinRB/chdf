@@ -28,33 +28,40 @@ import {
 export { formatIpv4, formatIpv6Bytes, formatUuidBytes, parseDtype };
 
 /** Grow a byte buffer to at least `need` bytes. */
-const growBytes = (buf: Uint8Array, need: number): Uint8Array<ArrayBuffer> => {
+const grow = <T extends Uint8Array<ArrayBuffer> | Int32Array<ArrayBuffer>>(buf: T, need: number): T => {
   let cap = buf.length || 64;
   while (cap < need) cap *= 2;
-  const next = new Uint8Array(cap);
-  next.set(buf);
+  const next = new (buf.constructor as new (n: number) => T)(cap);
+  next.set(buf as never);
   return next;
 };
 
-const growInt32 = (buf: Int32Array, need: number): Int32Array<ArrayBuffer> => {
-  let cap = buf.length || 64;
-  while (cap < need) cap *= 2;
-  const next = new Int32Array(cap);
-  next.set(buf);
-  return next;
-};
-
-interface Reader {
-  r(): void;
-  z(): void;
-  finish(count: number): {
-    readonly storage: ColumnStorage;
-    readonly validity?: Uint8Array;
-    readonly nullCount: number;
-    readonly readValue: (row: number) => unknown;
-    readonly extraBuffers?: readonly ArrayBuffer[];
-  };
+interface Finished {
+  readonly storage: ColumnStorage;
+  readonly validity?: Uint8Array;
+  readonly nullCount: number;
+  readonly readValue: (row: number) => unknown;
+  readonly extraBuffers?: readonly ArrayBuffer[];
 }
+interface Reader { r(): void; z(): void; finish(count: number): Finished }
+
+const readOpt = (fin: Finished, row: number): unknown =>
+  fin.validity && ((fin.validity[row >> 3]! >> (row & 7)) & 1) === 0 ? null : fin.readValue(row);
+
+const collectBuffers = (fins: readonly Finished[], init: readonly ArrayBuffer[] = []): ArrayBuffer[] => {
+  const extra = new Set<ArrayBuffer>(init);
+  for (const fin of fins) {
+    buffersOfStorage(fin.storage, extra);
+    if (fin.validity) extra.add(fin.validity.buffer as ArrayBuffer);
+    if (fin.extraBuffers) for (const b of fin.extraBuffers) extra.add(b);
+  }
+  return [...extra];
+};
+
+const INT_ARR = {
+  int8: Int8Array, int16: Int16Array, int32: Int32Array, int64: BigInt64Array,
+  uint8: Uint8Array, uint16: Uint16Array, uint32: Uint32Array, uint64: BigUint64Array,
+} as const;
 
 function truncated(why: string): never {
   fail("E-STREAM-TRUNCATED", `RowBinary stream truncated: ${why}.`);
@@ -76,8 +83,7 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
   let p = 0;
 
   const leb = (): number => {
-    let value = 0;
-    let scale = 1;
+    let value = 0, scale = 1;
     for (let shift = 0; shift < 56; shift += 7) {
       if (p >= end) truncated("unexpected end while reading varint");
       const byte = bytes[p++]!;
@@ -98,217 +104,109 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
 
   if (end === 0) truncated("empty payload (missing column count header)");
   const colCount = leb();
-  const names: string[] = [];
-  const types: string[] = [];
-  for (let i = 0; i < colCount; i++) names.push(readHeaderString());
-  for (let i = 0; i < colCount; i++) types.push(readHeaderString());
+  const names = Array.from({ length: colCount }, readHeaderString);
+  const types = Array.from({ length: colCount }, readHeaderString);
 
   const makeReader = (dtype: ChDtype, typeStr: string): Reader => {
     if (dtype.kind === "lowCardinality") return makeReader(dtype.inner, typeStr);
 
     if (dtype.kind === "nullable") {
       const inner = makeReader(dtype.inner, typeStr);
-      let validBits = new Uint8Array(128);
-      let n = 0;
-      let nullCount = 0;
-      const ensure = () => {
-        const byteIdx = n >> 3;
-        if (byteIdx >= validBits.length) validBits = growBytes(validBits, byteIdx + 1);
-      };
+      let validBits = new Uint8Array(128), n = 0, nullCount = 0;
+      const ensure = () => { if ((n >> 3) >= validBits.length) validBits = grow(validBits, (n >> 3) + 1); };
       return {
         r() {
           if (p >= end) truncated(`missing null flag for ${typeStr}`);
           ensure();
-          const isNull = bytes[p++]!;
-          if (isNull) {
-            nullCount++;
-            n++;
-            inner.z();
-          } else {
-            validBits[n >> 3]! |= 1 << (n & 7);
-            n++;
-            inner.r();
-          }
+          if (bytes[p++]!) { nullCount++; n++; inner.z(); }
+          else { validBits[n >> 3]! |= 1 << (n & 7); n++; inner.r(); }
         },
-        z() {
-          ensure();
-          nullCount++;
-          n++;
-          inner.z();
-        },
-        finish(count: number) {
+        z() { ensure(); nullCount++; n++; inner.z(); },
+        finish(count) {
           const fin = inner.finish(count);
           const validity = nullCount > 0 ? validBits.slice(0, (count + 7) >> 3) : undefined;
-          return {
-            storage: fin.storage,
-            ...(validity ? { validity } : {}),
-            nullCount,
-            readValue: fin.readValue,
-            ...(fin.extraBuffers ? { extraBuffers: fin.extraBuffers } : {}),
-          };
+          return { ...fin, ...(validity ? { validity } : {}), nullCount };
         },
       };
     }
 
     if (dtype.kind === "bool") {
-      let bits = new Uint8Array(128);
-      let n = 0;
+      let bits = new Uint8Array(128), n = 0;
+      const ensure = () => { if ((n >> 3) >= bits.length) bits = grow(bits, (n >> 3) + 1); };
       return {
-        r() {
-          if (p >= end) truncated("Bool value");
-          const byteIdx = n >> 3;
-          if (byteIdx >= bits.length) bits = growBytes(bits, byteIdx + 1);
-          if (bytes[p++]!) bits[byteIdx]! |= 1 << (n & 7);
-          n++;
-        },
-        z() {
-          const byteIdx = n >> 3;
-          if (byteIdx >= bits.length) bits = growBytes(bits, byteIdx + 1);
-          n++;
-        },
-        finish(count: number) {
+        r() { if (p >= end) truncated("Bool value"); ensure(); if (bytes[p++]!) bits[n >> 3]! |= 1 << (n & 7); n++; },
+        z() { ensure(); n++; },
+        finish(count) {
           const packed = bits.slice(0, (count + 7) >> 3);
-          return {
-            storage: { kind: "bool", bits: packed },
-            nullCount: 0,
-            readValue: (row) => ((packed[row >> 3]! >> (row & 7)) & 1) === 1,
-          };
+          return { storage: { kind: "bool", bits: packed }, nullCount: 0, readValue: (row) => ((packed[row >> 3]! >> (row & 7)) & 1) === 1 };
         },
       };
     }
 
     if (dtype.kind === "string") {
       const fixed = dtype.fixed;
-      let offsets = new Int32Array(256);
-      let flat = new Uint8Array(fixed !== undefined ? Math.max(256, fixed * 64) : 1024);
-      let n = 0;
-      let total = 0;
+      let offsets = new Int32Array(256), flat = new Uint8Array(fixed !== undefined ? Math.max(256, fixed * 64) : 1024), n = 0, total = 0;
       return {
         r() {
           const len = fixed ?? leb();
           if (p + len > end) truncated(fixed !== undefined ? `FixedString(${fixed})` : `String of length ${len}`);
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
-          if (total + len > flat.length) flat = growBytes(flat, total + len);
+          if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
+          if (total + len > flat.length) flat = grow(flat, total + len);
           flat.set(bytes.subarray(p, p + len), total);
-          p += len;
-          total += len;
-          offsets[++n] = total;
+          p += len; total += len; offsets[++n] = total;
         },
         z() {
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
-          if (fixed !== undefined) {
-            if (total + fixed > flat.length) flat = growBytes(flat, total + fixed);
-            total += fixed;
-          }
+          if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
+          if (fixed !== undefined) { if (total + fixed > flat.length) flat = grow(flat, total + fixed); total += fixed; }
           offsets[++n] = total;
         },
-        finish(count: number) {
-          const finalOffsets = offsets.slice(0, count + 1);
-          const finalBytes = flat.slice(0, total);
+        finish(count) {
+          const finalOffsets = offsets.slice(0, count + 1), finalBytes = flat.slice(0, total);
           let cached: string[] | undefined;
           return {
             storage: { kind: "utf8", offsets: finalOffsets, bytes: finalBytes },
             nullCount: 0,
             readValue: (row) => {
-              // Batched decode on first access when table is moderate, or slice directly for single point lookup.
               if (cached) return cached[row]!;
               if (count <= 16) return decodeUtf8Slice(finalBytes, finalOffsets[row]!, finalOffsets[row + 1]!);
-              cached = stringsFromOffsets(finalBytes, finalOffsets, count);
-              return cached[row]!;
+              return (cached = stringsFromOffsets(finalBytes, finalOffsets, count))[row]!;
             },
           };
         },
       };
     }
 
-    if (dtype.kind === "array") {
-      const child = makeReader(dtype.item, `${typeStr} item`);
-      let offsets = new Int32Array(256);
-      let n = 0;
-      let total = 0;
+    if (dtype.kind === "array" || dtype.kind === "map") {
+      const children = dtype.kind === "array"
+        ? [makeReader(dtype.item, `${typeStr} item`)]
+        : [makeReader(dtype.key, `${typeStr} key`), makeReader(dtype.value, `${typeStr} value`)];
+      let offsets = new Int32Array(256), n = 0, total = 0;
       return {
         r() {
           const len = leb();
-          for (let i = 0; i < len; i++) child.r();
+          for (let i = 0; i < len; i++) for (const c of children) c.r();
           total += len;
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
+          if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
           offsets[++n] = total;
         },
-        z() {
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
-          offsets[++n] = total;
-        },
-        finish(count: number) {
-          const fin = child.finish(total);
+        z() { if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2); offsets[++n] = total; },
+        finish(count) {
+          const fins = children.map((c) => c.finish(total));
           const finalOffsets = offsets.slice(0, count + 1);
-          const extra = new Set<ArrayBuffer>([finalOffsets.buffer as ArrayBuffer]);
-          buffersOfStorage(fin.storage, extra);
-          if (fin.validity) extra.add(fin.validity.buffer as ArrayBuffer);
-          if (fin.extraBuffers) for (const b of fin.extraBuffers) extra.add(b);
+          const extraBuffers = collectBuffers(fins, [finalOffsets.buffer as ArrayBuffer]);
           return {
-            storage: { kind: "nested" },
-            nullCount: 0,
-            extraBuffers: [...extra],
-            readValue: (row) => {
-              const start = finalOffsets[row]!;
-              const stop = finalOffsets[row + 1]!;
-              const arr = new Array<unknown>(stop - start);
-              for (let i = start; i < stop; i++) {
-                arr[i - start] = fin.validity && ((fin.validity[i >> 3]! >> (i & 7)) & 1) === 0 ? null : fin.readValue(i);
-              }
-              return Object.freeze(arr);
-            },
-          };
-        },
-      };
-    }
-
-    if (dtype.kind === "map") {
-      const keyReader = makeReader(dtype.key, `${typeStr} key`);
-      const valReader = makeReader(dtype.value, `${typeStr} value`);
-      let offsets = new Int32Array(256);
-      let n = 0;
-      let total = 0;
-      return {
-        r() {
-          const len = leb();
-          for (let i = 0; i < len; i++) {
-            keyReader.r();
-            valReader.r();
-          }
-          total += len;
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
-          offsets[++n] = total;
-        },
-        z() {
-          if (n + 1 >= offsets.length) offsets = growInt32(offsets, n + 2);
-          offsets[++n] = total;
-        },
-        finish(count: number) {
-          const kFin = keyReader.finish(total);
-          const vFin = valReader.finish(total);
-          const finalOffsets = offsets.slice(0, count + 1);
-          const extra = new Set<ArrayBuffer>([finalOffsets.buffer as ArrayBuffer]);
-          for (const fin of [kFin, vFin]) {
-            buffersOfStorage(fin.storage, extra);
-            if (fin.validity) extra.add(fin.validity.buffer as ArrayBuffer);
-            if (fin.extraBuffers) for (const b of fin.extraBuffers) extra.add(b);
-          }
-          return {
-            storage: { kind: "nested" },
-            nullCount: 0,
-            extraBuffers: [...extra],
-            readValue: (row) => {
-              const start = finalOffsets[row]!;
-              const stop = finalOffsets[row + 1]!;
-              const map = new Map<unknown, unknown>();
-              for (let i = start; i < stop; i++) {
-                const k = kFin.validity && ((kFin.validity[i >> 3]! >> (i & 7)) & 1) === 0 ? null : kFin.readValue(i);
-                const v = vFin.validity && ((vFin.validity[i >> 3]! >> (i & 7)) & 1) === 0 ? null : vFin.readValue(i);
-                map.set(k, v);
-              }
-              return map;
-            },
+            storage: { kind: "nested" }, nullCount: 0, extraBuffers,
+            readValue: dtype.kind === "array"
+              ? (row) => {
+                  const s = finalOffsets[row]!, stop = finalOffsets[row + 1]!, arr = new Array<unknown>(stop - s);
+                  for (let i = s; i < stop; i++) arr[i - s] = readOpt(fins[0]!, i);
+                  return Object.freeze(arr);
+                }
+              : (row) => {
+                  const s = finalOffsets[row]!, stop = finalOffsets[row + 1]!, map = new Map<unknown, unknown>();
+                  for (let i = s; i < stop; i++) map.set(readOpt(fins[0]!, i), readOpt(fins[1]!, i));
+                  return map;
+                },
           };
         },
       };
@@ -319,19 +217,12 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
       return {
         r() { for (const c of children) c.r(); },
         z() { for (const c of children) c.z(); },
-        finish(count: number) {
+        finish(count) {
           const fins = children.map((c) => c.finish(count));
-          const extra = new Set<ArrayBuffer>();
-          for (const fin of fins) {
-            buffersOfStorage(fin.storage, extra);
-            if (fin.validity) extra.add(fin.validity.buffer as ArrayBuffer);
-            if (fin.extraBuffers) for (const b of fin.extraBuffers) extra.add(b);
-          }
+          const extraBuffers = collectBuffers(fins);
           return {
-            storage: { kind: "nested" },
-            nullCount: 0,
-            ...(extra.size ? { extraBuffers: [...extra] } : {}),
-            readValue: (row) => Object.freeze(fins.map((f) => (f.validity && ((f.validity[row >> 3]! >> (row & 7)) & 1) === 0 ? null : f.readValue(row)))),
+            storage: { kind: "nested" }, nullCount: 0, ...(extraBuffers.length ? { extraBuffers } : {}),
+            readValue: (row) => Object.freeze(fins.map((f) => readOpt(f, row))),
           };
         },
       };
@@ -340,154 +231,92 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
     // Fixed-width scalar types.
     let width = 0;
     let build: (raw: Uint8Array, count: number) => { storage: ColumnStorage; readValue: (row: number) => unknown };
+    const wide16 = (fmt: (b: Uint8Array, off: number) => string) => (raw: Uint8Array, count: number) => {
+      const data = raw.slice(0, count * 16);
+      return { storage: { kind: "wide" as const, limbs: new BigUint64Array(data.buffer), limbsPerValue: 2 as const, signed: false }, readValue: (r: number) => fmt(data, r * 16) };
+    };
 
     if (dtype.kind === "int") {
       width = dtype.bits / 8;
       if (dtype.bits <= 64) {
-        const key = `${dtype.signed ? "int" : "uint"}${dtype.bits}` as const;
+        const key = `${dtype.signed ? "int" : "uint"}${dtype.bits}` as keyof typeof INT_ARR;
+        const Ctor = INT_ARR[key] ?? truncated(`unsupported integer type ${key}`);
         build = (raw, count) => {
-          const buf = raw.slice(0, count * width).buffer;
-          switch (key) {
-            case "int8": { const v = new Int8Array(buf); return { storage: { kind: "int8", values: v }, readValue: (r) => v[r]! }; }
-            case "int16": { const v = new Int16Array(buf); return { storage: { kind: "int16", values: v }, readValue: (r) => v[r]! }; }
-            case "int32": { const v = new Int32Array(buf); return { storage: { kind: "int32", values: v }, readValue: (r) => v[r]! }; }
-            case "int64": { const v = new BigInt64Array(buf); return { storage: { kind: "int64", values: v }, readValue: (r) => v[r]! }; }
-            case "uint8": { const v = new Uint8Array(buf); return { storage: { kind: "uint8", values: v }, readValue: (r) => v[r]! }; }
-            case "uint16": { const v = new Uint16Array(buf); return { storage: { kind: "uint16", values: v }, readValue: (r) => v[r]! }; }
-            case "uint32": { const v = new Uint32Array(buf); return { storage: { kind: "uint32", values: v }, readValue: (r) => v[r]! }; }
-            case "uint64": { const v = new BigUint64Array(buf); return { storage: { kind: "uint64", values: v }, readValue: (r) => v[r]! }; }
-            default: return truncated(`unsupported integer type ${key}`);
-          }
+          const v = new Ctor(raw.slice(0, count * width).buffer);
+          return { storage: { kind: key, values: v } as ColumnStorage, readValue: (r) => v[r]! };
         };
       } else {
-        const limbsPerValue = (dtype.bits === 128 ? 2 : 4) as 2 | 4;
-        const signed = dtype.signed;
+        const limbsPerValue = (dtype.bits === 128 ? 2 : 4) as 2 | 4, signed = dtype.signed;
         build = (raw, count) => {
           const limbs = new BigUint64Array(raw.slice(0, count * width).buffer);
-          return {
-            storage: { kind: "wide", limbs, limbsPerValue, signed },
-            readValue: (r) => readWide(limbs, r, limbsPerValue, signed),
-          };
+          return { storage: { kind: "wide", limbs, limbsPerValue, signed }, readValue: (r) => readWide(limbs, r, limbsPerValue, signed) };
         };
       }
     } else if (dtype.kind === "float") {
       width = dtype.bits / 8;
+      const is32 = dtype.bits === 32;
       build = (raw, count) => {
         const buf = raw.slice(0, count * width).buffer;
-        if (dtype.bits === 32) {
-          const v = new Float32Array(buf);
-          return { storage: { kind: "float32", values: v }, readValue: (r) => v[r]! };
-        }
-        const v = new Float64Array(buf);
-        return { storage: { kind: "float64", values: v }, readValue: (r) => v[r]! };
+        const v = is32 ? new Float32Array(buf) : new Float64Array(buf);
+        return { storage: { kind: is32 ? "float32" : "float64", values: v } as ColumnStorage, readValue: (r) => v[r]! };
       };
     } else if (dtype.kind === "decimal") {
       const scale = dtype.scale;
       width = dtype.precision <= 9 ? 4 : dtype.precision <= 18 ? 8 : dtype.precision <= 38 ? 16 : 32;
       build = (raw, count) => {
         const buf = raw.slice(0, count * width).buffer;
-        if (width === 4) {
-          const v = new Int32Array(buf);
-          return { storage: { kind: "int32", values: v }, readValue: (r) => new DecimalValueImpl(BigInt(v[r]!), scale) };
-        }
-        if (width === 8) {
-          const v = new BigInt64Array(buf);
-          return { storage: { kind: "int64", values: v }, readValue: (r) => new DecimalValueImpl(v[r]!, scale) };
-        }
-        const limbsPerValue = (width === 16 ? 2 : 4) as 2 | 4;
-        const limbs = new BigUint64Array(buf);
-        return {
-          storage: { kind: "wide", limbs, limbsPerValue, signed: true },
-          readValue: (r) => new DecimalValueImpl(readWide(limbs, r, limbsPerValue, true), scale),
-        };
+        if (width === 4) { const v = new Int32Array(buf); return { storage: { kind: "int32", values: v }, readValue: (r) => new DecimalValueImpl(BigInt(v[r]!), scale) }; }
+        if (width === 8) { const v = new BigInt64Array(buf); return { storage: { kind: "int64", values: v }, readValue: (r) => new DecimalValueImpl(v[r]!, scale) }; }
+        const limbsPerValue = (width === 16 ? 2 : 4) as 2 | 4, limbs = new BigUint64Array(buf);
+        return { storage: { kind: "wide", limbs, limbsPerValue, signed: true }, readValue: (r) => new DecimalValueImpl(readWide(limbs, r, limbsPerValue, true), scale) };
       };
     } else if (dtype.kind === "date") {
       width = dtype.wide ? 4 : 2;
       build = (raw, count) => {
         const buf = raw.slice(0, count * width).buffer;
-        if (dtype.wide) {
-          const v = new Int32Array(buf);
-          return { storage: { kind: "int32", values: v }, readValue: (r) => new DateValueImpl(v[r]!) };
-        }
-        const v = new Uint16Array(buf);
-        return { storage: { kind: "uint16", values: v }, readValue: (r) => new DateValueImpl(v[r]!) };
+        const v = dtype.wide ? new Int32Array(buf) : new Uint16Array(buf);
+        return { storage: { kind: dtype.wide ? "int32" : "uint16", values: v } as ColumnStorage, readValue: (r) => new DateValueImpl(v[r]!) };
       };
-    } else if (dtype.kind === "datetime") {
-      width = 4;
-      const tz = dtype.timezone;
+    } else if (dtype.kind === "datetime" || dtype.kind === "datetime64") {
+      const is64 = dtype.kind === "datetime64", precision = is64 ? dtype.precision : 0, tz = dtype.timezone;
+      width = is64 ? 8 : 4;
       build = (raw, count) => {
-        const v = new Uint32Array(raw.slice(0, count * 4).buffer);
-        return { storage: { kind: "uint32", values: v }, readValue: (r) => new InstantValueImpl(BigInt(v[r]!), 0, tz) };
-      };
-    } else if (dtype.kind === "datetime64") {
-      width = 8;
-      const precision = dtype.precision;
-      const tz = dtype.timezone;
-      build = (raw, count) => {
-        const v = new BigInt64Array(raw.slice(0, count * 8).buffer);
-        return { storage: { kind: "int64", values: v }, readValue: (r) => new InstantValueImpl(v[r]!, precision, tz) };
+        const buf = raw.slice(0, count * width).buffer;
+        const v = is64 ? new BigInt64Array(buf) : new Uint32Array(buf);
+        return { storage: { kind: is64 ? "int64" : "uint32", values: v } as ColumnStorage, readValue: (r) => new InstantValueImpl(BigInt(v[r]!), precision, tz) };
       };
     } else if (dtype.kind === "enum") {
       width = dtype.bits / 8;
       const codeToLabel = new Map<number, string>(dtype.members.map(([label, code]) => [code, label]));
+      const is8 = dtype.bits === 8;
       build = (raw, count) => {
         const buf = raw.slice(0, count * width).buffer;
-        if (dtype.bits === 8) {
-          const v = new Int8Array(buf);
-          return { storage: { kind: "int8", values: v }, readValue: (r) => codeToLabel.get(v[r]!) ?? String(v[r]!) };
-        }
-        const v = new Int16Array(buf);
-        return { storage: { kind: "int16", values: v }, readValue: (r) => codeToLabel.get(v[r]!) ?? String(v[r]!) };
+        const v = is8 ? new Int8Array(buf) : new Int16Array(buf);
+        return { storage: { kind: is8 ? "int8" : "int16", values: v } as ColumnStorage, readValue: (r) => codeToLabel.get(v[r]!) ?? String(v[r]!) };
       };
-    } else if (dtype.kind === "uuid") {
+    } else if (dtype.kind === "uuid" || dtype.kind === "ipv6") {
       width = 16;
-      build = (raw, count) => {
-        const data = raw.slice(0, count * 16);
-        const limbs = new BigUint64Array(data.buffer);
-        return {
-          storage: { kind: "wide", limbs, limbsPerValue: 2, signed: false },
-          readValue: (r) => formatUuidBytes(data, r * 16),
-        };
-      };
+      build = wide16(dtype.kind === "uuid" ? formatUuidBytes : formatIpv6Bytes);
     } else if (dtype.kind === "ipv4") {
       width = 4;
       build = (raw, count) => {
         const v = new Uint32Array(raw.slice(0, count * 4).buffer);
         return { storage: { kind: "uint32", values: v }, readValue: (r) => formatIpv4(v[r]!) };
       };
-    } else if (dtype.kind === "ipv6") {
-      width = 16;
-      build = (raw, count) => {
-        const data = raw.slice(0, count * 16);
-        const limbs = new BigUint64Array(data.buffer);
-        return {
-          storage: { kind: "wide", limbs, limbsPerValue: 2, signed: false },
-          readValue: (r) => formatIpv6Bytes(data, r * 16),
-        };
-      };
     } else {
-      // Opaque type arrives cast to text by Stage 5 transport projection, so read as String.
       return makeReader({ kind: "string" }, typeStr);
     }
 
-    let data = new Uint8Array(Math.max(256, width * 64));
-    let n = 0;
+    let data = new Uint8Array(Math.max(256, width * 64)), n = 0;
     return {
       r() {
         if (p + width > end) truncated(`${typeStr} (${width} bytes)`);
-        if (n + width > data.length) data = growBytes(data, n + width);
+        if (n + width > data.length) data = grow(data, n + width);
         for (let i = 0; i < width; i++) data[n + i] = bytes[p + i]!;
-        n += width;
-        p += width;
+        n += width; p += width;
       },
-      z() {
-        if (n + width > data.length) data = growBytes(data, n + width);
-        n += width;
-      },
-      finish(count: number) {
-        const built = build(data, count);
-        return { ...built, nullCount: 0 };
-      },
+      z() { if (n + width > data.length) data = grow(data, n + width); n += width; },
+      finish(count) { return { ...build(data, count), nullCount: 0 }; },
     };
   };
 

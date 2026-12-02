@@ -470,15 +470,21 @@ class Machine {
     }
     if (ta.kind === "bool") return Number(a) - Number(b);
     if (ta.kind === "uuid" || ta.kind === "ip") {
-      if (!ordered) return a === b ? 0 : 1;
+      if (!ordered) {
+        if (ta.kind === "ip" && ta.text !== tb.text) {
+          const asV6 = (v: string, ty: Ty): bigint => (ty.text === "IPv4" ? (0xffffn << 32n) | ipNumber(v) : ipNumber(v));
+          return asV6(a as string, ta) === asV6(b as string, tb) ? 0 : 1;
+        }
+        return a === b ? 0 : 1;
+      }
       // A UUID by its second eight bytes, then its first eight; an address by its number (S2).
       return ta.kind === "uuid" ? Math.sign(bytewise(uuidKey(a as string), uuidKey(b as string))) : sign(ipNumber(a as string) - ipNumber(b as string));
     }
     // An Enum by the numbers of its labels, which `parseType` lists in that order (S2); it equals by label.
     if (ta.kind === "enum" && tb.kind === "enum") return a === b ? 0 : ordered ? Math.sign(ta.labels.indexOf(a as string) - tb.labels.indexOf(b as string)) : 1;
-    // A FixedString beside a String, or one of another width, as the server compares them: the shorter padded with zero bytes
-    // (S27, decision 0063). The smallest byte is zero, so that is the two compared with their trailing zero bytes left off.
-    if (ta.kind === "string" && tb.kind === "string" && ta.text !== tb.text && (ta.text.startsWith("FixedString") || tb.text.startsWith("FixedString"))) {
+    // A FixedString beside a String, an Enum, or one of another width, as the server compares them: the shorter padded with zero bytes
+    // (S27, decisions 0063 & 0094). The smallest byte is zero, so that is the two compared with their trailing zero bytes left off.
+    if ((ta.kind === "string" || ta.kind === "enum") && (tb.kind === "string" || tb.kind === "enum") && ta.text !== tb.text && (ta.text.startsWith("FixedString") || tb.text.startsWith("FixedString"))) {
       const bare = (v: string): string => v.replace(/\0+$/, "");
       return bytewise(bare(a as string), bare(b as string));
     }
@@ -2167,7 +2173,8 @@ class Machine {
         if (!w) return refuse("no common decimal+int type");
         return parseType(nulls ? `Nullable(Decimal(${w}, ${d.scale}))` : `Decimal(${w}, ${d.scale})`);
       }
-      if (kinds === "enum string" || kinds === "string enum") return parseType(nulls ? "Nullable(String)" : "String");
+      if (kinds === "string string" || kinds === "enum string" || kinds === "string enum" || kinds === "enum enum") return parseType(nulls ? "Nullable(String)" : "String");
+      if (kinds === "ip ip") return parseType(nulls ? "Nullable(IPv6)" : "IPv6");
       if (kinds === "date date") return parseType(nulls ? "Nullable(Date32)" : "Date32");
       if (kinds === "time time") {
         const p = Math.max(a.scale, b.scale);
@@ -2185,7 +2192,13 @@ class Machine {
         })
       : left.cols;
     const cols: Col[] = [...leftColsOut, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" || node.how === "full" ? orNull(col.ty) : col.ty }))];
-    const castKey = (v: Value, fromTy: Ty, toTy: Ty): Value => (fromTy.text === toTy.text ? v : castValue(v, fromTy, toTy));
+    const castKey = (v: Value, fromTy: Ty, toTy: Ty): Value => {
+      if (v === null) return null;
+      if (fromTy.text === toTy.text) return v;
+      if (fromTy.text.startsWith("FixedString") && toTy.text === "String") return (v as string).replace(/\0+$/, "");
+      if (fromTy.text === "IPv4" && toTy.text === "IPv6") return `::ffff:${v as string}`;
+      return castValue(v, fromTy, toTy);
+    };
     const leftRowOut = (l: Row): Row =>
       node.how === "full"
         ? l.map((v, i) => (onSet.has(left.cols[i]!.name) ? castKey(v, left.cols[i]!.ty, leftColsOut[i]!.ty) : v))

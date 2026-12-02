@@ -273,9 +273,9 @@ const NEGATIVE: readonly Negative[] = [
   { what: "a list parameter beside other values", code: "E-PARAM", loaded: filter(isIn(col("symbol"), par("s", { many: true }), text("SPY"))) },
   { what: "a typed parameter marked as a list", code: "E-PARAM", loaded: filter(isIn(col("symbol"), par("s", { type: "String", many: true }))) },
 
-  // E-CAPABILITY: what is built and has no lowering yet refuses by name, in pass 1, so no SQL is half written.
-  { what: "S6, S27: a join on a String key beside a FixedString one, whose meaning waits for the owner (#221)", code: "E-CAPABILITY", says: /Compiling a join on the key "s", which is String on the left and FixedString\(3\) on the right/, built: () => tableRef("market", "shapes", { s: t.String }).join(tableRef("market", "fixed", { s: t.FixedString(3) }), { on: "s" }) },
-  { what: "S6: a condition on both sides of a left join, which has no lowering yet", code: "E-CAPABILITY", says: /Compiling a condition on both sides of a left join/, built: () => frame.join(trades, { on: "symbol", how: "left", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }) as Frame).toIR().root },
+  // E-CAPABILITY: what is built and has no lowering refuses by name, in pass 1, so no SQL is half written.
+  { what: "S6, S27: a join on a Decimal256 beside another scale (decision 0094)", code: "E-CAPABILITY", says: /Compiling a join on the key "d", which is Decimal\(76, 2\) on the left and Decimal\(9, 4\) on the right/, built: () => tableRef("market", "shapes", { d: t.Decimal(76, 2) }).join(tableRef("market", "fixed", { d: t.Decimal(9, 4) }), { on: "d" }) },
+  { what: "S6, S27: a join on an Array key (decision 0094)", code: "E-CAPABILITY", says: /Compiling a join on the key "af", which is Array\(Float64\)/, built: () => mixed.join(mixed, { on: "af" }), loaded: (mixed.join(mixed, { on: "af" }) as unknown as Frame).toIR().root },
   // A column in a join's condition says which side it reads: one taken from a frame and not from the callback's rows names neither.
   { what: "a column in a join's condition that names neither side", code: "E-NAME", says: /names neither side/, built: () => frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }) as Frame).toIR().root },
   // A reference taken from one side of a join stands in that join's condition, and nowhere else (spec §5.1).
@@ -655,7 +655,7 @@ test("L11 [fixture]: catalog.frame gives a plan that arrived as data the frame i
   // Names resolve against this catalog: a table it lacks, a column the table lacks, and a node with no lowering yet, each by its code.
   assert.equal(refusal(() => model.frame(JSON.parse(plan(scan("nope")))))?.code, "E-NAME");
   assert.equal(refusal(() => model.frame(JSON.parse(plan(filter(bin("GT", col("size"), number(1)))))))?.code, "E-NAME");
-  assert.match(refusal(() => model.frame((frame.join(trades, { on: "symbol", how: "anti", where: (l: Row, rr: Row) => l.qty.gt(rr.qty) }) as Frame).toIR()))!.message, /^E-CAPABILITY: Compiling a condition on both sides of an anti join/);
+  assert.match(refusal(() => model.frame((frame.select((row: Row) => ({ x: row.symbol.cast(t.Date) })) as Frame).toIR()))!.message, /^E-CAPABILITY: Compiling a cast to Date from String/);
 });
 
 test("two tables whose names differ only in where the dot stands have a schema each (issue #120)", () => {

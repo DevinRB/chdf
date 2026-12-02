@@ -49,43 +49,23 @@ export function parseDtype(text: string): ChDtype {
   if (!m) return { kind: "opaque", text: trimmed };
   const head = m[1]!;
   const args = m[2] ?? "";
+  const im = /^(U?)Int(8|16|32|64|128|256)$/.exec(head);
+  if (im) return { kind: "int", bits: Number(im[2]) as 8 | 16 | 32 | 64 | 128 | 256, signed: !im[1] };
+  const dm = /^Decimal(32|64|128|256)$/.exec(head);
+  if (dm) return { kind: "decimal", precision: ({ 32: 9, 64: 18, 128: 38, 256: 76 } as const)[dm[1] as "32" | "64" | "128" | "256"], scale: Number(args) };
   switch (head) {
     case "Bool": return { kind: "bool" };
-    case "Int8": return { kind: "int", bits: 8, signed: true };
-    case "Int16": return { kind: "int", bits: 16, signed: true };
-    case "Int32": return { kind: "int", bits: 32, signed: true };
-    case "Int64": return { kind: "int", bits: 64, signed: true };
-    case "Int128": return { kind: "int", bits: 128, signed: true };
-    case "Int256": return { kind: "int", bits: 256, signed: true };
-    case "UInt8": return { kind: "int", bits: 8, signed: false };
-    case "UInt16": return { kind: "int", bits: 16, signed: false };
-    case "UInt32": return { kind: "int", bits: 32, signed: false };
-    case "UInt64": return { kind: "int", bits: 64, signed: false };
-    case "UInt128": return { kind: "int", bits: 128, signed: false };
-    case "UInt256": return { kind: "int", bits: 256, signed: false };
-    case "Float32": return { kind: "float", bits: 32 };
-    case "Float64": return { kind: "float", bits: 64 };
+    case "Float32": case "Float64": return { kind: "float", bits: head === "Float32" ? 32 : 64 };
     case "String": return { kind: "string" };
     case "FixedString": return { kind: "string", fixed: Number(args) };
-    case "Date": return { kind: "date", wide: false };
-    case "Date32": return { kind: "date", wide: true };
-    case "DateTime": {
-      const tz = args.trim();
-      return tz ? { kind: "datetime", timezone: unquoteSqlString(tz) } : { kind: "datetime" };
-    }
+    case "Date": case "Date32": return { kind: "date", wide: head === "Date32" };
+    case "DateTime": { const tz = args.trim(); return tz ? { kind: "datetime", timezone: unquoteSqlString(tz) } : { kind: "datetime" }; }
     case "DateTime64": {
-      const parts = splitTopLevel(args);
-      const precision = Number(parts[0]) as DateTimePrecision;
-      return parts[1] ? { kind: "datetime64", precision, timezone: unquoteSqlString(parts[1]) } : { kind: "datetime64", precision };
+      const [p, tz] = splitTopLevel(args);
+      const precision = Number(p) as DateTimePrecision;
+      return tz ? { kind: "datetime64", precision, timezone: unquoteSqlString(tz) } : { kind: "datetime64", precision };
     }
-    case "Decimal": {
-      const [p, s] = splitTopLevel(args);
-      return { kind: "decimal", precision: Number(p), scale: Number(s) };
-    }
-    case "Decimal32": return { kind: "decimal", precision: 9, scale: Number(args) };
-    case "Decimal64": return { kind: "decimal", precision: 18, scale: Number(args) };
-    case "Decimal128": return { kind: "decimal", precision: 38, scale: Number(args) };
-    case "Decimal256": return { kind: "decimal", precision: 76, scale: Number(args) };
+    case "Decimal": { const [p, s] = splitTopLevel(args); return { kind: "decimal", precision: Number(p), scale: Number(s) }; }
     case "Enum8":
     case "Enum16": {
       const bits = head === "Enum8" ? 8 : 16;

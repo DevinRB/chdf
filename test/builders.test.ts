@@ -1590,7 +1590,6 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
   // What depends on the order of rows is held to the frame's order first (S1): here the order is total, so what refuses is the lowering.
   const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
   const waiting: Record<string, AnyFrame> = {
-    "Compiling a condition on both sides of a left join": probe.join(other, { on: "n", how: "left", where: (l, r) => l.n.lt(r.n) }),
     "Compiling roll() over time with a window wider than 2,147,483,646 ticks of DateTime64(9, 'UTC')": tableRef("x", "ns", { ts: t.DateTime64(9, "UTC"), n: t.Int32 }).select((r) => ({ v: r.n.sum().roll({ window: "10s", on: "ts" }) })),
     // A window or shift is over the rows of a projection's stage (#232, #253): elsewhere it waits to be staged.
     "Compiling a window in a filter": probe.filter((r) => r.n.gt(r.n.sum().over() as never)),
