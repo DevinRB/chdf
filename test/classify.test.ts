@@ -1,5 +1,5 @@
-// Classified strings: the four grammars a string must pass to reach SQL text
-// (spec §3.1 rule 8, L8), against the injection corpus.
+// Classifier grammar tests: verifies the four string classifiers guarding SQL
+// interpolation (spec §3.1 rule 8, L8) against the SQL injection corpus.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -19,7 +19,7 @@ const code = (fn: () => unknown): string => {
   return "no error";
 };
 
-/** A backtick-quoted name read the way the server reads one: the name, and where the token ended. */
+/** Parses a backtick-quoted identifier using ClickHouse's escaping rules and returns its unescaped name and end index. */
 function readQuoted(sql: string): { name: string; end: number } | null {
   if (sql[0] !== "`") return null;
   let name = "";
@@ -31,7 +31,7 @@ function readQuoted(sql: string): { name: string; end: number } | null {
   return null;
 }
 
-test("L8 [fixture]: §3.1 rule 8: the function, parameter and type grammars reject the injection corpus", () => {
+test("L8 [fixture]: function, parameter, and type classifiers reject the SQL injection corpus (§3.1 rule 8)", () => {
   for (const entry of corpus) {
     const shown = JSON.stringify(entry);
     assert.equal(code(() => fnName(entry)), "E-NAME", `function name ${shown}`);
@@ -40,24 +40,24 @@ test("L8 [fixture]: §3.1 rule 8: the function, parameter and type grammars reje
   }
 });
 
-test("L8 [fixture]: §3.1 rule 8: an identifier from the corpus is refused, or quoted into one token that reads back as itself", () => {
+test("L8 [fixture]: identifier classifier rejects invalid strings and quote() round-trips every valid corpus entry (§3.1 rule 8)", () => {
   let quoted = 0;
   for (const entry of corpus) {
     const shown = JSON.stringify(entry);
     if (code(() => ident(entry)) === "E-NAME") {
-      assert.equal(code(() => quote(entry)), "E-NAME", `${shown} is not a name, so it is not quoted either`);
+      assert.equal(code(() => quote(entry)), "E-NAME", `quote() must also reject invalid identifier ${shown}`);
       continue;
     }
     const sql = quote(entry);
     assert.deepEqual(readQuoted(sql), { name: entry, end: sql.length }, `${shown} quoted as ${sql}`);
     quoted++;
   }
-  // What is refused: nothing, a NUL, and text with no UTF-8 encoding. Everything else is a name.
+  // Only empty strings, embedded NULs, and lone UTF-16 surrogates are invalid identifiers.
   assert.deepEqual(corpus.filter((entry) => code(() => ident(entry)) === "E-NAME"), ["", "x\0", "\ud800", "x\udfff"]);
   assert.equal(quoted, corpus.length - 4);
 });
 
-test("L8 [fixture]: the grammars refuse what is not a string", () => {
+test("L8 [fixture]: classifiers reject non-string values", () => {
   for (const value of [undefined, null, 1, {}, ["x"], Symbol.iterator]) {
     assert.equal(code(() => ident(value)), "E-NAME");
     assert.equal(code(() => fnName(value)), "E-NAME");
@@ -66,22 +66,22 @@ test("L8 [fixture]: the grammars refuse what is not a string", () => {
   }
 });
 
-test("L8 [fixture]: §3.1 rule 8: the corpus cannot enter through the public surface", () => {
+test("L8 [fixture]: public API rejects injection corpus in names/types and parameterizes corpus values (§3.1 rule 8)", () => {
   for (const entry of corpus) {
     const shown = JSON.stringify(entry);
     assert.equal(code(() => param(entry)), "E-NAME", `param(${shown})`);
     assert.equal(code(() => param.optional(entry, t.String)), "E-NAME", `param.optional(${shown})`);
     assert.equal(code(() => t.opaque(entry)), "E-TYPE", `t.opaque(${shown})`);
-    // A time-zone name has a grammar of its own, wider than a word. What it lets through is still one type.
+    // Timezone names allow slashes/signs; any accepted timezone must still form a valid type string.
     if (code(() => t.DateTime(entry)) !== "E-TYPE") assert.equal(typeText(t.DateTime(entry).text), `DateTime('${entry}')`);
     assert.equal(code(() => build.fnName(entry)), "E-NAME", `build.fnName(${shown})`);
-    // A server function is named by a word: anything else is no property of fn or aggFn (§5.5).
+    // fn and aggFn only expose valid function identifiers (§5.5).
     assert.equal(code(() => (fn as unknown as Record<string, unknown>)[entry]), "E-NAME", `fn[${shown}]`);
     assert.equal(code(() => (aggFn as unknown as Record<string, unknown>)[entry]), "E-NAME", `aggFn[${shown}]`);
-    // As a value it is a parameter, whatever it holds: the SQL text is the same for every entry.
+    // String values always compile as bound parameters, never spliced into SQL.
     if (code(() => trades.filter((r) => r.symbol.eq(entry))) === "no error") {
       const q = trades.filter((r) => r.symbol.eq(entry)).sql();
-      assert.equal(q.sql, trades.filter((r) => r.symbol.eq("SPY")).sql().sql, `the value ${shown} is not in the SQL text`);
+      assert.equal(q.sql, trades.filter((r) => r.symbol.eq("SPY")).sql().sql, `value ${shown} must not alter SQL text`);
       assert.equal(q.params[0]?.value, entry);
     }
   }
@@ -90,7 +90,7 @@ test("L8 [fixture]: §3.1 rule 8: the corpus cannot enter through the public sur
   assert.equal(code(() => build.ident("")), "E-NAME");
 });
 
-test("L8 [fixture]: every type the builder can write passes the type grammar, and so do the server's own spellings", () => {
+test("L8 [fixture]: typeText() accepts all built and ClickHouse server types and rejects forged runtime types", () => {
   const hostile = corpus.filter((entry) => entry !== "");
   const built = [
     ...Object.values(t).filter((value) => typeof value === "object"),
@@ -105,7 +105,7 @@ test("L8 [fixture]: every type the builder can write passes the type grammar, an
   ]) {
     assert.equal(t.opaque(text).text, text);
   }
-  // The compiler checks again where it writes a slot, so a type that did not come from `t` gets no further.
+  // Compiler re-validates parameter slot types so forged runtime type objects cannot bypass typeText().
   const forged = tableRef("x", "y", { n: { text: "UInt8", rt: { kind: "int", nullable: false, text: "UInt8) OR (1", bits: 8, signed: false } } as never });
   assert.equal(code(() => forged.filter((r) => (r as { n: { eq(v: number): unknown } }).n.eq(1) as never).sql()), "E-TYPE");
 });

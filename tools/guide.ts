@@ -1,9 +1,8 @@
-// `chdf guide` until the command exists (spec §3.2, milestone M4): prints what
-// `guide()` of the entry point `chdf/guide` returns, and measures it for open
-// question O-19.
+// CLI wrapper for `guide()` from `chdf/guide` (spec §3.2) and bundle-size
+// reporting for open question O-19.
 //
-// usage: node tools/guide.ts            the guide
-//        node tools/guide.ts --size     its size, and what it costs whom (decision 0022)
+// Usage: node tools/guide.ts            print guide()
+//        node tools/guide.ts --size     measure guide text and bundle sizes (decision 0022)
 
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
@@ -11,21 +10,21 @@ import { guide } from "../src/guide.ts";
 import { ENTRY_POINTS, bundleEntry, gzipBytes } from "./budgets.ts";
 
 export interface GuideSize {
-  /** UTF-16 code units, as `guide().length`. */
+  /** UTF-16 code units (`guide().length`). */
   readonly chars: number;
-  /** An estimate at four characters a token. No tokenizer is run. */
+  /** Rough token estimate at 4 chars/token (no tokenizer invoked). */
   readonly tokens: number;
-  /** The text alone, gzipped as UTF-8. */
+  /** Gzipped UTF-8 byte length of the guide text alone. */
   readonly gzip: number;
-  /** The entry point `chdf/guide` as the `size` gate bundles it, gzipped: `guide.gzip` in BUDGETS.md. */
+  /** Gzipped bundle size of `chdf/guide` (`guide.gzip` in BUDGETS.md). */
   readonly entry: number;
-  /** The core entry point, `chdf`, bundled the same way: `core.gzip` in BUDGETS.md. */
+  /** Gzipped bundle size of `chdf` core (`core.gzip` in BUDGETS.md). */
   readonly core: number;
-  /** One bundle for an importer of both entry points. */
+  /** Gzipped bundle size when importing both `chdf` and `chdf/guide`. */
   readonly both: number;
-  /** The files under spec/data/ that the core bundle carries, from the bundler's own account. */
+  /** Files under spec/data/ bundled into `chdf` core (from esbuild metafile). */
   readonly coreData: readonly string[];
-  /** The same for `chdf/guide`. */
+  /** Files under spec/data/ bundled into `chdf/guide` (from esbuild metafile). */
   readonly entryData: readonly string[];
 }
 
@@ -52,10 +51,10 @@ export async function guideSize(): Promise<GuideSize> {
 if (import.meta.main) {
   if (process.argv.includes("--size")) {
     const size = await guideSize();
-    console.log(`guide:      ${size.chars} characters, about ${size.tokens} tokens at four characters a token, ${size.gzip} bytes gzip`);
-    console.log(`chdf/guide: ${size.entry} bytes gzip, carrying ${size.entryData.join(", ")}`);
-    console.log(`chdf:       ${size.core} bytes gzip, carrying ${size.coreData.join(", ")}: the guide costs it nothing`);
-    console.log(`both:       ${size.both} bytes gzip in one bundle: importing chdf/guide beside chdf costs ${size.both - size.core}`);
+    console.log(`guide text: ${size.chars} chars (~${size.tokens} tokens at 4 chars/token), ${size.gzip} B gzip`);
+    console.log(`chdf/guide: ${size.entry} B gzip (bundles: ${size.entryData.join(", ")})`);
+    console.log(`chdf core:  ${size.core} B gzip (bundles: ${size.coreData.join(", ")}; 0 B guide overhead)`);
+    console.log(`combined:   ${size.both} B gzip (+${size.both - size.core} B when importing chdf/guide alongside chdf)`);
   } else {
     process.stdout.write(guide());
   }

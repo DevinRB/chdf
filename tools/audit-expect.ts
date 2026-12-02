@@ -1,21 +1,18 @@
-// Every `@ts-expect-error` in the type tests is a case the contracts must
-// reject. The compiler already fails on a directive nothing triggers. What it
-// cannot tell is why a line fails: a directive is satisfied by any error, so a
-// rejection can keep passing for the wrong reason after the contracts change.
+// Audits `@ts-expect-error` directives in spec/contracts.test-d.ts.
+// TypeScript checks that each directive catches *some* error, but not *which*
+// error. This script strips every directive, runs tsc, and verifies that each
+// line fails with the exact TS error code pinned in spec/rejections.txt.
 //
-// This removes each directive, compiles, and compares the error code under it
-// with the one pinned in spec/rejections.txt.
-//
-//   node tools/audit-expect.ts <path to tsc>            check
-//   node tools/audit-expect.ts <path to tsc> --update   re-pin (npm run golden)
-//   node tools/audit-expect.ts <path to tsc> --show     print each rejection's message
+//   node tools/audit-expect.ts <path-to-tsc>            verify pinned rejections
+//   node tools/audit-expect.ts <path-to-tsc> --update   re-pin (npm run golden)
+//   node tools/audit-expect.ts <path-to-tsc> --show     print full error messages
 
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-if (!process.argv[2]) throw new Error("usage: node tools/audit-expect.ts <path to tsc> [--update | --show]");
+if (!process.argv[2]) throw new Error("Usage: node tools/audit-expect.ts <path-to-tsc> [--update | --show]");
 const tsc = resolve(process.argv[2]);
 const root = new URL("../spec/", import.meta.url).pathname;
 const pinFile = join(root, "rejections.txt");
@@ -44,13 +41,13 @@ try {
   const covered = new Set(expects.map((e) => e.line + 1));
   const silent = expects.filter((e) => !errors.has(e.line + 1));
   const stray = [...errors].filter(([line]) => !covered.has(line));
-  for (const e of silent) console.error(`contracts.test-d.ts:${e.line}: nothing fails on the next line: ${e.reason}`);
-  for (const [line, error] of stray) console.error(`contracts.test-d.ts:${line}: an error no directive expects: ${error.code} ${error.message.slice(0, 140)}`);
+  for (const e of silent) console.error(`contracts.test-d.ts:${e.line}: expected error on next line, but compiled cleanly (${e.reason})`);
+  for (const [line, error] of stray) console.error(`contracts.test-d.ts:${line}: unexpected compiler error: ${error.code} ${error.message.slice(0, 140)}`);
   if (process.argv.includes("--show")) {
     for (const e of expects) console.log(`L${e.line} [${e.reason}]\n    ${errors.get(e.line + 1)?.code ?? "NO ERROR"} ${errors.get(e.line + 1)?.message ?? ""}`);
   }
 
-  // One line per rejection, in file order, keyed by its reason so that adding a test moves nothing.
+  // One line per rejection in file order, keyed by reason so line-number shifts do not churn the file.
   const actual = `${expects.map((e) => `${errors.get(e.line + 1)?.code ?? "none"}  ${e.reason}`).join("\n")}\n`;
   let moved = 0;
   if (process.argv.includes("--update") || !existsSync(pinFile)) writeFileSync(pinFile, actual);
@@ -62,15 +59,15 @@ try {
       for (let i = 0; i < Math.max(before.length, after.length); i++) {
         if (before[i] !== after[i]) {
           moved++;
-          if (moved <= 10) console.error(`spec/rejections.txt:${i + 1}: pinned "${before[i] ?? ""}", now "${after[i] ?? ""}"`);
+          if (moved <= 10) console.error(`spec/rejections.txt:${i + 1}: expected "${before[i] ?? ""}", got "${after[i] ?? ""}"`);
         }
       }
-      console.error("A rejection now fails for a different reason, or the tests changed. If that is intended: npm run golden");
+      console.error("Pinned rejections do not match compiler output. If this change is intentional, run `npm run golden`.");
     }
   }
 
   if (silent.length || stray.length || moved) process.exitCode = 1;
-  else console.log(`${expects.length} rejections, each failing on its own line for the pinned reason`);
+  else console.log(`${expects.length} rejections, each failing on the expected line with its pinned error`);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

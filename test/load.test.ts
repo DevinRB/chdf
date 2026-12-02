@@ -77,7 +77,7 @@ const built = trades
   .sortBy({ by: "n", dir: "desc" })
   .limit(10);
 
-test("L11 [fixture]: a loaded plan is the built plan: the same bytes, the same hash, the same SQL and parameters", () => {
+test("L11 [fixture]: loaded plans produce identical canonical JSON, planHash, SQL, and parameters as builder-created plans", () => {
   const plan = built.toIR();
   const bytes = canonicalize(plan);
   for (const [what, input] of [["canonical text", bytes], ["a hand-written object", honest], ["hand-written text", JSON.stringify(honest)], ["keys in another order", reversed(honest)], ["indented text", JSON.stringify(honest, null, 2)]] as const) {
@@ -86,12 +86,12 @@ test("L11 [fixture]: a loaded plan is the built plan: the same bytes, the same h
     assert.equal(planHash(loaded), planHash(plan), what);
     const bindings = { side: "BUY", cap: 100 };
     assert.deepEqual(compile(loaded.root as never, tradeSources, new Map(Object.entries(bindings))), built.bind(bindings).sql() as unknown, what);
-    assert.equal(loadPlan(loaded, { mode: "trusted" }) === loaded, false, "loading again makes another plan");
-    assert.equal(canonicalize(loadPlan(loaded, { mode: "trusted" })), bytes, "and the same one");
+    assert.equal(loadPlan(loaded, { mode: "trusted" }) === loaded, false, "reloading should return a distinct object");
+    assert.equal(canonicalize(loadPlan(loaded, { mode: "trusted" })), bytes, "reloaded plan should preserve canonical JSON");
   }
 });
 
-test("L11 [fixture]: every operator the builder writes loads: neg, abs, pow and widen compile the same from the loaded plan", () => {
+test("L11 [fixture]: neg, abs, pow, and widen round-trip through loadPlan and reject invalid ops/types", () => {
   const frame = trades.assign((r) => ({ a: r.qty.neg().abs(), b: r.qty.pow(2), c: r.qty.widen() }));
   const plan = frame.toIR();
   const loaded = loadPlan(canonicalize(plan), SAFE);
@@ -105,7 +105,7 @@ test("L11 [fixture]: every operator the builder writes loads: neg, abs, pow and 
   assert.throws(() => loadPlan(JSON.parse(canonicalize(plan).replace(/"to":"[^"]+"/, '"to":"Int64); DROP TABLE t --"')) as unknown, SAFE), /E-IR|E-TYPE/);
 });
 
-test("L11 [fixture]: what loads is a new plan: frozen, plain, and deaf to what it was read from", () => {
+test("L11 [fixture]: loadPlan returns a deeply frozen plain object isolated from subsequent mutations to the input", () => {
   const source = JSON.parse(JSON.stringify(honest)) as { root: { n: number; source: object } };
   const loaded = loadPlan(new Proxy(source, {}), SAFE);
   const bytes = canonicalize(loaded);
@@ -116,15 +116,15 @@ test("L11 [fixture]: what loads is a new plan: frozen, plain, and deaf to what i
     assert.equal(types.isProxy(node), false);
     assert.ok(Array.isArray(node) || Object.getPrototypeOf(node) === Object.prototype);
   });
-  assert.equal(nodes, 71, "every object and list of the plan");
-  everyNode(source, (node) => assert.equal(Object.isFrozen(node), false, "the input is left as it was"));
+  assert.equal(nodes, 71, "expected exact node count across plan objects and arrays");
+  everyNode(source, (node) => assert.equal(Object.isFrozen(node), false, "input object must remain unfrozen"));
   source.root.n = 1_000_000;
   source.root.source = { kind: "rawQuery" };
   assert.equal(canonicalize(loaded), bytes);
   assert.throws(() => ((loaded.root as { n: number }).n = 1), TypeError);
 });
 
-test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thrown, nothing runs, nothing hangs", () => {
+test("L11, L13 [fixture]: malicious permalink corpus entries fail with E-IR without executing input code, hanging, or polluting prototypes", () => {
   assert.ok(permalinks.length > 1500, `the corpus has ${permalinks.length} entries`);
   const before = [Object.getOwnPropertyNames(Object.prototype), Object.getOwnPropertyNames(Array.prototype), Object.getOwnPropertyNames(Function.prototype)].map(String);
   const loaded: string[] = [];
@@ -146,7 +146,7 @@ test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thr
     }
     if (onlyBig) big++;
     // A getter, a conversion or a method of the input would be its author's code. A proxy's traps cannot be avoided: reading it is running them.
-    if (!what.startsWith("a proxy")) assert.equal(ran.count, 0, `${what}: loading ran code from the input`);
+    if (!what.startsWith("a proxy")) assert.equal(ran.count, 0, `${what}: loading executed code from input`);
   }
   assert.deepEqual(loaded, []);
   assert.equal(big, 7);
@@ -156,7 +156,7 @@ test("L11, L13 [fixture]: every malicious permalink is E-IR: nothing else is thr
   assert.deepEqual([Object.getOwnPropertyNames(Object.prototype), Object.getOwnPropertyNames(Array.prototype), Object.getOwnPropertyNames(Function.prototype)].map(String), before);
 });
 
-test("L11 [fixture]: what left the malicious list because a builder now writes it loads as itself, and compiling it refuses by name", () => {
+test("L11 [fixture]: valid IR nodes for newly built features load cleanly and produce expected compile-time errors or SQL", () => {
   assert.equal(reads.length, 6);
   for (const { what, plan } of reads) {
     const loaded = loadPlan(plan, SAFE);
@@ -174,7 +174,7 @@ test("L11 [fixture]: what left the malicious list because a builder now writes i
   }
 });
 
-test("L11 [fixture]: an Enum as the server writes one, numbered another way than t numbers it, loads as itself: from 0, below 0, at the ends of its width, and an Enum16 of two labels (decision 0033)", () => {
+test("L11 [fixture]: Enum types with custom server-assigned numeric codes (zero, negative, extremes, Enum16) load and hash intact (decision 0033)", () => {
   assert.equal(enumReads.length, 7);
   for (const { what, plan } of enumReads) {
     const loaded = loadPlan(plan, SAFE);
@@ -204,7 +204,7 @@ function skeleton(sql: string): { text: string; names: string[] } {
   return { text, names };
 }
 
-test("L8, L11 [fixture]: SQL in any string of a plan is refused, or arrives as one quoted name or one bound value", () => {
+test("L8, L11 [fixture]: SQL injection payloads in any plan string field either fail with E-IR or compile only as quoted identifiers or bound parameters", () => {
   const HARMLESS = "zz_harmless";
   const bindings = new Map<string, unknown>([["side", "BUY"], ["cap", 100]]);
   /** What compiling gives: the text the compiler wrote, the names in it and the parameters, or the code it refused with. */
@@ -241,7 +241,7 @@ test("L8, L11 [fixture]: SQL in any string of a plan is refused, or arrives as o
         continue;
       }
       // It loaded, so it is in a place where any text is data, and it arrived as itself.
-      assert.notEqual(reference, undefined, `${shown} loaded where a harmless word does not`);
+      assert.notEqual(reference, undefined, `${shown} loaded unexpectedly in a non-freeform field`);
       let at: unknown = loaded;
       for (const key of path) at = (at as Record<string | number, unknown>)[key];
       assert.equal(at, entry, shown);
@@ -263,13 +263,13 @@ test("L8, L11 [fixture]: SQL in any string of a plan is refused, or arrives as o
     }
   }
   // An alias that a later verb names (`notional`, `n`) cannot be changed without that verb failing by name, so it never gets as far as SQL.
-  // Nor can a name a `drop` lists: pass 1 holds it to the columns of the frame, as the verb does (issue #96).
+  // Nor can a name a `drop` lists: pass 1 validates it against the columns of the frame, as the verb does (issue #96).
   assert.deepEqual([...positions].sort(), ["database", "keys", "measures", "table", "value"]);
   // 375 arrive as names now that a text in the names of a `drop` is refused by name: the floor was 500 while those were counted.
   assert.ok(asName > 350 && asValue > 200 && refused > 5000, `${asName} as names, ${asValue} as values, ${refused} refused`);
 });
 
-test("L11 [fixture]: an IR version of this major loads as it is written, and a newer major is E-IR (spec §3.1)", () => {
+test("L11 [fixture]: loadPlan accepts same-major IR versions, includes irVersion in planHash, and rejects newer majors with E-IR (spec §3.1)", () => {
   const scan = { kind: "scan", database: "market", table: "trades", final: false };
   const hashes = ["0.5.0", "0.5.1", "0.6.0", "0.4.0", "0.0.0", "0.99.12"].map((irVersion) => {
     const loaded = loadPlan({ irVersion, root: scan }, SAFE);
@@ -277,11 +277,11 @@ test("L11 [fixture]: an IR version of this major loads as it is written, and a n
     return planHash(loaded);
   });
   assert.equal(hashes[0], planHash(trades.toIR()));
-  assert.equal(new Set(hashes).size, hashes.length, "the version is under the hash");
+  assert.equal(new Set(hashes).size, hashes.length, "different IR versions must produce distinct plan hashes");
   for (const irVersion of ["1.0.0", "1.5.0", "2.0.0", "10.0.0"]) assert.equal(outcome({ irVersion, root: scan }), "E-IR", irVersion);
 });
 
-test("L11 [fixture]: loadPlan needs a mode, and both modes refuse what this version does not read", () => {
+test("L11 [fixture]: loadPlan requires an explicit mode and enforces safe vs trusted restrictions on raw SQL and allowFunctions", () => {
   for (const options of [null, {}, { mode: "unsafe" }, { mode: true }, { maxNodes: 5 }]) assert.equal(outcome(honest, options as never), "E-TYPE", JSON.stringify(options));
   assert.throws(() => (loadPlan as (json: unknown) => Plan)(honest), /E-TYPE: loadPlan needs a mode/);
   const call = forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "call", fn: "sleep", params: [], args: [] });
@@ -298,7 +298,7 @@ test("L11 [fixture]: loadPlan needs a mode, and both modes refuse what this vers
   for (const allowFunctions of ["sleep", [1], ["sleep()"], [""]]) assert.equal(outcome(honest, { mode: "safe", allowFunctions } as never), allowFunctions === "sleep" ? "E-TYPE" : "E-NAME", JSON.stringify(allowFunctions));
 });
 
-test("L11 [fixture]: a name is any text the server can hold, __proto__ and 2024 included, and a value is any text", () => {
+test("L11 [fixture]: arbitrary identifiers (including __proto__, numeric names, quotes, and Unicode) and string values load and quote safely", () => {
   // Names travel in lists of pairs, never as keys, so no name can collide with a key or move (spec §3.1 rule 2).
   for (const name of ["__proto__", "constructor", "prototype", "toString", "2024", "0", "-1", "a b", "sel`ect", "naïve", "日本", "x'; DROP TABLE market.canary; --"]) {
     const plan = { irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [[name, { kind: "col", name }], ["b", { kind: "col", name: "b" }]], source: { kind: "scan", database: name, table: name, final: false } } };
@@ -326,8 +326,8 @@ test("L11 [fixture]: a name is any text the server can hold, __proto__ and 2024 
 
 // ---- L13: bounded ------------------------------------------------------------------
 
-test("L13 [fixture]: an oversized plan is refused: at the node limit and the depth limit it loads, one over it is E-IR", () => {
-  assert.deepEqual([MAX_NODES, MAX_DEPTH], [10_000, 256], "the defaults, which the spec does not give");
+test("L13 [fixture]: oversized plans fail with E-IR above maxNodes or maxDepth", () => {
+  assert.deepEqual([MAX_NODES, MAX_DEPTH], [10_000, 256], "default maxNodes and maxDepth values");
   // A chain of n limits over a scan is n + 1 nodes, n + 1 deep.
   assert.equal(outcome(chainText(MAX_DEPTH - 1)), "loaded");
   assert.equal(outcome(chainText(MAX_DEPTH)), "E-IR");
@@ -341,7 +341,7 @@ test("L13 [fixture]: an oversized plan is refused: at the node limit and the dep
   assert.equal(outcome(namesText(MAX_NODES - 2)), "loaded");
   assert.equal(outcome(namesText(MAX_NODES - 1)), "E-IR");
 
-  // The caller's limits, either way.
+  // Custom caller limits.
   assert.equal(outcome(chainText(MAX_DEPTH), { mode: "safe", maxDepth: MAX_DEPTH + 1 }), "loaded");
   assert.equal(outcome(chainText(9), { mode: "safe", maxDepth: 10 }), "loaded");
   assert.equal(outcome(chainText(10), { mode: "safe", maxDepth: 10 }), "E-IR");
@@ -354,22 +354,22 @@ test("L13 [fixture]: an oversized plan is refused: at the node limit and the dep
     assert.equal(outcome(chainText(0), { mode: "safe", maxDepth: limit as never }), "E-IR", `maxDepth: ${String(limit)}`);
   }
   assert.equal(outcome(honest, { mode: "safe", maxNodes: 47 }), "E-IR");
-  assert.equal(outcome(honest, { mode: "safe", maxNodes: 48, maxDepth: 11 }), "loaded", "the honest plan is 48 nodes, two of them names, and 11 deep");
+  assert.equal(outcome(honest, { mode: "safe", maxNodes: 48, maxDepth: 11 }), "loaded", "honest plan has 48 nodes (including 2 names) and depth 11");
   assert.equal(outcome(honest, { mode: "safe", maxDepth: 10 }), "E-IR");
 });
 
-test("L13 [fixture]: depth costs no stack: a plan 100 000 deep loads when the limits allow it, and has its bytes and its hash", () => {
+test("L13 [fixture]: loading, canonicalizing, and hashing are iterative (100,000-deep plans do not overflow the stack)", () => {
   for (const text of [chainText(100_000), nestedText(100_000)]) {
     const loaded = loadPlan(text, ANY_SIZE);
     const bytes = canonicalize(loaded);
     assert.equal(bytes.length, text.length);
-    assert.equal(canonicalize(JSON.parse(text) as Plan), bytes, "plain data has the same canonical form, and that too is written without recursion");
+    assert.equal(canonicalize(JSON.parse(text) as Plan), bytes, "plain data canonicalizes identically without recursion");
     assert.match(planHash(loaded), /^[0-9a-f]{32}$/);
     assert.equal(planHash(loadPlan(bytes, ANY_SIZE)), planHash(loaded));
   }
 });
 
-/** The time of the fastest of a few runs, in milliseconds. */
+/** Minimum runtime across several runs, in milliseconds. */
 function fastest(run: () => void, runs = 7): number {
   let best = Infinity;
   for (let i = 0; i < runs; i++) {
@@ -381,40 +381,40 @@ function fastest(run: () => void, runs = 7): number {
 }
 
 /**
- * Whether `large` takes no more than linear time beside `small`, which is `factor` times smaller. A step that is
- * quadratic takes `factor` times longer than a linear one, so a bound halfway between the two on a log scale
- * tells the two apart, with room for a machine that is busy: larger inputs also miss the cache more. Measured up to
- * three times, because one slow run proves nothing and three in a row do.
+ * Checks that `large` scales linearly relative to `small`, which is `factor` times smaller.
+ * A quadratic step takes `factor` times longer than linear, so a threshold halfway between
+ * linear and quadratic on a log scale separates the two while tolerating CPU noise and cache misses.
+ * Retries up to 3 times to filter out transient slow runs.
  */
 function linear(what: string, factor: number, small: () => void, large: () => void): void {
   const slack = Math.sqrt(factor);
   let ratios = "";
   for (let attempt = 0; attempt < 3; attempt++) {
-    // The small input is run several times over, so that its time is well above what the clock can resolve.
+    // Repeat the small input so its elapsed time is well above timer resolution.
     const a = fastest(() => { for (let i = 0; i < 8; i++) small(); }) / 8;
     const b = fastest(large);
     if (b / a < factor * slack) return;
     ratios += ` ${a.toFixed(3)} ms then ${b.toFixed(3)} ms;`;
   }
-  assert.fail(`${what} is not linear: for ${factor} times the nodes,${ratios} a linear step is ${factor} times and a quadratic one ${factor * factor}`);
+  assert.fail(`${what} is not linear: for ${factor}x nodes,${ratios} linear is ${factor}x and quadratic is ${factor * factor}x`);
 }
 
-/** A chain of `n` verbs of constant width: every node has the same few fields, whatever the length. */
+/** A chain of `n` constant-width verbs where each node has a fixed number of fields. */
 function constantWidth(n: number): typeof trades {
   let frame = trades.filter((r) => r.qty.gt(0));
   for (let i = 1; i < n; i++) frame = i % 3 === 0 ? frame.filter((r) => r.qty.gt(i)) : i % 3 === 1 ? frame.sortBy({ by: "ts", dir: i % 2 ? "asc" : "desc" }) : frame.limit(i);
   return frame;
 }
 
-test("L13 [fixture]: canonicalize, planHash and loadPlan take time linear in the nodes of a constant-width chain", () => {
+test("L13 [fixture]: canonicalize(), planHash(), and loadPlan() run in linear time on constant-width chains", () => {
   const SMALL = 500;
   const FACTOR = 32;
   const small = constantWidth(SMALL).toIR();
   const large = constantWidth(SMALL * FACTOR).toIR();
   const text = [canonicalize(small), canonicalize(large)] as const;
-  assert.ok(text[1].length / text[0].length < FACTOR * 1.05, "the bytes are linear in the nodes");
+  assert.ok(text[1].length / text[0].length < FACTOR * 1.05, "canonical byte length is linear in node count");
 
-  // Work that can be counted. Every hash encodes its bytes once, and every node is an object that the loader makes and freezes.
+  // Count work directly: each hash encodes bytes once, and loadPlan freezes each constructed node.
   const counted = (run: () => void): { encoded: number; frozen: number } => {
     const { encode } = TextEncoder.prototype;
     const { freeze } = Object;
@@ -432,7 +432,7 @@ test("L13 [fixture]: canonicalize, planHash and loadPlan take time linear in the
     }
     return seen;
   };
-  // A plan no hash has been asked of: the same bytes, loaded again.
+  // Reload from bytes so no cached hash exists.
   const fresh = (i: 0 | 1): Plan => loadPlan(text[i], ANY_SIZE);
   const work = ([0, 1] as const).map((i) => {
     const plan = fresh(i);
@@ -441,11 +441,10 @@ test("L13 [fixture]: canonicalize, planHash and loadPlan take time linear in the
   assert.ok(work[1]!.encoded / work[0]!.encoded < FACTOR * 1.05, `planHash encoded ${work[0]!.encoded} then ${work[1]!.encoded} characters`);
   assert.ok(work[1]!.load / work[0]!.load < FACTOR * 1.05, `loadPlan froze ${work[0]!.load} then ${work[1]!.load} objects`);
 
-  // And time, where a quadratic step would not show in a count: a serialiser that searches its own stack at every
-  // level, as JSON.stringify does for cycles, is linear in what it writes and quadratic in the depth.
+  // Also measure wall time to catch quadratic stack scans (such as JSON.stringify cycle checks).
   linear("canonicalize", FACTOR, () => canonicalize(small), () => canonicalize(large));
   linear("loadPlan", FACTOR, () => fresh(0), () => fresh(1));
-  // A plan is hashed once and remembered node by node, so each run hashes a copy: the same nodes, made again.
+  // Hashes are memoized per node, so clone the chain before each timing run.
   const again = (plan: Plan): Plan => {
     const nodes: { source?: unknown }[] = [];
     for (let node = plan.root as { source?: never } | undefined; node; node = node.source) nodes.push(node);
@@ -457,16 +456,16 @@ test("L13 [fixture]: canonicalize, planHash and loadPlan take time linear in the
   linear("planHash", FACTOR, () => planHash(again(small)), () => planHash(again(large)));
 });
 
-test("L13 [fixture]: sql() takes time linear in the nodes of a constant-width chain, where every verb is a stage of its own", () => {
-  // A limit over a limit cannot share a stage, so n limits are n nested SELECTs: the text of the innermost is inside all
-  // the others. Copying it once for each is quadratic. Deeper than a few thousand, compile() runs out of stack (issue #85).
+test("L13 [fixture]: sql() compiles constant-width multi-stage chains in linear time", () => {
+  // Back-to-back limits cannot share a stage, producing n nested SELECTs; copying inner SQL per stage would be quadratic.
+  // Deeper than a few thousand stages, compile() currently hits stack limits (issue #85).
   const chain = (n: number): typeof trades => {
     let frame = trades;
     for (let i = 0; i < n; i++) frame = i % 2 ? frame.limit(1000 - (i % 7)) : frame.sortBy("ts").limit(2000 + i);
     return frame;
   };
   const [small, large] = [chain(100), chain(1600)];
-  assert.ok(large.sql().sql.length / small.sql().sql.length < 16 * 1.05, "the SQL text is linear in the nodes");
+  assert.ok(large.sql().sql.length / small.sql().sql.length < 16 * 1.05, "SQL length is linear in node count");
   assert.equal(large.sql().sql.split("SELECT").length - 1, 1600);
   linear("sql()", 16, () => small.sql(), () => large.sql());
 });
@@ -560,14 +559,14 @@ const NOT_NESTED: Readonly<Record<string, string>> = {
   ...Object.fromEntries(["corr", "count", "cov", "ewm", "first", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
 };
 
-test("L13 [fixture]: an operator nested inside itself grows the SQL linearly in the depth, for every operator the guide lists on a row expression", async () => {
+test("L13 [fixture]: nested row operators grow generated SQL linearly in nesting depth", async () => {
   const listed = new Set(Object.values((await import("../spec/data/types.json", { with: { type: "json" } })).default.operators.row).flat() as string[]);
-  // Complete against the guide, and nothing here the guide no longer lists.
-  for (const name of listed) assert.ok(name in NESTED || name in NOT_NESTED, `the guide lists ${name}() on a row expression: say how to nest it (NESTED) or why it cannot be (NOT_NESTED)`);
-  for (const name of [...Object.keys(NESTED), ...Object.keys(NOT_NESTED), ...TAKES_EXPRESSION]) assert.ok(listed.has(name), `${name} is not an operator the guide lists`);
-  for (const name of TAKES_EXPRESSION) assert.ok((NESTED[name] ?? []).some((recipe) => recipe.side === "argument") || name in ARGUMENT_NOT_NESTED, `${name}() takes an expression as an argument: nest it on that side too, or say why it cannot be`);
-  for (const name of Object.keys(ARGUMENT_NOT_NESTED)) assert.ok((TAKES_EXPRESSION as readonly string[]).includes(name), `${name} is not listed as taking an expression`);
-  // An event time and a tie-break: an operation that depends on the order of rows has a total one here (S1).
+  // Complete against the guide, with no stale entries.
+  for (const name of listed) assert.ok(name in NESTED || name in NOT_NESTED, `guide lists ${name}() on a row expression: add it to NESTED or explain why in NOT_NESTED`);
+  for (const name of [...Object.keys(NESTED), ...Object.keys(NOT_NESTED), ...TAKES_EXPRESSION]) assert.ok(listed.has(name), `${name} is not listed as a row operator in the guide`);
+  for (const name of TAKES_EXPRESSION) assert.ok((NESTED[name] ?? []).some((recipe) => recipe.side === "argument") || name in ARGUMENT_NOT_NESTED, `${name}() accepts an expression argument: add an argument-side recipe or explain why in ARGUMENT_NOT_NESTED`);
+  for (const name of Object.keys(ARGUMENT_NOT_NESTED)) assert.ok((TAKES_EXPRESSION as readonly string[]).includes(name), `${name} is not in TAKES_EXPRESSION`);
+  // Include eventTime and tieBreakSeq so order-dependent operations have a total order (S1).
   const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), z: t.Decimal(18, 0), w: t.Decimal(76, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) }).withRoles({ eventTime: "at", tieBreakSeq: "i" });
   const model = chdf.catalog(snapshotOf([snapshotTable("x", "y", [["n", "Nullable(Int32)"], ["i", "Int32"], ["f", "Float64"], ["nf", "Nullable(Float64)"], ["d", "Decimal(18, 4)"], ["z", "Decimal(18, 0)"], ["w", "Decimal(76, 4)"], ["b", "Bool"], ["nb", "Nullable(Bool)"], ["s", "String"], ["day", "Date"], ["at", "DateTime('UTC')"], ["a", "Array(Int32)"]])]));
   const nested = (recipe: Nest, depth: number): { sql(): { sql: string } } => {
@@ -597,22 +596,21 @@ test("L13 [fixture]: an operator nested inside itself grows the SQL linearly in 
         refused.push(what);
         return;
       }
-      // Linear: levels 8 to 16 add per level what levels 4 to 8 did. The bound allows half as much again and 4 characters, for a
-      // parameter's name that grows a digit; a text that writes its argument twice adds per level all it has, which at those
-      // depths is a hundred times as much and more.
+      // Linear check: levels 8..16 should add roughly the same chars/level as levels 4..8 (with headroom for
+      // parameter name digit growth); duplicating an operand doubles SQL size at each level.
       const [early, late] = [(length[1]! - length[0]!) / 4, (length[2]! - length[1]!) / 8];
       grown.push(`${what} ${late.toFixed(0)}/level`);
-      if (late > 1.5 * early + 4) faster.push(`${what} grows ${early.toFixed(0)} characters per level from depth 4 to 8 and ${late.toFixed(0)} from 8 to 16: lengths ${length.join(", ")}`);
+      if (late > 1.5 * early + 4) faster.push(`${what} grows ${early.toFixed(0)} chars/level from depth 4..8 and ${late.toFixed(0)} chars/level from 8..16: lengths ${length.join(", ")}`);
     });
   }
   if (process.env["CHDF_NEST_REPORT"]) console.log(`nested: ${grown.join("; ")}\nrefused today: ${refused.join(", ")}`);
-  assert.deepEqual(faster, [], "every nested operator grows the SQL linearly");
-  // Not vacuous: the list tests behind the guard of S27, which once doubled (decision 0040), are measured.
+  assert.deepEqual(faster, [], "every nested operator must grow SQL linearly");
+  // Ensure S27 list tests (which previously doubled, decision 0040) are actually measured.
   assert.ok(grown.some((g) => g.startsWith("isIn() #1 ")) && grown.some((g) => g.startsWith("isIn() #2 ")), `nested: ${grown.join("; ")}; refused today: ${refused.join(", ")}`);
 });
 
-test("§10 source map [fixture]: reading map takes time linear in the SQL, an entry's path is made when it is read, and what it made travels with the entry", () => {
-  // Every path of a chain together is quadratic in its depth: a path is made only where an entry's path is read (decision 0039).
+test("§10 source map [fixture]: reading map is linear in SQL size, lazily computes path on access, and preserves path across copies", () => {
+  // Eagerly computing every path is quadratic in chain depth, so paths are computed lazily on read (decision 0039).
   const chain = (n: number): typeof trades => {
     let frame = trades;
     for (let i = 0; i < n; i++) frame = frame.sortBy("ts").limit(1000 + i);
@@ -621,13 +619,13 @@ test("§10 source map [fixture]: reading map takes time linear in the SQL, an en
   const [small, large] = [chain(250), chain(4000)];
   linear("reading map", 16, () => small.sql().map, () => large.sql().map);
   const q = large.sql();
-  // The innermost entry at the end of the SQL is the outermost stage's limit, at the root; the one at the table is the scan, 8 000 deep.
+  // The innermost entry at the end of the SQL is the outermost limit at root; the table entry is the scan 8,000 levels deep.
   const innermost = (offset: number) => q.map.filter((e) => e.range[0] <= offset && offset < e.range[1]).reduce((a, b) => (b.range[0] >= a.range[0] && b.range[1] <= a.range[1] ? b : a));
   assert.deepEqual(innermost(q.sql.length - 1).path, ["root"]);
   const table = innermost(q.sql.indexOf("`market`.`trades`"));
   assert.equal(table.path.length, 8001);
   assert.equal(table.verb, 0);
-  // An own, enumerable accessor that keeps what it made: the same array each time, and JSON, a spread and structuredClone carry it.
+  // Own enumerable getter caches its array and survives JSON serialization, object spread, and structuredClone.
   assert.equal(table.path, table.path);
   assert.deepEqual(Object.keys(table), ["path", "verb", "range"]);
   for (const copy of [JSON.parse(JSON.stringify(table)), { ...table }, structuredClone(table)]) assert.deepEqual(copy.path, table.path);
@@ -635,11 +633,11 @@ test("§10 source map [fixture]: reading map takes time linear in the SQL, an en
 
 // ---- L15: one canonical form, one hash ------------------------------------------------
 
-test("L15 [fixture]: canonical keys are in code-unit order, whatever JavaScript would do with a key like 2024", () => {
-  // No node this version builds has a key its author chose: names are in lists (spec §3.1 rule 2). The contracts
-  // have such objects, so the writer must not depend on that. A plan-shaped value stands in for one.
+test("L15 [fixture]: canonical JSON sorts object keys in UTF-16 code-unit order (including integer-like keys)", () => {
+  // No node this version builds has user-chosen object keys (names live in arrays, spec §3.1 rule 2),
+  // but contracts allow such objects so canonicalize() must still sort keys by code unit.
   const keyed = { irVersion: "0.5.0", root: { kind: "annotate", units: { b: 1, "2024": 2, a: 3, "10": 4, "9": 5, "-1": 6, "01": 7, é: 8, Z: 9, "": 10, "1e3": 11 } } } as unknown as Plan;
-  assert.deepEqual(Object.keys((keyed.root as unknown as { units: object }).units).slice(0, 3), ["9", "10", "2024"], "JavaScript lists integer-like keys first, in numeric order");
+  assert.deepEqual(Object.keys((keyed.root as unknown as { units: object }).units).slice(0, 3), ["9", "10", "2024"], "JavaScript enumerates integer-like keys first in numeric order");
   assert.equal(canonicalize(keyed), '{"irVersion":"0.5.0","root":{"kind":"annotate","units":{"":10,"-1":6,"01":7,"10":4,"1e3":11,"2024":2,"9":5,"Z":9,"a":3,"b":1,"é":8}}}');
   // The order does not depend on how many keys there are, on how they were inserted, or on the depth.
   const many = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [String((i * 7919) % 1000), i]));
@@ -651,14 +649,14 @@ test("L15 [fixture]: canonical keys are in code-unit order, whatever JavaScript 
   assert.equal(canonicalize(reversed(built.toIR()) as Plan), canonicalize(built.toIR()));
 });
 
-test("L15 [fixture]: equal plans built two ways give identical bytes and hashes, in separate processes", () => {
+test("L15 [fixture]: equivalent plans produce identical canonical bytes, hashes, and SQL across processes, timezones, and locales", () => {
   const script = new URL("./ways.ts", import.meta.url).pathname;
   const ask = (args: string[], more: { input?: string; env?: Record<string, string>; flags?: string[] } = {}): Record<string, Told> => {
     const run = spawnSync(process.execPath, [...(more.flags ?? []), script, ...args], { encoding: "utf8", maxBuffer: 1 << 26, input: more.input ?? "", env: { ...process.env, ...more.env } });
     assert.equal(run.status, 0, run.stderr);
     return JSON.parse(run.stdout) as Record<string, Told>;
   };
-  // Every case spelt a different way in each process, under a different zone, locale and hash seed.
+  // Each process builds an equivalent spelling under a different timezone, locale, and V8 hash seed.
   const told = [
     ask(["build", "0"]),
     ask(["build", "1"], { env: { TZ: "Asia/Kolkata", LANG: "tr_TR.UTF-8", LC_ALL: "tr_TR.UTF-8" } }),
@@ -669,9 +667,9 @@ test("L15 [fixture]: equal plans built two ways give identical bytes and hashes,
   const names = Object.keys(told[0]!);
   assert.deepEqual(names, [...Object.keys(ways), "generated 1", "generated 2", "generated 3", "generated 4", "generated 5"]);
   for (const name of names) for (const other of told.slice(1)) assert.deepEqual(other[name], told[0]![name], name);
-  assert.equal(new Set(names.map((name) => told[0]![name]!.hash)).size, names.length, "and different plans have different hashes");
+  assert.equal(new Set(names.map((name) => told[0]![name]!.hash)).size, names.length, "different plans must have different hashes");
 
-  // In this process too, every spelling of every case.
+  // Also check every spelling in the current process.
   for (const [name, spellings] of Object.entries(ways)) {
     assert.ok(spellings.length >= 2, name);
     for (const spell of spellings) {
@@ -680,12 +678,12 @@ test("L15 [fixture]: equal plans built two ways give identical bytes and hashes,
     }
   }
 
-  // Built in one process, loaded in another: the same bytes, the same hash, the same SQL.
+  // Built in one process, loaded in another: identical bytes, hash, and SQL.
   const loaded = ask(["load"], { input: JSON.stringify(Object.fromEntries(names.map((name) => [name, told[0]![name]!.bytes]))), env: { TZ: "Australia/Lord_Howe" }, flags: ["--hash-seed=99"] });
   for (const name of names) assert.deepEqual(loaded[name], told[0]![name], name);
 });
 
-test("L15 [fixture]: what the canonical form does not erase is a different plan", () => {
+test("L15 [fixture]: distinct plan structures produce distinct hashes", () => {
   const different = [
     orders.filter((r: Row) => r.qty.gt(1)).filter((r: Row) => r.id.gt(1)),
     orders.filter((r: Row) => r.id.gt(1)).filter((r: Row) => r.qty.gt(1)),
@@ -707,37 +705,37 @@ test("L15 [fixture]: what the canonical form does not erase is a different plan"
   assert.equal(new Set(different).size, different.length);
 });
 
-/** What must hold of every plan: built twice it is one plan, and loaded it is the same plan again. Returns what is wrong, or nothing. */
+/** Verifies determinism and round-trip identity across build, loadPlan, and canonical source. Returns an error message or undefined. */
 function sameEveryWay(steps: readonly Step[]): string | undefined {
   const [first, second] = [apply(steps), apply(steps)];
   const plan = first.toIR();
   const bytes = canonicalize(plan);
   const hash = planHash(plan);
   const compiled = JSON.stringify(first.sql());
-  if (canonicalize(second.toIR()) !== bytes || planHash(second.toIR()) !== hash) return "built twice, it has two canonical forms or two hashes";
-  if (JSON.stringify(second.sql()) !== compiled) return "built twice, it compiles two ways";
-  if (bytes !== JSON.stringify(sortedCopy(plan))) return "its canonical form is not JSON with sorted keys";
-  for (const [how, input] of [["from its bytes", bytes], ["from plain data", JSON.parse(bytes)], ["with its keys reversed", reversed(JSON.parse(bytes))]] as const) {
+  if (canonicalize(second.toIR()) !== bytes || planHash(second.toIR()) !== hash) return "building twice produced different canonical bytes or hashes";
+  if (JSON.stringify(second.sql()) !== compiled) return "building twice produced different compiled SQL";
+  if (bytes !== JSON.stringify(sortedCopy(plan))) return "canonical form does not match key-sorted JSON";
+  for (const [how, input] of [["from canonical bytes", bytes], ["from parsed JSON", JSON.parse(bytes)], ["with reversed keys", reversed(JSON.parse(bytes))]] as const) {
     let loaded: Plan;
     try {
       loaded = loadPlan(input, ANY_SIZE);
     } catch (error) {
-      return `loaded ${how}, it is refused: ${String(error)}`;
+      return `loading ${how} failed: ${String(error)}`;
     }
-    if (canonicalize(loaded) !== bytes) return `loaded ${how}, it has other bytes`;
-    if (planHash(loaded) !== hash) return `loaded ${how}, it has another hash`;
-    if (JSON.stringify(compile(loaded.root as never, orderSources, bindingsOf({ steps }))) !== compiled) return `loaded ${how}, it compiles to other SQL, parameters or settings`;
+    if (canonicalize(loaded) !== bytes) return `loading ${how} changed canonical bytes`;
+    if (planHash(loaded) !== hash) return `loading ${how} changed planHash`;
+    if (JSON.stringify(compile(loaded.root as never, orderSources, bindingsOf({ steps }))) !== compiled) return `loading ${how} changed compiled SQL, params, or settings`;
   }
-  // Read from its canonical source text (spec §5.4), it is the same plan, and so the same compilation.
+  // Round-tripping through canonical source text (spec §5.4) must yield the exact same plan and compilation.
   const text = toSource(plan as never);
   const read = parseSource(text, ANY_SIZE);
-  if (canonicalize(read) !== bytes || planHash(read) !== hash) return `read from its source, it is another plan:\n${text}`;
-  if (toSource(read) !== text) return "read from its source, its source is another text";
-  if (JSON.stringify(compile(read.root as never, orderSources, bindingsOf({ steps }))) !== compiled) return "read from its source, it compiles to other SQL, parameters or settings";
+  if (canonicalize(read) !== bytes || planHash(read) !== hash) return `round-tripping through canonical source changed plan:\n${text}`;
+  if (toSource(read) !== text) return "round-tripping through canonical source changed source text";
+  if (JSON.stringify(compile(read.root as never, orderSources, bindingsOf({ steps }))) !== compiled) return "round-tripping through canonical source changed compiled SQL, params, or settings";
   return undefined;
 }
 
-/** The smallest chain that still fails: steps are removed one at a time while what is left is a chain and fails. */
+/** Shrinks a failing chain by removing steps one at a time while preserving validity and failure. */
 function shrink(steps: readonly Step[], fails: (steps: readonly Step[]) => string | undefined): readonly Step[] {
   let least = steps;
   for (let before = Infinity; least.length < before; ) {
@@ -748,7 +746,7 @@ function shrink(steps: readonly Step[], fails: (steps: readonly Step[]) => strin
       try {
         failed = fails(without);
       } catch {
-        // Without that step the rest is not a chain: a later step names a column it made.
+        // Removing that step invalidated a later step referencing a column it created.
       }
       if (failed) least = without;
     }
@@ -756,7 +754,7 @@ function shrink(steps: readonly Step[], fails: (steps: readonly Step[]) => strin
   return least;
 }
 
-test("L15 [property]: a generated plan has one canonical form, one hash and one compilation, however it is built or loaded", () => {
+test("L15 [property]: generated plans keep identical canonical bytes, hash, source, and SQL across build and load round-trips", () => {
   let verbs = 0;
   const kinds = new Set<string>();
   let withDrop: readonly Step[] | undefined;
@@ -771,10 +769,9 @@ test("L15 [property]: a generated plan has one canonical form, one hash and one 
       assert.fail(`seed ${seed}: ${sameEveryWay(least) ?? wrong}\nshrunk from ${steps.length} steps to ${least.length}: ${JSON.stringify(least)}`);
     }
   }
-  assert.deepEqual([...kinds].sort(), ["agg", "assign", "bind", "distinct", "distinctValues", "drop", "expect", "filter", "last", "limit", "pipe", "rename", "select", "selectAs", "sortBy", "valueCounts"], "the generator reaches every verb");
+  assert.deepEqual([...kinds].sort(), ["agg", "assign", "bind", "distinct", "distinctValues", "drop", "expect", "filter", "last", "limit", "pipe", "rename", "select", "selectAs", "sortBy", "valueCounts"], "generator must cover every verb");
   assert.ok(verbs > 3000, `${verbs} verbs over 400 plans`);
-  // The shrinker finds the step that matters: a property that fails on any chain with a drop shrinks to that drop.
-  // (A chain that opens with the drop: every step after it can go, last first, and none before it has to stay for it.)
+  // Sanity-check shrink(): a predicate failing on any chain containing drop must shrink to just that drop.
   for (let seed = 1; !withDrop && seed <= 400; seed++) {
     const steps = generate(seed, 20);
     if (steps[0]?.verb === "drop" && steps.length > 10) withDrop = steps;

@@ -1,4 +1,4 @@
-// The spec lock gate, run against a throwaway repository: never this one.
+// Unit tests for the spec lock gate using temporary git repositories.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { specLock } from "../tools/speclock.ts";
 
-/** A repository with one commit on `main`, removed when the test ends. */
+/** Creates a temporary git repository with one commit on `main`, cleaned up after the test. */
 function repository(t: TestContext): { dir: string; write(path: string, text?: string): void; git(...args: string[]): void } {
   const dir = mkdtempSync(join(tmpdir(), "chdf-speclock-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -26,23 +26,23 @@ function repository(t: TestContext): { dir: string; write(path: string, text?: s
   return { dir, write, git };
 }
 
-test("spec lock: an untracked new protected file with no decision record fails", async (t) => {
+test("spec lock: fails on untracked protected file without a decision record", async (t) => {
   const repo = repository(t);
   repo.write("LAWS.md");
   const result = await specLock("main", repo.dir);
   assert.equal(result.ok, false);
-  assert.match(result.output, /^LAWS\.md changed with no decision record/);
+  assert.match(result.output, /^LAWS\.md modified without a decision record/);
 });
 
-test("spec lock: an untracked decision record beside an untracked protected file passes", async (t) => {
+test("spec lock: passes when an untracked decision record accompanies an untracked protected file", async (t) => {
   const repo = repository(t);
   repo.write("spec/spec.md");
   repo.write("decisions/0002-why.md");
   const result = await specLock("main", repo.dir);
-  assert.deepEqual(result, { ok: true, note: "1 protected file(s), with a decision", output: "" });
+  assert.deepEqual(result, { ok: true, note: "1 protected file(s) with decision record", output: "" });
 });
 
-test("spec lock: a committed change to a protected file fails, and an untracked decision record satisfies it", async (t) => {
+test("spec lock: fails on committed protected file change until a decision record is added", async (t) => {
   const repo = repository(t);
   repo.write("spec/contracts.ts");
   repo.git("add", ".");
@@ -52,11 +52,11 @@ test("spec lock: a committed change to a protected file fails, and an untracked 
   assert.equal((await specLock("main~1", repo.dir)).ok, true);
 });
 
-test("spec lock: an ignored file and an unrelated untracked file do not trip it, and no base is not a failure", async (t) => {
+test("spec lock: ignores gitignored/unrelated files and passes when base ref is absent", async (t) => {
   const repo = repository(t);
   repo.write(".gitignore", "LAWS.md\n");
   repo.write("LAWS.md");
   repo.write("notes.md");
   assert.deepEqual(await specLock("main", repo.dir), { ok: true, note: "", output: "" });
-  assert.deepEqual(await specLock("origin/main", repo.dir), { ok: true, note: "no origin/main to compare with", output: "" });
+  assert.deepEqual(await specLock("origin/main", repo.dir), { ok: true, note: "no origin/main ref to compare against", output: "" });
 });

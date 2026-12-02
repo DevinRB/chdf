@@ -1,4 +1,4 @@
--- open-either: How much is open of one kind of work or in one milestone, whichever is named, or in all?
+-- open-either: How many issues are open matching an optional kind, an optional milestone, or all open issues?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

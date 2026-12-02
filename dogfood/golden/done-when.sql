@@ -1,4 +1,4 @@
--- done-when: When was each closed issue done: the later of its closing and the merge of the pull request that closes it?
+-- done-when: When was each closed issue completed (the later of its close time and its closing PR's merge time)?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

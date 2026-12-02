@@ -1,18 +1,16 @@
-// The budgets: what BUDGETS.md states, measured again and compared (spec §3.2,
-// §4.6; decision 0010). BUDGETS.md is the only place a number lives. This file
-// reads the table there, measures each row, and says which rows are broken.
+// Budget gates: measures bundle sizes and type-check cost against BUDGETS.md
+// (spec §3.2, §4.6; decisions 0010, 0022). BUDGETS.md is the single source of
+// truth for all pinned numbers and ceilings.
 //
-//   npm run budgets            measure and print every row
-//   npm run budgets -- --pin   write what was measured into BUDGETS.md
+//   npm run budgets            measure and report every budget
+//   npm run budgets -- --pin   update measured rows in BUDGETS.md
 //
-// Two gates call it (tools/gates.ts): `size`, for every entry point that is
-// built (decision 0022), and `type cost`. Which compilers
-// `type cost` runs is decided by which rows BUDGETS.md has.
+// Called by tools/gates.ts for the `size` and `type cost` gates. Which
+// TypeScript compilers `type cost` checks depends on which rows exist in BUDGETS.md.
 //
-// What is compared is chosen to be the same on every machine: bytes of a
-// minified bundle, and the compiler's count of type instantiations for a fixed
-// program. Seconds appear only as ceilings far above anything measured, because
-// a shared CI runner's clock is not a measuring instrument.
+// Both metrics are deterministic across machines: minified gzip bytes and tsc
+// type-instantiation counts on a fixed program. Wall-clock seconds are only
+// checked against generous ceilings to avoid CI runner flakiness.
 
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -25,21 +23,20 @@ import { hintUnions, wideCatalog, wideTable } from "./widecatalog.ts";
 // ---------------------------------------------------------------------------
 
 export interface Budget {
-  /** The name in the first cell, for example `core.gzip`. */
+  /** Budget ID from the first table column (e.g. `core.gzip`). */
   readonly id: string;
-  /** The number in the second cell, in the row's unit. */
+  /** Pinned value or ceiling from the second column. */
   readonly pinned: number;
   /**
-   * A fraction: the row is a measurement, and the gate fails when the value
-   * leaves `pinned × (1 ± margin)`. Or `"ceiling"`: the row is a limit, and
-   * the gate fails above `pinned` itself.
+   * Allowed fractional margin around `pinned` (fails outside `pinned × (1 ± margin)`),
+   * or `"ceiling"` (fails only above `pinned`).
    */
   readonly margin: number | "ceiling";
 }
 
 const ROW = /^\| `([a-z0-9.]+)` \| ([\d ]+(?:\.\d+)?) ?([A-Za-z]*) \| (ceiling|\d+(?:\.\d+)? %) \|/;
 
-/** The lines of a document that can be rows: the ones outside a fenced block, where a row is an example. */
+/** Parses table rows outside fenced code blocks (so code examples are ignored). */
 function rows(markdown: string): { readonly line: string; readonly match: RegExpExecArray | null }[] {
   let fenced = false;
   return markdown.split("\n").map((line) => {
@@ -48,7 +45,7 @@ function rows(markdown: string): { readonly line: string; readonly match: RegExp
   });
 }
 
-/** Every row of BUDGETS.md whose first cell is a budget name in backticks. */
+/** Parses every budget row from BUDGETS.md. */
 export function parseBudgets(markdown: string): Budget[] {
   const budgets: Budget[] = [];
   for (const { match } of rows(markdown)) {
@@ -61,7 +58,7 @@ export function parseBudgets(markdown: string): Budget[] {
 
 const group = (n: number): string => (Number.isInteger(n) ? String(n).replace(/\B(?=(\d{3})+$)/g, " ") : String(n));
 
-/** BUDGETS.md with every measured row set to `measured`. Ceilings are a person's to move. */
+/** Rewrites measured rows in BUDGETS.md with new values; leaves ceilings unchanged. */
 export function pin(markdown: string, measured: Readonly<Record<string, number>>): string {
   return rows(markdown)
     .map(({ line, match }) => {
@@ -75,49 +72,47 @@ export function pin(markdown: string, measured: Readonly<Record<string, number>>
 
 export interface Verdict {
   readonly ok: boolean;
-  /** One line per budget, for `npm run budgets`. */
+  /** Formatted table lines for `npm run budgets`. */
   readonly lines: readonly string[];
-  /** What is broken, and what to do about it. Empty when `ok`. */
+  /** Actionable failure messages; empty when `ok` is true. */
   readonly problems: readonly string[];
 }
 
 /**
- * Compares what was measured with what BUDGETS.md states. Pure, so that a test
- * can hand it a worse number without touching a file.
+ * Compares measured values against BUDGETS.md entries (pure function for unit testing).
  *
- * A measured row fails above its margin (a regression) and below it (the pin
- * is stale, and a stale pin would let the next regression through). A budget
- * nobody measured and a measurement with no budget both fail: that is what
- * keeps the document and the gate from drifting apart.
+ * A pinned row fails both above its margin (regression) and below it (stale pin
+ * that would mask future regressions). Missing measurements and unbudgeted
+ * measurements also fail so BUDGETS.md and the gates stay in sync.
  */
 export function verdict(budgets: readonly Budget[], measured: Readonly<Record<string, number>>): Verdict {
   const lines: string[] = [];
   const problems: string[] = [];
   const stated = new Set<string>();
   for (const { id, pinned, margin } of budgets) {
-    if (stated.has(id)) problems.push(`${id}: BUDGETS.md states it twice.`);
+    if (stated.has(id)) problems.push(`${id}: listed twice in BUDGETS.md.`);
     stated.add(id);
     const now = measured[id];
     if (now === undefined) {
-      problems.push(`${id}: BUDGETS.md states it, and no gate measures it.`);
+      problems.push(`${id}: listed in BUDGETS.md but not measured by any gate.`);
       continue;
     }
     if (margin === "ceiling") {
       lines.push(`${id.padEnd(30)} ${group(now).padStart(9)}   ceiling ${group(pinned)}`);
-      if (now > pinned) problems.push(`${id}: ${group(now)} is over the ceiling of ${group(pinned)} in BUDGETS.md. A ceiling moves by a decision record, not by a pin.`);
+      if (now > pinned) problems.push(`${id}: ${group(now)} exceeds ceiling ${group(pinned)} in BUDGETS.md. Ceilings require a decision record, not --pin.`);
       continue;
     }
     const high = pinned * (1 + margin);
     const low = pinned * (1 - margin);
     const drift = pinned === 0 ? 0 : ((now - pinned) / pinned) * 100;
-    lines.push(`${id.padEnd(30)} ${group(now).padStart(9)}   pinned ${group(pinned)} ±${margin * 100} % (${drift >= 0 ? "+" : ""}${drift.toFixed(1)} %)`);
+    lines.push(`${id.padEnd(30)} ${group(now).padStart(9)}   pinned ${group(pinned)} ±${margin * 100}% (${drift >= 0 ? "+" : ""}${drift.toFixed(1)}%)`);
     if (now > high) {
-      problems.push(`${id}: ${group(now)} is ${drift.toFixed(1)} % over the ${group(pinned)} pinned in BUDGETS.md (margin ${margin * 100} %). If the growth is what the change is for, \`npm run budgets -- --pin\` and say why in the pull request. Otherwise the code changes.`);
+      problems.push(`${id}: ${group(now)} is ${drift.toFixed(1)}% over pinned ${group(pinned)} in BUDGETS.md (margin ${margin * 100}%). If this increase is intentional, run \`npm run budgets -- --pin\` and explain why in the PR; otherwise reduce it.`);
     } else if (now < low) {
-      problems.push(`${id}: ${group(now)} is ${(-drift).toFixed(1)} % under the ${group(pinned)} pinned in BUDGETS.md (margin ${margin * 100} %). \`npm run budgets -- --pin\`, so that the gate holds the gain.`);
+      problems.push(`${id}: ${group(now)} is ${(-drift).toFixed(1)}% under pinned ${group(pinned)} in BUDGETS.md (margin ${margin * 100}%). Run \`npm run budgets -- --pin\` to lock in the smaller size.`);
     }
   }
-  for (const id of Object.keys(measured)) if (!stated.has(id)) problems.push(`${id}: measured, and BUDGETS.md has no row for it.`);
+  for (const id of Object.keys(measured)) if (!stated.has(id)) problems.push(`${id}: measured by a gate but missing from BUDGETS.md.`);
   return { ok: problems.length === 0, lines, problems };
 }
 
@@ -125,11 +120,11 @@ export function verdict(budgets: readonly Budget[], measured: Readonly<Record<st
 // Size
 // ---------------------------------------------------------------------------
 
-/** The entry points that are built, each with the file a bundler starts from (spec §3.2; package.json `exports`). */
+/** Published entry points mapped to their source files (spec §3.2; package.json `exports`). */
 export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts", "packs.ts": "src/packs/ts.ts", "packs.exact": "src/packs/exact.ts", local: "src/local.ts" } as const;
 export type EntryPoint = keyof typeof ENTRY_POINTS;
 
-/** One entry point as a user's bundler would ship it: one minified ES module. The same method for each. */
+/** Bundles a single entry point as a minified ESM module. */
 export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
   const isPack = entry.startsWith("packs.");
   const bundle = await build({
@@ -151,13 +146,13 @@ export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: U
   return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
 }
 
-/** The core entry point, `chdf`. */
+/** Bundles the core `chdf` entry point. */
 export const bundleCore = (): ReturnType<typeof bundleEntry> => bundleEntry("core");
 
-/** zlib's default level, as the `size` gate has always measured it. */
+/** Returns gzipped byte length at default zlib compression level. */
 export const gzipBytes = (code: Uint8Array): number => gzipSync(code).length;
 
-/** Every entry point's `<name>.gzip`, and the core against its ceiling. */
+/** Measures gzip bytes for every entry point plus `core.gzip.max`. */
 export async function measureSize(): Promise<Record<string, number>> {
   const names = Object.keys(ENTRY_POINTS) as EntryPoint[];
   const bytes = await Promise.all(names.map(async (entry) => gzipBytes((await bundleEntry(entry)).code)));
@@ -169,22 +164,20 @@ export async function measureSize(): Promise<Record<string, number>> {
 // Type-check cost
 // ---------------------------------------------------------------------------
 
-/** The compilers a user may have: the newest, and the oldest the contracts support. */
+/** TypeScript compilers tested: current version and minimum supported floor. */
 export const COMPILERS = {
-  // One checker, so that the count does not depend on how the compiler shares
-  // files between threads (measured: experiments/E11).
+  // Single-threaded so instantiation counts do not depend on worker scheduling (experiments/E11).
   current: { tsc: "node_modules/typescript/bin/tsc", flags: ["--singleThreaded"] },
   floor: { tsc: "node_modules/ts-floor/bin/tsc", flags: [] },
 } as const;
 export type Compiler = keyof typeof COMPILERS;
 
-/** The compiler options of `spec/tsconfig.json`, which is how the contracts are checked. */
+/** Compiler options matching `spec/tsconfig.json`. */
 const OPTIONS = { noEmit: true, strict: true, target: "es2022", lib: ["es2022", "dom"], types: [] };
 
 /**
- * The program the gate checks: a 1 600-column table with five chains, a
- * catalog of 300 tables of 40 columns with three, and five columns that each
- * suggest 200 values. Written under `.scratch/`, which git ignores.
+ * Generates the fixed wide-catalog benchmark under `.scratch/` (git-ignored):
+ * a 1,600-column table, a 300×40 catalog, and 5 columns with 200-value hint unions.
  */
 export function writeGateProgram(directory = ".scratch/budgets"): string {
   mkdirSync(directory, { recursive: true });
@@ -196,7 +189,7 @@ export function writeGateProgram(directory = ".scratch/budgets"): string {
 }
 
 export interface Diagnostics {
-  /** Compiler errors. A program that does not check has no cost worth stating. */
+  /** Compiler error lines (non-empty invalidates the measurement). */
   readonly errors: string;
   readonly instantiations: number;
   readonly types: number;
@@ -205,7 +198,7 @@ export interface Diagnostics {
   readonly totalSeconds: number;
 }
 
-/** Reads `tsc --extendedDiagnostics`, whose layout both compilers share. */
+/** Parses `tsc --extendedDiagnostics` output. */
 export function parseDiagnostics(output: string): Diagnostics {
   const field = (name: string): number => Number(new RegExp(`^${name}:\\s+([\\d.]+)`, "m").exec(output)?.[1] ?? Number.NaN);
   return {
@@ -227,7 +220,7 @@ export function check(compiler: Compiler, project: string): Promise<Diagnostics>
     child.stderr.on("data", (chunk) => (output += chunk));
     child.on("close", (code) => {
       const diagnostics = parseDiagnostics(output);
-      resolve(code === 0 && Number.isFinite(diagnostics.instantiations) ? diagnostics : { ...diagnostics, errors: diagnostics.errors || output.trim() || `tsc exited with ${code}` });
+      resolve(code === 0 && Number.isFinite(diagnostics.instantiations) ? diagnostics : { ...diagnostics, errors: diagnostics.errors || output.trim() || `tsc exited with code ${code}` });
     });
   });
 }
@@ -243,12 +236,12 @@ export async function measureTypes(compilers: readonly Compiler[]): Promise<{ re
   return { measured, errors: checked.map(({ errors }) => errors).filter(Boolean).join("\n") };
 }
 
-/** The compilers BUDGETS.md has a row for. A compiler with no row is not run: the document decides what a commit pays for. */
+/** Returns compilers that have `types.<compiler>.*` rows in BUDGETS.md. */
 export const heldCompilers = (budgets: readonly Budget[]): Compiler[] =>
   (Object.keys(COMPILERS) as Compiler[]).filter((compiler) => budgets.some(({ id }) => id.startsWith(`types.${compiler}.`)));
 
 // ---------------------------------------------------------------------------
-// The gates
+// Gate runners
 // ---------------------------------------------------------------------------
 
 export interface GateResult {
@@ -258,31 +251,31 @@ export interface GateResult {
 }
 
 const stated = (): Budget[] => parseBudgets(readFileSync("BUDGETS.md", "utf8"));
-/** The rows a gate owns: `type cost` has the `types.` rows, and `size` every other, so that none is ignored. */
+/** Splits BUDGETS.md rows between the `type cost` (`types.*`) and `size` (all other) gates. */
 const only = (budgets: readonly Budget[], gate: "size" | "types"): Budget[] => budgets.filter(({ id }) => id.startsWith("types.") === (gate === "types"));
 const pinnedAt = (budgets: readonly Budget[], id: string): number => budgets.find((budget) => budget.id === id)?.pinned ?? Number.NaN;
 
-/** The entry points that are built: no dependencies, and the sizes BUDGETS.md states. */
+/** Checks zero runtime dependencies and bundle sizes against BUDGETS.md. */
 export async function sizeGate(): Promise<GateResult> {
   const dependencies = Object.keys((JSON.parse(readFileSync("package.json", "utf8")) as { dependencies?: object }).dependencies ?? {});
-  if (dependencies.length) return { ok: false, note: "", output: `chdf has no run-time dependencies (spec §3.2). Found: ${dependencies.join(", ")}` };
+  if (dependencies.length) return { ok: false, note: "", output: `chdf must have zero runtime dependencies (spec §3.2). Found: ${dependencies.join(", ")}` };
   const budgets = only(stated(), "size");
   const measured = await measureSize();
   const result = verdict(budgets, measured);
   const kB = (bytes: number): string => (bytes / 1000).toFixed(1);
-  const note = `core is ${kB(measured["core.gzip"]!)} kB gzip: pinned at ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}; chdf/guide is ${kB(measured["guide.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "guide.gzip"))}; chdf/source is ${kB(measured["source.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "source.gzip"))}; chdf/arrow is ${kB(measured["arrow.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "arrow.gzip"))}; chdf/model is ${kB(measured["model.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "model.gzip"))}; chdf/sealed is ${kB(measured["sealed.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "sealed.gzip"))}; chdf/packs/ts is ${kB(measured["packs.ts.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "packs.ts.gzip"))}; chdf/packs/exact is ${kB(measured["packs.exact.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "packs.exact.gzip"))}; chdf/local is ${kB(measured["local.gzip"]!)}: pinned at ${kB(pinnedAt(budgets, "local.gzip"))}`;
+  const note = `core ${kB(measured["core.gzip"]!)} kB gzip (pinned ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}); chdf/guide ${kB(measured["guide.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "guide.gzip"))}); chdf/source ${kB(measured["source.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "source.gzip"))}); chdf/arrow ${kB(measured["arrow.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "arrow.gzip"))}); chdf/model ${kB(measured["model.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "model.gzip"))}); chdf/sealed ${kB(measured["sealed.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "sealed.gzip"))}); chdf/packs/ts ${kB(measured["packs.ts.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "packs.ts.gzip"))}); chdf/packs/exact ${kB(measured["packs.exact.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "packs.exact.gzip"))}); chdf/local ${kB(measured["local.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "local.gzip"))})`;
   return { ok: result.ok, note, output: [note, ...result.problems].join("\n") };
 }
 
-/** The contracts on a wide catalog: the work the compiler does, on each compiler BUDGETS.md holds. */
+/** Checks type-instantiation counts and check time on the wide-catalog benchmark. */
 export async function typeCostGate(): Promise<GateResult> {
   const budgets = only(stated(), "types");
   const compilers = heldCompilers(budgets);
-  if (!compilers.length) return { ok: false, note: "", output: "BUDGETS.md holds no type-check cost: it needs a `types.current.instantiations` row (decision 0010)." };
+  if (!compilers.length) return { ok: false, note: "", output: "BUDGETS.md has no type-check cost rows; expected `types.current.instantiations` (decision 0010)." };
   const { measured, errors } = await measureTypes(compilers);
-  if (errors) return { ok: false, note: "", output: `The wide-catalog program (tools/widecatalog.ts) does not type-check against the contracts:\n${errors}` };
+  if (errors) return { ok: false, note: "", output: `Wide-catalog benchmark (tools/widecatalog.ts) failed to type-check against contracts:\n${errors}` };
   const result = verdict(budgets, measured);
-  const note = `wide catalog: ${compilers.map((compiler) => `${Math.round(measured[`types.${compiler}.instantiations`]! / 1000)}k instantiations on ${compiler === "floor" ? "the floor" : compiler}, checked in ${measured[`types.${compiler}.seconds.max`]!.toFixed(1)} s`).join("; ")}`;
+  const note = `wide catalog: ${compilers.map((compiler) => `${Math.round(measured[`types.${compiler}.instantiations`]! / 1000)}k instantiations (${compiler}, ${measured[`types.${compiler}.seconds.max`]!.toFixed(1)}s)`).join("; ")}`;
   return { ok: result.ok, note, output: [note, ...result.problems].join("\n") };
 }
 
@@ -291,7 +284,7 @@ export async function typeCostGate(): Promise<GateResult> {
 // ---------------------------------------------------------------------------
 
 if (import.meta.main) {
-  // Both compilers, whether or not a gate holds both: this is also how the floor is measured.
+  // Measure both compilers even if only one is gated in BUDGETS.md.
   const types = await measureTypes(Object.keys(COMPILERS) as Compiler[]);
   if (types.errors) {
     console.error(types.errors);
@@ -304,11 +297,11 @@ if (import.meta.main) {
     const before = readFileSync("BUDGETS.md", "utf8");
     const after = pin(before, measured);
     writeFileSync("BUDGETS.md", after);
-    console.log(after === before ? "BUDGETS.md already says what was measured." : "BUDGETS.md re-pinned. Read the diff before you commit it, and say in the pull request why the number moved.");
+    console.log(after === before ? "BUDGETS.md is already up to date." : "Updated BUDGETS.md. Review the diff and explain any changes in the PR.");
   }
   const result = verdict(stated(), measured);
   console.log(result.lines.join("\n"));
-  for (const [id, value] of Object.entries(everything)) if (!held.has(id)) console.log(`${id.padEnd(30)} ${group(value).padStart(9)}   measured, not held`);
+  for (const [id, value] of Object.entries(everything)) if (!held.has(id)) console.log(`${id.padEnd(30)} ${group(value).padStart(9)}   measured, not gated`);
   if (!result.ok) console.error(`\n${result.problems.join("\n")}`);
   process.exit(result.ok ? 0 : 1);
 }

@@ -1,4 +1,4 @@
--- ci-last-three: How long did each workflow's last three runs take on average, run by run, once it has had three?
+-- ci-last-three: What is each workflow's rolling 3-run mean duration (once at least 3 runs exist)?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

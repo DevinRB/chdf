@@ -1,4 +1,4 @@
--- slowest-runs: Which were each workflow's three slowest runs, runs as slow sharing a place?
+-- slowest-runs: What were each workflow's three slowest runs (with ties sharing a rank)?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

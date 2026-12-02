@@ -1,4 +1,4 @@
--- slowest-when: When did each workflow's slowest run start, and how did it end? Of runs as slow, the first.
+-- slowest-when: When did each workflow's slowest run start and how did it end (breaking ties by earliest run)?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

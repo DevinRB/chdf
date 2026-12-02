@@ -101,7 +101,7 @@ const spellings: readonly (readonly [type: TypeSpecImpl, canon: string, ...value
   [t.IPv6, "64:ff9b::102:304", "64:ff9b::1.2.3.4", "64:ff9b::102:304"],
 ];
 
-test("§3.1 rules 3 and 4: every spelling of a value becomes the one canonical text of its type", () => {
+test("§3.1 rules 3 and 4: equivalent literal representations normalize to one canonical string per type", () => {
   for (const [type, canon, ...values] of spellings) {
     for (const value of values) {
       assert.equal(text(value, type), canon, `${inspect(value)} as ${type.text}`);
@@ -111,7 +111,7 @@ test("§3.1 rules 3 and 4: every spelling of a value becomes the one canonical t
   assert.deepEqual([...new Set(spellings.map(([type]) => type.rt.kind))].sort(), ["bool", "date", "decimal", "enum", "float", "int", "ip", "string", "time", "uuid"]);
 });
 
-test("§3.1 rule 3: canonical text round-trips, read back it is the same value and the same text", () => {
+test("§3.1 rule 3: canonical literal strings round-trip identically without precision loss", () => {
   for (const [type, canon] of spellings) {
     const value = back(canon, type.rt);
     assert.equal(text(value, type), canon, `${canon} as ${type.text} read back as ${String(value)}`);
@@ -123,7 +123,7 @@ test("§3.1 rule 3: canonical text round-trips, read back it is the same value a
   assert.notEqual(text("0.12345678901234567890123456789012345678", t.Decimal(76, 38)), text("0.12345678901234567890123456789012345679", t.Decimal(76, 38)));
 });
 
-test("§3.1 rule 3, S15, S23: a value its type cannot hold is E-TYPE, never a nearby value", () => {
+test("§3.1 rule 3, S15, S23: out-of-range or mismatched literals fail with E-TYPE instead of coercing", () => {
   const refused: readonly (readonly [TypeSpecImpl, unknown])[] = [
     [t.Int8, 128], [t.Int8, "1"], [t.UInt8, -1], [t.UInt64, 2 ** 53], [t.UInt64, 1.5], [t.Int64, NaN],
     [t.Float64, "1.5"], [t.Float64, 1n], [t.Float32, 3.5e38], [t.Float32, -1e39],
@@ -146,11 +146,11 @@ test("§3.1 rule 3, S15, S23: a value its type cannot hold is E-TYPE, never a ne
   assert.equal(code(() => text("HOLD", t.Enum("BUY", "SELL"))), "E-VALUE");
 });
 
-test("§3.1 rule 4: durations normalise to one form", () => {
+test("§3.1 rule 4: equivalent duration spellings normalize to one canonical form", () => {
   const same = (form: unknown, ...inputs: unknown[]) => {
     for (const input of inputs) {
       assert.deepEqual(duration(input), form, inspect(input));
-      assert.equal(JSON.stringify(duration(input)), JSON.stringify(form), "and to the same bytes, so they hash alike");
+      assert.equal(JSON.stringify(duration(input)), JSON.stringify(form), "canonical JSON serialization must match for identical hashing");
     }
   };
   // The three spellings the spec names.
@@ -169,7 +169,7 @@ test("§3.1 rule 4: durations normalise to one form", () => {
   assert.ok(Object.isFrozen(duration("5m")));
 });
 
-test("§3.1 rule 4: what is not a duration is E-TYPE, and nothing is rounded to fit", () => {
+test("§3.1 rule 4: invalid or non-exact durations fail with E-TYPE without rounding", () => {
   const refused: readonly unknown[] = [
     "5", "m", "", "5 m", " 5m", "5m ", "5M", "5min", "-5m", "+5m", "1e3s", ".5s", "5.s", "0x10s", "Infinitys", "NaNs", "5m5s", "5m; DROP TABLE market.canary",
     "0s", "0.0h", [0, "second"], "0.5ns", "0.0000000001s", [0.0001, "microsecond"], "0.1mo", "0.1y", [0.5, "month"],

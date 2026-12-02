@@ -1,9 +1,8 @@
-// The dogfood loop, pinned. Every question runs through chdf on a fixed picture
-// of the repository, and what it sent and what came back are files under
-// dogfood/golden/. So a pull request that changes the compiler, a lowering or
-// the built surface shows its effect as a diff a person can read.
+// Pinned dogfood test suite. Every query runs through chdf against a static
+// repository fixture, and compiled SQL plus results are pinned in dogfood/golden/.
+// Compiler, lowering, or surface changes show up as readable diffs.
 //
-//   npm run golden     rewrites the files after an intended change
+//   npm run golden     regenerate golden files after an intentional change
 
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -38,12 +37,12 @@ for (const question of questions) answers.push(await ask(question, engine, NOW))
 
 for (const answer of answers) {
   test(`question ${answer.id}: ${answer.asks}`, () => {
-    assert.notEqual(answer.rung, 2, `it compiles and the engine refused it: ${answer.error}`);
+    assert.notEqual(answer.rung, 2, `compiled SQL was rejected by ClickHouse: ${answer.error}`);
     pinned(`${answer.id}.sql`, golden(answer));
   });
 }
 
-test("D1 [fixture]: the embedded engine is a chdf Transport, and every answering question runs natively through collect() at rung 4", async () => {
+test("D1 [fixture]: embedded ClickHouse implements Transport and every answering query runs via collect() at rung 4", async () => {
   const answering = answers.filter((a) => a.rung >= 3);
   assert.ok(answering.length >= 16, `expected >= 16 answering questions, got ${answering.length}`);
   for (const answer of answering) {
@@ -65,7 +64,7 @@ test("D1 [fixture]: the embedded engine is a chdf Transport, and every answering
   }
 });
 
-test("L11 [fixture]: every question's plan is a permalink: it loads from its bytes as the same plan, with the hash sql() reported", () => {
+test("L11 [fixture]: every query plan round-trips through canonical bytes with the same planHash", () => {
   let loaded = 0;
   for (const answer of answers) {
     if (answer.rung === 1) {
@@ -74,7 +73,7 @@ test("L11 [fixture]: every question's plan is a permalink: it loads from its byt
     }
     const plan = questions.find((q) => q.id === answer.id)!.frame().toIR();
     const bytes = canonicalize(plan);
-    // A question that calls a server function is read with that name allowed, as a page that runs it would (L11).
+    // Queries calling ClickHouse server functions must allow-list those names when loading safely (L11).
     const allowFunctions = [...bytes.matchAll(/"fn":"(\w+)"/g)].map((m) => m[1]!);
     const back = loadPlan(bytes, { mode: "safe", allowFunctions });
     assert.equal(canonicalize(back), bytes, answer.id);
@@ -85,14 +84,13 @@ test("L11 [fixture]: every question's plan is a permalink: it loads from its byt
   assert.ok(loaded >= 12, `${loaded} questions have a plan`);
 });
 
-test("the catalog the questions are typed from is what a pull of the engine gives: the committed snapshot, its types and the tables as they are created", () => {
-  // The engine holds the tables dogfood/tables.ts creates, with the fixture's rows in them. What is committed is the
-  // snapshot of that model: the same but for the server's version, which says what it was pulled from, and the instant.
+test("committed dogfood catalog snapshot and generated types match a fresh pull from embedded ClickHouse", () => {
+  // Verify the committed catalog snapshot matches a fresh metadata pull from the tables created by dogfood/tables.ts.
   const snapshot = committed(COMMITTED.dogfood);
   const fresh = pull(engine, [DATABASE], { pulledAt: snapshot.pulledAt, stats: false, annotations, semantics });
   assert.deepEqual(asCommitted(fresh, snapshot), snapshot, "dogfood/catalog.json is stale. Run: node tools/pull.ts");
   assert.equal(readFileSync(COMMITTED.dogfoodTypes, "utf8"), dogfoodTypes(snapshot), "dogfood/catalog.d.ts is stale. Run: node tools/pull.ts");
-  // The questions meet the tables through it: `db.chdf.issues`, with the version of what was pulled.
+  // Confirm the offline model matches the snapshot version and table/column declarations.
   assert.equal(model.catalogVersion, snapshot.catalogVersion);
   assert.deepEqual(Object.keys(model.db), [DATABASE]);
   assert.deepEqual(Object.keys(model.db.chdf).sort(), Object.keys(spec).sort());
@@ -100,13 +98,13 @@ test("the catalog the questions are typed from is what a pull of the engine give
     const pulled = snapshot.tables.find((table) => table.table === name)!;
     assert.deepEqual(pulled.columns.map((column) => [column.name, column.typeText, column.comment]), Object.entries(columns).map(([column, declared]: [string, { text: string; comment?: string }]) => [column, declared.text, declared.comment]), name);
   }
-  // What a person declared arrives as declared lists, and the type's own lists as closed ones.
+  // Annotated value lists produce declared domains; Enum columns produce closed domains.
   const kind = snapshot.tables.find((table) => table.table === "issues")!.columns.find((column) => column.name === "kind")!;
   assert.deepEqual(kind.domain, { list: { standing: "declared", sources: ["annotation"], values: ["package", "experiment", "decision", "friction", "bug"].map((value) => ({ value })) } });
-  // A kind nobody listed is still a kind: it compiles, and advise() says it is outside the list (S25).
+  // Values outside a declared (non-closed) domain still compile, but trigger A-VALUE-OUTSIDE from advise() (S25).
   const odd = model.db.chdf.issues.filter((r) => r.kind.eq("chore"));
   assert.deepEqual(odd.advise().map((advice) => advice.code), ["A-VALUE-OUTSIDE"]);
-  assert.deepEqual(questions.find((q) => q.id === "friction")!.frame().sql().sql.includes("friction"), false, "the value is bound, not written");
+  assert.deepEqual(questions.find((q) => q.id === "friction")!.frame().sql().sql.includes("friction"), false, "value must be parameterized, not interpolated");
 });
 
 test("every golden file belongs to a question", () => {
@@ -115,27 +113,26 @@ test("every golden file belongs to a question", () => {
   assert.equal(new Set(questions.map((q) => q.id)).size, questions.length, "question ids are unique");
 });
 
-test("the built surface: everything the contracts specify exists at run time", () => {
+test("built surface: every contract member exists at runtime and matches golden/surface.txt", () => {
   const found = coverage();
-  assert.deepEqual(found.missing, [], "the contracts name these and nothing is there; add them, or a stub that refuses with E-CAPABILITY");
-  // One line per member. A pull request that builds something shows it here.
-  // A member that is not built says which package builds it, by its issue: nothing the contracts specify is nobody's.
+  assert.deepEqual(found.missing, [], "contract members missing at runtime; implement them or add an E-CAPABILITY stub");
+  // One line per contract member; unbuilt members must map to their owning package issue.
   pinned("surface.txt", `${found.members.map(line).join("\n")}\n`);
   for (const member of found.members) assert.equal(member.waits === undefined, member.status === "built", member.name);
 });
 
-test("the report renders from the answers", () => {
+test("report renders tables, catalog info, and law coverage from query answers", () => {
   const text = render(answers, coverage(), "Fixture.");
   assert.match(text, /\| milestone \| done \| doing \| ready \| blocked \| dropped \| total \|\n[^\n]*\n\| M0 \| 3 \| 2 \| 4 \| 0 \| 1 \| 10 \|/);
   assert.match(text, /questions answer/);
-  // What info() says of three of the tables, from the catalog snapshot: a closed domain, a declared one, roles and comments (§4.4).
+  // Offline `info()` output from the catalog snapshot: closed/declared domains, roles, and comments (§4.4).
   assert.match(text, /## The data\n\n[^\n]*\n\n### issues\n\n\| column \| type \| roles \| domain \| comment \|\n[^\n]*\n\| number \| UInt32 \| entityKey \|  \|  \|/);
   assert.match(text, /\| kind \| LowCardinality\(String\) \| dimension \| declared: package, experiment, decision, friction, bug \| From the kind:\* label\. \|/);
   assert.match(text, /### runs\n\n[^\n]*\n[^\n]*\n\| id \| UInt64 \| tieBreakSeq \|/);
-  assert.match(text, /### Rows of LAWS\.md checked at their recorded evidence[^\n]*\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|/);
+  assert.match(text, /### LAWS\.md coverage by due milestone\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|/);
 });
 
-test("the table of what waits for what is held both ways: a member that is not built has a row, and a row has a member that is not built", () => {
+test("WAITS mapping stays in sync with built members in both directions", () => {
   const members: Member[] = [
     { group: "Frame verbs", name: "Frame.filter", status: "built" },
     { group: "Frame verbs", name: "Frame.roles", status: "specified" },
@@ -144,49 +141,49 @@ test("the table of what waits for what is held both ways: a member that is not b
   ];
   const held = waiting(members, [[29, "A7", ["Frame.roles"]], [42, "W2", ["Table.*"]]]);
   assert.deepEqual(held.map((m) => m.waits), [undefined, { issue: 29, package: "A7" }, { issue: 42, package: "W2" }, { issue: 42, package: "W2" }]);
-  // Whoever specifies a member says who builds it.
+  // Every unbuilt contract member must be assigned to a tracking issue.
   assert.throws(() => waiting(members, [[42, "W2", ["Table.*"]]]), /Frame\.roles is not built, and nothing says which package builds it/);
-  // The pull request that builds a member takes its row out.
+  // Implemented members must be removed from WAITS.
   assert.throws(() => waiting(members, [[29, "A7", ["Frame.roles", "Frame.filter"]], [42, "W2", ["Table.*"]]]), /Frame\.filter is built, and is still listed as waiting for #29/);
   assert.throws(() => waiting([...members, { group: "Results", name: "Table.meta", status: "built" }], [[29, "A7", ["Frame.roles"]], [42, "W2", ["Table.*"]]]), /Table\.meta is built, and is still listed as waiting for #42: name the members of Table that wait one by one/);
-  // A row names a member of the contracts, once.
+  // Each WAITS entry must reference a real contract member at most once.
   assert.throws(() => waiting(members, [[29, "A7", ["Frame.roles", "Frame.role"]], [42, "W2", ["Table.*"]]]), /Frame\.role is listed as waiting for #29, and the contracts name no such member/);
   assert.throws(() => waiting(members, [[29, "A7", ["Frame.roles"]], [42, "W2", ["Table.*"]], [44, "W4", ["Table.rows"]]]), /Table\.rows is listed as waiting for #42 and for #44/);
 });
 
-test("export: a member that is not built carries the package that builds it and the state of that package's issue", () => {
+test("export: unbuilt members include their owning package and tracking issue state", () => {
   const rows = Object.fromEntries((fixture.members as { name: string; built: boolean; package: string; issue: number | null; issue_state: string | null }[]).map((m) => [m.name, m]));
   assert.deepEqual(rows["Frame.filter"], { name: "Frame.filter", area: "Frame verbs", built: true, package: "", issue: null, issue_state: null });
   assert.deepEqual([rows["Frame.roles"]!.package, rows["Frame.roles"]!.issue, rows["Frame.roles"]!.issue_state], ["A6", 8, "open"]);
-  assert.equal(rows["Table.detach"]!.issue_state, "closed", "#2 is closed: the member was left behind");
-  assert.equal(rows["toLocal"]!.issue_state, "unknown", "#99 is not among the issues the export read");
-  // The report says so, in a table that is a question like the others, with the issue as a reference the host links.
+  assert.equal(rows["Table.detach"]!.issue_state, "closed", "#2 is closed: member was left unbuilt");
+  assert.equal(rows["toLocal"]!.issue_state, "unknown", "#99 was not found in exported issues");
+  // The report renders this as a table with GitHub auto-linked issue references.
   const text = render(answers, coverage(), "Fixture.");
-  assert.match(text, /### Members not built, by the package that builds them\n\n\| package \| issue \| issue_state \| members \|\n[^\n]*\n\| B3 \| #2 \| closed \| 1 \|\n\| A6 \| #8 \| open \| 2 \|\n\| E4 \| #19 \| open \| 1 \|\n\| M5 \| #99 \| unknown \| 1 \|/);
+  assert.match(text, /### Unbuilt contract members by package\n\n\| package \| issue \| issue_state \| members \|\n[^\n]*\n\| B3 \| #2 \| closed \| 1 \|\n\| A6 \| #8 \| open \| 2 \|\n\| E4 \| #19 \| open \| 1 \|\n\| M5 \| #99 \| unknown \| 1 \|/);
 });
 
-test("export: status comes from state, the doing label and open needs", () => {
+test("export: issue status is derived from state, doing label, and open blockers", () => {
   const status = Object.fromEntries((fixture.issues as { number: number; status: string; blocked_by: number }[]).map((i) => [i.number, i.status]));
   assert.equal(status[1], "done");
-  assert.equal(status[3], "doing", "the doing label wins over readiness");
-  assert.equal(status[4], "ready", "its only need is closed");
-  assert.equal(status[7], "blocked", "it needs two open issues");
-  assert.equal(status[18], "dropped", "closed as not planned is dropped, not done");
-  assert.equal(status[19], "ready", "its only need was dropped, and a dropped issue blocks nothing");
+  assert.equal(status[3], "doing", "doing label overrides ready");
+  assert.equal(status[4], "ready", "only blocker is closed");
+  assert.equal(status[7], "blocked", "two open blockers");
+  assert.equal(status[18], "dropped", "closed as not_planned maps to dropped");
+  assert.equal(status[19], "ready", "dropped blockers do not block");
   assert.equal(status[20], "done");
-  assert.equal(status[21], "blocked", "GitHub's blocked-by relation is a need");
+  assert.equal(status[21], "blocked", "GitHub blocked-by relation counts as a blocker");
   const blockedBy = Object.fromEntries((fixture.issues as { number: number; blocked_by: number }[]).map((i) => [i.number, i.blocked_by]));
-  assert.equal(blockedBy[21], 1, "of the two issues the relation names, one is open");
-  assert.equal(blockedBy[7], 2, "an issue named by the body and by the relation counts once");
-  assert.equal(status[12], undefined, "a pull request is not an issue");
-  assert.equal(status[16], undefined, "the status issue is the report, not work");
+  assert.equal(blockedBy[21], 1, "one of two linked blockers is open");
+  assert.equal(blockedBy[7], 2, "duplicate body and relation blockers count once");
+  assert.equal(status[12], undefined, "pull requests are excluded from issues");
+  assert.equal(status[16], undefined, "status issue is excluded from work items");
   assert.deepEqual(needs("Some text.\n\nNeeds: #3, #14 and #5\n"), [3, 14, 5]);
   assert.deepEqual(needs("**Needs:** #7"), [7]);
   assert.deepEqual(needs("needs nothing in particular"), []);
   assert.deepEqual(needs(null), []);
 });
 
-test("export: a run is grouped by its workflow, not by a name that carries a run number", () => {
+test("export: workflow runs group by workflow path rather than per-run display names", () => {
   assert.equal(workflowOf({ name: "ci", path: ".github/workflows/ci.yml" }), "ci");
   assert.equal(workflowOf({ name: "ci" }), "ci");
   assert.equal(workflowOf({ name: "npm_and_yarn in /. - Update #1731286604", path: "dynamic/dependabot/dependabot-updates" }), "dependabot-updates");
@@ -196,67 +193,65 @@ test("export: a run is grouped by its workflow, not by a name that carries a run
 
 const row = (id: string, number: string): Record<string, string | null> | undefined => answers.find((a) => a.id === id)?.rows?.find((r) => r["number"] === number);
 
-test("the report writes an issue or a pull request number as #n, so the host links it", () => {
+test("report formats issue and PR numbers as #n for GitHub auto-linking", () => {
   const text = render(answers, coverage(), "Fixture.");
   assert.match(text, /### Ready to pick up\n\n\| number \|[^\n]*\n[^\n]*\n\| #4 \| E2: Codecs \|/);
-  assert.match(text, /\| #3 \| E1: Namespaces and completion \| M0 \| ada \| #14 \| false \|/, "the closing pull request is a reference too");
-  assert.match(text, /\| #17 \| E3: The type table \| M0 \| grace \|  \| true \|/, "no pull request is an empty cell, not #");
-  assert.doesNotMatch(text, /\| #\d+ \| #?\d+ \| \d+ \| #/, "counts are not references");
+  assert.match(text, /\| #3 \| E1: Namespaces and completion \| M0 \| ada \| #14 \| false \|/, "closing PR is also formatted as #n");
+  assert.match(text, /\| #17 \| E3: The type table \| M0 \| grace \|  \| true \|/, "missing PR renders as empty cell, not #");
+  assert.doesNotMatch(text, /\| #\d+ \| #?\d+ \| \d+ \| #/, "count columns are not formatted as references");
 });
 
-test("question doing: a claim shows its holder, its pull request, and whether it is stale", async () => {
-  assert.deepEqual({ ...row("doing", "3") }, { number: "3", title: "E1: Namespaces and completion", milestone: "M0", assignee: "ada", pull: "14", stale: "false" }, "its pull request moved yesterday, so the claim is fresh");
+test("question doing: shows assignee, linked PR, and staleness relative to the provided timestamp", async () => {
+  assert.deepEqual({ ...row("doing", "3") }, { number: "3", title: "E1: Namespaces and completion", milestone: "M0", assignee: "ada", pull: "14", stale: "false" }, "PR activity yesterday keeps claim fresh");
   assert.deepEqual({ ...row("doing", "17") }, { number: "17", title: "E3: The type table", milestone: "M0", assignee: "grace", pull: null, stale: "true" }, "four days with no activity");
-  // Stale is measured from the instant the question is given, not from a clock.
+  // Staleness is computed from the timestamp passed to sql({ now }), not from a wall clock.
   const earlier = await ask(questions.find((q) => q.id === "doing")!, engine, "2026-11-23T12:00:00Z");
-  assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["false", "false"], "two days after the last activity nothing is stale");
-  // A relative time in the plan, and no instant written into the SQL: the report gives it (§11.3, #79).
+  assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["false", "false"], "two days after last activity nothing is stale");
+  // Relative time stays parameterized in SQL using the passed timestamp (§11.3, #79).
   assert.match(earlier.sql ?? "", /< \{_chdf_ago0:DateTime64\(9, 'UTC'\)\}/);
   assert.deepEqual(earlier.params?.at(-1), { name: "_chdf_ago0", type: "DateTime64(9, 'UTC')", value: "1795176000000000000" });
 });
 
-test("question open-pulls: every open pull request, its age and what CI says", () => {
+test("question open-pulls: lists open PRs with linked issue, age, and CI status", () => {
   const rows = answers.find((a) => a.id === "open-pulls")?.rows ?? [];
   assert.deepEqual(rows.map((r) => [r["number"], r["closes"], r["hours_open"], r["ci"]]), [["14", "3", "26", "pending"], ["22", null, "50", "failing"], ["23", "4", "4", "passing"]]);
 });
 
-test("question closed: what closed in the last seven days, done or dropped", () => {
+test("question closed: returns issues closed in the last seven days (done or dropped)", () => {
   const rows = answers.find((a) => a.id === "closed")?.rows ?? [];
   assert.deepEqual(rows.map((r) => [r["number"], r["status"], r["pull"]]), [["10", "done", null], ["18", "dropped", null], ["2", "done", "13"], ["1", "done", "12"]]);
-  assert.equal(row("closed", "20"), undefined, "closed eleven days before the fixture's instant");
+  assert.equal(row("closed", "20"), undefined, "closed 11 days before fixture timestamp");
 });
 
-test("questions plan and friction: a dropped issue is not counted as done or fixed", () => {
+test("questions plan and friction: dropped issues are excluded from done and fixed counts", () => {
   const m0 = answers.find((a) => a.id === "plan")?.rows?.find((r) => r["milestone"] === "M0");
   assert.deepEqual([m0?.["done"], m0?.["dropped"], m0?.["total"]], ["3", "1", "10"]);
-  assert.deepEqual(answers.find((a) => a.id === "friction")?.rows, [{ found: "3", fixed: "1", dropped: "1", open: "1" }], "#24 was closed as not planned: found, and not fixed");
+  assert.deepEqual(answers.find((a) => a.id === "friction")?.rows, [{ found: "3", fixed: "1", dropped: "1", open: "1" }], "#24 closed as not_planned counts as dropped, not fixed");
 });
 
-test("export: a pull request closes what its body says, in GitHub's words", () => {
+test("export: closes() parses GitHub closing keywords from PR bodies", () => {
   assert.deepEqual(closes("Closes #67"), [67]);
   assert.deepEqual(closes("This fixes #3 and resolves: #5.\n\nCLOSED #8"), [3, 5, 8]);
-  assert.deepEqual(closes("See #4. Related to #9. Encloses #2? No: disclosed #2"), [], "a mention is not a closure, nor is a word that ends in one");
-  assert.deepEqual(closes("Closes other/repo#4"), [], "another repository's issue is not ours");
+  assert.deepEqual(closes("See #4. Related to #9. Encloses #2? No: disclosed #2"), [], "mentions and substring matches are ignored");
+  assert.deepEqual(closes("Closes other/repo#4"), [], "cross-repo references are ignored");
   assert.deepEqual(closes(null), []);
 });
 
-test("export: what CI says is the last run of each workflow on the head commit", () => {
+test("export: ciOf() aggregates the latest run per workflow on the head commit", () => {
   const run = (id: number, name: string, conclusion: string | null, created_at: string, head_sha = "abc") => ({ id, name, event: "pull_request", conclusion, status: conclusion ? "completed" : "in_progress", created_at, updated_at: created_at, head_sha });
   assert.equal(ciOf("abc", []), "none");
   assert.equal(ciOf(undefined, [run(1, "ci", "success", "2026-11-24T10:00:00Z")]), "none");
-  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z", "other")]), "none", "a run on another commit says nothing");
+  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z", "other")]), "none", "runs on other commits are ignored");
   assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z")]), "passing");
-  assert.equal(ciOf("abc", [run(1, "ci", "failure", "2026-11-24T10:00:00Z"), run(2, "ci", "success", "2026-11-24T11:00:00Z")]), "passing", "a later run of the same workflow replaces the earlier");
+  assert.equal(ciOf("abc", [run(1, "ci", "failure", "2026-11-24T10:00:00Z"), run(2, "ci", "success", "2026-11-24T11:00:00Z")]), "passing", "newer run of same workflow supersedes earlier run");
   assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z"), run(2, "ci", null, "2026-11-24T11:00:00Z")]), "pending");
-  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z"), run(2, "lint", "failure", "2026-11-24T09:00:00Z"), run(3, "docs", null, "2026-11-24T11:00:00Z")]), "failing", "one failed workflow is enough");
+  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z"), run(2, "lint", "failure", "2026-11-24T09:00:00Z"), run(3, "docs", null, "2026-11-24T11:00:00Z")]), "failing", "any failed workflow yields failing");
   assert.equal(ciOf("abc", [run(1, "ci", "timed_out", "2026-11-24T10:00:00Z")]), "failing");
   assert.equal(ciOf("abc", [run(1, "ci", "cancelled", "2026-11-24T10:00:00Z"), run(2, "lint", "skipped", "2026-11-24T10:00:00Z")]), "none");
 });
 
-// The shapes below are cut down from what the REST API returns for an issue, a pull request, a
-// workflow run and an item of issues/{n}/dependencies/blocked_by. They were written from the
-// documented schemas, not recorded from a live call.
-test("export: the claim, the closing pull request and the last activity come from the API's own fields", () => {
+// Minimal payloads matching GitHub REST schemas for issues, PRs, workflow runs, and blocked_by dependencies.
+test("export: shape() extracts assignees, closing PRs, and last activity from GitHub REST fields", () => {
   const repository_url = "https://api.github.com/repos/o/r";
   const issue = (number: number, more: object = {}) => ({ number, title: `issue ${number}`, state: "open", state_reason: null, body: null, repository_url, created_at: "2026-11-20T12:00:00Z", updated_at: "2026-11-21T12:00:00Z", closed_at: null, labels: [{ id: 1, name: "doing" }], assignee: null, assignees: [], milestone: null, ...more });
   const pull = (number: number, body: string, more: object = {}) => ({ number, title: `pull ${number}`, state: "open", body, created_at: "2026-11-22T12:00:00Z", updated_at: "2026-11-24T12:00:00Z", merged_at: null, closed_at: null, head: { sha: `sha${number}`, ref: "b" }, ...more });
@@ -284,17 +279,17 @@ test("export: the claim, the closing pull request and the last activity come fro
   const issues = Object.fromEntries((rows.issues as { number: number; assignee: string; pull: number | null; active_at: number; status: string }[]).map((i) => [i.number, i]));
   const at = (iso: string): number => Date.parse(iso) / 1000;
   assert.deepEqual([issues[1]!.assignee, issues[2]!.assignee, issues[3]!.assignee], ["ada", "bob", ""]);
-  assert.equal(issues[1]!.pull, 11, "of two open pull requests, the newer");
-  assert.equal(issues[1]!.active_at, at("2026-11-25T08:00:00Z"), "activity on the open pull request is activity on the claim");
-  assert.equal(issues[2]!.pull, null, "a pull request closed without merging closes nothing");
+  assert.equal(issues[1]!.pull, 11, "picks newer open PR");
+  assert.equal(issues[1]!.active_at, at("2026-11-25T08:00:00Z"), "open PR updates count as claim activity");
+  assert.equal(issues[2]!.pull, null, "unmerged closed PR does not close an issue");
   assert.equal(issues[2]!.active_at, at("2026-11-21T12:00:00Z"));
-  assert.equal(issues[4]!.pull, 14, "of two merged pull requests, the last merged");
-  assert.deepEqual([issues[4]!.status, issues[5]!.status, issues[6]!.status], ["done", "dropped", "done"], "a duplicate was dropped; a closure with no reason is done");
+  assert.equal(issues[4]!.pull, 14, "picks most recently merged PR");
+  assert.deepEqual([issues[4]!.status, issues[5]!.status, issues[6]!.status], ["done", "dropped", "done"], "duplicate maps to dropped; null state_reason maps to done");
   const pulls = Object.fromEntries((rows.pulls as { number: number; closes: number | null; ci: string; state: string }[]).map((p) => [p.number, p]));
   assert.deepEqual([pulls[11]!.closes, pulls[11]!.ci, pulls[10]!.ci, pulls[12]!.state], [1, "passing", "none", "closed"]);
 });
 
-test("export: the blocked-by relation is a need, whichever repository the blocker is in", () => {
+test("export: GitHub blocked-by relations count as open blockers across repositories", () => {
   const repository_url = "https://api.github.com/repos/o/r";
   const issue = (number: number, more: object = {}) => ({ number, title: `issue ${number}`, state: "open", body: "", repository_url, created_at: "2026-11-20T12:00:00Z", labels: [], ...more });
   const blocker = (number: number, state: string, url = repository_url) => ({ id: number, number, state, state_reason: state === "open" ? null : "completed", repository_url: url, title: "b" });
@@ -313,18 +308,18 @@ test("export: the blocked-by relation is a need, whichever repository the blocke
     0,
   );
   const issues = Object.fromEntries((rows.issues as { number: number; status: string; blocked_by: number }[]).map((i) => [i.number, [i.status, i.blocked_by]]));
-  assert.deepEqual(issues[3], ["blocked", 1], "#1 is named twice and counts once; #2 was dropped and blocks nothing");
-  assert.deepEqual(issues[4], ["blocked", 2], "#1 here and #1 in another repository are two issues");
-  assert.deepEqual(issues[5], ["ready", 0], "closed blockers block nothing");
-  assert.deepEqual(issues[6], ["doing", 1], "the doing label still wins");
+  assert.deepEqual(issues[3], ["blocked", 1], "#1 listed twice counts once; dropped #2 does not block");
+  assert.deepEqual(issues[4], ["blocked", 2], "#1 in this repo and #1 in another repo are distinct blockers");
+  assert.deepEqual(issues[5], ["ready", 0], "closed blockers do not block");
+  assert.deepEqual(issues[6], ["doing", 1], "doing label takes precedence");
 });
 
-test("export: the blocked-by relation is asked only where it can exist, and its absence is not an error", async () => {
+test("export: blockersOf() queries only eligible issues and treats 404/410 as empty", async () => {
   const issue = (number: number, more: object = {}) => ({ number, title: "t", state: "open", created_at: "2026-11-20T12:00:00Z", labels: [], ...more });
   const summary = (blocked_by: number, total_blocked_by: number) => ({ issue_dependencies_summary: { blocked_by, blocking: 0, total_blocked_by, total_blocking: 0 } });
   const listed = [issue(1, summary(0, 0)), issue(2, summary(1, 2)), issue(3, summary(0, 1)), issue(4), issue(5, { ...summary(1, 1), state: "closed" }), issue(6, { ...summary(1, 1), pull_request: {} })];
-  assert.deepEqual(withBlockers(listed, 60), [2, 3, 4], "an issue that says it has none is not asked; one that does not say is");
-  assert.deepEqual(withBlockers(listed, 2), [2, 3], "the bound holds");
+  assert.deepEqual(withBlockers(listed, 60), [2, 3, 4], "skips issues reporting zero blockers; queries issues with missing summary");
+  assert.deepEqual(withBlockers(listed, 2), [2, 3], "respects concurrency cap");
 
   const asked: string[] = [];
   const api = (status: number | unknown[]) => async (path: string) => {
@@ -334,8 +329,8 @@ test("export: the blocked-by relation is asked only where it can exist, and its 
   };
   assert.deepEqual(await blockersOf(7, api([{ number: 1, state: "open" }])), [{ number: 1, state: "open" }]);
   assert.deepEqual(asked, ["issues/7/dependencies/blocked_by?per_page=100"]);
-  assert.deepEqual(await blockersOf(7, api(404)), [], "no such relation on this host");
+  assert.deepEqual(await blockersOf(7, api(404)), [], "404 treated as unsupported endpoint");
   assert.deepEqual(await blockersOf(7, api(410)), []);
-  await assert.rejects(blockersOf(7, api(403)), /GitHub 403/, "a refusal is not silence");
+  await assert.rejects(blockersOf(7, api(403)), /GitHub 403/, "auth errors propagate");
   await assert.rejects(blockersOf(7, api(500)), /GitHub 500/);
 });

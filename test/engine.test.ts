@@ -55,7 +55,7 @@ test("the engine is ClickHouse 26 or later", () => {
   assert.ok(Number(db.version().split(".")[0]) >= 26, db.version());
 });
 
-test("filter, group and reduce give the pinned values", () => {
+test("filter, groupBy, and agg return expected values", () => {
   const frame = trades
     .groupBy("symbol")
     .agg((r) => ({ n: count(), volume: r.qty.sum(), mean_px: r.price.mean(), fees: r.fee.sum(), with_fee: r.fee.count(), vwap: r.price.mul(r.qty).sum().div(r.qty.sum()) }))
@@ -66,7 +66,7 @@ test("filter, group and reduce give the pinned values", () => {
   ]);
 });
 
-test("S4 [fixture]: over no rows, counts and sums are 0 and the rest are NULL, whatever the session says", () => {
+test("S4 [fixture]: empty aggregates return 0 for counts/sums and NULL for other reductions regardless of session settings", () => {
   const frame = trades
     .filter((r) => r.qty.gt(1000))
     .agg((r) => ({ n: count(), nf: r.fee.count(), u: r.qty.nunique(), s: r.qty.sum(), fs: r.fee.sum(), mean: r.price.mean(), lo: r.qty.min(), hi: r.price.max(), q: r.price.quantile(0.5) }));
@@ -77,28 +77,28 @@ test("S4 [fixture]: over no rows, counts and sums are 0 and the rest are NULL, w
   }
 });
 
-test("S3, S11 [fixture]: NULL is skipped, rows are counted apart from values, and quantiles are exact", () => {
+test("S3, S11 [fixture]: reductions skip NULL, count() counts rows separately from non-NULL values, and quantiles are exact", () => {
   const frame = trades.agg((r) => ({ rows: count(), fees: r.fee.count(), venues: r.venue.nunique(), median_px: r.price.median(), median_qty: r.qty.quantile(0.5), buys: count().where(r.side.is.BUY), buy_qty: r.qty.sum().where(r.side.is.BUY) }));
   assert.deepEqual(db.run(frame), [{ rows: "4", fees: "2", venues: "2", median_px: "25", median_qty: "2.5", buys: "3", buy_qty: "10" }]);
 });
 
-test("S14 [fixture]: / is true division, whatever the session says about integers", () => {
+test("S14 [fixture]: div() performs true floating-point division regardless of sql_compatible_division_for_integers", () => {
   // 11 over 4, both integers. `intDiv` gives 2, and so would `/` under an integer-division session.
   const frame = trades.agg((r) => ({ per_row: r.qty.sum().div(count()) }));
   const truly = [{ per_row: "2.75" }];
-  // On every server, under the session as it is: the baseline has no setting that could change `/`, and is held to the same answer.
+  // On every server under default settings: the baseline lacks sql_compatible_division_for_integers and must still return 2.75.
   assert.deepEqual(db.run(frame), truly);
   assert.deepEqual(db.typed(frame.sql().sql, wireParams(frame.sql())).types, { per_row: "Float64" });
   // And under each value of the setting, on every server that has it (§14: `run` pins a setting where it exists).
   const pinned = Object.keys(db.existing({ sql_compatible_division_for_integers: 1 })).length;
-  assert.equal(pinned, Number(db.query("SELECT count() AS n FROM system.settings WHERE name = 'sql_compatible_division_for_integers'")[0]?.["n"]), "the pin is dropped only where the server has no such setting");
+  assert.equal(pinned, Number(db.query("SELECT count() AS n FROM system.settings WHERE name = 'sql_compatible_division_for_integers'")[0]?.["n"]), "setting pin is dropped only when the server lacks that setting");
   for (const value of both) {
     assert.deepEqual(db.run(frame, { sql_compatible_division_for_integers: value }), truly);
     if (pinned) assert.deepEqual(db.query(`SELECT intDiv(11, 4) AS whole, getSetting('sql_compatible_division_for_integers') AS pin SETTINGS sql_compatible_division_for_integers = ${value}`), [{ whole: "2", pin: value ? "true" : "false" }]);
   }
 });
 
-test("S14 [fixture]: neg, abs, widen and pow mean what they say, whatever the session says", () => {
+test("S14 [fixture]: neg(), abs(), widen(), and pow() produce exact expected values across session profiles", () => {
   // qty is UInt32: 5, 1, 2, 3. Its negation and its difference are signed and one size up, so neither wraps.
   const frame = trades
     .select((r) => ({ qty: r.qty, neg: r.qty.neg(), off: r.qty.sub(3).abs(), wide: r.qty.widen(), square: r.qty.pow(2), root: r.price.pow(0.5), cube: r.qty.pow(r.qty.widen()), fee: r.fee.neg().abs() }))
@@ -118,7 +118,7 @@ test("S14 [fixture]: neg, abs, widen and pow mean what they say, whatever the se
   }
 });
 
-test("S14, S24 [fixture]: an integer of 128 bits or more beside a float and under pow, and neg of UInt64 and UInt128, give the contracts' answer, whatever the session says (decisions/0026)", () => {
+test("S14, S24 [fixture]: 128/256-bit integer arithmetic with floats, pow(), and UInt64/UInt128 neg() match contracts across session profiles (decisions/0026)", () => {
   // The server has no arithmetic between a wide integer and a float and no pow of one (error 43), and it negates a
   // UInt64 into Int64 and a UInt128 into Int128, which wraps. The compiler converts an operand first. These are the values.
   // 5b, 5c: the largest value of each type and the first past the signed range, where the server alone answers 1 and itself.
@@ -171,23 +171,18 @@ test("§10 alias hygiene: an output name never captures an input column (O-3)", 
 });
 
 /**
- * Decision 0039: a verb joins the stage it follows, and inside a stage nothing is referred to by an output alias. Every input
- * column is qualified by the stage's alias and a computed column is written again as its expression. That rests on one claim:
- * a qualified column is never captured by an output alias of the same name, in any clause. Each fixture holds a plan whose
- * outputs are named after input columns, compiled as it is (one stage) and with every verb in a stage of its own (`apart`,
- * where nothing is referred to but by a qualified name), to the rows worked out by hand, under both values of
- * `prefer_column_name_to_alias` and, where the server has both, both analyzers. The conformance matrix runs them on 26.8.
+ * Decision 0039: verbs coalesce into a single stage without referencing output aliases; input columns are
+ * table-qualified and computed expressions are inlined. Each fixture compares single-stage output against
+ * one-verb-per-stage (`apart`) and hand-calculated rows across `prefer_column_name_to_alias` and analyzer settings.
  */
 function hygienic(what: string, frame: { sql(): { sql: string; params: readonly unknown[]; unbound: readonly { name: string; required: boolean }[] }; toIR(): { root: unknown } }, rows: Record<string, string | null>[], stages = 1, sent: Record<string, unknown> = {}): void {
   const staged = frame.sql().sql;
   const old = { sql: () => apart(() => frame.sql()) };
   assert.equal(staged.split("SELECT ").length - 1, stages, `${what}: ${stages} stage(s)\n${staged}`);
-  // Every verb in a stage of its own is more stages, unless the plan has no more verbs than that: a plan of one verb is one
-  // stage either way, or two where point 9 of decision 0039 splits it.
   let verbs = 0;
   for (let node = frame.toIR().root as { source?: unknown } | undefined; node?.source; node = node.source as { source?: unknown }) verbs++;
-  if (verbs > stages) assert.ok(old.sql().sql.split("SELECT ").length - 1 > stages, `${what}: the old staging has more`);
-  else assert.ok(old.sql().sql.split("SELECT ").length - 1 >= stages, `${what}: the old staging has as many`);
+  if (verbs > stages) assert.ok(old.sql().sql.split("SELECT ").length - 1 > stages, `${what}: unstaged baseline should have more stages`);
+  else assert.ok(old.sql().sql.split("SELECT ").length - 1 >= stages, `${what}: unstaged baseline should have at least as many stages`);
   for (const prefer of both) {
     for (const analyzer of both) {
       const settings = { prefer_column_name_to_alias: prefer, enable_analyzer: analyzer };
@@ -198,7 +193,7 @@ function hygienic(what: string, frame: { sql(): { sql: string; params: readonly 
   }
 }
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): the two fixtures of the spec, each followed by a filter and a sort on the names that shadow an input column", () => {
+test("§10 alias hygiene [fixture]: single-stage spec shadowing fixtures with downstream filter and sort (decision 0039)", () => {
   hygienic("filter(price > 15).assign({ price: price * 2 })", trades.filter((r) => r.price.gt(15)).assign((r) => ({ price: r.price.mul(2) })).select("price").sortBy("price"), [{ price: "40" }, { price: "60" }, { price: "80" }]);
   // wavg has no lowering yet (issue #26): the weighted mean is written out, sum(price * qty) / sum(qty), which is what it lowers to.
   const reduced = trades.agg((r) => ({ qty: r.qty.sum(), px: r.price.mul(r.qty).sum().div(r.qty.sum()) }));
@@ -207,14 +202,14 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): the two fixtur
   hygienic("the same, then a filter and ORDER BY on qty and px", reduced.filter((r) => [r.qty.gt(10), r.px.gt(20)]).sortBy("qty", "px"), [{ qty: "11", px: "22.727272727272727" }], 2);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): a sort by a column, then an assign that gives another column its name", () => {
+test("§10 alias hygiene [fixture]: single-stage sortBy followed by shadowing assign (decision 0039)", () => {
   // Sorted by qty (5, 1, 2, 3), then qty is the price: the order is still the input qty's.
   hygienic("sortBy(qty).assign({ qty: price })", trades.select("symbol", "price", "qty").sortBy("qty").assign((r) => ({ qty: r.price })).select("symbol", "qty"), [
     { symbol: "SPY", qty: "20" }, { symbol: "QQQ", qty: "30" }, { symbol: "QQQ", qty: "40" }, { symbol: "SPY", qty: "10" },
   ]);
 });
 
-test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a group key and reductions named after input columns that each reads the other's, then HAVING and ORDER BY on each, where 26.8 without the analyzer lost the column in one stage (error 47)", () => {
+test("§10 alias hygiene [fixture]: two-stage split for cross-shadowed group keys and reductions with HAVING and ORDER BY (decision 0039, point 9)", () => {
   // The key `side` is the symbol, `price` the sum of qty and `qty` the largest price: SPY 6 and 20, QQQ 5 and 40.
   const grouped = trades.select((r) => ({ side: r.symbol, qty: r.qty, price: r.price })).groupBy("side").agg((r) => ({ price: r.qty.sum(), qty: r.price.max() }));
   const kept = grouped.filter((r) => [r.side.ne("XXX"), r.price.ge(5), r.qty.gt(15)]);
@@ -225,14 +220,14 @@ test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a gr
   hygienic("HAVING on the key named side alone", grouped.filter((r) => r.side.eq("QQQ")), [{ side: "QQQ", price: "5", qty: "40" }], 2);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): an assign that swaps two names, then a filter and a sort on both", () => {
+test("§10 alias hygiene [fixture]: single-stage assign swapping two column names with downstream filter and sort (decision 0039)", () => {
   // price is the input qty and qty the input price: (5, 10), (1, 20), (2, 30), (3, 40); price > 1 and qty < 40 keep two.
   const swapped = trades.select("symbol", "price", "qty").assign((r) => ({ price: r.qty, qty: r.price })).filter((r) => [r.price.gt(1), r.qty.lt(40)]);
   hygienic("sorted by price", swapped.sortBy("price"), [{ symbol: "QQQ", price: "2", qty: "30" }, { symbol: "SPY", price: "5", qty: "10" }]);
   hygienic("sorted by qty, descending", swapped.sortBy({ by: "qty", dir: "desc" }), [{ symbol: "QQQ", price: "2", qty: "30" }, { symbol: "SPY", price: "5", qty: "10" }]);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): distinct then a sort, and a sort, a limit and a projection that gives the sort key's column another column's name", () => {
+test("§10 alias hygiene [fixture]: single-stage distinct+sort and sort+limit+shadowing projection (decision 0039)", () => {
   hygienic("distinct().sortBy(side, symbol), side being the symbol and symbol the side", trades.select((r) => ({ side: r.symbol, symbol: r.side })).distinct().sortBy("side", "symbol"), [
     { side: "QQQ", symbol: "BUY" }, { side: "SPY", symbol: "BUY" }, { side: "SPY", symbol: "SELL" },
   ]);
@@ -240,7 +235,7 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039): distinct then 
   hygienic("sortBy(price).limit(2).select({ qty: price, price: qty })", trades.sortBy("price").limit(2).select((r) => ({ qty: r.price, price: r.qty })), [{ qty: "10", price: "5" }, { qty: "20", price: "1" }]);
 });
 
-test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): an alias that shadows a column used inside the S5 key of a group key, and inside the keys distinct writes, each a computed output named after a column the stage reads that does not read it", () => {
+test("§10 alias hygiene [fixture]: two-stage split when an output alias shadows a column inside an S5 groupBy or distinct key (decision 0039, point 9)", () => {
   // k is the price, a float key written as its S5 key over the input price, and the reduction beside it is named price.
   hygienic("a group key's S5 key under a reduction named after its column", trades.select((r) => ({ k: r.price, price: r.qty })).groupBy("k").agg((r) => ({ price: r.price.sum() })).sortBy("k"), [
     { k: "10", price: "5" }, { k: "20", price: "1" }, { k: "30", price: "2" }, { k: "40", price: "3" },
@@ -251,7 +246,7 @@ test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): an a
   ], 2);
 });
 
-test("§10 alias hygiene [fixture]: in one stage, and in two where point 9 splits it (decision 0039): the WHERE that dropNull adds, a grouping after a shadowing assign, nunique of a shadowed float, and a filter after a shadowing assign", () => {
+test("§10 alias hygiene [fixture]: dropNull WHERE, groupBy, nunique, and filter after shadowing assign (decision 0039)", () => {
   // venue is the fee and fee the venue; dropNull adds WHERE on the input fee, and the reduction is named fee.
   hygienic("dropNull's WHERE under a reduction named after the key's column", trades.select((r) => ({ venue: r.fee, fee: r.venue })).groupBy("venue", { dropNull: true }).agg((r) => ({ fee: r.fee.count() })).sortBy("venue"), [
     { venue: "0.25", fee: "0" }, { venue: "0.5", fee: "1" },
@@ -263,7 +258,7 @@ test("§10 alias hygiene [fixture]: in one stage, and in two where point 9 split
   hygienic("a filter after assign({ price: price * 2 })", trades.assign((r) => ({ price: r.price.mul(2) })).filter((r) => r.price.gt(50)).select("price").sortBy("price"), [{ price: "60" }, { price: "80" }]);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039, point 9): a computed column named after an input column the stage reads stays when its own expression reads that column", () => {
+test("§10 alias hygiene [fixture]: self-referencing shadowing computed columns stay in one stage (decision 0039, point 9)", () => {
   // As people write a grouping: price is the largest price and qty the sum of qty, each reading its own column. QQQ 40 and 5, SPY 20 and 6.
   const grouped = trades.groupBy("symbol").agg((r) => ({ price: r.price.max(), qty: r.qty.sum() })).filter((r) => [r.price.gt(15), r.qty.ge(5)]);
   hygienic("price = max(price), qty = sum(qty), sorted by price", grouped.sortBy({ by: "price", dir: "desc" }), [{ symbol: "QQQ", price: "40", qty: "5" }, { symbol: "SPY", price: "20", qty: "6" }]);
@@ -286,7 +281,7 @@ test("§10 alias hygiene [fixture]: in one stage (decision 0039, point 9): a com
   ]);
 });
 
-test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a computed column named after an input column that the rest of its stage reads and it does not opens a stage, where every input has an internal name", () => {
+test("§10 alias hygiene [fixture]: non-self-referencing shadowing computed column opens a new stage with internal aliases (decision 0039, point 9)", () => {
   // price is qty * 2 (10, 2, 4, 6) and total reads the input price (15, 21, 32, 43).
   hygienic("assign({ price: qty * 2, total: price + qty })", trades.assign((r) => ({ price: r.qty.mul(2), total: r.price.add(r.qty) })).select("price", "total").filter((r) => r.total.gt(20)).sortBy("price"), [
     { price: "2", total: "21" }, { price: "4", total: "32" }, { price: "6", total: "43" },
@@ -303,14 +298,14 @@ test("§10 alias hygiene [fixture]: in two stages (decision 0039, point 9): a co
   ], 2);
 });
 
-test("§10 alias hygiene [fixture]: in one stage (decision 0039): a filter after a grouping whose predicate holds an optional parameter left for later, its flag in HAVING at 0 and at 1", () => {
+test("§10 alias hygiene [fixture]: single-stage post-agg filter with unbound optional parameter flag in HAVING (decision 0039)", () => {
   const frame = trades.groupBy("symbol").agg((r) => ({ qty: r.qty.sum() })).filter((r) => r.qty.ge(param.optional("least"))).sortBy("symbol");
   assert.match(frame.sql().sql, / HAVING \(\{_chdf_set_least:UInt8\} = 0 OR \(ifNull\(sum\(_chdf_0\.`qty`\), 0\) >= \{least:UInt64\}\)\) ORDER BY /);
   hygienic("the flag at 0", frame, [{ symbol: "QQQ", qty: "5" }, { symbol: "SPY", qty: "6" }]);
   hygienic("the flag at 1, least 6", frame, [{ symbol: "SPY", qty: "6" }], 1, setParams(frame, { least: 6 }));
 });
 
-test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a parameter, is not read as the position of an output, whatever enable_positional_arguments says", () => {
+test("S27 [fixture]: empty isIn() and parameter keys in GROUP BY / ORDER BY are never treated as positional arguments", () => {
   // The empty list is a parameter of the printer's own, sent empty (decision 0040): in a key it is no literal, so no position. A bare false
   // was (found by the differential run of decision 0039, where a column written again put it in a key).
   const marked = trades.select((r) => ({ symbol: r.symbol, qty: r.qty, none: r.qty.isIn([]) }));
@@ -346,7 +341,7 @@ test("S27 [fixture]: a key of GROUP BY or ORDER BY that is the empty isIn, or a 
   }
 });
 
-test("§10 staging [fixture]: after a reduction of every row, a column built from a reduction and then moved gives one row, not one for each input row (decision 0039, point 6)", () => {
+test("§10 staging [fixture]: projecting derived columns after whole-table agg still returns a single row (decision 0039, point 6)", () => {
   // In one stage with no reduction left as written, the server folds the empty range to false, and the query no longer aggregates (#159).
   const derived = trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ t: r.s.between(7, 0) }));
   for (const frame of [derived.select("t"), derived.drop("s"), derived.drop("s").rename({ t: "u" })]) {
@@ -377,7 +372,7 @@ const unsafeTables = (() => {
   };
 })();
 
-test("§10 staging [fixture]: a table with a column named as an expression could be is read in a stage that only moves its columns, so a filter that folds to a constant finds no column of that name (decision 0039, point 10)", () => {
+test("§10 staging [fixture]: tables with columns named '0' or 'false' isolate scans so constant-folded filters cannot bind to them (decision 0039, point 10)", () => {
   const { zero, named } = unsafeTables();
   for (const [what, table] of [["a column named 0", zero], ["a column named false", named]] as const) {
     const frame = table as unknown as typeof zero;
@@ -397,7 +392,7 @@ test("§10 staging [fixture]: a table with a column named as an expression could
   }
 });
 
-test("§10 staging [fixture]: a filter after a grouping with no key opens a stage: the one row of a count over no rows is not made by a HAVING moved in front of it (decision 0039, point 10)", () => {
+test("§10 staging [fixture]: filter after ungrouped agg opens a new stage instead of folding into HAVING (decision 0039, point 10)", () => {
   // count() of trades is 4. A filter that folds to false leaves no row; one that holds leaves the row.
   hygienic("agg({ n: count() }).filter(n in [])", trades.agg(() => ({ n: count() })).filter((r) => r.n.isIn([])), [], 2);
   hygienic("agg({ n: count() }).filter(n > 2)", trades.agg(() => ({ n: count() })).filter((r) => r.n.gt(2)), [{ n: "4" }], 2);
@@ -405,7 +400,7 @@ test("§10 staging [fixture]: a filter after a grouping with no key opens a stag
   hygienic("filter(qty in []).agg({ n: count() })", trades.filter((r) => r.qty.isIn([])).agg(() => ({ n: count() })), [{ n: "0" }]);
 });
 
-test("S3, S11 [fixture]: nunique of a column that can be NULL counts its values and not its NULL, over a stage grouped by it or made distinct on it, whatever optimize_uniq_to_count says (decision 0040)", () => {
+test("S3, S11 [fixture]: nunique() on a Nullable column excludes NULL over grouped or distinct stages regardless of optimize_uniq_to_count (decision 0040)", () => {
   // venue is NYSE, ARCA, NULL, NULL: two values.
   const frames = [
     ["over a grouping by venue", trades.groupBy("venue").agg(() => ({ n: count() })).agg((r) => ({ u: r.venue.nunique() }))],
@@ -419,7 +414,7 @@ test("S3, S11 [fixture]: nunique of a column that can be NULL counts its values 
   }
 });
 
-test("§10 lowering [fixture]: isNull() and notNull() of a column that cannot be NULL, as a conjunct of WHERE and again inside reductions in the same SELECT, are right under both analyzers (decision 0040)", () => {
+test("§10 lowering [fixture]: isNull() and notNull() on non-Nullable columns work in WHERE and filtered reductions under both analyzers (decision 0040)", () => {
   // A Memory table of the generated shape: b is a DateTime64 that is never NULL, and c is 2 in two rows, x's and z's. A server compiles
   // an expression once it has met it three times (compile_expressions), and error 44 is what the compiled, folded `(b IS NULL)` does
   // under the old analyzer (experiment E18, compiled.ts): so each is asked as the server stands and compiled at first sight.
@@ -436,7 +431,7 @@ test("§10 lowering [fixture]: isNull() and notNull() of a column that cannot be
   }
 });
 
-test("S27 [fixture]: the empty isIn as an output beside a WHERE that folds, and beside one that keeps rows, under both analyzers (decision 0040)", () => {
+test("S27 [fixture]: projected empty isIn() works with both folding and row-keeping WHERE filters under both analyzers (decision 0040)", () => {
   // No row: the list is empty. qty over 2 keeps 5 and 3, and v is false in each (#78).
   const marked = trades.assign((r) => ({ v: r.qty.isIn([]) }));
   for (const enable_analyzer of both) {
@@ -445,7 +440,7 @@ test("S27 [fixture]: the empty isIn as an output beside a WHERE that folds, and 
   }
 });
 
-test("S4 [fixture]: a reduction of every row whose only measure is a null test or an empty isIn of a reduction is one row, over rows and over none, whatever the analyzer (decision 0040)", () => {
+test("S4 [fixture]: whole-table agg whose only measure is isNull() or empty isIn() of a reduction always returns one row under both analyzers (decision 0040)", () => {
   // trades has four rows; its empty twin none. qty's sum is never NULL and no number is in the empty list: false in the one row.
   db.exec("CREATE TABLE market.trades_none AS market.trades");
   const none = tableRef("market", "trades_none", { qty: t.UInt32, fee: t.Nullable(t.Float64) });
@@ -459,7 +454,7 @@ test("S4 [fixture]: a reduction of every row whose only measure is a null test o
   }
 });
 
-test("S27 [fixture]: a group key that is isIn of a list beside a value that can be NULL, bound empty, written empty or holding a value, beside a measure that reads the value, is right whatever the analyzer (seed 3550, decision 0040)", () => {
+test("S27 [fixture]: grouping by Nullable isIn() (literal empty, bound empty, or non-empty) alongside a measure on the same column works under both analyzers (seed 3550, decision 0040)", () => {
   // Rows (NULL, 1), (2, 2), (3, 3) of (n, c), and an empty twin. No value is in the empty list, NULL included: one group, false, whose
   // sum of n is 2 + 3. In [2]: NULL is NULL's own group (the sum of no value is 0), 2 is in it, 3 is not.
   db.exec("CREATE TABLE market.guarded (n Nullable(Int8), c Int8) ENGINE = Memory");
@@ -485,7 +480,7 @@ test("S27 [fixture]: a group key that is isIn of a list beside a value that can 
   }
 });
 
-test("§10 lowering [fixture]: a filter that tests what cannot be NULL, or an empty list, still names the column it tests: on a table with a column named 0 that the frame does not declare, a count under it is 0, whatever the analyzer (decision 0040)", () => {
+test("§10 lowering [fixture]: non-Nullable isNull() and empty isIn() filters still reference their column so an undeclared '0' column cannot hijack them (decision 0040)", () => {
   // Rows (1, 1, x), (2, 2, y), (0, 3, z) of (`0`, b, s): b is never NULL and no b is in the empty list, so no row passes either filter.
   db.exec("CREATE TABLE market.undeclared_zero (`0` UInt8, b UInt8, s String) ENGINE = Memory");
   db.exec("INSERT INTO market.undeclared_zero VALUES (1, 1, 'x'), (2, 2, 'y'), (0, 3, 'z')");
@@ -530,7 +525,7 @@ const JOIN_SETTINGS = ["default", "hash", "parallel_hash", "partial_merge", "ful
   ["ALL", "ANY"].flatMap((join_default_strictness) => both.map((join_use_nulls) => ({ join_algorithm, join_default_strictness, join_use_nulls }))),
 );
 
-test("S6, S7, S8, S9 [fixture]: a join gives each pair of rows whose keys are equal, NULL meeting nothing, every match of a repeated key, and NULL for the right side of a left row that met nothing, under every join algorithm, default strictness and join_use_nulls", () => {
+test("S6, S7, S8, S9 [fixture]: inner/left/semi/anti joins handle duplicate keys, NULL keys, and unmatched right NULLs identically across all join settings", () => {
   const { l, r } = joinTables();
   const cut = (rows: Record<string, unknown>[]) => rows.map((row) => Object.values(row).join(" "));
   for (const settings of JOIN_SETTINGS) {
@@ -608,7 +603,7 @@ const pairTables = (() => {
   };
 })();
 
-test("S6, S27 [fixture]: keys of two types meet as eq compares them, an integer beside a float or a decimal, decimals of other places, an Enum beside text, a Date beside a Date32, times of other precisions and zones, under every join algorithm, default strictness and join_use_nulls", () => {
+test("S6, S27 [fixture]: cross-type join keys (int/float/decimal, Enum/String, Date/Date32, mixed DateTime) match per eq() across all join settings", () => {
   const { l, r } = pairTables();
   const oldAnalyzer = db.query("SELECT is_obsolete FROM system.settings WHERE name = 'enable_analyzer'")[0]?.["is_obsolete"] === "0";
   // Each pair of rows that meets, as the left row's id and the right row's letter, or - where the left row met nothing.
@@ -650,7 +645,7 @@ test("S6, S27 [fixture]: keys of two types meet as eq compares them, an integer 
   for (const key of ["i", "u"]) assert.throws(() => db.query(`SELECT L.id FROM market.kl AS L INNER JOIN market.kr AS R ON L.${key} = R.${key}`), /Code: (386|53)\b/, key);
 });
 
-test("S6, S8 [fixture]: a condition on the left side of a left, semi or anti join decides which rows meet, NULL as false, beside one on the right side, under every join algorithm, default strictness and join_use_nulls", () => {
+test("S6, S8 [fixture]: left-, right-, and two-sided join where predicates treat NULL as false across all join settings", () => {
   const { l, r } = pairTables();
   for (const settings of JOIN_SETTINGS) {
     const said = JSON.stringify(settings);
@@ -674,7 +669,7 @@ test("S6, S8 [fixture]: a condition on the left side of a left, semi or anti joi
   }
 });
 
-test("S6, S27 [fixture]: #222 and A11c equality and join key pairs (Enum/Enum, Enum/FixedString, String/FixedString, FixedString widths, IPv4/IPv6, wide Int128/UInt128/Int256/UInt256 beside Float32/Float64) under every join algorithm and join_use_nulls", () => {
+test("S6, S27 [fixture]: #222 and A11c cross-type equality and join keys (Enum, FixedString, IPv4/IPv6, wide integers vs floats) across all join settings", () => {
   db.exec(`CREATE TABLE market.a11cl (
     id UInt8,
     e Enum8('open' = 1, 'paid' = 2),
@@ -798,7 +793,7 @@ test("S6, S8, L12 [fixture]: A11c two-sided where on left, semi, anti, and full 
   }
 });
 
-test("L12, S8 [fixture]: join({ knownAt: \"later\" }) writes the later of the two sides' knownAt into the left side's column, NULL where either is and the left side's own where the row met nothing, and keeps the role, under both values of join_use_nulls and of the server's NULL in greatest", () => {
+test("L12, S8 [fixture]: join({ knownAt: \"later\" }) takes the later timestamp (propagating NULL, keeping left on unmatched rows, preserving role) across join_use_nulls and greatest NULL settings", () => {
   db.exec("CREATE TABLE market.kal (id UInt8, k Int32, at Nullable(DateTime('UTC'))) ENGINE = Memory");
   db.exec("INSERT INTO market.kal VALUES (1, 1, '2026-01-01 10:00:00'), (2, 2, '2026-01-01 10:00:00'), (3, 3, '2026-01-01 12:00:00'), (4, 4, '2026-01-01 09:00:00'), (5, 5, NULL)");
   db.exec("CREATE TABLE market.kar (k Int32, at Nullable(DateTime('UTC')), v String) ENGINE = Memory");
@@ -835,7 +830,7 @@ test("L12, S8 [fixture]: join({ knownAt: \"later\" }) writes the later of the tw
   assert.throws(() => plain.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) takes the later of two columns of one type: "at" is DateTime\('UTC'\) on the left and "at" is Nullable\(DateTime\('UTC'\)\) on the right/);
 });
 
-test("S27 [fixture]: a String beside a FixedString, and FixedStrings of two widths, compare as the server compares them, the shorter padded with zero bytes", () => {
+test("S27 [fixture]: String vs FixedString and different-width FixedString comparisons pad the shorter side with NUL bytes", () => {
   db.exec("CREATE TABLE market.pad (id UInt8, s String, f FixedString(3), g FixedString(4)) ENGINE = Memory");
   db.exec("INSERT INTO market.pad VALUES (1, 'a', 'a', 'a'), (2, 'ab\\0', 'ab', 'ab'), (3, 'abc', 'abc', 'abcd'), (4, 'a\\0b', 'a', 'a\\0b'), (5, 'ab\\0\\0', 'ab', 'ac')");
   const pad = tableRef("market", "pad", { id: t.UInt8, s: t.String, f: t.FixedString(3), g: t.FixedString(4) });
@@ -862,7 +857,7 @@ test("S5 [fixture]: NULL is a group key, unless dropped", () => {
   assert.deepEqual(byVenue(true), [{ venue: "ARCA", n: "1" }, { venue: "NYSE", n: "1" }]);
 });
 
-test("S15 [fixture]: a range is half-open, to the tick", () => {
+test("S15 [fixture]: inRange() is half-open [from, to) to exact subsecond precision", () => {
   const n = (from: string, to: string) => db.run(trades.filter((r) => r.ts.inRange(from, to)).agg(() => ({ n: count() })))[0]?.["n"];
   assert.equal(n("2026-10-05T14:31:00Z", "2026-10-05T14:33:00.500Z"), "2");
   assert.equal(n("2026-10-05T14:31:00Z", "2026-10-05T14:33:00.501Z"), "3");
@@ -877,7 +872,7 @@ const ZONED = [
   ["ny", "DateTime64(6, 'America/New_York')", t.DateTime64(6, "America/New_York")],
 ] as const;
 
-test("S15, S25 [fixture]: an instant is sent as text in a slot typed in UTC: beside a column of any zone or of none it is the same instant and reads the key, whatever zone the session has and however it reads dates", () => {
+test("S15, S25 [fixture]: UTC-typed instant parameters match zoned and unzoned columns accurately and use primary-key pruning across session timezones and date formats", () => {
   // 48 rows an hour apart from 2026-10-05T14:30:00Z, written from epoch numbers, which no zone can move, and sorted by the instant, one granule each.
   const sessions = ["UTC", "America/New_York", "Asia/Kolkata"];
   const formats = ["basic", "best_effort", "best_effort_us"];
@@ -926,7 +921,7 @@ test("S15, S25 [fixture]: an instant is sent as text in a slot typed in UTC: bes
   assert.deepEqual(db.query("SELECT toString(sum(k)) AS s FROM market.zoned_tokyo WHERE at >= {a:DateTime('Asia/Tokyo')} AND at < {b:DateTime('Asia/Tokyo')}", text), [{ s: "3" }]);
 });
 
-test("S15 [fixture]: a relative time is now minus its length, sent as text in a slot typed DateTime64(9, 'UTC'): last and ago select the same rows beside a column of any zone or of none, to the nanosecond, on the grid of a cached frame, and read the key, whatever zone the session has and however it reads dates (#229, decision 0068)", () => {
+test("S15 [fixture]: last() and ago() resolve relative times in DateTime64(9, 'UTC'), support cached() grids and primary-key pruning across session timezones (#229, decision 0068)", () => {
   // The rows of the test above: 48, an hour apart from 2026-10-05T14:30:00Z, row k at 14:30 + k hours, one granule each.
   const sessions = ["UTC", "America/New_York", "Asia/Kolkata"];
   const formats = ["basic", "best_effort", "best_effort_us"];
@@ -972,7 +967,7 @@ test("S15 [fixture]: a relative time is now minus its length, sent as text in a 
   assert.throws(() => tableRef("market", "relative_plain", { k: t.UInt32, at: t.DateTime() }).filter((r) => r.at.ge(ago("200000d"))).sql({ now: "2026-10-06T02:30:00Z" }), /^ChdfError: E-TYPE: 2026-10-06T02:30:00Z minus 17280000000000000000 ns is before the range of DateTime64\(9, 'UTC'\)/);
 });
 
-test("S15 [fixture]: last on a Date takes a date as the instant it begins at, 00:00 in UTC or in the zone given, so that a date that begins at now is not yet in, and one that began a nanosecond before is; whatever zone the session has and however it reads dates, and the key is read (#249, decision 0069)", () => {
+test("S15 [fixture]: last() on Date/Date32 interprets each date as 00:00 in UTC or explicit tz with half-open bounds and primary-key pruning (#249, decision 0069)", () => {
   // Sixty dates from 2026-11-01, k = 0 to 59, of a Date and of a Date32, one granule each.
   db.exec("CREATE TABLE market.dated (k UInt32, d Date, d32 Date32) ENGINE = MergeTree ORDER BY d SETTINGS index_granularity = 1");
   db.exec("INSERT INTO market.dated SELECT number, toDate('2026-11-01') + number, toDate32('2026-11-01') + number FROM numbers(60)");
@@ -1012,7 +1007,7 @@ test("S15 [fixture]: last on a Date takes a date as the instant it begins at, 00
   }
 });
 
-test("S15 [fixture]: an instant that is selected and not only compared keeps the type it was given, and is the same instant, whatever zone the session has", () => {
+test("S15 [fixture]: projected timestamp literals and parameters preserve their declared type and instant across session timezones", () => {
   // Its slot is typed in UTC, so where its type is read the printer brings it back: a CAST for a type that names a zone, and
   // through a number, which has no zone, for one that names none. A comparison takes the slot as it is.
   const at = "2026-10-05T14:30:00.250Z";
@@ -1050,7 +1045,7 @@ test("S15 [fixture]: an instant that is selected and not only compared keeps the
   }
 });
 
-test("S25, S26 [fixture]: parameters bind by type, and an omitted one removes its criterion", () => {
+test("S25, S26 [fixture]: parameters bind by type and omitted optional parameters remove their predicates", () => {
   const frame = trades.filter((r) => [r.side.eq(param("side")), r.symbol.isIn(param.optional("symbols")), r.qty.between(param.optional("lo"), param.optional("hi"))]).agg(() => ({ n: count() }));
   const n = (values: Record<string, BindValue>) => db.run(frame.bind(values))[0]?.["n"];
   assert.equal(n({ side: "BUY", symbols: undefined, lo: undefined, hi: undefined }), "3");
@@ -1059,7 +1054,7 @@ test("S25, S26 [fixture]: parameters bind by type, and an omitted one removes it
   assert.equal(n({ side: "BUY", symbols: undefined, lo: 2, hi: 3 }), "2");
 });
 
-test("S26 [fixture]: the server folds a presence flag before it reads the key, and refuses an unset substitution", () => {
+test("S26 [fixture]: ClickHouse folds constant presence flags before primary-key pruning and rejects unset parameter substitutions", () => {
   // What the presence-flag lowering of spec §10 will rely on (experiment E8, decision 0018). 64 symbols, one granule each.
   db.exec("CREATE TABLE market.keyed (sym String, qty UInt32) ENGINE = MergeTree ORDER BY sym SETTINGS index_granularity = 1");
   db.exec("INSERT INTO market.keyed SELECT concat('K', leftPad(toString(number), 2, '0')), number FROM numbers(64)");
@@ -1094,7 +1089,7 @@ test("S26 [fixture]: the server folds a presence flag before it reads the key, a
   assert.throws(() => db.query(`SELECT sum(qty) AS s FROM market.keyed WHERE ${beside.and}`, { sym: "K07" }), /Substitution `_chdf_set_sym` is not set/);
 });
 
-test("S26 [fixture]: an optional parameter left unbound compiles behind its presence flag: sent as omitted or set it gives the rows of the query with the criterion removed or bound, and reads the key as that query does", () => {
+test("S26 [fixture]: unbound optional parameters lower with presence flags matching specialized query results and primary-key granule counts", () => {
   // What `sql()` writes for spec §10's presence flags, on real values.
   const p = (name: string) => param.optional(name);
   const total = (frame: Keyed) => frame.agg((r) => ({ s: r.qty.sum(), n: count() }));
@@ -1184,7 +1179,7 @@ test("S26 [fixture]: an optional parameter left unbound compiles behind its pres
   assert.deepEqual(db.run(either.bind({ b: undefined })), row(2016, 64));
 });
 
-test("S26 [property]: on drawn trees of and, or and not over criteria on optional parameters, what is sent with each set of them gives the rows of the query with the other criteria removed, and reads the key as that query does", () => {
+test("S26 [property]: generated boolean predicate trees with optional parameters match specialized queries in both rows and granule pruning", () => {
   // The server is to make the removal S26 makes (spec §10). Every tree a seed draws is run flagged, once for each set of its
   // parameters, beside the same frame with those bound and the others omitted where it is compiled. Nothing drawn is refused.
   const values: Record<string, BindValue> = { a: "K07", b: 20, c: "K50" };
@@ -1242,7 +1237,7 @@ test("S26 [property]: on drawn trees of and, or and not over criteria on optiona
   assert.ok(guarded >= 12 && negated >= 20 && compared >= 200 && keyRead >= 100, `${guarded} trees with a guard, ${negated} with a not, ${compared} comparisons, ${keyRead} of them where the key cuts the read`);
 });
 
-test("S26 [fixture]: an omitted parameter removes its criterion from a reduction's where, and a where left with nothing restricts nothing", () => {
+test("S26 [fixture]: omitted optional parameters drop predicates from reduction where() clauses", () => {
   // Found by the differential test (test/reference.test.ts): this used to refuse, and to advise the bind that had been made.
   const frame = trades.agg((r) => ({ all: count().where(r.qty.gt(param.optional("lo"))), buys: r.qty.sum().where(r.side.is.BUY.and(r.qty.le(param.optional("hi")))), either: count().where(r.qty.gt(param.optional("lo")).or(r.side.is.SELL)) }));
   assert.deepEqual(db.run(frame.bind({ lo: undefined, hi: undefined })), [{ all: "4", buys: "10", either: "1" }]);
@@ -1273,7 +1268,7 @@ const floatsTable = (() => {
   };
 })();
 
-test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, under distinct, in nunique, and so in valueCounts and distinctValues, whatever the analyzer", () => {
+test("S5 [fixture]: NaN payloads merge into one key and -0 merges with 0 across groupBy, distinct, nunique, valueCounts, and distinctValues", () => {
   const floats = floatsTable();
   // The control: the server keeps a float key by its bits, so the three values of x are six keys, and of s five.
   assert.deepEqual(db.query("SELECT uniqExact(x) AS x, uniqExact(s) AS s, (SELECT count() FROM (SELECT DISTINCT x FROM market.floats110)) AS d FROM market.floats110"), [{ x: "6", s: "5", d: "6" }]);
@@ -1297,7 +1292,7 @@ test("S5 [fixture]: every NaN is one key and -0 is the key 0: as a group key, un
   assert.deepEqual([described.types, described.rows.length], [{ x: "Float64", n: "Nullable(Float64)", s: "Float32", c: "UInt64" }, 3]);
 });
 
-test("S5 [fixture]: a float inside an array or a map that is a key, under distinct or in nunique, is kept by its bits, as it is: S5's rule reaches a float key and not inside one", () => {
+test("S5 [fixture]: floats nested inside Array or Map keys retain bit identity in groupBy, distinct, and nunique (S5 applies to top-level float keys only)", () => {
   db.exec("CREATE TABLE market.inside110 (k UInt8, a Array(Float64), m Map(String, Float64)) ENGINE = Memory");
   db.exec(`INSERT INTO market.inside110 SELECT number + 1,
     [[nan], [reinterpretAsFloat64(reinterpretAsUInt64(nan) + 9223372036854775808)], [reinterpretAsFloat64(reinterpretAsUInt64(nan) + 1)], [0.], [-0.], [1.]][number + 1],
@@ -1326,7 +1321,7 @@ test("S5 [fixture]: a float inside an array or a map that is a key, under distin
   }
 });
 
-test("S2, S3 [fixture]: NaN sorts beside NULL, nearer the values, in both directions; min, max and quantile pass over it, sum and mean carry it, and the counts count it", () => {
+test("S2, S3 [fixture]: NaN sorts adjacent to NULL in both directions; min/max/quantile skip NaN, sum/mean propagate NaN, and counts include it", () => {
   const floats = floatsTable();
   // n at rows 1, 3, 4, 6 and 7 is two NaNs of different bits, 0, 1 and NULL.
   const sorted = (dir: "asc" | "desc", nulls: "first" | "last", enable_analyzer: 0 | 1) =>
@@ -1351,7 +1346,7 @@ test("S2, S3 [fixture]: NaN sorts beside NULL, nearer the values, in both direct
   }
 });
 
-test("S27 [fixture]: isIn is the or of eq, so a zero in its list matches both zeros, written and bound, and NaN is in no list, whatever the analyzer", () => {
+test("S27 [fixture]: float isIn() matches both 0 and -0 (literal or bound) and never matches NaN under both analyzers", () => {
   const floats = floatsTable();
   const ks = (frame: { sql(): unknown }, enable_analyzer: 0 | 1) => db.run(frame as never, { enable_analyzer }).map((row) => row["k"]).sort();
   // The control: the server's IN tells -0 from 0 where = does not.
@@ -1370,7 +1365,7 @@ test("S27 [fixture]: isIn is the or of eq, so a zero in its list matches both ze
   }
 });
 
-test("S27 [fixture]: a list entry that is not a literal, which a plan that arrived as data holds, matches both zeros beside a float, bound or sent later, whatever the analyzer", () => {
+test("S27 [fixture]: non-literal list entries in loaded plans match both 0 and -0 against floats under both analyzers", () => {
   floatsTable();
   const model = catalog(snapshotOf([table("market", "floats110", [["k", "UInt8"], ["x", "Float64"], ["n", "Nullable(Float64)"], ["s", "Float32"]])]));
   const planOf = (on: string, values: object[]) => loadPlan(JSON.stringify({ irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [["k", { kind: "col", name: "k" }]], source: { kind: "filter", source: { kind: "scan", database: "market", table: "floats110", final: false }, predicates: [{ kind: "in", arg: { kind: "col", name: on }, values }] } } }), { mode: "safe" });
@@ -1391,7 +1386,7 @@ test("S27 [fixture]: a list entry that is not a literal, which a plan that arriv
   assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x IN ({z:Float64}) ORDER BY k)", { z: "-0" }), [{ ks: "[5]" }]);
 });
 
-test("S27 [fixture]: a chain of equalities as chdf writes it is not rewritten to IN, which would tell -0 from 0 (#130)", () => {
+test("S27 [fixture]: parenthesized OR chains of float eq() are not rewritten by ClickHouse to IN, preserving 0 == -0 (#130)", () => {
   const floats = floatsTable();
   for (const enable_analyzer of both) {
     // Every or is two operands in parentheses, which the server does not read as one chain.
@@ -1406,7 +1401,7 @@ test("S27 [fixture]: a chain of equalities as chdf writes it is not rewritten to
   assert.deepEqual(flat, [{ ks: onOldAnalyzer() ? "[4,5,6,7]" : "[5,6,7]" }]);
 });
 
-test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written or bound, so its not keeps every row; a list that is not empty gives NULL for NULL, whatever the analyzer", () => {
+test("S27 [fixture]: empty isIn() returns false even for NULL (so negated keeps all rows), while non-empty isIn() returns NULL for NULL", () => {
   db.exec("CREATE TABLE market.nulls110 (k UInt8, v Nullable(Int32)) ENGINE = Memory");
   db.exec("INSERT INTO market.nulls110 VALUES (1, NULL), (2, 1), (3, 2)");
   const nulls = tableRef("market", "nulls110", { k: t.UInt8, v: t.Nullable(t.Int32) });
@@ -1438,7 +1433,7 @@ test("S27 [fixture]: isIn of an empty list holds nothing, NULL included, written
   }
 });
 
-test("S14 [fixture]: the mean of integers is the exact sum over the count and does not wrap, at every width, whatever the session says", () => {
+test("S14 [fixture]: integer mean() avoids overflow across all integer widths regardless of session settings", () => {
   db.exec("CREATE TABLE market.means110 (g UInt8, i8 Int8, u16 UInt16, i32 Int32, u32 UInt32, i64 Int64, u64 UInt64, i128 Int128, u128 UInt128, i256 Int256, u256 UInt256, n Nullable(Int64)) ENGINE = Memory");
   // Group 1: each type's largest value, twice. Group 2: three times 2^53 + 1 and 1, whose mean is exactly 6755399441055745.
   db.exec(`INSERT INTO market.means110 SELECT 1, 127, 65535, 2147483647, 4294967295, 9223372036854775807, 18446744073709551615,
@@ -1463,7 +1458,7 @@ test("S14 [fixture]: the mean of integers is the exact sum over the count and do
   assert.equal(db.typed(frame.sql().sql, wireParams(frame.sql())).types["i64"], "Nullable(Float64)");
 });
 
-test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the query fails with the server's overflow error, whatever the session says", () => {
+test("S13 [fixture]: Decimal sum() up to 38 digits is exact or fails with ClickHouse error 407 regardless of session settings", () => {
   db.exec("CREATE TABLE market.decimals110 (g UInt8, d38 Decimal(38, 10), d19 Decimal(19, 4), d18 Decimal(18, 4)) ENGINE = Memory");
   db.exec(`INSERT INTO market.decimals110 VALUES
     (1, '9999999999999999999999999999.9999999999', '999999999999999.9999', '99999999999999.9999'),
@@ -1510,7 +1505,7 @@ test("S13 [fixture]: the sum of a decimal of up to 38 digits is exact or the que
 const NUMERIC: readonly Record<string, string | number>[] = [{}, { decimal_check_overflow: 0 }, { short_circuit_function_evaluation: "disable" }, { min_count_to_compile_expression: 0 }, { enable_analyzer: 0 }];
 const typesOf = (frame: { sql(): { sql: string } }): Record<string, string> => db.typed(frame.sql().sql, wireParams(frame.sql() as never)).types;
 
-test("S13 [fixture]: the sum, the difference and the product of decimals, and of a decimal beside an integer, are exact, or the query fails with the server's overflow error, whatever the session says", () => {
+test("S13 [fixture]: Decimal add(), sub(), and mul() with decimals or integers are exact or fail with error 407 across numeric settings", () => {
   db.exec("CREATE TABLE market.exact32 (k UInt8, d9 Decimal(9, 2), d18 Decimal(18, 4), d38 Decimal(38, 10), n18 Nullable(Decimal(18, 4)), i32 Int32, u64 UInt64, i128 Int128) ENGINE = Memory");
   db.exec(`INSERT INTO market.exact32 VALUES
     (1, '1.50', '100.01', '2.5', NULL, -8, 3, 7),
@@ -1551,7 +1546,7 @@ test("S13 [fixture]: the sum, the difference and the product of decimals, and of
   assert.deepEqual(typesOf(widened), { a: "Decimal(18, 2)", b: "Decimal(38, 4)", c: "Decimal(76, 10)", cube: "Decimal(76, 40)" });
 });
 
-test("S13 [fixture]: a decimal quotient is rounded half away from zero at its scale, or truncated where a plan says so, and is NULL on a zero divisor, whatever the session says", () => {
+test("S13 [fixture]: Decimal div() rounds half away from zero (or truncates when requested), returns NULL on zero divisor, and fails with 407 on overflow", () => {
   db.exec("CREATE TABLE market.quotients32 (k UInt8, p Decimal(18, 4), q Int32, nq Nullable(Int32), r Decimal(38, 10), s Decimal(38, 38), u UInt64) ENGINE = Memory");
   db.exec(`INSERT INTO market.quotients32 VALUES
     (1, '100.01', 8, 8, '1', '0.5', 18446744073709551615),
@@ -1610,7 +1605,7 @@ test("S13 [fixture]: a decimal quotient is rounded half away from zero at its sc
   }
 });
 
-test("S13 [fixture]: the mean and the wavg of a decimal stay decimal: the exact sum over the count, and the exact sum of the products over the exact sum of the weights, each as a decimal quotient, whatever the session says", () => {
+test("S13 [fixture]: Decimal mean() and wavg() stay Decimal with exact rounding and NULL on empty or zero-weight groups", () => {
   db.exec("CREATE TABLE market.means32 (g UInt8, p Decimal(18, 4), w Nullable(Int32), d Decimal(38, 10), dw Decimal(18, 4)) ENGINE = Memory");
   db.exec(`INSERT INTO market.means32 VALUES
     (1, '100.01', 1, '9999999999999999999999999999.9999999999', '0.5'), (1, '100.02', 2, '9999999999999999999999999999.9999999999', '1.5'), (1, '100.04', NULL, '9999999999999999999999999999.9999999999', '2'),
@@ -1648,7 +1643,7 @@ test("S13 [fixture]: the mean and the wavg of a decimal stay decimal: the exact 
   assert.deepEqual(typesOf(frame), { g: "UInt8", mean: "Nullable(Decimal(38, 4))", wavg: "Nullable(Decimal(38, 4))", by: "Nullable(Decimal(38, 4))", wide: "Nullable(Decimal(38, 10))", where: "Nullable(Decimal(38, 4))", distinct: "Nullable(Decimal(38, 4))", float: "Nullable(Float64)" });
 });
 
-test("S13 [fixture]: a NULL operand is NULL whatever is stored under it: beside the largest values, decimal arithmetic, a quotient, a mean and a wavg do not fail the query for a row whose answer is NULL, whatever the session says", () => {
+test("S13 [fixture]: Decimal arithmetic, div(), mean(), and wavg() ignore garbage payload bytes under NULL operands and never spuriously overflow", () => {
   const MOST9 = "toDecimal32('9999999.99', 2)";
   const MOST38 = "toDecimal128('9999999999999999999999999999.9999999999', 10)";
   const MOST76 = "toDecimal256('999999999999999999999999999999999999999999999999999999999999999999999999.9999', 4)";
@@ -1692,7 +1687,7 @@ test("S13 [fixture]: a NULL operand is NULL whatever is stored under it: beside 
   }
 });
 
-test("S13, S27 [fixture]: a constant the lowering writes is not taken for a parameter's: behind a filter by parameters of a signed type, sent as every scale and as 0 and 1, the reductions and the grouping keys over decimals are right under both analyzers, whatever the session says", () => {
+test("S13, S27 [fixture]: typed compiler constants (toUInt8) avoid old-analyzer parameter aliasing in decimal reductions and group keys", () => {
   db.exec("CREATE TABLE market.behind32 (k Int16, p Decimal(18, 4), q Decimal(38, 10), n Nullable(Decimal(9, 2)), w Decimal(76, 4), i Int32, u UInt64, nu Nullable(UInt256)) ENGINE = Memory");
   db.exec("INSERT INTO market.behind32 VALUES (100, 1.5, 2.25, 3.5, 4.5, 3, 7, 9), (101, 2.5, 1.25, NULL, 0.5, -2, 2, NULL), (102, -3.5, 0.5, 1.25, 1.5, 5, 3, 4)");
   // The controls: what the server does with a bare constant. A parameter is substituted as a conversion of a literal, and for a
@@ -1749,7 +1744,7 @@ test("S13, S27 [fixture]: a constant the lowering writes is not taken for a para
   else assert.deepEqual(db.query(first, wireParams(compiled as never)), due);
 });
 
-test("S14 [fixture]: floordiv rounds toward minus infinity and mod has the divisor's sign; both are NULL on a zero divisor and for the least value of a signed type by -1, whatever the session says", () => {
+test("S14 [fixture]: floordiv() floors toward -Infinity and mod() takes divisor sign, returning NULL on /0 or signed MIN / -1", () => {
   db.exec("CREATE TABLE market.whole32 (k UInt8, a Int32, b Int32, u UInt8, v UInt8, x Float64, y Float64, f Float32, i Int8, j Int8, n Nullable(Int64), m Int64, w Int256, z Int256) ENGINE = Memory");
   db.exec(`INSERT INTO market.whole32 VALUES
     (1, 7, 2, 7, 2, 7.5, 2, 7.5, 7, 2, 7, 2, 7, 2),
@@ -1781,7 +1776,7 @@ test("S14 [fixture]: floordiv rounds toward minus infinity and mod has the divis
   assert.deepEqual(typesOf(frame), { k: "UInt8", q: "Nullable(Int32)", r: "Nullable(Int32)", uq: "Nullable(UInt8)", ur: "Nullable(UInt8)", xq: "Nullable(Float64)", xr: "Nullable(Float64)", fq: "Nullable(Float32)", fr: "Nullable(Float32)", iq: "Nullable(Int8)", ir: "Nullable(Int8)", nq: "Nullable(Int64)", nr: "Nullable(Int64)", wq: "Nullable(Int256)", wr: "Nullable(Int256)", three: "Nullable(Int32)" });
 });
 
-test("S27 [fixture]: a decimal beside an integer, and beside a decimal of other places, compares exactly on every server, whatever the session says (#160)", () => {
+test("S27 [fixture]: Decimal comparisons with integers and differently scaled decimals are exact across numeric settings (#160)", () => {
   db.exec("CREATE TABLE market.beside32 (k UInt8, d9 Decimal(9, 2), d18 Decimal(18, 4), d38 Decimal(38, 10), d76 Decimal(76, 20), i32 Int32, i64 Int64, u64 UInt64, i128 Int128, i256 Int256, s38 Decimal(38, 38), n9 Nullable(Decimal(9, 2))) ENGINE = Memory");
   db.exec(`INSERT INTO market.beside32 VALUES
     (1, '1.5', '1.5', '1.5', '1.5', 2147483646, -9223372036854775808, 18446744073709551615, 170141183460469231731687303715884105727, 57896044618658097711785492504343953926634992332820282019728792003956564819967, '0.5', '1.5'),
@@ -1824,14 +1819,14 @@ test("S27 [fixture]: a decimal beside an integer, and beside a decimal of other 
   }
 });
 
-test("§4.4: value lists are ordinary plans", () => {
+test("§4.4: valueCounts() and distinctValues() compile and run as ordinary frames", () => {
   assert.deepEqual(db.run(trades.valueCounts("symbol")), [{ value: "QQQ", count: "2" }, { value: "SPY", count: "2" }]);
   assert.deepEqual(db.run(trades.valueCounts("side")), [{ value: "BUY", count: "3" }, { value: "SELL", count: "1" }]);
   assert.deepEqual(db.run(trades.distinctValues("venue")), [{ value: "ARCA" }, { value: "NYSE" }, { value: null }]);
   assert.deepEqual(db.run(trades.distinctValues("venue", { dropNull: true })), [{ value: "ARCA" }, { value: "NYSE" }]);
 });
 
-test("S19, S25, S26 [fixture]: a search matches text by character, in either case unless told, on a String, a LowCardinality, a FixedString and an Enum's labels, and an omitted parameter takes it away", () => {
+test("S19, S25, S26 [fixture]: search option matches String, LowCardinality, FixedString, and Enum labels by Unicode characters with optional case sensitivity and parameter omission", () => {
   db.exec("CREATE TABLE market.words (id UInt8, s String, lc LowCardinality(Nullable(String)), fx FixedString(6), e Enum8('Élan' = 1, 'ÉTÉ' = 2, 'beta' = 3)) ENGINE = Memory");
   db.load("market.words", [
     { id: 1, s: "Éclair", lc: "Straße", fx: "ab", e: "Élan" },
@@ -1897,7 +1892,7 @@ test("S19, S25, S26 [fixture]: a search matches text by character, in either cas
   assert.equal(code(() => words.distinctValues("s", { search: param("q") }).bind({ q: 3 }).sql()), "E-TYPE");
 });
 
-test("L8, L11 [fixture]: fn, aggFn and sql lower to the server function they name and to the program's text, every value in them a parameter, held to the server's list, whatever the analyzer (§5.5)", () => {
+test("L8, L11 [fixture]: fn, aggFn, and sql escape hatches validate against the catalog function list, parameterize all values, and respect safe-mode loading (§5.5)", () => {
   // The catalog of the trades, pulled from this engine with its functions: what a call is checked against (§3.1 rule 8).
   const model = catalog(pull(db, ["market"], { pulledAt: "2026-11-29T00:00:00Z", stats: false })) as any;
   const ours = model.db.market.trades;
@@ -1956,7 +1951,7 @@ test("L8 [fixture]: hostile values and hostile names reach the server intact", (
   assert.deepEqual(db.run(odd.filter((r) => r["2024"].eq(1)).select("http.route", "then", "sel`ect")), [{ "http.route": "/a", then: "x", "sel`ect": "7" }]);
 });
 
-test("§3.1 rule 3, L8: canonical text survives the wire, for every type that takes a literal", () => {
+test("§3.1 rule 3, L8: canonical literal encodings survive wire transport for every supported type", () => {
   // The value as written, its canonical text, and the server's own text for what it received.
   const cases: readonly (readonly [type: unknown, value: unknown, canon: string, server: string])[] = [
     [t.Int8, -128, "-128", "-128"],
@@ -2028,10 +2023,10 @@ test("§3.1 rule 3, L8: canonical text survives the wire, for every type that ta
     [t.DateTime64(3, "UTC"), "0000-12-31T23:59:59.999Z"], [t.DateTime("UTC"), "0050-01-01T00:00:00Z"]] as const) {
     assert.throws(() => lit(value as never, type as never), /^ChdfError: E-TYPE: .* is outside the range of DateTime/, `${inspect(value)} as ${type.text}`);
   }
-  assert.deepEqual(db.query("SELECT toString(toUnixTimestamp({a:DateTime('UTC')})) AS below, toString(toUnixTimestamp({b:DateTime('UTC')})) AS above", { a: "1900-01-01 00:00:00", b: "2300-01-01 00:00:00" }), [{ below: "0", above: "4294967295" }], "if this fails the server no longer clamps, and only this line goes");
+  assert.deepEqual(db.query("SELECT toString(toUnixTimestamp({a:DateTime('UTC')})) AS below, toString(toUnixTimestamp({b:DateTime('UTC')})) AS above", { a: "1900-01-01 00:00:00", b: "2300-01-01 00:00:00" }), [{ below: "0", above: "4294967295" }], "if this fails, ClickHouse no longer silently clamps out-of-range DateTime parameters");
 });
 
-test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a list (decisions/0023)", () => {
+test("L8 [fixture]: Float64 and Float32 literals and lists round-trip bit-for-bit across the wire (decisions/0023)", () => {
   // A float travels as its canonical text, in a slot of its own type. That is exact only if the server reads float
   // text exactly: ClickHouse 26.3 did not (of floats drawn like these, three in ten arrived one unit in the last place
   // off, and 5e-324 arrived as 0: issue #89, decisions/0014), and the baseline, 26.8, does. This is the pin of that, on
@@ -2098,7 +2093,7 @@ test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a l
   assert.equal(found("s", [...singles.values()]), String(s.length));
   const nearD = beside(doubles, double);
   const nearS = beside(singles, (bits) => single(Number(bits)));
-  assert.ok(nearD.length > 3800 && nearS.length > 3800, "nearly every value has two neighbours that are not in the table");
+  assert.ok(nearD.length > 3800 && nearS.length > 3800, "nearly every sample float should have adjacent bit patterns absent from the table");
   assert.equal(found("d", nearD), "0");
   assert.equal(found("s", nearS), "0");
   // And a level between 0 and 1, where an aggregate function takes it: a constant to the server, old analyzer and new.
@@ -2107,7 +2102,7 @@ test("L8 [fixture]: every float arrives as itself, bit for bit, alone and in a l
   }
 });
 
-test("L8, S25 [fixture]: a bound list reaches the server as a list of its type, numbers included", () => {
+test("L8, S25 [fixture]: bound parameter arrays reach ClickHouse with their exact element types (rejecting NaN in isIn)", () => {
   const qty = (list: BindValue, on: "qty" | "price" | "symbol" | "ts") =>
     db.run(trades.filter((r) => (r[on] as typeof r.qty).isIn(param("list"))).bind({ list }).select("qty").sortBy("qty")).map((row) => row["qty"]);
   assert.deepEqual(qty([1, 5, 4_000_000_000], "qty"), ["1", "5"]);
@@ -2122,7 +2117,7 @@ test("L8, S25 [fixture]: a bound list reaches the server as a list of its type, 
   assert.deepEqual(qty([], "qty"), []);
 });
 
-test("L8 [fixture]: every value in the injection corpus reaches the server as itself", () => {
+test("L8 [fixture]: every valid injection-corpus string round-trips intact as a String or Enum literal", () => {
   db.exec("CREATE TABLE market.canary (n UInt8) ENGINE = Memory");
   db.exec("INSERT INTO market.canary VALUES (1)");
   const values = corpus.filter((entry) => !/\p{Surrogate}/u.test(entry));
@@ -2138,7 +2133,7 @@ test("L8 [fixture]: every value in the injection corpus reaches the server as it
   assert.deepEqual(db.query("SELECT n FROM market.canary"), [{ n: "1" }]);
 });
 
-test("L8 [fixture]: every name in the injection corpus that is a name reaches the server as itself", () => {
+test("L8 [fixture]: every valid injection-corpus identifier round-trips intact as an alias and table column", () => {
   const names = corpus.filter((entry) => entry !== "" && !entry.includes("\0") && !/\p{Surrogate}/u.test(entry));
   // As an alias.
   for (const name of names) {
@@ -2168,7 +2163,7 @@ function near(rows: readonly Record<string, string | null>[], due: readonly Reco
       const ok = want === null || got === null ? got === want
         : typeof want === "string" ? (want === "nan" ? /^-?nan$/.test(got) : got === want)
         : Number(got) === want || Math.abs(Number(got) - want) <= 1e-12 * Math.max(Math.abs(want), Math.abs(Number(got)));
-      assert.ok(ok, `${what}, row ${i}, ${name}: ${JSON.stringify(got)} where ${JSON.stringify(want)} is due`);
+      assert.ok(ok, `${what}, row ${i}, ${name}: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
     }
   });
 }
@@ -2192,7 +2187,7 @@ const measured = (r: any) => ({
   c1: r.x.cov(r.y), c0: r.x.cov(r.y, { ddof: 0 }), r: r.x.corr(r.y), wx: r.x.wavg(r.w), wi: r.i.wavg(r.w), m2: r.x.sum({ minCount: 2 }), sn: r.w.sumOrNull(),
 });
 
-test("S12, S3, S4, S21 [fixture]: var, std and cov are NULL below ddof + 1 values and corr below two pairs, NaN where a value is NaN or the one value is infinite, over the pairs where both are present; wavg is Σ(x·w)/Σw over them; sum({ minCount }) and sumOrNull() are NULL below their count, whatever the settings (decision 0041)", () => {
+test("S12, S3, S4, S21 [fixture]: var, std, cov, corr, wavg, sum({ minCount }), and sumOrNull handle thresholds, NULLs, NaN/Inf, and empty inputs across settings (decision 0041)", () => {
   const { stats: table, none } = stats();
   const frame = table.groupBy("g").agg(measured as never).sortBy("g");
   // By hand, group by group (x; the pairs of x and y; the pairs of x and w):
@@ -2225,7 +2220,7 @@ test("S12, S3, S4, S21 [fixture]: var, std and cov are NULL below ddof + 1 value
   assert.equal(types["sn"], "Nullable(Int64)");
 });
 
-test("S21 [fixture]: the sample of cov, corr and wavg is the rows where both arguments are present, not each argument's own values (decision 0041)", () => {
+test("S21 [fixture]: cov(), corr(), and wavg() operate on joint non-NULL pairs rather than marginal non-NULL values (decision 0041)", () => {
   db.exec("CREATE TABLE market.joint (x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
   db.exec("INSERT INTO market.joint VALUES (1, NULL), (NULL, 2), (2, 3), (4, 7)");
   const joint = tableRef("market", "joint", { x: t.Nullable(t.Float64), y: t.Nullable(t.Float64) });
@@ -2235,7 +2230,7 @@ test("S21 [fixture]: the sample of cov, corr and wavg is the rows where both arg
   for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), [{ c1: 4, c0: 2, r: 1, w: 3.4 }], JSON.stringify(settings));
 });
 
-test("S5 [fixture]: a reduction under distinct is over the distinct values of its argument, or pairs of its arguments, where every NaN is one value and -0 is 0, after its where (decision 0041)", () => {
+test("S5 [fixture]: distinct() on reductions deduplicates after where() with NaN-folding and -0 == 0 normalization (decision 0041)", () => {
   db.exec("CREATE TABLE market.distincts (g String, x Nullable(Float64), y Float64, k UInt8) ENGINE = Memory");
   db.exec(`INSERT INTO market.distincts VALUES ('z', 1, 2, 1), ('z', 1, 2, 1), ('z', 2, 3, 1), ('z', 0, 1, 1), ('z', -0., 1, 1), ('z', 1000, 1000, 0),
     ('n', nan, 5, 1), ('n', reinterpretAsFloat64(bitOr(reinterpretAsUInt64(nan), 9223372036854775808)), 5, 1), ('n', 1, 1, 1)`);
@@ -2258,7 +2253,7 @@ test("S5 [fixture]: a reduction under distinct is over the distinct values of it
   for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
 });
 
-test("S14 [fixture]: wavg of integers does not wrap: at the ends of Int64 and UInt64 it is what the values give as Float64 (decision 0041)", () => {
+test("S14 [fixture]: integer wavg() avoids 64-bit overflow at Int64/UInt64 extremes by computing in Float64 (decision 0041)", () => {
   db.exec("CREATE TABLE market.weights (x Int64, w Int64, u UInt64, v UInt64) ENGINE = Memory");
   db.exec("INSERT INTO market.weights VALUES (9223372036854775807, 9223372036854775807, 18446744073709551615, 18446744073709551615), (9223372036854775807, 9223372036854775807, 0, 1)");
   const table = tableRef("market", "weights", { x: t.Int64, w: t.Int64, u: t.UInt64, v: t.UInt64 });
@@ -2266,7 +2261,7 @@ test("S14 [fixture]: wavg of integers does not wrap: at the ends of Int64 and UI
   for (const settings of REDUCTION_SETTINGS) near(db.run(table.agg((r) => ({ a: r.x.wavg(r.w), b: r.u.wavg(r.v) })), settings), [{ a: 2 ** 63 - 1, b: (2 ** 64 - 1) ** 2 / 2 ** 64 }], JSON.stringify(settings));
 });
 
-test("S11, S14 [fixture]: wavg computes in Float64 from its values as Float64, an integer too: past 2^53 it is not the quotient of the exact sums, a float weighted by integers keeps its fraction, and under distinct two integers one Float64 stands for are two pairs (decision 0041, E19)", () => {
+test("S11, S14 [fixture]: wavg() converts integer arguments to Float64 while distinct wavg() deduplicates exact integer pairs past 2^53 (decision 0041, E19)", () => {
   db.exec("CREATE TABLE market.rounding (g String, x Int64, w Int64, f Float64) ENGINE = Memory");
   db.exec(`INSERT INTO market.rounding VALUES ('cancel', 7, -9223372036854775807, 0.5), ('cancel', 3, 9223372036854775806, 1.5),
     ('past', 1, 9007199254740993, 0.5), ('past', 0, 1, 1.5),
@@ -2291,7 +2286,7 @@ test("S11, S14 [fixture]: wavg computes in Float64 from its values as Float64, a
   for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
 });
 
-test("S12, S11 [fixture]: var, std, cov and corr of a Decimal take its values as Float64, at 18 digits and at 38 (decision 0041)", () => {
+test("S12, S11 [fixture]: var(), std(), cov(), and corr() evaluate Decimal(18) and Decimal(38) inputs as Float64 (decision 0041)", () => {
   db.exec("CREATE TABLE market.decimals (x Decimal(18, 4), y Nullable(Decimal(38, 10))) ENGINE = Memory");
   db.exec("INSERT INTO market.decimals VALUES (1.5, 2), (2.5, 3), (4, 7), (100, NULL)");
   const table = tableRef("market", "decimals", { x: t.Decimal(18, 4), y: t.Nullable(t.Decimal(38, 10)) });
@@ -2305,7 +2300,7 @@ test("S12, S11 [fixture]: var, std, cov and corr of a Decimal take its values as
   for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
 });
 
-test("§10 staging [fixture]: a measure decision 0041 lowered stands in HAVING, as a sort key, and as the only measure of a reduction of every row a projection follows, as it is written (decision 0039)", () => {
+test("§10 staging [fixture]: lowered statistical measures work in HAVING, ORDER BY, and post-agg projections with expected stage counts (decision 0039)", () => {
   // trades: SPY at 10 and 20, QQQ at 30 and 40: each a sample variance of 50; all four prices 166 2/3.
   const grouped = trades.groupBy("symbol").agg((r) => ({ v: r.price.var(), s: r.price.std({ ddof: 0 }) }));
   const having = grouped.filter((r) => r.v.gt(40)).sortBy("symbol");
@@ -2353,7 +2348,7 @@ const orderedTable = (() => {
   };
 })();
 
-test("S1, S2, S3, S4 [fixture]: first and last are the value of the first and the last row in the order that has one: NULL skipped, NaN a value, NULL and NaN where S2 places them in each direction, an Enum, a UUID and an address in the server's order, every key in one tuple; nothing gives NULL; whatever the settings (decision 0058)", () => {
+test("S1, S2, S3, S4 [fixture]: first() and last() pick non-NULL ordered values across S2 NULL/NaN/Enum/UUID/IPv6 sort keys and return NULL when empty (decision 0058)", () => {
   const table = orderedTable();
   // n identifies the row a pick came from. By hand, from the rows above:
   //   k asc, NULLs last:   -inf (6), -0 and 0 (4, 5: one value, by n), 1 (3), NaN (2), NULL (1)
@@ -2391,7 +2386,7 @@ test("S1, S2, S3, S4 [fixture]: first and last are the value of the first and th
   assert.deepEqual(db.typed(compiled.sql, wireParams(compiled)).types, { n: "Nullable(UInt8)", u: "Nullable(UUID)", k: "Nullable(Float64)" });
 });
 
-test("S1, S3, S4 [fixture]: ewm is Σ wᵢxᵢ / Σ wᵢ over the rows with a value, wᵢ = 2^(−dᵢ/h), with dᵢ the rows with a value after row i, or the time from row i to the last of them on the first key of the order, a row with no time skipped; NaN carries; nothing gives NULL; whatever the settings (decision 0058)", () => {
+test("S1, S3, S4 [fixture]: ewm() computes row-count and time-decay exponentially weighted means, skipping NULLs, propagating NaN, and returning NULL when empty (decision 0058)", () => {
   const table = orderedTable();
   const ewm = (xs: readonly number[], ds: readonly number[], h: number): number => {
     const ws = ds.map((d) => 2 ** (-d / h));
@@ -2440,7 +2435,7 @@ const turnedTable = (() => {
   };
 })();
 
-test("S1, S2, S5 [fixture]: first, last and ewm over an order whose keys go in both directions: a key against the first key's direction sorts the other way at the ends of its range and either side of zero, its NULLs and NaNs where S2 places them whichever way it goes, its ties broken by the next key; whatever the settings (#210)", () => {
+test("S1, S2, S5 [fixture]: first(), last(), and ewm() handle mixed asc/desc orderBy keys across all types, boundaries, NULLs, NaNs, and tie-breakers (#210)", () => {
   const by = (...keys: unknown[]) => ({ orderBy: keys });
   // Of the turned table, by hand: each key descending puts row 2 first and row 1 last, and over rows 3 and 4 it puts first the row
   // whose key is larger: 3 for the Date, the DateTime, the decimal, the address, the Int128 and the Enum, and 4 for the Date32,
@@ -2498,7 +2493,7 @@ test("S1, S2, S5 [fixture]: first, last and ewm over an order whose keys go in b
   }
 });
 
-test("S5, S18, S21 [fixture]: over a partition, a reduction is its kernel over the rows of the row's partition, a NULL key one partition and a float key by what it means; a composite's sample is joint unless said; a filter before restricts the window's input and one after its output; whatever the settings (#253)", () => {
+test("S5, S18, S21 [fixture]: over() partitioned windows obey S5 float/NULL keys, joint vs perLeaf support, and pre/post-window filter staging (#253)", () => {
   db.exec("CREATE TABLE market.windowed (n UInt8, g Nullable(String), f Nullable(Float64), x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
   db.exec("INSERT INTO market.windowed VALUES (1, 'a', 0, 1, 10), (2, 'a', -0., 2, NULL), (3, NULL, nan, 3, 30), (4, NULL, nan, NULL, 40), (5, 'b', 0, 5, 50)");
   const w = tableRef("market", "windowed", { n: t.UInt8, g: t.Nullable(t.String), f: t.Nullable(t.Float64), x: t.Nullable(t.Float64), y: t.Nullable(t.Float64) });
@@ -2533,7 +2528,7 @@ test("S5, S18, S21 [fixture]: over a partition, a reduction is its kernel over t
   }
 });
 
-test("S1, S2, S21 [fixture]: a running reduction is its kernel over the rows of its partition from the first in its order to the row, NULL and NaN placed as S2 places them in either direction; a composite's sample is joint unless said; whatever the settings (#254)", () => {
+test("S1, S2, S21 [fixture]: cum() running windows follow S2 NULL/NaN ordering in both directions and joint vs perLeaf composite support (#254)", () => {
   db.exec("CREATE TABLE market.running (n UInt8, g String, k Nullable(Float64), x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
   db.exec("INSERT INTO market.running VALUES (1, 'a', 3, 1, 10), (2, 'a', NULL, NULL, 20), (3, 'a', 1, 4, 40), (4, 'b', nan, 8, 80), (5, 'b', -1, 32, 320), (6, 'b', 2, 16, 160)");
   // n tells the rows apart, so an order that ends with it is total (S1); k tells them apart too, so n never decides.
@@ -2566,7 +2561,7 @@ test("S1, S2, S21 [fixture]: a running reduction is its kernel over the rows of 
   }
 });
 
-test("S1, S2, S4, S21 [fixture]: a rolling reduction over rows is its kernel over the row and the n − 1 before it in its partition's order, NULL below minPeriods rows of its joint sample whatever the support; whatever the settings (#255)", () => {
+test("S1, S2, S4, S21 [fixture]: roll({ rows }) windows obey partition ordering, minPeriods on joint sample, and joint vs perLeaf support (#255)", () => {
   db.exec("CREATE TABLE market.rolling (n UInt8, g String, k Nullable(Float64), x Nullable(Float64), y Nullable(Float64)) ENGINE = Memory");
   db.exec("INSERT INTO market.rolling VALUES (1, 'a', 3, 1, 10), (2, 'a', NULL, NULL, 20), (3, 'a', 1, 4, 40), (4, 'b', nan, 8, 80), (5, 'b', -1, 32, 320), (6, 'b', 2, 16, 160)");
   const w = tableRef("market", "rolling", { n: t.UInt8, g: t.String, k: t.Nullable(t.Float64), x: t.Nullable(t.Float64), y: t.Nullable(t.Float64) }).expect(law.unique("n"), { assume: true });
@@ -2598,7 +2593,7 @@ test("S1, S2, S4, S21 [fixture]: a rolling reduction over rows is its kernel ove
   }
 });
 
-test("S1, S2, S5 [fixture]: under over, rowNumber numbers the rows of a partition in a total order, rank gives rows that tie the place of the first of them and denseRank one more than the places before them, NULL and NaN placed as S2 places them and the two zeros one value; whatever the settings (#256)", () => {
+test("S1, S2, S5 [fixture]: rowNumber(), rank(), and denseRank() under over() obey S2 NULL/NaN ordering and treat -0 and 0 as tied (#256)", () => {
   db.exec("CREATE TABLE market.ranked (n UInt8, g String, x Nullable(Float64)) ENGINE = Memory");
   db.exec("INSERT INTO market.ranked VALUES (1, 'a', 1), (2, 'a', 1), (3, 'a', NULL), (4, 'a', nan), (5, 'a', nan), (6, 'a', -0.), (7, 'a', 0), (8, 'b', 2), (9, 'b', NULL), (10, 'b', 2)");
   const w = tableRef("market", "ranked", { n: t.UInt8, g: t.String, x: t.Nullable(t.Float64) }).expect(law.unique("n"), { assume: true });
@@ -2630,7 +2625,7 @@ test("S1, S2, S5 [fixture]: under over, rowNumber numbers the rows of a partitio
   }
 });
 
-test("S1, S5 [fixture]: an order by a float key that grouping proved unique is total on the engine: the zeros are one group and the NaNs another, which the order's tuple places as S2 does, NULL apart, whatever the settings (decision 0058)", () => {
+test("S1, S5 [fixture]: post-groupBy float keys satisfy total-order requirements for first()/last() with S5 merging and S2 ordering (decision 0058)", () => {
   const floats = floatsTable();
   // Of x: NaN in three bit patterns (k 1 to 3, max 3), 0 and -0 (4, 5: max 5), 1 (6, 7: max 7). Of n: NaN (1, 3: 3), NULL (2, 7: 7), 0 and -0 (4, 5: 5), 1 (6).
   const of = (key: "x" | "n") => floats.groupBy(key).agg((r: any) => ({ m: r.k.max() }));
@@ -2758,7 +2753,7 @@ test("A18 [fixture]: when(), fillNull(), isNaN(), nanToNull(), and Frame.nanToNu
   ]);
 });
 
-test("A18 [fixture]: casts beyond widening (Float32, narrowing ints, string->number, Date->Date32) fail loudly past range and refuse silent-clamp casts by name (#240)", () => {
+test("A18 [fixture]: casts beyond widening (Float32, narrowing ints, string->number, Date->Date32) fail loudly out of range and reject silent-clamp casts with E-CAPABILITY (#240)", () => {
   db.exec("CREATE TABLE market.a18_cast (k UInt8, i Int32, ni Nullable(Int32), f Float64, s String, ns Nullable(String), d Decimal(9, 2), dt Date, dt32 Date32) ENGINE = Memory");
   db.exec("INSERT INTO market.a18_cast VALUES (1, 100, 127, 1.5, '42', '3.5', 12.75, '2026-01-01', '1969-12-31'), (2, 200, NULL, 1e300, 'abc', 'aa', -3.25, '1970-01-01', '2026-01-01')");
   const tbl = tableRef("market", "a18_cast", { k: t.UInt8, i: t.Int32, ni: t.Nullable(t.Int32), f: t.Float64, s: t.String, ns: t.Nullable(t.String), d: t.Decimal(9, 2), dt: t.Date, dt32: t.Date32 });
@@ -3337,7 +3332,7 @@ test("S15/buckets, S16 [fixture]: resample() lowers left/right labels across DST
   }
 });
 
-test("S15/buckets, S16 [fixture]: resample() fill policies (zero, locf, linear) and stalenessCap hold S5 by-keys (NULL, NaN, -0), present NULL measures, calendar-month time interpolation, empty input, and downstream verbs under join_use_nulls = 0 and 1 (#230)", () => {
+test("S15/buckets, S16 [fixture]: resample() fill policies (zero, locf, linear) and stalenessCap preserve S5 group keys (NULL, NaN, -0), present NULL measures, calendar-month time interpolation, empty input, and downstream verbs under join_use_nulls = 0 and 1 (#230)", () => {
   db.exec(
     "CREATE TABLE market.t2_rs_fill (ts DateTime('UTC'), grp Nullable(Float64), tag Nullable(String), qty Int32, px Nullable(Float64), dec Decimal(9, 2)) ENGINE = Memory",
   );
@@ -3532,7 +3527,7 @@ test("S15/buckets, S16 [fixture]: resample() fill policies (zero, locf, linear) 
   }
 });
 
-test("S1, S10 [fixture]: shift(), diff(), pctChange(), and latestBy() hold S1 order, S2 NULL/NaN placement, S5 key identity, S10 single-row atomicity + fallback tie-break, and S18 staging (#232)", () => {
+test("S1, S10 [fixture]: shift(), diff(), pctChange(), and latestBy() enforce S1 ordering, S2 NULL/NaN placement, S5 key identity, S10 single-row atomicity + fallback tie-break, and S18 staging (#232)", () => {
   // 1) shift(), diff(), pctChange(): lag/lead/0/huge, mixed-direction orderBy, S2 NULL/NaN, S5 partitions, decimals, floats (-0/NaN/0), LowCardinality, Enum, §8.5 defaults, S18 filter-after-shift, sequential shift.
   db.exec(
     "CREATE TABLE market.t4_shift (grp Nullable(Float64), ts Nullable(Float64), seq Int32, px Float64, dec Decimal(9, 2), tag LowCardinality(Nullable(String)), side Enum8('BUY' = 1, 'SELL' = 2)) ENGINE = Memory",
@@ -3687,7 +3682,7 @@ test("S1, S10 [fixture]: shift(), diff(), pctChange(), and latestBy() hold S1 or
   ]);
 });
 
-test("S17 [fixture]: roll() over time holds (t - w, t] vs [t - w, t], same-timestamp peers, Date/Date32/DateTime/DateTime64(9) boundaries, DST physical instants, Nullable time isolation, S5 partitions, minPeriods + joint/perLeaf (S21), and §8.5 default on (#259)", () => {
+test("S17 [fixture]: roll() over time enforces (t - w, t] vs [t - w, t], same-timestamp peers, Date/Date32/DateTime/DateTime64(9) boundaries, DST physical instants, Nullable time isolation, S5 partitions, minPeriods + joint/perLeaf (S21), and §8.5 default on (#259)", () => {
   // 1) DateTime64(9, 'UTC'): exact nanosecond boundaries, same-timestamp peers, closed: "right" vs "both", S5 float partitions (0/-0, NaN, NULL).
   db.exec(
     "CREATE TABLE market.t3e_ns (id Int32, grp Nullable(Float64), ts DateTime64(9, 'UTC'), qty Int32, px Nullable(Float64)) ENGINE = Memory",

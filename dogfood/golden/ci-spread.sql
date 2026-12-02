@@ -1,4 +1,4 @@
--- ci-spread: How steady is each workflow's run time: the spread of its durations, and how many different durations it has had?
+-- ci-spread: How variable is each workflow's runtime (standard deviation and distinct duration count)?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

@@ -1,12 +1,11 @@
-// Issue #26: the whole builder surface of the contracts, as plan nodes.
+// Issue #26: full contract builder surface as IR plan nodes.
 //
-// What a builder owes: it checks what it is handed, makes the node the contracts
-// name, works out the schema of the result, and is pure and immutable. What it
-// does not owe is SQL: a node with no lowering yet refuses in `sql()`, by name.
-// So these tests are about plans. Each plan loads back from its bytes as itself
-// (L11), the loader reads exactly what the builders write and nothing more, and
-// L1, L2 and L10 hold over all of it. test/builders.ts holds the plans and the
-// checks of the three laws, in a form a browser can run (tools/browsers.ts).
+// Each builder validates its inputs, constructs the specified IR node, computes
+// the resulting schema, and stays pure and immutable. Unlowered nodes throw
+// E-CAPABILITY when sql() is called. These tests verify plan construction,
+// canonical round-tripping through loadPlan (L11), schema agreement between
+// builders and loader, and L1/L2/L10 invariants. Shared browser-runnable
+// fixtures live in test/builders.ts (invoked via tools/browsers.ts).
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -34,7 +33,7 @@ const canonicalize = chdf.canonicalize as unknown as (plan: unknown) => string;
 const planHash = chdf.planHash as unknown as (plan: unknown) => string;
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Rt = { readonly text: string; readonly nullable: boolean; readonly kind: string; readonly hint?: readonly string[] };
-/** A frame and an expression as the implementation makes them: what a builder worked out, which the public types do not show. */
+/** Helpers exposing internal builder metadata not present on public contract types. */
 const cols = (frame: AnyFrame): readonly Col[] => (frame as unknown as { cols: readonly Col[] }).cols;
 const typeOf = (rt: Rt): string => (rt.nullable ? `Nullable(${rt.text})` : rt.text);
 const schema = (frame: AnyFrame): string[] => cols(frame).map((col) => `${col.name}: ${typeOf(col.rt)}`);
@@ -42,7 +41,7 @@ const inside = (expr: unknown): { rt: Rt; grain: string; node: { kind: string } 
 const typed = (expr: unknown): string => `${inside(expr).grain} ${typeOf(inside(expr).rt)}`;
 const bytes = (frame: AnyFrame): string => canonicalize(frame.toIR());
 
-/** The code a call refuses with, or what it returned. */
+/** Returns the ChdfError code thrown by attempt(), or "no error" if it succeeds. */
 function code(attempt: () => unknown): string {
   try {
     attempt();
@@ -52,7 +51,7 @@ function code(attempt: () => unknown): string {
   }
   return "no error";
 }
-/** `sql()` as text, or the refusal. */
+/** Returns compiled SQL text or the ChdfError prefix before " is specified". */
 function compiled(attempt: () => { sql: string }): string {
   try {
     return attempt().sql;
@@ -63,52 +62,52 @@ function compiled(attempt: () => { sql: string }): string {
 }
 const sqlOf = (frame: AnyFrame): string => compiled(() => (frame as unknown as { sql(): { sql: string } }).sql());
 
-// ---- the laws ------------------------------------------------------------------------
+// ---- laws ----------------------------------------------------------------------------
 
-test("L1 [fixture]: nothing a builder makes is thenable, awaiting it yields it, and building makes no request", async () => {
-  assert.ok(Object.keys(frames).length > 100, "every use of a built member, and every option of the new ones");
+test("L1 [fixture]: built frames and expressions are non-thenable and make no network requests", async () => {
+  assert.ok(Object.keys(frames).length > 100, "covers every built member and option combination");
   assert.deepEqual(await checkL1(), []);
 });
 
-test("L2 [fixture]: every namespace a builder makes, and each row a join hands its callback, is frozen, has no prototype and holds its columns as data", () => {
+test("L2 [fixture]: builder namespaces and join row proxies are frozen null-prototype objects with own data properties", () => {
   assert.deepEqual(checkL2(), []);
 });
 
-test("L2 [fixture]: the order of the columns is cols, never the keys of c, through every verb", () => {
-  // checkL2 holds each verb to its order on a table whose integer-like column is not first. This is the premise.
+test("L2 [fixture]: column order follows cols rather than Object.keys(c) across every verb", () => {
+  // JS puts array-index keys ("2024") first in Object.keys(c), while cols preserves declaration order.
   const wide = odd();
   assert.equal(Object.keys(wide.c)[0], "2024");
   assert.equal(cols(wide)[0]!.name, "then");
   assert.deepEqual(cols(wide.nanToNull()).map((col) => col.name), cols(wide).map((col) => col.name));
 });
 
-test("L10 [fixture]: the whole builder surface runs with fetch, Date.now, Math.random, the timers and storage replaced by traps, and a builder that needs one is caught", () => {
+test("L10 [fixture]: builder surface succeeds when fetch, clocks, randomness, timers, and storage throw", () => {
   const found = checkL10();
   assert.deepEqual(found.wrong, []);
-  assert.deepEqual(found.unguarded, [], "every forbidden name could be replaced in this runtime");
-  assert.deepEqual(found.caught, Object.keys(controls), "each control touches one forbidden thing, and each was seen");
+  assert.deepEqual(found.unguarded, [], "all forbidden globals were successfully trapped");
+  assert.deepEqual(found.caught, Object.keys(controls), "every control trap triggered as expected");
   assert.deepEqual(found.caught, ["fetch", "Date.now", "new Date()", "Math.random", "setTimeout", "setInterval", "localStorage", "sessionStorage", "indexedDB"]);
 });
 
-test("L10 [fixture]: the same in a process where they do not exist, removed before the library is loaded", () => {
+test("L10 [fixture]: builder surface succeeds in a process with ambient IO, clock, and timer globals removed", () => {
   const run = (...args: string[]): { status: number | null; out: { gone: boolean; frames: number; caught: string[]; wrong: string[] } } => {
     const child = spawnSync(process.execPath, ["test/removed.ts", ...args], { encoding: "utf8" });
     assert.match(child.stdout, /^\{.*\}\n$/, child.stderr);
     return { status: child.status, out: JSON.parse(child.stdout) as never };
   };
   const clean = run();
-  assert.equal(clean.out.gone, true, "fetch, the timers, storage, Date.now and Math.random are undefined there");
+  assert.equal(clean.out.gone, true, "fetch, timers, storage, Date.now, and Math.random must be undefined");
   assert.deepEqual(clean.out.wrong, []);
   assert.equal(clean.status, 0);
   assert.equal(clean.out.frames, Object.keys(frames).length);
   assert.deepEqual(clean.out.caught, Object.keys(controls));
-  // The check can fail: one more builder, which sets a timer, and the same process says so.
+  // Positive control: adding a timer call causes the subprocess check to fail.
   const control = run("--control");
   assert.equal(control.status, 1);
   assert.deepEqual(control.out.wrong, ["the control: ReferenceError: setTimeout is not defined"]);
 });
 
-// ---- builder and loader, in step -----------------------------------------------------
+// ---- builder and loader agreement ----------------------------------------------------
 
 const everyNode = (value: unknown, visit: (node: Record<string, Json>, key: string) => void, key = ""): void => {
   if (Array.isArray(value)) value.forEach((item) => everyNode(item, visit, key));
@@ -127,12 +126,12 @@ const sources = new Map<string, readonly Col[]>(([
   ["x.y", cols(tableRef("x", "y", { then: t.String, constructor: t.String, ["__proto__"]: t.String, c: t.String, filter: t.Float64, join: t.String, "http.route": t.String, "2024": t.UInt8, is: t.String }))],
 ] as const).map(([name, columns]) => [sourceKey(...(name.split(".") as [string, string])), columns]));
 
-test("L11 [fixture]: every plan a builder makes is a permalink: it loads from its bytes as the same plan, frozen, with the same hash, and compiles or refuses as the built one does", () => {
+test("L11 [fixture]: every built plan round-trips through loadPlan frozen with identical bytes, planHash, and SQL compilation", () => {
   for (const [name, make] of Object.entries(frames)) {
     const frame = make();
     const plan = frame.toIR();
     const text = canonicalize(plan);
-    // Safe mode reads a server function its caller allows, and no raw fragment (L11).
+    // Safe mode allows allowlisted ClickHouse functions and rejects raw SQL fragments (L11).
     const named: string[] = [];
     let raw = false;
     everyNode(plan, (node) => ((node["kind"] === "call" || node["kind"] === "aggCall") && named.push(node["fn"] as string), (raw ||= node["kind"] === "raw" || node["kind"] === "rawQuery")));
@@ -148,12 +147,12 @@ test("L11 [fixture]: every plan a builder makes is a permalink: it loads from it
       everyNode(back, (node) => assert.ok(Object.isFrozen(node), name));
       assert.equal(compiled(() => compile(back.root as never, sources, new Map())), sqlOf(frame), name);
     }
-    everyNode(plan, (node) => assert.ok(Object.isFrozen(node), `${name}: the built plan is frozen too`));
-    assert.equal(bytes(make()), text, `${name}: built twice, the same bytes (L15)`);
+    everyNode(plan, (node) => assert.ok(Object.isFrozen(node), `${name}: built plan is deeply frozen`));
+    assert.equal(bytes(make()), text, `${name}: rebuilding yields identical canonical bytes (L15)`);
   }
 });
 
-/** Everything the plans here carry: each kind with the fields seen on it, and each operator, kernel and option. */
+/** Collects every node kind, field, operator, kernel, builtin signature, and sub-shape emitted by test plans. */
 function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels: Map<string, Set<string>>; builtins: Map<string, Set<string>>; shapes: Map<string, Set<string>> } {
   const fields = new Map<string, Set<string>>();
   const ops = new Set<string>();
@@ -168,7 +167,7 @@ function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels
       if (typeof node["op"] === "string") ops.add(node["op"]);
       if (typeof node["kernel"] === "string") add(kernels, node["kernel"], [`${(node["args"] as Json[]).length}`, ...Object.keys(node["options"] as object)]);
       if (node["kind"] === "builtin") {
-        // The count of its arguments, the kind and the type of each after the receiver, and its options.
+        // Record post-receiver argument count, argument kinds/types, and option keys.
         const given = (node["args"] as { kind: string; type?: string }[]).slice(1);
         add(builtins, node["name"] as string, [`${given.length} after the receiver`, ...given.map((arg, i) => `${i + 1}: ${arg.kind === "lit" ? `lit ${arg.type}` : arg.kind}`), ...Object.keys(node["options"] as object)]);
       }
@@ -177,47 +176,46 @@ function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels
   return { fields, ops, kernels, builtins, shapes };
 }
 
-test("the loader reads what the builders write and nothing else: every kind, every field, every operator, every kernel and every option, in both directions", () => {
+test("loadPlan schema tables match the exact node kinds, fields, operators, kernels, builtins, and option shapes emitted by builders", () => {
   const seen = census();
   const sorted = (names: Iterable<string>): string[] => [...names].sort();
-  // Every node kind the loader has a row for is one a builder made here, with every field of that row, required or not.
+  // Every loader node kind and field (required and optional) appears in the builder suite.
   const rows = Object.assign({}, ...TABLES) as Record<string, { f: object; o?: object }>;
-  assert.equal(Object.keys(rows).length, TABLES.reduce((n, table) => n + Object.keys(table).length, 0), "no kind is in two tables");
+  assert.equal(Object.keys(rows).length, TABLES.reduce((n, table) => n + Object.keys(table).length, 0), "no node kind appears in two tables");
   for (const [kind, shape] of Object.entries(rows)) {
-    assert.deepEqual(sorted(seen.fields.get(kind) ?? []), sorted([...Object.keys(shape.f), ...Object.keys(shape.o ?? {})]), `the ${kind} node`);
+    assert.deepEqual(sorted(seen.fields.get(kind) ?? []), sorted([...Object.keys(shape.f), ...Object.keys(shape.o ?? {})]), `node kind ${kind}`);
   }
-  // And nothing a builder made has no row: `fixed` and `calendar` are lengths of time, and `time` and `rows` the frames of a window, not nodes.
+  // No unexpected node kinds appear; fixed/calendar durations and time/rows window frames are value sub-shapes.
   assert.deepEqual(sorted(seen.fields.keys()), sorted([...Object.keys(rows), "fixed", "calendar", "time", "rows"]));
   assert.deepEqual(sorted(seen.fields.get("fixed")!), ["kind", "ns"]);
   assert.deepEqual(sorted(seen.fields.get("calendar")!), ["kind", "months"]);
   assert.deepEqual(sorted(seen.fields.get("time")!), ["closed", "kind", "length", "on"]);
   assert.deepEqual(sorted(seen.fields.get("rows")!), ["kind", "n", "orderBy"]);
-  // The operators and kernels are one table (expr.ts), which the loader imports: what is in it is built, and what is built is in it.
+  // Operators and kernels match expr.ts tables in both directions.
   assert.deepEqual(sorted(seen.ops), sorted([...UNARY, ...BINARY]));
   for (const [kernel, row] of Object.entries(KERNELS)) {
     const [args, ...options] = row.split(" ");
     const expected = new Set([args!, ...options.map((option) => option.replace("!", ""))]);
     if (kernel === "count") expected.add("0");
-    assert.deepEqual(sorted(seen.kernels.get(kernel) ?? []), sorted(expected), `the kernel ${kernel}: its arguments and every option it may carry`);
+    assert.deepEqual(sorted(seen.kernels.get(kernel) ?? []), sorted(expected), `kernel ${kernel} args and options`);
   }
   assert.deepEqual(sorted(seen.kernels.keys()), sorted(Object.keys(KERNELS)));
-  // The built-ins likewise (decisions/0037): every name, every count of arguments it may hold, the kind and the type of
-  // each argument as the builder's table gives it, and every option.
+  // Built-ins match expr.ts BUILTINS definitions (decisions/0037).
   for (const [name, row] of Object.entries(BUILTINS) as [string, { args: readonly string[]; options: readonly string[] }][]) {
     const least = row.args.filter((token) => !token.endsWith("?")).length;
     const kinds = row.args.map((token, i) => {
       const plain = token.replace("?", "");
       return `${i + 1}: ${plain === "fn" ? "lambda" : plain === "lit" ? "lit" : `lit ${plain}`}`;
     });
-    // Where the type is the element's (`lit`), any literal type is the table's: the plans here have arrays of several.
+    // Collapse element-typed literal entries to generic "lit" when the spec allows any element type.
     const seenHere = new Set([...(seen.builtins.get(name) ?? [])].map((entry) => entry.replace(/^(\d+): lit .*$/, (whole, at: string) => (row.args[Number(at) - 1]?.replace("?", "") === "lit" ? `${at}: lit` : whole))));
-    // The text a `search` looks for is a parameter, or the lower case of one or of a literal, as well (spec §5.1).
+    // search patterns can also be parameters or lower() builtins (spec §5.1).
     const searched = name === "str.startsWith" || name === "str.contains" ? ["1: param", "1: builtin"] : [];
     const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...searched, ...row.options.map((option) => option.replace("!", ""))]);
-    assert.deepEqual(sorted(seenHere), sorted(expected), `the built-in ${name}: its arguments, their kinds and types, and every option it may carry`);
+    assert.deepEqual(sorted(seenHere), sorted(expected), `builtin ${name} args and options`);
   }
   assert.deepEqual(sorted(seen.builtins.keys()), sorted(Object.keys(BUILTINS)));
-  // The parts that are not nodes are held to the contracts' own interfaces.
+  // Non-node option records match their contract interfaces.
   const contracts = surface().interfaces;
   assert.deepEqual(sorted(seen.shapes.get("roles")!), sorted(contracts["Roles"]!));
   assert.deepEqual(sorted(seen.shapes.get("bucket")!), sorted(contracts["Bucket"]!));
@@ -227,7 +225,7 @@ test("the loader reads what the builders write and nothing else: every kind, eve
   assert.deepEqual(sorted(seen.shapes.get("validate")!), ["statusAs", "valid"]);
 });
 
-test("view, inline, rawQuery and connect are built, and safe mode refuses rawQuery (L11)", () => {
+test("view, inline, rawQuery, and connect plans are supported, and safe mode rejects rawQuery (L11)", () => {
   const read = new Set(Object.keys(Object.assign({}, TABLES[0], TABLES[1])));
   for (const kind of ["view", "inline", "rawQuery"]) {
     assert.equal(read.has(kind), true, kind);
@@ -237,8 +235,7 @@ test("view, inline, rawQuery and connect are built, and safe mode refuses rawQue
   assert.equal(code(() => (model as unknown as { frame(plan: unknown): unknown }).frame({ irVersion: "0.5.0", root: { kind: "rawQuery", parts: ["SELECT 1"] } })), "E-IR");
   assert.equal((model.db.probe.listed.toIR().root as { kind: string }).kind, "scan");
 
-  // What issue #114 ruled builds (decisions/0037), and what it ruled still refuses by name: each waits for a role
-  // (A7), for the instant a date begins at, or for the fixture of S19.
+  // Builders added by issue #114 (decisions/0037) construct valid nodes.
   assert.equal(code(() => probe.c.n.mod(2)), "no error");
   assert.equal(code(() => probe.c.n.sum().roll({ rows: 2 })), "no error");
   assert.equal(code(() => probe.c.n.pctChange()), "no error");
@@ -246,68 +243,67 @@ test("view, inline, rawQuery and connect are built, and safe mode refuses rawQue
   assert.equal(code(() => probe.cached("1m")), "no error");
 });
 
-test("issue #114: an argument or an option a member does not take is refused, never dropped, for each of the 30 members; and a window runs over a time column (review findings 6 and 7)", () => {
+test("issue #114: extra arguments and unknown options are rejected across all 30 built-in and rolling members", () => {
   const r = probe.c;
   const any = <T>(value: T): Record<string, (...args: unknown[]) => unknown> => value as never;
   const dynamic = (value: unknown): Record<string, (...args: unknown[]) => unknown> => value as never;
   const cases: Record<string, () => unknown> = {
-    "mod: two divisors": () => any(r.n).mod!(2, 3),
-    "pctChange: a third argument": () => any(r.x).pctChange!(1, {}, 2),
-    "pctChange: an option it does not take": () => any(r.x).pctChange!(1, { window: "1h" }),
-    "roll: a second argument": () => any(r.n.sum()).roll!({ rows: 2 }, {}),
-    "roll: closed, with rows": () => any(r.n.sum()).roll!({ rows: 2, closed: "both" }),
-    "roll: orderBy, with a window": () => any(r.n.sum()).roll!({ window: "1h", on: "ts", orderBy: "ts" }),
-    "roll: on, with rows": () => any(r.n.sum()).roll!({ rows: 2, on: "ts" }),
-    "roll: an option nobody takes": () => any(r.n.sum()).roll!({ rows: 2, min_periods: 1 }),
-    "roll: options that are not a record": () => any(r.n.sum()).roll!("1h"),
-    "roll: over a column that is not a time": () => r.n.sum().roll({ window: "1h", on: r.s }),
-    "roll: over an expression": () => r.n.sum().roll({ window: "1h", on: r.ts.plus("1s") }),
-    "str.len: an argument": () => dynamic(r.s.str).len!(1),
-    "str.lower: an argument": () => dynamic(r.s.str).lower!("tr"),
-    "str.upper: an argument": () => dynamic(r.s.str).upper!("tr"),
-    "str.slice: a third argument": () => dynamic(r.s.str).slice!(1, 2, 3),
-    "str.contains: a second argument": () => dynamic(r.s.str).contains!("a", { caseless: true }),
-    "str.startsWith: a second argument": () => dynamic(r.s.str).startsWith!("a", 1),
-    "str.endsWith: a second argument": () => dynamic(r.s.str).endsWith!("a", 1),
-    "str.like: a second argument": () => dynamic(r.s.str).like!("a%", "\\"),
-    "bytes.len: an argument": () => dynamic(r.s.bytes).len!(1),
-    "bytes.slice: a third argument": () => dynamic(r.s.bytes).slice!(1, 2, 3),
-    "dt.floor: a third argument": () => dynamic(r.ts.dt).floor!("1h", {}, 1),
-    "dt.floor: an option it does not take": () => dynamic(r.ts.dt).floor!("1h", { origin: "2026-01-01" }),
-    "dt.year: an option it does not take": () => dynamic(r.ts.dt).year!({ zone: "UTC" }),
-    "dt.month: a second argument": () => dynamic(r.ts.dt).month!({}, 1),
-    "dt.day: options that are not a record": () => dynamic(r.ts.dt).day!("UTC"),
-    "dt.hour: an option it does not take": () => dynamic(r.ts.dt).hour!({ tz: "UTC", dst: false }),
-    "dt.minute: a zone, from an untyped caller": () => dynamic(r.ts.dt).minute!({ tz: "Asia/Kolkata" }),
-    "dt.second: a zone, from an untyped caller": () => dynamic(r.ts.dt).second!({ tz: "Asia/Kolkata" }),
-    "arr.len: an argument": () => dynamic(r.a.arr).len!(1),
-    "arr.at: a second argument": () => dynamic(r.a.arr).at!(1, 2),
-    "arr.contains: a second argument": () => dynamic(r.a.arr).contains!(1, 2),
-    "arr.map: a second argument": () => dynamic(r.a.arr).map!((x: typeof r.n) => x, 1),
-    "arr.filter: a second argument": () => dynamic(r.a.arr).filter!((x: typeof r.n) => x.gt(1), 1),
-    "keys: an argument": () => any(r.m).keys!(1),
-    "plus: a second argument": () => any(r.ts).plus!("1h", "UTC"),
-    "minus: a second argument": () => any(r.d).minus!("1d", 1),
-    "last: a third argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts" }, 1),
-    "last: an option it does not take": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts", closed: "both" }),
-    "cached: a third argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", {}, 1),
-    "cached: an option it does not take": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", { ttl: "1h" }),
+    "mod: extra argument": () => any(r.n).mod!(2, 3),
+    "pctChange: extra argument": () => any(r.x).pctChange!(1, {}, 2),
+    "pctChange: unknown option": () => any(r.x).pctChange!(1, { window: "1h" }),
+    "roll: extra argument": () => any(r.n.sum()).roll!({ rows: 2 }, {}),
+    "roll: closed option with rows": () => any(r.n.sum()).roll!({ rows: 2, closed: "both" }),
+    "roll: orderBy option with time window": () => any(r.n.sum()).roll!({ window: "1h", on: "ts", orderBy: "ts" }),
+    "roll: on option with rows": () => any(r.n.sum()).roll!({ rows: 2, on: "ts" }),
+    "roll: unknown option": () => any(r.n.sum()).roll!({ rows: 2, min_periods: 1 }),
+    "roll: non-object options": () => any(r.n.sum()).roll!("1h"),
+    "roll: non-time column for window": () => r.n.sum().roll({ window: "1h", on: r.s }),
+    "roll: expression instead of column for window": () => r.n.sum().roll({ window: "1h", on: r.ts.plus("1s") }),
+    "str.len: extra argument": () => dynamic(r.s.str).len!(1),
+    "str.lower: extra argument": () => dynamic(r.s.str).lower!("tr"),
+    "str.upper: extra argument": () => dynamic(r.s.str).upper!("tr"),
+    "str.slice: extra argument": () => dynamic(r.s.str).slice!(1, 2, 3),
+    "str.contains: extra argument": () => dynamic(r.s.str).contains!("a", { caseless: true }),
+    "str.startsWith: extra argument": () => dynamic(r.s.str).startsWith!("a", 1),
+    "str.endsWith: extra argument": () => dynamic(r.s.str).endsWith!("a", 1),
+    "str.like: extra argument": () => dynamic(r.s.str).like!("a%", "\\"),
+    "bytes.len: extra argument": () => dynamic(r.s.bytes).len!(1),
+    "bytes.slice: extra argument": () => dynamic(r.s.bytes).slice!(1, 2, 3),
+    "dt.floor: extra argument": () => dynamic(r.ts.dt).floor!("1h", {}, 1),
+    "dt.floor: unknown option": () => dynamic(r.ts.dt).floor!("1h", { origin: "2026-01-01" }),
+    "dt.year: unknown option": () => dynamic(r.ts.dt).year!({ zone: "UTC" }),
+    "dt.month: extra argument": () => dynamic(r.ts.dt).month!({}, 1),
+    "dt.day: non-object options": () => dynamic(r.ts.dt).day!("UTC"),
+    "dt.hour: unknown option": () => dynamic(r.ts.dt).hour!({ tz: "UTC", dst: false }),
+    "dt.minute: unexpected tz option": () => dynamic(r.ts.dt).minute!({ tz: "Asia/Kolkata" }),
+    "dt.second: unexpected tz option": () => dynamic(r.ts.dt).second!({ tz: "Asia/Kolkata" }),
+    "arr.len: extra argument": () => dynamic(r.a.arr).len!(1),
+    "arr.at: extra argument": () => dynamic(r.a.arr).at!(1, 2),
+    "arr.contains: extra argument": () => dynamic(r.a.arr).contains!(1, 2),
+    "arr.map: extra argument": () => dynamic(r.a.arr).map!((x: typeof r.n) => x, 1),
+    "arr.filter: extra argument": () => dynamic(r.a.arr).filter!((x: typeof r.n) => x.gt(1), 1),
+    "keys: extra argument": () => any(r.m).keys!(1),
+    "plus: extra argument": () => any(r.ts).plus!("1h", "UTC"),
+    "minus: extra argument": () => any(r.d).minus!("1d", 1),
+    "last: extra argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts" }, 1),
+    "last: unknown option": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).last!("1h", { on: "ts", closed: "both" }),
+    "cached: extra argument": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", {}, 1),
+    "cached: unknown option": () => (probe as unknown as Record<string, (...args: unknown[]) => unknown>).cached!("1m", { ttl: "1h" }),
   };
   assert.deepEqual(Object.fromEntries(Object.entries(cases).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(cases).map((what) => [what, "E-TYPE"])));
-  // A Date column is now lowered via day-scaled RANGE (decision 0087).
+  // Date columns are lowered via day-scaled RANGE (decision 0087).
   assert.equal(code(() => r.n.sum().roll({ window: "1d", on: r.d })), "no error");
-  // What each member takes still builds.
+  // Valid rolling window configurations continue to build cleanly.
   assert.equal(code(() => r.n.sum().roll({ window: "1h", on: r.ts, closed: "both", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
   assert.equal(code(() => r.n.sum().roll({ rows: 2, orderBy: "ts", by: "s", minPeriods: 1, support: "perLeaf" })), "no error");
 });
 
-test("issue #154: every member that is built refuses one argument more than its contract takes, and an option its contract does not name, with E-TYPE naming what it takes; and still takes what its contract gives it, an option given as undefined and a record with no keys among them", () => {
+test("issue #154: every built callable member rejects extra arguments and unknown options with E-TYPE while accepting undefined and empty option objects", () => {
   const r = probe.c;
   const lib = chdf as unknown as Record<string, unknown>;
   type Receiver = () => unknown;
-  // A valid call of each member: what it is called on, then its arguments. The members come from what the contracts
-  // specify and the library builds (`npm run surface`, which proves each by its use in dogfood/uses.ts), so a member
-  // built later is walked too, and fails here until it has a row.
+  // Valid call table covering every built callable member discovered via coverage() and takesOf().
+  // Newly built members must be added here or the test fails.
   const plan = probe.limit(1).toIR();
   const roledProbe = probe.withRoles({ measures: [["n", { kind: "additive" }]] });
   const semModel = modelEntry.createModel({ probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } });
@@ -565,15 +561,14 @@ test("issue #154: every member that is built refuses one argument more than its 
     "LocalFrame.groupBy": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n"],
     "LocalFrame.collect": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
   };
-  // `guide()` belongs to the entry point chdf/guide, which imports no code (decision 0022): it takes no argument and
-  // has no option to drop, and is the one built member this does not hold.
+  // guide() lives in the separate chdf/guide entry point (decision 0022) and takes no arguments.
   const apart = new Set(["guide (chdf/guide)"]);
   const bareName = (name: string): string => name.replace(/ \([^)]+\)$/, "");
   const contracts = takesOf();
   const walked = coverage().members.filter((m) => m.status === "built" && !apart.has(m.name) && contracts.has(bareName(m.name)));
-  assert.ok(walked.length > 140, `every callable member that is built: ${walked.length}`);
-  assert.deepEqual(walked.filter((m) => !(bareName(m.name) in calls)).map((m) => bareName(m.name)), [], "each built member has a call here");
-  assert.deepEqual(Object.keys(calls).filter((name) => !walked.some((m) => bareName(m.name) === name)), [], "each call here is of a built member");
+  assert.ok(walked.length > 140, `built callable member count: ${walked.length}`);
+  assert.deepEqual(walked.filter((m) => !(bareName(m.name) in calls)).map((m) => bareName(m.name)), [], "every built member has a sample call");
+  assert.deepEqual(Object.keys(calls).filter((name) => !walked.some((m) => bareName(m.name) === name)), [], "every sample call belongs to a built member");
 
   const call = (name: string, args: readonly unknown[]): unknown => {
     const [receiver] = calls[name]!;
@@ -599,28 +594,28 @@ test("issue #154: every member that is built refuses one argument more than its 
     const name = bareName(member.name);
     const { most, options } = contracts.get(name)!;
     const args = calls[name]!.slice(1);
-    found[`${name}: as its contract shows`] = code(() => call(name, args));
-    expected[`${name}: as its contract shows`] = "no error";
+    found[`${name}: valid call`] = code(() => call(name, args));
+    expected[`${name}: valid call`] = "no error";
     if (most === Infinity) {
-      // Variadic by its contract: it keeps taking many.
-      assert.ok(args.length >= 2, `${name} takes many, and is called here with many`);
+      // Variadic member: sample call passes multiple arguments.
+      assert.ok(args.length >= 2, `${name} is variadic and called with >= 2 args`);
       continue;
     }
-    // One argument too many: the arguments it takes, each left out where it may be, and one more.
+    // Extra argument beyond maximum contract arity fails with E-TYPE.
     const padded = Array.from({ length: most }, (_, i) => args[i]);
     const extra = message(() => call(name, [...padded, 1]));
-    found[`${name}: one argument too many`] = extra.replace(/^(E-TYPE: \S+(?: with a function)? takes (?:at most \d+ arguments?|no argument)), and was given \d+\..*$/s, "$1");
-    expected[`${name}: one argument too many`] = `E-TYPE: ${extra.split(" ")[1]} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}`;
+    found[`${name}: extra argument`] = extra.replace(/^(E-TYPE: \S+(?: with a function)? takes (?:at most \d+ arguments?|no argument)), and was given \d+\..*$/s, "$1");
+    expected[`${name}: extra argument`] = `E-TYPE: ${extra.split(" ")[1]} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}`;
     if (!options) continue;
-    // One unknown option, beside what a valid call gives: refused, naming the options its contract gives it.
+    // Unknown option key fails with E-TYPE listing the allowed keys.
     const last = most - 1;
     const unknown = [...padded.slice(0, last), { ...(padded[last] as object | undefined), zzUnknown: 1 }];
     const said = message(() => call(name, unknown));
     const named = /takes no option "zzUnknown": it takes ([^.]*)\./.exec(said)?.[1]?.split(", ");
-    found[`${name}: an unknown option`] = said.startsWith("E-TYPE") && named ? `E-TYPE, it takes ${[...named].sort().join(" ")}` : said;
-    expected[`${name}: an unknown option`] = `E-TYPE, it takes ${[...options.keys].sort().join(" ")}`;
+    found[`${name}: unknown option`] = said.startsWith("E-TYPE") && named ? `E-TYPE, it takes ${[...named].sort().join(" ")}` : said;
+    expected[`${name}: unknown option`] = `E-TYPE, it takes ${[...options.keys].sort().join(" ")}`;
     if (!options.optional) continue;
-    // An option given as undefined, and a record with no keys, are no options.
+    // Optional options parameter accepts undefined and {} equivalently to omitting it.
     for (const [what, value] of [["undefined", undefined], ["{}", {}]] as const) {
       const without = code(() => call(name, padded.slice(0, last)));
       found[`${name}: options ${what}`] = code(() => call(name, [...padded.slice(0, last), value]));
@@ -629,32 +624,30 @@ test("issue #154: every member that is built refuses one argument more than its 
   }
   assert.deepEqual(found, expected);
 
-  // What the walk does not reach: a record inside a record, a pair of when, and the form of select with a function.
+  // Nested option records, tuple entries, and callback-overload arity checks.
   const nested: Record<string, () => unknown> = {
-    "a sort key's record, in sortBy": () => probe.sortBy({ by: "s", direction: "desc" } as never),
-    "a sort key's record, in an orderBy": () => r.n.first({ orderBy: [{ by: "ts", order: "desc" }] } as never),
-    "a sort key's record, in shift": () => r.n.shift(1, { orderBy: { by: "ts", nullsFirst: true } } as never),
-    "a sort key's record, in latestBy": () => probe.latestBy({ key: "s", orderBy: { by: "ts", desc: true } } as never),
-    "resample's fill": () => probe.resample("5m", { on: "ts", fill: { policy: "locf", cap: "1h" } as never }),
-    "asofJoin's validateMatch": () => probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq", validateMatch: { valid: (right: typeof other.c) => right.x.gt(0), as: "status", strict: true } as never }),
-    "ewm's halflife in rows": () => r.x.ewm({ halflife: { rows: 3, adjust: false } as never, orderBy: "ts" }),
-    "a branch of when with a third entry": () => when([[r.n.gt(1), r.s, "and more"] as never], "few"),
-    "select with a function, and a name": () => (probe as unknown as { select(...args: unknown[]): unknown }).select((row: typeof r) => ({ v: row.n }), "n"),
-    "options that are not a record": () => (probe as unknown as { limit(...args: unknown[]): unknown }).limit(5, 10),
-    "options that are an expression": () => (r.n as unknown as { shift(...args: unknown[]): unknown }).shift(1, r.s),
+    "sortBy: unknown sort key option": () => probe.sortBy({ by: "s", direction: "desc" } as never),
+    "first: unknown orderBy option": () => r.n.first({ orderBy: [{ by: "ts", order: "desc" }] } as never),
+    "shift: unknown orderBy option": () => r.n.shift(1, { orderBy: { by: "ts", nullsFirst: true } } as never),
+    "latestBy: unknown orderBy option": () => probe.latestBy({ key: "s", orderBy: { by: "ts", desc: true } } as never),
+    "resample: unknown fill option": () => probe.resample("5m", { on: "ts", fill: { policy: "locf", cap: "1h" } as never }),
+    "asofJoin: unknown validateMatch option": () => probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq", validateMatch: { valid: (right: typeof other.c) => right.x.gt(0), as: "status", strict: true } as never }),
+    "ewm: unknown halflife option": () => r.x.ewm({ halflife: { rows: 3, adjust: false } as never, orderBy: "ts" }),
+    "when: branch tuple with extra element": () => when([[r.n.gt(1), r.s, "and more"] as never], "few"),
+    "select: callback overload with trailing column name": () => (probe as unknown as { select(...args: unknown[]): unknown }).select((row: typeof r) => ({ v: row.n }), "n"),
+    "limit: non-object options": () => (probe as unknown as { limit(...args: unknown[]): unknown }).limit(5, 10),
+    "shift: expression passed as options": () => (r.n as unknown as { shift(...args: unknown[]): unknown }).shift(1, r.s),
   };
   assert.deepEqual(Object.fromEntries(Object.entries(nested).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(nested).map((what) => [what, "E-TYPE"])));
-  // The issue's own examples, each a wrong query before: now each is refused, and names what it takes.
+  // Specific examples from issue #154 produce clear diagnostics naming allowed arguments/options.
   assert.match(message(() => (r.n as unknown as { add(...args: unknown[]): unknown }).add(1, 2)), /^E-TYPE: add takes at most 1 argument, and was given 2\./);
   assert.match(message(() => r.n.sum().over({ partitionBy: "sym" } as never)), /^E-TYPE: over takes no option "partitionBy": it takes by, support\./);
   assert.match(message(() => (probe as unknown as { limit(...args: unknown[]): unknown }).limit(5, { foo: 1 })), /^E-TYPE: limit takes no option "foo": it takes offset\./);
-  // What its record holds with an undefined in it, and what a sort key's record leaves out, still builds.
+  // Explicit undefined option values and omitted optional arguments continue to work.
   assert.equal(code(() => probe.sortBy({ by: "s", dir: undefined, nulls: undefined })), "no error");
   assert.equal(code(() => probe.limit(5, { offset: undefined })), "no error");
   assert.equal(code(() => when([[r.n.gt(1), r.s]])), "no error");
-  // A record is told by the shape of its prototype chain, not by identity with this realm's Object.prototype: one made in
-  // another realm (an iframe, a vm context) or with no prototype is a record, and builds the same plan. A class instance,
-  // an array and a Date are not.
+  // Plain-object checks accept cross-realm objects and null-prototype objects, while rejecting class instances, arrays, and Dates.
   const foreign = runInNewContext("({ offset: 2 })") as { offset: number };
   assert.notEqual(Object.getPrototypeOf(foreign), Object.prototype);
   const bare = Object.assign(Object.create(null) as { offset: number }, { offset: 2 });
@@ -663,7 +656,7 @@ test("issue #154: every member that is built refuses one argument more than its 
   for (const options of [new (class Options { offset = 2; })(), [2], new Date(0)]) assert.equal(code(() => probe.limit(5, options as never)), "E-TYPE");
 });
 
-test("L13 [fixture]: a lambda in a deep expression costs no stack: 20 000 deep below it, above it, or inside its function, each closes, and loads back as itself where the limits allow (second review, finding 1)", () => {
+test("L13 [fixture]: deeply nested lambda expressions (20,000 levels) compile and round-trip without overflowing the stack", () => {
   const r = probe.c;
   const DEEP = 20_000;
   const big = { mode: "safe" as const, maxNodes: 1_000_000, maxDepth: 1_000_000 };
@@ -673,11 +666,11 @@ test("L13 [fixture]: a lambda in a deep expression costs no stack: 20 000 deep b
     assert.equal(canonicalize(back), canonicalize(plan), what);
     assert.equal(planHash(back), planHash(plan), what);
   };
-  // The lambda at the bottom of the chain, and the depth above it.
+  // Deep expression chain above a lambda.
   let above: typeof r.n = r.a.arr.map((x) => x.add(1)).arr.len().widen() as never;
   for (let i = 0; i < DEEP; i++) above = above.add(1) as never;
-  loadsAsItself(probe.select(() => ({ v: above })), "a lambda at the bottom of a deep expression");
-  // The depth below it: a deep expression of the element, inside its function.
+  loadsAsItself(probe.select(() => ({ v: above })), "lambda at bottom of deep chain");
+  // Deep expression chain inside a lambda body.
   const inside = probe.select((row) => ({
     v: row.a.arr.map((x) => {
       let e = x.widen().widen().widen();
@@ -685,42 +678,42 @@ test("L13 [fixture]: a lambda in a deep expression costs no stack: 20 000 deep b
       return e;
     }),
   }));
-  loadsAsItself(inside, "the depth inside a lambda's function");
-  // A lambda at the top of a deep expression, lifted into another lambda's function.
+  loadsAsItself(inside, "deep chain inside lambda body");
+  // Deep outer expression referenced from a lambda lifted into another lambda.
   let deepColumn: typeof r.n = r.n.widen() as never;
   for (let i = 0; i < DEEP; i++) deepColumn = deepColumn.add(1) as never;
   const lifted = r.a.arr.filter((x) => x.widen().widen().widen().lt(deepColumn as never));
-  loadsAsItself(probe.select((row) => ({ v: row.a.arr.map((y) => lifted.arr.len().add(y.widen().widen().widen() as never)) })), "a deep lambda lifted into another");
-  // Under the loader's own limits such a plan is refused as too big, by name, and nothing throws a RangeError.
+  loadsAsItself(probe.select((row) => ({ v: row.a.arr.map((y) => lifted.arr.len().add(y.widen().widen().widen() as never)) })), "deep lambda lifted into another lambda");
+  // Default loader limits reject oversized plans cleanly with E-IR instead of RangeError.
   assert.equal(code(() => loadPlan(canonicalize(probe.select(() => ({ v: above })).toIR()), { mode: "safe" })), "E-IR");
 });
 
-test("issue #114: the function of arr.map or arr.filter returns no reduction, scope or shift, which range over the rows of a frame; and a loaded plan holding one in a lambda is E-IR (second review, finding 2)", () => {
+test("issue #114: arr.map and arr.filter callbacks reject reductions, windows, and shifts with E-COMBO, and loaded plans reject them with E-IR", () => {
   const r = probe.c;
   const refused: Record<string, () => unknown> = {
-    "a scope of the element's reduction": () => r.a.arr.map((x) => x.sum().over() as never),
-    "a scope of the count of rows": () => r.a.arr.map(() => count().over() as never),
-    "a shift of the element": () => r.a.arr.map((x) => x.shift(1)),
-    "a scope partitioned by the element": () => r.a.arr.map((x) => r.n.sum().over({ by: x })),
-    "a cum, built outside and used inside": () => {
+    "window over element reduction": () => r.a.arr.map((x) => x.sum().over() as never),
+    "window over row count": () => r.a.arr.map(() => count().over() as never),
+    "shift of element": () => r.a.arr.map((x) => x.shift(1)),
+    "window partitioned by element": () => r.a.arr.map((x) => r.n.sum().over({ by: x })),
+    "pre-built cumulative window used inside callback": () => {
       const running = r.n.sum().cum();
       return r.a.arr.map((x) => x.widen().widen().add(running as never));
     },
-    "a difference, which is a shift": () => r.a.arr.filter(() => r.x.diff().gt(0)),
-    "a rolling window": () => r.a.arr.map(() => r.n.sum().roll({ rows: 2 })),
-    "a reduction alone, which a row expression refuses": () => r.a.arr.map((x) => x.sum() as never),
+    "diff() inside filter callback": () => r.a.arr.filter(() => r.x.diff().gt(0)),
+    "rolling window inside callback": () => r.a.arr.map(() => r.n.sum().roll({ rows: 2 })),
+    "bare reduction inside callback": () => r.a.arr.map((x) => x.sum() as never),
   };
   assert.deepEqual(Object.fromEntries(Object.entries(refused).map(([what, attempt]) => [what, code(attempt)])), Object.fromEntries(Object.keys(refused).map((what) => [what, "E-COMBO"])));
-  // A column of the row used inside the function stays as it is.
+  // Referencing outer row columns inside a lambda remains allowed.
   assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map((x) => x.widen().add(row.n.widen().widen() as never)) }))), "no error");
-  // As data: a lambda's body holding a reduction, a scope or a shift is E-IR in both modes.
+  // Raw IR containing agg, window, or shift nodes inside a lambda fails with E-IR in both modes.
   const plain = JSON.parse(bytes(probe.select((row) => ({ v: row.a.arr.map((x) => x.add(1)) })))) as { root: { exprs: [string, { args: [Json, { body: Json }] }][] } };
   const sum = { kind: "agg", kernel: "sum", args: [{ kind: "col", name: "n" }], options: {}, where: null, distinct: false };
   for (const [what, body] of [
-    ["a reduction", sum],
-    ["a scope", { kind: "window", body: sum, scope: { kind: "over", by: [], support: "joint" } }],
-    ["a shift", { kind: "shift", arg: { kind: "var", name: "v0" }, n: 1, by: [], orderBy: [] }],
-    ["a shift deep in the body", { kind: "bin", op: "ADD", lhs: { kind: "var", name: "v0" }, rhs: { kind: "shift", arg: { kind: "col", name: "n" }, n: 1, by: [], orderBy: [] } }],
+    ["agg node", sum],
+    ["window node", { kind: "window", body: sum, scope: { kind: "over", by: [], support: "joint" } }],
+    ["shift node", { kind: "shift", arg: { kind: "var", name: "v0" }, n: 1, by: [], orderBy: [] }],
+    ["nested shift node", { kind: "bin", op: "ADD", lhs: { kind: "var", name: "v0" }, rhs: { kind: "shift", arg: { kind: "col", name: "n" }, n: 1, by: [], orderBy: [] } }],
   ] as const) {
     const forged = structuredClone(plain);
     forged.root.exprs[0]![1].args[1].body = body as never;
@@ -728,16 +721,15 @@ test("issue #114: the function of arr.map or arr.filter returns no reduction, sc
   }
 });
 
-test("issue #114: what the second review found: floordiv refuses an argument more, an element of no known type is unknown, and a message says what the receiver takes (findings 4, 5 and 6)", () => {
+test("issue #114: floordiv arity, unknown array element types, and receiver-specific validation error messages", () => {
   const r = probe.c;
   assert.equal(code(() => (r.n as unknown as { floordiv(a: number, b: number): unknown }).floordiv(3, 99)), "E-TYPE");
-  // An element of no known type, a fragment of SQL, makes an array of unknown type: not "Array()". A relative time has a type now,
-  // DateTime64(9, 'UTC') (decision 0068), and an array of it is an array of that.
+  // Mapping to a raw SQL fragment produces an array with unknown element type text (""), whereas ago() resolves to DateTime64(9, 'UTC') (decision 0068).
   const unknown = r.a.arr.map(() => sql`1`);
   assert.equal(inside(unknown).rt.text, "");
   assert.equal(inside(unknown).rt.kind, "array");
   assert.equal(inside(r.a.arr.map(() => ago("1h"))).rt.text, "Array(DateTime64(9, 'UTC'))");
-  // Messages that say what is wrong.
+  // Receiver-specific E-TYPE error messages.
   const message = (attempt: () => unknown): string => {
     try {
       attempt();
@@ -755,7 +747,7 @@ test("issue #114: what the second review found: floordiv refuses an argument mor
   assert.match(message(() => (r.d.dt as unknown as { month(options?: unknown): unknown }).month({})), /^E-TYPE: dt\.month takes no argument, and was given 1\./);
   assert.match(message(() => (r.d.dt as unknown as { day(options?: unknown): unknown }).day({ tz: "UTC" })), /^E-TYPE: dt\.day takes no argument, and was given 1\./);
   assert.match(message(() => r.ts.dt.year({ foo: 1 } as never)), /^E-TYPE: dt\.year takes no option "foo": it takes tz\./);
-  // #158: BoolKernels.sum takes no options (no minCount) and Bool has no sumOrNull; match/ignoreCase require search; dropNull/order validate.
+  // #158: BoolKernels.sum takes no options and Bool has no sumOrNull; match/ignoreCase require search; dropNull/order validate.
   assert.match(message(() => (r.b as unknown as { sum(o: unknown): unknown }).sum({ minCount: 1 })), /^E-TYPE: sum takes no argument, and was given 1\./);
   assert.match(message(() => (r.b as unknown as { sum(o?: unknown): unknown }).sum(undefined)), /^E-TYPE: sum takes no argument, and was given 1\./);
   assert.match(message(() => (r.b as unknown as { sumOrNull(): unknown }).sumOrNull()), /^E-TYPE: sumOrNull applies to a number, not Bool\./);
@@ -766,7 +758,7 @@ test("issue #114: what the second review found: floordiv refuses an argument mor
   assert.match(message(() => probe.valueCounts("s", { order: "asc" as never })), /^E-TYPE: valueCounts\(\{ order \}\)/);
 });
 
-test("issue #114: what it ruled refuses by name does, each with its name: roll over time without on, a sort key's collate; last (#249), resample and dt.floor (#230) on a Date are built", () => {
+test("issue #114: unsupported collate clauses fail with E-CAPABILITY while Date last/resample/dt.floor and eventTime roll() build", () => {
   const refused = (attempt: () => unknown): string => {
     try {
       attempt();
@@ -782,19 +774,19 @@ test("issue #114: what it ruled refuses by name does, each with its name: roll o
       "resample on a Date": refused(() => probe.resample("1d", { on: "d", tz: "UTC" })),
       "dt.floor on a Date": refused(() => probe.c.d.dt.floor("1d")),
       "roll over time without on": refused(() => probe.c.n.sum().roll({ window: "1h" })),
-      "a sort key's collate": refused(() => probe.sortBy({ by: "s", collate: "en" })),
-      "a collate in a reduction's order": refused(() => probe.c.n.first({ orderBy: [{ by: "s", collate: "en" }] })),
+      "sortBy with collate": refused(() => probe.sortBy({ by: "s", collate: "en" })),
+      "orderBy with collate": refused(() => probe.c.n.first({ orderBy: [{ by: "s", collate: "en" }] })),
     },
     {
       "last on a Date": "no error",
       "resample on a Date": "no error",
       "dt.floor on a Date": "no error",
       "roll over time without on": "no error",
-      "a sort key's collate": "E-CAPABILITY: A sort key with collate",
-      "a collate in a reduction's order": "E-CAPABILITY: A sort key with collate",
+      "sortBy with collate": "E-CAPABILITY: A sort key with collate",
+      "orderBy with collate": "E-CAPABILITY: A sort key with collate",
     },
   );
-  // roll over time without on resolves to eventTime at the verb (§8.5), or refuses E-TYPE without an eventTime role.
+  // roll({ window }) without `on` defaults to the frame's eventTime role (§8.5), or fails with E-TYPE when unset.
   assert.equal(code(() => probe.select((r) => ({ v: r.n.sum().roll({ window: "1h" }) }))), "E-TYPE");
   const withEvent = probe.withRoles({ eventTime: "ts" }).select((r) => ({ v: r.n.sum().roll({ window: "1h" }) }));
   assert.deepEqual((withEvent.toIR().root as any).exprs[0][1].scope.frame.on, { kind: "col", name: "ts" });
@@ -802,11 +794,11 @@ test("issue #114: what it ruled refuses by name does, each with its name: roll o
 
 const OTHER: Json[] = [null, true, 7, "seven", [], [7], {}, { kind: "scan" }];
 const jsonType = (value: Json): string => (value === null ? "null" : Array.isArray(value) ? "list" : typeof value);
-/** Places that hold a node or null: there, null is a plan. */
+/** IR fields that validly accept null. */
 const NULLABLE = new Set(["bucket", "otherwise", "where", "tolerance", "validate"]);
 const outcome = (plan: unknown): string => code(() => loadPlan(plan, { mode: "safe" }));
 
-test("L11 [fixture]: the nodes issue #26 added are as closed as the rest: a field too many, a required field gone or a value of another type is E-IR", () => {
+test("L11 [fixture]: forged plans with extra fields, missing required fields, or wrong value types fail with E-IR", () => {
   const rows = Object.assign({}, ...TABLES) as Record<string, { f: object; o?: object }>;
   let tried = 0;
   const loaded: string[] = [];
@@ -827,19 +819,18 @@ test("L11 [fixture]: the nodes issue #26 added are as closed as the rest: a fiel
     };
     const expect = (what: string, plan: Json, wanted = "E-IR"): void => {
       tried++;
-      if (outcome(plan) !== wanted) loaded.push(`${name}: ${what}: ${outcome(plan)}, not ${wanted}`);
+      if (outcome(plan) !== wanted) loaded.push(`${name}: ${what}: got ${outcome(plan)}, expected ${wanted}`);
     };
     for (const { path, value } of places) {
-      const where = path.join(".") || "the plan";
+      const where = path.join(".") || "root";
       if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-        for (const extra of ["extra", "hash", "kind_", "0"]) expect(`a field named ${extra} in ${where}`, forged([...path, extra], (parent, key) => (parent[key] = 1)));
-        // A node with a row in the loader's table: each field it must have, gone; each it may have, gone and still a plan.
+        for (const extra of ["extra", "hash", "kind_", "0"]) expect(`extra field ${extra} at ${where}`, forged([...path, extra], (parent, key) => (parent[key] = 1)));
+        // Required fields fail when deleted; optional fields still load cleanly when deleted.
         const row = typeof value["kind"] === "string" ? rows[value["kind"]] : undefined;
         if (row) {
-          for (const field of Object.keys(row.f)) expect(`${where} without ${field}`, forged([...path, field], (parent, key) => delete parent[key]));
+          for (const field of Object.keys(row.f)) expect(`${where} missing required field ${field}`, forged([...path, field], (parent, key) => delete parent[key]));
           for (const field of Object.keys(row.o ?? {})) {
-            // Roles are the one node that needs something and no one thing.
-            if (field in value && !(value["kind"] === "param")) expect(`${where} without ${field}, which it may leave out`, forged([...path, field], (parent, key) => delete parent[key]), "no error");
+            if (field in value && !(value["kind"] === "param")) expect(`${where} missing optional field ${field}`, forged([...path, field], (parent, key) => delete parent[key]), "no error");
           }
         }
       }
@@ -852,69 +843,69 @@ test("L11 [fixture]: the nodes issue #26 added are as closed as the rest: a fiel
     }
   }
   assert.deepEqual(loaded, []);
-  assert.ok(tried > 5000, `${tried} forged plans`);
+  assert.ok(tried > 5000, `${tried} forged plans tested`);
 });
 
-test("L11 [fixture]: what a loaded plan may say in the new nodes is what a builder could have written: one spelling, and nothing empty", () => {
+test("L11 [fixture]: loadPlan enforces canonical spelling and non-empty invariants across all builder node types", () => {
   const plan = (make: () => AnyFrame, change: (text: string) => string): unknown => JSON.parse(change(bytes(make()))) as unknown;
   const refused: [string, unknown][] = [
-    ["a length of no time", plan(more["buckets of a day on a column with a zone"]!, (text) => text.replace('"ns":"86400000000000"', '"ns":"0"'))],
-    ["a length with a leading zero", plan(more["buckets of a day on a column with a zone"]!, (text) => text.replace('"ns":"86400000000000"', '"ns":"086400000000000"'))],
-    ["a length as a number", plan(more["buckets of a day on a column with a zone"]!, (text) => text.replace('"ns":"86400000000000"', '"ns":86400000000000'))],
-    ["a fixed length in months", plan(more["buckets of a quarter"]!, (text) => text.replace('"kind":"calendar"', '"kind":"fixed"'))],
-    ["a calendar tolerance", plan(more["an as-of join with everything said"]!, (text) => text.replace('{"kind":"fixed","ns":"300000000000"}', '{"kind":"calendar","months":1}'))],
-    ["a halflife of no rows", plan(more["reductions with every option left out"]!, (text) => text.replace('"rows":10', '"rows":0'))],
-    ["a time zone that ends the bucket", plan(more["buckets of a quarter"]!, (text) => text.replace('"tz":"UTC"', `"tz":"UTC') --"`))],
-    ["a staleness cap with nothing to fill", plan(uses["Resampled.agg"]!, (text) => text.replace('"policy":"locf"', '"policy":"none"'))],
-    ["laws out of order", plan(more["three laws on one node"]!, (text) => text.replace(/"laws":\[(\{.*?\}),(\{"atLeast":"checked".*?\}),/, '"laws":[$2,$1,'))],
-    ["the same law twice", plan(uses["law.notNull"]!, (text) => text.replace(/"laws":\[(.*)\],"source"/, '"laws":[$1,$1],"source"'))],
-    ["an expect with no law", plan(uses["law.notNull"]!, (text) => text.replace(/"laws":\[.*\],"source"/, '"laws":[],"source"'))],
-    ["a law about no column", plan(uses["law.notNull"]!, (text) => text.replace('"columns":["n"]', '"columns":[]'))],
-    ["an expect on an expect", { irVersion: "0.5.0", root: { ...(JSON.parse(bytes(uses["law.notNull"]!())) as { root: object }).root, source: (JSON.parse(bytes(uses["law.causal"]!())) as { root: object }).root } }],
-    ["roles with nothing in them", plan(uses["Frame.withRoles"]!, (text) => text.replace(/"roles":\{.*?\},"source"/, '"roles":{},"source"'))],
-    ["a role this version does not know", plan(uses["Frame.withRoles"]!, (text) => text.replace('"eventTime":"ts"', '"eventTime":"ts","primaryKey":["n"]'))],
-    ["a role column that is not a name", plan(uses["Frame.withRoles"]!, (text) => text.replace('"eventTime":"ts"', '"eventTime":""'))],
-    ["a measure of an unknown kind", plan(more["every role"]!, (text) => text.replace('"kind":"snapshot"', '"kind":"semiadditive"'))],
-    ["a join on nothing", plan(more["a semi join"]!, (text) => text.replace('"on":["n"]', '"on":[]'))],
-    ["a join of an unknown kind", plan(more["a semi join"]!, (text) => text.replace('"how":"semi"', '"how":"cross"'))],
-    ["an as-of join that is a semi join", plan(uses["Frame.asofJoin"]!, (text) => text.replace('"how":"left"', '"how":"semi"'))],
-    ["a tie-break of nothing", plan(uses["Frame.asofJoin"]!, (text) => text.replace(/"tieBreak":\[.*?\],"time"/, '"tieBreak":[],"time"'))],
-    ["a tie-break that asserts something else", plan(more["an as-of join with everything said"]!, (text) => text.replace('"tieBreak":"unique"', '"tieBreak":"any"'))],
-    ["a status column with a reserved name", plan(more["an as-of join with everything said"]!, (text) => text.replace('"statusAs":"status"', '"statusAs":"_chdf_seen"'))],
-    ["a union of one", { irVersion: "0.5.0", root: { kind: "union", inputs: [probe.toIR().root] } }],
-    ["a union of none", { irVersion: "0.5.0", root: { kind: "union", inputs: [] } }],
-    ["a latest row by nothing", plan(uses["Frame.latestBy"]!, (text) => text.replace(/"key":\[.*?\],"kind"/, '"key":[],"kind"'))],
-    ["a case with no branch", plan(uses["when"]!, (text) => text.replace(/"branches":\[.*\],"kind":"case"/, '"branches":[],"kind":"case"'))],
-    ["a side that is neither", plan(uses["Frame.join"]!, (text) => text.replace('"side":"left"', '"side":"outer"'))],
-    ["a sample that is neither", plan(uses["AggOps.over"]!, (text) => text.replace('"support":"perLeaf"', '"support":"any"'))],
-    ["a scope this version does not read", plan(uses["AggOps.over"]!, (text) => text.replace('"kind":"over"', '"kind":"roll"'))],
-    ["a shift by half a row", plan(uses["CommonKernels.shift"]!, (text) => text.replace('"n":1', '"n":0.5'))],
-    ["a variance with no ddof", plan(uses["NumericKernels.var"]!, (text) => text.replace('"ddof":0', ""))],
-    ["a variance with ddof 2", plan(uses["NumericKernels.var"]!, (text) => text.replace('"ddof":0', '"ddof":2'))],
-    ["a mean with a ddof", plan(uses["NumericKernels.mean"]!, (text) => text.replace('"options":{}', '"options":{"ddof":1}'))],
-    ["a covariance of one thing", plan(uses["NumericKernels.cov"]!, (text) => text.replace(/"args":\[(\{.*?\}),\{.*?\}\]/, '"args":[$1]'))],
-    ["an approximate sum", plan(uses["NumericKernels.sum"]!, (text) => text.replace('"minCount":2', '"approx":true'))],
-    ["approx: false, which a builder leaves out", plan(uses["CommonKernels.nunique"]!, (text) => text.replace('"approx":true', '"approx":false'))],
-    ["a weighted mean with an order", plan(uses["NumericKernels.wavg"]!, (text) => text.replace('"options":{}', '"options":{"orderBy":[]}'))],
-    ["an ewm with no halflife", plan(uses["NumericKernels.ewm"]!, (text) => text.replace(/"halflife":\{.*?\},/, ""))],
-    ["a stated type that is not a type", plan(uses["CoreOps.as"]!, (text) => text.replace('"type":"UUID"', '"type":"UUID) --"'))],
-    ["a cast to something that is not a type", plan(uses["CoreOps.cast"]!, (text) => text.replace('"to":"Nullable(Float64)"', '"to":"Float64; DROP TABLE t"'))],
-    ["a relative time of a month", plan(uses["ago"]!, (text) => text.replace('{"kind":"fixed","ns":"3600000000000"}', '{"kind":"calendar","months":1}'))],
-    ["a unary operator the contracts lack", plan(uses["FloatOps.isNaN"]!, (text) => text.replace('"IS_NAN"', '"IS_INF"'))],
-    ["an operator spelt as the server's", plan(uses["NumericOps.mod"]!, (text) => text.replace('"MOD_OR_NULL"', '"MODULO_OR_NULL"'))],
+    ["zero-length duration", plan(more["buckets of a day on a column with a zone"]!, (text) => text.replace('"ns":"86400000000000"', '"ns":"0"'))],
+    ["duration with leading zero", plan(more["buckets of a day on a column with a zone"]!, (text) => text.replace('"ns":"86400000000000"', '"ns":"086400000000000"'))],
+    ["numeric instead of string ns", plan(more["buckets of a day on a column with a zone"]!, (text) => text.replace('"ns":"86400000000000"', '"ns":86400000000000'))],
+    ["fixed duration with months field", plan(more["buckets of a quarter"]!, (text) => text.replace('"kind":"calendar"', '"kind":"fixed"'))],
+    ["calendar tolerance in asofJoin", plan(more["an as-of join with everything said"]!, (text) => text.replace('{"kind":"fixed","ns":"300000000000"}', '{"kind":"calendar","months":1}'))],
+    ["zero-row ewm halflife", plan(more["reductions with every option left out"]!, (text) => text.replace('"rows":10', '"rows":0'))],
+    ["SQL injection in bucket tz", plan(more["buckets of a quarter"]!, (text) => text.replace('"tz":"UTC"', `"tz":"UTC') --"`))],
+    ["stalenessCap with fill policy none", plan(uses["Resampled.agg"]!, (text) => text.replace('"policy":"locf"', '"policy":"none"'))],
+    ["unsorted laws array", plan(more["three laws on one node"]!, (text) => text.replace(/"laws":\[(\{.*?\}),(\{"atLeast":"checked".*?\}),/, '"laws":[$2,$1,'))],
+    ["duplicate law in expect", plan(uses["law.notNull"]!, (text) => text.replace(/"laws":\[(.*)\],"source"/, '"laws":[$1,$1],"source"'))],
+    ["empty laws array in expect", plan(uses["law.notNull"]!, (text) => text.replace(/"laws":\[.*\],"source"/, '"laws":[],"source"'))],
+    ["notNull law with empty columns", plan(uses["law.notNull"]!, (text) => text.replace('"columns":["n"]', '"columns":[]'))],
+    ["nested expect node", { irVersion: "0.5.0", root: { ...(JSON.parse(bytes(uses["law.notNull"]!())) as { root: object }).root, source: (JSON.parse(bytes(uses["law.causal"]!())) as { root: object }).root } }],
+    ["empty roles object", plan(uses["Frame.withRoles"]!, (text) => text.replace(/"roles":\{.*?\},"source"/, '"roles":{},"source"'))],
+    ["unknown role key", plan(uses["Frame.withRoles"]!, (text) => text.replace('"eventTime":"ts"', '"eventTime":"ts","primaryKey":["n"]'))],
+    ["empty eventTime column name", plan(uses["Frame.withRoles"]!, (text) => text.replace('"eventTime":"ts"', '"eventTime":""'))],
+    ["unknown measure kind", plan(more["every role"]!, (text) => text.replace('"kind":"snapshot"', '"kind":"semiadditive"'))],
+    ["join with empty on keys", plan(more["a semi join"]!, (text) => text.replace('"on":["n"]', '"on":[]'))],
+    ["unknown join kind", plan(more["a semi join"]!, (text) => text.replace('"how":"semi"', '"how":"cross"'))],
+    ["semi asofJoin", plan(uses["Frame.asofJoin"]!, (text) => text.replace('"how":"left"', '"how":"semi"'))],
+    ["asofJoin with empty tieBreak", plan(uses["Frame.asofJoin"]!, (text) => text.replace(/"tieBreak":\[.*?\],"time"/, '"tieBreak":[],"time"'))],
+    ["asofJoin with invalid tieBreak string", plan(more["an as-of join with everything said"]!, (text) => text.replace('"tieBreak":"unique"', '"tieBreak":"any"'))],
+    ["asofJoin statusAs with reserved prefix", plan(more["an as-of join with everything said"]!, (text) => text.replace('"statusAs":"status"', '"statusAs":"_chdf_seen"'))],
+    ["union with single input", { irVersion: "0.5.0", root: { kind: "union", inputs: [probe.toIR().root] } }],
+    ["union with zero inputs", { irVersion: "0.5.0", root: { kind: "union", inputs: [] } }],
+    ["latestBy with empty key", plan(uses["Frame.latestBy"]!, (text) => text.replace(/"key":\[.*?\],"kind"/, '"key":[],"kind"'))],
+    ["case with empty branches", plan(uses["when"]!, (text) => text.replace(/"branches":\[.*\],"kind":"case"/, '"branches":[],"kind":"case"'))],
+    ["invalid join column side", plan(uses["Frame.join"]!, (text) => text.replace('"side":"left"', '"side":"outer"'))],
+    ["invalid window support value", plan(uses["AggOps.over"]!, (text) => text.replace('"support":"perLeaf"', '"support":"any"'))],
+    ["invalid window scope kind", plan(uses["AggOps.over"]!, (text) => text.replace('"kind":"over"', '"kind":"roll"'))],
+    ["fractional shift offset", plan(uses["CommonKernels.shift"]!, (text) => text.replace('"n":1', '"n":0.5'))],
+    ["var without ddof", plan(uses["NumericKernels.var"]!, (text) => text.replace('"ddof":0', ""))],
+    ["var with ddof 2", plan(uses["NumericKernels.var"]!, (text) => text.replace('"ddof":0', '"ddof":2'))],
+    ["mean with ddof option", plan(uses["NumericKernels.mean"]!, (text) => text.replace('"options":{}', '"options":{"ddof":1}'))],
+    ["cov with one argument", plan(uses["NumericKernels.cov"]!, (text) => text.replace(/"args":\[(\{.*?\}),\{.*?\}\]/, '"args":[$1]'))],
+    ["sum with approx option", plan(uses["NumericKernels.sum"]!, (text) => text.replace('"minCount":2', '"approx":true'))],
+    ["explicit approx: false on nunique", plan(uses["CommonKernels.nunique"]!, (text) => text.replace('"approx":true', '"approx":false'))],
+    ["wavg with orderBy option", plan(uses["NumericKernels.wavg"]!, (text) => text.replace('"options":{}', '"options":{"orderBy":[]}'))],
+    ["ewm missing halflife", plan(uses["NumericKernels.ewm"]!, (text) => text.replace(/"halflife":\{.*?\},/, ""))],
+    ["SQL injection in as() type", plan(uses["CoreOps.as"]!, (text) => text.replace('"type":"UUID"', '"type":"UUID) --"'))],
+    ["SQL injection in cast() target", plan(uses["CoreOps.cast"]!, (text) => text.replace('"to":"Nullable(Float64)"', '"to":"Float64; DROP TABLE t"'))],
+    ["calendar duration in relativeTime", plan(uses["ago"]!, (text) => text.replace('{"kind":"fixed","ns":"3600000000000"}', '{"kind":"calendar","months":1}'))],
+    ["unknown unary operator", plan(uses["FloatOps.isNaN"]!, (text) => text.replace('"IS_NAN"', '"IS_INF"'))],
+    ["ClickHouse-spelled binary operator", plan(uses["NumericOps.mod"]!, (text) => text.replace('"MOD_OR_NULL"', '"MODULO_OR_NULL"'))],
   ];
   for (const [what, forged] of refused) {
     assert.notEqual(canonicalize(forged), "", what);
     assert.equal(outcome(forged), "E-IR", what);
   }
-  // Each forgery changed the plan it started from: none is a replace that found nothing.
+  // Confirm every replacement actually mutated the original plan.
   const originals = new Set(Object.values(frames).map((make) => bytes(make())));
-  for (const [what, forged] of refused) assert.equal(originals.has(JSON.stringify(forged)) || originals.has(canonicalize(forged)), false, `${what}: the forgery is the honest plan`);
+  for (const [what, forged] of refused) assert.equal(originals.has(JSON.stringify(forged)) || originals.has(canonicalize(forged)), false, `${what}: mutation was a no-op`);
 });
 
-// ---- what each builder works out -------------------------------------------------------
+// ---- derived schemas, types, and canonicalization -------------------------------------
 
-test("join and asofJoin: keys merge, a right name the left has takes the suffix, a left join makes the right nullable, and a status column is a closed Enum (S9)", () => {
+test("join and asofJoin merge keys, apply suffixes, mark left-join right columns nullable, and type validateMatch as a closed Enum (S9)", () => {
   const left = ["n: UInt32", "x: Float64", "q: Nullable(Float64)", "b: Bool", "s: String", "e: Enum8('up' = 1, 'down' = 2)", "ts: DateTime64(3, 'UTC')", "d: Date", "m: Map(String, UInt8)", "a: Array(UInt8)"];
   assert.deepEqual(schema(probe), left);
   assert.deepEqual(schema(probe.join(other, { on: "n" })), [...left, "ts_right: DateTime64(3, 'UTC')", "seq: UInt64", "x_right: Float64", "y: String"]);
@@ -922,21 +913,20 @@ test("join and asofJoin: keys merge, a right name the left has takes the suffix,
   assert.deepEqual(schema(probe.join(other, { on: ["n", "ts", "x"] })), [...left, "seq: UInt64", "y: String"]);
   assert.deepEqual(schema(probe.join(other, { on: "n", how: "semi" })), left);
   assert.deepEqual(schema(probe.join(other, { on: "n", how: "anti" })), left);
-  // An as-of join keeps both time columns, and is a left join unless it says otherwise.
+  // asofJoin keeps both time columns and defaults to how: "left".
   assert.deepEqual(schema(probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq" })).slice(left.length), ["ts_right: Nullable(DateTime64(3, 'UTC'))", "seq: Nullable(UInt64)", "x_right: Nullable(Float64)", "y: Nullable(String)"]);
   const audited = probe.asofJoin(other, { time: ["ts", "ts"], how: "inner", tieBreak: "unique", validateMatch: { valid: (r) => r.x.gt(0), as: "match" } });
   assert.deepEqual(schema(audited).slice(left.length), ["n_right: UInt32", "ts_right: DateTime64(3, 'UTC')", "seq: UInt64", "x_right: Float64", "y: String", "match: Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)"]);
-  assert.equal(typeof audited.c.match.is.unmatched.and, "function", "the status column knows its labels");
-  // A reference taken from a side carries it (spec §5.1), and the tie-break and the validation are of the right side.
+  assert.equal(typeof audited.c.match.is.unmatched.and, "function", "status column exposes closed Enum .is helpers");
+  // Join condition columns record side ("left"/"right"); asofJoin tieBreak references the right side (spec §5.1).
   const node = (probe.join(other, { on: "n", where: (l, r) => l.x.lt(r.x) }).toIR().root as unknown as { where: { lhs: object; rhs: object }[] }).where[0]!;
   assert.deepEqual([node.lhs, node.rhs], [{ kind: "col", name: "x", side: "left" }, { kind: "col", name: "x", side: "right" }]);
-  // A Date beside a DateTime is no time pair (S27): which instant the date begins at needs a zone. It is in the refusals below.
   const asof = probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: ["seq"] }).toIR().root as unknown as { tieBreak: object[]; time: string[]; on: string[] };
   assert.deepEqual(asof.tieBreak, [{ expr: { kind: "col", name: "seq", side: "right" }, dir: "asc", nulls: "last" }]);
   assert.deepEqual([asof.time, asof.on], [["ts", "ts"], []]);
 });
 
-test("resample: the bucket keeps the name of `on`, is never NULL and comes first, then the keys, then the reductions (spec §5.2, S16)", () => {
+test("resample places the non-null bucket column first, preserves key and measure types, and requires a timezone for day+ steps (spec §5.2, S15, S16)", () => {
   const late = tableRef("x", "late", { at: t.Nullable(t.DateTime("UTC")), k: t.String, v: t.Float64, plain: t.DateTime64(3), d: t.Date, nd: t.Nullable(t.Date32) });
   assert.deepEqual(schema(late.resample("5m", { on: "at", by: ["k"] }).agg((r) => ({ v: r.v.sum(), n: count() }))), ["at: DateTime('UTC')", "k: String", "v: Float64", "n: UInt64"]);
   // Date/Date32 buckets lift to DateTime64(stepPrecision, tz ?? "UTC"), never Nullable (decision 0085).
@@ -951,7 +941,7 @@ test("resample: the bucket keeps the name of `on`, is never NULL and comes first
   const node = late.resample([1, "week"], { on: "at", tz: "Asia/Tokyo" }).agg(() => ({ n: count() })).toIR().root as unknown as { bucket: object; keys: unknown[]; dropNullKeys: boolean };
   assert.deepEqual(node.bucket, { on: { kind: "col", name: "at" }, every: { kind: "fixed", ns: "604800000000000" }, tz: "Asia/Tokyo", label: "left", fill: { policy: "none" } });
   assert.deepEqual([node.keys, node.dropNullKeys], [[], false]);
-  // A step of a day or more needs a zone from somewhere (S15): the column's, or the option.
+  // Day-or-larger steps require a timezone from the column or explicit tz option (S15).
   assert.equal(code(() => late.resample("1d", { on: "plain" })), "E-TYPE");
   assert.equal(code(() => late.resample("1mo", { on: "plain" })), "E-TYPE");
   assert.equal(code(() => late.resample("23h", { on: "plain" })), "no error");
@@ -959,25 +949,25 @@ test("resample: the bucket keeps the name of `on`, is never NULL and comes first
   assert.equal(code(() => late.resample("1y", { on: "at" })), "no error");
 });
 
-test("nanToNull, withRoles, expect, union and latestBy: the schema each leaves", () => {
+test("nanToNull, withRoles, expect, union, and latestBy preserve and derive expected output schemas", () => {
   const floats = tableRef("x", "f", { a: t.Float64, n: t.UInt8, b: t.Nullable(t.Float32), s: t.String });
   assert.deepEqual(schema(floats.nanToNull()), ["a: Nullable(Float64)", "n: UInt8", "b: Nullable(Float32)", "s: String"]);
   assert.deepEqual((floats.nanToNull().toIR().root as unknown as { exprs: unknown[] }).exprs, [
     ["a", { kind: "unary", op: "NAN_TO_NULL", arg: { kind: "col", name: "a" } }],
     ["b", { kind: "unary", op: "NAN_TO_NULL", arg: { kind: "col", name: "b" } }],
   ]);
-  // Declared values of a dimension become the suggestions of its string column, and of no other kind of column.
+  // Declared dimension values populate .is/.values suggestions on String columns only.
   const declared = floats.withRoles({ dimensions: [["s", { values: ["new", "filled"] }], ["n", { values: ["1"] }]] });
   assert.deepEqual(schema(declared), schema(floats));
   assert.equal(typeof (declared.c.s as unknown as { is: Record<string, { and?: unknown }> }).is["filled"]!.and, "function");
   assert.deepEqual(Object.keys((declared.c.s as unknown as { values: object }).values), ["new", "filled"]);
   assert.equal((declared.c.n as unknown as { is?: unknown }).is, undefined);
   assert.equal((floats.c.s as unknown as { is?: unknown }).is, undefined);
-  assert.equal(code(() => declared.filter((r) => r.s.eq("anything else"))), "no error", "suggestions complete and never restrict (spec §4.2)");
+  assert.equal(code(() => declared.filter((r) => r.s.eq("anything else"))), "no error", "declared dimension values advise without rejecting (spec §4.2)");
   assert.deepEqual(schema(floats.expect(law.notNull("a")).union(floats).latestBy({ key: "s", orderBy: "n" })), schema(floats));
 });
 
-test("expressions and reductions: the type and the grain each builder gives", () => {
+test("expression and reduction builders compute expected output types and grains", () => {
   const r = probe.c;
   const found = Object.fromEntries(
     Object.entries({
@@ -1059,31 +1049,31 @@ test("expressions and reductions: the type and the grain each builder gives", ()
   });
 });
 
-test("one spelling: a default written out, sugar and another way to write a length are the same plan (spec §3.1 rules 4 and 7)", () => {
+test("canonical normalization: explicit defaults, shorthand syntax, and equivalent durations produce identical plans and hashes (spec §3.1)", () => {
   const same: Record<string, (() => AnyFrame)[]> = {
-    "a step": [() => probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })), () => probe.resample([5, "minute"], { on: "ts", label: "left", fill: "none" }).agg(() => ({ n: count() })), () => probe.resample("300s", { on: "ts", by: [] }).agg(() => ({ n: count() }))],
-    "a fill": [() => probe.resample("5m", { on: "ts", fill: "locf" }).agg(() => ({ n: count() })), () => probe.resample("5m", { on: "ts", fill: { policy: "locf" } }).agg(() => ({ n: count() }))],
-    "a join": [() => probe.join(other, { on: "n" }), () => probe.join(other, { on: ["n"], how: "inner", suffix: "_right", nullsEqual: false, expect: "m:m", validate: false, where: () => [] })],
-    "an as-of join": [
+    "resample step": [() => probe.resample("5m", { on: "ts" }).agg(() => ({ n: count() })), () => probe.resample([5, "minute"], { on: "ts", label: "left", fill: "none" }).agg(() => ({ n: count() })), () => probe.resample("300s", { on: "ts", by: [] }).agg(() => ({ n: count() }))],
+    "resample fill": [() => probe.resample("5m", { on: "ts", fill: "locf" }).agg(() => ({ n: count() })), () => probe.resample("5m", { on: "ts", fill: { policy: "locf" } }).agg(() => ({ n: count() }))],
+    "join defaults": [() => probe.join(other, { on: "n" }), () => probe.join(other, { on: ["n"], how: "inner", suffix: "_right", nullsEqual: false, expect: "m:m", validate: false, where: () => [] })],
+    "asofJoin defaults": [
       () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "seq" }),
       () => probe.asofJoin(other, { on: [], time: ["ts", "ts"], how: "left", direction: "backward", allowExact: true, tieBreak: ["seq"], suffix: "_right" }),
     ],
-    "laws, in whatever order they were stated": [
+    "expect laws ordering and dedup": [
       () => probe.expect(law.unique("n")).expect(law.notNull("s"), { check: true }).expect(law.causal()),
       () => probe.expect(law.causal({ granularity: "time" })).expect(law.unique("n")).expect(law.notNull("s"), { check: true }).expect(law.unique("n")),
     ],
-    "roles, in whatever order their fields were written": [() => probe.withRoles({ eventTime: "ts", entityKeys: ["s"] }), () => probe.withRoles({ entityKeys: ["s"], eventTime: "ts" })],
-    "a sample statistic": [() => probe.agg((r) => ({ v: r.x.std(), c: r.x.cov(r.n) })), () => probe.agg((r) => ({ v: r.x.std({ ddof: 1 }), c: r.x.cov(r.n, { ddof: 1 }) }))],
-    "a sum that may be NULL": [() => probe.agg((r) => ({ v: r.n.sumOrNull() })), () => probe.agg((r) => ({ v: r.n.sum({ minCount: 1 }) }))],
-    "a median": [() => probe.agg((r) => ({ v: r.x.median({ approx: true }) })), () => probe.agg((r) => ({ v: r.x.quantile(0.5, { approx: true }) }))],
-    "a halflife": [() => probe.agg((r) => ({ v: r.x.ewm({ halflife: "90m" }) })), () => probe.agg((r) => ({ v: r.x.ewm({ halflife: [1.5, "hour"] }) }))],
-    "a shift": [() => probe.assign((r) => ({ v: r.n.shift() })), () => probe.assign((r) => ({ v: r.n.shift(1, {}) })), () => probe.assign((r) => ({ v: r.n.shift(1, { by: [], orderBy: [] }) }))],
-    "a difference": [() => probe.assign((r) => ({ v: r.n.diff(2, { by: "s", orderBy: "ts" }) })), () => probe.assign((r) => ({ v: r.n.sub(r.n.shift(2, { by: ["s"], orderBy: [{ by: r.ts, dir: "asc", nulls: "last" }] })) }))],
-    "a scope": [() => probe.assign((r) => ({ v: r.n.sum().over({ by: "s" }), w: r.n.sum().cum() })), () => probe.assign((r) => ({ v: r.n.sum().over({ by: [r.s], support: "joint" }), w: r.n.sum().cum({ by: [], support: "joint" }) }))],
-    "a fill of NULL": [() => probe.select((r) => ({ v: r.q.fillNull(0) })), () => probe.select((r) => ({ v: when([[r.q.isNull(), lit(0, t.Float64)]], r.q) }))],
-    "NaN to NULL in every float": [() => probe.nanToNull(), () => probe.assign((r) => ({ x: r.x.nanToNull(), q: r.q.nanToNull() }))],
-    "a relative time": [() => probe.filter((r) => r.ts.ge(ago("90m"))), () => probe.filter((r) => r.ts.ge(ago([1.5, "hour"])))],
-    "the latest": [() => probe.latestBy({ key: "s", orderBy: "ts" }), () => probe.latestBy({ key: ["s"], orderBy: [{ by: probe.c.ts, dir: "asc", nulls: "last" }] })],
+    "withRoles field order": [() => probe.withRoles({ eventTime: "ts", entityKeys: ["s"] }), () => probe.withRoles({ entityKeys: ["s"], eventTime: "ts" })],
+    "sample statistic ddof default": [() => probe.agg((r) => ({ v: r.x.std(), c: r.x.cov(r.n) })), () => probe.agg((r) => ({ v: r.x.std({ ddof: 1 }), c: r.x.cov(r.n, { ddof: 1 }) }))],
+    "sumOrNull vs sum(minCount: 1)": [() => probe.agg((r) => ({ v: r.n.sumOrNull() })), () => probe.agg((r) => ({ v: r.n.sum({ minCount: 1 }) }))],
+    "median vs quantile(0.5)": [() => probe.agg((r) => ({ v: r.x.median({ approx: true }) })), () => probe.agg((r) => ({ v: r.x.quantile(0.5, { approx: true }) }))],
+    "ewm equivalent halflife": [() => probe.agg((r) => ({ v: r.x.ewm({ halflife: "90m" }) })), () => probe.agg((r) => ({ v: r.x.ewm({ halflife: [1.5, "hour"] }) }))],
+    "shift defaults": [() => probe.assign((r) => ({ v: r.n.shift() })), () => probe.assign((r) => ({ v: r.n.shift(1, {}) })), () => probe.assign((r) => ({ v: r.n.shift(1, { by: [], orderBy: [] }) }))],
+    "diff vs explicit sub/shift": [() => probe.assign((r) => ({ v: r.n.diff(2, { by: "s", orderBy: "ts" }) })), () => probe.assign((r) => ({ v: r.n.sub(r.n.shift(2, { by: ["s"], orderBy: [{ by: r.ts, dir: "asc", nulls: "last" }] })) }))],
+    "window scope defaults": [() => probe.assign((r) => ({ v: r.n.sum().over({ by: "s" }), w: r.n.sum().cum() })), () => probe.assign((r) => ({ v: r.n.sum().over({ by: [r.s], support: "joint" }), w: r.n.sum().cum({ by: [], support: "joint" }) }))],
+    "fillNull vs when(isNull)": [() => probe.select((r) => ({ v: r.q.fillNull(0) })), () => probe.select((r) => ({ v: when([[r.q.isNull(), lit(0, t.Float64)]], r.q) }))],
+    "frame nanToNull vs assign": [() => probe.nanToNull(), () => probe.assign((r) => ({ x: r.x.nanToNull(), q: r.q.nanToNull() }))],
+    "ago equivalent duration": [() => probe.filter((r) => r.ts.ge(ago("90m"))), () => probe.filter((r) => r.ts.ge(ago([1.5, "hour"])))],
+    "latestBy defaults": [() => probe.latestBy({ key: "s", orderBy: "ts" }), () => probe.latestBy({ key: ["s"], orderBy: [{ by: probe.c.ts, dir: "asc", nulls: "last" }] })],
   };
   const texts = new Set<string>();
   for (const [what, ways] of Object.entries(same)) {
@@ -1092,14 +1082,14 @@ test("one spelling: a default written out, sugar and another way to write a leng
     assert.equal(new Set(ways.map((make) => planHash(make().toIR()))).size, 1, what);
     texts.add(first!);
   }
-  assert.equal(texts.size, Object.keys(same).length, "and each case is a different plan from the others");
-  // What is a different plan stays one: order is in the plan (rule 2).
+  assert.equal(texts.size, Object.keys(same).length, "all canonical equivalence groups stay distinct from each other");
+  // Semantically distinct key orders and law enforcement modes remain distinct plans (rule 2).
   assert.notEqual(bytes(probe.join(other, { on: ["n", "ts"] })), bytes(probe.join(other, { on: ["ts", "n"] })));
   assert.notEqual(bytes(probe.expect(law.unique("n", "s"))), bytes(probe.expect(law.unique("s", "n"))));
   assert.notEqual(bytes(probe.expect(law.unique("n"))), bytes(probe.expect(law.unique("n"), { assume: true })));
 });
 
-test("the plan hash of a join or a union is a hash of both its inputs, and is remembered node by node", () => {
+test("planHash incorporates both inputs of joins and unions and handles 20,000-node chains without stack overflow", () => {
   const left = probe.filter((r) => r.b);
   const one = left.join(other, { on: "n" });
   const two = left.join(other.filter((r) => r.seq.gt(1)), { on: "n" });
@@ -1107,202 +1097,201 @@ test("the plan hash of a join or a union is a hash of both its inputs, and is re
   assert.equal(planHash(one.toIR()), planHash(probe.filter((r) => r.b).join(other, { on: "n" }).toIR()));
   assert.notEqual(planHash(probe.union(left).toIR()), planHash(left.union(probe).toIR()));
   assert.equal(planHash(probe.union(left).limit(1).toIR()), planHash(loadPlan(bytes(probe.union(left).limit(1)), { mode: "safe" })));
-  // A long chain on each side of a join costs no stack.
+  // Deep chains on both sides of a join hash and compile iteratively without exhausting the call stack.
   let deep = probe.select("n", "x");
   for (let i = 0; i < 20_000; i++) deep = deep.filter((r) => r.n.gt(i));
   assert.equal(planHash(deep.join(deep, { on: "n", how: "semi" }).toIR()).length, 32);
-  // And compiling one: pass 1 and the printer read the left side as the chain it is on, and the right side as a chain of its own.
   assert.match((deep.join(deep, { on: "n", how: "semi" }) as unknown as { sql(): { sql: string } }).sql().sql, /^SELECT .* ALL INNER JOIN \(SELECT DISTINCT /);
 });
 
-// ---- what a builder refuses ------------------------------------------------------------
+// ---- builder validation errors ---------------------------------------------------------
 
-test("what a builder is handed is checked where it is built: each mistake has its code", () => {
+test("builder argument and option validation rejects invalid inputs immediately with the expected error code", () => {
   const r = probe.c;
   const narrow = tableRef("x", "narrow", { s: t.UInt8, d: t.Date, plain: t.DateTime64(3) });
   const refusals: Record<string, [code: string, attempt: () => unknown]> = {
-    "join: not a frame": ["E-TYPE", () => probe.join({} as never, { on: "n" as never })],
-    "join: no key": ["E-TYPE", () => probe.join(other, { on: [] })],
-    "join: no options": ["E-TYPE", () => (probe as unknown as { join(right: unknown): unknown }).join(other)],
-    "join: a key the left lacks": ["E-NAME", () => probe.join(other, { on: "seq" as never })],
-    "join: a key the right lacks": ["E-NAME", () => probe.join(other, { on: "s" as never })],
-    "join: the same key twice": ["E-DUPCOL", () => probe.join(other, { on: ["n", "n"] })],
-    "join: keys of two kinds": ["E-TYPE", () => probe.join(narrow, { on: "s" as never })],
-    "join: an unknown kind of join": ["E-TYPE", () => probe.join(other, { on: "n", how: "outer" as never })],
-    "join: a name that still occurs twice (S9)": ["E-DUPCOL", () => probe.join(other, { on: "n", suffix: "" })],
-    "join: a suffix that is not text": ["E-TYPE", () => probe.join(other, { on: "n", suffix: 2 as never })],
-    "join: a condition that is not a boolean": ["E-TYPE", () => probe.join(other, { on: "n", where: (l) => l.x as never })],
-    "join: a condition that is a reduction": ["E-COMBO", () => probe.join(other, { on: "n", where: (l) => l.b.sum() as never })],
-    "join: where that is not a function": ["E-TYPE", () => probe.join(other, { on: "n", where: r.b as never })],
-    "join: an unknown cardinality": ["E-TYPE", () => probe.join(other, { on: "n", expect: "1:n" as never })],
-    "join: a flag that is not one": ["E-TYPE", () => probe.join(other, { on: "n", validate: "yes" as never })],
-    "join: one parameter bound two ways": ["E-PARAM", () => probe.filter((row) => row.n.gt(param("p"))).bind({ p: 1 }).join(other.filter((row) => row.n.gt(param("p"))).bind({ p: 2 }), { on: "n" })],
-    "asofJoin: no tie-break": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"] } as never)],
-    "asofJoin: a tie-break the right lacks": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "s" as never })],
-    "asofJoin: no time": ["E-TYPE", () => probe.asofJoin(other, { tieBreak: "unique" } as never)],
-    "asofJoin: a time that is no time": ["E-TYPE", () => probe.asofJoin(other, { time: ["s" as never, "ts"], tieBreak: "unique" })],
-    "asofJoin: a time the right lacks": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "d" as never], tieBreak: "unique" })],
-    "asofJoin: a Date beside a DateTime (S27)": ["E-TYPE", () => probe.asofJoin(other, { time: ["d", "ts"], tieBreak: ["seq"] })],
-    "asofJoin: a tolerance in months": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", tolerance: "1mo" as never })],
-    "asofJoin: a semi join": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", how: "semi" as never })],
-    "asofJoin: a status with a reserved name": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x.gt(0), as: "_chdf_seen" } })],
-    "asofJoin: a status named as a column is": ["E-DUPCOL", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x.gt(0), as: "seq" } })],
-    "asofJoin: a validation that is not a predicate": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x as never, as: "status" } })],
-    "union: other columns": ["E-TYPE", () => probe.union(other as never)],
-    "union: the same names, another type": ["E-TYPE", () => probe.select("n").union(probe.select((row) => ({ n: row.x })) as never)],
-    "union: the same type, nullable": ["E-TYPE", () => probe.select("x").union(probe.select((row) => ({ x: row.q })) as never)],
-    "union: not a frame": ["E-TYPE", () => probe.union({} as never)],
-    "latestBy: no key": ["E-TYPE", () => probe.latestBy({ key: [], orderBy: "ts" })],
-    "latestBy: a key it lacks": ["E-NAME", () => probe.latestBy({ key: "z" as never, orderBy: "ts" })],
-    "latestBy: no order": ["E-TYPE", () => probe.latestBy({ key: "s", orderBy: [] })],
-    "latestBy: an order by a column it lacks": ["E-NAME", () => probe.latestBy({ key: "s", orderBy: "z" })],
-    "latestBy: an order by a reduction": ["E-COMBO", () => probe.latestBy({ key: "s", orderBy: r.n.sum() as never })],
-    "resample: not a duration": ["E-TYPE", () => probe.resample("5 minutes" as never, { on: "ts" })],
-    "resample: no length": ["E-TYPE", () => probe.resample("0s", { on: "ts" })],
-    "resample: a column it lacks": ["E-NAME", () => probe.resample("5m", { on: "z" as never })],
-    "resample: a column that is no time": ["E-TYPE", () => probe.resample("5m", { on: "s" as never })],
-    "resample: a non-numeric measure under fill zero": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "zero" }).agg((row) => ({ s: row.s.max() }))],
-    "resample: a non-numeric measure under fill linear": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "linear" }).agg((row) => ({ s: row.s.max() }))],
-    "resample: a zone that is not one": ["E-TYPE", () => probe.resample("5m", { on: "ts", tz: "UTC'); --" })],
-    "resample: the bucket as a key too": ["E-DUPCOL", () => probe.resample("5m", { on: "ts", by: ["ts"] }).agg(() => ({ n: count() }))],
-    "resample: a measure named as the bucket is": ["E-DUPCOL", () => probe.resample("5m", { on: "ts" }).agg(() => ({ ts: count() }))],
-    "resample: an unknown fill": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "back" as never })],
-    "resample: a cap with nothing to fill": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: { policy: "none", stalenessCap: "1h" } as never })],
-    "resample: a cap in months": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: { policy: "locf", stalenessCap: "1mo" as never } })],
-    "resample: a label that is neither": ["E-TYPE", () => probe.resample("5m", { on: "ts", label: "centre" as never })],
-    "resample: a measure that is not a reduction": ["E-COMBO", () => probe.resample("5m", { on: "ts" }).agg((row) => ({ n: row.n as never }))],
-    "expect: not a law": ["E-TYPE", () => probe.expect({} as never)],
-    "expect: a law of another kind": ["E-TYPE", () => probe.expect({ law: { kind: "sorted", keys: ["n"] } } as never)],
-    "expect: a column it lacks": ["E-NAME", () => probe.expect(law.unique("z" as never))],
-    "expect: a law about no column": ["E-TYPE", () => probe.expect({ law: { kind: "notNull", columns: [] } } as never)],
-    "expect: checked and assumed at once": ["E-TYPE", () => probe.expect(law.notNull("n"), { check: true, assume: true } as never)],
-    "law: no column": ["E-TYPE", () => (law.unique as unknown as () => unknown)()],
-    "law: an unknown granularity": ["E-TYPE", () => law.causal({ granularity: "row" as never })],
-    "withRoles: nothing": ["E-TYPE", () => probe.withRoles({})],
-    "withRoles: not roles": ["E-TYPE", () => probe.withRoles("ts" as never)],
-    "withRoles: a role the contracts lack": ["E-TYPE", () => probe.withRoles({ primaryKey: ["n"] } as never)],
-    "withRoles: a column it lacks": ["E-NAME", () => probe.withRoles({ eventTime: "z" })],
-    "withRoles: a dimension it lacks": ["E-NAME", () => probe.withRoles({ dimensions: [["z" as never, {}]] })],
-    "withRoles: a ratio of a column it lacks": ["E-NAME", () => probe.withRoles({ measures: [["x", { kind: "ratio", numerator: "x", denominator: "z" }]] })],
-    "withRoles: a measure of an unknown kind": ["E-TYPE", () => probe.withRoles({ measures: [["x", { kind: "ordinal" } as never]] })],
-    "withRoles: a lag that is not a canonical length": ["E-TYPE", () => probe.withRoles({ assumedLag: "1h" as never })],
-    "nanToNull: on a float only": ["E-TYPE", () => (r.n as unknown as { nanToNull(): unknown }).nanToNull()],
-    "isNaN: on a float only": ["E-TYPE", () => (r.s as unknown as { isNaN(): unknown }).isNaN()],
-    "fillNull: a value of another type": ["E-TYPE", () => r.q.fillNull(r.n as never)],
-    "fillNull: a value the type cannot hold": ["E-TYPE", () => r.n.fillNull(-1)],
-    "fillNull: NULL": ["E-TYPE", () => r.q.fillNull(null as never)],
-    "cast: not a type": ["E-TYPE", () => r.n.cast("Float64" as never)],
-    "as: not a type": ["E-TYPE", () => r.n.as({} as never)],
-    "floordiv: by text": ["E-TYPE", () => r.n.floordiv(r.s as never)],
-    "at: not a map": ["E-TYPE", () => (r.a as unknown as { at(key: string): unknown }).at("k")],
-    "at: a key of another type": ["E-TYPE", () => r.m.at(1 as never)],
-    "shift: half a row": ["E-TYPE", () => r.n.shift(0.5)],
-    "shift: of a reduction": ["E-COMBO", () => (r.n.sum() as unknown as { shift(): unknown }).shift()],
-    "shift: ordered by a reduction": ["E-COMBO", () => r.n.shift(1, { orderBy: r.n.sum() as never })],
-    "a sort key with a collation, whose names have no grammar yet": ["E-CAPABILITY", () => r.n.first({ orderBy: [{ by: "s", collate: "en" }] })],
-    "sortBy: with a collation": ["E-CAPABILITY", () => probe.sortBy({ by: "s", collate: "en" })],
-    "an unknown sort direction": ["E-TYPE", () => r.n.first({ orderBy: [{ by: "s", dir: "down" as never }] })],
-    "sum: a negative minCount": ["E-TYPE", () => r.n.sum({ minCount: -1 })],
-    "std: of text": ["E-TYPE", () => (r.s as unknown as { std(): unknown }).std()],
-    "std: ddof 2": ["E-TYPE", () => r.x.std({ ddof: 2 as never })],
-    "cov: with text": ["E-TYPE", () => r.x.cov(r.s as never)],
-    "cov: with nothing": ["E-TYPE", () => (r.x as unknown as { cov(): unknown }).cov()],
-    "cov: with a reduction": ["E-COMBO", () => r.x.cov(r.n.sum() as never)],
-    "cov: of a reduction": ["E-COMBO", () => (r.x.sum() as unknown as { cov(other: unknown): unknown }).cov(r.n)],
-    // Issue #32 (decisions/0045): a decimal's wavg stays a decimal, beside a decimal or an integer weight.
-    "wavg: of a decimal by a float, one side to cast (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).c.p.wavg(r.x)],
-    "wavg: of a decimal under distinct, which has no lowering": ["E-CAPABILITY", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).agg((d) => ({ v: d.p.wavg(d.w).distinct() }))],
-    "wavg: of a decimal by one whose places, with its own, are past 38 digits (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(38, 20), w: t.Decimal(38, 20) }).agg((d) => ({ v: d.p.wavg(d.w) }))],
-    "mul: two decimals whose places together are past 38 digits (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(38, 20) }).select((d) => ({ v: d.p.mul(d.p) }))],
-    "mul: past 76 digits, where widen() has nothing more to give (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(76, 40) }).select((d) => ({ v: d.p.mul(d.p) }))],
-    "add: a fraction as a JavaScript number beside a decimal (S23)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4) }).select((d) => ({ v: d.p.add(1.5) }))],
-    "ewm: no halflife": ["E-TYPE", () => r.x.ewm({} as never)],
-    "ewm: a halflife in months": ["E-TYPE", () => r.x.ewm({ halflife: "1mo" as never })],
-    "ewm: a halflife of no rows": ["E-TYPE", () => r.x.ewm({ halflife: { rows: 0 } })],
-    "distinct: on a row expression": ["E-COMBO", () => (r.n as unknown as { distinct(): unknown }).distinct()],
-    "distinct: on a composite": ["E-COMBO", () => (r.n.sum().add(r.n.sum()) as unknown as { distinct(): unknown }).distinct()],
-    "over: with nothing to scope": ["E-COMBO", () => (r.n as unknown as { over(): unknown }).over()],
-    "over: scoped twice": ["E-COMBO", () => (r.n.sum().over() as unknown as { over(): unknown }).over()],
-    "over: an unknown sample": ["E-TYPE", () => r.n.sum().over({ support: "any" as never })],
-    "a scoped reduction beside an unscoped one (spec §5.3)": ["E-COMBO", () => r.n.sum().over().add(r.n.sum() as never)],
-    "a scoped reduction as a measure": ["E-COMBO", () => probe.agg((row) => ({ v: row.n.sum().over() as never }))],
-    "when: no branch": ["E-TYPE", () => when([])],
-    "when: not a list": ["E-TYPE", () => when(r.b as never)],
-    "when: branches of two types": ["E-TYPE", () => when([[r.b, r.n], [r.b, r.x as never]])],
-    "when: otherwise of another type": ["E-TYPE", () => when([[r.b, r.n]], r.s as never)],
-    "when: a condition that is not a boolean": ["E-TYPE", () => when([[r.n as never, r.n]])],
-    "when: a reduction": ["E-COMBO", () => when([[r.b, r.n.sum() as never]])],
-    "ago: a month": ["E-TYPE", () => ago("1mo" as never)],
-    "ago: nothing": ["E-TYPE", () => (ago as unknown as () => unknown)()],
-    "ago: beside a Date, which is not an instant (S27)": ["E-TYPE", () => r.d.inRange(ago("7d") as never, "2026-10-05")],
-    "a Date beside a DateTime (S27)": ["E-TYPE", () => r.d.le(r.ts as never)],
-    "NaN in a comparison (S27)": ["E-TYPE", () => r.x.eq(NaN)],
-    "NaN as a bound of between (S27)": ["E-TYPE", () => r.q.between(0, NaN)],
-    "NaN in a list (S27)": ["E-TYPE", () => r.x.isIn([1, NaN])],
-    "NaN written on the left of a comparison (S27)": ["E-TYPE", () => lit(NaN, t.Float64).ne(r.x)],
-    "NaN bound in a comparison (S27)": ["E-TYPE", () => probe.filter((row) => row.x.lt(param("p"))).bind({ p: NaN }).sql()],
-    "NaN bound in a list (S27)": ["E-TYPE", () => probe.filter((row) => row.x.isIn(param("p"))).bind({ p: [NaN] }).sql()],
-    "lt on an Enum": ["E-TYPE", () => (r.e as unknown as { lt(other: unknown): unknown }).lt("up")],
-    "min of an Enum (S2)": ["E-TYPE", () => (r.e as unknown as { min(): unknown }).min()],
-    "max of a Bool": ["E-TYPE", () => (r.b as unknown as { max(): unknown }).max()],
-    "lt on a UUID (S2)": ["E-TYPE", () => (tableRef("x", "ids", { u: t.UUID }).c.u as unknown as { lt(other: unknown): unknown }).lt("61f0c404-5cb3-11e7-907b-a6006ad3dba0")],
-    "max of an address (S2)": ["E-TYPE", () => (tableRef("x", "ips", { ip: t.IPv6 }).c.ip as unknown as { max(): unknown }).max()],
-    "a decimal beside a float (S27)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), f: t.Float64 }).c.p.eq(probe.c.x as never)],
-    "ago: of no length, which only last writes": ["E-TYPE", () => ago("0s")],
+    "join: non-frame right argument": ["E-TYPE", () => probe.join({} as never, { on: "n" as never })],
+    "join: empty on array": ["E-TYPE", () => probe.join(other, { on: [] })],
+    "join: missing options": ["E-TYPE", () => (probe as unknown as { join(right: unknown): unknown }).join(other)],
+    "join: key missing on left": ["E-NAME", () => probe.join(other, { on: "seq" as never })],
+    "join: key missing on right": ["E-NAME", () => probe.join(other, { on: "s" as never })],
+    "join: duplicate join key": ["E-DUPCOL", () => probe.join(other, { on: ["n", "n"] })],
+    "join: incompatible key types": ["E-TYPE", () => probe.join(narrow, { on: "s" as never })],
+    "join: unknown join kind": ["E-TYPE", () => probe.join(other, { on: "n", how: "outer" as never })],
+    "join: empty suffix causing column collision (S9)": ["E-DUPCOL", () => probe.join(other, { on: "n", suffix: "" })],
+    "join: non-string suffix": ["E-TYPE", () => probe.join(other, { on: "n", suffix: 2 as never })],
+    "join: non-boolean where predicate": ["E-TYPE", () => probe.join(other, { on: "n", where: (l) => l.x as never })],
+    "join: aggregate expression in where": ["E-COMBO", () => probe.join(other, { on: "n", where: (l) => l.b.sum() as never })],
+    "join: non-function where argument": ["E-TYPE", () => probe.join(other, { on: "n", where: r.b as never })],
+    "join: unknown expect cardinality": ["E-TYPE", () => probe.join(other, { on: "n", expect: "1:n" as never })],
+    "join: non-boolean validate flag": ["E-TYPE", () => probe.join(other, { on: "n", validate: "yes" as never })],
+    "join: conflicting bindings for shared parameter": ["E-PARAM", () => probe.filter((row) => row.n.gt(param("p"))).bind({ p: 1 }).join(other.filter((row) => row.n.gt(param("p"))).bind({ p: 2 }), { on: "n" })],
+    "asofJoin: missing tieBreak": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"] } as never)],
+    "asofJoin: tieBreak missing on right": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "s" as never })],
+    "asofJoin: missing time pair": ["E-TYPE", () => probe.asofJoin(other, { tieBreak: "unique" } as never)],
+    "asofJoin: non-time column in time pair": ["E-TYPE", () => probe.asofJoin(other, { time: ["s" as never, "ts"], tieBreak: "unique" })],
+    "asofJoin: right time column missing": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "d" as never], tieBreak: "unique" })],
+    "asofJoin: Date paired with DateTime (S27)": ["E-TYPE", () => probe.asofJoin(other, { time: ["d", "ts"], tieBreak: ["seq"] })],
+    "asofJoin: calendar duration tolerance": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", tolerance: "1mo" as never })],
+    "asofJoin: semi join kind": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", how: "semi" as never })],
+    "asofJoin: reserved prefix in validateMatch.as": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x.gt(0), as: "_chdf_seen" } })],
+    "asofJoin: validateMatch.as collides with output column": ["E-DUPCOL", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x.gt(0), as: "seq" } })],
+    "asofJoin: non-boolean validateMatch.valid": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (row) => row.x as never, as: "status" } })],
+    "union: mismatched column sets": ["E-TYPE", () => probe.union(other as never)],
+    "union: same names with different types": ["E-TYPE", () => probe.select("n").union(probe.select((row) => ({ n: row.x })) as never)],
+    "union: mismatched nullability": ["E-TYPE", () => probe.select("x").union(probe.select((row) => ({ x: row.q })) as never)],
+    "union: non-frame argument": ["E-TYPE", () => probe.union({} as never)],
+    "latestBy: empty key": ["E-TYPE", () => probe.latestBy({ key: [], orderBy: "ts" })],
+    "latestBy: unknown key column": ["E-NAME", () => probe.latestBy({ key: "z" as never, orderBy: "ts" })],
+    "latestBy: empty orderBy": ["E-TYPE", () => probe.latestBy({ key: "s", orderBy: [] })],
+    "latestBy: unknown orderBy column": ["E-NAME", () => probe.latestBy({ key: "s", orderBy: "z" })],
+    "latestBy: aggregate expression in orderBy": ["E-COMBO", () => probe.latestBy({ key: "s", orderBy: r.n.sum() as never })],
+    "resample: invalid duration string": ["E-TYPE", () => probe.resample("5 minutes" as never, { on: "ts" })],
+    "resample: zero duration": ["E-TYPE", () => probe.resample("0s", { on: "ts" })],
+    "resample: unknown time column": ["E-NAME", () => probe.resample("5m", { on: "z" as never })],
+    "resample: non-time column": ["E-TYPE", () => probe.resample("5m", { on: "s" as never })],
+    "resample: non-numeric measure with zero fill": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "zero" }).agg((row) => ({ s: row.s.max() }))],
+    "resample: non-numeric measure with linear fill": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "linear" }).agg((row) => ({ s: row.s.max() }))],
+    "resample: invalid timezone string": ["E-TYPE", () => probe.resample("5m", { on: "ts", tz: "UTC'); --" })],
+    "resample: bucket column repeated in by": ["E-DUPCOL", () => probe.resample("5m", { on: "ts", by: ["ts"] }).agg(() => ({ n: count() }))],
+    "resample: measure colliding with bucket column": ["E-DUPCOL", () => probe.resample("5m", { on: "ts" }).agg(() => ({ ts: count() }))],
+    "resample: unknown fill policy": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: "back" as never })],
+    "resample: stalenessCap with fill policy none": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: { policy: "none", stalenessCap: "1h" } as never })],
+    "resample: calendar duration stalenessCap": ["E-TYPE", () => probe.resample("5m", { on: "ts", fill: { policy: "locf", stalenessCap: "1mo" as never } })],
+    "resample: invalid label side": ["E-TYPE", () => probe.resample("5m", { on: "ts", label: "centre" as never })],
+    "resample: non-aggregate measure": ["E-COMBO", () => probe.resample("5m", { on: "ts" }).agg((row) => ({ n: row.n as never }))],
+    "expect: non-law argument": ["E-TYPE", () => probe.expect({} as never)],
+    "expect: unknown law kind": ["E-TYPE", () => probe.expect({ law: { kind: "sorted", keys: ["n"] } } as never)],
+    "expect: unknown column": ["E-NAME", () => probe.expect(law.unique("z" as never))],
+    "expect: law with empty columns": ["E-TYPE", () => probe.expect({ law: { kind: "notNull", columns: [] } } as never)],
+    "expect: both check and assume": ["E-TYPE", () => probe.expect(law.notNull("n"), { check: true, assume: true } as never)],
+    "law.unique: missing columns": ["E-TYPE", () => (law.unique as unknown as () => unknown)()],
+    "law.causal: invalid granularity": ["E-TYPE", () => law.causal({ granularity: "row" as never })],
+    "withRoles: empty roles object": ["E-TYPE", () => probe.withRoles({})],
+    "withRoles: non-object argument": ["E-TYPE", () => probe.withRoles("ts" as never)],
+    "withRoles: unknown role key": ["E-TYPE", () => probe.withRoles({ primaryKey: ["n"] } as never)],
+    "withRoles: unknown eventTime column": ["E-NAME", () => probe.withRoles({ eventTime: "z" })],
+    "withRoles: unknown dimension column": ["E-NAME", () => probe.withRoles({ dimensions: [["z" as never, {}]] })],
+    "withRoles: unknown ratio denominator": ["E-NAME", () => probe.withRoles({ measures: [["x", { kind: "ratio", numerator: "x", denominator: "z" }]] })],
+    "withRoles: unknown measure kind": ["E-TYPE", () => probe.withRoles({ measures: [["x", { kind: "ordinal" } as never]] })],
+    "withRoles: non-canonical assumedLag": ["E-TYPE", () => probe.withRoles({ assumedLag: "1h" as never })],
+    "nanToNull: integer receiver": ["E-TYPE", () => (r.n as unknown as { nanToNull(): unknown }).nanToNull()],
+    "isNaN: string receiver": ["E-TYPE", () => (r.s as unknown as { isNaN(): unknown }).isNaN()],
+    "fillNull: mismatched fallback type": ["E-TYPE", () => r.q.fillNull(r.n as never)],
+    "fillNull: out-of-range fallback literal": ["E-TYPE", () => r.n.fillNull(-1)],
+    "fillNull: null fallback": ["E-TYPE", () => r.q.fillNull(null as never)],
+    "cast: string instead of TypeSpec": ["E-TYPE", () => r.n.cast("Float64" as never)],
+    "as: invalid TypeSpec": ["E-TYPE", () => r.n.as({} as never)],
+    "floordiv: string divisor": ["E-TYPE", () => r.n.floordiv(r.s as never)],
+    "at: array receiver": ["E-TYPE", () => (r.a as unknown as { at(key: string): unknown }).at("k")],
+    "at: wrong key type": ["E-TYPE", () => r.m.at(1 as never)],
+    "shift: fractional offset": ["E-TYPE", () => r.n.shift(0.5)],
+    "shift: aggregate receiver": ["E-COMBO", () => (r.n.sum() as unknown as { shift(): unknown }).shift()],
+    "shift: aggregate orderBy": ["E-COMBO", () => r.n.shift(1, { orderBy: r.n.sum() as never })],
+    "first: collate option unsupported": ["E-CAPABILITY", () => r.n.first({ orderBy: [{ by: "s", collate: "en" }] })],
+    "sortBy: collate option unsupported": ["E-CAPABILITY", () => probe.sortBy({ by: "s", collate: "en" })],
+    "orderBy: invalid direction": ["E-TYPE", () => r.n.first({ orderBy: [{ by: "s", dir: "down" as never }] })],
+    "sum: negative minCount": ["E-TYPE", () => r.n.sum({ minCount: -1 })],
+    "std: string receiver": ["E-TYPE", () => (r.s as unknown as { std(): unknown }).std()],
+    "std: invalid ddof": ["E-TYPE", () => r.x.std({ ddof: 2 as never })],
+    "cov: string second argument": ["E-TYPE", () => r.x.cov(r.s as never)],
+    "cov: missing second argument": ["E-TYPE", () => (r.x as unknown as { cov(): unknown }).cov()],
+    "cov: aggregate second argument": ["E-COMBO", () => r.x.cov(r.n.sum() as never)],
+    "cov: aggregate receiver": ["E-COMBO", () => (r.x.sum() as unknown as { cov(other: unknown): unknown }).cov(r.n)],
+    // Issue #32 (decisions/0045): Decimal wavg requires Decimal or integer weights.
+    "wavg: Decimal weighted by Float64 (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).c.p.wavg(r.x)],
+    "wavg: Decimal under distinct()": ["E-CAPABILITY", () => tableRef("x", "dec", { p: t.Decimal(18, 4), w: t.UInt8 }).agg((d) => ({ v: d.p.wavg(d.w).distinct() }))],
+    "wavg: Decimal scale sum exceeding 38 (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(38, 20), w: t.Decimal(38, 20) }).agg((d) => ({ v: d.p.wavg(d.w) }))],
+    "mul: Decimal scale sum exceeding 38 (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(38, 20) }).select((d) => ({ v: d.p.mul(d.p) }))],
+    "mul: Decimal scale sum exceeding 76 (S13)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(76, 40) }).select((d) => ({ v: d.p.mul(d.p) }))],
+    "add: fractional JS number with Decimal (S23)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4) }).select((d) => ({ v: d.p.add(1.5) }))],
+    "ewm: missing halflife": ["E-TYPE", () => r.x.ewm({} as never)],
+    "ewm: calendar duration halflife": ["E-TYPE", () => r.x.ewm({ halflife: "1mo" as never })],
+    "ewm: zero-row halflife": ["E-TYPE", () => r.x.ewm({ halflife: { rows: 0 } })],
+    "distinct: on row expression": ["E-COMBO", () => (r.n as unknown as { distinct(): unknown }).distinct()],
+    "distinct: on composite aggregate": ["E-COMBO", () => (r.n.sum().add(r.n.sum()) as unknown as { distinct(): unknown }).distinct()],
+    "over: on row expression": ["E-COMBO", () => (r.n as unknown as { over(): unknown }).over()],
+    "over: nested window": ["E-COMBO", () => (r.n.sum().over() as unknown as { over(): unknown }).over()],
+    "over: invalid support value": ["E-TYPE", () => r.n.sum().over({ support: "any" as never })],
+    "window mixed with aggregate (spec §5.3)": ["E-COMBO", () => r.n.sum().over().add(r.n.sum() as never)],
+    "window used as aggregate measure": ["E-COMBO", () => probe.agg((row) => ({ v: row.n.sum().over() as never }))],
+    "when: empty branches": ["E-TYPE", () => when([])],
+    "when: non-array branches": ["E-TYPE", () => when(r.b as never)],
+    "when: mismatched branch result types": ["E-TYPE", () => when([[r.b, r.n], [r.b, r.x as never]])],
+    "when: mismatched otherwise type": ["E-TYPE", () => when([[r.b, r.n]], r.s as never)],
+    "when: non-boolean branch condition": ["E-TYPE", () => when([[r.n as never, r.n]])],
+    "when: aggregate expression in branch": ["E-COMBO", () => when([[r.b, r.n.sum() as never]])],
+    "ago: calendar duration": ["E-TYPE", () => ago("1mo" as never)],
+    "ago: missing argument": ["E-TYPE", () => (ago as unknown as () => unknown)()],
+    "ago: compared to Date (S27)": ["E-TYPE", () => r.d.inRange(ago("7d") as never, "2026-10-05")],
+    "Date compared to DateTime (S27)": ["E-TYPE", () => r.d.le(r.ts as never)],
+    "NaN in equality comparison (S27)": ["E-TYPE", () => r.x.eq(NaN)],
+    "NaN in between bound (S27)": ["E-TYPE", () => r.q.between(0, NaN)],
+    "NaN in isIn list (S27)": ["E-TYPE", () => r.x.isIn([1, NaN])],
+    "NaN literal on left of ne (S27)": ["E-TYPE", () => lit(NaN, t.Float64).ne(r.x)],
+    "NaN bound to scalar param (S27)": ["E-TYPE", () => probe.filter((row) => row.x.lt(param("p"))).bind({ p: NaN }).sql()],
+    "NaN bound to array param (S27)": ["E-TYPE", () => probe.filter((row) => row.x.isIn(param("p"))).bind({ p: [NaN] }).sql()],
+    "lt on Enum": ["E-TYPE", () => (r.e as unknown as { lt(other: unknown): unknown }).lt("up")],
+    "min on Enum (S2)": ["E-TYPE", () => (r.e as unknown as { min(): unknown }).min()],
+    "max on Bool": ["E-TYPE", () => (r.b as unknown as { max(): unknown }).max()],
+    "lt on UUID (S2)": ["E-TYPE", () => (tableRef("x", "ids", { u: t.UUID }).c.u as unknown as { lt(other: unknown): unknown }).lt("61f0c404-5cb3-11e7-907b-a6006ad3dba0")],
+    "max on IPv6 (S2)": ["E-TYPE", () => (tableRef("x", "ips", { ip: t.IPv6 }).c.ip as unknown as { max(): unknown }).max()],
+    "Decimal compared to Float64 (S27)": ["E-TYPE", () => tableRef("x", "dec", { p: t.Decimal(18, 4), f: t.Float64 }).c.p.eq(probe.c.x as never)],
+    "ago: zero duration": ["E-TYPE", () => ago("0s")],
     // Issue #114 (decisions/0037).
-    "mod: by another integer type (S14)": ["E-TYPE", () => r.n.mod(r.n.widen() as never)],
-    "mod: by a float, beside an integer": ["E-TYPE", () => r.n.mod(r.x as never)],
-    "floordiv: by another integer type (S14)": ["E-TYPE", () => r.n.floordiv(r.n.add(1) as never)],
-    "mod: by a fraction, beside an integer (S23)": ["E-TYPE", () => r.n.mod(1.5)],
-    "mod: by text": ["E-TYPE", () => r.x.mod(r.s as never)],
-    "pctChange: of text": ["E-TYPE", () => (r.s as unknown as { pctChange(): unknown }).pctChange()],
-    "roll: both a window and rows": ["E-TYPE", () => r.n.sum().roll({ window: "1h", on: "ts", rows: 2 } as never)],
-    "roll: neither": ["E-TYPE", () => r.n.sum().roll({} as never)],
-    "roll: no rows": ["E-TYPE", () => r.n.sum().roll({ rows: 0 })],
-    "roll: a window in months": ["E-TYPE", () => r.n.sum().roll({ window: "1mo" as never, on: "ts" })],
-    "roll: a negative minPeriods": ["E-TYPE", () => r.n.sum().roll({ rows: 2, minPeriods: -1 })],
-    "roll: a closure that is neither": ["E-TYPE", () => r.n.sum().roll({ window: "1h", on: "ts", closed: "left" as never })],
-    "roll: of a row expression": ["E-COMBO", () => (r.n as unknown as { roll(options: unknown): unknown }).roll({ rows: 2 })],
-    "str.slice: from 0, where positions count from 1": ["E-TYPE", () => r.s.str.slice(0)],
-    "str.slice: a negative length": ["E-TYPE", () => r.s.str.slice(1, -1)],
-    "str.slice: half a character": ["E-TYPE", () => r.s.str.slice(1.5)],
-    "bytes.slice: from 0": ["E-TYPE", () => r.s.bytes.slice(0, 1)],
-    "str.contains: a number": ["E-TYPE", () => r.s.str.contains(1 as never)],
-    "str: of a number": ["E-TYPE", () => (r.n as unknown as { str: { len(): unknown } }).str.len()],
-    "str: of a reduction": ["E-COMBO", () => (r.s.max() as unknown as { str: { len(): unknown } }).str.len()],
-    "dt.year: a time with no zone, and none given (S15)": ["E-TYPE", () => narrow.c.plain.dt.year()],
-    "dt.hour: a zone that is not one": ["E-TYPE", () => r.ts.dt.hour({ tz: "UTC'); --" })],
-    // The static types refuse these on a Date (decisions/0037); an untyped caller is refused where it calls.
-    "dt.year: a zone given for a Date": ["E-TYPE", () => (r.d.dt as unknown as { year(options: object): unknown }).year({ tz: "UTC" })],
-    "dt.hour: of a Date, which has no time of day": ["E-TYPE", () => (r.d.dt as unknown as { hour(): unknown }).hour()],
-    "dt.minute: of a Date": ["E-TYPE", () => (r.d.dt as unknown as { minute(): unknown }).minute()],
-    "dt.second: of a Date": ["E-TYPE", () => (r.d.dt as unknown as { second(): unknown }).second()],
-    "dt.floor: a day on a time with no zone (S15)": ["E-TYPE", () => narrow.c.plain.dt.floor("1d")],
-    "dt.floor: not a duration": ["E-TYPE", () => r.ts.dt.floor("hourly" as never)],
-    "dt: of text": ["E-TYPE", () => (r.s as unknown as { dt: { year(): unknown } }).dt.year()],
-    "plus: a calendar length on a time with no zone (S15)": ["E-TYPE", () => narrow.c.plain.plus("1mo")],
-    "plus: an hour on a Date": ["E-TYPE", () => r.d.plus("1h")],
-    "minus: a day and a half on a Date": ["E-TYPE", () => r.d.minus("36h")],
-    "plus: not a duration": ["E-TYPE", () => r.ts.plus(5 as never)],
-    "plus: of a number": ["E-TYPE", () => (r.n as unknown as { plus(length: string): unknown }).plus("1h")],
-    "arr.at: half a position": ["E-TYPE", () => r.a.arr.at(0.5)],
-    "arr.contains: a value the element cannot hold": ["E-TYPE", () => r.a.arr.contains(256)],
-    "arr.map: not a function": ["E-TYPE", () => r.a.arr.map(1 as never)],
-    "arr.map: a function that returns a reduction": ["E-COMBO", () => r.a.arr.map((item) => item.sum() as never)],
-    "arr.filter: a function that returns a number": ["E-TYPE", () => r.a.arr.filter((item) => item as never)],
-    "arr: of a map": ["E-TYPE", () => (r.m as unknown as { arr: { len(): unknown } }).arr.len()],
-    "keys: of an array": ["E-TYPE", () => (r.a as unknown as { keys(): unknown }).keys()],
-    "last: a month": ["E-TYPE", () => probe.last("1mo" as never, { on: "ts" })],
-    "last: a column it lacks": ["E-NAME", () => probe.last("1h", { on: "z" as never })],
-    "last: a column that is no time": ["E-TYPE", () => probe.last("1h", { on: "s" as never })],
-    "cached: a ttl of a month": ["E-TYPE", () => probe.cached("1mo" as never)],
-    "cached: no ttl": ["E-TYPE", () => (probe as unknown as { cached(): unknown }).cached()],
-    "cached: a grid of a month": ["E-TYPE", () => probe.cached("1m", { quantize: "1mo" as never })],
+    "mod: mismatched integer width (S14)": ["E-TYPE", () => r.n.mod(r.n.widen() as never)],
+    "mod: integer divided by Float64": ["E-TYPE", () => r.n.mod(r.x as never)],
+    "floordiv: mismatched integer width (S14)": ["E-TYPE", () => r.n.floordiv(r.n.add(1) as never)],
+    "mod: fractional literal on integer (S23)": ["E-TYPE", () => r.n.mod(1.5)],
+    "mod: string divisor": ["E-TYPE", () => r.x.mod(r.s as never)],
+    "pctChange: string receiver": ["E-TYPE", () => (r.s as unknown as { pctChange(): unknown }).pctChange()],
+    "roll: both window and rows": ["E-TYPE", () => r.n.sum().roll({ window: "1h", on: "ts", rows: 2 } as never)],
+    "roll: empty options": ["E-TYPE", () => r.n.sum().roll({} as never)],
+    "roll: zero rows": ["E-TYPE", () => r.n.sum().roll({ rows: 0 })],
+    "roll: calendar duration window": ["E-TYPE", () => r.n.sum().roll({ window: "1mo" as never, on: "ts" })],
+    "roll: negative minPeriods": ["E-TYPE", () => r.n.sum().roll({ rows: 2, minPeriods: -1 })],
+    "roll: invalid closed option": ["E-TYPE", () => r.n.sum().roll({ window: "1h", on: "ts", closed: "left" as never })],
+    "roll: on row expression": ["E-COMBO", () => (r.n as unknown as { roll(options: unknown): unknown }).roll({ rows: 2 })],
+    "str.slice: 0 start index": ["E-TYPE", () => r.s.str.slice(0)],
+    "str.slice: negative length": ["E-TYPE", () => r.s.str.slice(1, -1)],
+    "str.slice: fractional start": ["E-TYPE", () => r.s.str.slice(1.5)],
+    "bytes.slice: 0 start index": ["E-TYPE", () => r.s.bytes.slice(0, 1)],
+    "str.contains: non-string pattern": ["E-TYPE", () => r.s.str.contains(1 as never)],
+    "str: on integer column": ["E-TYPE", () => (r.n as unknown as { str: { len(): unknown } }).str.len()],
+    "str: on aggregate expression": ["E-COMBO", () => (r.s.max() as unknown as { str: { len(): unknown } }).str.len()],
+    "dt.year: timezone-less DateTime without tz (S15)": ["E-TYPE", () => narrow.c.plain.dt.year()],
+    "dt.hour: invalid timezone": ["E-TYPE", () => r.ts.dt.hour({ tz: "UTC'); --" })],
+    // Untyped callers are rejected at runtime for Date-only restrictions (decisions/0037).
+    "dt.year: tz option on Date": ["E-TYPE", () => (r.d.dt as unknown as { year(options: object): unknown }).year({ tz: "UTC" })],
+    "dt.hour: on Date": ["E-TYPE", () => (r.d.dt as unknown as { hour(): unknown }).hour()],
+    "dt.minute: on Date": ["E-TYPE", () => (r.d.dt as unknown as { minute(): unknown }).minute()],
+    "dt.second: on Date": ["E-TYPE", () => (r.d.dt as unknown as { second(): unknown }).second()],
+    "dt.floor: day step on timezone-less DateTime (S15)": ["E-TYPE", () => narrow.c.plain.dt.floor("1d")],
+    "dt.floor: invalid duration": ["E-TYPE", () => r.ts.dt.floor("hourly" as never)],
+    "dt: on string column": ["E-TYPE", () => (r.s as unknown as { dt: { year(): unknown } }).dt.year()],
+    "plus: calendar duration on timezone-less DateTime (S15)": ["E-TYPE", () => narrow.c.plain.plus("1mo")],
+    "plus: sub-day duration on Date": ["E-TYPE", () => r.d.plus("1h")],
+    "minus: non-whole-day duration on Date": ["E-TYPE", () => r.d.minus("36h")],
+    "plus: non-duration argument": ["E-TYPE", () => r.ts.plus(5 as never)],
+    "plus: on integer column": ["E-TYPE", () => (r.n as unknown as { plus(length: string): unknown }).plus("1h")],
+    "arr.at: fractional index": ["E-TYPE", () => r.a.arr.at(0.5)],
+    "arr.contains: out-of-range element literal": ["E-TYPE", () => r.a.arr.contains(256)],
+    "arr.map: non-function callback": ["E-TYPE", () => r.a.arr.map(1 as never)],
+    "arr.map: callback returning aggregate": ["E-COMBO", () => r.a.arr.map((item) => item.sum() as never)],
+    "arr.filter: callback returning non-boolean": ["E-TYPE", () => r.a.arr.filter((item) => item as never)],
+    "arr: on map column": ["E-TYPE", () => (r.m as unknown as { arr: { len(): unknown } }).arr.len()],
+    "keys: on array column": ["E-TYPE", () => (r.a as unknown as { keys(): unknown }).keys()],
+    "last: calendar duration": ["E-TYPE", () => probe.last("1mo" as never, { on: "ts" })],
+    "last: unknown column": ["E-NAME", () => probe.last("1h", { on: "z" as never })],
+    "last: non-time column": ["E-TYPE", () => probe.last("1h", { on: "s" as never })],
+    "cached: calendar ttl": ["E-TYPE", () => probe.cached("1mo" as never)],
+    "cached: missing ttl": ["E-TYPE", () => (probe as unknown as { cached(): unknown }).cached()],
+    "cached: calendar quantize grid": ["E-TYPE", () => probe.cached("1m", { quantize: "1mo" as never })],
   };
   assert.deepEqual(Object.fromEntries(Object.entries(refusals).map(([what, [, attempt]]) => [what, code(attempt)])), Object.fromEntries(Object.entries(refusals).map(([what, [wanted]]) => [what, wanted])));
 });
 
-test("issue #114: the members it ruled: the node each writes, the type it gives, and its grain (decisions/0037)", () => {
+test("issue #114: built-in, rolling, mod, and pctChange builders emit expected IR nodes, types, and grains (decisions/0037)", () => {
   const r = probe.c;
   const plain = tableRef("x", "p", { at: t.DateTime(), d32: t.Date32, at9: t.Nullable(t.DateTime64(9, "Asia/Tokyo")) }).c;
   const found = Object.fromEntries(
@@ -1378,8 +1367,7 @@ test("issue #114: the members it ruled: the node each writes, the type it gives,
   const exprOf = (frame: AnyFrame): unknown => (JSON.parse(bytes(frame)) as { root: { exprs: [string, unknown][] } }).root.exprs[0]![1];
   const col = (name: string): Json => ({ kind: "col", name });
   const lit = (type: string, value: string): Json => ({ kind: "lit", type, value });
-  // A built-in is a node of its own, named by chdf's name: the receiver and every value given in `args`, each value a
-  // literal of the type the ruling gives it, and what is not an expression in `options`.
+  // Built-ins serialize with chdf's logical name, receiver + literal args in `args`, and structured options in `options`.
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.s.str.slice(2, 3) }))), { kind: "builtin", name: "str.slice", args: [col("s"), lit("Int64", "2"), lit("Int64", "3")], options: {} });
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.s.str.contains("é") }))), { kind: "builtin", name: "str.contains", args: [col("s"), lit("String", "é")], options: {} });
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.a.arr.at(-1) }))), { kind: "builtin", name: "arr.at", args: [col("a"), lit("Int64", "-1")], options: {} });
@@ -1388,12 +1376,12 @@ test("issue #114: the members it ruled: the node each writes, the type it gives,
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.ts.dt.year() }))), { kind: "builtin", name: "dt.year", args: [col("ts")], options: {} });
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.d.plus("1q") }))), { kind: "builtin", name: "plus", args: [col("d")], options: { length: { kind: "calendar", months: 3 } } });
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.m.keys() }))), { kind: "builtin", name: "keys", args: [col("m")], options: {} });
-  // mod and floordiv: the binary operators of the contracts.
+  // mod lowers to the MOD_OR_NULL binary operator.
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.n.mod(3) }))), { kind: "bin", op: "MOD_OR_NULL", lhs: col("n"), rhs: lit("UInt32", "3") });
-  // pctChange: (x − prev) / prev, with the nodes there are (row 3).
+  // pctChange desugars to (x - shift(x)) / shift(x).
   const prev = { kind: "shift", arg: col("x"), n: 1, by: [], orderBy: [] };
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.x.pctChange() }))), { kind: "bin", op: "DIV", lhs: { kind: "bin", op: "SUB", lhs: col("x"), rhs: prev }, rhs: prev });
-  // roll: minPeriods is 0 unless given, and always written (row 2); closed is right unless given.
+  // roll defaults minPeriods to 0 and closed to "right".
   const sum = { kind: "agg", kernel: "sum", args: [col("n")], options: {}, where: null, distinct: false };
   assert.deepEqual(exprOf(probe.select((row) => ({ v: row.n.sum().roll({ window: "1h", on: "ts" }) }))), {
     kind: "window",
@@ -1403,57 +1391,57 @@ test("issue #114: the members it ruled: the node each writes, the type it gives,
   assert.deepEqual((exprOf(probe.select((row) => ({ v: row.n.sum().roll({ rows: 5 }) }))) as { scope: unknown }).scope, { kind: "roll", by: [], frame: { kind: "rows", orderBy: [], n: 5 }, minPeriods: 0, support: "joint" });
 });
 
-test("issue #114, row 1: last(back) is the filter now − back ≤ t < now, with a relative time of no length above, and writes no node of its own (decisions/0037, row 1)", () => {
+test("issue #114: last() desugars to a half-open relativeTime filter and allows zero duration only in relativeTime (decisions/0037)", () => {
   const last = JSON.parse(bytes(probe.last("1h", { on: "ts" }))) as { root: { kind: string; predicates: unknown[] } };
   const relative = (ns: string): Json => ({ kind: "relativeTime", back: { kind: "fixed", ns } });
   assert.deepEqual(last.root.predicates, [{ kind: "bin", op: "AND", lhs: { kind: "bin", op: "GTE", lhs: { kind: "col", name: "ts" }, rhs: relative("3600000000000") }, rhs: { kind: "bin", op: "LT", lhs: { kind: "col", name: "ts" }, rhs: relative("0") } }]);
-  // The same plan as inRange between two relative times, one of which only last can write: sugar, one spelling.
+  // Equivalent to inRange(ago("1h"), NOW).
   assert.equal(bytes(probe.last("60m", { on: "ts" })), bytes(probe.filter((r) => r.ts.inRange(ago("1h"), NOW as never))));
-  // The loader reads a relative time of no length, and no other length of none (L11).
+  // loadPlan permits zero duration in relativeTime only, rejecting zero in windows, grids, steps, and plus (L11).
   assert.equal(outcome(JSON.parse(bytes(probe.last("1h", { on: "ts" })))), "no error");
   assert.equal(outcome(JSON.parse(bytes(probe.filter((r) => r.ts.ge(ago("1h")))).replace('"3600000000000"', '"0"'))), "no error");
   for (const [what, make, from] of [
-    ["a window", more["windows with everything said"]!, '"ns":"5400000000000"'],
-    ["a grid", uses["Frame.cached"]!, '"ns":"60000000000"'],
-    ["a step", uses["Frame.resample"]!, '"ns":"300000000000"'],
-    ["a length to move by", uses["TimeAccessors.plus"]!, '"ns":"5000000"'],
+    ["rolling window", more["windows with everything said"]!, '"ns":"5400000000000"'],
+    ["cached quantize grid", uses["Frame.cached"]!, '"ns":"60000000000"'],
+    ["resample step", uses["Frame.resample"]!, '"ns":"300000000000"'],
+    ["plus offset", uses["TimeAccessors.plus"]!, '"ns":"5000000"'],
   ] as const) {
     const text = bytes(make());
     assert.ok(text.includes(from), what);
-    assert.equal(outcome(JSON.parse(text.replace(from, '"ns":"0"'))), "E-IR", `${what} of no length`);
+    assert.equal(outcome(JSON.parse(text.replace(from, '"ns":"0"'))), "E-IR", `zero duration in ${what}`);
   }
 });
 
-test("issue #114, row 5: a cached frame's plan carries its grid: quantize, or the smaller of the ttl and the outermost fixed step, or the ttl; and a frame without cached has none (decisions/0037, row 5)", () => {
+test("issue #114: cached() records the effective quantize grid on the plan and preserves it across downstream verbs and joins (decisions/0037)", () => {
   const grid = (frame: AnyFrame): unknown => (frame.toIR() as { quantize?: unknown }).quantize;
   const fixed = (ns: string): Json => ({ kind: "fixed", ns });
   const buckets = (every: "5m" | "1mo") => probe.resample(every, { on: "ts", tz: "UTC" }).agg(() => ({ rows: count() }));
   assert.equal(grid(probe), undefined);
   assert.equal(grid(buckets("5m")), undefined);
-  assert.deepEqual(grid(probe.cached("1m")), fixed("60000000000"), "no resample: the ttl");
-  assert.deepEqual(grid(probe.cached("10m").resample("5m", { on: "ts" }).agg(() => ({ rows: count() }))), fixed("300000000000"), "the step is smaller");
-  assert.deepEqual(grid(buckets("5m").cached("1m")), fixed("60000000000"), "the ttl is smaller, and cached may come after the resample");
-  assert.deepEqual(grid(buckets("1mo").cached("1h")), fixed("3600000000000"), "a calendar step has no fixed length: the ttl");
-  assert.deepEqual(grid(buckets("5m").cached("1h", { quantize: "1s" })), fixed("1000000000"), "quantize wins");
-  // The outermost resample, the one nearest the root.
+  assert.deepEqual(grid(probe.cached("1m")), fixed("60000000000"), "without resample, defaults to ttl");
+  assert.deepEqual(grid(probe.cached("10m").resample("5m", { on: "ts" }).agg(() => ({ rows: count() }))), fixed("300000000000"), "smaller resample step wins over ttl");
+  assert.deepEqual(grid(buckets("5m").cached("1m")), fixed("60000000000"), "smaller ttl wins even when cached() comes after resample()");
+  assert.deepEqual(grid(buckets("1mo").cached("1h")), fixed("3600000000000"), "calendar step falls back to ttl");
+  assert.deepEqual(grid(buckets("5m").cached("1h", { quantize: "1s" })), fixed("1000000000"), "explicit quantize overrides step and ttl");
+  // Outermost resample determines the step when resamples are nested.
   const twice = probe.resample("1m", { on: "ts" }).agg((r) => ({ n: r.n.sum() })).resample("1h", { on: "ts" }).agg((r) => ({ n: r.n.sum() }));
   assert.deepEqual(grid(twice.cached("1d")), fixed("3600000000000"));
-  // Beside the plan, as bindings: it travels through the verbs after it, a later call replaces it, and a join brings the other side's.
+  // Quantize propagates through downstream verbs, later cached() overrides earlier, and joins inherit right-side caching.
   assert.deepEqual(grid(probe.cached("1m").filter((r) => r.b).limit(5)), fixed("60000000000"));
   assert.deepEqual(grid(probe.cached("1m").cached("2m")), fixed("120000000000"));
   assert.deepEqual(grid(probe.join(other.cached("1m"), { on: "n" })), fixed("60000000000"));
   assert.deepEqual(grid(probe.cached("2m").join(other.cached("1m"), { on: "n" })), fixed("120000000000"));
-  assert.equal(probe.cached("1m").c, probe.c, "it keeps the namespace (spec §5.1)");
-  // The plan as data says it, so it loads as itself, and a frame made of it keeps it.
+  assert.equal(probe.cached("1m").c, probe.c, "preserves column namespace identity (spec §5.1)");
+  // Quantize round-trips through loadPlan, enters planHash, and survives catalog.frame().
   const plan = probe.cached("1m").toIR();
   assert.equal(canonicalize(loadPlan(canonicalize(plan), { mode: "safe" })), canonicalize(plan));
-  assert.notEqual(planHash(plan), planHash(probe.toIR()), "the grid is under the hash");
+  assert.notEqual(planHash(plan), planHash(probe.toIR()), "quantize is included in planHash");
   const kept = (model as unknown as { frame(plan: unknown): AnyFrame }).frame({ ...model.db.probe.listed.cached("90s").toIR() });
   assert.deepEqual(grid(kept), fixed("90000000000"));
-  assert.equal((model.db.probe.listed.cached("90s") as unknown as { sql(): { planHash: string } }).sql().planHash, planHash(model.db.probe.listed.cached("90s").toIR()), "sql() reports the hash of the finished plan");
+  assert.equal((model.db.probe.listed.cached("90s") as unknown as { sql(): { planHash: string } }).sql().planHash, planHash(model.db.probe.listed.cached("90s").toIR()), "sql().planHash matches final planHash");
 });
 
-test("L11 [fixture]: a lambda's variables are named by their level, the same chain gives the same plan, and a variable used outside its lambda is refused (decisions/0037, row 6b)", () => {
+test("L11 [fixture]: lambda parameters use deterministic depth-indexed names, reject escaped variables, and enforce scope in loadPlan (decisions/0037)", () => {
   const r = probe.c;
   const lambdas: string[] = [];
   const visit = (frame: AnyFrame): string[] => {
@@ -1461,21 +1449,20 @@ test("L11 [fixture]: a lambda's variables are named by their level, the same cha
     everyNode(JSON.parse(bytes(frame)), (node) => void (node["kind"] === "lambda" && lambdas.push(`${(node["params"] as string[]).join()}`)));
     return [...lambdas];
   };
-  // Nested: the inner goes on counting. Side by side: each starts from the same number.
+  // Nested lambdas increment depth (v0, v1); sibling lambdas both start at v0.
   const nested = probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => y.add(x))) }));
   assert.deepEqual(visit(nested), ["v0", "v1"]);
   const sideBySide = probe.select((row) => ({ v: row.a.arr.map((x) => x.add(1)), w: row.a.arr.filter((x) => x.gt(1)) }));
   assert.deepEqual(visit(sideBySide), ["v0", "v0"]);
   assert.equal(bytes(nested), bytes(probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => y.add(x))) }))));
-  // A map of a map inside a map: the third level.
+  // Three levels of nesting produce v0, v1, v2.
   assert.deepEqual(visit(probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => row.a.arr.filter((z) => z.gt(x).and(z.gt(y))).arr.len())) }))), ["v0", "v1", "v2"]);
-  // Leaked by a closure into another lambda, or out of its own, a variable is refused where that lambda closes.
+  // Escaped lambda variables fail with E-TYPE when used in another lambda.
   let leaked: unknown;
   r.a.arr.map((x) => ((leaked = x), x));
   assert.equal(code(() => r.a.arr.map(() => leaked as never)), "E-TYPE");
   assert.equal(code(() => r.a.arr.map((x) => r.a.arr.map(() => leaked as never).arr.len().add(x.widen()))), "E-TYPE");
-  // The names follow where a lambda stands in the plan, not when it was built: a lambda built outside a function and used
-  // inside one, and one built inside a function and used outside every one, each load as themselves (decision 0025).
+  // Parameter names depend on final AST nesting depth, not construction order (decision 0025).
   const loads = (frame: AnyFrame): string[] => {
     const plan = frame.toIR();
     const back = loadPlan(canonicalize(plan), { mode: "safe" });
@@ -1487,120 +1474,115 @@ test("L11 [fixture]: a lambda's variables are named by their level, the same cha
     const doubled = row.a.arr.map((y) => y.mul(2));
     return { v: row.a.arr.map((x) => x.add(doubled.arr.len())), w: doubled };
   });
-  assert.deepEqual(loads(lifted), ["v0", "v1", "v0"], "the lifted lambda is v1 inside the other, and v0 alone");
+  assert.deepEqual(loads(lifted), ["v0", "v1", "v0"], "lifted lambda becomes v1 when nested and stays v0 standalone");
   let inside: unknown;
   r.a.arr.map((x) => ((inside = r.a.arr.map((y) => y.add(1))), x));
   assert.deepEqual(loads(probe.select(() => ({ w: inside as typeof r.a }))), ["v0"]);
-  // What a verb wrote, read back out of its plan and closed again, is the same node: a renamed lambda binds the
-  // variable nodes its body holds, so naming it again finds each of them bound and changes nothing.
+  // Re-running closed() on already-closed IR nodes is a no-op returning the same reference.
   for (const frame of [lifted, probe.select(() => ({ w: inside as typeof r.a }))]) {
     for (const [, written] of (frame.toIR().root as unknown as { exprs: [string, never][] }).exprs) assert.equal(closed(written, "again"), written);
   }
-  // Three deep, with the innermost lifted out of the two around it, and the same chain built twice.
+  // Three levels deep with lifted inner lambdas stays deterministic across rebuilds.
   const deep = () =>
     probe.select((row) => {
       const inner = row.a.arr.filter((z) => z.gt(1));
       return { v: row.a.arr.map((x) => row.a.arr.map((y) => inner.arr.map((z) => z.add(x).add(y)).arr.len()).arr.len()) };
     });
-  // The filter lifted out stands inside the two maps, so it binds v2; the map over it stands beside it, not inside it, and binds v2 too.
   assert.deepEqual(loads(deep()).sort(), ["v0", "v1", "v2", "v2"]);
-  // Lifted out of three: a map built alone, then used in the function of a map inside the function of another.
   const third = probe.c.a.arr.map((z) => z.mul(3));
   assert.deepEqual(loads(probe.select((row) => ({ v: row.a.arr.map((x) => row.a.arr.map((y) => third.arr.len().add(x).add(y)).arr.len()) }))).sort(), ["v0", "v1", "v2"]);
-  assert.equal(bytes(deep()), bytes(deep()), "the same chain gives the same plan (rule 5)");
-  // A variable used outside the function that binds it is E-TYPE where the expression is handed to a verb or to another
-  // lambda's function, and is never a plan that fails to load nor a capture by a variable of the same name.
+  assert.equal(bytes(deep()), bytes(deep()), "rebuilding produces identical canonical bytes (rule 5)");
+  // Escaped lambda variables fail with E-TYPE in every verb position and never silently capture another lambda's variable.
   let escaped: unknown;
   r.a.arr.map((x) => ((escaped = x), x));
-  assert.equal(code(() => probe.select(() => ({ w: escaped as typeof r.n }))), "E-TYPE", "into a verb");
-  assert.equal(code(() => probe.filter(() => (escaped as typeof r.n).gt(1))), "E-TYPE", "into a filter");
-  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map(() => escaped as typeof r.n) }))), "E-TYPE", "into a sibling lambda at the same level, whose own variable has its name");
-  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map((x) => (other.filter((o) => o.n.gt(x.widen().widen())), x)) }))), "E-TYPE", "into an unrelated frame's verb called from inside the function");
-  assert.equal(code(() => probe.sortBy(escaped as typeof r.n)), "E-TYPE", "into a sort key");
-  assert.equal(code(() => probe.agg(() => ({ m: (escaped as typeof r.n).max() }))), "E-TYPE", "into a measure");
-  // The loader holds a lambda to exactly those names, and a variable to one in scope (L11).
+  assert.equal(code(() => probe.select(() => ({ w: escaped as typeof r.n }))), "E-TYPE", "escaped into select");
+  assert.equal(code(() => probe.filter(() => (escaped as typeof r.n).gt(1))), "E-TYPE", "escaped into filter");
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map(() => escaped as typeof r.n) }))), "E-TYPE", "escaped into sibling lambda with same depth name");
+  assert.equal(code(() => probe.select((row) => ({ v: row.a.arr.map((x) => (other.filter((o) => o.n.gt(x.widen().widen())), x)) }))), "E-TYPE", "escaped into unrelated frame verb");
+  assert.equal(code(() => probe.sortBy(escaped as typeof r.n)), "E-TYPE", "escaped into sortBy");
+  assert.equal(code(() => probe.agg(() => ({ m: (escaped as typeof r.n).max() }))), "E-TYPE", "escaped into agg");
+  // loadPlan enforces exact depth-indexed parameter naming and lexical scope (L11).
   const text = bytes(nested);
   assert.equal(outcome(JSON.parse(text)), "no error");
   for (const [what, change] of [
-    ["the outer lambda named from 1", (t: string) => t.replace('"params":["v0"]', '"params":["v1"]')],
-    ["the inner lambda named as the outer", (t: string) => t.replace('"params":["v1"]', '"params":["v0"]').replace('"name":"v1"', '"name":"v0"')],
-    ["a variable named otherwise", (t: string) => t.replace(/"name":"v1"/g, '"name":"item"').replace('"params":["v1"]', '"params":["item"]')],
-    ["a variable with a leading zero", (t: string) => t.replace('{"kind":"var","name":"v0"}', '{"kind":"var","name":"v00"}')],
-    ["a variable of a lambda not in scope", (t: string) => t.replace('{"kind":"var","name":"v1"}', '{"kind":"var","name":"v2"}')],
-    ["a lambda of two variables where one is bound", (t: string) => t.replace('"params":["v0"]', '"params":["v0","v1"]')],
-    ["a lambda of none", (t: string) => t.replace('"params":["v0"]', '"params":[]')],
+    ["outer lambda starting at v1", (t: string) => t.replace('"params":["v0"]', '"params":["v1"]')],
+    ["inner lambda reusing v0", (t: string) => t.replace('"params":["v1"]', '"params":["v0"]').replace('"name":"v1"', '"name":"v0"')],
+    ["non-canonical variable name", (t: string) => t.replace(/"name":"v1"/g, '"name":"item"').replace('"params":["v1"]', '"params":["item"]')],
+    ["variable with leading zero", (t: string) => t.replace('{"kind":"var","name":"v0"}', '{"kind":"var","name":"v00"}')],
+    ["out-of-scope variable v2", (t: string) => t.replace('{"kind":"var","name":"v1"}', '{"kind":"var","name":"v2"}')],
+    ["two-parameter lambda", (t: string) => t.replace('"params":["v0"]', '"params":["v0","v1"]')],
+    ["zero-parameter lambda", (t: string) => t.replace('"params":["v0"]', '"params":[]')],
   ] as const) {
     const forged = change(text);
     assert.notEqual(forged, text, what);
     assert.equal(outcome(JSON.parse(forged)), "E-IR", what);
   }
-  // A lambda stands only as the function of arr.map and arr.filter, and a variable only inside one.
+  // Lambdas are valid only as callbacks of arr.map/arr.filter; built-ins validate exact argument counts, kinds, and types.
   const plain = JSON.parse(bytes(probe.select((row) => ({ v: row.n })))) as { root: { exprs: [string, Json][] } };
   const lambda = { kind: "lambda", params: ["v0"], body: { kind: "var", name: "v0" } };
   for (const [what, expr] of [
-    ["a lambda where a column belongs", lambda],
-    ["a variable where a column belongs", { kind: "var", name: "v0" }],
-    ["a lambda as the index of arr.at", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, lambda], options: {} }],
-    ["arr.map with no lambda", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "col", name: "a" }], options: {} }],
-    ["arr.map with its lambda first", { kind: "builtin", name: "arr.map", args: [lambda, { kind: "col", name: "a" }], options: {} }],
-    ["a lambda in the receiver of arr.map", { kind: "builtin", name: "arr.map", args: [{ kind: "builtin", name: "arr.map", args: [lambda, lambda], options: {} }, lambda], options: {} }],
-    ["a built-in this version does not know", { kind: "builtin", name: "str.reverse", args: [{ kind: "col", name: "s" }], options: {} }],
-    ["a built-in named as the server names it", { kind: "builtin", name: "lowerUTF8", args: [{ kind: "col", name: "s" }], options: {} }],
-    ["str.slice with no start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }], options: {} }],
-    ["str.len with an argument", { kind: "builtin", name: "str.len", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
-    ["dt.floor with no step", { kind: "builtin", name: "dt.floor", args: [{ kind: "col", name: "ts" }], options: {} }],
-    ["dt.minute with a zone", { kind: "builtin", name: "dt.minute", args: [{ kind: "col", name: "ts" }], options: { tz: "UTC" } }],
-    ["plus with no length", { kind: "builtin", name: "plus", args: [{ kind: "col", name: "ts" }], options: {} }],
-    ["plus of no length", { kind: "builtin", name: "plus", args: [{ kind: "col", name: "ts" }], options: { length: { kind: "fixed", ns: "0" } } }],
-    ["a zone that ends the type", { kind: "builtin", name: "dt.hour", args: [{ kind: "col", name: "ts" }], options: { tz: "UTC') --" } }],
-    ["a built-in with no receiver", { kind: "builtin", name: "keys", args: [], options: {} }],
-    // An argument is what the builder writes there: a literal, of the type the builder's table fixes (finding 3 of the review).
-    ["str.slice from a column", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "col", name: "n" }], options: {} }],
-    ["str.slice from an Int8", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int8", value: "1" }], options: {} }],
-    ["str.slice from text", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "String", value: "1" }], options: {} }],
-    ["str.slice of a length that is a column", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }, { kind: "col", name: "n" }], options: {} }],
-    ["str.contains a column", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
-    ["str.contains a number", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
-    ["str.like a parameter", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "String" }], options: {} }],
-    ["arr.at a column", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
-    ["arr.at a UInt8", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "UInt8", value: "1" }], options: {} }],
-    ["arr.contains a column", { kind: "builtin", name: "arr.contains", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
-    ["arr.map with a lambda of two variables", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "lambda", params: ["v0", "v1"], body: { kind: "var", name: "v0" } }], options: {} }],
+    ["top-level lambda expression", lambda],
+    ["free variable outside lambda", { kind: "var", name: "v0" }],
+    ["lambda passed to arr.at", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, lambda], options: {} }],
+    ["arr.map without lambda", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "col", name: "a" }], options: {} }],
+    ["arr.map with lambda as receiver", { kind: "builtin", name: "arr.map", args: [lambda, { kind: "col", name: "a" }], options: {} }],
+    ["nested lambda as receiver", { kind: "builtin", name: "arr.map", args: [{ kind: "builtin", name: "arr.map", args: [lambda, lambda], options: {} }, lambda], options: {} }],
+    ["unknown builtin name", { kind: "builtin", name: "str.reverse", args: [{ kind: "col", name: "s" }], options: {} }],
+    ["ClickHouse function name used as builtin", { kind: "builtin", name: "lowerUTF8", args: [{ kind: "col", name: "s" }], options: {} }],
+    ["str.slice missing start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }], options: {} }],
+    ["str.len with extra argument", { kind: "builtin", name: "str.len", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
+    ["dt.floor missing step option", { kind: "builtin", name: "dt.floor", args: [{ kind: "col", name: "ts" }], options: {} }],
+    ["dt.minute with disallowed tz option", { kind: "builtin", name: "dt.minute", args: [{ kind: "col", name: "ts" }], options: { tz: "UTC" } }],
+    ["plus missing length option", { kind: "builtin", name: "plus", args: [{ kind: "col", name: "ts" }], options: {} }],
+    ["plus with zero length", { kind: "builtin", name: "plus", args: [{ kind: "col", name: "ts" }], options: { length: { kind: "fixed", ns: "0" } } }],
+    ["SQL injection in dt.hour tz", { kind: "builtin", name: "dt.hour", args: [{ kind: "col", name: "ts" }], options: { tz: "UTC') --" } }],
+    ["builtin missing receiver", { kind: "builtin", name: "keys", args: [], options: {} }],
+    // Built-in arguments must match the exact literal types declared in BUILTINS.
+    ["str.slice with column start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "col", name: "n" }], options: {} }],
+    ["str.slice with Int8 start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int8", value: "1" }], options: {} }],
+    ["str.slice with String start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "String", value: "1" }], options: {} }],
+    ["str.slice with column length", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }, { kind: "col", name: "n" }], options: {} }],
+    ["str.contains with column needle", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
+    ["str.contains with Int64 needle", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
+    ["str.like with parameter pattern", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "String" }], options: {} }],
+    ["arr.at with column index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
+    ["arr.at with UInt8 index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "UInt8", value: "1" }], options: {} }],
+    ["arr.contains with column needle", { kind: "builtin", name: "arr.contains", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
+    ["arr.map with two-parameter lambda", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "lambda", params: ["v0", "v1"], body: { kind: "var", name: "v0" } }], options: {} }],
   ] as const) {
     plain.root.exprs[0]![1] = expr as Json;
     assert.equal(outcome(plain), "E-IR", what);
   }
 });
 
-test("issue #51: a key written __proto__ in an object literal is refused by name where it can be seen, and never drops a column silently", () => {
-  // As a plain key it sets the prototype of the record and adds no key. The value is an object here, so that is visible.
+test("issue #51: plain __proto__ object literal keys throw E-NAME instead of silently dropping columns, while computed [\"__proto__\"] keys work", () => {
+  // Plain `{ __proto__: obj }` sets the object's prototype instead of creating an own property; builders detect this and throw E-NAME.
   assert.equal(code(() => tableRef("x", "y", { __proto__: t.String, n: t.UInt8 } as never)), "E-NAME");
   assert.equal(code(() => probe.assign((r) => ({ __proto__: r.n }) as never)), "E-NAME");
   assert.equal(code(() => probe.select((r) => ({ __proto__: r.n, m: r.n }) as never)), "E-NAME");
   assert.equal(code(() => probe.agg((r) => ({ __proto__: r.n.sum() }) as never)), "E-NAME");
   assert.equal(code(() => probe.filter((r) => r.n.isIn(param("p"))).bind({ __proto__: [1, 2] } as never)), "E-NAME");
   assert.match(String((() => { try { probe.assign((r) => ({ __proto__: r.n }) as never); } catch (error) { return error; } return ""; })()), /E-NAME: assign takes a plain record.*__proto__.*Write the key as \["__proto__"\]\./);
-  // Written as a computed key it is a column like any other, and a record with no prototype is a record.
+  // Computed `["__proto__"]` keys and null-prototype records work as normal column names.
   assert.deepEqual(cols(tableRef("x", "y", { ["__proto__"]: t.String, n: t.UInt8 })).map((col) => col.name), ["__proto__", "n"]);
   const added = probe.select("n").assign((r) => ({ ["__proto__"]: r.n.add(1) }));
   assert.deepEqual(schema(added), ["n: UInt32", "__proto__: UInt64"]);
   assert.equal(typeof (added.c as unknown as Record<string, { eq: unknown }>)["__proto__"]!.eq, "function");
   assert.deepEqual(schema(probe.select(() => Object.assign(Object.create(null) as object, { only: probe.c.n }) as { only: typeof probe.c.n })), ["only: UInt32"]);
-  // Where the value is not an object the language leaves no trace: `{ __proto__: "x" }` is `{}` exactly. That cannot be
-  // refused from inside a function that takes a record, and the contracts name no other form for `rename` or `bind`.
-  assert.equal(probe.rename({ __proto__: "gone" } as never), probe, "rename({ __proto__: text }) is rename({}): the one case that cannot be seen");
+  // In JS, `{ __proto__: "x" }` is indistinguishable from `{}` at runtime when the value is a primitive.
+  assert.equal(probe.rename({ __proto__: "gone" } as never), probe, "primitive __proto__ property is dropped by JS before rename() runs");
   assert.deepEqual(schema(tableRef("x", "y", { ["__proto__"]: t.String }).rename({ ["__proto__"]: "x" } as never)), ["x: String"]);
   assert.deepEqual(schema(probe.select("n").rename({ n: "__proto__" })), ["__proto__: UInt32"]);
 });
 
-// ---- what is built and has no lowering yet -----------------------------------------------
+// ---- unlowered nodes -------------------------------------------------------------------
 
-test("sql() on a plan with a node that has no lowering refuses by name, and never returns SQL: for every such plan here", () => {
-  // What depends on the order of rows is held to the frame's order first (S1): here the order is total, so what refuses is the lowering.
+test("sql() rejects every unlowered plan node with E-CAPABILITY instead of emitting partial SQL", () => {
+  // Supply a total order so S1 passes and the unlowered capability check is what triggers.
   const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
   const waiting: Record<string, AnyFrame> = {
     "Compiling roll() over time with a window wider than 2,147,483,646 ticks of DateTime64(9, 'UTC')": tableRef("x", "ns", { ts: t.DateTime64(9, "UTC"), n: t.Int32 }).select((r) => ({ v: r.n.sum().roll({ window: "10s", on: "ts" }) })),
-    // A window or shift is over the rows of a projection's stage (#232, #253): elsewhere it waits to be staged.
+    // Windows and shifts are only lowered inside projection stages (#232, #253).
     "Compiling a window in a filter": probe.filter((r) => r.n.gt(r.n.sum().over() as never)),
     "Compiling a window in an aggregation": probe.agg((r) => ({ v: (r.n.sum().over() as any).max() })),
     "Compiling a window in a reduction over a window": probe.select((r) => ({ v: (r.n.sum().over() as any).sum().over() })),
@@ -1608,22 +1590,22 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     "Compiling a shift in an aggregation": ordered.agg((r) => ({ v: (r.n.shift(1) as any).max() })),
     "Compiling a shift in a reduction over a window": ordered.select((r) => ({ v: (r.n.shift(1) as any).sum().over() })),
     "Compiling shift() on Array(Int32)": tableRef("x", "arr", { a: t.Array(t.Int32), seq: t.Int32 }).expect(law.unique("seq"), { assume: true }).select((r) => ({ v: r.a.shift(1, { orderBy: "seq" }) })),
-    // The whole quotient of a decimal waits for the owner (decisions/0045 point 7): of an integer and of a float it is lowered.
+    // Decimal floordiv and mod remain unlowered pending owner decision (decisions/0045 point 7).
     "Compiling floordiv() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).floordiv(r.n) })),
     "Compiling mod() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).mod(2) })),
-    // A key against the first key's direction is turned over, which a text cannot be (#210, #232).
+    // Mixed-direction orderBy cannot invert String keys (#210, #232).
     "Compiling first() over an order whose keys go in both directions, with String against the first key's direction": ordered.agg((r) => ({ v: r.s.first({ orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }) })),
     "Compiling ewm() over an order whose keys go in both directions, with String against the first key's direction": ordered.agg((r) => ({ v: r.x.ewm({ halflife: "1h", orderBy: [{ by: "ts", dir: "desc" }, "s"] }) })),
     "Compiling latestBy() over an order whose keys go in both directions, with String against the first key's direction": probe.latestBy({ key: "n", orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }),
-    // Casts to non-scalar / FixedString / LowCardinality targets stay refused by name (A18).
+    // Casts to non-scalar, FixedString, or LowCardinality targets remain rejected (A18).
     "Compiling a cast to FixedString(4) from String": probe.select((r) => ({ v: r.s.cast(t.FixedString(4)) })),
     "Compiling a cast to Array(UInt8) from UInt32": probe.select((r) => ({ v: r.n.cast(t.Array(t.UInt8)) })),
   };
-  // A law that is proved, or assumed, writes no SQL (spec §8.3).
+  // Proved or assumed expect() laws emit no SQL changes (spec §8.3).
   assert.equal(sqlOf(probe.expect(law.notNull("n")).expect(law.unique("s"), { assume: true })), sqlOf(probe));
   for (const [refusal, frame] of Object.entries(waiting)) {
     assert.equal(sqlOf(frame), `E-CAPABILITY: ${refusal}`);
-    // Deep in a chain it is the same, and the verbs that do compile do not hide it.
+    // Wrapping in downstream verbs preserves the underlying E-CAPABILITY error.
     assert.equal(sqlOf((frame as typeof probe).limit(5).distinct()), `E-CAPABILITY: ${refusal}`);
   }
   let compile = 0;
@@ -1632,14 +1614,14 @@ test("sql() on a plan with a node that has no lowering refuses by name, and neve
     assert.match(text, /^(SELECT |WITH |E-CAPABILITY: Compiling )/, name);
     if (text.startsWith("SELECT ") || text.startsWith("WITH ")) compile++;
   }
-  assert.ok(compile >= 45, `${compile} of the plans here compile`);
-  // A reference taken from one side of a join means nothing outside the join, and is not read as a plain column.
+  assert.ok(compile >= 45, `${compile} fixture plans compile to SQL`);
+  // Join-side column references fail with E-NAME if leaked outside the join condition.
   let side: unknown;
   probe.join(other, { on: "n", where: (l, r) => ((side = l.b), l.x.lt(r.x)) });
   assert.match(sqlOf(probe.filter(side as never)), /^E-NAME: The reference to "b" was taken from one side of a join/);
 });
 
-test("the one cast that has a lowering is the one widen() writes: the next size up, pinned on the engine in the type table", () => {
+test("widen() and matching cast() produce identical IR and emit ClickHouse type conversion calls", () => {
   const widened = probe.select((r) => ({ v: r.n.widen() }));
   const cast = probe.select((r) => ({ v: r.n.cast(t.UInt64) }));
   assert.equal(bytes(cast), bytes(widened));

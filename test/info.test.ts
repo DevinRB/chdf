@@ -1,5 +1,4 @@
-// What info() reports (issue #36; spec §4.4, §8.1): of a frame, each column's type, roles, domain, comment, key flags and the catalog
-// column it came from, traced down the plan; of a catalog, its tables and dictionaries. No request (L10).
+// Offline metadata inspection via frame.info() and catalog.info() (issue #36; spec §4.4, §8.1; L10).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -13,7 +12,7 @@ const venues = model.db.discovery.venues;
 const fields = (frame: Any) => Object.fromEntries(frame.info().fields.map((field: Any) => [field.name, field]));
 const from = (frame: Any) => Object.fromEntries(frame.info().fields.map((field: Any) => [field.name, field.origin ? `${field.origin.table}.${field.origin.column}` : null]));
 
-test("L12, S25 [fixture]: info() of a catalog's table is its catalog: type, dtype, roles, domain, comment, key flags and origin, and the constraints whose shape is not recognised", () => {
+test("L12, S25 [fixture]: frame.info() exposes catalog types, roles, domains, origins, and unrecognised constraints", () => {
   const info = orders.info();
   assert.deepEqual(info.fields.map((field: Any) => field.name), ["id", "status", "tier", "region", "venue_id", "qty", "note"]);
   const by = fields(orders);
@@ -27,7 +26,7 @@ test("L12, S25 [fixture]: info() of a catalog's table is its catalog: type, dtyp
     origin: { database: "discovery", table: "orders", column: "status" },
     keys: { sorting: false, primary: false, partition: false, sampling: false },
   });
-  // Declared by the recognised CHECK, and suggested, never closed (S25).
+  // Recognised CHECK constraint yields a declared (advisory, non-closed) list domain (S25).
   assert.deepEqual(by.tier.domain, { list: { standing: "declared", sources: ["constraint"], values: [{ value: "gold" }, { value: "silver" }, { value: "bronze" }] } });
   assert.equal(by.region.typeText, "LowCardinality(String)");
   assert.deepEqual(info.constraints.map((one: Any) => one.name), ["note_short", "qty_positive"]);
@@ -35,7 +34,7 @@ test("L12, S25 [fixture]: info() of a catalog's table is its catalog: type, dtyp
   for (const field of info.fields) assert.ok(Object.isFrozen(field), field.name);
 });
 
-test("L12 [fixture]: through a chain a column keeps its catalog column while it passes through unchanged, under the name it is given, and a computed one has the domain of its type and no origin (§8.1)", () => {
+test("L12 [fixture]: frame.info() preserves column origins across pass-through verbs and drops them on computed columns (§8.1)", () => {
   const chain = orders
     .filter((r: Any) => r.qty.gt(0))
     .select((r: Any) => ({ id: r.id, state: r.status, tier: r.tier, big: r.qty.gt(5), twice: r.qty.mul(2) }))
@@ -46,31 +45,31 @@ test("L12 [fixture]: through a chain a column keeps its catalog column while it 
   assert.deepEqual(from(chain), { id: null, state: "orders.status", level: "orders.tier", big: null, twice: null, copy: "orders.status" });
   const by = fields(chain);
   assert.deepEqual(by.level.domain.list.values.map((one: Any) => one.value), ["gold", "silver", "bronze"]);
-  assert.deepEqual(by.big.domain, { list: { standing: "closed", sources: ["type"], values: [{ value: "true" }, { value: "false" }] } }, "a Bool is closed by its type");
+  assert.deepEqual(by.big.domain, { list: { standing: "closed", sources: ["type"], values: [{ value: "true" }, { value: "false" }] } }, "Bool has a closed domain by type");
   assert.deepEqual(by.twice.domain, {});
   assert.equal(by.twice.dtype, undefined);
-  // A grouping keeps its keys' origins; a measure has none. A value list keeps the column it lists, on `value`.
+  // groupBy preserves key origins while measures have none; valueCounts/distinctValues preserve origin on `value`.
   assert.deepEqual(from(orders.groupBy(["region", "status"]).agg((r: Any) => ({ n: count(), total: r.qty.sum() }))), { region: "orders.region", status: "orders.status", n: null, total: null });
   assert.deepEqual(from(orders.valueCounts("tier")), { value: "orders.tier", count: null });
   assert.deepEqual(fields(orders.distinctValues("tier", { search: "g" })).value.domain.list.standing, "declared");
-  // A drop, a distinct, a role declared: nothing moves.
+  // drop, distinct, and withRoles preserve remaining column origins.
   assert.deepEqual(from(orders.drop("note").distinct().withRoles({ entityKeys: ["id"] }).select("id", "qty")), { id: "orders.id", qty: "orders.qty" });
   assert.deepEqual(fields(orders.withRoles({ entityKeys: ["id"] })).id.roles, ["entityKey"]);
 });
 
-test("S9, L12 [fixture]: through a join each side keeps its catalog columns, the right side's under the names the join gives them; a left join's right side is nullable and still theirs, and a semi join has the left side alone", () => {
+test("S9, L12 [fixture]: frame.info() tracks column origins and nullability across inner, left, and semi joins", () => {
   const inner = orders.join(venues.rename({ id: "venue_id" }), { on: "venue_id" });
   assert.deepEqual(from(inner), { id: "orders.id", status: "orders.status", tier: "orders.tier", region: "orders.region", venue_id: "orders.venue_id", qty: "orders.qty", note: "orders.note", name: "venues.name" });
   const left = orders.join(orders, { on: "id", how: "left", suffix: "_o" });
   const by = fields(left);
   assert.equal(by.tier_o.origin.column, "tier");
   assert.equal(by.tier_o.typeText, "Nullable(String)");
-  assert.equal(by.tier_o.dtype, undefined, "the catalog's type is not the column's");
+  assert.equal(by.tier_o.dtype, undefined, "nullable join column drops non-nullable catalog dtype");
   assert.equal(by.tier_o.nullable, true);
   assert.deepEqual(Object.keys(fields(orders.join(venues, { on: "id", how: "semi" }))), ["id", "status", "tier", "region", "venue_id", "qty", "note"]);
 });
 
-test("L10, L12 [fixture]: an offline frame has the origin its plan gives and the domain of its types, and nothing the catalog alone knows", () => {
+test("L10, L12 [fixture]: offline tableRef frames report plan origins and type domains without catalog metadata", () => {
   const offline = tableRef("db", "l", { k: t.UInt32, e: t.Enum("a", "b"), s: t.Nullable(t.String) });
   const info = offline.info();
   assert.deepEqual(info.fields.map((field: Any) => [field.name, field.typeText, field.nullable, field.origin?.column, field.keys, field.comment, field.dtype]), [
@@ -82,7 +81,7 @@ test("L10, L12 [fixture]: an offline frame has the origin its plan gives and the
   assert.deepEqual(info.constraints, []);
 });
 
-test("L10 [fixture]: chdf.info() lists every table with its engine, keys, totals and comment, and every dictionary", () => {
+test("L10 [fixture]: catalog.info() lists all tables and dictionaries offline", () => {
   const info = model.info();
   assert.deepEqual(info.tables.map((one: Any) => [one.database, one.table, one.engine, one.columns, one.opened]), [["discovery", "orders", "Memory", 7, true], ["discovery", "venues", "Memory", 2, true]]);
   assert.deepEqual(info.dictionaries.map((one: Any) => [one.database, one.name, one.keys, one.attributes]), [["discovery", "venue_names", [["id", "UInt8"]], [["name", "String"]]]]);
@@ -90,7 +89,7 @@ test("L10 [fixture]: chdf.info() lists every table with its engine, keys, totals
   assert.throws(() => model.info("orders"), /E-TYPE/);
 });
 
-test("R1, L12, §8.5 [fixture]: info() shows every inferred fact with its source on fixtures/discovery and MergeTree/SummingMergeTree tables, and annotations replace inferred facts (decisions/0092)", async () => {
+test("R1, L12, §8.5 [fixture]: frame.info() lists inferred facts with sources and omits overridden annotations (decisions/0092)", async () => {
   // On fixtures/discovery: Enum status and LowCardinality region are inferred dimensions with their type sources.
   const discInfo = orders.info();
   assert.deepEqual(discInfo.inferred, [

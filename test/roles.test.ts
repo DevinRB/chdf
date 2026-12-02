@@ -1,13 +1,11 @@
-// Roles (issue #29; spec §8, §8.1; L12; decisions/0047): what the columns of a frame mean, from a table of a
-// catalog through every verb, and what a verb could not keep.
+// Semantic roles propagation and validation (issue #29; spec §8, §8.1; L12; decisions/0047).
 //
-//   - L12, as a property: for every row of spec/data/verbs.json, over generated roles and generated calls,
-//     `frame.roles()` is what the oracle of test/roles.ts makes of the row, every role that was not kept is
-//     reported as dropped at the verb that could not keep it, and nothing that was kept is.
-//   - `E-ROLE`: a measure aggregated against its kind does not build, and does not compile from a plan as data.
-//   - A plan as data has the roles of the chain that wrote it (`rolesOf`, `catalog.frame`).
-//   - Roles declared beside a snapshot and by `annotate` are a catalog of their own, and are held to its tables.
-//   - A declaration of roles writes no SQL: a plan with one anywhere in it compiles to the SQL of the plan without.
+//   - L12 property: for every row in spec/data/verbs.json, frame.roles() matches the oracle in test/roles.ts
+//     and reports every dropped role once at the verb that dropped it.
+//   - E-ROLE: invalid measure aggregations fail when built and when loading serialized plans.
+//   - Serialized IR plans recover builder-chain roles via rolesOf() and catalog.frame().
+//   - Catalog role overlays and annotate() are immutable and validated against table schemas.
+//   - withRoles() annotations do not affect generated SQL.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -48,16 +46,16 @@ const dropped = (roles: FrameRoles): string[] => roles.dropped.map((drop) => `${
 
 /** Every time verb row of verbs.json is now exercised by the L12/time property (decision 0085). */
 const TIME: readonly string[] = [];
-/** The rows nothing builds yet. Each is held to that below: the day one is built, this test fails until its row is exercised. */
+/** Verb rows not yet implemented; verified below so newly implemented verbs are added to the generator. */
 const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
   // A scan with FINAL is not a plan this version loads.
   FINAL: () => read(bytes(tableRef("m", "t", { x: t.UInt8 })).replace('"final":false', '"final":true')),
 };
 
-test("L12, L12/time [property]: for every row of verbs.json, over generated roles and calls, a frame's roles are what the row gives, and every role that was not kept is reported as dropped, once, at the verb that could not keep it", () => {
+test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
-  // The oracle was written against these words. When a cell of the table changes, read the oracle against it, and then pin the new hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "b606c017976b4f5f560b75b3d9b22b85", "the role effects of spec/data/verbs.json changed: hold the oracle of test/roles.ts to the new text first");
+  // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "b606c017976b4f5f560b75b3d9b22b85", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -108,40 +106,34 @@ test("L12, L12/time [property]: for every row of verbs.json, over generated role
     });
     if (wrong !== undefined) {
       const least = shrink(c, (candidate) => violates(candidate) !== undefined);
-      assert.fail(`seed ${seed}: ${wrong}\n  the least case that fails: ${violates(least)}\n  ${JSON.stringify(least)}`);
+      assert.fail(`seed ${seed}: ${wrong}\n  minimal failing case: ${violates(least)}\n  ${JSON.stringify(least)}`);
     }
-    // The plan the chain wrote, read back as data and given to a catalog of the case's tables, has the chain's roles: pass 1
-    // gives the plan to the verbs again. Where the plan holds a node with no lowering yet, pass 1 refuses it by name.
+    // Reload the plan as data and verify pass 1 reconstructs identical roles.
     if (!made) continue;
     try {
       const again = (catalog(snapshot(c.trades, c.quotes)) as unknown as { frame(plan: unknown): { roles(): FrameRoles } }).frame(read(bytes(made))).roles();
-      assert.deepEqual(again, made.roles(), `seed ${seed}: the plan read back has other roles than the chain that wrote it\n  ${JSON.stringify(c)}`);
+      assert.deepEqual(again, made.roles(), `seed ${seed}: loaded plan roles differed from builder chain roles\n  ${JSON.stringify(c)}`);
       seen["a plan read back"]++;
     } catch (error) {
-      // Not every plan a chain writes is one pass 1 takes: a node with no lowering yet is refused by name, and a
-      // plan's parameters are held to S25 and S26 over the whole plan, which no single verb can do.
-      // So is a law the plan states and nothing proves (E-LAW), and an order that is not total (E-ORDER), which pass 1 raises
-      // as the chain's ledger() does.
+      // Not every plan a chain writes is one pass 1 takes: unlowered nodes throw E-CAPABILITY, and whole-plan
+      // parameter, law, and ordering checks throw E-PARAM, E-LAW, E-ORDER, or S25 errors.
       if (!(error instanceof ChdfError && (error.code === "E-CAPABILITY" || error.code === "E-PARAM" || error.code === "E-LAW" || error.code === "E-ORDER" || / \(S25\)\. /.test(error.message)))) throw error;
       const named = /^E-CAPABILITY: Compiling (.+) is specified but not implemented yet\./.exec(error.message)?.[1];
       if (named !== undefined) waiting.add(named);
     }
   }
 
-  // Every row is exercised, many times: all but the one the second row of the law covers, and the three nothing builds.
+  // Every row is exercised, many times: all but the one the second row of the law covers, and the unbuilt ones.
   for (const row of rows) {
     if (TIME.includes(row)) continue;
     const absent = NOT_BUILT[row];
-    if (absent) assert.equal(refusal(absent)?.code === undefined, false, `${row} is built now: draw it, and hold it to its row`);
+    if (absent) assert.equal(refusal(absent)?.code === undefined, false, `${row} is now implemented: add it to the generator and remove from NOT_BUILT`);
     else assert.ok((reached[row] ?? 0) >= CASES / 60, `${row}: ${reached[row] ?? 0} steps of ${seen.steps}`);
   }
-  assert.deepEqual(Object.keys(reached).filter((row) => !rows.includes(row)), [], "a step of the generator names a row verbs.json does not have");
-  // A plan as data has roles where pass 1 takes it. These are the nodes it does not take yet: the day one is lowered its
-  // name leaves this list, and from then on every plan with it is held to the roles of the chain that wrote it.
-  // An order-dependent reduction is there only where its order is total, which few cases draw, so it is held to the list and not to
-  // being in it.
+  assert.deepEqual(Object.keys(reached).filter((row) => !rows.includes(row)), [], "generator emitted a verb row missing from spec/data/verbs.json");
+  // Nodes pass 1 does not yet lower; once lowered, remove from NOT_LOWERED so loaded-plan role checks apply.
   const NOT_LOWERED = ["ewm()", "first()", "last()"];
-  assert.deepEqual([...waiting].filter((name) => !NOT_LOWERED.includes(name)), [], "pass 1 refuses by name a node this list does not know");
+  assert.deepEqual([...waiting].filter((name) => !NOT_LOWERED.includes(name)), [], "pass 1 rejected an unexpected unlowered node not in NOT_LOWERED");
   // And every outcome: each role lost somewhere and kept somewhere, each refusal, a fold and a pick a filter held, standing through a union and a sum.
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
   const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];
@@ -170,7 +162,7 @@ const DECLARED: Roles = {
   uniqueOrder: true,
 };
 
-test("§8, §8.5: a table's roles are its annotated ones over its inferred ones, a measure and a dimension column by column, and roles() says which rest on inference alone", () => {
+test("§8, §8.5: table roles merge annotated overrides over inferred roles per column and report which roles remain inferred", () => {
   const frame = trades({ eventTime: "t2", dimensions: [["venue", { enabled: false }], ["sym", { values: ["A"] }]] }, { eventTime: "ts", entityKeys: ["sym"], dimensions: [["sym", {}], ["venue", {}], ["acct", {}]], measures: [["qty", { kind: "additive" }]] });
   assert.deepEqual(frame.roles(), {
     roles: { entityKeys: ["sym"], eventTime: "t2", measures: [["qty", { kind: "additive" }]], dimensions: [["sym", { values: ["A"] }], ["acct", {}]] },
@@ -186,7 +178,7 @@ test("§8, §8.5: a table's roles are its annotated ones over its inferred ones,
   assert.deepEqual(frame.roles(), roles);
 });
 
-test("§8.1: a role lives while every column it names remains, and a drop says which role, of which column, at which verb, and why", () => {
+test("§8.1: roles persist across select/rename/drop while referenced columns survive and record verb index and reason when dropped", () => {
   const frame = trades(DECLARED);
   // `select` of names: what is not selected goes, a ratio with its numerator, and what is about the event time with the event time.
   const some = frame.select("sym", "t2", "px", "qty");
@@ -203,7 +195,7 @@ test("§8.1: a role lives while every column it names remains, and a drop says w
   assert.deepEqual(dropped(chain.roles()), ["tieBreakSeq seq @2", "eventTime ts @4", "lateness @4", "uniqueOrder @4"]);
 });
 
-test("§8.1: assign keeps a column it gives its own value, or its own value with NaN made NULL; a new value takes the column's roles, and a sum or a difference of additive measures of one unit is one", () => {
+test("§8.1: assign preserves roles on pass-through/nanToNull columns, drops roles on overwritten columns, and derives additive measures for matching-unit sums/differences", () => {
   const frame = trades(DECLARED);
   const kept = frame.assign((r: any) => ({ qty: r.qty, bal: r.bal.nanToNull(), total: r.qty.add(r.fee), net: r.qty.sub(r.fee), scaled: r.qty.mul(2) })).roles();
   assert.deepEqual(kept.dropped, []);
@@ -219,7 +211,7 @@ test("§8.1: assign keeps a column it gives its own value, or its own value with
   assert.equal(mixed.roles().roles.measures.length, 2);
 });
 
-test("§8.1: distinct keeps what is true of a row and loses what its rows add up to: an additive measure goes, and a level and a ratio stay", () => {
+test("§8.1: distinct drops additive measures while preserving snapshot and ratio measures", () => {
   const frame = trades(DECLARED);
   const once = frame.distinct().roles();
   assert.deepEqual(once.dropped, ["qty", "fee"].map((column) => ({ role: "measures", column, verb: 1, reason: "A row of the result stands for every row equal to it, so the column no longer adds up." })));
@@ -232,7 +224,7 @@ test("§8.1: distinct keeps what is true of a row and loses what its rows add up
   assert.deepEqual(frame.distinct().withRoles({ measures: [["qty", { kind: "additive", unit: "shares" }]] }).roles().roles.measures!.at(-1), ["qty", { kind: "additive", unit: "shares" }]);
 });
 
-test("§8.1: an aggregation keeps a clock and a dimension on a group key, the event time and knownAt as the max of their column, and a measure as the reduction that carries it", () => {
+test("§8.1: aggregations preserve group-key clocks/dimensions, max-derived eventTime/knownAt, and compatible measure reductions", () => {
   const frame = trades(DECLARED);
   const byKey = frame.groupBy(["sym", "ts", "venue"]).agg((r: any) => ({ shares: r.qty.sum(), both: r.qty.add(r.fee).sum(), known: r.t2.max(), n: count(), top: r.qty.max() })).roles();
   assert.deepEqual(byKey.roles, {
@@ -257,7 +249,7 @@ test("§8.1: an aggregation keeps a clock and a dimension on a group key, the ev
   assert.deepEqual(frame.distinctValues("ts").roles().roles, { eventTime: "value", lateness: hour, appendOnly: true });
 });
 
-test("§8.1: E-ROLE: the sum of a snapshot, and the sum, mean and ewm of a ratio and its wavg by anything but its denominator, do not build; what picks or counts a value does", () => {
+test("§8.1: invalid measure aggregations (snapshot sum across time, ratio sum/mean/ewm/mismatched wavg) fail with E-ROLE in agg and windows", () => {
   const frame = trades(DECLARED);
   const refused = (measure: (r: any) => unknown): string | undefined => refusal(() => frame.groupBy("acct").agg((r: any) => ({ m: measure(r) })))?.message;
   assert.equal(refused((r) => r.bal.sum()), 'E-ROLE: The measure "m" sums "bal", which is a snapshot: a level is added up only at one instant, with the event time a group key. Aggregate the column as its measure allows: sum an additive, take first, last or mean of a snapshot, and aggregate a ratio\'s numerator and denominator separately.');
@@ -315,7 +307,7 @@ test("§8.1: E-ROLE: the sum of a snapshot, and the sum, mean and ewm of a ratio
   assert.equal(refusal(() => model.frame(read(bytes(plainWin))))?.code, "E-ROLE");
 });
 
-test("§8.1: a join has the clocks of its left side and the measures and dimensions of each; a union what every input agrees on; latestBy folds revisions unless a filter held them to an instant", () => {
+test("§8.1: join, union, limit, and latestBy propagate clocks, measures, dimensions, and knownAt collapse rules", () => {
   const tables = (left: Roles, right: Roles): { trades: any; quotes: any } => tablesOf({ trades: { inferred: {}, annotated: left }, quotes: { inferred: {}, annotated: right } });
   const QUOTED: Roles = { entityKeys: ["sym"], eventTime: "ts", knownAt: { column: "t2" }, measures: [["size", { kind: "additive" }], ["px", { kind: "additive", unit: "usd" }]], dimensions: [["src", {}], ["sym", { values: ["A"] }]], appendOnly: true };
   const { trades: left, quotes } = tables(DECLARED, QUOTED);
@@ -425,7 +417,7 @@ test("§8.1: a join has the clocks of its left side and the measures and dimensi
   assert.deepEqual(left.union(left.latestBy({ key: "sym", orderBy: "ts" })).roles().roles.knownAt, { column: "t2", collapsed: true });
 });
 
-test("§8.1: withRoles replaces the roles it names, a measure and a dimension by its column, and what was declared of an earlier event time goes unless it is said again", () => {
+test("§8.1: withRoles replaces specified roles per column and clears dependent roles when eventTime or entityKeys change", () => {
   const frame = trades(DECLARED);
   const again = frame.withRoles({ eventTime: "t3", lateness: hour, measures: [["qty", { kind: "snapshot", entityKey: ["sym"] }]], dimensions: [["venue", { enabled: false }]], appendOnly: false }).roles();
   assert.deepEqual([again.roles.eventTime, again.roles.lateness, again.roles.tieBreakSeq, again.roles.uniqueOrder, again.roles.appendOnly], ["t3", hour, undefined, undefined, undefined]);
@@ -441,7 +433,7 @@ test("§8.1: withRoles replaces the roles it names, a measure and a dimension by
   assert.equal(refusal(() => bare.withRoles({ eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true })), undefined);
 });
 
-test("§8.1, §8.5: last() without on takes the event-time role and writes the column into the plan; with no event time it says what to do", () => {
+test("§8.1, §8.5: last() defaults to the frame's eventTime role and fails with E-TYPE when no eventTime is present", () => {
   const frame = trades({}, { eventTime: "ts" });
   assert.equal(bytes(frame.last("1h")), bytes(frame.last("1h", { on: "ts" })));
   // The role as the frame has it where the verb is called: under its new name after a rename, and gone after a drop.
@@ -451,7 +443,7 @@ test("§8.1, §8.5: last() without on takes the event-time role and writes the c
   }
 });
 
-test("§8.1, L12/time: a resample sets eventTime, validInterval, and bucket-end knownAt when the input has none (decision 0085)", () => {
+test("§8.1, L12/time: resample sets eventTime, validInterval, and bucket-end knownAt when the input has no knownAt (decision 0085)", () => {
   const step5m = { kind: "fixed", ns: "300000000000" } as const;
   const step1h = { kind: "fixed", ns: "3600000000000" } as const;
   const frame = trades(DECLARED);
@@ -498,7 +490,7 @@ test("§8.1, L12/time: a resample sets eventTime, validInterval, and bucket-end 
 
 // ---- a plan as data, and a catalog with roles declared -------------------------------------------------
 
-test("§8.1: a plan as data has the roles of the chain that wrote it: rolesOf, and catalog.frame, over every node pass 1 takes", () => {
+test("§8.1: rolesOf() and catalog.frame() recover the exact builder-chain roles from serialized IR plans", () => {
   const roles: TableRoles = { inferred: { dimensions: [["venue", {}]] }, annotated: DECLARED };
   const snap = snapshot(roles, NONE);
   const table = tablesOf({ trades: roles, quotes: NONE }).trades as any;
@@ -542,7 +534,7 @@ test("§8.1: a plan as data has the roles of the chain that wrote it: rolesOf, a
   assert.equal(refusal(() => (rolesOf as any)(table.toIR(), snap, 1))?.code, "E-TYPE");
 });
 
-test("§8: roles declared beside a snapshot, and by annotate, make a catalog of their own: over the snapshot's, held to its tables, and the catalog they were declared on is as it was", () => {
+test("§8: catalog({ roles }) and catalog.annotate() layer validated role overlays immutably over snapshot roles", () => {
   const snap = snapshot({ inferred: { eventTime: "ts", dimensions: [["sym", {}]] }, annotated: { entityKeys: ["sym"] } }, NONE);
   type Model = { db: { m: { trades: any; quotes: any } }; annotate(overlays: unknown): Model; catalogVersion: string };
   const load = (options?: unknown): Model => (catalog as unknown as (snapshot: CatalogSnapshot, options?: unknown) => Model)(snap, options);
@@ -563,7 +555,7 @@ test("§8: roles declared beside a snapshot, and by annotate, make a catalog of 
   // A frame of the catalog with roles compiles to what the one without compiles to: roles are not in the SQL.
   assert.equal(more.db.m.trades.groupBy("sym").agg((r: any) => ({ n: r.qty.sum() })).sql().sql, plain.db.m.trades.groupBy("sym").agg((r: any) => ({ n: r.qty.sum() })).sql().sql);
 
-  // Held to the tables: a table, a column and a shape the catalog has, and roles that hold together.
+  // Validated against table schemas: table/column existence and role consistency.
   const refused = (overlays: unknown): string => refusal(() => plain.annotate(overlays))!.message.split(". ")[0]!;
   assert.equal(refused([{ database: "m", table: "fills", roles: { appendOnly: true } }]), 'E-NAME: The catalog has no table "fills" in "m" to declare roles for');
   assert.equal(refused([{ database: "m", table: "trades", roles: { eventTime: "when" } }]), 'E-NAME: The roles declared for m.trades do not fit it: a role on the column "when", which the table does not have');
@@ -588,7 +580,7 @@ test("§8: roles declared beside a snapshot, and by annotate, make a catalog of 
   assert.deepEqual(plain.annotate([]).db.m.trades.roles(), plain.db.m.trades.roles());
 });
 
-test("§8: a snapshot whose roles name a column its table does not have, or do not hold together, is refused whole", () => {
+test("§8: catalog() rejects snapshots with invalid, inconsistent, duplicate, or disallowed inferred roles", () => {
   const load = (roles: TableRoles): unknown => catalog(snapshot(roles, NONE));
   assert.match(refusal(() => load({ inferred: { eventTime: "when" }, annotated: {} }))!.message, /^E-IR: The snapshot was refused: the table "trades" with a role on the column "when", which the table does not have\./);
   assert.match(refusal(() => load({ inferred: {}, annotated: { measures: [["px", { kind: "ratio", numerator: "fee", denominator: "gone" }]] } }))!.message, /a role on the column "gone"/);
@@ -608,7 +600,7 @@ test("§8: a snapshot whose roles name a column its table does not have, or do n
 
 // ---- a declaration writes no SQL -------------------------------------------------------------------------
 
-test("§8.1 [property]: a declaration of roles anywhere in a generated plan changes no SQL, no parameter and no schema, and the plan with it loads back as itself", () => {
+test("§8.1 [property]: inserting withRoles() anywhere in a generated plan leaves compiled SQL, parameters, and settings unchanged", () => {
   let placed = 0;
   for (let seed = 1; seed <= 120; seed++) {
     const c = generateCase(seed);

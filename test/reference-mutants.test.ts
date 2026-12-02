@@ -31,7 +31,7 @@ const FOUND_LATER: Readonly<Record<string, number>> = {
   "joint-per-leaf": 869,
 };
 
-test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
+test("differential testing catches every seeded SQL compiler mutant and shrinks it to a minimal plan", () => {
   const found: string[] = [];
   const missed: string[] = [];
   const sqlOf = (c: Case): string => lab.compile(c).compiled.sql;
@@ -81,16 +81,16 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
         // A case the mutation does not touch cannot show it, and is not sent.
         const sql = sqlOf(c);
         if (!hit && mutant.mutate(sql) !== sql && lab.check(c, mutant.mutate).kind === "disagree") {
-          // A disagreement the compiler as it is shares is not the mutant: it is a defect, or a case the reference decides wrongly.
+          // A disagreement shared by the unmutated compiler is a real defect, not the mutant.
           const itself = lab.check(c);
-          assert.notEqual(itself.kind, "disagree", `the compiler as it is disagrees at case ${seed}, which the search for ${mutant.id} met: ${itself.kind === "disagree" ? itself.what : ""}\n${show(c)}`);
+          assert.notEqual(itself.kind, "disagree", `unmutated compiler disagreed at case ${seed} while testing mutant ${mutant.id}: ${itself.kind === "disagree" ? itself.what : ""}\n${show(c)}`);
           hit = { seed, c };
         }
       }
     }
     if (silent) {
-      // Under these settings the mutated SQL means what the compiler's does: a disagreement found is not the bug.
-      assert.equal(hit, undefined, `${mutant.id} is harmless ${mutant.harmlessFrom ? `from ${mutant.harmlessFrom.join(".")}` : `under ${JSON.stringify(mutant.harmlessUnder)}`}, and the search found it at case ${hit?.seed}`);
+      // Under these settings the mutated SQL is equivalent: any disagreement is unexpected.
+      assert.equal(hit, undefined, `${mutant.id} is expected harmless ${mutant.harmlessFrom ? `from ${mutant.harmlessFrom.join(".")}` : `under ${JSON.stringify(mutant.harmlessUnder)}`}, but triggered a disagreement at case ${hit?.seed}`);
       harmless.push(mutant.id);
       continue;
     }
@@ -99,7 +99,7 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
       continue;
     }
     // Shrunk on an isolated table name (`_s`) so shrinking never evicts the cached full table `hit.c.table`.
-    // What is left must be the bug and not something else: the compiler as it is agrees on it.
+    // Verify the shrunk case still isolates the mutant (unmutated compiler agrees).
     const start: Case = { ...hit.c, table: `${hit.c.table}_s` };
     let least = shrink(start, failsMutant(mutant.mutate), 200);
     if (lab.check(least).kind !== "agree") least = shrink(start, failsMutant(mutant.mutate, true), 200);
@@ -110,7 +110,7 @@ test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant,
     assert.equal(lab.check(least).kind, "agree", mutant.id);
   }
   assert.deepEqual(missed, Object.keys(FOUND_LATER).filter((id) => FOUND_LATER[id]! > FOUND_WITHIN), `found: ${found.join("; ")}`);
-  assert.ok(MUTANTS.length - missed.length - harmless.length >= 5, "at least five distinct mutants are found");
+  assert.ok(MUTANTS.length - missed.length - harmless.length >= 5, "at least five distinct mutants should be caught");
   assert.ok(new Set(MUTANTS.map((mutant) => mutant.id)).size === MUTANTS.length && Object.keys(FOUND_LATER).every((id) => MUTANTS.some((mutant) => mutant.id === id)));
-  if (process.env["CHDF_REFERENCE_REPORT"]) console.log([...found, ...harmless.map((id) => `${id}: harmless under this run, not found as it must not be`)].join("\n"));
+  if (process.env["CHDF_REFERENCE_REPORT"]) console.log([...found, ...harmless.map((id) => `${id}: harmless under this run, correctly skipped`)].join("\n"));
 });
