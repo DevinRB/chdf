@@ -7,6 +7,8 @@
 
 import "../../src/arrow.ts";
 // @ts-expect-error CSS side-effect bundled by esbuild
+import "./fonts.css";
+// @ts-expect-error CSS side-effect bundled by esbuild
 import "./styles.css";
 
 import type {
@@ -48,8 +50,12 @@ import { paramText } from "../../src/wire.ts";
 import playgroundSnapshotRaw from "../catalog/playground.catalog.json" with { type: "json" };
 import samplesRaw from "../catalog/samples.json" with { type: "json" };
 
+import { renderHeaderSparklineSvg, renderLessonDiagram, renderPruningGaugeSvg } from "./diagrams.ts";
 import { createEditor, type EditorDiagnostic, type PlaygroundEditor } from "./editor.ts";
 import {
+  describeTelemetryGauge,
+  detectUniformMidnightUtc,
+  foldEnumInToken,
   formatCellDisplay,
   formatCodecLabel,
   formatElapsedMs,
@@ -57,6 +63,8 @@ import {
   formatTablePreview,
   formatTelemetryLine,
   formatTypeBadge,
+  shouldShowMicroBar,
+  splitMidnightUtc,
   type TelemetryState,
 } from "./format.ts";
 import { LESSON_PHASES, LESSONS, RECIPES, type Lesson, type Recipe } from "./lessons.ts";
@@ -77,11 +85,20 @@ const PLAYGROUND_AUTH: Auth = { basic: { user: "play", password: "" } };
 const DEFAULT_MAX_SCAN_ROWS = 50_000_000;
 const CHDF_VERSION = "v0.1.0-beta.0";
 
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+const SHORTCUT_SUGGEST = IS_MAC ? "⌃Space" : "Ctrl+Space";
+const SHORTCUT_RUN = IS_MAC ? "⌘↵" : "Ctrl+↵";
+
 const STORAGE_THEME_KEY = "chdf.playground.theme";
 const STORAGE_DONE_KEY = "chdf.playground.completedLessons";
 
 const playgroundSnapshot = playgroundSnapshotRaw as unknown as CatalogSnapshot;
 const offlineCatalog: Catalog = catalog(playgroundSnapshot);
+const snapshotTableMap: ReadonlyMap<string, TableInfo> = new Map(
+  playgroundSnapshot.tables.map((tb) => [`${tb.database}.${tb.table}`, tb]),
+);
 
 interface SampleEntry {
   readonly columns: readonly { readonly name: string; readonly typeText: string }[];
@@ -113,8 +130,28 @@ function escHtml(text: string): string {
 function renderInlineCode(text: string): string {
   const parts = text.split(/(`[^`]+`)/g);
   return parts
-    .map((part) => (part.startsWith("`") && part.endsWith("`") ? `<code>${escHtml(part.slice(1, -1))}</code>` : escHtml(part)))
+    .map((part) => {
+      if (part.startsWith("`") && part.endsWith("`")) {
+        const inner = part.slice(1, -1);
+        const cls = inner.length > 28 ? ' class="code-long"' : "";
+        return `<code${cls}>${escHtml(inner)}</code>`;
+      }
+      return escHtml(part);
+    })
     .join("");
+}
+
+function toFiniteNumericValue(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "bigint") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (v !== null && typeof v === "object" && "unscaled" in v && "scale" in v) {
+    const n = Number(String(v));
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 function readStorage(key: string): string | null {
@@ -433,7 +470,12 @@ function tintSqlChunk(chunk: string): string {
       }
       const raw = chunk.slice(i, j);
       if (depth === 0 && raw.includes(":")) {
-        out += `<span class="sql-param">${escHtml(raw)}</span>`;
+        const folded = foldEnumInToken(raw);
+        if (folded) {
+          out += `<span class="sql-param sql-param-folded" title="${escHtml(folded.full)}">${escHtml(folded.short)}</span>`;
+        } else {
+          out += `<span class="sql-param">${escHtml(raw)}</span>`;
+        }
       } else {
         out += escHtml(raw);
       }
@@ -537,6 +579,93 @@ function renderHighlightedSql(sql: string, spans: readonly FormattedSqlSpan[], a
     cursor = end;
   }
   if (cursor < sql.length) out += tintSqlChunk(sql.slice(cursor));
+  return out;
+}
+
+// ---- Lightweight TS / JSON Syntax Tinting (Seal Tab) ------------------------
+
+const TS_SNIPPET_KEYWORDS = new Set([
+  "import", "from", "with", "export", "const", "let", "await", "async",
+  "for", "of", "in", "return", "function", "type", "new", "true", "false", "null",
+]);
+
+function tintCodeSnippet(text: string, lang: "ts" | "json"): string {
+  if (!text) return "";
+  let out = "";
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i]!;
+    if (lang === "ts") {
+      // Line comment
+      if (ch === "/" && text[i + 1] === "/") {
+        let j = i + 2;
+        while (j < n && text[j] !== "\n") j++;
+        out += `<span class="code-comment">${escHtml(text.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      // Block comment
+      if (ch === "/" && text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        const j = end >= 0 ? end + 2 : n;
+        out += `<span class="code-comment">${escHtml(text.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+    }
+    // Quoted string (and JSON object keys)
+    if (ch === '"' || (lang === "ts" && (ch === "'" || ch === "`"))) {
+      let j = i + 1;
+      while (j < n) {
+        if (text[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (text[j] === ch) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      const raw = text.slice(i, j);
+      if (lang === "json") {
+        let k = j;
+        while (k < n && (text[k] === " " || text[k] === "\t")) k++;
+        const isKey = text[k] === ":";
+        out += `<span class="${isKey ? "sql-kw" : "sql-str"}">${escHtml(raw)}</span>`;
+      } else {
+        out += `<span class="sql-str">${escHtml(raw)}</span>`;
+      }
+      i = j;
+      continue;
+    }
+    // Identifiers / keywords
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(text[j]!)) j++;
+      const word = text.slice(i, j);
+      if (lang === "ts" && TS_SNIPPET_KEYWORDS.has(word)) {
+        out += `<span class="sql-kw">${escHtml(word)}</span>`;
+      } else if (lang === "json" && (word === "true" || word === "false" || word === "null")) {
+        out += `<span class="sql-param">${escHtml(word)}</span>`;
+      } else {
+        out += escHtml(word);
+      }
+      i = j;
+      continue;
+    }
+    // Numeric literals
+    if (/[0-9]/.test(ch) || (ch === "-" && i + 1 < n && /[0-9]/.test(text[i + 1]!))) {
+      let j = i + 1;
+      while (j < n && /[0-9.eE+-]/.test(text[j]!)) j++;
+      out += `<span class="sql-num">${escHtml(text.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    out += escHtml(ch);
+    i++;
+  }
   return out;
 }
 
@@ -702,17 +831,20 @@ class PlaygroundApp {
           <span class="brand-name">chdf</span>
           <span class="brand-version">${CHDF_VERSION}</span>
         </div>
-        <span class="topbar-sep"></span>
-        <div class="segmented" role="group" aria-label="Workspace mode">
+        <span class="topbar-dot" aria-hidden="true">·</span>
+        <div class="inline-switch" role="group" aria-label="Workspace mode">
           <button type="button" data-testid="mode-walkthrough" id="mode-walkthrough" aria-pressed="true">Walkthrough</button>
           <button type="button" data-testid="mode-scratchpad" id="mode-scratchpad" aria-pressed="false">Scratchpad</button>
         </div>
-        <span class="topbar-sep"></span>
-        <select class="control-select" data-testid="target-select" id="target-select" aria-label="Execution target">
-          <option value="playground">ClickHouse Playground</option>
-          <option value="local">Local ClickHouse</option>
-          <option value="offline">Offline Snapshot</option>
-        </select>
+        <div class="topbar-spacer"></div>
+        <span class="select-wrap">
+          <select class="control-select" data-testid="target-select" id="target-select" aria-label="Execution target">
+            <option value="playground">ClickHouse Playground</option>
+            <option value="local">Local ClickHouse</option>
+            <option value="offline">Offline Snapshot</option>
+          </select>
+          <span class="select-caret" aria-hidden="true">▾</span>
+        </span>
         <label class="check-toggle" title="Enforce 50M row EXPLAIN ESTIMATE preflight budget guard">
           <input type="checkbox" data-testid="budget-toggle" id="budget-toggle" checked>
           <span>Budget 50M</span>
@@ -721,9 +853,10 @@ class PlaygroundApp {
           <input type="checkbox" data-testid="cache-toggle" id="cache-toggle" checked>
           <span>Cache 5m</span>
         </label>
-        <div class="topbar-spacer"></div>
-        <button type="button" class="btn btn-ghost" data-testid="doctor-btn" id="doctor-btn">Doctor</button>
-        <button type="button" class="btn btn-ghost" data-testid="theme-toggle" id="theme-toggle">${this.#theme === "dark" ? "Light" : "Dark"}</button>
+        <span class="topbar-dot" aria-hidden="true">·</span>
+        <button type="button" class="link-btn" data-testid="doctor-btn" id="doctor-btn">Doctor</button>
+        <span class="topbar-dot" aria-hidden="true">·</span>
+        <button type="button" class="link-btn" data-testid="theme-toggle" id="theme-toggle">${this.#theme === "dark" ? "Light" : "Dark"}</button>
       </header>
 
       <div class="local-conn-bar hidden" id="local-conn-bar">
@@ -749,16 +882,16 @@ class PlaygroundApp {
       <div class="shell">
         <aside class="rail" id="rail" data-testid="walkthrough-rail">
           <div class="rail-header" id="rail-header"></div>
-          <div class="rail-body" id="rail-body"></div>
+          <div class="rail-body rail-body-folio" id="rail-body"></div>
         </aside>
 
         <main class="workspace">
           <div class="editor-toolbar">
-            <span class="dataset-label" id="dataset-label">default.uk_price_paid · 30.2M rows</span>
+            <span class="dataset-label" id="dataset-label">default.uk_price_paid</span>
             <div class="toolbar-spacer"></div>
-            <button type="button" class="btn btn-ghost btn-sm" id="autocomplete-btn" title="Trigger TypeScript completion (Ctrl+Space)">Autocomplete <span class="kbd-hint">⌃Space</span></button>
-            <button type="button" class="btn btn-danger btn-sm hidden" data-testid="cancel-btn" id="cancel-btn" style="display:none">Cancel</button>
-            <button type="button" class="btn btn-primary" data-testid="run-btn" id="run-btn">Run Live <span class="kbd-hint">⌘↵</span></button>
+            <button type="button" class="link-btn" id="autocomplete-btn" title="Trigger TypeScript completion (${SHORTCUT_SUGGEST})">Autocomplete <span class="kbd-hint">${SHORTCUT_SUGGEST}</span></button>
+            <button type="button" class="btn btn-danger btn-sm" data-testid="cancel-btn" id="cancel-btn" style="display:none">Cancel</button>
+            <button type="button" class="btn btn-primary" data-testid="run-btn" id="run-btn">Run Live <span class="kbd-hint">${SHORTCUT_RUN}</span></button>
           </div>
 
           <div class="param-bar hidden" id="param-bar"></div>
@@ -771,7 +904,7 @@ class PlaygroundApp {
           <div class="schema-strip" data-testid="schema-strip" id="schema-strip"></div>
 
           <div class="telemetry-bar" data-testid="telemetry-bar" id="telemetry-bar">
-            <span id="telemetry-text"></span>
+            <span class="telemetry-text" id="telemetry-text"></span>
             <div class="telemetry-progress" id="telemetry-progress"></div>
           </div>
 
@@ -995,8 +1128,8 @@ class PlaygroundApp {
     this.#elLocalConnBar.classList.toggle("hidden", next !== "local");
     this.#elRunBtn.innerHTML =
       next === "offline"
-        ? `Run Snapshot <span class="kbd-hint">⌘↵</span>`
-        : `Run Live <span class="kbd-hint">⌘↵</span>`;
+        ? `Run Snapshot <span class="kbd-hint">${SHORTCUT_RUN}</span>`
+        : `Run Live <span class="kbd-hint">${SHORTCUT_RUN}</span>`;
   }
 
   async #getLiveConnection(): Promise<Connection> {
@@ -1094,6 +1227,8 @@ class PlaygroundApp {
     this.#compileOffline();
     this.#setActiveTab(lesson.defaultInspectorTab ?? "sql", false);
     this.#renderRail();
+    const folio = this.#elRailBody.querySelector<HTMLElement>(".lesson-folio");
+    if (folio) folio.scrollTop = 0;
     this.#elRailBody.scrollTop = 0;
     this.#renderResultsPanel();
     this.#renderConsolePanel();
@@ -1147,15 +1282,22 @@ class PlaygroundApp {
     );
     this.#compileOutcome = outcome;
 
-    // Update dataset label in editor toolbar
+    // Update editor caption strip (table + MergeTree sorting key — avoids repeating row count from telemetry)
     if (outcome.primaryTable) {
-      const rowStr = outcome.primaryTable.rows !== undefined ? ` · ${formatHumanCount(outcome.primaryTable.rows)} rows` : "";
-      this.#elDatasetLabel.textContent = `${outcome.primaryTable.database}.${outcome.primaryTable.table}${rowStr}`;
+      const fullName = `${outcome.primaryTable.database}.${outcome.primaryTable.table}`;
+      const tblInfo = snapshotTableMap.get(fullName);
+      const keyPart = tblInfo?.sortingKey.length ? ` · ORDER BY (${tblInfo.sortingKey.join(", ")})` : "";
+      this.#elDatasetLabel.innerHTML = `${escHtml(fullName)}${keyPart ? `<span class="dataset-key">${escHtml(keyPart)}</span>` : ""}`;
+      this.#elDatasetLabel.title = `${fullName}${keyPart}`;
     } else if (this.#mode === "walkthrough") {
       const l = this.#activeLesson();
-      this.#elDatasetLabel.textContent = `${l.table} · ${l.tableLabel.split("·")[1]?.trim() ?? ""}`;
+      const tblInfo = snapshotTableMap.get(l.table);
+      const keyPart = tblInfo?.sortingKey.length ? ` · ORDER BY (${tblInfo.sortingKey.join(", ")})` : "";
+      this.#elDatasetLabel.innerHTML = `${escHtml(l.table)}${keyPart ? `<span class="dataset-key">${escHtml(keyPart)}</span>` : ""}`;
+      this.#elDatasetLabel.title = `${l.table}${keyPart}`;
     } else {
       this.#elDatasetLabel.textContent = "scratchpad";
+      this.#elDatasetLabel.title = "scratchpad";
     }
 
     // Update telemetry to quiet typing state unless actively streaming
@@ -1477,8 +1619,31 @@ class PlaygroundApp {
   #setTelemetry(state: TelemetryState, progressPct?: number | null): void {
     const text = formatTelemetryLine(state);
     this.#telemetryText = text;
-    this.#elTelemetryText.textContent = text;
     this.#elTelemetryBar.title = text;
+
+    const gauge = describeTelemetryGauge(state);
+    if (gauge) {
+      const svg = renderPruningGaugeSvg({
+        scannedRatio: gauge.scannedRatio,
+        ...(gauge.overBudget ? { overBudget: true } : {}),
+        ...(gauge.capRatio !== undefined ? { capRatio: gauge.capRatio } : {}),
+        title: gauge.title,
+      });
+      const gaugeHtml = `<span class="telemetry-gauge-inline">${svg}<span class="telemetry-gauge-pct${gauge.overBudget ? " over" : ""}">${escHtml(gauge.pctLabel)}</span></span>`;
+      const segments = text.split(" · ");
+      const targetIdx = segments.findIndex(
+        (seg) => seg.startsWith("pruned ") || seg.startsWith("scanned ") || seg.startsWith("estimated "),
+      );
+      if (targetIdx >= 0) {
+        this.#elTelemetryText.innerHTML = segments
+          .map((seg, i) => (i === targetIdx ? `${escHtml(seg)}${gaugeHtml}` : escHtml(seg)))
+          .join(" · ");
+      } else {
+        this.#elTelemetryText.innerHTML = `${escHtml(text)}${gaugeHtml}`;
+      }
+    } else {
+      this.#elTelemetryText.textContent = text;
+    }
 
     const nextClass =
       state.mode === "streaming" ? "streaming" : state.mode === "budget-stop" ? "budget-stop" : "";
@@ -1566,30 +1731,34 @@ class PlaygroundApp {
   }
 
   #renderWalkthroughBody(): void {
+    this.#elRailBody.className = "rail-body rail-body-folio";
     const lesson = this.#activeLesson();
+    const isFirst = this.#activeLessonIdx <= 0;
     const isLast = this.#activeLessonIdx >= LESSONS.length - 1;
 
-    const stepsHtml = LESSON_PHASES.map((phase, phaseIdx) => {
-      const phaseLessons = LESSONS.map((l, idx) => ({ l, idx })).filter(({ l }) => l.phase === phase.id);
-      const itemsHtml = phaseLessons
+    const renderPhaseBlock = (phaseId: (typeof LESSON_PHASES)[number]["id"], hasTop = false): string => {
+      const phase = LESSON_PHASES.find((p) => p.id === phaseId);
+      if (!phase) return "";
+      const itemsHtml = LESSONS.map((l, idx) => ({ l, idx }))
+        .filter(({ l }) => l.phase === phase.id)
         .map(({ l, idx }) => {
           const done = this.#completedLessons.has(l.id);
           const active = idx === this.#activeLessonIdx;
+          const mark = done ? "✓" : active ? "•" : "";
           return `
-            <button type="button" class="lesson-step-btn${active ? " active" : ""}${done ? " done" : ""}" data-testid="lesson-step-${l.step}" data-step-idx="${idx}">
-              <span class="step-badge">${done ? "✓" : l.step}</span>
+            <button type="button" class="lesson-step-btn${active ? " active" : ""}${done ? " done" : ""}" data-testid="lesson-step-${l.step}" data-lesson-id="${escHtml(l.id)}" data-step-idx="${idx}" title="${l.step}. ${escHtml(l.title)}">
+              <span class="step-num">${l.step}</span>
+              <span class="step-mark" aria-hidden="true">${mark}</span>
               <span class="step-title">${escHtml(l.shortTitle)}</span>
             </button>
           `;
         })
         .join("");
       return `
-        <div class="lesson-phase${phaseIdx > 0 ? " has-sep" : ""}">
-          <div class="lesson-phase-label" data-testid="phase-${phase.id}">${escHtml(phase.label)}</div>
-          ${itemsHtml}
-        </div>
+        <div class="lesson-phase-label${hasTop ? " has-top" : ""}" data-testid="phase-${phase.id}">${escHtml(phase.label)}</div>
+        ${itemsHtml}
       `;
-    }).join("");
+    };
 
     const quickHtml = lesson.quickActions?.length
       ? `<div class="quick-actions">
@@ -1602,34 +1771,85 @@ class PlaygroundApp {
         </div>`
       : "";
 
+    const diagramHtml = lesson.diagram ? renderLessonDiagram(lesson.diagram) : "";
+    const asideHtml = lesson.aside
+      ? `<aside class="lesson-aside"><span class="aside-label">Aside —</span> ${renderInlineCode(lesson.aside)}</aside>`
+      : "";
+
+    const refsHtml = lesson.refs?.length
+      ? `<section class="lesson-refs" aria-label="References">
+          <div class="lesson-refs-title">References</div>
+          <dl class="lesson-refs-list">
+            ${lesson.refs
+              .map(
+                (ref) =>
+                  `<div class="lesson-ref-item" data-ref-id="${escHtml(ref.id)}"><dt>[${escHtml(ref.id)}]</dt><dd>${renderInlineCode(ref.note)}</dd></div>`,
+              )
+              .join("")}
+          </dl>
+        </section>`
+      : "";
+
     this.#elRailBody.innerHTML = `
-      <nav class="lesson-steps" aria-label="Walkthrough steps">${stepsHtml}</nav>
-      <article class="lesson-card">
+      <nav class="lesson-index" aria-label="Walkthrough contents">
+        <div class="lesson-index-grid">
+          <div class="lesson-index-col">
+            ${renderPhaseBlock("explore")}
+          </div>
+          <div class="lesson-index-col">
+            ${renderPhaseBlock("declarative")}
+            ${renderPhaseBlock("publish", true)}
+          </div>
+        </div>
+      </nav>
+      <article class="lesson-folio">
         <div class="lesson-meta">
           <span class="lesson-table-label">${escHtml(lesson.tableLabel)}</span>
-          <span class="lesson-laws">${lesson.laws.map((lw) => `<span class="pill">${escHtml(lw)}</span>`).join("")}</span>
+          <span class="lesson-laws">${lesson.laws
+            .map(
+              (lw) =>
+                `<button type="button" class="law-cite" data-cite-ref="${escHtml(lw)}" title="Jump to reference [${escHtml(lw)}]">[${escHtml(lw)}]</button>`,
+            )
+            .join("")}</span>
         </div>
         <h3 class="lesson-heading">${lesson.step}. ${escHtml(lesson.title)}</h3>
         <p class="lesson-summary">${renderInlineCode(lesson.summary)}</p>
-        <p class="lesson-prompt">${renderInlineCode(lesson.prompt)}</p>
+        ${diagramHtml}
+        <div class="lesson-prompt">${renderInlineCode(lesson.prompt)}</div>
         ${quickHtml}
+        ${asideHtml}
         <details class="lesson-hint">
           <summary>Hint</summary>
           <p>${renderInlineCode(lesson.hint)}</p>
         </details>
-        <div class="lesson-footer">
-          <button type="button" class="btn btn-sm" data-testid="fill-solution-btn" id="fill-solution-btn">Fill solution</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-testid="reset-lesson-btn" id="reset-lesson-btn">Reset</button>
-          <span class="spacer"></span>
-          ${isLast ? "" : `<button type="button" class="btn btn-sm" data-testid="next-lesson-btn" id="next-lesson-btn">Next →</button>`}
-        </div>
+        ${refsHtml}
       </article>
+      <div class="lesson-footer">
+        <button type="button" class="btn btn-sm" data-testid="fill-solution-btn" id="fill-solution-btn">Fill solution</button>
+        <button type="button" class="link-btn" data-testid="reset-lesson-btn" id="reset-lesson-btn">Reset</button>
+        <span class="spacer"></span>
+        ${isFirst ? "" : `<button type="button" class="link-btn" data-testid="prev-lesson-btn" id="prev-lesson-btn">← Prev</button>`}
+        ${isLast ? "" : `<button type="button" class="btn btn-sm" data-testid="next-lesson-btn" id="next-lesson-btn">Next →</button>`}
+      </div>
     `;
 
     this.#elRailBody.querySelectorAll<HTMLButtonElement>(".lesson-step-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset["stepIdx"]);
         this.#loadLesson(idx);
+      });
+    });
+
+    this.#elRailBody.querySelectorAll<HTMLButtonElement>("[data-cite-ref]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset["citeRef"];
+        if (!id) return;
+        const target = this.#elRailBody.querySelector<HTMLElement>(`[data-ref-id="${CSS.escape(id)}"]`);
+        if (!target) return;
+        target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        target.classList.remove("ref-flash");
+        void target.offsetWidth;
+        target.classList.add("ref-flash");
       });
     });
 
@@ -1656,12 +1876,17 @@ class PlaygroundApp {
       this.#loadLesson(this.#activeLessonIdx);
     });
 
+    this.#elRailBody.querySelector("#prev-lesson-btn")?.addEventListener("click", () => {
+      this.#loadLesson(this.#activeLessonIdx - 1);
+    });
+
     this.#elRailBody.querySelector("#next-lesson-btn")?.addEventListener("click", () => {
       this.#loadLesson(this.#activeLessonIdx + 1);
     });
   }
 
   #renderSchemaAndRecipesBody(): void {
+    this.#elRailBody.className = "rail-body rail-body-scroll";
     const tables: readonly TableInfo[] = [...playgroundSnapshot.tables].sort((a, b) => {
       const ra = a.rows ? BigInt(a.rows) : 0n;
       const rb = b.rows ? BigInt(b.rows) : 0n;
@@ -1705,7 +1930,7 @@ class PlaygroundApp {
         <button type="button" class="recipe-btn" data-testid="recipe-${escHtml(r.id)}" data-recipe-id="${escHtml(r.id)}">
           <span class="recipe-head">
             <span class="recipe-title">${escHtml(r.title)}</span>
-            <span class="pill">${escHtml(r.badge)}</span>
+            <span class="recipe-badge">${escHtml(r.badge)}</span>
           </span>
           <span class="recipe-desc">${escHtml(r.description)}</span>
         </button>
@@ -1714,7 +1939,7 @@ class PlaygroundApp {
 
     this.#elRailBody.innerHTML = `
       <div class="rail-section-title">Playground Tables</div>
-      ${tablesHtml}
+      <div class="schema-table-list">${tablesHtml}</div>
       <div class="rail-section-title" style="margin-top:8px">Starter Recipes</div>
       <div class="recipe-list">${recipesHtml}</div>
     `;
@@ -1761,13 +1986,13 @@ class PlaygroundApp {
 
   #renderSchemaColRow(tbl: TableInfo, col: ColumnInfo): string {
     const badge = formatTypeBadge(col.typeText);
-    const keyTag = col.keys.sorting ? `<span class="key-dot" title="Sorting key column">key</span>` : "";
+    const keyTag = col.keys.sorting ? `<span class="key-dot" title="Sorting key column">[key]</span>` : "";
     const closedVals = col.domain.list?.standing === "closed" ? col.domain.list.values : [];
     const enumHtml = closedVals.length
-      ? `<div class="enum-pills">${closedVals
+      ? `<div class="enum-list-inline">${closedVals
           .slice(0, 5)
-          .map((v) => `<span class="enum-pill">${escHtml(v.value ?? "NULL")}</span>`)
-          .join("")}${closedVals.length > 5 ? `<span class="enum-pill">+${closedVals.length - 5}</span>` : ""}</div>`
+          .map((v) => escHtml(v.value ?? "null"))
+          .join(" · ")}${closedVals.length > 5 ? ` · +${closedVals.length - 5}` : ""}</div>`
       : "";
     return `
       <div class="schema-col-row" data-insert-col="${escHtml(col.name)}" data-insert-table="${escHtml(tbl.table)}" title="${escHtml(`${col.name}: ${col.typeText}`)} — click to insert">
@@ -1808,7 +2033,7 @@ class PlaygroundApp {
 
         const controlHtml =
           closedVals.length > 0 && !p.many
-            ? `<select class="param-input" data-testid="param-input-${escHtml(p.name)}" data-param-name="${escHtml(p.name)}">
+            ? `<span class="select-wrap"><select class="control-select" data-testid="param-input-${escHtml(p.name)}" data-param-name="${escHtml(p.name)}">
                 ${!p.required ? `<option value="">(omit filter)</option>` : ""}
                 ${closedVals
                   .map((v) => {
@@ -1816,14 +2041,14 @@ class PlaygroundApp {
                     return `<option value="${escHtml(val)}"${val === curVal ? " selected" : ""}>${escHtml(val)}</option>`;
                   })
                   .join("")}
-              </select>`
+              </select><span class="select-caret" aria-hidden="true">▾</span></span>`
             : `<input type="text" class="param-input" data-testid="param-input-${escHtml(p.name)}" data-param-name="${escHtml(p.name)}" value="${escHtml(curVal)}" placeholder="${escHtml(placeholder)}">`;
 
         return `
           <label class="param-item">
             <span class="param-label">${escHtml(p.name)}</span>
             <span class="param-type" title="${escHtml(p.type)}">${escHtml(badge.short)}</span>
-            ${!p.required ? `<span class="pill">optional</span>` : ""}
+            ${!p.required ? `<span class="param-opt">optional</span>` : ""}
             ${controlHtml}
           </label>
         `;
@@ -1874,23 +2099,24 @@ class PlaygroundApp {
     }
 
     const fields = outcome?.info?.fields ?? [];
-    const maxCols = 7;
+    const maxCols = 5;
     const colsHtml = fields.length
-      ? `<div class="schema-cols-inline">
-          ${fields
-            .slice(0, maxCols)
-            .map((f) => {
-              const b = formatTypeBadge(f.typeText ?? "");
-              return `<span class="col-chip" title="${escHtml(`${f.name}: ${b.full || "Any"}`)}">${escHtml(f.name)}<span class="col-chip-type">: ${escHtml(b.short)}</span></span>`;
-            })
-            .join("")}
-          ${fields.length > maxCols ? `<span class="pill">+${fields.length - maxCols} cols</span>` : ""}
-        </div>`
+      ? `<span class="col-sep" aria-hidden="true">·</span>
+         <div class="schema-cols-inline">
+           ${fields
+             .slice(0, maxCols)
+             .map((f) => {
+               const b = formatTypeBadge(f.typeText ?? "");
+               return `<span class="col-sig" title="${escHtml(`${f.name}: ${b.full || "Any"}`)}">${escHtml(f.name)} <span class="col-type">${escHtml(b.short)}</span></span>`;
+             })
+             .join(`<span class="col-sep" aria-hidden="true">·</span>`)}
+           ${fields.length > maxCols ? `<span class="col-sep" aria-hidden="true">·</span><span class="col-more">+${fields.length - maxCols} cols</span>` : ""}
+         </div>`
       : "";
 
     const causal = outcome?.causal;
     const causalHtml = causal
-      ? `<button type="button" class="pill pill-btn ${causal.ok ? "pill-ok" : "pill-warn"}" data-open-provenance="1" title="${escHtml(
+      ? `<button type="button" class="guard-btn ${causal.ok ? "guard-ok" : "guard-warn"}" data-open-provenance="1" title="${escHtml(
           causal.ok
             ? `checkCausal() passed (${causal.granularity}, ${causal.assumptions.length} assumptions)`
             : `checkCausal() found ${causal.violations.length} violation(s) / ${causal.opaque.length} opaque node(s)`,
@@ -1902,7 +2128,7 @@ class PlaygroundApp {
       ? (() => {
           const proved = ledgerLaws.filter((lw) => lw.verdict === "proved").length;
           const allProved = proved === ledgerLaws.length;
-          return `<button type="button" class="pill pill-btn ${allProved ? "pill-ok" : "pill-warn"}" data-open-provenance="1" title="${escHtml(
+          return `<button type="button" class="guard-btn ${allProved ? "guard-ok" : "guard-warn"}" data-open-provenance="1" title="${escHtml(
             `${proved}/${ledgerLaws.length} declared law(s) proved at compile time`,
           )}">${proved} ${proved === 1 ? "law" : "laws"} ${allProved ? "✓" : "⚠"}</button>`;
         })()
@@ -1912,7 +2138,7 @@ class PlaygroundApp {
     const advHtml = advs
       .map(
         (a) =>
-          `<button type="button" class="pill pill-btn pill-warn" data-open-provenance="1" title="${escHtml(
+          `<button type="button" class="guard-btn guard-adv" data-open-provenance="1" title="${escHtml(
             a.suggestion ? `${a.message} — ${a.suggestion}` : a.message,
           )}">${escHtml(a.code)}</button>`,
       )
@@ -1948,7 +2174,7 @@ class PlaygroundApp {
         this.#elPanelResults.innerHTML = this.#renderErrorBox(compile.error, false);
         return;
       }
-      const modeAction = this.#target === "offline" ? "Run Snapshot" : "Run Live (⌘↵)";
+      const modeAction = this.#target === "offline" ? "Run Snapshot" : `Run Live (${SHORTCUT_RUN})`;
       this.#elPanelResults.innerHTML = `
         <div class="empty-state">
           <div class="empty-title">Compiled offline with zero network traffic.</div>
@@ -1985,7 +2211,7 @@ class PlaygroundApp {
         <span>·</span>
         <span>${vl.values.length} distinct items</span>
         <span>·</span>
-        <span class="pill ${vl.complete === true ? "pill-ok" : "pill-warn"}">${vl.complete === true ? "complete" : vl.complete === false ? "bounded / truncated" : "completeness unknown"}</span>
+        <span class="${vl.complete === true ? "status-text-ok" : "status-text-warn"}">${vl.complete === true ? "complete" : vl.complete === false ? "bounded / truncated" : "completeness unknown"}</span>
       </div>`;
     } else if (live.kind === "profile" && live.profile) {
       const pf = live.profile;
@@ -1996,7 +2222,7 @@ class PlaygroundApp {
         <span>·</span>
         <span>${pf.columns.length} columns</span>
         <span>·</span>
-        <span class="pill ${pf.complete === true ? "pill-ok" : "pill-warn"}">${pf.complete === true ? "complete" : "bounded"}</span>
+        <span class="${pf.complete === true ? "status-text-ok" : "status-text-warn"}">${pf.complete === true ? "complete" : "bounded"}</span>
       </div>`;
     }
 
@@ -2032,15 +2258,25 @@ class PlaygroundApp {
     return `
       <div class="local-bar" data-testid="local-bar">
         <span class="local-tag">chdf/local</span>
-        <select class="local-select" id="local-col" aria-label="Filter column">${colOpts}</select>
-        <select class="local-select" id="local-op" aria-label="Filter operator">
-          ${opOpts.map(([k, lbl]) => `<option value="${k}"${k === this.#localFilterOp ? " selected" : ""}>${lbl}</option>`).join("")}
-        </select>
+        <span class="select-wrap">
+          <select class="local-select" id="local-col" aria-label="Filter column">${colOpts}</select>
+          <span class="select-caret" aria-hidden="true">▾</span>
+        </span>
+        <span class="select-wrap">
+          <select class="local-select" id="local-op" aria-label="Filter operator">
+            ${opOpts.map(([k, lbl]) => `<option value="${k}"${k === this.#localFilterOp ? " selected" : ""}>${lbl}</option>`).join("")}
+          </select>
+          <span class="select-caret" aria-hidden="true">▾</span>
+        </span>
         <input type="text" class="local-input" id="local-val" value="${escHtml(this.#localFilterVal)}" placeholder="filter value…">
         <span class="local-tag" style="padding-left:6px">sort</span>
-        <select class="local-select" id="local-sort-col" aria-label="Sort column">${sortOpts}</select>
-        <button type="button" class="btn btn-sm" id="local-sort-dir" title="Toggle sort direction">${this.#localSortDir}</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="local-reset-btn">Reset</button>
+        <span class="select-wrap">
+          <select class="local-select" id="local-sort-col" aria-label="Sort column">${sortOpts}</select>
+          <span class="select-caret" aria-hidden="true">▾</span>
+        </span>
+        <button type="button" class="link-btn mono" id="local-sort-dir" title="Toggle sort direction">${this.#localSortDir}</button>
+        <span class="topbar-dot" aria-hidden="true">·</span>
+        <button type="button" class="link-btn" id="local-reset-btn">Reset</button>
         <span class="local-err" id="local-err">${escHtml(this.#localError)}</span>
       </div>
     `;
@@ -2118,41 +2354,127 @@ class PlaygroundApp {
 
     const colMeta = columns.map((c) => {
       const badge = formatTypeBadge(c.typeText);
-      return { col: c, badge, right: badge.family === "num" };
+      const colValues = rows.map((r) => r[c.name]);
+      const uniformMidnight = badge.family === "date" && detectUniformMidnightUtc(colValues);
+      const microEligible = shouldShowMicroBar(c.name, c.typeText);
+      const numValues = microEligible ? colValues.map(toFiniteNumericValue) : [];
+      let maxAbs = 0;
+      for (const nv of numValues) {
+        if (nv !== null) {
+          const a = Math.abs(nv);
+          if (a > maxAbs) maxAbs = a;
+        }
+      }
+      return {
+        col: c,
+        badge,
+        right: badge.family === "num",
+        uniformMidnight,
+        microEligible,
+        showBar: microEligible && rows.length >= 2 && maxAbs > 0,
+        numValues,
+        maxAbs,
+      };
     });
 
+    // Optional Tufte time-series header sparklines when rows >= 4, 1 temporal col, 1-2 numeric metric cols
+    const sparklines = new Map<string, string>();
+    if (rows.length >= 4) {
+      const temporalCols = colMeta.filter((m) => m.badge.family === "date");
+      const metricCols = colMeta.filter((m) => m.microEligible);
+      if (temporalCols.length === 1 && metricCols.length >= 1 && metricCols.length <= 2) {
+        const tCol = temporalCols[0]!.col;
+        let firstT: string | null = null;
+        let lastT: string | null = null;
+        for (const r of rows) {
+          const v = r[tCol.name];
+          if (v === null || v === undefined) continue;
+          const s = formatCellDisplay(v, tCol.typeText, tCol.name).raw;
+          if (firstT === null) firstT = s;
+          lastT = s;
+        }
+        const descending = firstT !== null && lastT !== null && firstT > lastT;
+        for (const m of metricCols) {
+          const series: number[] = [];
+          for (const nv of m.numValues) {
+            if (nv !== null) series.push(nv);
+          }
+          if (descending) series.reverse();
+          const svg = renderHeaderSparklineSvg(series);
+          if (svg) sparklines.set(m.col.name, svg);
+        }
+      }
+    }
+
     const thead = `<thead><tr>${colMeta
-      .map(
-        ({ col, badge, right }) =>
-          `<th class="${right ? "align-right" : ""}" title="${escHtml(`${col.name}: ${badge.full}`)}"><span class="th-name">${escHtml(col.name)}</span><span class="th-type">${escHtml(badge.short)}</span></th>`,
-      )
+      .map(({ col, badge, right }) => {
+        const spark = sparklines.get(col.name) ?? "";
+        return `<th class="${right ? "align-right" : ""}" title="${escHtml(`${col.name}: ${badge.full}`)}"><span class="th-head-row"><span class="th-name">${escHtml(col.name)}</span>${spark}</span><span class="th-type">${escHtml(badge.short)}</span></th>`;
+      })
       .join("")}</tr></thead>`;
 
     if (rows.length === 0) {
-      host.innerHTML = `<table class="data-table">${thead}</table><div class="empty-state"><div class="empty-sub">0 rows matched.</div></div>`;
+      host.innerHTML = `<table class="data-table compact-rows">${thead}</table><div class="empty-state"><div class="empty-sub">0 rows matched.</div></div>`;
       return;
     }
 
+    // Subtle group-break separation when column 0 forms contiguous repeating groups (e.g. saleYear in Lesson 7)
+    let useGroupBreaks = false;
+    const groupKeys: string[] = [];
+    if (colMeta.length >= 2 && rows.length >= 3) {
+      const firstColName = colMeta[0]!.col.name;
+      const seen = new Set<string>();
+      let transitions = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const key = String(rows[i]![firstColName] ?? "");
+        groupKeys.push(key);
+        seen.add(key);
+        if (i > 0 && key !== groupKeys[i - 1]) transitions++;
+      }
+      if (seen.size >= 2 && seen.size < rows.length && transitions <= seen.size * 1.5) {
+        useGroupBreaks = true;
+      }
+    }
+
+    const tableClass = rows.length <= 12 ? "data-table compact-rows" : "data-table";
     const tbody = `<tbody>${rows
-      .map((row) => {
+      .map((row, rowIdx) => {
+        const isGroupBreak = useGroupBreaks && rowIdx > 0 && groupKeys[rowIdx] !== groupKeys[rowIdx - 1];
         const cells = colMeta
-          .map(({ col }) => {
+          .map(({ col, uniformMidnight, showBar, numValues, maxAbs }) => {
             const disp = formatCellDisplay(row[col.name], col.typeText, col.name);
             const cls = disp.align === "right" ? ' class="align-right"' : "";
             let inner: string;
-            if (disp.kind === "null") inner = `<span class="cell-null">NULL</span>`;
-            else if (disp.kind === "nan") inner = `<span class="cell-nan">NaN</span>`;
-            else if (disp.kind === "enum") inner = `<span class="cell-enum">${escHtml(disp.text)}</span>`;
-            else if (disp.kind === "date") inner = `<span class="cell-date">${escHtml(disp.text)}</span>`;
-            else inner = escHtml(disp.text);
+            if (disp.kind === "null") {
+              inner = `<span class="cell-null">null</span>`;
+            } else if (disp.kind === "nan") {
+              inner = `<span class="cell-nan">NaN</span>`;
+            } else if (disp.kind === "enum") {
+              inner = `<span class="cell-enum">${escHtml(disp.text)}</span>`;
+            } else if (disp.kind === "date") {
+              const split = uniformMidnight ? splitMidnightUtc(disp.text) : null;
+              inner = split
+                ? `<span class="cell-date"><span class="cell-date-main">${escHtml(split.date)}</span><span class="cell-date-midnight"> 00:00Z</span></span>`
+                : `<span class="cell-date">${escHtml(disp.text)}</span>`;
+            } else if (disp.kind === "num" && showBar) {
+              const nv = numValues[rowIdx] ?? null;
+              if (nv !== null) {
+                const pct = Math.max(0, Math.min(100, (Math.abs(nv) / maxAbs) * 100));
+                inner = `<span class="cell-num-wrap"><span class="cell-num-val">${escHtml(disp.text)}</span><span class="cell-bar" aria-hidden="true"><i style="width:${pct.toFixed(1)}%"></i></span></span>`;
+              } else {
+                inner = escHtml(disp.text);
+              }
+            } else {
+              inner = escHtml(disp.text);
+            }
             return `<td${cls} title="${escHtml(disp.raw)}">${inner}</td>`;
           })
           .join("");
-        return `<tr>${cells}</tr>`;
+        return `<tr${isGroupBreak ? ' class="group-break"' : ""}>${cells}</tr>`;
       })
       .join("")}</tbody>`;
 
-    host.innerHTML = `<table class="data-table">${thead}${tbody}</table>`;
+    host.innerHTML = `<table class="${tableClass}">${thead}${tbody}</table>`;
   }
 
   #renderErrorBox(err: NonNullable<LiveRunOutcome["error"]>, showOfflineSwitch: boolean): string {
@@ -2191,14 +2513,14 @@ class PlaygroundApp {
     const activeVerb = this.#hoverVerb ?? this.#pinnedVerb;
     const sqlHtml = renderHighlightedSql(outcome.sql, outcome.map ?? [], activeVerb);
 
-    const chipsHtml = chips.length
-      ? `<div class="verb-chips" aria-label="Plan stages">
+    const trailHtml = chips.length
+      ? `<div class="verb-trail" aria-label="Plan stages">
           ${chips
             .map(
               (c) =>
-                `<button type="button" class="verb-chip${activeVerb === c.verb ? " active" : ""}" data-verb-idx="${c.verb}" title="Highlight SQL emitted by ${escHtml(c.label)}">${escHtml(c.label)}</button>`,
+                `<button type="button" class="verb-step${activeVerb === c.verb ? " active" : ""}" data-verb-idx="${c.verb}" title="Highlight SQL emitted by ${escHtml(c.label)}">${escHtml(c.label)}</button>`,
             )
-            .join("")}
+            .join(`<span class="verb-arrow" aria-hidden="true">→</span>`)}
         </div>`
       : `<span class="prov-empty">Single-pass SQL</span>`;
 
@@ -2209,7 +2531,6 @@ class PlaygroundApp {
       ? `<div class="sub-section">
           <div class="sub-title">
             <span>Bound Wire Parameters (L8 — out-of-band, never interpolated)</span>
-            <span class="pill">${bound.length} ${bound.length === 1 ? "param" : "params"}</span>
           </div>
           <table class="kv-table">
             <thead>
@@ -2244,10 +2565,10 @@ class PlaygroundApp {
     this.#elPanelSql.innerHTML = `
       <div class="panel-pad">
         <div class="sql-toolbar">
-          ${chipsHtml}
+          ${trailHtml}
           <button type="button" class="btn btn-sm" id="copy-sql-btn">Copy SQL</button>
         </div>
-        <pre class="code-block" data-testid="sql-code" id="sql-code">${sqlHtml}</pre>
+        <pre class="code-block sql-code" data-testid="sql-code" id="sql-code">${sqlHtml}</pre>
         ${paramsSectionHtml}
         ${sourceHtml}
       </div>
@@ -2292,6 +2613,8 @@ class PlaygroundApp {
     readonly irVersion?: string;
     readonly laws?: readonly LawResult[];
     readonly sealHash?: string;
+    readonly labelSha256?: boolean;
+    readonly runtime?: string;
     readonly hasIrPermalink?: boolean;
   }): string {
     const items: string[] = [];
@@ -2306,7 +2629,7 @@ class PlaygroundApp {
       );
     }
     if (opts.irVersion) {
-      items.push(`<span class="artifact-stamp-item">irVersion <code>${escHtml(opts.irVersion)}</code></span>`);
+      items.push(`<span class="artifact-stamp-item">ir <code>${escHtml(opts.irVersion)}</code></span>`);
     }
     if (opts.laws && opts.laws.length > 0) {
       const provedCount = opts.laws.filter((lw) => lw.verdict === "proved").length;
@@ -2314,12 +2637,16 @@ class PlaygroundApp {
       const label = allProved
         ? `${provedCount} ${provedCount === 1 ? "law" : "laws"} proved`
         : `${provedCount}/${opts.laws.length} laws proved`;
-      items.push(`<span class="pill ${allProved ? "pill-ok" : "pill-warn"}">${escHtml(label)}</span>`);
+      items.push(`<span class="artifact-stamp-item ${allProved ? "status-text-ok" : "status-text-warn"}">${escHtml(label)}</span>`);
     }
     if (opts.sealHash) {
+      const routeLabel = opts.labelSha256 ? "route (sha256)" : "route";
       items.push(
-        `<span class="artifact-stamp-item" title="sha256: ${escHtml(opts.sealHash)}">route <code>/q/${escHtml(opts.sealHash.slice(0, 12))}…</code></span>`,
+        `<span class="artifact-stamp-item" title="sha256: ${escHtml(opts.sealHash)}">${routeLabel} <code>/q/${escHtml(opts.sealHash.slice(0, 12))}…</code></span>`,
       );
+    }
+    if (opts.runtime) {
+      items.push(`<span class="artifact-stamp-item">runtime <code>chdf/sealed</code> ${escHtml(opts.runtime)}</span>`);
     }
     if (items.length === 0) return "";
     const copyBtn = opts.hasIrPermalink
@@ -2327,7 +2654,7 @@ class PlaygroundApp {
       : "";
     return `
       <div class="artifact-stamp" data-testid="${escHtml(opts.testId)}">
-        <div class="artifact-stamp-items">${items.join("")}</div>
+        <div class="artifact-stamp-items">${items.join(`<span class="stamp-dot" aria-hidden="true">·</span>`)}</div>
         ${copyBtn}
       </div>
     `;
@@ -2362,7 +2689,7 @@ class PlaygroundApp {
       ? `<div class="prov-card">
           <div class="prov-card-head">
             <span>checkCausal()</span>
-            <span class="pill ${causal.ok ? "pill-ok" : "pill-warn"}">${causal.ok ? "ok · zero look-ahead" : "not certified"}</span>
+            <span class="prov-head-meta ${causal.ok ? "status-text-ok" : "status-text-warn"}">${causal.ok ? "ok · zero look-ahead" : "not certified"}</span>
           </div>
           <div class="prov-empty">Granularity: <code>${escHtml(causal.granularity)}</code></div>
           ${
@@ -2397,7 +2724,7 @@ class PlaygroundApp {
       ? `<div class="prov-card">
           <div class="prov-card-head">
             <span>Derived Roles (roles())</span>
-            <span class="pill">${roles.inferred.length} inferred · ${roles.dropped.length} dropped</span>
+            <span class="prov-head-meta status-text-muted">${roles.inferred.length} inferred · ${roles.dropped.length} dropped</span>
           </div>
           ${
             roleEntries.length
@@ -2415,7 +2742,7 @@ class PlaygroundApp {
     const advisoriesCard = `<div class="prov-card">
       <div class="prov-card-head">
         <span>Advisories (advise())</span>
-        <span class="pill ${advs.length ? "pill-warn" : "pill-ok"}">${advs.length}</span>
+        <span class="prov-head-meta ${advs.length ? "status-text-warn" : "status-text-ok"}">${advs.length}</span>
       </div>
       ${
         advs.length
@@ -2437,7 +2764,7 @@ class PlaygroundApp {
             ? `<ul class="prov-law-list">${ledger.laws
                 .map(
                   (lw) =>
-                    `<li><span class="pill ${lw.verdict === "proved" ? "pill-ok" : "pill-warn"}">${escHtml(lw.verdict)}</span> <code>${escHtml(formatLawText(lw.law))}</code></li>`,
+                    `<li><span class="${lw.verdict === "proved" ? "status-text-ok" : "status-text-warn"}">${escHtml(lw.verdict)}</span> <code>${escHtml(formatLawText(lw.law))}</code></li>`,
                 )
                 .join("")}</ul>`
             : "";
@@ -2449,7 +2776,7 @@ class PlaygroundApp {
           return `<div class="prov-card">
             <div class="prov-card-head">
               <span>Ledger</span>
-              <span class="pill ${allLawsProved ? "pill-ok" : ""}">${ledger.laws.length} ${ledger.laws.length === 1 ? "law" : "laws"} · ${ledger.entries.length} ${ledger.entries.length === 1 ? "entry" : "entries"}</span>
+              <span class="prov-head-meta ${allLawsProved ? "status-text-ok" : "status-text-muted"}">${ledger.laws.length} ${ledger.laws.length === 1 ? "law" : "laws"} · ${ledger.entries.length} ${ledger.entries.length === 1 ? "entry" : "entries"}</span>
             </div>
             ${lawsListHtml}
             ${entriesHtml}
@@ -2471,7 +2798,7 @@ class PlaygroundApp {
                     f.domain.list?.values.length
                       ? `${f.domain.list.standing}: ${f.domain.list.values
                           .slice(0, 6)
-                          .map((v) => v.value ?? "NULL")
+                          .map((v) => v.value ?? "null")
                           .join(", ")}${f.domain.list.values.length > 6 ? ` (+${f.domain.list.values.length - 6})` : ""}`
                       : "open";
                   const typeStr = f.typeText ?? "";
@@ -2563,7 +2890,7 @@ class PlaygroundApp {
 
     const targets: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
     const targetSwitchHtml = `
-      <div class="segmented" role="group" aria-label="Seal target">
+      <div class="inline-switch" role="group" aria-label="Seal target">
         ${targets
           .map(
             (tg) =>
@@ -2578,8 +2905,6 @@ class PlaygroundApp {
     let manifestJson = "";
     let serverArtifact = "";
     let clientSnippet = "";
-
-    const ledgerLaws = outcome?.compiled?.ledger?.laws;
 
     if (outcome?.action?.kind === "seal") {
       const out = outcome.action.output;
@@ -2596,13 +2921,12 @@ class PlaygroundApp {
         ...(firstQ?.planHash ? { planHash: firstQ.planHash } : {}),
         catalogVersion: outcome.catalogVersion,
         irVersion: outcome.irVersion ?? "0.5.0",
-        ...(ledgerLaws ? { laws: ledgerLaws } : {}),
         ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
+        labelSha256: true,
+        runtime: "16.2 kB",
         hasIrPermalink: Boolean(outcome.canonicalPlanJson),
       });
       bodyHtml = this.#renderSealBody(
-        firstQ?.hash ?? "",
-        firstQ?.planHash ?? "",
         out.warnings,
         manifestJson,
         serverArtifact,
@@ -2626,13 +2950,12 @@ class PlaygroundApp {
           ...(firstQ?.planHash ?? outcome?.planHash ? { planHash: firstQ?.planHash ?? outcome?.planHash } : {}),
           ...(outcome?.catalogVersion ? { catalogVersion: outcome.catalogVersion } : {}),
           irVersion: outcome?.irVersion ?? "0.5.0",
-          ...(ledgerLaws ? { laws: ledgerLaws } : {}),
           ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
+          labelSha256: true,
+          runtime: "16.2 kB",
           hasIrPermalink: Boolean(outcome?.canonicalPlanJson),
         });
         bodyHtml = this.#renderSealBody(
-          firstQ?.hash ?? "",
-          firstQ?.planHash ?? "",
           out.warnings,
           manifestJson,
           serverArtifact,
@@ -2649,8 +2972,8 @@ class PlaygroundApp {
     this.#elPanelSeal.innerHTML = `
       <div class="panel-pad">
         <div class="seal-header">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span style="font-weight:600;font-size:12px">Seal Target</span>
+          <div class="seal-target-row">
+            <span class="seal-target-label">Seal Target</span>
             ${targetSwitchHtml}
           </div>
           <span class="prov-empty"><code>npx chdf seal queries.ts --target ${escHtml(this.#sealTarget)}</code></span>
@@ -2687,8 +3010,6 @@ class PlaygroundApp {
   }
 
   #renderSealBody(
-    hash: string,
-    pHash: string,
     warnings: readonly string[],
     manifestJson: string,
     serverArtifact: string,
@@ -2699,25 +3020,20 @@ class PlaygroundApp {
       ? `<div class="error-box budget" style="margin:0"><div class="error-msg">${warnings.map(escHtml).join("\n")}</div></div>`
       : "";
     return `
-      <div class="seal-hashes">
-        <span>sha256: <code>${escHtml(hash.slice(0, 16))}…</code></span>
-        <span>planHash: <code>${escHtml(pHash.slice(0, 16))}…</code></span>
-        <span>runtime bundle: <code>chdf/sealed</code> (16.2 kB)</span>
-      </div>
       ${warnHtml}
       <div class="sub-section">
         <div class="sub-title">
           <span>Browser Client (chdf/sealed)</span>
           <button type="button" class="btn btn-sm" id="copy-sealed-client-btn">Copy snippet</button>
         </div>
-        <pre class="code-block">${escHtml(clientSnippet)}</pre>
+        <pre class="code-block">${tintCodeSnippet(clientSnippet, "ts")}</pre>
       </div>
       <div class="sub-section">
         <div class="sub-title">
           <span>Manifest JSON (sealVersion 0.5)</span>
           <button type="button" class="btn btn-sm" id="copy-manifest-btn">Copy manifest</button>
         </div>
-        <pre class="code-block">${escHtml(manifestJson)}</pre>
+        <pre class="code-block">${tintCodeSnippet(manifestJson, "json")}</pre>
       </div>
       <details class="quiet-details">
         <summary>Server Artifact (--target ${escHtml(target)})</summary>

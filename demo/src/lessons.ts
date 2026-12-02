@@ -3,6 +3,7 @@
 // Every snippet is verified against the real ClickHouse Playground catalog schemas:
 // default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
 
+import type { LessonDiagramId } from "./diagrams.ts";
 import type { CompileOutcome, LiveRunOutcome } from "./sandbox.ts";
 
 export type LessonPhase = "explore" | "declarative" | "publish";
@@ -19,6 +20,11 @@ export interface LessonQuickAction {
   readonly description?: string;
   readonly code?: string;
   readonly params?: Readonly<Record<string, string>>;
+}
+
+export interface LessonRef {
+  readonly id: string;
+  readonly note: string;
 }
 
 export interface LessonCheckContext {
@@ -43,6 +49,9 @@ export interface Lesson {
   readonly summary: string;
   readonly prompt: string;
   readonly hint: string;
+  readonly diagram?: LessonDiagramId;
+  readonly aside?: string;
+  readonly refs?: readonly LessonRef[];
   readonly starterCode: string;
   readonly solutionCode: string;
   readonly defaultParams?: Readonly<Record<string, string>>;
@@ -60,6 +69,36 @@ export interface Recipe {
   readonly description: string;
   readonly code: string;
   readonly defaultParams?: Readonly<Record<string, string>>;
+}
+
+/** One-sentence monograph reference notes for laws, semantic rules, and spec sections cited in lessons. */
+export const LAW_REFS: Readonly<Record<string, string>> = Object.freeze({
+  L5: "Exact non-float values: Int64, UInt64, and Decimal values arrive as bigint or DecimalValue and never pass through an IEEE 754 double.",
+  L6: "Explicit completeness: meta.complete is true only when the server could not have silently truncated the result.",
+  L8: "Parameterization and quoting: every value travels out-of-band as a typed ClickHouse parameter and every identifier is validated and quoted—never string-interpolated.",
+  L10: "Pure synchronous APIs: every non-Promise call (including compilation and chdf/local transforms) runs with zero network, clock, randomness, or storage access.",
+  L11: "Closed-set validation: external plans and JSON analytical requests validate against a closed operator allow-list in safe mode, rejecting raw SQL.",
+  L14: "Domain and observation discipline: observed value lists carry completeness and read-time metadata and never enter compiled plans, schemas, or sealed manifests.",
+  S1: "Total order requirement: an order-dependent operation compiles only when its order is total within its partition; otherwise compilation fails with E-ORDER.",
+  S2: "Explicit sort placement: every sort emits explicit NULLS LAST by default, ordering NaN adjacent to NULL on the side nearer finite values.",
+  S4: "Empty-input reductions: over zero rows, count, nunique, and sum return 0 while mean, quantile, and other reductions return NULL regardless of server settings.",
+  S11: "Exact reductions by default: distinct counts and quantiles compile to exact ClickHouse kernels unless approx is explicitly set, and approximate columns are flagged.",
+  S12: "Sample statistics by default: variance, standard deviation, and covariance use sample ddof and return NULL when fewer than ddof + 1 values exist.",
+  S13: "Exact decimal arithmetic: Decimal sums, averages, and weighted averages preserve exact decimal precision instead of silently demoting to float.",
+  S15: "Explicit UTC temporals: temporal literals bind as typed UTC parameters and never depend on the server's local time zone.",
+  S17: "Causal time windows: a time-range window covers (t − w, t] including same-timestamp peers, returning NULL below minPeriods.",
+  S25: "Closed-domain enforcement: a value outside an Enum or Bool domain fails compilation with E-VALUE; untyped parameters inherit the paired column's domain.",
+  S26: "Optional parameter omission: omitting an optional parameter removes every criterion referencing it from AND, OR, or NOT; null is never treated as omission.",
+  "A-KEY-FILTER": "Advisory raised when a scan lacks a filter on the table's leading MergeTree sorting-key columns, preventing primary-index granule pruning.",
+  "E-BUDGET": "Preflight guard error thrown when EXPLAIN ESTIMATE exceeds budget.maxScanRows, refusing the query before ClickHouse opens data parts.",
+  "§4.3": "Declarative semantic model: createModel(), summarize(), rollup(), and fromRequest() expand governed measures and derived dimensions into pure core IR.",
+  "§8.1": "Role propagation (L12): additive, ratio, snapshot, and clock roles propagate across verbs so rollup() recomputes Σnum ÷ Σden instead of averaging averages.",
+  "§8.3": "Frame laws and ledger: expect(law.*) proves unique, notNull, and causal invariants at compile time and records any unproven assumption in meta.ledger.",
+  "§8.4": "Uniqueness evidence and total order: shared proof rule backing S1, S7, S10, S20, and L7 so joins, picks, and windows rely on explicit uniqueness rather than guesswork.",
+});
+
+function refsFor(ids: readonly string[]): readonly LessonRef[] {
+  return ids.map((id) => ({ id, note: LAW_REFS[id] ?? id }));
 }
 
 /** Check whether any `.filter(...)` step in canonical source filters on `column`. */
@@ -87,6 +126,9 @@ export const LESSONS: readonly Lesson[] = [
     prompt:
       'Add a filter on `r.type` (press Ctrl+Space after `r.` and inside `.eq("")`). Try `"condo"` first to see TypeScript and chdf reject it with `E-VALUE`, then switch to `"detached"`.',
     hint: 'Add `.filter((r) => r.type.eq("detached"))` after the date filter (or pass both predicates into one `.filter(...)`).',
+    aside:
+      "Closed `Enum8`/`Enum16` domains reject typos before any query leaves the browser, while open `LowCardinality(String)` columns like `town` stay permissive until bounded by declared or observed value lists.",
+    refs: refsFor(["S25"]),
     starterCode: `// Step 1 — Autocomplete & Closed Domains (30.2M UK property sales)
 // Press Ctrl+Space after \`r.\` and inside \`.eq("")\` to see closed Enum8 labels.
 // Try "condo" first to see TypeScript and chdf reject it before any query runs.
@@ -153,6 +195,9 @@ db.default.uk_price_paid
     prompt:
       'Add `.sortBy(desc("meanPrice"))` after `.agg(...)` and press Cmd/Ctrl+Enter to run live. Notice autocomplete after `.agg()` offers only `"type"`, `"n"`, `"meanPrice"`, and `"p50"`.',
     hint: 'Append `.sortBy(desc("meanPrice"))` and click Run Live (Cmd/Ctrl+Enter).',
+    aside:
+      "ClickHouse itself permits ungrouped columns in some SQL contexts or settings profiles; narrowing the schema at `.agg()` turns those runtime surprises into immediate TypeScript errors.",
+    refs: refsFor(["S2", "S4", "S11"]),
     starterCode: `// Step 2 — Schema Evolution & Aggregation (30.2M rows)
 // After .agg(), autocomplete narrows strictly to ["type", "n", "meanPrice", "p50"].
 db.default.uk_price_paid
@@ -194,6 +239,7 @@ db.default.uk_price_paid
     prompt:
       'Run `values("town", { limit: 10 })` or `describe({ columns: ["price", "type", "town"], top: 3 })` live — or load the county summary and filter and sort it locally in the `chdf/local` bar.',
     hint: "Press Cmd/Ctrl+Enter to run bounded discovery live, or click County summary and try the `chdf/local` filter/sort controls in Results.",
+    refs: refsFor(["L6", "L10", "L14"]),
     starterCode: `// Step 3 — Safe Data Discovery & Zero-Network Local Mode
 // values() and describe() stay bounded to budget.discoveryRows to avoid unbounded cluster scans.
 db.default.uk_price_paid
@@ -251,6 +297,10 @@ db.default.uk_price_paid
     prompt:
       'Click Run Live first to see `E-BUDGET` block an 11.2B-row scan in ~20 ms. Then filter on `event_type.eq("WatchEvent")` and `repo_name.eq("ClickHouse/ClickHouse")` and resample `"1y"` with `{ on: "created_at", tz: "UTC" }`.',
     hint: 'Filter on the leading sorting keys `event_type` and `repo_name`, then `.resample("1y", { on: "created_at", tz: "UTC" }).agg(() => ({ stars: count() })).sortBy("created_at")`.',
+    diagram: "pruning",
+    aside:
+      "`EXPLAIN ESTIMATE` inspects MergeTree primary-index marks rather than data parts, so it is fast (~20 ms) and conservative—it cannot predict selectivity on non-key filters like `actor_login`.",
+    refs: refsFor(["A-KEY-FILTER", "E-BUDGET"]),
     starterCode: `// Step 4 — Budget Guard on 11.2B GitHub events
 // Sorting key: (event_type, repo_name, created_at)
 // 1) Click Run Live first — E-BUDGET stops this full scan before ClickHouse reads data.
@@ -310,6 +360,10 @@ db.default.github_events
     prompt:
       "Run the 30-day rolling stats query on AAPL and confirm `checkCausal().ok === true` in Provenance. Click Introduce look-ahead to see `checkCausal()` flag `shift(-1)` reading 1 row forward, or try `exact.std(r.price)` for Int256 variance.",
     hint: "Press Cmd/Ctrl+Enter to execute the causal rolling window live and check the Provenance tab.",
+    diagram: "causal",
+    aside:
+      "`checkCausal()` proves structural non-leakage against declared clocks and row ordering, not that historical source rows were never backfilled—every assumption is listed explicitly in the ledger.",
+    refs: refsFor(["L5", "S13", "S17"]),
     starterCode: `// Step 5 — Causal Research & Exact Decimal Math (14.9M stock rows)
 // \`ts.rollingStats\` expands to core window IR with exact Decimal(9, 3) precision (S13, S17).
 // Open the Provenance tab to inspect \`checkCausal()\`, or click "Introduce look-ahead" to test leakage detection.
@@ -401,6 +455,7 @@ db.default.uk_price_paid
     prompt:
       'Run the parameterized query live, try the SQL injection payload (`\'; DROP TABLE uk_price_paid; --`) to verify SQL stays unchanged, and toggle `minDate` to see S26 add or omit the `created_at` filter.',
     hint: 'Click "Test SQL injection" or enter `2023-01-01T00:00:00Z` for `minDate`, then press Cmd/Ctrl+Enter.',
+    refs: refsFor(["L8", "S15", "S26"]),
     defaultParams: {
       repo: "ClickHouse/ClickHouse",
       minDate: "",
@@ -483,6 +538,10 @@ db.default.github_events
     prompt:
       "Run the governed `createModel` + `summarize()` query live. Then try Safe ratio rollup to verify `avgPrice` re-aggregates as `Σvolume / Σsales` (never a mean of means), or Governed JSON request via `fromRequest()`.",
     hint: "Press Cmd/Ctrl+Enter to run live, and inspect the SQL tab to see how `summarize()`, `rollup()`, and `fromRequest()` lower to core ClickHouse SQL.",
+    diagram: "rollup",
+    aside:
+      "Ratio roll-ups require explicit numerator and denominator roles via `withRoles()` because ClickHouse SQL alone cannot recover whether a pre-aggregated float came from `sum(a) / sum(b)`.",
+    refs: refsFor(["§4.3", "§8.1", "L11"]),
     starterCode: `// Step 7 — Declarative Semantic Model (chdf/model)
 // Define governed measures and derived dimensions once, then query with summarize(),
 // role-safe rollup(), or closed-policy JSON fromRequest().
@@ -637,6 +696,10 @@ fromRequest(housing, {
     prompt:
       "Run the stamped county model live, inspect the Artifact Stamp and proved laws (`unique`, `notNull`) in Provenance, and open Seal to inspect the SHA-256 route manifest and `chdf/sealed` browser snippet (or slice results client-side via `chdf/local`).",
     hint: "Press Cmd/Ctrl+Enter to execute live, then inspect Provenance (for proved laws + IR permalink) and Seal (for the SHA-256 route manifest).",
+    diagram: "seal",
+    aside:
+      "Sealing strips the compiler and raw SQL from the browser bundle at the cost of a deploy step when queries change; ad-hoc exploration stays on the full client until a query earns a contract.",
+    refs: refsFor(["§8.3", "L10", "L11"]),
     defaultParams: {
       minDate: "2024-01-01",
     },

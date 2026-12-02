@@ -7,6 +7,7 @@ import type { ResultColumn, ResultMeta } from "../spec/contracts.ts";
 import { ChdfError, count, law, param, t, tableRef } from "../src/index.ts";
 import {
   INSPECT,
+  compactTypeLabel,
   formatCell,
   formatCompiledSummary,
   formatExprSummary,
@@ -426,3 +427,208 @@ test("formatSqlWithMap handles WITH CTEs, JOIN variants, comments, and every com
   }
   assert.ok(verified >= 15, `expected >= 15 verified dogfood queries, got ${verified}`);
 });
+
+test("compactTypeLabel compacts closed Enum8/Enum16 definitions across Table, Frame, Expr, and Compiled previews", () => {
+  // 1. Direct compactTypeLabel coverage: Enum8, Enum16, escaped quotes, punctuation, wrappers, and decoys.
+  const ghEvents = [
+    "CommitCommentEvent", "CreateEvent", "DeleteEvent", "ForkEvent", "GollumEvent",
+    "IssueCommentEvent", "IssuesEvent", "MemberEvent", "PublicEvent", "PullRequestEvent",
+    "PullRequestReviewCommentEvent", "PushEvent", "ReleaseEvent", "SponsorshipEvent",
+    "WatchEvent", "GistEvent", "FollowEvent",
+  ] as const;
+  const enum17Text = `Enum8(${ghEvents.map((e, i) => `'${e}' = ${i + 1}`).join(", ")})`;
+  const enum12Text = `Enum16(${Array.from({ length: 12 }, (_, i) => `'v${i + 1}' = ${i - 5}`).join(", ")})`;
+  const enum5Text = "Enum8('a' = 1, 'b' = 2, 'c' = 3, 'd' = 4, 'e' = 5)";
+  const enumEscaped = "Enum8('' = 0, 'it\\'s' = 1, 'a''b' = 2, 'x, y = (3)' = 3, 'dir\\\\' = 4)";
+
+  assert.equal(compactTypeLabel(enum17Text), "Enum8(17)");
+  assert.equal(compactTypeLabel(enumEscaped), "Enum8(5)");
+  assert.equal(compactTypeLabel(`Nullable(${enum5Text})`), "Nullable(Enum8(5))");
+  assert.equal(compactTypeLabel(`LowCardinality(Nullable(${enum12Text}))`), "LowCardinality(Nullable(Enum16(12)))");
+  assert.equal(compactTypeLabel(`Array(${enum5Text})`), "Array(Enum8(5))");
+  assert.equal(compactTypeLabel(`Map(String, Array(Nullable(${enum5Text})))`), "Map(String, Array(Nullable(Enum8(5))))");
+  assert.equal(compactTypeLabel(`Tuple(${enum5Text}, ${enum12Text})`), "Tuple(Enum8(5), Enum16(12))");
+
+  // Already-compact, non-enum, quoted identifiers, and malformed inputs stay untouched.
+  assert.equal(compactTypeLabel("Enum8(5)"), "Enum8(5)");
+  assert.equal(compactTypeLabel("Enum8()"), "Enum8()");
+  assert.equal(compactTypeLabel("Enum8('unterminated"), "Enum8('unterminated");
+  assert.equal(compactTypeLabel("String"), "String");
+  assert.equal(compactTypeLabel("DateTime('UTC')"), "DateTime('UTC')");
+  assert.equal(compactTypeLabel("MyEnum8('a' = 1, 'b' = 2)"), "MyEnum8('a' = 1, 'b' = 2)");
+  assert.equal(compactTypeLabel("Tuple(`Enum8('a' = 1)` String)"), "Tuple(`Enum8('a' = 1)` String)");
+
+  // 2. formatTablePreview compacts Enum8/Enum16 column types instead of bloating or truncating mid-variant.
+  const enumMembers5 = [
+    ["a", 1], ["b", 2], ["c", 3], ["d", 4], ["e", 5],
+  ] as const;
+  const enumMembers12 = Array.from({ length: 12 }, (_, i) => [`v${i + 1}`, i - 5] as const);
+  const tbl = new TableImpl(
+    1,
+    [
+      {
+        info: {
+          name: "event_type",
+          typeText: enum17Text,
+          dtype: { kind: "enum", bits: 8, members: ghEvents.map((e, i) => [e, i + 1] as const) },
+        },
+        length: 1,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: () => "WatchEvent",
+      },
+      {
+        info: {
+          name: "opt_tag",
+          typeText: `Nullable(${enum5Text})`,
+          dtype: { kind: "nullable", inner: { kind: "enum", bits: 8, members: enumMembers5 } },
+        },
+        length: 1,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: () => "a",
+      },
+      {
+        info: {
+          name: "lc_code",
+          typeText: `LowCardinality(Nullable(${enum12Text}))`,
+          dtype: { kind: "lowCardinality", inner: { kind: "nullable", inner: { kind: "enum", bits: 16, members: enumMembers12 } } },
+        },
+        length: 1,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: () => "v1",
+      },
+      {
+        info: {
+          name: "tags",
+          typeText: `Array(${enum5Text})`,
+          dtype: { kind: "array", item: { kind: "enum", bits: 8, members: enumMembers5 } },
+        },
+        length: 1,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: () => ["a", "b"],
+      },
+    ],
+    baseMeta(),
+  );
+
+  const tableText = formatTablePreview(tbl);
+  const typeLine = tableText.split("\n")[1]!;
+  assert.ok(typeLine.includes("Enum8(17)"), tableText);
+  assert.ok(typeLine.includes("Nullable(Enum8(5))"), tableText);
+  assert.ok(typeLine.includes("LowCardinality(Nullable(Enum16(12)))"), tableText);
+  assert.ok(typeLine.includes("Array(Enum8(5))"), tableText);
+  assert.equal(typeLine.includes("CommitCommentEvent"), false, tableText);
+
+  // 3. formatFrameSummary, formatExprSummary, and formatCompiledSummary compact Enum8 labels too.
+  const gh = tableRef("default", "github_events", {
+    event_type: t.Enum(...ghEvents),
+    opt_tag: t.Nullable(t.Enum("a", "b", "c", "d", "e")),
+    tags: t.Array(t.Enum("a", "b", "c", "d", "e")),
+    repo_name: t.LowCardinality(t.String),
+  });
+
+  const frameText = formatFrameSummary(gh as never);
+  assert.ok(frameText.includes("event_type: Enum8(17)"), frameText);
+  assert.ok(frameText.includes("opt_tag: Nullable(Enum8(5))"), frameText);
+  assert.ok(frameText.includes("tags: Array(Enum8(5))"), frameText);
+  assert.equal(frameText.includes("CommitCommentEvent"), false, frameText);
+
+  assert.equal(formatExprSummary(gh.c.event_type as never), "Expr<Enum8(17) | row>");
+  assert.equal(formatExprSummary(gh.c.opt_tag as never), "Expr<Nullable(Enum8(5)) | row>");
+  assert.equal(formatExprSummary(gh.c.tags as never), "Expr<Array(Enum8(5)) | row>");
+
+  const compiled = gh.filter((r) => [r.event_type.eq("WatchEvent"), r.event_type.ne(param("ev"))]).sql();
+  const compiledText = formatCompiledSummary(compiled);
+  assert.ok(compiledText.includes('_chdf_p0 (Enum8(17)) = "WatchEvent"'), compiledText);
+  assert.ok(compiledText.includes("Unbound: ev (Enum8(17))"), compiledText);
+});
+
+test("formatSqlWithMap wraps multi-key and long single-expression GROUP BY / ORDER BY and long wrapped WHERE/HAVING with exact span remapping", () => {
+  // 1. Short 1-item and 2-item GROUP BY / ORDER BY stay single-line (boundary checks: <= 88 single, <= 78 multi).
+  const col79 = "`" + "x".repeat(77) + "`"; // 79 chars -> "GROUP BY " + 79 = 88 chars (stays single-line)
+  const col80 = "`" + "x".repeat(78) + "`"; // 80 chars -> "GROUP BY " + 80 = 89 chars (breaks)
+  assert.equal(formatSql(`SELECT 1 FROM t GROUP BY ${col79}`), `SELECT 1\nFROM t\nGROUP BY ${col79}`);
+  assert.equal(formatSql(`SELECT 1 FROM t GROUP BY ${col80}`), `SELECT 1\nFROM t\nGROUP BY\n  ${col80}`);
+
+  const a33 = "`" + "a".repeat(31) + "`"; // 33 chars
+  const b34 = "`" + "b".repeat(32) + "`"; // 34 chars -> "GROUP BY " (9) + 33 + ", " (2) + 34 = 78 (stays single-line)
+  const b35 = "`" + "b".repeat(33) + "`"; // 35 chars -> 79 chars (breaks)
+  assert.equal(formatSql(`SELECT 1 FROM t GROUP BY ${a33}, ${b34}`), `SELECT 1\nFROM t\nGROUP BY ${a33}, ${b34}`);
+  assert.equal(formatSql(`SELECT 1 FROM t GROUP BY ${a33}, ${b35}`), `SELECT 1\nFROM t\nGROUP BY\n  ${a33},\n  ${b35}`);
+
+  // 2. 3+ items always break onto indented lines (both GROUP BY and 4-column ORDER BY, including nested subquery indent).
+  const multiSql =
+    "SELECT `a`, `b`, `c`, `d` FROM (SELECT `a`, `b`, `c`, `d` FROM `t` GROUP BY `a`, `b`, `c` ORDER BY `a` ASC, `b` DESC, `c` ASC, `d` DESC) " +
+    "ORDER BY `a` ASC, `b` DESC, `c` ASC, `d` DESC";
+  const multiSpans = [
+    { id: "innerGroup", start: multiSql.indexOf("GROUP BY"), end: multiSql.indexOf(" ORDER BY `a` ASC, `b` DESC, `c` ASC, `d` DESC)") },
+    { id: "outerOrder", start: multiSql.lastIndexOf("ORDER BY"), end: multiSql.length },
+  ];
+  const multiRes = assertValidRemap(multiSql, multiSpans, "multi-group-order");
+  assert.ok(multiRes.sql.includes("  GROUP BY\n    `a`,\n    `b`,\n    `c`\n  ORDER BY\n    `a` ASC,\n    `b` DESC,\n    `c` ASC,\n    `d` DESC\n)"), multiRes.sql);
+  assert.ok(multiRes.sql.endsWith("\nORDER BY\n  `a` ASC,\n  `b` DESC,\n  `c` ASC,\n  `d` DESC"), multiRes.sql);
+
+  // 3. Realistic ClickHouse Lesson 4 resample("1y") + 17-variant Enum8 query (single long GROUP BY & ORDER BY) + multi-key resample.
+  const gh = tableRef("default", "github_events", {
+    event_type: t.Enum(
+      "CommitCommentEvent", "CreateEvent", "DeleteEvent", "ForkEvent", "GollumEvent",
+      "IssueCommentEvent", "IssuesEvent", "MemberEvent", "PublicEvent", "PullRequestEvent",
+      "PullRequestReviewCommentEvent", "PushEvent", "ReleaseEvent", "SponsorshipEvent",
+      "WatchEvent", "GistEvent", "FollowEvent",
+    ),
+    repo_name: t.LowCardinality(t.String),
+    created_at: t.DateTime("UTC"),
+    actor_login: t.LowCardinality(t.String),
+  });
+
+  const lesson4 = gh
+    .filter((r) => r.event_type.eq("WatchEvent"), (r) => r.repo_name.eq("ClickHouse/ClickHouse"))
+    .resample("1y", { on: "created_at", tz: "UTC" })
+    .agg(() => ({ stars: count() }))
+    .sortBy("created_at")
+    .sql();
+
+  const l4Entries = lesson4.map.map((e) => ({ ...e, start: e.range[0], end: e.range[1] }));
+  const l4Res = assertValidRemap(lesson4.sql, l4Entries, "lesson4-resample-1y");
+  assert.ok(l4Res.sql.includes("\nGROUP BY\n  toDateTime(addMonths("), l4Res.sql);
+  assert.ok(l4Res.sql.includes("\nORDER BY\n  toDateTime(addMonths("), l4Res.sql);
+  assert.ok(l4Res.sql.endsWith("ASC NULLS LAST"), l4Res.sql);
+
+  const multiResample = gh
+    .filter((r) => [r.event_type.eq("WatchEvent"), r.repo_name.eq("ClickHouse/ClickHouse")])
+    .resample("1y", { on: "created_at", tz: "UTC", by: ["repo_name", "actor_login"] })
+    .agg(() => ({ stars: count() }))
+    .sortBy("repo_name", "actor_login", "created_at")
+    .sql();
+
+  const mrEntries = multiResample.map.map((e) => ({ ...e, start: e.range[0], end: e.range[1] }));
+  const mrRes = assertValidRemap(multiResample.sql, mrEntries, "multi-key-resample-1y");
+  assert.ok(mrRes.sql.includes("\nGROUP BY\n  toDateTime(addMonths("), mrRes.sql);
+  assert.ok(mrRes.sql.includes(",\n  _chdf_0.`repo_name`,\n  _chdf_0.`actor_login`\nORDER BY\n  _chdf_0.`repo_name` ASC NULLS LAST,\n  _chdf_0.`actor_login` ASC NULLS LAST,\n  toDateTime(addMonths("), mrRes.sql);
+
+  // 4. Long outer-parenthesized WHERE / HAVING `((...) AND (...))` wraps at depth-1 AND, while short / BETWEEN / OR stay inline.
+  const wrappedWhereSql =
+    "SELECT `id` FROM `runs` WHERE ((`created_at` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (`created_at` < {_chdf_now:DateTime64(9, 'UTC')})) " +
+    "HAVING ((count() > {_chdf_p0:UInt64}) AND (ifNull(sum(`duration_s`), 0) > {_chdf_p1:UInt64}))";
+  const wwRes = assertValidRemap(
+    wrappedWhereSql,
+    [
+      { id: "where", start: wrappedWhereSql.indexOf("WHERE"), end: wrappedWhereSql.indexOf(" HAVING") },
+      { id: "having", start: wrappedWhereSql.indexOf("HAVING"), end: wrappedWhereSql.length },
+    ],
+    "wrapped-where-having",
+  );
+  assert.ok(wwRes.sql.includes("WHERE ((`created_at` >= {_chdf_ago0:DateTime64(9, 'UTC')})\n  AND (`created_at` < {_chdf_now:DateTime64(9, 'UTC')}))"), wwRes.sql);
+  assert.ok(wwRes.sql.includes("HAVING ((count() > {_chdf_p0:UInt64})\n  AND (ifNull(sum(`duration_s`), 0) > {_chdf_p1:UInt64}))"), wwRes.sql);
+
+  // Short wrapped AND, wrapped BETWEEN, and mixed OR do not spuriously split.
+  assert.equal(formatSql("SELECT 1 FROM t WHERE ((a = 1) AND (b = 2))"), "SELECT 1\nFROM t\nWHERE ((a = 1) AND (b = 2))");
+  const longBetween = "SELECT 1 FROM t WHERE (`very_long_metric_column_name` BETWEEN 100000000000000 AND 999999999999999)";
+  assert.equal(formatSql(longBetween).includes("\n  AND"), false);
+  const longMixedOr = "SELECT 1 FROM t WHERE (`first_long_column` = 1 AND `second_long_column` = 2 OR `third_long_column` = 3)";
+  assert.equal(formatSql(longMixedOr).includes("\n  AND"), false);
+});
+
