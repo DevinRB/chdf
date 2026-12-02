@@ -54,6 +54,7 @@ import {
   cacheOf,
   type FrameExecutor,
 } from "../../src/frame.ts";
+import { guide, help } from "../../src/guide.ts";
 import {
   aggFn,
   ago,
@@ -1259,6 +1260,8 @@ function buildSandboxBindings(
     ["rolesOf", rolesOf],
     ["toSource", toSource],
     ["parseSource", parseSource],
+    ["help", help],
+    ["guide", guide],
     ...SHADOWED_GLOBALS.map((g) => [g, undefined] as const),
   ];
   return {

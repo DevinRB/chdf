@@ -30,6 +30,10 @@ built     toLocal
 built     toSource
 built     parseSource
 built     guide (chdf/guide)
+built     functionDocs (chdf/guide)
+built     lookupDoc (chdf/guide)
+built     searchDocs (chdf/guide)
+built     help (chdf/guide)
 built     createModel
 built     summarize
 built     rollup

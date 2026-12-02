@@ -859,6 +859,78 @@ export function signaturesProblems(file: unknown, generated: SignaturesFile): st
   return ["signatures.json: out of sync with spec/contracts.ts, package.json or dogfood/golden/surface.txt. It is generated: node tools/data.ts --write"];
 }
 
+// ---- docs.json (plain-English function explanations, decision 0100) ---------
+
+export interface DocEntry {
+  readonly summary: string;
+  readonly example?: string;
+}
+
+export interface HelperDocEntry extends DocEntry {
+  readonly signature: string;
+}
+
+export interface DocsFile {
+  readonly source: string;
+  readonly constructors: Readonly<Record<string, DocEntry>>;
+  readonly verbs: Readonly<Record<string, DocEntry>>;
+  readonly terminals: Readonly<Record<string, DocEntry>>;
+  readonly operators: Readonly<Record<string, DocEntry>>;
+  readonly builtins: Readonly<Record<string, DocEntry>>;
+  readonly helpers: Readonly<Record<string, HelperDocEntry>>;
+}
+
+/** Verify every constructor, verb, terminal, operator, built-in, and toolkit helper has a non-empty plain-English explanation. */
+export function docsProblems(
+  file: DocsFile,
+  signatures: SignaturesFile,
+  verbs: VerbsFile,
+  functions: FunctionsFile,
+): string[] {
+  const problems: string[] = [];
+  const checkSection = (
+    sectionName: "constructors" | "verbs" | "terminals" | "operators" | "builtins",
+    expectedKeys: readonly string[],
+  ): void => {
+    const bucket = file[sectionName];
+    if (!bucket || typeof bucket !== "object") {
+      problems.push(`docs.json: missing ${sectionName} section`);
+      return;
+    }
+    const expected = new Set(expectedKeys);
+    for (const key of expectedKeys) {
+      const entry = bucket[key];
+      if (!entry) problems.push(`docs.json: missing ${sectionName}.${key}`);
+      else if (typeof entry.summary !== "string" || !/\S.*\.$/.test(entry.summary)) {
+        problems.push(`docs.json: ${sectionName}.${key} needs a non-empty sentence summary ending with a period`);
+      }
+    }
+    for (const key of Object.keys(bucket)) {
+      if (!expected.has(key)) problems.push(`docs.json: unknown ${sectionName}.${key} not present in contracts/spec data`);
+    }
+  };
+
+  checkSection("constructors", Object.keys(signatures.constructors));
+  checkSection("verbs", [...new Set([...verbs.verbs.map((v) => v.name), ...Object.keys(signatures.verbs)])]);
+  checkSection("terminals", Object.keys(signatures.terminals));
+  checkSection("operators", Object.keys(signatures.operators));
+  checkSection("builtins", Object.keys(functions.functions));
+
+  if (!file.helpers || typeof file.helpers !== "object" || Object.keys(file.helpers).length === 0) {
+    problems.push("docs.json: helpers section must document toolkit helpers");
+  } else {
+    for (const [key, entry] of Object.entries(file.helpers)) {
+      if (typeof entry.summary !== "string" || !/\S.*\.$/.test(entry.summary)) {
+        problems.push(`docs.json: helpers.${key} needs a non-empty sentence summary ending with a period`);
+      }
+      if (typeof entry.signature !== "string" || !entry.signature.trim()) {
+        problems.push(`docs.json: helpers.${key} needs a signature`);
+      }
+    }
+  }
+  return problems;
+}
+
 // ---- All of it --------------------------------------------------------------
 
 const toDirUrl = (dir: string | URL): URL =>
@@ -873,17 +945,21 @@ export function dataProblems(baseDir: string | URL = root): string[] {
   const contracts = readFileSync(contractsPath, "utf8");
   const file = (name: string): unknown => JSON.parse(readAt(`spec/data/${name}`));
   const types = typesTable(contractsPath);
+  const verbsFile = file("verbs.json") as VerbsFile;
+  const functionsFile = file("functions.json") as FunctionsFile;
+  const signaturesFile = file("signatures.json") as SignaturesFile;
   return [
     ...errorsProblems(spec, contracts, file("errors.json") as ErrorsFile),
-    ...verbsProblems(spec, file("verbs.json") as VerbsFile),
+    ...verbsProblems(spec, verbsFile),
     ...reductionsProblems(spec, contracts, file("reductions.json") as ReductionsFile),
     ...typesProblems(file("types.json"), types),
     ...opaqueProblems(spec, types),
-    ...functionsProblems(file("functions.json"), functionsTable(contracts, types)),
+    ...functionsProblems(functionsFile, functionsTable(contracts, types)),
     ...rulesProblems(file("rules.json"), rulesTable(readAt("LAWS.md"))),
     ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
     ...cellsProblems(file("cells.json"), cellsTable(file("reductions.json") as ReductionsFile)),
-    ...signaturesProblems(file("signatures.json"), signaturesTable(contracts, readAt("package.json"), readAt("dogfood/golden/surface.txt"), contractsPath)),
+    ...signaturesProblems(signaturesFile, signaturesTable(contracts, readAt("package.json"), readAt("dogfood/golden/surface.txt"), contractsPath)),
+    ...docsProblems(file("docs.json") as DocsFile, signaturesFile, verbsFile, functionsFile),
   ];
 }
 

@@ -337,10 +337,14 @@ def main() -> None:
             time.sleep(0.1)
             filtered_text = page.locator('#available-body').inner_text()
             assert "avgPrice" in filtered_text, f"Available modal search failed for avgPrice: {filtered_text[:200]}"
+            page.locator('[data-testid="available-search"]').fill("ewm")
+            time.sleep(0.1)
+            ewm_text = page.locator('#available-body').inner_text()
+            assert "Exponentially weighted moving average" in ewm_text, f"Available modal chdf/guide search failed for ewm: {ewm_text[:200]}"
             page.keyboard.press("Escape")
             time.sleep(0.15)
             assert page.locator('[data-testid="available-modal"]').is_hidden(), "Available modal did not close on Escape"
-            print("[3b] What's Available popup (Active Semantic Model, filter, Escape) OK")
+            print("[3b] What's Available popup (Active Semantic Model, chdf/guide search, Escape) OK")
             page.locator('[data-testid="lesson-step-1"]').click()
             time.sleep(0.25)
 

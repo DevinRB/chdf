@@ -5,10 +5,11 @@
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
+import { runCli } from "../src/cli.ts";
 import * as entry from "../src/guide.ts";
-import { guide } from "../src/guide.ts";
+import { functionDocs, guide, help, lookupDoc, searchDocs } from "../src/guide.ts";
 import * as core from "../src/index.ts";
-import { type FunctionsFile, type RulesFile, type TypesFile, type VerbsFile, type ErrorsFile, rulesProblems, rulesTable } from "../tools/data.ts";
+import { type DocsFile, type ErrorsFile, type FunctionsFile, type RulesFile, type SignaturesFile, type TypesFile, type VerbsFile, docsProblems, rulesProblems, rulesTable } from "../tools/data.ts";
 import { guideSize } from "../tools/guide.ts";
 import { parseLaws } from "../tools/laws.ts";
 
@@ -21,25 +22,29 @@ const lines = text.split("\n");
 /** Returns lines belonging to a single `## Heading` section. */
 const under = (heading: string): string[] => {
   const rest = lines.slice(lines.indexOf(`## ${heading}`) + 1);
-  return rest.slice(0, rest.findIndex((line) => line.startsWith("## ")) >>> 0);
+  const next = rest.findIndex((line) => line.startsWith("## "));
+  return next < 0 ? rest : rest.slice(0, next);
 };
 
 /**
- * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091).
+ * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091, 0100).
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 30_608, gzip: 11_046, entry: 13_952, besideCore: 13_691 };
+const MEASURED = { chars: 49_378, gzip: 17_122, entry: 24_679, besideCore: 24_364 };
 const TOLERANCE = 0.1;
 
-test("§3.2: guide() documents every verb in verbs.json with schema, order, and role effects", () => {
+test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
   const { verbs, propagation } = file<VerbsFile>("verbs.json");
+  const docsFile = file<DocsFile>("docs.json");
   assert.equal(verbs.length, 23);
   const section = under("Verbs");
   for (const verb of verbs) {
     const line = section.find((l) => l.startsWith(`${verb.name}: `));
     assert.ok(line, `missing verb line for ${verb.name}`);
-    assert.ok(line.includes(verb.schema) && line.includes(`order ${verb.order}`) && line.includes(verb.notes), line);
+    const summary = docsFile.verbs[verb.name]?.summary ?? "";
+    assert.ok(summary.length > 0, `missing docs.json summary for verb ${verb.name}`);
+    assert.ok(line.includes(verb.schema) && line.includes(`order ${verb.order}`) && line.includes(summary) && line.includes(verb.notes), line);
   }
   const roles = under("Roles");
   for (const row of [...verbs, ...propagation]) {
@@ -49,26 +54,30 @@ test("§3.2: guide() documents every verb in verbs.json with schema, order, and 
   }
 });
 
-test("§3.2: guide() documents every built-in signature in functions.json by receiver type (decisions/0037)", () => {
+test("§3.2: guide() documents every built-in signature in functions.json by receiver type with explanation (decisions/0037, 0100)", () => {
   const { functions } = file<FunctionsFile>("functions.json");
+  const docsFile = file<DocsFile>("docs.json");
   assert.equal(Object.keys(functions).length, 25);
   const section = under("Built-ins");
   const signatures = Object.values(functions).flat();
   assert.equal(section.filter((line) => line && !line.startsWith("name(")).length, signatures.length);
   for (const [name, rows] of Object.entries(functions)) {
+    const summary = docsFile.builtins[name]?.summary ?? "";
+    assert.ok(summary.length > 0, `missing docs.json summary for builtin ${name}`);
     for (const row of rows) {
       const line = section.find((l) => l.startsWith(`${name}(`) && l.includes(` on ${row.receivers.join(" ")}: ${row.result}`));
       assert.ok(line, `missing built-in line for ${name} on ${row.receivers.join(" ")}`);
+      assert.ok(line.includes(` — ${summary}`), `${name}: missing explanation in built-in line: ${line}`);
       for (const p of [...row.args, ...row.options]) assert.ok(line.includes(`${p.name}${p.optional ? "?" : ""}: ${p.type}`), `${name}: missing parameter ${p.name}`);
     }
   }
   // Verify date vs time receiver distinctions (decisions/0037 items 6c, 6d).
-  assert.ok(section.includes("dt.year() on date: TInt<16, false>"));
-  assert.ok(section.includes("dt.year({ tz?: string }) on time: TInt<16, false>"));
-  assert.ok(section.includes("dt.hour({ tz?: string }) on time: TInt<8, false>"));
+  assert.ok(section.some((l) => l.startsWith("dt.year() on date: TInt<16, false> — ")));
+  assert.ok(section.some((l) => l.startsWith("dt.year({ tz?: string }) on time: TInt<16, false> — ")));
+  assert.ok(section.some((l) => l.startsWith("dt.hour({ tz?: string }) on time: TInt<8, false> — ")));
   assert.ok(!section.some((line) => /^dt\.(hour|minute|second)\(.* on .*date/.test(line)));
-  assert.ok(section.includes("plus(length: DurationInput) on date: TDate"));
-  assert.ok(section.includes("plus(length: DurationInput) on time: TTime"));
+  assert.ok(section.some((l) => l.startsWith("plus(length: DurationInput) on date: TDate — ")));
+  assert.ok(section.some((l) => l.startsWith("plus(length: DurationInput) on time: TTime — ")));
 });
 
 test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", () => {
@@ -124,6 +133,23 @@ test("§14: rules.json matches LAWS.md and detects drift in either direction", (
   assert.match(rulesProblems(rules, rulesTable(`${lawsText}\n| S28 | A new rule. | fixture | \`semantics/S28\` | M2 |`)).join("\n"), /S28 is missing, and LAWS\.md gives/);
 });
 
+test("§14: docs.json covers every constructor, verb, terminal, operator, built-in, and helper and detects drift (decision 0100)", () => {
+  const docsFile = file<DocsFile>("docs.json");
+  const sigs = file<SignaturesFile>("signatures.json");
+  const verbs = file<VerbsFile>("verbs.json");
+  const fns = file<FunctionsFile>("functions.json");
+  assert.deepEqual(docsProblems(docsFile, sigs, verbs, fns), []);
+
+  const missingOp = { ...docsFile, operators: Object.fromEntries(Object.entries(docsFile.operators).filter(([k]) => k !== "wavg")) };
+  assert.match(docsProblems(missingOp, sigs, verbs, fns).join("\n"), /docs\.json: missing operators\.wavg/);
+
+  const unknownVerb = { ...docsFile, verbs: { ...docsFile.verbs, bogusVerb: { summary: "Does nothing." } } };
+  assert.match(docsProblems(unknownVerb, sigs, verbs, fns).join("\n"), /docs\.json: unknown verbs\.bogusVerb/);
+
+  const badSentence = { ...docsFile, builtins: { ...docsFile.builtins, "dt.year": { summary: "Missing period" } } };
+  assert.match(docsProblems(badSentence, sigs, verbs, fns).join("\n"), /docs\.json: builtins\.dt\.year needs a non-empty sentence/);
+});
+
 test("§14: guide() dynamically reflects changes to every spec/data/ JSON file", async () => {
   // Copy src/guide.ts and spec/data/ into isolated temp dirs so each dynamic import gets a fresh module graph.
   const scratch = new URL(`.scratch/guide-${process.pid}/`, root);
@@ -149,6 +175,7 @@ test("§14: guide() dynamically reflects changes to every spec/data/ JSON file",
       { name: "rules.json", from: "NULL is a group key and forms a group", to: "NULL is a group key", gone: "S5. NULL is a group key and forms a group", there: "S5. NULL is a group key, unless" },
       { name: "types.json", from: '"uuid": ["as", ', to: '"uuid": ["as", "between", ', gone: "uuid, ip, opaque: nothing more", there: "uuid: between" },
       { name: "signatures.json", from: `"version": "${(JSON.parse(read("package.json")) as { version: string }).version}"`, to: '"version": "9.9.9"', gone: `chdf v${(JSON.parse(read("package.json")) as { version: string }).version}`, there: "chdf v9.9.9" },
+      { name: "docs.json", from: "Weighted average `sum(x * w) / sum(w)` over rows where both value and weight are non-NULL.", to: "Custom weighted mean test.", gone: "Weighted average `sum(x * w) / sum(w)`", there: "Custom weighted mean test." },
     ];
     for (const edit of edits) {
       const changed = await generated(edit);
@@ -170,12 +197,13 @@ test("§3.2: guide() is deterministic, well-formed, and explains every reference
   for (const code of new Set(text.match(/\b[EA]-[A-Z][A-Z-]*[A-Z]\b/g))) assert.ok(lines.some((l) => l.startsWith(`${code}. `)), `${code} referenced without definition`);
 });
 
-test("§3.2: guide() includes version, built surface, signatures, and a runnable Quickstart example (#83)", () => {
+test("§3.2: guide() includes version, built surface, signatures, explanations, and a runnable Quickstart example (#83)", () => {
   const pkg = JSON.parse(read("package.json")) as { version: string };
   assert.ok(text.includes(`chdf v${pkg.version}`), "guide() prints the installed version");
   assert.ok(text.includes("Built surface:"), "guide() states the built surface");
   assert.ok(text.includes("Call: join(") && text.includes("ewm(") && text.includes("widen()") && text.includes("inRange("), "guide() prints verb and operator signatures");
   assert.ok(text.includes("tableRef(") && text.includes("param.optional(") && text.includes("collect("), "guide() prints constructor and terminal signatures");
+  assert.ok(text.includes("createModel:") && text.includes("rollup:") && text.includes("ts.rollingStats:"), "guide() documents folded toolkit helpers");
   // Extract the guide's own Quickstart example and compile it against live `chdf` exports.
   const match = /## Quickstart\n```ts\n([\s\S]*?)\n```/.exec(text);
   assert.ok(match?.[1], "guide() contains a Quickstart ts code fence");
@@ -191,7 +219,81 @@ test("§3.2: guide() includes version, built surface, signatures, and a runnable
   assert.deepEqual(compiled.unbound.map((p) => [p.name, p.required]), [["minPx", false]], "optional minPx stays unbound with required: false (S26)");
 });
 
-test("§3.2: guide() is exported only from chdf/guide and omitted from core chdf", () => {
+test("L10 [fixture]: chdf/guide lookupDoc, searchDocs, functionDocs, help, and custom extra explanations are pure and complete (decision 0100)", () => {
+  const all = functionDocs();
+  assert.ok(Object.isFrozen(all), "functionDocs() returns a frozen array");
+  assert.ok(all.length >= 170, `expected >= 170 documented functions, got ${all.length}`);
+  assert.ok(all.every((d) => Object.isFrozen(d) && d.summary.length > 0 && d.signature.length > 0), "every FunctionDoc has summary and signature");
+
+  // Bare and qualified lookups resolve cleanly
+  const wavgHits = lookupDoc("wavg");
+  assert.equal(wavgHits.length, 1);
+  assert.equal(wavgHits[0]!.category, "operator");
+  assert.match(wavgHits[0]!.summary, /Weighted average/);
+
+  const filterHits = lookupDoc("Frame.filter");
+  assert.ok(filterHits.some((h) => h.name === "filter" && h.category === "verb"));
+
+  const floorHits = lookupDoc("r.ts.dt.floor");
+  assert.ok(floorHits.some((h) => h.name === "dt.floor" && h.category === "builtin"));
+
+  const groupHits = lookupDoc("groupBy");
+  assert.ok(groupHits.some((h) => h.name === "groupBy().agg()" && h.category === "verb"));
+
+  // Multi-category names return every matching overload
+  const countHits = lookupDoc("count");
+  assert.ok(countHits.some((h) => h.category === "constructor") && countHits.some((h) => h.category === "operator"));
+
+  // Case-insensitive token search
+  const rollingHits = searchDocs("rolling");
+  assert.ok(rollingHits.some((h) => h.name === "roll") && rollingHits.some((h) => h.name === "ts.rollingStats"));
+
+  // Formatted help() for known, near-match, unknown, and full guide
+  const wavgHelp = help("wavg");
+  assert.ok(wavgHelp.includes("wavg (operator)") && wavgHelp.includes("Weighted average") && wavgHelp.includes("Example:"));
+  assert.equal(help(), text);
+  assert.match(help("rolling"), /Did you mean:/);
+  assert.match(help("zzz_nonexistent_xyz"), /No chdf function found/);
+
+  // Optional custom workspace explanations merge cleanly without mutating defaults
+  const extra = {
+    cleanTicks: {
+      summary: "Drop zero-volume and out-of-hours ticks before rolling windows.",
+      signature: "frame.pipe(cleanTicks())",
+      example: "db.default.stock.pipe(cleanTicks())",
+    },
+    housing: "Pre-provisioned UK housing semantic model",
+  } as const;
+  const customGuide = guide({ extra });
+  assert.ok(customGuide.includes("## Custom Functions") && customGuide.includes("cleanTicks: Drop zero-volume") && customGuide.includes("housing: Pre-provisioned UK housing semantic model."));
+  assert.ok(!guide().includes("cleanTicks"), "default guide() remains pure and unaffected");
+  assert.equal(lookupDoc("cleanTicks", extra)[0]?.category, "custom");
+  assert.ok(help("cleanTicks", extra).includes("Drop zero-volume") && help("cleanTicks", extra).includes("Example:"));
+  assert.ok(searchDocs("out-of-hours", extra).some((d) => d.name === "cleanTicks"));
+});
+
+test("§3.2: chdf guide CLI prints full guide, function help, and --search matches", async () => {
+  const run = async (argv: readonly string[]): Promise<{ readonly code: number; readonly out: string; readonly err: string }> => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(argv, { stdout: (t) => out.push(t), stderr: (t) => err.push(t) });
+    return { code, out: out.join("\n"), err: err.join("\n") };
+  };
+  const one = await run(["guide", "ewm"]);
+  assert.equal(one.code, 0);
+  assert.equal(one.err, "");
+  assert.ok(one.out.includes("ewm (operator)") && one.out.includes("Exponentially weighted moving average"));
+
+  const searched = await run(["guide", "--search", "ratio"]);
+  assert.equal(searched.code, 0);
+  assert.ok(searched.out.includes("rollup (helper)"));
+
+  const full = await run(["guide"]);
+  assert.equal(full.code, 0);
+  assert.ok(full.out.startsWith("# chdf guide"));
+});
+
+test("§3.2: chdf/guide exports are isolated from core chdf", () => {
   const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string }> }).exports;
   assert.deepEqual(exports, {
     ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
@@ -200,9 +302,11 @@ test("§3.2: guide() is exported only from chdf/guide and omitted from core chdf
     "./seal": { types: "./dist/seal.d.ts", import: "./dist/seal.js" },
     "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js" },
   });
-  assert.deepEqual(Object.keys(entry), ["guide"]);
-  assert.equal(typeof entry.guide, "function");
-  assert.ok(!("guide" in core), "guide() must only be exported from chdf/guide, not core chdf (decision 0022)");
+  assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
+  for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
+    assert.equal(typeof (entry as Record<string, unknown>)[name], "function");
+    assert.ok(!(name in core), `${name} must only be exported from chdf/guide, not core chdf (decisions 0022, 0100)`);
+  }
 });
 
 test("O-19: guide() text and bundle sizes stay within 10% of measured baselines with zero core overhead", async () => {
@@ -214,9 +318,9 @@ test("O-19: guide() text and bundle sizes stay within 10% of measured baselines 
   near(size.entry, MEASURED.entry, "chdf/guide gzip bytes");
   near(size.both - size.core, MEASURED.besideCore, "incremental gzip bytes of importing chdf/guide alongside chdf");
   assert.equal(size.tokens, Math.round(size.chars / 4));
-  // Verify via esbuild metafile that core bundles only cells.json and fixes.json, while guide bundles the six spec/data files.
+  // Verify via esbuild metafile that core bundles only cells.json and fixes.json, while guide bundles the seven spec/data files.
   assert.deepEqual(size.coreData, ["cells.json", "fixes.json"]);
-  assert.deepEqual(size.entryData, ["errors.json", "functions.json", "rules.json", "signatures.json", "types.json", "verbs.json"]);
+  assert.deepEqual(size.entryData, ["docs.json", "errors.json", "functions.json", "rules.json", "signatures.json", "types.json", "verbs.json"]);
   // Core and guide bundles share virtually no code, so combined size is bounded by their sum.
   assert.ok(size.both > size.core && size.both <= size.core + size.entry);
 });

@@ -128,6 +128,10 @@ const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "Fi
  */
 const elsewhere: Record<string, { readonly entry: string; readonly group: string; readonly exports?: Record<string, unknown> }> = {
   guide: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
+  functionDocs: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
+  lookupDoc: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
+  searchDocs: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
+  help: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
   verifyManifest: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   bindSealedParams: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   createEndpointTransport: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },

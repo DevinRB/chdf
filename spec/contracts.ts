@@ -1475,15 +1475,19 @@ export interface Placeholder<Name extends string = string, Required extends bool
 export type OptionalPlaceholder<Name extends string = string> = Placeholder<Name, false>;
 
 export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean> extends Typed<K, T, N> {
+  /** Equality comparison (`=`); checks closed Enum domains at compile time. */
   eq(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   eq<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  /** Inequality comparison (`!=`). */
   ne(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   ne<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
-  /** A placeholder here stands for a list: a multi-select control. */
+  /** Membership test (`IN`). A placeholder here stands for a list: a multi-select control. */
   isIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
   /** Tests NULL only. NaN is a value (S3). */
   isNull(): Val<K, TBool, false>;
+  /** True when the value is not SQL NULL. */
   notNull(): Val<K, TBool, false>;
+  /** Replaces SQL NULL with a fallback literal or expression. */
   fillNull(value: Lit<T>): Val<K, T, false>;
   fillNull<N2 extends boolean>(value: Typed<K, T, N2>): Val<K, T, N2>;
   /** Converts on the server. */
@@ -1493,23 +1497,30 @@ export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean>
 }
 
 export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean> {
+  /** Strictly less than (`<`). */
   lt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   lt<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  /** Less than or equal (`<=`). */
   le(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   le<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  /** Strictly greater than (`>`). */
   gt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   gt<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  /** Greater than or equal (`>=`). */
   ge(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   ge<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
-  /** Closed at both ends. */
+  /** Inclusive range test (`low <= x <= high`), closed at both ends. */
   between(low: Lit<T> | Placeholder<string>, high: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
 }
 
 export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean> {
+  /** Addition (`+`). */
   add(other: Lit<T>): Val<K, Arith<"add", T, T>, N>;
   add<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"add", T, T2>, Or<N, N2>>;
+  /** Subtraction (`-`). */
   sub(other: Lit<T>): Val<K, Arith<"sub", T, T>, N>;
   sub<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"sub", T, T2>, Or<N, N2>>;
+  /** Multiplication (`*`). */
   mul(other: Lit<T>): Val<K, Arith<"mul", T, T>, N>;
   mul<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"mul", T, T2>, Or<N, N2>>;
   /**
@@ -1527,10 +1538,12 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
   floordiv(other: Lit<T> | Typed<K, Divisor<T>, boolean>): Val<K, FloorQuotient<T>, true>;
   /** What `floordiv` leaves, `a − b · floordiv(a, b)`: it has the sign of the divisor (S14). */
   mod(other: Lit<T> | Typed<K, Divisor<T>, boolean>): Val<K, Remainder<T>, true>;
-  /** NULL when the base or the exponent is (decisions/0026). */
+  /** Exponentiation (`x ^ exponent`). NULL when the base or the exponent is (decisions/0026). */
   pow(exponent: number): Val<K, FloatOf<T>, N>;
   pow<N2 extends boolean>(exponent: Typed<K, NumLike, N2>): Val<K, FloatOf<T>, Or<N, N2>>;
+  /** Arithmetic negation (`-x`). */
   neg(): Val<K, Negated<T>, N>;
+  /** Absolute value (`|x|`). */
   abs(): Val<K, Absolute<T>, N>;
   /**
    * Promotes to the next wider type, for arithmetic that could wrap (`A-INT-WRAP`). A decimal becomes the next size at its
@@ -1540,14 +1553,18 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
 }
 
 export interface FloatOps<K extends Kind, N extends boolean> {
+  /** True when the float value is IEEE `NaN`. */
   isNaN(): Val<K, TBool, N>;
   /** Converts NaN to NULL, for pandas-style handling at the boundary (S3). */
   nanToNull(): Val<K, TFloat, true>;
 }
 
 export interface BoolOps<K extends Kind, N extends boolean> {
+  /** Logical conjunction (`AND`). */
   and<N2 extends boolean>(other: Typed<K, TBool | TAny, N2>): Val<K, TBool, Or<N, N2>>;
+  /** Logical disjunction (`OR`). */
   or<N2 extends boolean>(other: Typed<K, TBool | TAny, N2>): Val<K, TBool, Or<N, N2>>;
+  /** Logical negation (`NOT`). */
   not(): Val<K, TBool, N>;
 }
 
@@ -1556,34 +1573,43 @@ export interface BoolOps<K extends Kind, N extends boolean> {
 export interface CommonKernels<T extends ValidType, N extends boolean> {
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
   count(): Agg<TInt<64, false>, false>;
-  /** Exact unless `approx` (S11). */
+  /** Counts distinct non-NULL values; exact unless `approx` (S11). */
   nunique(options?: { readonly approx?: boolean }): Agg<TInt<64, false>, false>;
+  /** First non-NULL value in the group or window by an explicit total `orderBy` (S1). */
   first(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
+  /** Last non-NULL value in the group or window by an explicit total `orderBy` (S1). */
   last(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
   /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. */
   shift(n?: number, options?: PartitionOrder): Expr<T, true>;
 }
 
 export interface OrderKernels<T extends ValidType> {
+  /** Minimum non-NULL, non-NaN value (S3). */
   min(): Agg<T, true>;
+  /** Maximum non-NULL, non-NaN value (S3). */
   max(): Agg<T, true>;
 }
 
 export interface NumericKernels<T extends NumLike> {
-  /** 0 for no rows, as in pandas and ClickHouse (S4). */
+  /** Sum of non-NULL values; 0 for no rows, as in pandas and ClickHouse (S4). */
   sum(): Agg<SumOf<T>, false>;
-  /** NULL below `minCount` values. */
+  /** Sum of non-NULL values; NULL below `minCount` values. */
   sum(options: { readonly minCount: number }): Agg<SumOf<T>, true>;
   /** NULL for no values: shorthand for `sum({ minCount: 1 })`. NULL, not NaN, since integer and decimal sums cannot hold NaN. */
   sumOrNull(): Agg<SumOf<T>, true>;
+  /** Arithmetic mean of non-NULL values (NULL on empty input). */
   mean(): Agg<MeanOf<T>, true>;
+  /** 50th percentile; exact unless `approx` (S11). */
   median(options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
   /** R-7 interpolation, exact unless `approx` (S11). */
   quantile(p: number, options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
-  /** Sample by default; NULL for fewer than ddof + 1 values (S12). */
+  /** Standard deviation; sample by default, NULL for fewer than ddof + 1 values (S12). */
   std(options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
+  /** Variance; sample by default, NULL for fewer than ddof + 1 values (S12). */
   var(options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
+  /** Covariance with `other`; sample by default (S12). */
   cov(other: Typed<"row", NumLike, boolean>, options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
+  /** Pearson correlation coefficient with `other`. */
   corr(other: Typed<"row", NumLike, boolean>): Agg<FloatOf<T>, true>;
   /**
    * Σ(x·w) / Σw over the rows where both are present, computed in `Float64` from the values as `Float64` (S11, §17). For two
@@ -1593,7 +1619,9 @@ export interface NumericKernels<T extends NumLike> {
    * decimal value is `E-TYPE` at plan compile (S13).
    */
   wavg(weight: Typed<"row", NumLike, boolean>): Agg<MeanOf<T>, true>;
+  /** Exponentially weighted moving average parameterized by time or row `halflife`. */
   ewm(options: { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly orderBy?: OrderSpec }): Agg<FloatOf<T>, true>;
+  /** Difference from the value `n` rows earlier (`x - x.shift(n)`). */
   diff(n?: number, options?: PartitionOrder): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
   /** `(x − prev) / prev`, where `prev` is `shift(n)`, as a `Float64`. */
   pctChange(n?: number, options?: PartitionOrder): Expr<FloatOf<T>, true>;
@@ -1611,13 +1639,16 @@ export interface BoolKernels {
 export interface AggOps<T extends ValidType, N extends boolean> {
   /** Restricts the reduction to matching rows. */
   where(predicate: BoolValue): Agg<T, N>;
+  /** Reduces over distinct non-NULL values only. */
   distinct(): Agg<T, N>;
   /**
    * A sliding window. Applied to a composite, it distributes to every leaf on
    * one shared window and defines one sample (S21).
    */
   roll(options: RollOptions): Expr<T, true>;
+  /** Running cumulative reduction from partition start through the current row. */
   cum(options?: CumOptions): Expr<T, N>;
+  /** Partition-wide window broadcast without collapsing rows. */
   over(options?: OverOptions): Expr<T, N>;
 }
 
@@ -1626,19 +1657,28 @@ export interface AggOps<T extends ValidType, N extends boolean> {
 export interface StringAccessors<N extends boolean> {
   /** UTF-8 aware (S19). */
   readonly str: {
+    /** UTF-8 character count. */
     len(): Expr<TInt<64, false>, N>;
+    /** Lowercase UTF-8 string. */
     lower(): Expr<TStr, N>;
+    /** Uppercase UTF-8 string. */
     upper(): Expr<TStr, N>;
     /** By character. `start` counts from 1, as `arr.at` does, and is 1 or more; `length` is 0 or more. */
     slice(start: number, length?: number): Expr<TStr, N>;
+    /** True when the string contains `needle`. */
     contains(needle: string): Expr<TBool, N>;
+    /** True when the string starts with `prefix`. */
     startsWith(prefix: string): Expr<TBool, N>;
+    /** True when the string ends with `suffix`. */
     endsWith(suffix: string): Expr<TBool, N>;
+    /** SQL `LIKE` pattern match (`%` and `_` wildcards). */
     like(pattern: string): Expr<TBool, N>;
   };
   /** Byte-wise. */
   readonly bytes: {
+    /** Raw byte length. */
     len(): Expr<TInt<64, false>, N>;
+    /** 1-based raw byte slice. */
     slice(start: number, length?: number): Expr<TStr, N>;
   };
 }
@@ -1669,22 +1709,28 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
     from: Lit<T> | Placeholder<string> | TimeBoundExpr<N1, T>,
     to: Lit<T> | Placeholder<string> | TimeBoundExpr<N2, T>,
   ): Expr<TBool, Or<N, Or<N1, N2>>>;
-  /** A fixed length, in a type fine enough to hold it, or a calendar length counted in the column's zone (decisions/0037). */
+  /** Shifts forward by a fixed length, or a calendar length counted in the column's zone (decisions/0037). */
   plus(length: DurationInput): Expr<TTime, N>;
+  /** Shifts backward by a fixed length, or a calendar length counted in the column's zone (decisions/0037). */
   minus(length: DurationInput): Expr<TTime, N>;
   readonly dt: {
-    /** Day-or-coarser steps need `tz` unless the column has a zone (S15). */
+    /** Truncates down to the start of a bucket. Day-or-coarser steps need `tz` unless the column has a zone (S15). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
     /**
-     * `year` to `hour` are read in `tz`, else in the column's zone; a time with
+     * Calendar year (`UInt16`). `year` to `hour` are read in `tz`, else in the column's zone; a time with
      * neither is `E-TYPE`. `minute` and `second` are read in the column's zone,
      * else UTC.
      */
     year(options?: { readonly tz?: string }): Expr<TInt<16, false>, N>;
+    /** Calendar month (`1–12`). */
     month(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
+    /** Day of the month (`1–31`). */
     day(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
+    /** Hour of the day (`0–23`). */
     hour(options?: { readonly tz?: string }): Expr<TInt<8, false>, N>;
+    /** Minute of the hour (`0–59`). */
     minute(): Expr<TInt<8, false>, N>;
+    /** Second of the minute (`0–59`). */
     second(): Expr<TInt<8, false>, N>;
   };
 }
@@ -1695,31 +1741,40 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
  * length gives a `Date`.
  */
 export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDate, N>, "inRange"> {
-  /** A whole number of days or a calendar length; any other length is `E-TYPE`. */
+  /** Shifts forward by whole days or a calendar length; any other length is `E-TYPE`. */
   plus(length: DurationInput): Expr<TDate, N>;
+  /** Shifts backward by whole days or a calendar length; any other length is `E-TYPE`. */
   minus(length: DurationInput): Expr<TDate, N>;
   readonly dt: {
     /** Floors over calendar dates from 1970-01-01 to the instant that date begins at in `tz` (UTC by default, decisions 0069 and 0085). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
+    /** Calendar year (`UInt16`, e.g. 2025). */
     year(): Expr<TInt<16, false>, N>;
+    /** Calendar month (`1–12`). */
     month(): Expr<TInt<8, false>, N>;
+    /** Day of the month (`1–31`). */
     day(): Expr<TInt<8, false>, N>;
   };
 }
 
 export interface MapAccessors<MK extends ValidType, MV extends ValidType, N extends boolean> {
-  /** NULL when the key is absent. */
+  /** Looks up `key`; NULL when the key is absent. */
   at(key: Lit<MK>): Expr<MV, true>;
+  /** Array of all keys in the map. */
   keys(): Expr<TArray<MK, false>, N>;
 }
 
 export interface ArrayAccessors<E extends ValidType, EN extends boolean, N extends boolean> {
   readonly arr: {
+    /** Number of elements in the array. */
     len(): Expr<TInt<64, false>, N>;
     /** One-based, as on the server, and from the end below 0. NULL when out of range, 0 included. */
     at(index: number): Expr<E, true>;
+    /** True when the array contains `value`. */
     contains(value: Lit<E>): Expr<TBool, N>;
+    /** Maps each array element through a typed row callback. */
     map<U extends ValidType, UN extends boolean>(fn: (item: Expr<E, EN>) => Typed<"row", U, UN>): Expr<TArray<U, UN>, N>;
+    /** Keeps array elements matching a typed boolean callback. */
     filter(fn: (item: Expr<E, EN>) => BoolValue): Expr<TArray<E, EN>, N>;
   };
 }
@@ -2482,21 +2537,28 @@ export interface Frame<S extends Schema = DynamicSchema> {
   col<K extends keyof S & string>(name: K): RowOf<S>[K];
 
   // ---- verbs ----
+  /** Keep only rows matching one or more typed predicates (combined with AND). */
   filter(...predicates: readonly Predicate<S>[]): Frame<S>;
-  /** At least one name, a row callback, or a `{ alias: "col" | expr }` record. */
+  /** Pick output columns, compute projected expressions, or rename via `{ alias: "col" }`. */
   select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): Frame<Simplify<Pick<S, K>>>;
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
   select<const R extends SelectRecord<S>>(spec: R): Frame<Simplify<SelectSchema<S, R>>>;
+  /** Remove one or more columns while keeping all remaining columns. */
   drop<const K extends keyof S & string>(...names: readonly K[]): Frame<Simplify<Omit<S, K>>>;
+  /** Rename columns in place without changing their values or order. */
   rename<const M extends { readonly [K in keyof S]?: string }>(names: M): Frame<AsSchema<Simplify<Renamed<S, M>>>>;
+  /** Add new computed columns or replace existing columns while keeping all others. */
   assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Assigned<S, R>>;
+  /** Order rows explicitly by column names or `asc()`/`desc()` specs (NULLs last by default, S2). */
   sortBy(...keys: readonly SortSpec<S>[]): Frame<S>;
+  /** Cap the output to at most `n` rows (with optional `offset`). */
   limit(n: number, options?: { readonly offset?: number }): Frame<S>;
   /**
    * First `n` rows of each group of `by` in the frame's order (`LIMIT n BY`, O-26, decision 0093).
    * Needs a total order within `by` or raises `A-NONUNIQUE-ORDER`; proves uniqueness on `by` when `n` is 1.
    */
   limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): Frame<S>;
+  /** Deduplicate rows across all columns. */
   distinct(): Frame<S>;
   /**
    * Distinct values of `column` ordered by value, without counts (§4.4, §12.2).
@@ -2527,14 +2589,17 @@ export interface Frame<S extends Schema = DynamicSchema> {
    * is `E-TYPE`: an instant has no zone to begin in.
    */
   last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string }): Frame<S>;
+  /** Group rows by key columns or expressions, followed by `.agg(...)` (S4, S5). */
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: { readonly dropNull?: boolean }): Grouped<S, K>;
   groupBy<K extends ExprRecord>(keys: ((r: RowOf<S>) => K) | K, options?: { readonly dropNull?: boolean }): Grouped<S, SchemaOf<K>>;
   /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
   agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Simplify<SchemaOf<R>>>;
+  /** Bucket timestamps into fixed or calendar intervals, followed by `.agg(...)` (S16). */
   resample<On extends TemporalKey<S>, const K extends keyof S & string = never, const Fill extends ResampleFill = "none">(
     every: DurationInput,
     options: ResampleOptions<S, On, K, Fill>,
   ): Resampled<S, On, K, Fill>;
+  /** Join two frames on keys with cardinality checks and optional point-in-time `knownAt` rules (S6–S9, S20). */
   join<
     S2 extends Schema,
     const On extends JoinOn<S, S2>,
@@ -2569,6 +2634,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     right: Frame<S2>,
     options: FilterJoinOptions<S, S2, On>,
   ): Frame<S>;
+  /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead, S20). */
   asofJoin<
     S2 extends Schema,
     On extends keyof S & keyof S2 & string = never,
@@ -2579,6 +2645,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     right: Frame<S2>,
     options: AsofOptions<S, S2, On, How, RS, Status>,
   ): Frame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
+  /** Vertically concatenate frames with matching column names and types (`UNION ALL`). */
   union(...others: readonly Frame<S>[]): Frame<S>;
   /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): Frame<S>;
@@ -3707,13 +3774,67 @@ export declare function toSource(plan: Plan): string;
  */
 export declare function parseSource(source: string, options: LoadOptions): Plan;
 
+/** Category of a documented chdf symbol in `chdf/guide` (decision 0100). */
+export type FunctionCategory = "constructor" | "verb" | "terminal" | "operator" | "builtin" | "helper" | "custom";
+
+/** Structured plain-English explanation of one chdf function, verb, operator, built-in, or custom helper (decision 0100). */
+export interface FunctionDoc {
+  readonly name: string;
+  readonly category: FunctionCategory;
+  readonly summary: string;
+  readonly signature: string;
+  readonly example?: string;
+}
+
+/** Caller-supplied explanation for a custom or workspace function (plain string summary or full descriptor). */
+export type CustomFunctionDoc =
+  | string
+  | {
+      readonly summary: string;
+      readonly signature?: string;
+      readonly example?: string;
+      readonly category?: FunctionCategory;
+    };
+
+/** Map of custom function names to plain-English explanations, merged optionally into `chdf/guide` outputs. */
+export type CustomDocs = Readonly<Record<string, CustomFunctionDoc>>;
+
+/** Options accepted by `guide(options)` in `chdf/guide` (decision 0100). */
+export interface GuideOptions {
+  /** Optional additional or overriding plain-English explanations for workspace or custom `pipe()` helpers. */
+  readonly extra?: CustomDocs;
+}
+
 /**
- * `chdf/guide` (§3.2): the one export of that entry point, and not an export
- * of `chdf`, so that the core does not carry the data the guide is rendered
- * from. Verbs, rules, and error codes with their fixes, sized for a person or
- * a model to read in one pass.
+ * `chdf/guide` (§3.2, decisions 0022, 0100): not exported from core `chdf`, so the core carries
+ * zero guide prose. Returns the complete DSL reference with plain-English explanations for every
+ * constructor, verb, terminal, operator, built-in, toolkit helper, law, rule, and error code.
  */
-export declare function guide(): string;
+export declare function guide(options?: GuideOptions): string;
+
+/**
+ * `chdf/guide` (decision 0100): structured, frozen catalog of plain-English explanations for every
+ * chdf function, verb, terminal, operator, built-in, and helper, optionally merged with custom `extra` docs.
+ */
+export declare function functionDocs(extra?: CustomDocs): readonly FunctionDoc[];
+
+/**
+ * `chdf/guide` (decision 0100): look up plain-English explanation(s) by bare name (`"wavg"`, `"filter"`,
+ * `"dt.floor"`, `"createModel"`) or qualified name (`"Frame.filter"`, `"r.wavg"`, `"ts.rollingStats"`).
+ */
+export declare function lookupDoc(name: string, extra?: CustomDocs): readonly FunctionDoc[];
+
+/**
+ * `chdf/guide` (decision 0100): case-insensitive search across function names, categories,
+ * plain-English summaries, and signatures.
+ */
+export declare function searchDocs(query: string, extra?: CustomDocs): readonly FunctionDoc[];
+
+/**
+ * `chdf/guide` (decision 0100): formatted plain-English explanation block for a named function
+ * (with near-match suggestions when unknown), or the full `guide({ extra })` when `name` is omitted.
+ */
+export declare function help(name?: string, extra?: CustomDocs): string;
 
 // ============================================================================
 // 13. Declarative semantic model (exported from `chdf`, decisions 0082, 0097)

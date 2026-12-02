@@ -125,7 +125,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## Entry points and CLI
 
-All 304 / 304 contract members are built across 5 consolidated entry points ([decision 0097](decisions/0097-consolidate-entry-points.md)) with zero runtime dependencies. Gzipped sizes below match the pinned budgets in [`BUDGETS.md`](BUDGETS.md).
+All 308 / 308 contract members are built across 5 consolidated entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md)) with zero runtime dependencies. Gzipped sizes below match the pinned budgets in [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
@@ -133,7 +133,17 @@ All 304 / 304 contract members are built across 5 consolidated entry points ([de
 | `chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 19.6 kB |
 | `chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `chdf/sealed` into Arrow without pulling the compiler | 29.9 kB (`+21.1 kB` on `chdf/sealed`) |
 | `chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
-| `chdf/guide` | Programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables | 15.1 kB |
+| `chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | 24.7 kB |
+
+Optionally import `chdf/guide` in REPLs, notebooks, or custom analyst workspaces to add plain-English explanations for every `chdf` function (and your own `pipe()` helpers) without adding bytes to core `chdf`:
+
+```ts
+import { help, lookupDoc, searchDocs } from "chdf/guide";
+
+console.log(help("wavg"));         // plain-English summary, signature & example
+searchDocs("rolling");             // [roll, ts.rollingStats, ts.zscore, ts.vwap, ...]
+help("cleanTicks", { cleanTicks: "Drop zero-volume and out-of-hours ticks." });
+```
 
 Implemented CLI commands (`src/cli.ts`, shipped as `chdf`):
 
@@ -143,6 +153,7 @@ Implemented CLI commands (`src/cli.ts`, shipped as `chdf`):
 | `chdf check <module>` | Compile every exported query offline against an optional `--snapshot`, printing plan hashes, unbound parameters, and advisories |
 | `chdf seal <module> --target <target>` | Freeze queries into `manifest.json` and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, or `direct.sql`), with optional `--prune` |
 | `chdf doctor --url <url>` | Probe a ClickHouse server and print its version, settings, and capability report |
+| `chdf guide [name] [--search <q>]` | Print the full DSL guide, explain a specific function (`chdf guide wavg`), or search functions in plain English |
 
 ## Interactive Playground
 
