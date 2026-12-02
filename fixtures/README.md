@@ -1,6 +1,6 @@
 # Fixtures
 
-Databases and pinned expected outputs used to verify every semantic rule (spec §14). Humans own the expected values. **The owner reviewed and approved them on 2026-11-28** (decision 0044): `REVIEW.md` is the review sheet, and `reviewed.json` records digests of every reviewed table and case.
+Databases and pinned expected outputs used to verify every semantic rule (spec §14). Humans own the expected values. **The owner reviewed and approved them on 2026-11-28 (decision 0044) and updated the review on 2026-11-29 (decision 0054):** `REVIEW.md` is the review sheet, and `reviewed.json` records digests of every reviewed table and case.
 
 | File | Purpose |
 | :-- | :-- |

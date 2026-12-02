@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -33,20 +33,46 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
       .split("\n")
       .at(-1)!;
     assert.match(tgzName, /^chdf-0\.1\.0-beta\.0\.tgz$/);
+    const tgzPath = join(work, tgzName);
+
+    // Inspect tarball file list before unpacking: no .map files, no dev/test/src leaks.
+    const tarFiles = execFileSync("tar", ["-tzf", tgzPath], { encoding: "utf8" })
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    assert.ok(tarFiles.length > 0, "tarball must not be empty");
+    for (const file of tarFiles) {
+      assert.equal(file.endsWith(".map"), false, `tarball must not include sourcemap ${file}`);
+      assert.ok(
+        file.startsWith("package/dist/") ||
+          file === "package/package.json" ||
+          file === "package/README.md" ||
+          file === "package/LICENSE" ||
+          file === "package/NOTICE" ||
+          file === "package/CHANGELOG.md",
+        `unexpected file in release tarball: ${file}`,
+      );
+    }
 
     // 2. Unpack tarball into isolated consumer node_modules/chdf (zero external deps!).
     const consumer = join(work, "consumer");
     const pkgDir = join(consumer, "node_modules", "chdf");
     mkdirSync(pkgDir, { recursive: true });
-    execFileSync("tar", ["-xzf", join(work, tgzName), "--strip-components=1", "-C", pkgDir]);
+    execFileSync("tar", ["-xzf", tgzPath, "--strip-components=1", "-C", pkgDir]);
 
-    // Verify tarball contains ONLY dist/, README.md, LICENSE, package.json (no src/, test/, spec/).
+    // Verify required legal & documentation files are present in the unpacked package.
+    for (const requiredFile of ["NOTICE", "LICENSE", "README.md", "CHANGELOG.md"]) {
+      assert.equal(existsSync(join(pkgDir, requiredFile)), true, `tarball must include ${requiredFile}`);
+    }
+
     const pkgJson = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as {
       version: string;
       dependencies?: Record<string, string>;
+      sideEffects?: string[] | boolean;
     };
     assert.equal(pkgJson.version, "0.1.0-beta.0");
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
+    assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
 
     // 3. Consumer ESM smoke script testing all 10 entry points + cross-entry singletons.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
@@ -58,7 +84,7 @@ import { readFileSync } from "node:fs";
 import { ChdfError, count, law, param, t, tableRef, connect } from "chdf";
 import { guide } from "chdf/guide";
 import { toSource, parseSource } from "chdf/source";
-import "chdf/arrow";
+import { walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "chdf/arrow";
 import { createModel, summarize } from "chdf/model";
 import { verifyManifest, createSealedClient } from "chdf/sealed";
 import { seal, pruneHashes } from "chdf/seal";
@@ -89,6 +115,19 @@ const bars = trades
   .expect(law.unique("sym", "ts"), { assume: true })
   .pipe(ts.ohlcv({ on: "ts", every: "5m", price: "price", size: "qty", by: "sym", orderBy: "ts" }));
 assert.ok(bars.sql().sql.includes("SELECT "));
+
+// arrow framing exports + codec registration side effect
+const emptyWalk = walkArrowStream(new Uint8Array(0));
+assert.equal(emptyWalk.end, "boundary");
+assert.equal(emptyWalk.at, 0);
+assert.equal(emptyWalk.messages.length, 0);
+assert.match(checkArrowFraming(new Uint8Array(0)) ?? "", /missing end-of-stream marker/);
+const bareEos = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+const eosWalk = walkArrowStream(bareEos);
+assert.equal(eosWalk.end, "eos");
+assert.equal(eosWalk.at, 0);
+assert.match(checkArrowFraming(bareEos) ?? "", /schema/);
+assert.equal(typeof createArrowBatchDecoder, "function");
 
 // guide
 assert.ok(guide().includes("chdf v0.1.0-beta.0"));
@@ -134,7 +173,7 @@ console.log("CONSUMER_ESM_OK");
     });
     assert.ok(esmOut.includes("CONSUMER_ESM_OK"), esmOut);
 
-    // 4. Executable CLI check (`dist/cli.js --help`).
+    // 4. Executable CLI check (`dist/cli.js --help` directly and via npm-style `.bin/chdf` symlink).
     const cliOut = execFileSync(process.execPath, [join(pkgDir, "dist", "cli.js"), "--help"], {
       cwd: consumer,
       encoding: "utf8",
@@ -142,6 +181,18 @@ console.log("CONSUMER_ESM_OK");
     assert.match(cliOut, /Usage: chdf <command>/);
     assert.match(cliOut, /^\s+pull\s+/m);
     assert.match(cliOut, /^\s+seal\s+/m);
+
+    const binDir = join(consumer, "node_modules", ".bin");
+    const binLink = join(binDir, "chdf");
+    mkdirSync(binDir, { recursive: true });
+    symlinkSync("../chdf/dist/cli.js", binLink);
+    const symlinkOut = execFileSync(binLink, ["--help"], {
+      cwd: consumer,
+      encoding: "utf8",
+    });
+    assert.match(symlinkOut, /Usage: chdf <command>/);
+    assert.match(symlinkOut, /^\s+pull\s+/m);
+    assert.match(symlinkOut, /^\s+seal\s+/m);
 
     // 5. Browser esbuild bundle of browser-safe entry points (`chdf`, `chdf/sealed`, `chdf/packs/ts`, `chdf/packs/exact`, `chdf/local`, `chdf/arrow`).
     writeFileSync(
@@ -171,7 +222,14 @@ import "chdf/arrow";
       `import { ChdfError, count, param, t, tableRef, type CompiledQuery, type SchemaOfSpec, type Table } from "chdf";
 import { guide } from "chdf/guide";
 import { toSource, parseSource } from "chdf/source";
-import { arrowCodec } from "chdf/arrow";
+import {
+  arrowCodec,
+  walkArrowStream,
+  checkArrowFraming,
+  createArrowBatchDecoder,
+  type ArrowMessageSpan,
+  type ArrowWalkResult,
+} from "chdf/arrow";
 import { createModel, summarize } from "chdf/model";
 import { verifyManifest, createSealedClient } from "chdf/sealed";
 import { seal, pruneHashes } from "chdf/seal";
@@ -204,7 +262,17 @@ pruneHashes([manifest], []);
 createSealedClient(manifest, { url: "https://example.invalid" });
 const useLocal = (tbl: Table<SchemaOfSpec<{ sym: typeof t.String; price: typeof t.Int64 }>>): LocalFrame<SchemaOfSpec<{ sym: typeof t.String }>> =>
   toLocal(tbl).select("sym");
-void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal];
+const w: ArrowWalkResult = walkArrowStream(new Uint8Array(0));
+const end: ArrowWalkResult["end"] = w.end;
+const at: number = w.at;
+const first: ArrowMessageSpan | undefined = w.messages[0];
+void first?.at;
+void first?.kind;
+void first?.metaLength;
+void first?.bodyLength;
+void first?.next;
+const framingErr: string | null = checkArrowFraming(new Uint8Array(0));
+void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder];
 `,
     );
     writeFileSync(

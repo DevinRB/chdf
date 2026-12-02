@@ -2,7 +2,7 @@
 // The `chdf` command-line tool: `pull`, `seal`, `check`, and `doctor` (spec §3.2, §4.6, §12.2).
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Auth, Catalog, CatalogSnapshot, CompiledQuery, ParameterOptions, SealTarget, Transport } from "../spec/contracts.ts";
@@ -297,7 +297,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+function resolvedEntryHref(entry: string): string {
+  try {
+    return pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return pathToFileURL(resolve(entry)).href;
+  }
+}
+
+if (process.argv[1] && import.meta.url === resolvedEntryHref(process.argv[1])) {
   runCli(process.argv.slice(2)).then((code) => {
     if (code !== 0) process.exit(code);
   });
