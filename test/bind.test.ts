@@ -131,7 +131,7 @@ const NEGATIVE: readonly Negative[] = [
   { what: "table name using reserved _chdf_ prefix", code: "E-NAME", built: () => tableRef("market", "_chdf_t", { x: t.UInt8 }), loaded: scan("_chdf_t"), atLoad: true },
 
   // E-DUPCOL: duplicate output column names.
-  { what: "duplicate column in select", code: "E-DUPCOL", says: /"qty" twice/, built: () => frame.select("qty", "qty"), loaded: project("select", [["qty", col("qty")], ["qty", col("price")]]) },
+  { what: "duplicate column in select", code: "E-DUPCOL", says: /duplicate (output )?column.*"qty"/i, built: () => frame.select("qty", "qty"), loaded: project("select", [["qty", col("qty")], ["qty", col("price")]]) },
   { what: "duplicate column in assign", code: "E-DUPCOL", loaded: project("assign", [["x", col("qty")], ["x", col("price")]]) },
   { what: "assign replacing the same column twice", code: "E-DUPCOL", loaded: project("assign", [["qty", col("qty")], ["qty", col("price")]]) },
   { what: "rename colliding with an existing column", code: "E-DUPCOL", built: () => frame.rename({ qty: "price" }), loaded: { kind: "rename", source: scan(), pairs: [["qty", "price"]] } },
@@ -148,10 +148,10 @@ const NEGATIVE: readonly Negative[] = [
   { what: "S23: imprecise JS number above 2^53 for UInt64", code: "E-TYPE", built: () => n.u.eq(2 ** 60), loaded: filter(bin("EQ", col("u"), text("1.152921504606847e+18", "UInt64")), scan("ints")), atLoad: true },
   { what: "S23: fractional JS number compared to Decimal column", code: "E-TYPE", built: () => n.d.eq(0.5), loaded: filter(bin("EQ", col("d"), text("0.5", "Decimal(18, 4)")), scan("ints")), atLoad: true },
   { what: "S23: fractional literal in isIn list for integer column", code: "E-TYPE", built: () => r.qty.isIn([1, 2.5]), loaded: filter(isIn(col("qty"), number(1), text("2.5", "UInt32"))), atLoad: true },
-  { what: "§5.1: 1-based str.slice starting at 0", code: "E-TYPE", says: /starts at 1/, built: () => shapes.s.str.slice(0) },
+  { what: "§5.1: 1-based str.slice starting at 0", code: "E-TYPE", says: /must be >= 1/, built: () => shapes.s.str.slice(0) },
   { what: "§5.1: bytes.slice with negative length", code: "E-TYPE", built: () => shapes.s.bytes.slice(1, -1) },
   { what: "S23: arr.contains value out of element range", code: "E-TYPE", built: () => shapes.a.arr.contains(256) },
-  { what: "S14: integer mod with mismatched integer divisor type", code: "E-TYPE", says: /takes a divisor of that type/, built: () => n.u.mod(n.i) },
+  { what: "S14: integer mod with mismatched integer divisor type", code: "E-TYPE", says: /requires a divisor of the same type/, built: () => n.u.mod(n.i) },
   { what: "S14: integer floordiv with float divisor", code: "E-TYPE", built: () => n.i.floordiv(shapes.f) },
   { what: "§5.1: dt.hour() on a Date column", code: "E-TYPE", built: () => (shapes.d.dt as unknown as { hour(): unknown }).hour() },
   { what: "§5.1: tz option passed to dt.year() on a Date column", code: "E-TYPE", built: () => (shapes.d.dt as unknown as { year(options: object): unknown }).year({ tz: "UTC" }) },
@@ -159,7 +159,7 @@ const NEGATIVE: readonly Negative[] = [
   { what: "§5.1: adding hours to a Date column", code: "E-TYPE", built: () => shapes.d.plus("1h") },
   { what: "S15: adding calendar month to timezone-less DateTime", code: "E-TYPE", built: () => shapes.at.plus("1mo") },
   { what: "S17: time rolling window over non-time column", code: "E-TYPE", says: /time column/, built: () => shapes.n.sum().roll({ window: "1h", on: shapes.s }) },
-  { what: "S17: time rolling window over computed expression", code: "E-TYPE", says: /one time column, not an expression/, built: () => shapes.n.sum().roll({ window: "1h", on: shapes.at.plus("1s") }) },
+  { what: "S17: time rolling window over computed expression", code: "E-TYPE", says: /single date or time column for 'on', not an arbitrary expression/, built: () => shapes.n.sum().roll({ window: "1h", on: shapes.at.plus("1s") }) },
   { what: "S15: timestamp literal missing timezone designator", code: "E-TYPE", built: () => r.ts.gt("2026-10-05 14:30:00"), loaded: filter(bin("GT", col("ts"), text("2026-10-05 14:30:00", "DateTime64(3, 'UTC')"))), atLoad: true },
   { what: "S23: fractional value bound to integer parameter", code: "E-TYPE", built: () => frame.filter((row: Row) => row.qty.gt(p("q"))).bind({ q: 1.5 }), loaded: filter(bin("GT", col("qty"), par("q"))), bindings: { q: 1.5 } },
   { what: "string bound to integer parameter", code: "E-TYPE", built: () => frame.filter((row: Row) => row.qty.gt(p("q"))).bind({ q: "many" }), loaded: filter(bin("GT", col("qty"), par("q"))), bindings: { q: "many" } },
@@ -196,7 +196,7 @@ const NEGATIVE: readonly Negative[] = [
   { what: "S2: max() on UUID column", code: "E-TYPE", built: () => mixedFrame.agg((row: Row) => ({ s: row.id.max() })), loaded: aggregate([], [["s", reduce("max", [col("id")])]], scan("mixed")) },
   { what: "S2: min() on IPv4 column", code: "E-TYPE", loaded: aggregate([], [["s", reduce("min", [col("ip")])]], scan("mixed")) },
   // Enum has no ordering on either side (decision 0036): ClickHouse compares strings lexicographically with columns but numerically with parameters.
-  { what: "S2: String ordered against Enum", code: "E-TYPE", says: /An Enum has no order/, built: () => r.symbol.lt(r.side), loaded: filter(bin("LT", col("symbol"), col("side"))) },
+  { what: "S2: String ordered against Enum", code: "E-TYPE", says: /Enum values are not ordered/, built: () => r.symbol.lt(r.side), loaded: filter(bin("LT", col("symbol"), col("side"))) },
   { what: "S2: String literal ordered against Enum", code: "E-TYPE", built: () => (lit("BUY", t.String) as unknown as Row).ge(r.side), loaded: filter(bin("GTE", text("BUY"), col("side"))) },
   { what: "S2: String between two Enum values", code: "E-TYPE", built: () => r.symbol.between(r.side, r.side), loaded: filter(bin("AND", bin("GTE", col("symbol"), col("side")), bin("LTE", col("symbol"), col("side")))) },
   // Arrays are comparable only when their element types are comparable.
@@ -204,7 +204,7 @@ const NEGATIVE: readonly Negative[] = [
   { what: "S27: Array(Date) compared to Array(DateTime)", code: "E-TYPE", says: /zone/, built: () => m.aday.ne(m.aat), loaded: filter(bin("NEQ", col("aday"), col("aat")), scan("mixed")) },
   // Checked through builders because join keys are validated at construction time.
   { what: "S27: Date paired with DateTime in asofJoin", code: "E-TYPE", built: () => mixedFrame.asofJoin(mixed, { time: ["day", "at"], tieBreak: "unique" }) },
-  { what: "S27: Decimal and Float64 join keys", code: "E-TYPE", says: /The key d is Decimal\(18, 4\) on the left and Float64 on the right \(S27\)\. Cast one side/, built: () => mixedFrame.join(tableRef("market", "floats", { d: t.Float64 }), { on: "d" }) },
+  { what: "S27: Decimal and Float64 join keys", code: "E-TYPE", says: /Join key d has incompatible types: Decimal\(18, 4\) on the left and Float64 on the right \(S27\)\. Cast one side/, built: () => mixedFrame.join(tableRef("market", "floats", { d: t.Float64 }), { on: "d" }) },
   { what: "S27: Array(Decimal) and Array(Float64) join keys", code: "E-TYPE", says: /\(S27\)/, built: () => mixedFrame.join(tableRef("market", "floats", { ad: t.Array(t.Float64) }), { on: "ad" }) },
   { what: "pow() on String column", code: "E-TYPE", built: () => r.symbol.pow(2), loaded: project("assign", [["x", bin("POW", col("symbol"), number(2, "Float64"))]]) },
   { what: "S14: signed integer mixed with UInt64", code: "E-TYPE", says: /S14/, built: () => n.u.add(n.i), loaded: project("assign", [["x", bin("ADD", col("u"), col("i"))]], scan("ints")) },
@@ -254,7 +254,7 @@ const NEGATIVE: readonly Negative[] = [
   { what: "misspelled binding name for optional parameter", code: "E-PARAM", says: /Did you mean "side"\?/, built: () => frame.filter((row: Row) => row.side.eq(optional("side"))).bind({ sied: "BUY" }), loaded: filter(bin("EQ", col("side"), par("side", { optional: true }))), bindings: { sied: "BUY" } },
   { what: "misspelled undefined omission for optional parameter", code: "E-PARAM", built: () => frame.filter((row: Row) => row.side.eq(optional("side"))).bind({ sied: undefined }), loaded: filter(bin("EQ", col("side"), par("side", { optional: true }))), bindings: { sied: undefined } },
   { what: "binding supplied for plan with no parameters", code: "E-PARAM", built: () => frame.bind({ side: "BUY" }), loaded: scan(), bindings: { side: "BUY" } },
-  { what: "optional parameter in assign expression", code: "E-PARAM", says: /no criterion to remove/, built: () => frame.assign((row: Row) => ({ x: row.price.mul(optional("k", t.Float64)) })), loaded: project("assign", [["x", bin("MUL", col("price"), par("k", { type: "Float64", optional: true }))]]) },
+  { what: "optional parameter in assign expression", code: "E-PARAM", says: /filter predicate that can be omitted/, built: () => frame.assign((row: Row) => ({ x: row.price.mul(optional("k", t.Float64)) })), loaded: project("assign", [["x", bin("MUL", col("price"), par("k", { type: "Float64", optional: true }))]]) },
   { what: "optional parameter in assigned comparison", code: "E-PARAM", built: () => frame.assign((row: Row) => ({ x: row.side.eq(optional("s")) })), loaded: project("assign", [["x", bin("EQ", col("side"), par("s", { optional: true }))]]) },
   { what: "optional parameter in select expression", code: "E-PARAM", built: () => frame.select((row: Row) => ({ x: row.qty.add(optional("k", t.UInt32)) })), loaded: project("select", [["x", bin("ADD", col("qty"), par("k", { type: "UInt32", optional: true }))]]) },
   { what: "optional parameter in sortBy key", code: "E-PARAM", built: () => frame.sortBy(r.qty.add(optional("k", t.UInt32))), loaded: sort(bin("ADD", col("qty"), par("k", { type: "UInt32", optional: true }))) },
@@ -262,7 +262,7 @@ const NEGATIVE: readonly Negative[] = [
   { what: "optional parameter inside measure argument", code: "E-PARAM", built: () => frame.agg((row: Row) => ({ s: row.qty.add(optional("k", t.UInt32)).sum() })), loaded: aggregate([], [["s", reduce("sum", [bin("ADD", col("qty"), par("k", { type: "UInt32", optional: true }))])]]) },
   { what: "optional parameter under cast in select", code: "E-PARAM", built: () => frame.select((row: Row) => ({ x: row.qty.add(optional("k", t.UInt32)).widen() })), loaded: project("select", [["x", { kind: "cast", arg: bin("ADD", col("qty"), par("k", { type: "UInt32", optional: true })), to: "UInt128" }]]) },
   { what: "parameter used as both required and optional", code: "E-PARAM", says: /required and optional/, built: () => frame.filter((row: Row) => [row.side.eq(p("s")), row.side.ne(optional("s"))]), loaded: { kind: "filter", source: scan(), predicates: [bin("EQ", col("side"), par("s")), bin("NEQ", col("side"), par("s", { optional: true }))] } },
-  { what: "parameter used as both scalar and list", code: "E-PARAM", says: /a value and a list/, built: () => frame.filter((row: Row) => [row.symbol.eq(p("s")), row.symbol.isIn(p("s"))]), loaded: { kind: "filter", source: scan(), predicates: [bin("EQ", col("symbol"), par("s")), isIn(col("symbol"), par("s", { many: true }))] } },
+  { what: "parameter used as both scalar and list", code: "E-PARAM", says: /a single value and a list/, built: () => frame.filter((row: Row) => [row.symbol.eq(p("s")), row.symbol.isIn(p("s"))]), loaded: { kind: "filter", source: scan(), predicates: [bin("EQ", col("symbol"), par("s")), isIn(col("symbol"), par("s", { many: true }))] } },
   { what: "untyped parameter in arithmetic", code: "E-PARAM", built: () => r.qty.add(p("k")), loaded: project("assign", [["x", bin("ADD", col("qty"), par("k"))]]) },
   { what: "untyped parameter in boolean AND", code: "E-PARAM", loaded: filter(bin("AND", bin("GT", col("qty"), number(1)), par("k"))) },
   { what: "untyped parameter in select", code: "E-PARAM", loaded: project("select", [["x", par("k")]]) },
@@ -275,12 +275,12 @@ const NEGATIVE: readonly Negative[] = [
   { what: "S6, S27: join on Decimal256 with mismatched scale (decision 0094)", code: "E-CAPABILITY", says: /Compiling a join on the key "d", which is Decimal\(76, 2\) on the left and Decimal\(9, 4\) on the right/, built: () => tableRef("market", "shapes", { d: t.Decimal(76, 2) }).join(tableRef("market", "fixed", { d: t.Decimal(9, 4) }), { on: "d" }) },
   { what: "S6, S27: join on Array key (decision 0094)", code: "E-CAPABILITY", says: /Compiling a join on the key "af", which is Array\(Float64\)/, built: () => mixed.join(mixed, { on: "af" }), loaded: (mixed.join(mixed, { on: "af" }) as unknown as Frame).toIR().root },
   // Join conditions must reference columns from the callback's left or right row objects.
-  { what: "join condition referencing an unqualified column", code: "E-NAME", says: /names neither side/, built: () => frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }) as Frame).toIR().root },
+  { what: "join condition referencing an unqualified column", code: "E-NAME", says: /does not specify left or right side/, built: () => frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }), loaded: (frame.join(trades, { on: "symbol", how: "left", where: () => r.qty.gt(1) }) as Frame).toIR().root },
   // A join-side column reference is only valid inside that join's condition (spec §5.1).
   {
     what: "join-side column reference escaped outside the join",
     code: "E-NAME",
-    says: /taken from one side of a join/,
+    says: /Join-sided column reference/,
     built: () => {
       let side: Row | undefined;
       frame.join(trades, { on: "symbol", where: (l: Row, r: Row) => ((side = l.qty), r.qty.gt(1)) });
@@ -288,20 +288,20 @@ const NEGATIVE: readonly Negative[] = [
     },
   },
   { what: "unchecked cast from String to Date", code: "E-CAPABILITY", says: /Compiling a cast to Date from String/, built: () => frame.select((row: Row) => ({ x: row.symbol.cast(t.Date) })), loaded: project("select", [["x", { kind: "cast", arg: col("symbol"), to: "Date" }]]) },
-  { what: "#210: first() with mixed-direction orderBy reversing a String key", code: "E-CAPABILITY", says: /Compiling first\(\) over an order whose keys go in both directions, with String against/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "symbol", dir: "desc" }] }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "symbol", dir: "desc" }] }) })) as Frame).toIR().root },
+  { what: "#210: first() with mixed-direction orderBy reversing a String key", code: "E-CAPABILITY", says: /Compiling first\(\) with mixed sort directions \(column of type String opposes/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "symbol", dir: "desc" }] }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: [{ by: "ts" }, { by: "symbol", dir: "desc" }] }) })) as Frame).toIR().root },
   // distinct() has no unique row position in an order (decision 0058).
-  { what: "§5.3: first() combined with distinct()", code: "E-COMBO", says: /a distinct value stands in many rows/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }).distinct() })), loaded: distinctly((sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root) },
+  { what: "§5.3: first() combined with distinct()", code: "E-COMBO", says: /depends on row order and cannot be combined with distinct\(\)/, built: () => sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }).distinct() })), loaded: distinctly((sequenced.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root) },
   // Time-based halflife requires the primary orderBy key to be a time column (decision 0058).
-  { what: "ewm() time halflife ordered by non-time column", code: "E-TYPE", says: /measures it on the first key of its order, and that key is UInt32, not a time/, built: () => sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })) as Frame).toIR().root },
+  { what: "ewm() time halflife ordered by non-time column", code: "E-TYPE", says: /requires the first orderBy key to be a timestamp, not UInt32/, built: () => sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })), loaded: (sequenced.agg((row: Row) => ({ s: row.price.ewm({ halflife: "1h", orderBy: "qty" }) })) as Frame).toIR().root },
 
   // E-ORDER: order-dependent operations require a total order within each partition (S1, L7).
-  { what: "S1: first() without orderBy on a frame with no eventTime", code: "E-ORDER", says: /has none/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
-  { what: "S1: first() with non-unique orderBy column", code: "E-ORDER", says: /its order by "ts" covers no key set/, built: () => frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
-  { what: "S1: shift() whose partition and orderBy cover no unique key", code: "E-ORDER", says: /its partition by "symbol" and its order by "ts" cover no key set/, built: () => frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })), loaded: (frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })) as Frame).toIR().root },
+  { what: "S1: first() without orderBy on a frame with no eventTime", code: "E-ORDER", says: /no orderBy was given/, built: () => frame.agg((row: Row) => ({ s: row.price.first() })), loaded: aggregate([], [["s", reduce("first", [col("price")])]]) },
+  { what: "S1: first() with non-unique orderBy column", code: "E-ORDER", says: /orderBy "ts" does not cover any unique key set/, built: () => frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })), loaded: (frame.agg((row: Row) => ({ s: row.price.first({ orderBy: "ts" }) })) as Frame).toIR().root },
+  { what: "S1: shift() whose partition and orderBy cover no unique key", code: "E-ORDER", says: /partition "symbol" and orderBy "ts" do not cover any unique key set/, built: () => frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })), loaded: (frame.select((row: Row) => ({ x: row.qty.shift(1, { by: "symbol", orderBy: "ts" }) })) as Frame).toIR().root },
 
   // E-LAW: expect() law neither proved nor opted into check/assume (§8.3).
   { what: "§8.3: unproved unique() law in expect()", code: "E-LAW", says: /unique\("symbol"\) is not proved/, built: () => frame.expect(law.unique("symbol")), loaded: (frame.expect(law.unique("symbol")) as Frame).toIR().root },
-  { what: "§8.3: unproved notNull() law on Nullable column", code: "E-LAW", says: /notNull\("fee"\) is not proved: the type of "fee" can hold NULL/, built: () => frame.expect(law.notNull("fee")), loaded: (frame.expect(law.notNull("fee")) as Frame).toIR().root },
+  { what: "§8.3: unproved notNull() law on Nullable column", code: "E-LAW", says: /notNull\("fee"\) is not proved: "fee" can be NULL/, built: () => frame.expect(law.notNull("fee")), loaded: (frame.expect(law.notNull("fee")) as Frame).toIR().root },
 
   // E-IR: invalid or unsupported raw plan IR.
   { what: "unsupported rawQuery node in safe mode", code: "E-IR", loaded: { kind: "rawQuery", sql: "SELECT 1" }, atLoad: true },
@@ -364,7 +364,7 @@ test("plan-compile negative suite: every §13 error is rejected before SQL gener
 });
 
 test("S27 [fixture]: NaN literals and bound values in comparisons or lists fail with E-TYPE suggesting isNaN(), while remaining valid elsewhere", () => {
-  const nan = /^E-TYPE: .*is NaN, and a comparison with NaN is false for every row, or true for every row under ne \(S27\)\. Test NaN with isNaN\(\)\.$/;
+  const nan = /^E-TYPE: .*is NaN; comparisons with NaN are always false \(or always true for ne\) \(S27\)\. Test NaN with isNaN\(\)\.$/;
   for (const [what, attempt] of [
     ["eq", () => frame.filter((row: Row) => row.price.eq(NaN)).sql()],
     ["ne", () => frame.filter((row: Row) => row.fee.ne(NaN)).sql()],
@@ -495,7 +495,7 @@ test("S26 [fixture]: unknown parameter bindings fail with E-PARAM and suggest th
   const sided = frame.filter((row: Row) => [row.side.eq(optional("side")), row.symbol.eq(optional("symbol"))]);
   const misspelt = refusal(() => sided.bind({ sdie: "BUY" }).sql());
   assert.equal(misspelt?.code, "E-PARAM");
-  assert.match(misspelt!.message, /The plan has no parameter "sdie"/);
+  assert.match(misspelt!.message, /Unknown parameter "sdie": the plan does not reference it/);
   assert.equal(misspelt!.suggestion, 'Did you mean "side"?');
   // Unknown binding names fail regardless of bound value (string, undefined, or null).
   for (const value of ["BUY", undefined, null]) assert.equal(refusal(() => sided.bind({ sdie: value }).sql())?.code, "E-PARAM", String(value));

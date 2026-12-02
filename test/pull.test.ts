@@ -240,7 +240,7 @@ test("pull skips columnless tables (e.g. parameterized views) while catalog() re
   assert.equal(snapshot.catalogVersion, snapshotOf({ serverVersion: "", pulledAt: "2026-11-27T12:00:00Z", tables: [VENUES], columns: listed("venues", [["id", "UInt8"], ["name", "String"]]) }).catalogVersion);
   catalog(snapshot);
   const handed = { ...snapshot, tables: [...snapshot.tables, { ...snapshot.tables[0]!, table: "search", engine: "View", columns: [] }] };
-  assert.throws(() => catalog(handed), /E-IR: The snapshot was refused: the table "search" with no column/);
+  assert.throws(() => catalog(handed), /E-IR: Invalid catalog snapshot: table "search" has no columns/);
 });
 
 test("L8 [fixture]: dictionary DDL validates every column type against the type grammar and rejects unclassified trailing tokens", () => {

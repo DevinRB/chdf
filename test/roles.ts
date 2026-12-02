@@ -964,7 +964,7 @@ function scripted(next: () => number, trades: TableRoles, quotes: TableRoles): P
 
 /** What a refusal is about, where it is about roles: a measure against its kind, or a declaration or a default with no event time to stand on. */
 function about(error: ChdfError): "E-ROLE" | "E-TYPE" | undefined {
-  return error.code === "E-ROLE" ? "E-ROLE" : error.code === "E-TYPE" && /^E-TYPE: (These roles do not hold together|last needs a time column, and this frame has no event time)/.test(error.message) ? "E-TYPE" : undefined;
+  return error.code === "E-ROLE" ? "E-ROLE" : error.code === "E-TYPE" && /^E-TYPE: (Inconsistent roles:|last\(\) requires a time column, but no \{ on \} option was passed and the frame has no eventTime role)/.test(error.message) ? "E-TYPE" : undefined;
 }
 
 /** A case: roles for the two tables, and a chain of one to four steps the builders take. `plain` draws it one verb at a time and nothing more. */

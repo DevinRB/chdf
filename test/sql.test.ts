@@ -158,7 +158,7 @@ test("S15 [fixture]: timestamps normalize to exact ticks and bind as UTC text in
   for (const same of ["DateTime('UTC')", "DateTime64(9, 'UTC')", "Enum8('DateTime' = 1, 'DateTime64(3)' = 2, 'it\\'s DateTime(\\'x\\')' = 3)", "DateTime32", "Date", "Date32", "Array(Date)", "String", "LowCardinality(String)", "Decimal(18, 4)", "FixedString(8)", "DateTime64( 3)", "DateTime64(3,'UTC')", "DateTime()", "DateTime(3)", "DateTime64"]) assert.equal(slotType(same), same);
   // One parameter may stand beside two time columns that differ in zone alone: it is one instant, sent once. Beside two precisions it is two types.
   assert.equal(zoned.filter((r) => [r.plain.ge(param("p")), r.tokyo.lt(param("p"))]).sql().unbound[0]?.type, "DateTime('UTC')");
-  assert.throws(() => zoned.filter((r) => [r.plain.ge(param("p")), r.fine.lt(param("p"))]).sql(), /E-TYPE: The parameter "p" stands beside both DateTime and DateTime64\(3\) \(S25\)/);
+  assert.throws(() => zoned.filter((r) => [r.plain.ge(param("p")), r.fine.lt(param("p"))]).sql(), /E-TYPE: Parameter "p" is used with conflicting types: DateTime and DateTime64\(3\) \(S25\)/);
 
   // The text is the calendar date and time of the ticks in UTC, at the precision of the type, in whole numbers: before 1970, a leap day, a
   // century that is no leap year, the years 1 and 9999, and the ends of 64 bits of nanoseconds.

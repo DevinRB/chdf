@@ -93,8 +93,8 @@ function instantTicks(value: unknown, rt: RType, what: string): bigint {
   if (!m) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a timestamp.`);
   const [, y, mo, d, h, mi, s = "00", fraction = "", zone] = m;
   if (zone === undefined) {
-    return fail("E-TYPE", `${show(value)} has no zone designator, so it names no instant (S15).`, {
-      suggestion: `Write ${JSON.stringify(`${value}Z`)} if it is UTC.`,
+    return fail("E-TYPE", `Timestamp ${show(value)} is missing a time zone designator and does not identify an exact instant (S15).`, {
+      suggestion: `Append "Z" for UTC, e.g. ${JSON.stringify(`${value}Z`)}.`,
     });
   }
   // `Date.UTC` reads a year from 0 to 99 as 1900 to 1999, so the date is set with the year in full (issue #140).
@@ -117,7 +117,7 @@ function day(value: unknown, rt: RType, what: string): string {
   if (new Date(utc).toISOString().slice(0, 10) !== value) fail("E-TYPE", `${show(value)} is not a calendar date.`);
   const days = utc / 86_400_000;
   // `Date` is an unsigned 16-bit day number, 1970-01-01 to 2149-06-06. Past either end the server saturates.
-  if (rt.text === "Date" && (days < 0 || days > 65535)) fail("E-TYPE", `${show(value)} is outside the range of Date.`, { suggestion: "Date32 holds it." });
+  if (rt.text === "Date" && (days < 0 || days > 65535)) fail("E-TYPE", `${show(value)} is outside the range of Date.`, { suggestion: "Use Date32 for dates outside 1970-01-01 to 2149-06-06." });
   return String(days);
 }
 
@@ -158,10 +158,10 @@ function ipv6(text: string): string | undefined {
 /** Text types. Each has one spelling too: a UUID in lower case, an address in its shortest form, a FixedString at its full width. */
 function text(value: unknown, rt: RType, what: string): string {
   if (typeof value !== "string") return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a string.`);
-  const refuse = (): never => fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not one.`);
+  const refuse = (): never => fail("E-TYPE", `${what} has type ${rt.text}, but ${show(value)} is not a valid ${rt.text}.`);
   if (rt.kind === "uuid") return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : refuse();
   if (rt.kind === "ip") return (rt.text === "IPv4" ? (IPV4.test(value) ? value : undefined) : ipv6(value)) ?? refuse();
-  if (illFormed(value)) fail("E-TYPE", `${what}: the string holds a lone surrogate, which has no UTF-8 encoding.`);
+  if (illFormed(value)) fail("E-TYPE", `${what}: string contains an unpaired UTF-16 surrogate and cannot be encoded as UTF-8.`);
   const fixed = /^FixedString\((\d+)\)$/.exec(rt.text);
   if (!fixed) return value;
   // The server pads a short value with NUL bytes, so the padded text is the value.
@@ -201,7 +201,7 @@ export function canonical(value: unknown, rt: RType, what = "The column"): strin
     case "ip":
       return text(value, rt, what);
     default:
-      return fail("E-TYPE", `${what} has type ${rt.text || "unknown"}, which takes no literal here.`, {
+      return fail("E-TYPE", `${what} has type ${rt.text || "unknown"} and cannot accept a literal here.`, {
         suggestion: "Give the frame a schema with tableRef(database, table, columns).",
       });
   }
@@ -233,22 +233,22 @@ export function duration(input: unknown): Duration {
     amount = /^\d+(\.\d+)?$/.exec(String(input[0]))?.[0];
     unit = SUFFIX[input[1]];
   }
-  if (amount === undefined || unit === undefined) return refuse("it needs a plain amount and a unit");
+  if (amount === undefined || unit === undefined) return refuse("expected a numeric amount followed by a unit");
   const [whole = "", fraction = ""] = amount.split(".");
   const months = MONTHS[unit];
   const scaled = BigInt(whole + fraction) * (months ?? NS[unit]!);
   const divisor = 10n ** BigInt(fraction.length);
-  if (scaled % divisor !== 0n) return refuse(months === undefined ? "it is not a whole number of nanoseconds" : "it is not a whole number of months");
+  if (scaled % divisor !== 0n) return refuse(months === undefined ? "must be a whole number of nanoseconds" : "must be a whole number of months");
   const n = scaled / divisor;
-  if (n === 0n) return refuse("it has no length");
+  if (n === 0n) return refuse("duration must be greater than zero");
   if (months === undefined) return Object.freeze({ kind: "fixed", ns: n.toString() });
-  if (n > BigInt(Number.MAX_SAFE_INTEGER)) return refuse("it is too long");
+  if (n > BigInt(Number.MAX_SAFE_INTEGER)) return refuse("duration exceeds maximum safe integer");
   return Object.freeze({ kind: "calendar", months: Number(n) });
 }
 
 /** Where a fixed length is required: a window, a tolerance, a TTL. A month has no fixed length. */
 export function fixedDuration(input: unknown): FixedDuration {
   const made = duration(input);
-  if (made.kind !== "fixed") return fail("E-TYPE", `${show(input)} is a calendar length, and a fixed length is needed here.`, { suggestion: 'Use a unit up to a week, such as "30d".' });
+  if (made.kind !== "fixed") return fail("E-TYPE", `${show(input)} is a calendar duration, but a fixed-length duration is required here.`, { suggestion: 'Use a fixed unit (ns, us, ms, s, m, h, d, or w), such as "30d".' });
   return made;
 }

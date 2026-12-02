@@ -106,7 +106,7 @@ test("L3 [fixture]: pushed-down predicates keep their original filter source-map
   const sql = (options: unknown) => refusal(() => (frame as unknown as { sql(o: unknown): unknown }).sql(options));
   assert.equal(sql({ rewrites: "no" })?.code, "E-TYPE");
   assert.equal(sql({ now: "2026-01-01T00:00:00Z" }), undefined);
-  assert.match(sql({ now: "2026-01-01 00:00:00" })?.message ?? "", /^E-TYPE: "2026-01-01 00:00:00" has no zone designator/);
+  assert.match(sql({ now: "2026-01-01 00:00:00" })?.message ?? "", /^E-TYPE: Timestamp "2026-01-01 00:00:00" is missing a time zone designator/);
   assert.equal(sql({ codec: "arrow_uncompressed" }), undefined);
   assert.equal(sql({ codec: "row_binary" }), undefined);
   assert.equal(sql({ codec: 42 })?.code, "E-TYPE");
@@ -271,10 +271,10 @@ test("L3 [fixture]: invalid rewrites that break schema or binding fail with E-IN
     }
   };
   // A left join made inner: the right side's columns are no longer nullable, whatever the rows.
-  assert.match(under("into the right side of a left join, which becomes inner")!.message, /^E-INTERNAL: Pass 2 changed the schema of the plan: .*"y","UInt8",true.* became .*"y","UInt8",false/);
+  assert.match(under("into the right side of a left join, which becomes inner")!.message, /^E-INTERNAL: Rewrite pass altered plan schema: .*"y","UInt8",true.* became .*"y","UInt8",false/);
   assert.equal(under("into the right side of a left join, which becomes inner")!.suggestion, "Report this bug with the plan from toIR(): this is a defect in chdf, not in your query.");
   // A predicate moved to a side that does not have its column: the plan pass 2 gave does not bind.
-  assert.match(under("into the wrong side")!.message, /^E-INTERNAL: Pass 2 gave a plan the kernel refuses \(E-NAME: /);
+  assert.match(under("into the wrong side")!.message, /^E-INTERNAL: Rewrite pass produced an invalid plan rejected by the binder: E-NAME: /);
   // A predicate on the right side moved into the right side of a left join keeps the schema, the roles, the parameters and the
   // ledger: the kernel lets it through, and it writes other rows (test/reference.test.ts finds it).
   assert.equal(under("into the right side of a left join"), undefined);
@@ -286,11 +286,11 @@ test("L3 [fixture]: pass 2 verification compares schema, roles, parameters, and 
   const plain = l.filter((row: Row) => row.x.gt(1));
   const same = (a: ReturnType<typeof bound>, b: ReturnType<typeof bound>): string | undefined => refusal(() => confirm(a, b))?.message;
   assert.equal(same(bound(plain), bound(l.filter((row: Row) => row.x.gt(2)))), undefined);
-  assert.match(same(bound(plain), bound(plain.select("k", "x")))!, /^E-INTERNAL: Pass 2 changed the schema of the plan/);
-  assert.match(same(bound(plain), bound(l.withRoles({ entityKeys: ["k"] }).filter((row: Row) => row.x.gt(1))))!, /^E-INTERNAL: Pass 2 changed the roles of the plan/);
-  assert.match(same(bound(plain), bound(plain.expect(law.unique("k"), { assume: true })))!, /^E-INTERNAL: Pass 2 changed the ledger of the plan/);
+  assert.match(same(bound(plain), bound(plain.select("k", "x")))!, /^E-INTERNAL: Rewrite pass altered plan schema/);
+  assert.match(same(bound(plain), bound(l.withRoles({ entityKeys: ["k"] }).filter((row: Row) => row.x.gt(1))))!, /^E-INTERNAL: Rewrite pass altered plan roles/);
+  assert.match(same(bound(plain), bound(plain.expect(law.unique("k"), { assume: true })))!, /^E-INTERNAL: Rewrite pass altered plan ledger/);
   const withParam = l.filter((row: Row) => row.x.gt(param("p", t.Float64)));
-  assert.match(same(bound(withParam, new Map([["p", 1]])), bound(withParam, new Map([["p", 2]])))!, /^E-INTERNAL: Pass 2 changed the parameters of the plan/);
+  assert.match(same(bound(withParam, new Map([["p", 1]])), bound(withParam, new Map([["p", 2]])))!, /^E-INTERNAL: Rewrite pass altered plan parameters/);
   // A position on the chain is not compared: the same drop of a role, reported at another verb, is the same.
   const measured = l.withRoles({ measures: [["x", { kind: "additive" }]] });
   assert.equal(same(bound(measured.filter((row: Row) => row.k.gt(1)).distinct()), bound(measured.distinct().filter((row: Row) => row.k.gt(1)))), undefined);

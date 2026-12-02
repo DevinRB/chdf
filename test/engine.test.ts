@@ -827,7 +827,7 @@ test("L12, S8 [fixture]: join({ knownAt: \"later\" }) takes the later timestamp 
   if (legacy.length === 2) assert.deepEqual(db.query("SELECT greatest(toDateTime('2026-01-01 09:00:00', 'UTC'), CAST(NULL AS Nullable(DateTime('UTC')))) AS g SETTINGS least_greatest_legacy_null_behavior = 0")[0], { g: "2026-01-01 09:00:00" });
   // Two columns that are not of one type, NULL or not alike, do not make one.
   const plain = tableRef("market", "kal", { id: t.UInt8, k: t.Int32, at: t.DateTime("UTC") }).withRoles({ knownAt: { column: "at" } });
-  assert.throws(() => plain.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) takes the later of two columns of one type: "at" is DateTime\('UTC'\) on the left and "at" is Nullable\(DateTime\('UTC'\)\) on the right/);
+  assert.throws(() => plain.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) requires both knownAt columns to have the same type and nullability, but left "at" is DateTime\('UTC'\) and right "at" is Nullable\(DateTime\('UTC'\)\)/);
 });
 
 test("S27 [fixture]: String vs FixedString and different-width FixedString comparisons pad the shorter side with NUL bytes", () => {
@@ -1930,8 +1930,8 @@ test("L8, L11 [fixture]: fn, aggFn, and sql escape hatches validate against the 
   assert.deepEqual(opaque.ledger().entries.map((entry: { verdict: string; source: string }) => `${entry.verdict} ${entry.source}`), ["assumed as", "opaque fn", "opaque sql"]);
   // Read back: safe mode refuses the fragment, and the call where it is not allowed; a call it allows compiles on the catalog (L11).
   const plan = canonicalize(ours.select((r: any) => ({ m: fn.toYYYYMM!(r.ts).as(t.UInt32) })).toIR());
-  assert.throws(() => loadPlan(canonicalize(opaque.toIR()), { mode: "safe", allowFunctions: ["toYYYYMM"] }), /a raw sql fragment, which safe mode refuses/);
-  assert.throws(() => loadPlan(plan, { mode: "safe" }), /a call of toYYYYMM, which is not in allowFunctions/);
+  assert.throws(() => loadPlan(canonicalize(opaque.toIR()), { mode: "safe", allowFunctions: ["toYYYYMM"] }), /raw SQL fragments are forbidden in safe mode/);
+  assert.throws(() => loadPlan(plan, { mode: "safe" }), /function toYYYYMM is not in allowFunctions/);
   assert.deepEqual(values(db.run(model.frame(loadPlan(plan, { mode: "safe", allowFunctions: ["toYYYYMM"] }))), "m"), ["202610", "202610", "202610", "202610"]);
 });
 
@@ -2109,7 +2109,7 @@ test("L8, S25 [fixture]: bound parameter arrays reach ClickHouse with their exac
   // A NaN in the list is refused (S27): the server's IN finds a NaN by its bits where = finds none. A NaN that is bound where
   // nothing compares it still reaches the server as itself.
   assert.deepEqual(qty([10, 40, -Infinity, 1e21, -0], "price"), ["3", "5"]);
-  assert.throws(() => qty([10, NaN], "price"), /^ChdfError: E-TYPE: An entry of the parameter "list" is NaN/);
+  assert.throws(() => qty([10, NaN], "price"), /^ChdfError: E-TYPE: Element of parameter "list" is NaN/);
   const nan = trades.filter((r) => r.qty.eq(5)).select(() => ({ v: param("v", t.Float64) })).bind({ v: NaN });
   assert.deepEqual(db.query(`SELECT isNaN(v) AS nan, hex(reinterpretAsUInt64(v)) AS bits FROM (${nan.sql().sql})`, wireParams(nan.sql())), [{ nan: "1", bits: "7FF8000000000000" }]);
   assert.deepEqual(qty(["QQQ", "it's", "a,b", "[", "\\"], "symbol"), ["2", "3"]);

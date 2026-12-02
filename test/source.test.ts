@@ -163,15 +163,15 @@ test("§5.4 [fixture]: malformed canonical source fails with E-IR and reports th
       return (error as Error).message;
     }
   };
-  assert.equal(refusal("scan(market, trades)"), "E-IR: The source was refused: the source begins with chdf and the IR version, at character 5. Pass the text toSource gives, which is the plan as one chain (spec §5.4).");
-  assert.match(refusal("chdf 0.5.0\nscan(market, trades).filter(price.gt(10))"), /a literal needs its type: 10:Int64|E-IR/);
-  assert.match(refusal("chdf 0.5.0\nscan(market, trades).fly()"), /^E-IR: The source was refused: no verb fly, at character \d+/);
-  assert.match(refusal("chdf 0.5.0\nscan(market, trades).filter(price.fly(1:Int64))"), /no method fly/);
-  assert.match(refusal("chdf 0.5.0\nscan(market, trades) extra"), /text after the plan/);
-  assert.match(refusal("chdf 0.5.0\nscan(market, trades).filter('open)"), /a string that is not closed/);
-  assert.match(refusal("chdf 0.5.0\nscan(market, trades).groupBy(s: s)"), /a plan expected|a grouping that agg\(\) does not finish/);
+  assert.equal(refusal("scan(market, trades)"), "E-IR: Invalid canonical source: source must begin with 'chdf <irVersion>' at character 5. Pass canonical plan source text as produced by toSource() (spec §5.4).");
+  assert.match(refusal("chdf 0.5.0\nscan(market, trades).filter(price.gt(10))"), /literal requires a type annotation, e\.g\. 10:Int64|E-IR/);
+  assert.match(refusal("chdf 0.5.0\nscan(market, trades).fly()"), /^E-IR: Invalid canonical source: unknown verb fly at character \d+/);
+  assert.match(refusal("chdf 0.5.0\nscan(market, trades).filter(price.fly(1:Int64))"), /unknown method fly/);
+  assert.match(refusal("chdf 0.5.0\nscan(market, trades) extra"), /unexpected trailing text after plan/);
+  assert.match(refusal("chdf 0.5.0\nscan(market, trades).filter('open)"), /unclosed string literal/);
+  assert.match(refusal("chdf 0.5.0\nscan(market, trades).groupBy(s: s)"), /expected a plan expression|incomplete grouping: expected \.agg\(\) after groupBy\(\)\/resample\(\)/);
   // Invalid IR nodes parsed from source are still rejected by loadPlan.
-  assert.match(refusal("chdf 0.5.0\nscan(market, trades).limit(-1)"), /^E-IR: The plan was refused/);
+  assert.match(refusal("chdf 0.5.0\nscan(market, trades).limit(-1)"), /^E-IR: Invalid plan/);
   assert.equal(code(() => toSource({} as Plan)), "E-TYPE");
 });
 
@@ -184,7 +184,7 @@ function readerReads(text: string): boolean {
     return true;
   } catch (error) {
     assert.ok(error instanceof ChdfError, String(error));
-    return !error.message.startsWith("E-IR: The source was refused");
+    return !error.message.startsWith("E-IR: Invalid canonical source");
   }
 }
 const unescape = (text: string): string => text.replace(/\\([tn\\])/g, (_, c: string) => (c === "t" ? "\t" : c === "n" ? "\n" : "\\"));

@@ -138,13 +138,13 @@ test("§5.4, S23 [fixture]: top-level formulas defer binding to frame verbs and 
   assert.throws(() => schemaless.assign({ p2: doubled }), (error: ChdfError) => error.code === "E-TYPE" && /type unknown/.test(error.message));
   assert.throws(() => doubled.add(1), (error: ChdfError) => error.code === "E-TYPE" && /type unknown/.test(error.message));
   // Unknown column names fail E-NAME with nearest-match suggestion.
-  assert.throws(() => trades.select(() => ({ v: expr`prise * 2` })), (error: ChdfError) => error.code === "E-NAME" && error.message === 'E-NAME: The formula "prise * 2" names "prise", which this frame does not have. Did you mean "price"?');
-  assert.throws(() => trades.select({ v: expr`prise * 2` }), (error: ChdfError) => error.code === "E-NAME" && error.message === 'E-NAME: The formula "prise * 2" names "prise", which this frame does not have. Did you mean "price"?');
+  assert.throws(() => trades.select(() => ({ v: expr`prise * 2` })), (error: ChdfError) => error.code === "E-NAME" && error.message === 'E-NAME: Formula "prise * 2" references unknown column "prise". Did you mean "price"?');
+  assert.throws(() => trades.select({ v: expr`prise * 2` }), (error: ChdfError) => error.code === "E-NAME" && error.message === 'E-NAME: Formula "prise * 2" references unknown column "prise". Did you mean "price"?');
   // Bare column names in join where callbacks are ambiguous and rejected.
   const quotes = tableRef("market", "quotes", { price: t.Float64, symbol: t.String });
-  assert.throws(() => trades.join(quotes, { on: "symbol", where: () => expr`price > 1` }), (error: ChdfError) => error.code === "E-NAME" && /says no side/.test(error.message));
+  assert.throws(() => trades.join(quotes, { on: "symbol", where: () => expr`price > 1` }), (error: ChdfError) => error.code === "E-NAME" && /does not specify left or right side/.test(error.message));
   const prebuilt = where`price > 1`;
-  assert.throws(() => trades.join(quotes, { on: "symbol", where: () => prebuilt }), (error: ChdfError) => error.code === "E-NAME" && /says no side/.test(error.message));
+  assert.throws(() => trades.join(quotes, { on: "symbol", where: () => prebuilt }), (error: ChdfError) => error.code === "E-NAME" && /does not specify left or right side/.test(error.message));
   // Interpolated side-qualified columns work in join conditions.
   assert.deepEqual(trades.join(quotes, { on: "symbol", where: (l: Row, r: Row) => expr`${l.price} > ${r.price}` }).toIR(), trades.join(quotes, { on: "symbol", where: (l: Row, r: Row) => l.price.gt(r.price) }).toIR());
   assert.deepEqual(trades.join(quotes, { on: "symbol", where: (l: Row, r: Row) => where`${l.price} > ${r.price}` }).toIR(), trades.join(quotes, { on: "symbol", where: (l: Row, r: Row) => l.price.gt(r.price) }).toIR());
@@ -161,19 +161,19 @@ test("§5.4 [fixture]: invalid formulas fail with structured error codes and cha
     }
   };
   const inside = (text: TemplateStringsArray, ...values: unknown[]): string => refusal(() => trades.select(() => ({ v: expr(text, ...values) })));
-  assert.equal(inside`price * `, 'E-TYPE: The formula "price * " ends where a value goes, at character 9 (spec §5.4). A formula is written as spec/expr.ebnf says.');
-  assert.equal(inside`price == 1`, 'E-TYPE: The formula "price == 1" writes ==, at character 8 (spec §5.4). Equality is =.');
-  assert.equal(inside`0 < price < 1`, 'E-TYPE: The formula "0 < price < 1" chains two comparisons, at character 11 (spec §5.4). Join them with and: a < b and b < c.');
-  assert.equal(inside`flag and(flag)`, 'E-TYPE: The formula "flag and(flag)" needs a space after and, at character 9 (spec §5.4). A formula is written as spec/expr.ebnf says.');
-  assert.equal(inside`a.b`, 'E-TYPE: The formula "a.b" writes a.b, and a formula has no member access, at character 1 (spec §5.4). Call a built-in with its receiver first, such as str.lower(name); quote a name that has a dot in it.');
-  assert.equal(inside`symbol = 'SPY`, `E-TYPE: The formula "symbol = 'SPY" has a string that is not closed, at character 10 (spec §5.4). End it with ', and write ' inside it as ''.`);
-  assert.equal(inside`price > ${1} and ${2} &`, 'E-TYPE: The formula "price > ${…} and ${…} &" has "&" at character 23, which no formula writes (spec §5.4). Write not, and, or, between spaces.');
+  assert.equal(inside`price * `, 'E-TYPE: Formula "price * " ended where a value was expected at character 9 (spec §5.4). Check the formula syntax in spec/expr.ebnf.');
+  assert.equal(inside`price == 1`, "E-TYPE: Formula \"price == 1\" uses '==' instead of '=' at character 8 (spec §5.4). Use '=' for equality.");
+  assert.equal(inside`0 < price < 1`, "E-TYPE: Formula \"0 < price < 1\" chains multiple comparisons at character 11 (spec §5.4). Combine comparisons with 'and', e.g. a < b and b < c.");
+  assert.equal(inside`flag and(flag)`, 'E-TYPE: Formula "flag and(flag)" requires a space after and at character 9 (spec §5.4). Check the formula syntax in spec/expr.ebnf.');
+  assert.equal(inside`a.b`, 'E-TYPE: Formula "a.b" uses member access a.b, which is not supported in formulas at character 1 (spec §5.4). Pass the receiver as the first argument (e.g. str.lower(name)), or quote column names containing dots.');
+  assert.equal(inside`symbol = 'SPY`, `E-TYPE: Formula "symbol = 'SPY" has an unclosed string literal at character 10 (spec §5.4). Close it with ' (escape a literal ' as '').`);
+  assert.equal(inside`price > ${1} and ${2} &`, 'E-TYPE: Formula "price > ${…} and ${…} &" contains unexpected character "&" at character 23 (spec §5.4). Use the keywords not, and, or separated by spaces.');
   // Unknown function calls fail E-NAME with guidance to use methods or fn.<name>.
-  assert.equal(inside`abs(price)`, "E-NAME: The formula \"abs(price)\" calls abs, which is no built-in, at character 1 (spec §5.4). A method of an expression is called on the formula, expr`x`.abs(), and a server function is fn.abs.");
-  assert.match(inside`lower(symbol)`, /^E-NAME: .* calls lower, which is no built-in/);
+  assert.equal(inside`abs(price)`, "E-NAME: Formula \"abs(price)\" calls unknown function abs at character 1 (spec §5.4). Call expression methods on the result (expr`x`.abs()), or prefix server functions with fn.abs.");
+  assert.match(inside`lower(symbol)`, /^E-NAME: .* calls unknown function lower/);
   // null literals and higher-order array lambdas are rejected with clear errors.
-  assert.match(inside`fee = null`, /^E-CAPABILITY: null in a formula/);
-  assert.equal(inside`arr.map(tags)`, "E-TYPE: arr.map takes a function, which a formula does not write (spec §5.4). Call it on the formula: expr`xs`.arr.map((x) => ...).");
+  assert.match(inside`fee = null`, /^E-CAPABILITY: null literals in formulas/);
+  assert.equal(inside`arr.map(tags)`, "E-TYPE: arr.map requires a callback function, which cannot be written inside a formula (spec §5.4). Call it on the expression instead: expr`xs`.arr.map((x) => ...).");
   // Type errors match the exact error messages produced by fluent calls.
   assert.equal(inside`qty + 1.5`, refusal(() => trades.select((r: Row) => ({ v: r.qty.add(1.5) })).sql()));
   assert.equal(inside`str.lower(price)`, refusal(() => trades.select((r: Row) => ({ v: r.price.str.lower() }))));
@@ -181,7 +181,7 @@ test("§5.4 [fixture]: invalid formulas fail with structured error codes and cha
   assert.equal(refusal(() => expr("price")), "E-TYPE: expr is a tagged template: expr`price * qty`. Write the formula between backticks after expr.");
   assert.equal(refusal(() => (where as any)("price > 1")), "E-TYPE: where is a tagged template: where`price > 100`. Write the formula between backticks after where.");
   // Excessively nested parentheses fail with a depth limit error instead of overflowing the stack (L13).
-  assert.match(refusal(() => expr([`${"(".repeat(300)}1${")".repeat(300)}`])), /is nested deeper than 256/);
+  assert.match(refusal(() => expr([`${"(".repeat(300)}1${")".repeat(300)}`])), /exceeds maximum nesting depth of 256/);
 });
 
 test("L8 [fixture]: formulas parameterize all literals and interpolations and backtick-quote column names", () => {

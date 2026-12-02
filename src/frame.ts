@@ -41,7 +41,7 @@ function namespace(cols: readonly Col[], reuse?: Namespace, side?: "left" | "rig
   for (let i = 0; i < cols.length; i++) {
     const col = cols[i]!;
     // The namespace is the set of names, so it is also where a name that occurs twice is seen.
-    if (col.name in c) fail("E-DUPCOL", `The result names ${JSON.stringify(col.name)} twice.`);
+    if (col.name in c) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(col.name)}.`);
     const before = reuse?.[col.name];
     // A column a verb did not change keeps its expression: a reference carries no lineage (spec §5.1).
     c[col.name] = before && before.rt === col.rt && before.node.kind === "col" ? before : new Ex(Object.freeze(side ? { kind: "col", name: col.name, side } : { kind: "col", name: col.name }), "row", col.rt);
@@ -56,10 +56,10 @@ function namespace(cols: readonly Col[], reuse?: Namespace, side?: "left" | "rig
  */
 function entries(record: unknown, what: string): [string, unknown][] {
   if (LISTED.has(record as object)) return record as [string, unknown][];
-  if (record === null || typeof record !== "object") return fail("E-TYPE", `${what} takes a record.`);
+  if (record === null || typeof record !== "object") return fail("E-TYPE", `${what} expects a record object.`);
   const proto: unknown = Object.getPrototypeOf(record);
   if (proto !== null && Object.getPrototypeOf(proto) !== null) {
-    fail("E-NAME", `${what} takes a plain record, and this one has a prototype of its own: in an object literal a key written __proto__ names no column.`, { suggestion: 'Write the key as ["__proto__"].' });
+    fail("E-NAME", `${what} requires a plain object without a custom prototype (an unquoted __proto__ key sets the prototype instead of defining a column).`, { suggestion: 'Use a computed property key: { ["__proto__"]: ... }.' });
   }
   return Object.entries(record);
 }
@@ -75,18 +75,18 @@ export const listed = <T extends object>(pairs: T): T => (LISTED.add(pairs), pai
 function criteria(made: unknown, into: Node[], scope?: FormulaScope): void {
   for (const one of Array.isArray(made) ? made : [made]) {
     const ex = row(resolveDeferred(one, scope), "A predicate");
-    if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
+    if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") fail("E-TYPE", `Predicate must be a boolean expression, not ${ex.rt.text || ex.rt.kind}.`);
     into.push(closed(ex.node, "A predicate"));
   }
 }
 
 /** A callback, with the names of its frame in scope for a formula written in it (spec §5.4). */
-const call = (fn: unknown, what: string, ...rows: readonly Namespace[]): unknown => (typeof fn === "function" ? within(rows, () => (fn as Builder<unknown>)(...rows)) : fail("E-TYPE", `${what} takes a function of the row.`));
+const call = (fn: unknown, what: string, ...rows: readonly Namespace[]): unknown => (typeof fn === "function" ? within(rows, () => (fn as Builder<unknown>)(...rows)) : fail("E-TYPE", `${what} expects a row callback function.`));
 
 function unique(names: readonly string[], what: string): void {
   const seen = new Set<string>();
   for (const name of names) {
-    if (seen.has(name)) fail("E-DUPCOL", `${what} names ${JSON.stringify(name)} twice.`);
+    if (seen.has(name)) fail("E-DUPCOL", `${what} specifies duplicate column ${JSON.stringify(name)}.`);
     seen.add(name);
   }
 }
@@ -132,7 +132,7 @@ export const DECLARED = new WeakMap<readonly Col[], Facts>();
 export function declareRoles(cols: readonly Col[], names: ReadonlySet<string>, table: TableRoles, overlays: readonly Roles[] = []): string | undefined {
   for (const roles of [table.inferred, table.annotated, ...overlays]) {
     const missing = named(roles).find((name) => !names.has(name));
-    if (missing !== undefined) return `a role on the column ${JSON.stringify(missing)}, which the table does not have`;
+    if (missing !== undefined) return `role references missing column ${JSON.stringify(missing)}`;
   }
   const facts = scanned(table, overlays);
   DECLARED.set(cols, facts);
@@ -246,7 +246,7 @@ export class Fr {
       cache ??= other.#cache;
       exec ??= other.#exec;
       for (const [name, value] of other.#bindings) {
-        if (bindings.has(name) && !Object.is(bindings.get(name), value)) fail("E-PARAM", `The parameter ${JSON.stringify(name)} is bound to one value on each side.`);
+        if (bindings.has(name) && !Object.is(bindings.get(name), value)) fail("E-PARAM", `Parameter ${JSON.stringify(name)} is bound to conflicting values on the two inputs.`);
       }
       sources = new Map([...other.#sources, ...sources]);
       bindings = new Map([...other.#bindings, ...bindings]);
@@ -291,7 +291,7 @@ export class Fr {
 
   #record(build: unknown, what: string): [string, Ex][] {
     const raw = typeof build === "function" ? call(build, what, this.c) : build;
-    if (isEx(raw) || (Array.isArray(raw) && !LISTED.has(raw))) fail("E-TYPE", `${what} takes a function of the row or a record.`);
+    if (isEx(raw) || (Array.isArray(raw) && !LISTED.has(raw))) fail("E-TYPE", `${what} expects a row callback function or a record object.`);
     const scope = this.#scope();
     return entries(raw, what).map(([name, value]) => [userName(name, what), resolveDeferred(value, scope) as Ex]);
   }
@@ -387,7 +387,7 @@ export class Fr {
 
   /** NaN to NULL in every float column: one assignment a column, in the order of the columns (S3). It needs the schema (spec §6.2). */
   nanToNull(): Fr {
-    if (this.cols.some((col) => col.rt.kind === "any")) fail("E-TYPE", "nanToNull needs to know which columns are floats, and this frame has a column of no known type.");
+    if (this.cols.some((col) => col.rt.kind === "any")) fail("E-TYPE", "nanToNull() requires known column types to identify float columns, but this frame has an untyped column.");
     return this.#assign(this.cols.filter((col) => col.rt.kind === "float").map((col) => [col.name, this.c[col.name]!.nanToNull()]));
   }
 
@@ -402,7 +402,7 @@ export class Fr {
     const from = ago(back);
     // The column is written into the plan here, so the plan says which one it used (spec §8.5).
     const name = options?.on ?? this.#facts.roles.eventTime;
-    if (name === undefined) return fail("E-TYPE", "last needs a time column, and this frame has no event time.", { suggestion: "Pass { on }, or declare the eventTime role." });
+    if (name === undefined) return fail("E-TYPE", "last() requires a time column, but no { on } option was passed and the frame has no eventTime role.", { suggestion: "Pass { on }, or declare the eventTime role." });
     const on = this.#has(name);
     if (on.rt.kind === "date") {
       // The zone is written into the plan, UTC where none is given, as every default of sugar is (spec §3.1 rule 7).
@@ -410,8 +410,8 @@ export class Fr {
       const begun = (at: Ex) => relativeDate((at.node as Extract<Node, { kind: "relativeTime" }>).back, zone);
       return this.filter(this.c[on.name]!.inRange(begun(from), begun(NOW)));
     }
-    if (on.rt.kind !== "time") fail("E-TYPE", `last needs a time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
-    if (options?.tz !== undefined) fail("E-TYPE", `last on ${on.name}, a ${on.rt.text}, compares instants, and takes no time zone.`, { suggestion: "Leave tz out: it says where a Date begins." });
+    if (on.rt.kind !== "time") fail("E-TYPE", `last() requires a date or time column, but ${on.name} has type ${on.rt.text || "unknown"}.`);
+    if (options?.tz !== undefined) fail("E-TYPE", `last() on timestamp column ${on.name} (${on.rt.text}) compares exact instants and does not accept a tz option.`, { suggestion: "Remove tz (tz is only used to interpret Date columns as midnight instants)." });
     return this.filter(this.c[on.name]!.inRange(from, NOW));
   }
 
@@ -467,13 +467,13 @@ export class Fr {
   resample(every: unknown, options: { on?: unknown; by?: unknown; tz?: unknown; label?: unknown; fill?: unknown }): { agg(build: unknown): Fr } {
     const step = duration(every);
     const on = this.#has(options?.on);
-    if (on.rt.kind !== "time" && on.rt.kind !== "date") fail("E-TYPE", `resample needs a date or time column, and ${on.name} is ${on.rt.text || "of no known type"}.`);
+    if (on.rt.kind !== "time" && on.rt.kind !== "date") fail("E-TYPE", `resample() requires a date or time column, but ${on.name} has type ${on.rt.text || "unknown"}.`);
     if (options.tz === undefined && on.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && !on.rt.text.includes("'")) {
-      fail("E-TYPE", `A step of a day or more needs a time zone, and ${on.name} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+      fail("E-TYPE", `A resample step of 1 day or longer requires a time zone, but ${on.name} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
     }
     const fill = options.fill ?? "none";
     const { policy, stalenessCap } = fill !== null && typeof fill === "object" ? given(fill, "fill", "policy", "stalenessCap") : { policy: fill };
-    if (policy === "none" && stalenessCap !== undefined) fail("E-TYPE", "A staleness cap needs something to fill with.");
+    if (policy === "none" && stalenessCap !== undefined) fail("E-TYPE", 'stalenessCap requires a fill policy other than "none".');
     const bucket: Bucket = Object.freeze({
       on: this.c[on.name]!.node,
       every: step,
@@ -502,7 +502,7 @@ export class Fr {
     const made = this.#record(build, "agg");
     if (made.length === 0 && keys.length === 0 && !on) fail("E-TYPE", "agg needs at least one measure.");
     for (const [name, ex] of made) {
-      if (!(ex instanceof Ex) || ex.grain !== "agg") fail("E-COMBO", `The measure ${name} is not a reduction.`);
+      if (!(ex instanceof Ex) || ex.grain !== "agg") fail("E-COMBO", `Measure ${name} must be an aggregate reduction.`);
     }
     // A first, last or ewm given no order takes the frame's event time and tie-break, written into the plan here (spec §8.5).
     // With no event time it has none, which is E-ORDER where the plan compiles (S1).
@@ -541,8 +541,8 @@ export class Fr {
    */
   #searched(column: string, options: { search?: unknown; match?: unknown; ignoreCase?: unknown }, what: string): Fr {
     const { search, match = "prefix", ignoreCase = true } = options;
-    if (match !== "prefix" && match !== "contains") fail("E-TYPE", `${what}({ match }) is "prefix" or "contains", not ${String(match)}.`, { suggestion: 'Leave match out for "prefix".' });
-    if (typeof ignoreCase !== "boolean") fail("E-TYPE", `${what}({ ignoreCase }) is true or false.`, { suggestion: "Leave ignoreCase out to match in either case." });
+    if (match !== "prefix" && match !== "contains") fail("E-TYPE", `${what}({ match }) must be "prefix" or "contains", not ${String(match)}.`, { suggestion: 'Omit match to default to "prefix".' });
+    if (typeof ignoreCase !== "boolean") fail("E-TYPE", `${what}({ ignoreCase }) must be a boolean.`, { suggestion: "Omit ignoreCase to default to case-insensitive matching." });
     if (search === undefined) {
       if (options.match !== undefined || options.ignoreCase !== undefined) {
         const opt = options.match !== undefined ? "match" : "ignoreCase";
@@ -551,14 +551,14 @@ export class Fr {
       return this;
     }
     const value = this.c[this.#has(column).name]!;
-    if (value.rt.kind !== "string" && value.rt.kind !== "enum") fail("E-TYPE", `${what}({ search }) matches text, and ${column} is ${value.rt.text || value.rt.kind}, not a string or an Enum.`, { suggestion: "Search a column of strings or an Enum, or leave search out." });
+    if (value.rt.kind !== "string" && value.rt.kind !== "enum") fail("E-TYPE", `${what}({ search }) requires a String or Enum column, but ${column} has type ${value.rt.text || value.rt.kind}.`, { suggestion: "Search a String or Enum column, or omit search." });
     let needle: Ex;
     if (typeof search === "string") needle = new Ex(lit(search, t.String.rt), "row", t.String.rt, false);
     else if (search instanceof Placeholder) {
       const node: Node = Object.freeze({ kind: "param", name: search.name, type: "String", ...(search.required ? {} : { optional: true as const }) });
       nodeType.set(node, t.String.rt);
       needle = new Ex(node, "row", t.String.rt, false);
-    } else return fail("E-TYPE", `${what}({ search }) is a string or a parameter written without a type, which is matched as text (S25).`, { suggestion: `Pass the text, or param(name) or param.optional(name).` });
+    } else return fail("E-TYPE", `${what}({ search }) expects a string or an untyped parameter (S25).`, { suggestion: "Pass a string, param(name), or param.optional(name)." });
     const text = value.rt.kind === "enum" ? value.cast(t.String) : value;
     const lower = (of: Ex): Ex => (of as unknown as { str: { lower(): Ex } }).str.lower();
     return this.filter(stringTest(match === "prefix" ? "str.startsWith" : "str.contains", ignoreCase ? lower(text) : text, ignoreCase ? lower(needle) : needle));
@@ -598,12 +598,12 @@ export class Fr {
       if (!comparable(mine, theirs)) {
         // A pair S27 names cites it, with its fix, as a comparison does.
         const fix = castOneSide(mine, theirs);
-        fail("E-TYPE", `The key ${key} is ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+        fail("E-TYPE", `Join key ${key} has incompatible types: ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
       }
     }
     const how = choice(options?.how ?? hows[0], "how", ...hows);
     const rightSuffix = options?.suffix ?? "_right";
-    if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "A suffix is text.");
+    if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
     const leftCols = how === "full"
       ? this.cols.map((c) => {
           if (!on.includes(c.name)) return { name: c.name, rt: nullable(c.rt) };
@@ -617,7 +617,7 @@ export class Fr {
   }
 
   join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown }): Fr {
-    if (options?.knownAt !== undefined && options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) is "later".');
+    if (options?.knownAt !== undefined && options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) only accepts "later".');
     // Mapped-key join sugar: `{ leftKey: "rightKey" }` expands to right.rename(...) + core join (§3.1 rule 7, decision 0080).
     if (options && typeof options === "object" && options.on !== null && typeof options.on === "object" && !Array.isArray(options.on)) {
       if (!(right instanceof Fr)) return fail("E-TYPE", "join takes a frame.");
@@ -628,12 +628,12 @@ export class Fr {
       unique(mapped.map(([, rk]) => rk), "join");
       const how = choice(options.how ?? JOINS[0], "how", ...JOINS);
       const rightSuffix = options.suffix ?? "_right";
-      if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "A suffix is text.");
+      if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
       for (const [lk, rk] of mapped) {
         const [mine, theirs] = [this.#has(lk).rt, right.#has(rk).rt];
         if (!comparable(mine, theirs)) {
           const fix = castOneSide(mine, theirs);
-          fail("E-TYPE", `The key ${lk} = ${rk} is ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+          fail("E-TYPE", `Join key ${lk} = ${rk} has incompatible types: ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
         }
       }
       const rightKeySet = new Set(mapped.map(([, rk]) => rk));
@@ -654,7 +654,7 @@ export class Fr {
             const taken = new Set([...right.cols.map((c) => c.name), ...targetLeftKeys, ...Object.values(renameMap)]);
             while (taken.has(moved)) moved += "_";
           } else if (moved in this.c) {
-            fail("E-DUPCOL", `The result names ${JSON.stringify(moved)} twice.`);
+            fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(moved)}.`);
           }
           renameMap[col.name] = moved;
           rightNameToTarget.set(col.name, moved);
@@ -716,18 +716,18 @@ export class Fr {
    * it: neither takes it.
    */
   #later(other: Fr, how: string): readonly [string, string] {
-    const meanwhile = "Join without knownAt: the role is dropped and reported, and can be declared again after the join.";
-    if (how !== "inner" && how !== "left") fail("E-ROLE", `join({ knownAt: "later" }) is for an inner or a left join. ${how === "semi" ? "A row of a semi join is known at its earliest match, which takes an aggregation" : how === "full" ? "An unmatched right row of a full join has no left knownAt column" : "A row of an anti join has nothing beside it, and is known when it was"}.`, { suggestion: meanwhile });
+    const meanwhile = "Omit knownAt to drop the role on join (reported in roles().dropped) and re-declare it afterward with withRoles().";
+    if (how !== "inner" && how !== "left") fail("E-ROLE", `join({ knownAt: "later" }) only supports inner and left joins. ${how === "semi" ? "A semi join row's availability is the earliest matching right row (requires aggregation)" : how === "full" ? "An unmatched right row in a full join has no left knownAt timestamp" : "An anti join carries no right-side row, so left-side knownAt is already unchanged"}.`, { suggestion: meanwhile });
     const [mine, theirs] = [this.#facts.roles, other.#facts.roles];
     for (const [side, roles] of [["left", mine], ["right", theirs]] as const) {
-      if (!roles.knownAt) fail("E-ROLE", `join({ knownAt: "later" }) takes the later of the two sides' knownAt columns, and the ${side} side has ${roles.assumedLag ? "only an assumedLag, which says no instant" : "none"}.`, { suggestion: `Declare the ${side} side's with withRoles({ knownAt: { column } }). ${meanwhile}` });
-      if (roles.knownAt.offset) fail("E-ROLE", `join({ knownAt: "later" }) needs a column of instants on each side, and the ${side} side's knownAt is ${JSON.stringify(roles.knownAt.column)} plus a bucket step.`, { suggestion: `Resample with label: "right", or assign the bucket end and declare it with withRoles({ knownAt: { column } }). ${meanwhile}` });
+      if (!roles.knownAt) fail("E-ROLE", `join({ knownAt: "later" }) requires a knownAt column on both sides, but the ${side} side has ${roles.assumedLag ? "only an assumedLag (no timestamp column)" : "no knownAt role"}.`, { suggestion: `Declare one on the ${side} side with withRoles({ knownAt: { column } }). ${meanwhile}` });
+      if (roles.knownAt.offset) fail("E-ROLE", `join({ knownAt: "later" }) requires a direct timestamp column on each side, but the ${side} side's knownAt is ${JSON.stringify(roles.knownAt.column)} plus a bucket offset.`, { suggestion: `Resample with label: "right", or assign the bucket end timestamp and declare it with withRoles({ knownAt: { column } }). ${meanwhile}` });
     }
     const pair = Object.freeze([mine.knownAt!.column, theirs.knownAt!.column] as const);
     // Of one type, NULL or not alike: the left side's column keeps its type, which can be NULL where the right side's can.
     const [a, b] = [this.#has(pair[0]).rt, other.#has(pair[1]).rt];
     const text = (rt: typeof a): string => (rt.nullable ? `Nullable(${rt.text})` : rt.text);
-    if (text(a) !== text(b)) fail("E-TYPE", `join({ knownAt: "later" }) takes the later of two columns of one type: ${JSON.stringify(pair[0])} is ${text(a)} on the left and ${JSON.stringify(pair[1])} is ${text(b)} on the right.`, { suggestion: "Bring one side's knownAt column to the other's type, NULL or not alike, before the join." });
+    if (text(a) !== text(b)) fail("E-TYPE", `join({ knownAt: "later" }) requires both knownAt columns to have the same type and nullability, but left ${JSON.stringify(pair[0])} is ${text(a)} and right ${JSON.stringify(pair[1])} is ${text(b)}.`, { suggestion: "Cast one side's knownAt column to match the other's type and nullability before joining." });
     return pair;
   }
 
@@ -737,7 +737,7 @@ export class Fr {
   ): Fr {
     const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "asofJoin", 0, ...ASOF_JOINS);
     const [mine, theirs] = list(options?.time).map((name, i) => (i ? other : this).#has(name));
-    if (!mine || !theirs || !/time|date|any/.test(mine.rt.kind) || !comparable(mine.rt, theirs.rt)) return fail("E-TYPE", "asofJoin needs time: [a date or time column of the left, one of the right], of one kind (S20).");
+    if (!mine || !theirs || !/time|date|any/.test(mine.rt.kind) || !comparable(mine.rt, theirs.rt)) return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
     // The right row as the join sees it: what orders it and what validates it are references to the right side.
     const sided = namespace(other.cols, undefined, "right");
     const tieBreak = options.tieBreak === "unique" ? "unique" : Object.freeze(other.#names(options.tieBreak, "tieBreak").map((name) => sortKey(name, () => sided[name]!.node)));
@@ -747,7 +747,7 @@ export class Fr {
       given(options.validateMatch, "validateMatch", "valid", "as");
       const valid: Node[] = [];
       criteria(call(options.validateMatch?.valid, "valid", sided), valid);
-      if (valid.length !== 1) fail("E-TYPE", "valid returns one predicate.");
+      if (valid.length !== 1) fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
       validate = Object.freeze({ valid: valid[0]!, statusAs: userName(options.validateMatch?.as, "validateMatch") });
       status.push({ name: validate.statusAs, rt: STATUS });
     }
@@ -776,7 +776,7 @@ export class Fr {
         const rt = (other as Fr).c[col.name]?.rt;
         return rt !== undefined && rt.text === col.rt.text && rt.nullable === col.rt.nullable;
       };
-      if (!(other instanceof Fr) || other.cols.length !== this.cols.length || !this.cols.every(same)) fail("E-TYPE", "union takes frames of one schema: the same columns, by name and type.");
+      if (!(other instanceof Fr) || other.cols.length !== this.cols.length || !this.cols.every(same)) fail("E-TYPE", "union() requires frames with matching schemas (same column names, types, and nullability).");
     }
     return this.#make({ kind: "union", inputs: Object.freeze([this.node, ...(others as Fr[]).map((other) => other.node)]) }, this.cols, others as Fr[]);
   }
@@ -785,7 +785,7 @@ export class Fr {
   latestBy(options: { key?: unknown; orderBy?: unknown }): Fr {
     const key = this.#names(options?.key, "latestBy");
     const orderBy = this.#order(list(options.orderBy));
-    if (!orderBy.length) fail("E-TYPE", "latestBy needs an order.");
+    if (!orderBy.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
     return this.#make({ kind: "latestBy", source: this.node, key: Object.freeze(key.map((name) => this.c[name]!.node)), orderBy });
   }
 
@@ -804,7 +804,7 @@ export class Fr {
    */
   expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): Fr {
     const given = (spec as { law?: { kind?: unknown; keys?: unknown; columns?: unknown; granularity?: unknown } } | null | undefined)?.law;
-    const kind = choice(given?.kind, "expect takes a law, and the kind of a law", "unique", "notNull", "causal");
+    const kind = choice(given?.kind, "Law kind in expect()", "unique", "notNull", "causal");
     const columns = (value: unknown): readonly string[] => Object.freeze(this.#names(value, `law.${kind}`));
     const law = Object.freeze(
       kind === "causal" ? { kind, granularity: choice(given!.granularity, "granularity", ...GRANULARITIES) } : kind === "unique" ? { kind, keys: columns(given!.keys) } : { kind, columns: columns(given!.columns) },
@@ -832,7 +832,7 @@ export class Fr {
     };
     const made = this.#make({ kind: "annotate", source: this.node, roles: read }, [...hints.values()].some(Boolean) ? this.cols.map(hinted) : this.cols);
     const why = incoherent(made.#facts.roles);
-    return why ? fail("E-TYPE", `These roles do not hold together: ${why}.`, { suggestion: "Declare eventTime with it." }) : made;
+    return why ? fail("E-TYPE", `Inconsistent roles: ${why}.`, { suggestion: "Declare an eventTime role alongside it." }) : made;
   }
 
   // ---- execution options: beside the plan ------------------------------------
@@ -993,7 +993,7 @@ export function tableRef(database: string, table: string, columns?: Record<strin
     return new Fr(node, empty, new Map([[sourceKey(database, table), empty]]), new Map());
   }
   const cols: Col[] = entries(columns, "A column spec").map(([name, spec]) => {
-    if (!spec || typeof spec !== "object" || !("rt" in spec)) fail("E-TYPE", `The column ${JSON.stringify(name)} needs a type from t.`);
+    if (!spec || typeof spec !== "object" || !("rt" in spec)) fail("E-TYPE", `Column ${JSON.stringify(name)} requires a type spec from t.`);
     return Object.freeze({ name: userName(name, "A column"), rt: (spec as TypeSpecImpl).rt });
   });
   if (cols.length === 0) fail("E-TYPE", "A table needs at least one column.");
@@ -1012,7 +1012,7 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
     value(this: Fr, ...args: unknown[]) {
       const exec = execOf(this);
       if (!exec) {
-        throw new ChdfError("E-OFFLINE", `${name}() needs a connection, and this frame has none.`, { suggestion: "Use sql() to compile it, or attach it with connection.attach(frame)." });
+        throw new ChdfError("E-OFFLINE", `${name}() requires a live connection, but this frame is offline.`, { suggestion: "Compile with sql(), or attach the frame via connection.attach(frame)." });
       }
       if (name === "collect") return exec.collect(this, args[0] as (ExecOptions & { readonly maxRows?: number }) | undefined);
       if (exec.terminal) return exec.terminal(name, this, args);

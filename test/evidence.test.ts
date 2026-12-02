@@ -37,7 +37,7 @@ test("L7 [fixture]: order-dependent operations require a total order and fail wi
   // Without grouping by sym, (ts, seq) is not unique across symbols -> E-ORDER with missing key hint.
   const across = refusal(() => trades.agg((r: any) => ({ f: r.px.first() })).sql())!;
   assert.equal(across.code, "E-ORDER");
-  assert.match(across.message, /^E-ORDER: The first of "px" depends on the order of rows, and its order by "ts", "seq", the frame's event time and tie-break, covers no key set with uniqueness evidence/);
+  assert.match(across.message, /^E-ORDER: first\("px"\) requires a total row order, but orderBy "ts", "seq" \(from the frame's eventTime and tieBreakSeq\) does not cover any unique key set/);
 
   // Each order-dependent aggregation compiles under a total order and fails under a partial order.
   const cases: [string, (r: any) => unknown, (r: any) => unknown][] = [
@@ -49,9 +49,9 @@ test("L7 [fixture]: order-dependent operations require a total order and fail wi
     assert.equal(compiled(trades.groupBy("sym").agg((r: any) => ({ m: partial(r) }))), "E-ORDER", kernel);
   }
   // Diagnostic suggests adding the missing key column to partition or order.
-  assert.match(across.message, /Add "sym" to the partition or to the order: with them it covers a key set that tells rows apart\.$/);
+  assert.match(across.message, /Add "sym" to the partition or orderBy to cover a unique key set\.$/);
   // Ordering by computed expressions alone covers no column key set.
-  assert.match(refusal(() => trades.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: [r.qty.add(1)] }) })).sql())!.message, /its order, by expressions alone, which name no column, covers no key set|its partition by "sym" and its order, by expressions alone, which name no column, cover no key set/);
+  assert.match(refusal(() => trades.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: [r.qty.add(1)] }) })).sql())!.message, /its expression-only orderBy \(which references no columns\) does not cover any unique key set|partition "sym" and its expression-only orderBy \(which references no columns\) do not cover any unique key set/);
   // Time bucketing coarsens `ts`, so bucketing on `ts` does not partition by exact `ts`.
   const grouped = tables().trades.groupBy(["sym", "ts"]).agg((r: any) => ({ q: r.qty.sum() }));
   assert.equal(refusal(() => grouped.resample("1h", { on: "ts" }).agg((r: any) => ({ f: r.q.first({ orderBy: "sym" }) })).ledger())?.code, "E-ORDER");
@@ -92,7 +92,7 @@ test("L7 [fixture]: order-dependent operations require a total order and fail wi
 test("S1 [fixture]: missing or non-total order produces consistent E-ORDER across builders, loaded plans, and catalogs", () => {
   const plain = tables().trades;
   const none = refusal(() => plain.agg((r: any) => ({ f: r.px.first() })).sql())!;
-  assert.equal(none.message, "E-ORDER: The first of \"px\" depends on the order of rows, and has none: no orderBy is given and the frame has no event time (S1). Pass orderBy, or declare eventTime with tieBreakSeq.");
+  assert.equal(none.message, 'E-ORDER: first("px") requires an explicit row order, but no orderBy was given and the frame has no eventTime role (S1). Pass orderBy, or declare eventTime and tieBreakSeq roles.');
   // Loaded plans resolve uniqueness evidence against the target catalog's roles.
   const plan = tables(SEQUENCED).trades.groupBy("sym").agg((r: any) => ({ f: r.px.first() }));
   const over = (roles: TableRoles): string => refusal(() => (catalog(snapshot(roles, NONE)) as any).frame(read(plan)).sql())?.code ?? "SQL";
@@ -101,7 +101,7 @@ test("S1 [fixture]: missing or non-total order produces consistent E-ORDER acros
   const bare = JSON.parse(canonicalize(plan.toIR() as never));
   delete bare.root.measures[0][1].options.orderBy;
   const unordered = refusal(() => (catalog(snapshot({ inferred: {}, annotated: SEQUENCED }, NONE)) as any).frame(loadPlan(JSON.stringify(bare), { mode: "safe" })).sql())!;
-  assert.equal(unordered.message, "E-ORDER: first() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5). Give it orderBy, or build the chain again: the builder writes the order in.");
+  assert.equal(unordered.message, "E-ORDER: first() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5). Pass orderBy explicitly, or rebuild the plan using frame builders.");
   // Builder chain and loaded plan produce identical E-ORDER messages.
   const chain = tables(SEQUENCED).trades.agg((r: any) => ({ f: r.px.first() }));
   assert.equal(refusal(() => (catalog(snapshot({ inferred: {}, annotated: SEQUENCED }, NONE)) as any).frame(read(chain)).sql())?.message, refusal(() => chain.sql())?.message);
@@ -116,9 +116,9 @@ test("S1 [fixture]: missing or non-total order produces consistent E-ORDER acros
 test("§8.4: annotated tieBreakSeq/uniqueOrder provide uniqueness evidence while inferred roles never do", () => {
   const ledger = (frame: any): Ledger => frame.ledger();
   const keyed = tables(SEQUENCED).trades.groupBy("sym").agg((r: any) => ({ f: r.px.first() }));
-  assert.deepEqual(ledger(keyed), { laws: [], entries: [{ verdict: "assumed", source: "role", what: 'tieBreakSeq "seq": no two rows share the entity keys "sym", the event time "ts" and the tie-break "seq"', verb: 1 }] });
+  assert.deepEqual(ledger(keyed), { laws: [], entries: [{ verdict: "assumed", source: "role", what: 'tieBreakSeq "seq": assumes rows are unique on entityKeys "sym", eventTime "ts" and tieBreakSeq "seq"', verb: 1 }] });
   const unique = tables({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true }).trades.select((r: any) => ({ d: r.px.shift(1, { by: "sym" }) }));
-  assert.deepEqual(ledger(unique).entries, [{ verdict: "assumed", source: "uniqueOrder", what: 'uniqueOrder: no two rows share the entity keys "sym" and the event time "ts"', verb: 1 }]);
+  assert.deepEqual(ledger(unique).entries, [{ verdict: "assumed", source: "uniqueOrder", what: 'uniqueOrder: assumes rows are unique on entityKeys "sym" and eventTime "ts"', verb: 1 }]);
   // Inferred roles supply default ordering (§8.5) but never uniqueness evidence.
   const guessed = tables({ tieBreakSeq: "seq" }, { eventTime: "ts", entityKeys: ["sym"] }).trades;
   assert.equal(compiled(guessed.groupBy("sym").agg((r: any) => ({ f: r.px.first() }))), "E-ORDER");
@@ -173,8 +173,8 @@ test("§8.3: expect() proves, checks, or assumes laws (failing with E-LAW otherw
   const plain = tables().trades;
   const ledger = (frame: any): Ledger => frame.ledger();
   assert.deepEqual(ledger(plain.expect(law.notNull("qty"))), { laws: [{ law: { kind: "notNull", columns: ["qty"] }, verdict: "proved" }], entries: [] });
-  assert.equal(refusal(() => plain.expect(law.notNull("note")).ledger())?.message, 'E-LAW: The law notNull("note") is not proved: the type of "note" can hold NULL. State it with { check: true } to have a query check it when the plan runs, or with { assume: true } to rely on it unverified, which the ledger records.');
-  assert.match(refusal(() => plain.expect(law.unique("sym")).sql())!.message, /^E-LAW: The law unique\("sym"\) is not proved: nothing proves a key set among those keys unique here \(an aggregation, distinct or the pick of the latest row proves one, and a join or a union that can repeat a row loses it\)\./);
+  assert.equal(refusal(() => plain.expect(law.notNull("note")).ledger())?.message, 'E-LAW: Law notNull("note") is not proved: "note" can be NULL. Pass { check: true } to verify it at runtime, or { assume: true } to rely on it unverified (recorded in the ledger).');
+  assert.match(refusal(() => plain.expect(law.unique("sym")).sql())!.message, /^E-LAW: Law unique\("sym"\) is not proved: no uniqueness proof covers these keys \(aggregation, distinct\(\), or latestBy\(\) establish uniqueness; joins or unions that can duplicate rows lose it\)\./);
   // Assumed laws record an entry in the ledger at the declaring verb index.
   assert.deepEqual(ledger(plain.filter((r: any) => r.qty.gt(1)).expect(law.unique("sym", "ts"), { assume: true })), {
     laws: [{ law: { kind: "unique", keys: ["sym", "ts"] }, verdict: "assumed" }],
@@ -213,21 +213,21 @@ test("§8.3: expect() proves, checks, or assumes laws (failing with E-LAW otherw
 
 test("§8.3: ledger records all unproved assumptions (laws, roles, unvalidated joinExpect, tieBreak, and as())", () => {
   const { trades, quotes } = tables();
-  assert.deepEqual(trades.join(quotes, { on: "sym", expect: "m:1", suffix: "_q" }).ledger().entries, [{ verdict: "assumed", source: "joinExpect", what: 'The join on "sym" expects m:1, and nothing validates it.', verb: 1 }]);
+  assert.deepEqual(trades.join(quotes, { on: "sym", expect: "m:1", suffix: "_q" }).ledger().entries, [{ verdict: "assumed", source: "joinExpect", what: 'Join on "sym" assumes m:1 cardinality without runtime validation.', verb: 1 }]);
   // Default m:m join cardinality makes no assumption.
   assert.deepEqual(trades.join(quotes, { on: "sym", suffix: "_q" }).ledger(), { laws: [], entries: [] });
   assert.deepEqual(trades.asofJoin(quotes, { on: ["sym"], time: ["ts", "ts"], tieBreak: "unique", suffix: "_q" }).ledger().entries.map((entry: { source: string }) => entry.source), ["tieBreak"]);
-  assert.deepEqual(trades.select((r: any) => ({ id: r.sym.as(t.UUID) })).ledger().entries, [{ verdict: "assumed", source: "as", what: 'An expression of "id" is taken to be UUID.', verb: 1 }]);
+  assert.deepEqual(trades.select((r: any) => ({ id: r.sym.as(t.UUID) })).ledger().entries, [{ verdict: "assumed", source: "as", what: 'Expression for "id" asserts type UUID via .as() without verification.', verb: 1 }]);
   // Right-side join branch assumptions appear after left-chain entries without a left-chain verb index.
   const laws = trades.expect(law.unique("sym"), { assume: true });
   const both = laws.join(quotes.expect(law.unique("sym"), { assume: true }), { on: "sym", expect: "1:1", suffix: "_q" }).ledger();
   assert.deepEqual(both.entries, [
     { verdict: "assumed", source: "law", what: 'unique("sym")', verb: 1 },
-    { verdict: "assumed", source: "joinExpect", what: 'The join on "sym" expects 1:1, and nothing validates it.', verb: 2 },
+    { verdict: "assumed", source: "joinExpect", what: 'Join on "sym" assumes 1:1 cardinality without runtime validation.', verb: 2 },
     { verdict: "assumed", source: "law", what: 'unique("sym")' },
   ]);
   // as() assumptions are tracked across select, join where, and latestBy orderBy.
-  assert.deepEqual(trades.select((r: any) => ({ a: r.sym.as(t.UUID), b: r.venue.as(t.UUID) })).ledger().entries.map((entry: { what: string }) => entry.what), ['An expression of "a" is taken to be UUID.', 'An expression of "b" is taken to be UUID.']);
+  assert.deepEqual(trades.select((r: any) => ({ a: r.sym.as(t.UUID), b: r.venue.as(t.UUID) })).ledger().entries.map((entry: { what: string }) => entry.what), ['Expression for "a" asserts type UUID via .as() without verification.', 'Expression for "b" asserts type UUID via .as() without verification.']);
   assert.equal(trades.join(quotes, { on: "sym", where: (l: any, r: any) => l.px.as(t.Float64).gt(r.px), suffix: "_q" }).ledger().entries[0].source, "as");
   assert.equal(trades.latestBy({ key: "sym", orderBy: [trades.c.px.as(t.Float64)] }).ledger().entries[0].source, "as");
   assert.deepEqual(both.laws, [{ law: { kind: "unique", keys: ["sym"] }, verdict: "assumed" }, { law: { kind: "unique", keys: ["sym"] }, verdict: "assumed" }]);
@@ -266,7 +266,7 @@ test("S10 [fixture]: latestBy() raises A-NONUNIQUE-ORDER without uniqueness evid
   assert.equal(compiled(byRole), "SQL");
   assert.deepEqual(byRole.advise(), []);
   assert.deepEqual(byRole.ledger().entries, [
-    { verdict: "assumed", source: "role", what: 'tieBreakSeq "seq": no two rows share the entity keys "sym", the event time "ts" and the tie-break "seq"', verb: 1 },
+    { verdict: "assumed", source: "role", what: 'tieBreakSeq "seq": assumes rows are unique on entityKeys "sym", eventTime "ts" and tieBreakSeq "seq"', verb: 1 },
   ]);
 
   // Partial order missing tieBreakSeq still lacks evidence -> A-NONUNIQUE-ORDER.

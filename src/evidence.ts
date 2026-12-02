@@ -68,10 +68,10 @@ function declared(facts: Facts): { keys: readonly string[]; source: "role" | "un
   const said = (key: "eventTime" | "entityKeys"): boolean => roles[key] !== undefined && !inferred.has(key);
   if (!said("eventTime") || (roles.entityKeys && !said("entityKeys"))) return [];
   const keys = [...(roles.entityKeys ?? []), roles.eventTime!];
-  const keyed = roles.entityKeys ? `the entity keys ${listed(roles.entityKeys)}, ` : "";
+  const keyed = roles.entityKeys ? `entityKeys ${listed(roles.entityKeys)}, ` : "";
   const out: { keys: readonly string[]; source: "role" | "uniqueOrder"; what: string }[] = [];
-  if (roles.tieBreakSeq !== undefined && !inferred.has("tieBreakSeq")) out.push({ keys: [...keys, roles.tieBreakSeq], source: "role", what: `tieBreakSeq ${quote(roles.tieBreakSeq)}: no two rows share ${keyed}the event time ${quote(roles.eventTime!)} and the tie-break ${quote(roles.tieBreakSeq)}` });
-  if (roles.uniqueOrder === true) out.push({ keys, source: "uniqueOrder", what: `uniqueOrder: no two rows share ${keyed ? `${keyed.slice(0, -2)} and ` : ""}the event time ${quote(roles.eventTime!)}` });
+  if (roles.tieBreakSeq !== undefined && !inferred.has("tieBreakSeq")) out.push({ keys: [...keys, roles.tieBreakSeq], source: "role", what: `tieBreakSeq ${quote(roles.tieBreakSeq)}: assumes rows are unique on ${keyed}eventTime ${quote(roles.eventTime!)} and tieBreakSeq ${quote(roles.tieBreakSeq)}` });
+  if (roles.uniqueOrder === true) out.push({ keys, source: "uniqueOrder", what: `uniqueOrder: assumes rows are unique on ${keyed ? `${keyed.slice(0, -2)} and ` : ""}eventTime ${quote(roles.eventTime!)}` });
   return out;
 }
 
@@ -99,19 +99,19 @@ function sites(root: Node, partition: readonly string[], out: Site[]): void {
     const node = part as Node;
     const keys = (by: readonly Node[]): string[] => by.flatMap((key) => columnOf(key) ?? []);
     if (node.kind === "shift") {
-      out.push({ what: `the shift of ${describe(node.arg)}`, partition: keys(node.by), orderBy: node.orderBy });
+      out.push({ what: `shift(${describe(node.arg)})`, partition: keys(node.by), orderBy: node.orderBy });
       todo.push([node.arg, within]);
       continue;
     }
     if (node.kind === "window") {
       const by = keys(node.scope.by);
-      if (node.scope.kind === "cum") out.push({ what: `the running ${describe(node.body)}`, partition: by, orderBy: node.scope.orderBy });
-      if (node.scope.kind === "roll" && node.scope.frame.kind === "rows") out.push({ what: `the rolling ${describe(node.body)} over rows`, partition: by, orderBy: node.scope.frame.orderBy });
+      if (node.scope.kind === "cum") out.push({ what: `cum() over ${describe(node.body)}`, partition: by, orderBy: node.scope.orderBy });
+      if (node.scope.kind === "roll" && node.scope.frame.kind === "rows") out.push({ what: `row-based roll() over ${describe(node.body)}`, partition: by, orderBy: node.scope.frame.orderBy });
       // A reduction inside a window is evaluated in the window's partition.
       todo.push([node.body, by]);
       continue;
     }
-    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `the ${node.kernel} of ${node.args[0] ? describe(node.args[0]) : "the rows"}`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}) });
+    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}) });
     for (const inner of Object.values(node)) todo.push([inner, within]);
   }
 }
@@ -281,12 +281,12 @@ function hold(
       result: { law, verdict: "assumed", verb },
       refused: new ChdfError(
         "E-LAW",
-        `The law ${text} is not proved: ${why}`,
+        `Law ${text} is not proved: ${why}`,
         {
           suggestion:
             atLeast === "checked"
-              ? "Causality is checked statically against declared roles and has no run-time query check (§8.2, §8.3); fix the findings or state it with { assume: true }."
-              : "Fix the findings reported by checkCausal(), or state it with { assume: true } to rely on it unverified, which the ledger records.",
+              ? "Causality is checked statically against declared roles and has no runtime query check (§8.2, §8.3); fix the findings or pass { assume: true }."
+              : "Fix the findings reported by checkCausal(), or pass { assume: true } to rely on it unverified (recorded in the ledger).",
         },
       ),
     };
@@ -295,18 +295,18 @@ function hold(
   let why: string;
   if (law.kind === "unique") {
     proved = unique.some((one) => one.verdict === "proved" && one.keys.every((key) => (law.keys as readonly string[]).includes(key)));
-    why = "nothing proves a key set among those keys unique here (an aggregation, distinct or the pick of the latest row proves one, and a join or a union that can repeat a row loses it)";
+    why = "no uniqueness proof covers these keys (aggregation, distinct(), or latestBy() establish uniqueness; joins or unions that can duplicate rows lose it)";
   } else {
     const nullable = law.columns.filter((name) => cols.find((col) => col.name === name)?.rt.nullable !== false);
     proved = !nullable.length;
-    why = `the type of ${listed(nullable)} can hold NULL`;
+    why = `${listed(nullable)} can be NULL`;
   }
   const set = law.kind === "unique" ? { keys: law.keys, verdict: (proved ? "proved" : atLeast) as Strength } : undefined;
   if (proved) return { result: { law, verdict: "proved", verb }, ...(set ? { set } : {}) };
   if (atLeast === "proved") {
     return {
       result: { law, verdict: "assumed", verb },
-      refused: new ChdfError("E-LAW", `The law ${text} is not proved: ${why}.`, { suggestion: "State it with { check: true } to have a query check it when the plan runs, or with { assume: true } to rely on it unverified, which the ledger records." }),
+      refused: new ChdfError("E-LAW", `Law ${text} is not proved: ${why}.`, { suggestion: "Pass { check: true } to verify it at runtime, or { assume: true } to rely on it unverified (recorded in the ledger)." }),
     };
   }
   if (atLeast === "checked") return { result: { law, verdict: "checked", pending: true, verb }, ...(set ? { set } : {}) };
@@ -350,7 +350,7 @@ export function prove(
     for (const site of found) {
       const order = site.orderBy.length ? site.orderBy.flatMap((key) => columnOf(key.expr) ?? []) : own.roles.eventTime !== undefined ? [own.roles.eventTime, ...(own.roles.tieBreakSeq !== undefined ? [own.roles.tieBreakSeq] : [])] : undefined;
       if (order === undefined) {
-        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} depends on the order of rows, and has none: no orderBy is given and the frame has no event time (S1).`, { suggestion: "Pass orderBy, or declare eventTime with tieBreakSeq." });
+        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires an explicit row order, but no orderBy was given and the frame has no eventTime role (S1).`, { suggestion: "Pass orderBy, or declare eventTime and tieBreakSeq roles." });
         continue;
       }
       if (site.partial) continue;
@@ -358,19 +358,19 @@ export function prove(
       // The order a builder wrote where none was given is the frame's event time and tie-break (§8.5), and is named so.
       const clock = own.roles.eventTime !== undefined ? [own.roles.eventTime, ...(own.roles.tieBreakSeq !== undefined ? [own.roles.tieBreakSeq] : [])] : [];
       const theirs = clock.length > 0 && site.orderBy.length === clock.length && site.orderBy.every((key, i) => key.expr.kind === "col" && key.expr.name === clock[i] && key.dir === "asc" && key.nulls === "last");
-      const named = `, the frame's event time${clock.length > 1 ? " and tie-break" : ""}${site.orderBy.length ? "" : " as no orderBy is given"},`;
-      const ordered = !order.length ? "its order, by expressions alone, which name no column," : `its order by ${listed(order)}${!site.orderBy.length || theirs ? named : ""}`;
+      const named = ` (from the frame's eventTime${clock.length > 1 ? " and tieBreakSeq" : ""}${site.orderBy.length ? "" : ", since no orderBy was given"})`;
+      const ordered = !order.length ? "its expression-only orderBy (which references no columns)" : `orderBy ${listed(order)}${!site.orderBy.length || theirs ? named : ""}`;
       const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
       const evidence = [...from.unique, ...roles];
       const best = cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(evidence, columns);
       if (!best) {
-        const within = site.partition.length ? `its partition by ${listed(site.partition)} and ${ordered} cover` : `${ordered} covers`;
+        const within = site.partition.length ? `partition ${listed(site.partition)} and ${ordered}` : ordered;
         // The key set it comes nearest to, and what it lacks of it: that is what would make it total.
         const near = evidence.map((one) => one.keys.filter((key) => !columns.has(key))).sort((a, b) => a.length - b.length)[0];
-        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} depends on the order of rows, and ${within} no key set with uniqueness evidence, so rows that tie can come in either order (S1).`, {
+        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires a total row order, but ${within} do${site.partition.length ? "" : "es"} not cover any unique key set, so ties are non-deterministic (S1).`, {
           suggestion: near
-            ? `Add ${listed(near)} to the partition or to the order: with them it covers a key set that tells rows apart.`
-            : "Order by columns that tell the rows of a partition apart, declare eventTime with tieBreakSeq, or state law.unique() of them with expect before this verb.",
+            ? `Add ${listed(near)} to the partition or orderBy to cover a unique key set.`
+            : "Order by columns that uniquely identify rows within each partition, declare eventTime with tieBreakSeq, or add expect(law.unique(...)) before this step.",
         });
       } else if (best.source) rely({ verdict: "assumed", source: best.source, what: best.what!, verb });
     }
@@ -393,14 +393,14 @@ export function prove(
       break;
     }
     case "join": {
-      if (node.expect !== "m:m" && !node.validate) rely({ verdict: "assumed", source: "joinExpect", what: `The join on ${listed(node.on)} expects ${node.expect}, and nothing validates it.`, verb });
+      if (node.expect !== "m:m" && !node.validate) rely({ verdict: "assumed", source: "joinExpect", what: `Join on ${listed(node.on)} assumes ${node.expect} cardinality without runtime validation.`, verb });
       // Where the right side's roles are what say its keys tell its rows apart, the join relies on them, as an order does (S7).
       const found = node.how === "inner" || node.how === "left" || node.how === "full" ? (inputs[1] && facts[1] ? meets(node, inputs[1], facts[1]) : undefined) : undefined;
       if (found?.source && node.expect !== "1:1" && node.expect !== "m:1") rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
       break;
     }
     case "asofJoin":
-      if (node.tieBreak === "unique") rely({ verdict: "assumed", source: "tieBreak", what: `The as-of join on ${listed(node.on)} says no two right rows share its keys and time (tieBreak: "unique").`, verb });
+      if (node.tieBreak === "unique") rely({ verdict: "assumed", source: "tieBreak", what: `asofJoin on ${listed(node.on)} assumes right-side rows are unique on join keys and time (tieBreak: "unique").`, verb });
       else if (inputs[1] && facts[1]) {
         const found = asofPicksUnique(node, inputs[1], facts[1]);
         if (found?.source) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
@@ -417,10 +417,10 @@ export function prove(
   // `.as(type)` states a type nothing checks, and a server function or a sql fragment is a node chdf cannot see into (§5.5):
   // wherever a verb holds an expression, named by the output it makes where it makes one.
   for (const [name, expr] of held(node)) {
-    const subject = name === undefined ? "An expression" : `An expression of ${quote(name)}`;
+    const subject = name === undefined ? "An expression" : `Expression for ${quote(name)}`;
     for (const part of typed(expr)) {
-      if (part.kind === "as") rely({ verdict: "assumed", source: "as", what: `${subject} is taken to be ${part.type}.`, verb });
-      else rely({ verdict: "opaque", source: part.kind === "call" ? "fn" : part.kind === "aggCall" ? "aggFn" : "sql", what: `${subject} rests on ${part.kind === "raw" ? "a sql fragment" : `the server ${part.kind === "call" ? "function" : "aggregate"} ${part.fn}`}, which chdf cannot see into.`, verb });
+      if (part.kind === "as") rely({ verdict: "assumed", source: "as", what: `${subject} asserts type ${part.type} via .as() without verification.`, verb });
+      else rely({ verdict: "opaque", source: part.kind === "call" ? "fn" : part.kind === "aggCall" ? "aggFn" : "sql", what: `${subject} uses ${part.kind === "raw" ? "a raw SQL fragment" : `opaque server ${part.kind === "call" ? "function" : "aggregate"} ${part.fn}`}, which chdf cannot analyze.`, verb });
     }
   }
   let totalOrder = false;
@@ -459,7 +459,7 @@ export function prove(
   return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder, ...(orderCols !== undefined ? { orderCols } : {}) });
 }
 
-const capital = (text: string): string => text[0]!.toUpperCase() + text.slice(1);
+const capital = (text: string): string => (/^[a-zA-Z]+\(/.test(text) ? text : text[0]!.toUpperCase() + text.slice(1));
 
 /** Every expression a node holds, with the output it makes where it makes one by name. Plans it reads are not looked into. */
 function held(node: PlanNode): (readonly [string | undefined, unknown])[] {

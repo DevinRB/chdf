@@ -50,13 +50,13 @@ const aggregates = (name: string, functions: Functions, depth = 0): boolean =>
  */
 export function checkFunction(name: string, aggregate: boolean, lists: ReadonlySet<Functions>, allowed = false): void {
   // A plan that arrived from outside names a function its reader allowed, and that is the check where no list is known (L11).
-  if (!lists.size && !allowed) fail("E-NAME", `${aggregate ? "aggFn" : "fn"}.${name} is held to the server's list of functions, and none is known here.`, { suggestion: "Make the frame from a catalog whose snapshot lists the server's functions: pull it again with chdf pull." });
+  if (!lists.size && !allowed) fail("E-NAME", `${aggregate ? "aggFn" : "fn"}.${name} requires validation against the server's function list, but this frame has no catalog function list.`, { suggestion: "Create the frame from a catalog snapshot that includes the server's functions (re-run chdf pull)." });
   for (const functions of lists) {
     const scalar = functions.scalar.has(name);
     const reduces = !scalar && aggregates(name, functions);
     if (aggregate ? reduces : scalar) continue;
-    if (scalar || reduces) fail("E-TYPE", `${name} is ${scalar ? "not an aggregate" : "an aggregate"} on this server.`, { suggestion: `Call it with ${scalar ? "fn" : "aggFn"}.${name}.` });
-    fail("E-NAME", `The server lists no function ${JSON.stringify(name)}.`, { suggestion: "Call a function the server lists, by the name it lists it under: names are case-sensitive here." });
+    if (scalar || reduces) fail("E-TYPE", `${name} is ${scalar ? "a scalar function, not an aggregate" : "an aggregate function, not a scalar"} on this server.`, { suggestion: `Call it with ${scalar ? "fn" : "aggFn"}.${name}.` });
+    fail("E-NAME", `Unknown server function ${JSON.stringify(name)}.`, { suggestion: "Use a function name present in the server's catalog (names are case-sensitive)." });
   }
 }
 

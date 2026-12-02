@@ -89,7 +89,7 @@ function tokens(strings: readonly string[]): Token[] {
         let value = "";
         let j = i + 1;
         for (;;) {
-          if (j >= text.length) fail("E-TYPE", `The formula ${JSON.stringify(whole)} has a ${c === "'" ? "string" : "quoted name"} that is not closed, at character ${from + 1} (spec §5.4).`, { suggestion: `End it with ${c}, and write ${c} inside it as ${c}${c}.` });
+          if (j >= text.length) fail("E-TYPE", `Formula ${JSON.stringify(whole)} has an unclosed ${c === "'" ? "string literal" : "quoted identifier"} at character ${from + 1} (spec §5.4).`, { suggestion: `Close it with ${c} (escape a literal ${c} as ${c}${c}).` });
           if (text[j] === c && text[j + 1] === c) (value += c), (j += 2);
           else if (text[j] === c) break;
           else value += text[j++];
@@ -108,14 +108,14 @@ function tokens(strings: readonly string[]): Token[] {
         i = j;
       } else {
         const op = OPS.find((one) => text.startsWith(one, i));
-        if (op === undefined) fail("E-TYPE", `The formula ${JSON.stringify(whole)} has ${JSON.stringify(c)} at character ${from + 1}, which no formula writes (spec §5.4).`, /[!&|]/.test(c) ? { suggestion: "Write not, and, or, between spaces." } : {});
+        if (op === undefined) fail("E-TYPE", `Formula ${JSON.stringify(whole)} contains unexpected character ${JSON.stringify(c)} at character ${from + 1} (spec §5.4).`, /[!&|]/.test(c) ? { suggestion: "Use the keywords not, and, or separated by spaces." } : {});
         push("op", op!, from);
         i += op!.length;
       }
     }
     at += text.length;
   });
-  out.push({ kind: "end", text: "the end", at, space: true });
+  out.push({ kind: "end", text: "end of formula", at, space: true });
   return out;
 }
 
@@ -126,10 +126,10 @@ export function parseFormula(strings: readonly string[]): Formula {
   let depth = 0;
   const peek = (): Token => list[k]!;
   const is = (text: string, kind: Token["kind"] = "op"): boolean => peek().kind === kind && peek().text === text;
-  const wrong = (why: string, suggestion = "A formula is written as spec/expr.ebnf says.", at = peek().at): never =>
-    fail("E-TYPE", `The formula ${JSON.stringify(shown(strings))} ${why}, at character ${at + 1} (spec §5.4).`, { suggestion });
+  const wrong = (why: string, suggestion = "Check the formula syntax in spec/expr.ebnf.", at = peek().at): never =>
+    fail("E-TYPE", `Formula ${JSON.stringify(shown(strings))} ${why} at character ${at + 1} (spec §5.4).`, { suggestion });
   const nested = <T>(fn: () => T): T => {
-    if (++depth > MAX_DEPTH) wrong(`is nested deeper than ${MAX_DEPTH}`);
+    if (++depth > MAX_DEPTH) wrong(`exceeds maximum nesting depth of ${MAX_DEPTH}`);
     const made = fn();
     depth--;
     return made;
@@ -138,9 +138,9 @@ export function parseFormula(strings: readonly string[]): Formula {
   const keyword = (text: string, before: boolean): number | undefined => {
     if (!is(text, "word")) return undefined;
     const { at } = peek();
-    if (before && !peek().space) wrong(`needs a space before ${text}`);
+    if (before && !peek().space) wrong(`requires a space before ${text}`);
     k++;
-    if (!peek().space) wrong(`needs a space after ${text}`);
+    if (!peek().space) wrong(`requires a space after ${text}`);
     return at;
   };
   const op = (name: string, at: number, ...args: Formula[]): Formula => ({ kind: "op", name, args, at });
@@ -167,9 +167,9 @@ export function parseFormula(strings: readonly string[]): Formula {
     const first = sum();
     if (!(peek().kind === "op" && COMPARE.has(peek().text))) return first;
     const { text, at } = list[k++]!;
-    if (is("=")) wrong("writes ==", "Equality is =.");
+    if (is("=")) wrong("uses '==' instead of '='", "Use '=' for equality.");
     const second = sum();
-    if (peek().kind === "op" && COMPARE.has(peek().text)) wrong("chains two comparisons", "Join them with and: a < b and b < c.");
+    if (peek().kind === "op" && COMPARE.has(peek().text)) wrong("chains multiple comparisons", "Combine comparisons with 'and', e.g. a < b and b < c.");
     return op(text, at, first, second);
   };
   const sum = (): Formula => left(product, "+", "-");
@@ -192,24 +192,24 @@ export function parseFormula(strings: readonly string[]): Formula {
     if (token.kind === "value") return k++, { kind: "value", index: token.index!, at };
     if (token.kind === "quoted") return k++, { kind: "name", text: token.text, at };
     if (token.kind === "word" && (token.text === "true" || token.text === "false")) return k++, { kind: "bool", text: token.text, at };
-    if (token.kind === "word" && token.text === "null") return notYet("null in a formula, which waits for lit(null, type),");
+    if (token.kind === "word" && token.text === "null") return notYet("null literals in formulas (pending lit(null, type))");
     if (is("(")) {
       k++;
       const inner = nested(disjunction);
-      if (!is(")")) wrong(`has ${peek().text} where ) closes a bracket`);
+      if (!is(")")) wrong(`has unexpected ${peek().text} where ')' was expected`);
       k++;
       return inner;
     }
-    if (token.kind !== "name" && token.kind !== "dotted") return wrong(token.kind === "end" ? "ends where a value goes" : `has ${token.text} where a value goes`);
+    if (token.kind !== "name" && token.kind !== "dotted") return wrong(token.kind === "end" ? "ended where a value was expected" : `has unexpected ${token.text} where a value was expected`);
     k++;
     if (!is("(")) {
-      if (token.kind === "dotted") wrong(`writes ${token.text}, and a formula has no member access`, "Call a built-in with its receiver first, such as str.lower(name); quote a name that has a dot in it.", at);
+      if (token.kind === "dotted") wrong(`uses member access ${token.text}, which is not supported in formulas`, "Pass the receiver as the first argument (e.g. str.lower(name)), or quote column names containing dots.", at);
       return { kind: "name", text: token.text, at };
     }
     if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !FN.test(token.text)) {
       const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS]);
-      fail("E-NAME", `The formula ${JSON.stringify(shown(strings))} calls ${token.text}, which is no built-in, at character ${at + 1} (spec §5.4).`, {
-        suggestion: `${near ? `Did you mean ${near}? ` : ""}A method of an expression is called on the formula, expr\`x\`.${token.text}(), and a server function is fn.${token.text}.`,
+      fail("E-NAME", `Formula ${JSON.stringify(shown(strings))} calls unknown function ${token.text} at character ${at + 1} (spec §5.4).`, {
+        suggestion: `${near ? `Did you mean ${near}? ` : ""}Call expression methods on the result (expr\`x\`.${token.text}()), or prefix server functions with fn.${token.text}.`,
       });
     }
     k++;
@@ -218,13 +218,13 @@ export function parseFormula(strings: readonly string[]): Formula {
       if (!is(")")) for (made.push(disjunction()); is(","); k++, made.push(disjunction()));
       return made;
     });
-    if (!is(")")) wrong(`has ${peek().text} where , or ) goes`);
+    if (!is(")")) wrong(`has unexpected ${peek().text} where ',' or ')' was expected`);
     k++;
     return { kind: "call", name: token.text, args, at };
   };
   if (peek().kind === "end") wrong("is empty");
   const tree = disjunction();
-  if (peek().kind !== "end") wrong(`has ${peek().text} after its end`);
+  if (peek().kind !== "end") wrong(`has unexpected trailing token ${peek().text}`);
   return tree;
 }
 
@@ -302,14 +302,14 @@ function hasReduction(node: Formula, values: readonly unknown[]): boolean {
 
 /** Evaluate a parsed formula tree against `scope` (a frame's columns, JOINED, or undefined). */
 function evalFormula(tree: Formula, whole: string, values: readonly unknown[], scope: FormulaScope, predicate: boolean): Ex {
-  const what = `The formula ${whole}`;
+  const what = `Formula ${whole}`;
   const column = (name: string): Ex => {
     if (scope === undefined) return new Ex(Object.freeze({ kind: "col", name: ident(name) }), "row", ANY, false);
-    if (scope === JOINED) return fail("E-NAME", `In a join's condition ${what} names ${JSON.stringify(name)}, which says no side.`, { suggestion: "Interpolate the column from its side: ${l.x} or ${r.x}." });
+    if (scope === JOINED) return fail("E-NAME", `Column ${JSON.stringify(name)} in join condition formula ${whole} does not specify left or right side.`, { suggestion: "Interpolate the column from its side: ${l.x} or ${r.x}." });
     const cols = scope as Names;
     if (Object.hasOwn(cols, name) && cols[name] instanceof Ex) return cols[name] as Ex;
     const near = nearest(name, Object.keys(cols));
-    return fail("E-NAME", `${what} names ${JSON.stringify(name)}, which this frame does not have.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+    return fail("E-NAME", `${what} references unknown column ${JSON.stringify(name)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
   };
   // The tree is no deeper than parseFormula allows, so building it by recursion is bounded (L13).
   const build = (node: Formula): Part => {
@@ -327,9 +327,9 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         if (node.name.startsWith("fn.")) return serverCall(node.name.slice(3), args.map((arg) => (arg instanceof Ex ? arg : valueOf(arg))), false);
         if (REDUCTION_SET.has(node.name)) return buildReduction(node.name, args);
         const name = node.name as keyof typeof BUILTINS;
-        if (name === "arr.map" || name === "arr.filter") return fail("E-TYPE", `${name} takes a function, which a formula does not write (spec §5.4).`, { suggestion: `Call it on the formula: expr\`xs\`.${name}((x) => ...).` });
+        if (name === "arr.map" || name === "arr.filter") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
         const [receiver, ...rest] = args;
-        if (receiver === undefined) return fail("E-TYPE", `${name} takes its receiver first in a formula: ${name}(x${BUILTINS[name].args.length ? ", ..." : ""}).`);
+        if (receiver === undefined) return fail("E-TYPE", `${name} requires its receiver as the first argument in a formula: ${name}(x${BUILTINS[name].args.length ? ", ..." : ""}).`);
         const on = alone(receiver, `The receiver of ${name}`) as unknown as Record<string, Methods>;
         const [space, method] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];
         const given = rest.map((arg) => (arg instanceof Ex ? arg : valueOf(arg)));
