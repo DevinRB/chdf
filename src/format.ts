@@ -272,6 +272,72 @@ function shouldBreakSelect(tokens: readonly Tok[], selectIdx: number): boolean {
   return items > 2 || len > 88;
 }
 
+/** Decide whether a `GROUP BY` / `ORDER BY` list should break onto 2-space indented lines. */
+function shouldBreakList(tokens: readonly Tok[], idx: number, maxLen = 88, multiMaxLen = 78): boolean {
+  let k = idx + 2;
+  if (k >= tokens.length || isClauseStop(tokens, k)) return false;
+  let prev = tokens[idx + 1]!;
+  let depth = 0;
+  let items = 1;
+  let len = tokens[idx]!.text.length + 1 + prev.text.length;
+  while (k < tokens.length) {
+    const t = tokens[k]!;
+    if (depth === 0 && isClauseStop(tokens, k)) break;
+    len += (needsSpace(prev, t) ? 1 : 0) + t.text.length;
+    prev = t;
+    if (t.kind === "lparen") {
+      if (isSubqueryOpen(tokens, k)) return true;
+      depth++;
+    } else if (t.kind === "lbracket") {
+      depth++;
+    } else if (t.kind === "rparen" || t.kind === "rbracket") {
+      if (depth > 0) depth--;
+    } else if (depth === 0 && t.kind === "comma") {
+      items++;
+      if (items >= 3) return true;
+    }
+    if (len > maxLen || (items > 1 && len > multiMaxLen)) return true;
+    k++;
+  }
+  return items >= 3 || (items > 1 ? len > multiMaxLen : len > maxLen);
+}
+
+/** True if a `WHERE`/`HAVING` clause is a single long `(... AND ...)` wrapped in outer parens with top-level `AND` (and no `OR`). */
+function shouldBreakWrappedAnd(tokens: readonly Tok[], idx: number, maxLen = 78): boolean {
+  let k = idx + 1;
+  if (tokens[k]?.kind !== "lparen" || isSubqueryOpen(tokens, k)) return false;
+  let prev = tokens[idx]!;
+  let len = prev.text.length;
+  let depth = 0;
+  let hasAnd = false;
+  let inBetween = false;
+  let closedAt = -1;
+  while (k < tokens.length) {
+    const t = tokens[k]!;
+    if (depth === 0 && closedAt >= 0) {
+      return isClauseStop(tokens, k) ? hasAnd && len > maxLen : false;
+    }
+    len += (needsSpace(prev, t) ? 1 : 0) + t.text.length;
+    prev = t;
+    if (t.kind === "lparen" || t.kind === "lbracket") {
+      depth++;
+    } else if (t.kind === "rparen" || t.kind === "rbracket") {
+      if (depth > 0) depth--;
+      if (depth === 0) closedAt = k;
+    } else if (depth === 1 && t.kind === "word") {
+      if (t.upper === "BETWEEN") inBetween = true;
+      else if (t.upper === "AND") {
+        if (inBetween) inBetween = false;
+        else hasAnd = true;
+      } else if (t.upper === "OR") {
+        return false;
+      }
+    }
+    k++;
+  }
+  return closedAt >= 0 && hasAnd && len > maxLen;
+}
+
 function needsSpace(prev: Tok, curr: Tok): boolean {
   if (curr.kind === "comma" || curr.kind === "rparen" || curr.kind === "rbracket" || curr.text === ";" || curr.text === "." || curr.text === "::") {
     return false;
@@ -300,7 +366,8 @@ interface SqlScope {
   readonly isSubquery: boolean;
   parenDepth: number;
   clause: string;
-  breakSelect: boolean;
+  breakList: boolean;
+  whereAndDepth: number;
   inBetween: boolean;
   hasContent: boolean;
 }
@@ -332,7 +399,8 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
     isSubquery: false,
     parenDepth: 0,
     clause: "INIT",
-    breakSelect: false,
+    breakList: false,
+    whereAndDepth: 0,
     inBetween: false,
     hasContent: false,
   }];
@@ -374,7 +442,8 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
           isSubquery: true,
           parenDepth: 0,
           clause: "INIT",
-          breakSelect: false,
+          breakList: false,
+          whereAndDepth: 0,
           inBetween: false,
           hasContent: false,
         });
@@ -417,7 +486,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
     if (scope.parenDepth === 0) {
       if (tok.kind === "comma") {
         emitTok(i, "tight");
-        if (scope.clause === "SELECT" && scope.breakSelect) {
+        if ((scope.clause === "SELECT" || scope.clause === "GROUP" || scope.clause === "ORDER") && scope.breakList) {
           pendingIndent = scope.indent + 2;
         } else if (scope.clause === "WITH") {
           pendingIndent = scope.indent;
@@ -438,13 +507,13 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
         if (u === "SELECT") {
           scope.clause = "SELECT";
           scope.inBetween = false;
-          scope.breakSelect = shouldBreakSelect(tokens, i);
+          scope.breakList = shouldBreakSelect(tokens, i);
           emitTok(i, scope.hasContent ? "newline" : "normal", scope.indent);
           if (tokens[i + 1]?.kind === "word" && (tokens[i + 1]!.upper === "DISTINCT" || tokens[i + 1]!.upper === "ALL")) {
             i++;
             emitTok(i, "space");
           }
-          if (scope.breakSelect && i + 1 < tokens.length && !isClauseStop(tokens, i + 1)) {
+          if (scope.breakList && i + 1 < tokens.length && !isClauseStop(tokens, i + 1)) {
             pendingIndent = scope.indent + 2;
           }
           continue;
@@ -465,6 +534,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
         if (u === "FROM" || u === "PREWHERE" || u === "WHERE" || u === "HAVING" || u === "LIMIT" || u === "OFFSET" || u === "SETTINGS" || u === "QUALIFY") {
           scope.clause = u === "PREWHERE" ? "WHERE" : u;
           scope.inBetween = false;
+          scope.whereAndDepth = (scope.clause === "WHERE" || scope.clause === "HAVING") && shouldBreakWrappedAnd(tokens, i) ? 1 : 0;
           emitTok(i, "newline", scope.indent);
           continue;
         }
@@ -479,9 +549,13 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
         if ((u === "GROUP" || u === "ORDER") && tokens[i + 1]?.kind === "word" && tokens[i + 1]!.upper === "BY") {
           scope.clause = u;
           scope.inBetween = false;
+          scope.breakList = shouldBreakList(tokens, i);
           emitTok(i, "newline", scope.indent);
           i++;
           emitTok(i, "space");
+          if (scope.breakList && i + 1 < tokens.length && !isClauseStop(tokens, i + 1)) {
+            pendingIndent = scope.indent + 2;
+          }
           continue;
         }
 
@@ -496,18 +570,22 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
           }
           continue;
         }
+      }
+    }
 
-        if (scope.clause === "WHERE" || scope.clause === "HAVING") {
-          if (u === "BETWEEN") {
-            scope.inBetween = true;
-          } else if (u === "AND") {
-            if (scope.inBetween) {
-              scope.inBetween = false;
-            } else {
-              emitTok(i, "newline", scope.indent + 2);
-              continue;
-            }
-          }
+    if (
+      tok.kind === "word" &&
+      (scope.clause === "WHERE" || scope.clause === "HAVING") &&
+      scope.parenDepth === scope.whereAndDepth
+    ) {
+      if (tok.upper === "BETWEEN") {
+        scope.inBetween = true;
+      } else if (tok.upper === "AND") {
+        if (scope.inBetween) {
+          scope.inBetween = false;
+        } else {
+          emitTok(i, "newline", scope.indent + 2);
+          continue;
         }
       }
     }
@@ -633,6 +711,81 @@ function isRightAligned(dtype: ChDtype): boolean {
 
 const truncateCell = (s: string, max: number): string => (s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`);
 
+function parseEnumVariantCount(text: string, openParen: number): { readonly count: number; readonly closeParen: number } | undefined {
+  const n = text.length;
+  let j = openParen + 1;
+  let count = 0;
+  const skipWs = (): void => { while (j < n && isWs(text.charCodeAt(j))) j++; };
+
+  while (j < n) {
+    skipWs();
+    if (j >= n || text[j] !== "'") return undefined;
+    const strEnd = scanQuoted(text, j, "'");
+    if (strEnd >= n) return undefined;
+    j = strEnd;
+    skipWs();
+    if (j < n && text[j] === "=") {
+      j++;
+      skipWs();
+      if (j < n && (text[j] === "-" || text[j] === "+")) j++;
+      const numStart = j;
+      while (j < n && isDigit(text.charCodeAt(j))) j++;
+      if (j === numStart) return undefined;
+      skipWs();
+    }
+    count++;
+    if (j < n && text[j] === ",") {
+      j++;
+      continue;
+    }
+    if (j < n && text[j] === ")") {
+      return { count, closeParen: j };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Compact verbose closed `Enum8('a' = 1, ...)` / `Enum16(...)` definitions into `Enum8(N)` / `Enum16(N)`
+ * while preserving outer wrappers such as `Nullable(...)`, `LowCardinality(...)`, `Array(...)`, and `Map(...)`.
+ */
+export function compactTypeLabel(typeText: string): string {
+  if (!typeText.includes("Enum")) return typeText;
+  let out = "";
+  let i = 0;
+  const n = typeText.length;
+  while (i < n) {
+    const ch = typeText[i]!;
+    if (ch === "'" || ch === "`" || ch === '"') {
+      const end = scanQuoted(typeText, i, ch);
+      out += typeText.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (
+      ch === "E" &&
+      (i === 0 || !isIdentCont(typeText.charCodeAt(i - 1))) &&
+      typeText.startsWith("Enum", i)
+    ) {
+      let headEnd = i + 4;
+      if (typeText.startsWith("16", headEnd)) headEnd += 2;
+      else if (typeText[headEnd] === "8") headEnd += 1;
+      if (typeText[headEnd] === "(") {
+        const parsed = parseEnumVariantCount(typeText, headEnd);
+        if (parsed !== undefined) {
+          out += `${typeText.slice(i, headEnd)}(${parsed.count})`;
+          i = parsed.closeParen + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function formatElapsed(ms: number): string {
   if (ms >= 1000) return `${(ms / 1000).toFixed(2).replace(/\.?0+$/, "")} s`;
   return `${ms >= 100 ? Math.round(ms) : trimZero(ms.toFixed(1))} ms`;
@@ -657,7 +810,7 @@ export function formatTablePreview(table: PreviewableTable, options?: TablePrevi
 
   if (colCount > 0) {
     const headers = table.columns.map((c) => truncateCell(c.name, maxColWidth));
-    const types = showTypes ? table.columns.map((c) => truncateCell(c.typeText, maxColWidth)) : [];
+    const types = showTypes ? table.columns.map((c) => truncateCell(compactTypeLabel(c.typeText), maxColWidth)) : [];
     const right = table.columns.map((c) => isRightAligned(c.dtype));
     const cols = table.columns.map((c) => table.col(c.name as never));
     const body: string[][] = Array.from({ length: shown }, (_, r) =>
@@ -707,7 +860,8 @@ export function formatTablePreview(table: PreviewableTable, options?: TablePrevi
 
 function formatRType(rt: RType): string {
   if (!rt.text) return rt.kind === "any" ? "Any" : rt.kind === "opaque" ? "Opaque" : rt.kind;
-  return rt.nullable && !rt.text.startsWith("Nullable(") ? `Nullable(${rt.text})` : rt.text;
+  const text = compactTypeLabel(rt.text);
+  return rt.nullable && !text.startsWith("Nullable(") ? `Nullable(${text})` : text;
 }
 
 function formatDurationShort(d: Duration): string {
@@ -837,11 +991,11 @@ export function formatCompiledSummary(compiled: CompiledLike): string {
   if (compiled.params.length > 0) {
     lines.push("Params:");
     for (const p of compiled.params) {
-      lines.push(`  ${p.name} (${p.type}) = ${formatParamVal(p.type, p.value)}`);
+      lines.push(`  ${p.name} (${compactTypeLabel(p.type)}) = ${formatParamVal(p.type, p.value)}`);
     }
   }
   if (compiled.unbound && compiled.unbound.length > 0) {
-    lines.push(`Unbound: ${compiled.unbound.map((u) => `${u.name} (${u.type}${u.required ? "" : ", optional"})`).join(", ")}`);
+    lines.push(`Unbound: ${compiled.unbound.map((u) => `${u.name} (${compactTypeLabel(u.type)}${u.required ? "" : ", optional"})`).join(", ")}`);
   }
   return lines.join("\n");
 }

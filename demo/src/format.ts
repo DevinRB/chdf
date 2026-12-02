@@ -710,7 +710,7 @@ export function formatTelemetryLine(state: TelemetryState): string {
       if (rowsRead !== undefined) {
         if (tableRows > 0n && rowsRead > 0n && tableRows > rowsRead * 4n) {
           parts.push(
-            `pruned ${formatHumanCount(tableRows)} -> ${formatExactInt(rowsRead)} rows${bytesPart} in ${formatElapsedMs(state.elapsedMs)}`,
+            `pruned ${formatHumanCount(tableRows)} \u2192 ${formatExactInt(rowsRead)} rows${bytesPart} in ${formatElapsedMs(state.elapsedMs)}`,
           );
         } else {
           parts.push(`scanned ${formatExactInt(rowsRead)} rows${bytesPart} in ${formatElapsedMs(state.elapsedMs)}`);
@@ -764,6 +764,193 @@ export function formatTelemetryLine(state: TelemetryState): string {
       return parts.join(" · ");
     }
   }
+}
+
+// ---- Granule-pruning gauge, enum display folding & table micro-helpers ------
+
+export interface TelemetryGaugeInfo {
+  readonly scannedRatio: number;
+  readonly overBudget?: boolean;
+  readonly capRatio?: number;
+  readonly pctLabel: string;
+  readonly title: string;
+}
+
+/**
+ * Format the fraction of table rows scanned concisely (`<0.001%`, `0.001%`, `1.2%`, `100%`).
+ */
+export function formatPrunedPercent(rowsRead: number | bigint, tableRows: number | bigint): string {
+  const num = Number(rowsRead);
+  const den = Number(tableRows);
+  if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0 || num <= 0) return "0%";
+  const pct = (num / den) * 100;
+  if (pct < 0.001) return "<0.001%";
+  if (pct < 0.01) return `${pct.toFixed(3)}%`;
+  if (pct < 0.1) return `${pct.toFixed(2)}%`;
+  if (pct < 9.95) return `${pct.toFixed(1)}%`;
+  if (pct >= 99.95) return "100%";
+  return `${Math.round(pct)}%`;
+}
+
+/**
+ * Derive structured parameters for the inline `.telemetry-bar` pruning gauge SVG on
+ * pruned live runs (`0.001%`) and `budget-stop` refusals (`224× cap`).
+ */
+export function describeTelemetryGauge(state: TelemetryState): TelemetryGaugeInfo | null {
+  if (state.mode === "live") {
+    const tableRows = state.tableRows !== undefined ? toBigInt(state.tableRows) : 0n;
+    const rowsRead = state.rowsRead !== undefined ? toBigInt(state.rowsRead) : undefined;
+    if (tableRows <= 0n || rowsRead === undefined || rowsRead < 0n) return null;
+    const rawRatio = Number(rowsRead) / Number(tableRows);
+    const scannedRatio = Math.max(0, Math.min(1, Number.isFinite(rawRatio) ? rawRatio : 0));
+    const pctLabel = formatPrunedPercent(rowsRead, tableRows);
+    const title = `Scanned ${formatExactInt(rowsRead)} of ${formatHumanCount(tableRows)} rows (${pctLabel})`;
+    return { scannedRatio, pctLabel, title };
+  }
+
+  if (state.mode === "budget-stop") {
+    const est = toBigInt(state.estimatedRows);
+    if (est <= 0n) return null;
+    const cap = state.budgetRows !== undefined ? toBigInt(state.budgetRows) : 0n;
+    if (cap > 0n) {
+      const mult = Number(est) / Number(cap);
+      const pctLabel =
+        mult >= 10 ? `${Math.round(mult)}× cap` : mult >= 1 ? `${mult.toFixed(1)}× cap` : `${formatPrunedPercent(est, cap)} cap`;
+      const capRatio = Math.max(0.01, Math.min(0.85, Number(cap) / Number(est)));
+      const title = `Refused before scan: estimated ${formatExactInt(est)} rows vs ${formatHumanCount(cap)} budget (${pctLabel})`;
+      return { scannedRatio: 1, overBudget: true, capRatio, pctLabel, title };
+    }
+    return {
+      scannedRatio: 1,
+      overBudget: true,
+      capRatio: 0.12,
+      pctLabel: "over cap",
+      title: `Refused before scan: estimated ${formatExactInt(est)} rows`,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Collapse long ClickHouse Enum parameter placeholders (e.g. `{_chdf_p0:Enum8('A' = 1, ...)}`)
+ * to `{_chdf_p0:Enum8(23)}` for display without altering raw SQL or source-map offsets.
+ */
+export function foldEnumInToken(token: string): { readonly short: string; readonly full: string } | null {
+  if (token.length <= 56 || !token.startsWith("{") || !token.endsWith("}")) return null;
+  const colon = token.indexOf(":");
+  if (colon <= 1) return null;
+  const name = token.slice(1, colon);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return null;
+  const typePart = token.slice(colon + 1, -1);
+  if (!/\bEnum(?:8|16)\(/.test(typePart)) return null;
+
+  let out = "";
+  let cursor = 0;
+  let replaced = false;
+  const re = /\b(Enum(?:8|16))\(/g;
+  for (;;) {
+    re.lastIndex = cursor;
+    const m = re.exec(typePart);
+    if (!m) break;
+    const start = m.index;
+    const open = start + m[1]!.length;
+    let i = open + 1;
+    let quote: string | null = null;
+    let depth = 1;
+    let commas = 0;
+    let hasContent = false;
+    while (i < typePart.length && depth > 0) {
+      const ch = typePart[i]!;
+      if (quote !== null) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) {
+          if (typePart[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          quote = null;
+        }
+      } else if (ch === "'") {
+        quote = "'";
+        hasContent = true;
+      } else if (ch === "(") {
+        depth++;
+        hasContent = true;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) break;
+      } else if (ch === "," && depth === 1) {
+        commas++;
+      } else if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+        hasContent = true;
+      }
+      i++;
+    }
+    if (depth !== 0) return null;
+    const members = hasContent ? commas + 1 : 0;
+    out += typePart.slice(cursor, start) + `${m[1]!}(${members})`;
+    cursor = i + 1;
+    replaced = true;
+  }
+
+  if (!replaced) return null;
+  out += typePart.slice(cursor);
+  const short = `{${name}:${out}}`;
+  if (short.length >= token.length) return null;
+  return { short, full: token };
+}
+
+const MIDNIGHT_UTC_RE = /^(-?\d{4,}-\d{2}-\d{2})([T ]00:00:00(?:\.0+)?(?:Z|\+00:00)?)$/;
+
+/**
+ * Split a formatted midnight-UTC ISO timestamp into its date prefix and muted time suffix
+ * (`"2024-01-01T00:00:00Z"` -> `{ date: "2024-01-01", suffix: "T00:00:00Z" }`).
+ */
+export function splitMidnightUtc(formatted: string): { readonly date: string; readonly suffix: string } | null {
+  const m = MIDNIGHT_UTC_RE.exec(formatted.trim());
+  if (!m) return null;
+  return { date: m[1]!, suffix: m[2]! };
+}
+
+/**
+ * Return `true` when a column has at least one non-null timestamp and every non-null value
+ * falls on midnight UTC (`00:00:00Z`), allowing results tables to visually mute the suffix.
+ */
+export function detectUniformMidnightUtc(values: readonly unknown[]): boolean {
+  let seen = 0;
+  for (const v of values) {
+    if (v === null || v === undefined) continue;
+    let text: string;
+    if (typeof v === "string") {
+      text = v;
+    } else if (isInstantValue(v)) {
+      text = v.toISOString();
+    } else if (v instanceof Date) {
+      text = Number.isNaN(v.getTime()) ? "" : v.toISOString();
+    } else {
+      return false;
+    }
+    if (!splitMidnightUtc(text)) return false;
+    seen++;
+  }
+  return seen > 0;
+}
+
+const NON_MICRO_BAR_COL_RE = /year|id$|_id$|code|zip|port|rank/i;
+
+/**
+ * Return `true` when a numeric ClickHouse column is suitable for subtle inline micro-bars
+ * (excluding identifier, year, code, zip, port, and rank columns).
+ */
+export function shouldShowMicroBar(colName: string, typeText: string): boolean {
+  if (!typeText.trim()) return false;
+  if (NON_MICRO_BAR_COL_RE.test(colName)) return false;
+  const base = unwrapDtypeFlags(parseDtype(typeText)).inner;
+  return base.kind === "int" || base.kind === "float" || base.kind === "decimal";
 }
 
 // ---- Canonical source human annotations -------------------------------------
