@@ -22,6 +22,7 @@ import type {
   ExecOptions,
   FrameInfo,
   FrameRoles,
+  ModelDescription,
   NodePath,
   ParameterOptions,
   Profile,
@@ -180,6 +181,7 @@ export interface CompileOutcome {
   readonly compiledSummary?: string;
   readonly sealPreview?: SealOutput;
   readonly sealError?: string;
+  readonly models?: readonly ModelDescription[];
   readonly consoleText?: string;
   readonly error?: SandboxError;
 }
@@ -1203,7 +1205,22 @@ const SHADOWED_GLOBALS = [
   "self",
 ] as const;
 
-function buildSandboxBindings(db: unknown, conn: unknown): { readonly names: readonly string[]; readonly values: readonly unknown[] } {
+function buildSandboxBindings(
+  db: unknown,
+  conn: unknown,
+  onModel?: (desc: ModelDescription) => void,
+): { readonly names: readonly string[]; readonly values: readonly unknown[] } {
+  const createModelWrapped = onModel
+    ? (...args: Parameters<typeof createModel>) => {
+        const built = (createModel as (...a: unknown[]) => ReturnType<typeof createModel>)(...args);
+        try {
+          onModel(built.describe());
+        } catch {
+          // Best-effort metadata capture
+        }
+        return built;
+      }
+    : createModel;
   const entries: readonly (readonly [string, unknown])[] = [
     ["db", db],
     ["conn", conn],
@@ -1220,8 +1237,8 @@ function buildSandboxBindings(db: unknown, conn: unknown): { readonly names: rea
     ["ts", ts],
     ["exact", exact],
     ["toLocal", toLocal],
-    ["createModel", createModel],
-    ["defineModel", createModel],
+    ["createModel", createModelWrapped],
+    ["defineModel", createModelWrapped],
     ["summarize", summarize],
     ["rollup", rollup],
     ["validateRequest", validateRequest],
@@ -1399,19 +1416,26 @@ export function evaluateOffline(
       },
     });
 
-    const { names, values } = buildSandboxBindings(wrappedDb, offlineConnProxy);
+    const capturedModels: ModelDescription[] = [];
+    const { names, values } = buildSandboxBindings(wrappedDb, offlineConnProxy, (descObj) => {
+      capturedModels.push(descObj);
+    });
     const runner = new Function(...names, `"use strict";\n${body}`);
     const result: unknown = runner(...values);
     const catalogInfo = offlineCatalog.info();
+    const withModels = (out: CompileOutcome): CompileOutcome =>
+      capturedModels.length ? { ...out, models: capturedModels } : out;
 
     if (result instanceof Fr) {
-      return compileFrameDetails(
-        result,
-        catalogInfo,
-        catalogVersion,
-        { kind: "frame", frame: result as unknown as AnyFrame },
-        startMs,
-        boundParams,
+      return withModels(
+        compileFrameDetails(
+          result,
+          catalogInfo,
+          catalogVersion,
+          { kind: "frame", frame: result as unknown as AnyFrame },
+          startMs,
+          boundParams,
+        ),
       );
     }
 
@@ -1429,7 +1453,7 @@ export function evaluateOffline(
       switch (method) {
         case "values": {
           const previewFrame = buildValuesPreviewFrame(baseFr, args[0], args[1] as ValuesOptions | undefined);
-          return compileFrameDetails(previewFrame, catalogInfo, catalogVersion, action, startMs, boundParams);
+          return withModels(compileFrameDetails(previewFrame, catalogInfo, catalogVersion, action, startMs, boundParams));
         }
         case "describe": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
@@ -1437,17 +1461,19 @@ export function evaluateOffline(
             boundBase,
             args[0] as DescribeOptions<Record<string, never>> | undefined,
           );
-          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
-            rawSql: descSql,
-            compiled: descCompiled,
-            noMap: true,
-          });
+          return withModels(
+            compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
+              rawSql: descSql,
+              compiled: descCompiled,
+              noMap: true,
+            }),
+          );
         }
         case "head":
         case "show": {
           const n = args[0] === undefined ? 10 : Number(args[0]);
           const limited = Number.isSafeInteger(n) && n >= 0 ? baseFr.limit(n + 1) : baseFr;
-          return compileFrameDetails(limited, catalogInfo, catalogVersion, action, startMs, boundParams);
+          return withModels(compileFrameDetails(limited, catalogInfo, catalogVersion, action, startMs, boundParams));
         }
         case "collect": {
           const opts = args[0] as { readonly maxRows?: number } | undefined;
@@ -1455,47 +1481,53 @@ export function evaluateOffline(
             opts?.maxRows !== undefined && Number.isSafeInteger(opts.maxRows) && opts.maxRows >= 0
               ? baseFr.limit(opts.maxRows + 1)
               : baseFr;
-          return compileFrameDetails(target, catalogInfo, catalogVersion, action, startMs, boundParams);
+          return withModels(compileFrameDetails(target, catalogInfo, catalogVersion, action, startMs, boundParams));
         }
         case "scalar": {
-          return compileFrameDetails(baseFr.limit(1), catalogInfo, catalogVersion, action, startMs, boundParams);
+          return withModels(compileFrameDetails(baseFr.limit(1), catalogInfo, catalogVersion, action, startMs, boundParams));
         }
         case "estimate": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
           const compiled = boundBase.sql();
-          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
-            rawSql: `EXPLAIN ESTIMATE ${compiled.sql}`,
-            compiled,
-            noMap: true,
-          });
+          return withModels(
+            compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
+              rawSql: `EXPLAIN ESTIMATE ${compiled.sql}`,
+              compiled,
+              noMap: true,
+            }),
+          );
         }
         case "explain": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
           const compiled = boundBase.sql();
           const indexes = (args[0] as { readonly indexes?: boolean } | undefined)?.indexes === true;
-          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
-            rawSql: `${indexes ? "EXPLAIN indexes = 1" : "EXPLAIN"} ${compiled.sql}`,
-            compiled,
-            noMap: true,
-          });
+          return withModels(
+            compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
+              rawSql: `${indexes ? "EXPLAIN indexes = 1" : "EXPLAIN"} ${compiled.sql}`,
+              compiled,
+              noMap: true,
+            }),
+          );
         }
         case "schema": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
           const compiled = boundBase.sql();
-          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
-            rawSql: `DESCRIBE (${compiled.sql})`,
-            compiled,
-            noMap: true,
-          });
+          return withModels(
+            compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
+              rawSql: `DESCRIBE (${compiled.sql})`,
+              compiled,
+              noMap: true,
+            }),
+          );
         }
         default:
-          return compileFrameDetails(baseFr, catalogInfo, catalogVersion, action, startMs, boundParams);
+          return withModels(compileFrameDetails(baseFr, catalogInfo, catalogVersion, action, startMs, boundParams));
       }
     }
 
     if (isSealOutputLike(result)) {
       const firstQ = result.manifest.queries[0];
-      return {
+      return withModels({
         ok: true,
         compileMs: nowMs() - startMs,
         catalogVersion,
@@ -1504,31 +1536,35 @@ export function evaluateOffline(
         action: { kind: "seal", output: result },
         sealPreview: result,
         consoleText: JSON.stringify(result.manifest, null, 2),
-      };
+      });
     }
 
     if (isTableLike(result)) {
-      return {
+      return withModels({
         ok: true,
         compileMs: nowMs() - startMs,
         catalogVersion,
         action: { kind: "local", table: result },
         consoleText: formatTablePreview(result, { maxRows: Math.min(result.numRows, 25) }),
-      };
+      });
     }
 
-    return {
+    const formattedValue =
+      result === undefined
+        ? ""
+        : typeof result === "object" && result !== null && "text" in result && typeof (result as { text?: unknown }).text === "string"
+          ? (result as { text: string }).text
+          : typeof result === "object" && result !== null
+            ? JSON.stringify(result, null, 2)
+            : formatCell(result);
+
+    return withModels({
       ok: true,
       compileMs: nowMs() - startMs,
       catalogVersion,
       action: { kind: "value", value: result },
-      consoleText:
-        result === undefined
-          ? ""
-          : typeof result === "object" && result !== null && "text" in result && typeof (result as { text?: unknown }).text === "string"
-            ? (result as { text: string }).text
-            : formatCell(result),
-    };
+      consoleText: formattedValue,
+    });
   } catch (err) {
     return {
       ok: false,

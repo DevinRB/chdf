@@ -250,7 +250,7 @@ export function renderHeaderSparklineSvg(values: readonly number[]): string {
   if (span === 0) return "";
 
   const padX = 2;
-  const usableW = 52;
+  const usableW = 36;
   const topY = 2.5;
   const usableH = 9;
   const stepX = usableW / (pts.length - 1);
@@ -268,5 +268,5 @@ export function renderHeaderSparklineSvg(values: readonly number[]): string {
     }
   }
 
-  return `<svg class="header-sparkline" viewBox="0 0 56 14" width="56" height="14" aria-hidden="true"><polyline points="${coords.join(" ")}" fill="none" stroke="var(--ink-muted)" stroke-width="1.1" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${peakX.toFixed(1)}" cy="${peakY.toFixed(1)}" r="1.8" fill="var(--accent)"/></svg>`;
+  return `<svg class="header-sparkline" viewBox="0 0 40 14" width="40" height="14" aria-hidden="true"><polyline points="${coords.join(" ")}" fill="none" stroke="var(--ink-muted)" stroke-width="1.1" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${peakX.toFixed(1)}" cy="${peakY.toFixed(1)}" r="1.8" fill="var(--accent)"/></svg>`;
 }
