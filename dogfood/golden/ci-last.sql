@@ -1,4 +1,4 @@
--- ci-last: How did the last run of each workflow end, when was it, and how long do its runs take, weighted to the recent ones?
+-- ci-last: How did each workflow's latest run end, when did it start, and what is its exponentially weighted mean duration?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

@@ -1,4 +1,4 @@
--- landed: Which pull requests say which issue they close, and in which milestone did each merged one land?
+-- landed: Which pull requests close an issue, and in which milestone did each merged one land?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

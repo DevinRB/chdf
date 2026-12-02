@@ -1,5 +1,5 @@
-// The plan hash (spec §3.1, decisions/0009): which function it is, how a plan's
-// hash is put together, and that neither can change by accident. L13 and L15.
+// Plan hashing (spec §3.1, decisions/0009): hash algorithm, Merkle construction,
+// determinism, and incremental cost (L13, L15).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -10,7 +10,7 @@ import { trades } from "./fixture.ts";
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
 const SCAN = '{"database":"market","final":false,"kind":"scan","table":"trades"}';
 
-test("L15 [fixture]: the hash function is MurmurHash3_x86_128 with seed 0, as the C original computes it", () => {
+test("L15 [fixture]: hash128 matches MurmurHash3_x86_128 (seed 0) reference test vectors", () => {
   // Expected values are from mmh3 5.3.1 (`mmh3_x86_128_digest(data, 0).hex()`), which wraps Appleby's C++.
   // experiments/E7/reference-vectors.json has every tail length; these are the ones that would catch a slip.
   const vectors: [string, string][] = [
@@ -24,7 +24,7 @@ test("L15 [fixture]: the hash function is MurmurHash3_x86_128 with seed 0, as th
   assert.equal(hash128(Uint8Array.from({ length: 256 }, (_, i) => i)), "8fc8562cdf0345db1ab252d3c0a24c49");
 });
 
-test("L15 [fixture]: planHash is fixed for IR version 0.5.0: known plans have known hashes", () => {
+test("L15 [fixture]: planHash matches pinned hashes for IR version 0.5.0", () => {
   // A change to the function, to the canonical form or to how nodes are combined moves these.
   // That is an IR version change and a decision record, never a re-pin.
   const pinned: [string, { toIR(): Plan }, string][] = [
@@ -40,7 +40,7 @@ test("L15 [fixture]: planHash is fixed for IR version 0.5.0: known plans have kn
   for (const [what, frame, expected] of pinned) assert.equal(planHash(frame.toIR()), expected, what);
 });
 
-test("L15 [fixture]: planHash is a Merkle hash: each node over its own canonical bytes and its child's hash", () => {
+test("L15 [fixture]: planHash computes a Merkle hash over each node's canonical JSON and child hashes", () => {
   const plan = trades.filter((r) => r.symbol.eq("SPY")).toIR();
   const scan = hash128(utf8(SCAN));
   const predicates = '[{"kind":"bin","lhs":{"kind":"col","name":"symbol"},"op":"EQ","rhs":{"kind":"lit","type":"String","value":"SPY"}}]';
@@ -52,7 +52,7 @@ test("L15 [fixture]: planHash is a Merkle hash: each node over its own canonical
   assert.notEqual(planHash({ ...plan, irVersion: "0.6.0" }), planHash(plan));
 });
 
-test("L15 [fixture]: what was hashed before never changes a hash", () => {
+test("L15 [fixture]: planHash is independent of prior hash caching or evaluation order", () => {
   const build = () => trades.filter((r) => r.qty.gt(1)).assign((r) => ({ notional: r.price.mul(r.qty) })).sortBy("ts").limit(5);
   const whole = planHash(build().toIR());
   // The same chain, hashed one verb at a time, so that every node's hash is remembered before the next is asked for.
@@ -65,11 +65,11 @@ test("L15 [fixture]: what was hashed before never changes a hash", () => {
   planHash(ordered.toIR());
   const frame = ordered.limit(5);
   assert.equal(planHash(frame.toIR()), whole);
-  assert.equal(planHash(frame.toIR()), planHash(JSON.parse(canonicalize(frame.toIR())) as Plan), "a plan that is plain data, never seen, hashes the same");
+  assert.equal(planHash(frame.toIR()), planHash(JSON.parse(canonicalize(frame.toIR())) as Plan), "deserialized plain-JSON plan should hash identically");
   assert.equal(build().sql().planHash, whole);
 });
 
-test("L15 [fixture]: plans that differ in one value, one name or one order have different hashes", () => {
+test("L15 [fixture]: plans differing in any value, name, or order produce distinct hashes", () => {
   const hashes = [
     trades.limit(10),
     trades.limit(11),
@@ -83,7 +83,7 @@ test("L15 [fixture]: plans that differ in one value, one name or one order have 
     trades.sortBy("ts"),
     trades.sortBy({ by: "ts", dir: "desc" }),
     trades.sortBy({ by: "ts", nulls: "first" }),
-    trades.filter((r) => r.venue.eq("�")),
+    trades.filter((r) => r.venue.eq("\ufffd")),
   ].map((frame) => planHash(frame.toIR()));
   // A lone surrogate is not valid UTF-8 and would fold into U+FFFD under the hash. It never gets that far:
   // the value is refused when the literal is made (spec §3.1 rule 3).
@@ -92,7 +92,7 @@ test("L15 [fixture]: plans that differ in one value, one name or one order have 
   for (const hash of hashes) assert.match(hash, /^[0-9a-f]{32}$/);
 });
 
-test("L13 [fixture]: one more verb costs one node's hash, and a deep chain is hashed without recursion", () => {
+test("L13 [fixture]: appending a verb hashes only the new node and handles deep chains iteratively", () => {
   // Every hash encodes its bytes once, so counting encodings counts hashes.
   const encode = TextEncoder.prototype.encode;
   let hashed = 0;
@@ -107,15 +107,15 @@ test("L13 [fixture]: one more verb costs one node's hash, and a deep chain is ha
 
     hashed = 0;
     const before = planHash(frame.toIR());
-    assert.equal(hashed, 20_001 + 1, "the first time: every node above the scan, which was hashed already, and the plan");
+    assert.equal(hashed, 20_001 + 1, "initial hash should encode only uncached nodes above the scan plus the plan root");
 
     hashed = 0;
     assert.equal(planHash(frame.toIR()), before);
-    assert.equal(hashed, 1, "again: the plan alone");
+    assert.equal(hashed, 1, "repeat hash should reuse cached node hashes and encode only the plan root");
 
     hashed = 0;
     const longer = planHash(frame.distinct().toIR());
-    assert.equal(hashed, 2, "one more verb: its node, and the plan");
+    assert.equal(hashed, 2, "appending one verb should hash only the new node and the plan root");
     assert.notEqual(longer, before);
   } finally {
     TextEncoder.prototype.encode = encode;

@@ -1,4 +1,4 @@
--- open-pulls: Which pull requests are open, for how long, and what does CI say?
+-- open-pulls: Which pull requests are open, how long have they been open, and what is their CI status?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

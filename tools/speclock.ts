@@ -1,10 +1,10 @@
-// The spec lock: the spec and the laws change only together with a decision
-// record (AGENTS.md). Kept apart from gates.ts so a test can run it against a
-// throwaway repository.
+// Spec lock gate: modifying protected spec or law files requires adding a
+// decision record in the same PR (AGENTS.md). Kept separate from gates.ts so
+// unit tests can run it against temporary git repositories.
 
 import { spawn } from "node:child_process";
 
-/** What only a decision record may change (AGENTS.md). */
+/** Files that cannot be modified without a decision record (AGENTS.md). */
 export const PROTECTED: readonly string[] = ["spec/spec.md", "spec/contracts.ts", "spec/expr.ebnf", "spec/source.ebnf", "LAWS.md"];
 
 export interface LockResult {
@@ -25,9 +25,8 @@ const git = (cwd: string, ...args: string[]): Promise<{ code: number; output: st
 const lines = (output: string): string[] => output.split("\n").filter(Boolean);
 
 /**
- * Every path that differs from the merge base with `base`: committed, staged,
- * unstaged, and new files not yet added (which `git diff` alone leaves out).
- * Undefined when there is no such base to compare with.
+ * Lists all paths changed since the merge base with `base` (committed, staged,
+ * unstaged, and untracked). Returns undefined if `base` cannot be resolved.
  */
 export async function changedSince(base: string, cwd = "."): Promise<string[] | undefined> {
   const merge = await git(cwd, "merge-base", base, "HEAD");
@@ -37,17 +36,17 @@ export async function changedSince(base: string, cwd = "."): Promise<string[] | 
   return [...new Set([...lines(tracked.output), ...lines(untracked.output)])];
 }
 
-/** The verdict for a list of changed paths. */
+/** Evaluates whether protected file changes include a decision record. */
 export function verdict(changed: readonly string[]): LockResult {
   const touched = changed.filter((path) => PROTECTED.includes(path));
   const decided = changed.some((path) => /^decisions\/\d{4}-.+\.md$/.test(path));
   if (touched.length && !decided) {
-    return { ok: false, note: "", output: `${touched.join(", ")} changed with no decision record. Add decisions/NNNN-title.md in the same pull request (AGENTS.md).` };
+    return { ok: false, note: "", output: `${touched.join(", ")} modified without a decision record. Add decisions/NNNN-title.md in the same PR (AGENTS.md).` };
   }
-  return { ok: true, note: touched.length ? `${touched.length} protected file(s), with a decision` : "", output: "" };
+  return { ok: true, note: touched.length ? `${touched.length} protected file(s) with decision record` : "", output: "" };
 }
 
 export async function specLock(base: string, cwd = "."): Promise<LockResult> {
   const changed = await changedSince(base, cwd);
-  return changed ? verdict(changed) : { ok: true, note: `no ${base} to compare with`, output: "" };
+  return changed ? verdict(changed) : { ok: true, note: `no ${base} ref to compare against`, output: "" };
 }

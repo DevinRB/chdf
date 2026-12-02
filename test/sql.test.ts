@@ -62,7 +62,7 @@ test("L8 [fixture]: every value is a parameter and every identifier is quoted", 
   assert.equal(code(() => t.opaque("String) --")), "E-TYPE");
 });
 
-test("L8 [fixture]: a float is bound in a slot of its own type and travels as its canonical text (decisions/0023)", () => {
+test("L8 [fixture]: float literals and arrays bind in typed slots and serialize as canonical text (decisions/0023)", () => {
   const floats = tableRef("x", "y", { d: t.Nullable(t.Float64), s: t.LowCardinality(t.Float32) });
   const q = floats
     .filter((r) => [r.d.eq(1.5), r.s.eq(1.5), r.d.eq(Infinity), r.d.eq(-0), r.d.eq(5e-324), r.d.eq(-Infinity), r.s.eq(16777217), r.d.isIn(param("ds")), r.s.isIn(param("ss")), r.d.isIn(param("none"))])
@@ -81,7 +81,7 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
         "((_chdf_0.`d` IN {none:Array(Float64)}) AND materialize(notEmpty({none:Array(Float64)})))",
       ].join(" AND "),
   );
-  assert.ok(!/reinterpret|unhex/.test(q.sql), "no float goes as bytes: the baseline reads float text exactly (decisions/0023)");
+  assert.ok(!/reinterpret|unhex/.test(q.sql), "floats should bind as text rather than hex/reinterpret bytes (decisions/0023)");
   // What a compiled query says of a parameter is unchanged: its type, and its value in canonical text (§3.1).
   assert.deepEqual(q.params.map((p) => [p.name, p.type, p.value]), [
     ["_chdf_p0", "Float64", "1.5"],
@@ -128,7 +128,7 @@ test("L8 [fixture]: a float is bound in a slot of its own type and travels as it
   assert.deepEqual(wireParams(plain), { ns: "[1,18446744073709551615]", _chdf_p0: "1.5000" });
 });
 
-test("S15 [fixture]: an instant is exact ticks, and travels as text in UTC, in a slot typed in UTC", () => {
+test("S15 [fixture]: timestamps normalize to exact ticks and bind as UTC text in UTC-typed parameter slots", () => {
   const q = trades.filter((r) => r.ts.inRange("2026-10-05T14:30:00.250Z", new Date("2026-10-05T16:31:00+02:00"))).sql();
   assert.deepEqual(q.params.map((p) => p.value), ["1791210600250", "1791210660000"]);
   assert.deepEqual(wireParams(q), { _chdf_p0: "2026-10-05 14:30:00.250", _chdf_p1: "2026-10-05 14:31:00.000" });
@@ -196,7 +196,7 @@ test("S15 [fixture]: an instant is exact ticks, and travels as text in UTC, in a
   assert.throws(() => early("0100-02-29T00:00:00Z"), /E-TYPE: "0100-02-29T00:00:00Z" is not a calendar date and time\./);
 });
 
-test("S23, S25 [fixture]: literals are strict and a closed domain is closed", () => {
+test("S23, S25 [fixture]: literals enforce strict numeric types and reject out-of-domain enum values", () => {
   assert.equal(code(() => trades.filter((r) => r.qty.gt(1.5))), "E-TYPE");
   assert.equal(code(() => trades.filter((r) => r.qty.gt(-1))), "E-TYPE");
   assert.equal(code(() => trades.filter((r) => r.qty.gt(2 ** 40))), "E-TYPE");
@@ -205,7 +205,7 @@ test("S23, S25 [fixture]: literals are strict and a closed domain is closed", ()
   assert.equal(trades.filter((r) => r.qty.gt(7n)).sql().params[0]?.value, "7");
 });
 
-test("S25 [fixture]: an untyped parameter takes the type of the column beside it", () => {
+test("S25 [fixture]: untyped parameters infer their type from the compared column and reject conflicting uses", () => {
   const q = trades.filter((r) => [r.side.eq(param("side")), r.symbol.isIn(param("symbols")), r.fee.ge(param("fee"))]).sql();
   assert.deepEqual(q.unbound, [
     { name: "side", type: "Enum8('BUY' = 1, 'SELL' = 2)", required: true, many: false },
@@ -215,7 +215,7 @@ test("S25 [fixture]: an untyped parameter takes the type of the column beside it
   assert.equal(code(() => trades.filter((r) => [r.side.eq(param("x")), r.qty.gt(param("x"))]).sql()), "E-TYPE");
 });
 
-test("S26 [fixture]: an omitted parameter removes the criterion that mentions it", () => {
+test("S26 [fixture]: omitting an optional parameter strips its predicate from the generated WHERE clause", () => {
   const p = () => param.optional("p");
   const where = (frame: { sql(): { sql: string } }) => / WHERE (.*)$/.exec(frame.sql().sql)?.[1] ?? "(no filter)";
   const omit = { p: undefined };
@@ -235,7 +235,7 @@ test("S26 [fixture]: an omitted parameter removes the criterion that mentions it
   assert.equal(where(trades.filter((r) => r.symbol.eq(p())).bind({ p: "SPY" })), "(_chdf_0.`symbol` = {p:String})");
 });
 
-test("S26 [fixture]: a parameter that cannot be omitted, or does nothing, is E-PARAM", () => {
+test("S26 [fixture]: unknown, non-omittable, or conflicting required/optional parameters fail with E-PARAM", () => {
   const filtered = trades.filter((r) => r.side.eq(param.optional("side")));
   assert.equal(code(() => filtered.bind({ sied: "BUY" }).sql()), "E-PARAM");
   assert.equal(code(() => trades.assign((r) => ({ x: r.price.mul(param.optional("k", t.Float64)) })).bind({ k: undefined }).sql()), "E-PARAM");
@@ -243,7 +243,7 @@ test("S26 [fixture]: a parameter that cannot be omitted, or does nothing, is E-P
   assert.equal(code(() => filtered.bind({ side: null }).sql()), "E-TYPE");
 });
 
-test("S14 [fixture]: neg, abs, widen and pow lower to one function each, and what has no type is refused before any SQL", () => {
+test("S14 [fixture]: neg, abs, widen, and pow lower directly and reject invalid operand types before SQL generation", () => {
   const wide = tableRef("x", "y", { u: t.UInt64, i: t.Int8, s: t.String, f: t.Float32 });
   const q = wide.select((r) => ({ a: r.i.neg().abs(), b: r.i.widen(), c: r.f.widen(), d: r.i.pow(2), e: r.u.pow(r.i) })).sql();
   assert.equal(
@@ -259,7 +259,7 @@ test("S14 [fixture]: neg, abs, widen and pow lower to one function each, and wha
   assert.equal(code(() => wide.select((r) => ({ x: r.i.add(param.optional("k", t.Int8)).widen() })).sql()), "E-PARAM");
 });
 
-test("S14, S24 [fixture]: a wide integer is converted before a float and under pow, and a UInt64 or UInt128 before it is negated (decisions/0026)", () => {
+test("S14, S24 [fixture]: wide integers cast to Float64 with floats or pow(), and UInt64/UInt128 widen before negate() (decisions/0026)", () => {
   const wide = tableRef("x", "y", { a: t.Int128, b: t.Nullable(t.UInt256), u: t.UInt64, v: t.Nullable(t.UInt128), w: t.UInt256, n: t.UInt32, f: t.Float32, g: t.Nullable(t.Float64) });
   const q = wide.select((r) => ({ add: r.a.add(r.f), sub: r.g.sub(r.b), mul: r.b.mul(r.f), ints: r.a.add(r.a), neg64: r.u.neg(), neg128: r.v.neg(), neg256: r.w.neg(), neg32: r.n.neg(), base: r.a.pow(r.n), exponent: r.f.pow(r.b), both: r.a.pow(r.b), number: r.b.pow(2) }));
   assert.equal(
@@ -281,7 +281,7 @@ test("S14, S24 [fixture]: a wide integer is converted before a float and under p
   assert.deepEqual(literal.params, [{ name: "_chdf_p0", type: "Int128", value: "1267650600228229401496703205376" }]);
 });
 
-test("names: unknown, duplicate and reserved", () => {
+test("unknown, duplicate, and reserved column or parameter names fail with E-NAME or E-DUPCOL", () => {
   assert.equal(code(() => trades.select("symbl" as "symbol")), "E-NAME");
   assert.equal(code(() => trades.groupBy("symbol").agg((r) => ({ symbol: r.qty.sum() }))), "E-DUPCOL");
   assert.equal(code(() => trades.rename({ qty: "price" })), "E-DUPCOL");
@@ -292,7 +292,7 @@ test("names: unknown, duplicate and reserved", () => {
   assert.equal(code(() => trades.filter(other.c.zzz.gt(1) as never).sql()), "E-NAME");
 });
 
-test("what is specified and not built says so, and a terminal with no connection is E-OFFLINE", () => {
+test("unlowered casts fail with E-CAPABILITY, offline terminals fail with E-OFFLINE, and built features compile", () => {
   // Built pack constructors and causal checker succeed cleanly.
   assert.equal(build.planOf(trades).kind, "scan");
   assert.equal(trades.checkCausal().ok, true);
@@ -369,7 +369,7 @@ const staged = {
   ],
 } as const;
 
-test("golden: the single-stage verbs share one SELECT wherever SQL's order of evaluation allows, and no reference inside a stage is by an output alias (decision 0039)", () => {
+test("golden: compatible verbs fuse into one SELECT stage without referencing output aliases (decision 0039)", () => {
   for (const [what, [frame, sql]] of Object.entries(staged)) assert.equal(frame.sql().sql, sql, what);
   // A grouping with no key is an aggregation only while a reduction is written in its stage: a projection that keeps none
   // opens a stage, found by the differential run (decision 0039). With a key, GROUP BY keeps it one, and it joins.
@@ -398,7 +398,7 @@ test("golden: the single-stage verbs share one SELECT wherever SQL's order of ev
   );
 });
 
-test("golden: a computed column is written again only while it has at most REWRITE_MOST expression nodes, so doubling a column grows the SQL linearly (L13)", () => {
+test("golden: computed columns inline only up to REWRITE_MOST nodes so repeated doubling scales SQL linearly (L13)", () => {
   assert.equal(REWRITE_MOST, 16);
   const doubled = (n: number) => {
     let frame = trades.select("qty") as unknown as { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): typeof frame; sql(): { sql: string } };
@@ -423,7 +423,7 @@ test("golden: a computed column is written again only while it has at most REWRI
   assert.equal(frame.select("qty").rename({ qty: "q" }).sql().sql.split("SELECT").length - 1, 2);
 });
 
-test("§10 source map [fixture]: the map of a chain, entry by entry, and every promise kept on each pinned chain", () => {
+test("§10 source map [fixture]: source maps trace every SQL span to its IR path and verb index across pinned chains", () => {
   const frame = trades.filter((r) => r.price.gt(15)).groupBy("symbol").agg(() => ({ runs: count() })).sortBy({ by: "runs", dir: "desc" });
   const q = frame.sql();
   const at = (path: readonly (string | number)[]) => q.map.filter((e) => JSON.stringify(e.path) === JSON.stringify(path)).map((e) => [e.verb, q.sql.slice(...e.range)]);
@@ -473,7 +473,7 @@ test("§10 source map [fixture]: the map of a chain, entry by entry, and every p
   );
 });
 
-test("golden: after a grouping with no key a projection joins only while some output is a reduction as a measure wrote it, moved or renamed: a column built from one is not (decision 0039, point 6)", () => {
+test("golden: projections after keyless agg() fuse only when at least one raw aggregate measure stays in SELECT (decision 0039, point 6)", () => {
   const derived = trades.agg((r) => ({ s: r.qty.sum() })).assign((r) => ({ t: r.s.between(7, 0) }));
   // The assign keeps s, the measure, so it joins; a verb that leaves only t, which holds the reduction inside a comparison, opens a stage.
   assert.equal(derived.sql().sql.split("SELECT ").length - 1, 1);
@@ -484,7 +484,7 @@ test("golden: after a grouping with no key a projection joins only while some ou
   assert.equal(trades.agg((r) => ({ s: r.qty.sum() })).rename({ s: "total" }).select("total").sql().sql.split("SELECT ").length - 1, 1);
 });
 
-test("golden: a column that holds a presence flag is only moved in its stage, and the S5 key wraps no computed float past the bound or with a flag in place (decision 0039, points 3 and 5)", () => {
+test("golden: columns containing presence flags or large computed floats open a new stage before expression reuse or S5 wrapping (decision 0039, points 3 and 5)", () => {
   const flagged = trades.groupBy("symbol").agg((r) => ({ m: r.price.mean().where(r.qty.gt(param.optional("a"))) }));
   const noFlagUnderNot = (sql: string) => {
     for (let at = sql.indexOf("(NOT "); at >= 0; at = sql.indexOf("(NOT ", at + 1)) {
@@ -514,7 +514,7 @@ test("golden: a column that holds a presence flag is only moved in its stage, an
   assert.equal(large.agg((r) => ({ n: r["price"]!.nunique() })).sql().sql.split("SELECT ").length - 1, 2);
 });
 
-test("golden: a list bound or empty beside a value that can be NULL writes the value once, as beside one that cannot, so a column past the bound is written in place under it as under any other test (S27, decision 0039 point 3, decision 0040)", () => {
+test("golden: nullable isIn() with bound or empty arrays evaluates its receiver once and fuses in place (S27, decisions 0039/0040)", () => {
   type Large = { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): Large; select(f: (r: Record<string, { isIn(x: unknown): unknown }>) => Record<string, unknown>): { sql(): { sql: string } } };
   const grow = (start: Large, name: string): Large => {
     let large = start;
@@ -533,7 +533,7 @@ test("golden: a list bound or empty beside a value that can be NULL writes the v
   assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT toBool\(\(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\)\) AS `b` /);
 });
 
-test("golden: a reduction decision 0041 lowered writes its argument as often as its form does, and a column past the bound is read from the stage before where that is more than once (decision 0039 point 3, decision 0041)", () => {
+test("golden: multi-reference reductions open an inner stage for large computed arguments while single-reference reductions fuse in place (decisions 0039/0041)", () => {
   type Large = { assign(f: (r: Record<string, { add(x: unknown): unknown }>) => Record<string, unknown>): Large; agg(f: (r: Record<string, any>) => Record<string, unknown>): { sql(): { sql: string } } };
   let large = trades.select("price", "qty") as unknown as Large;
   for (let i = 0; i < 4; i++) large = large.assign((r) => ({ price: r["price"]!.add(r["price"]) }));
@@ -562,7 +562,7 @@ test("golden: a reduction decision 0041 lowered writes its argument as often as 
   assert.equal(trades.agg((r) => ({ c: r.fee.corr(r.price) })).sql().sql, "SELECT if(count(_chdf_0.`fee`) >= 2, corrStable(_chdf_0.`fee`, _chdf_0.`price`), NULL) AS `c` FROM `market`.`trades` AS _chdf_0");
 });
 
-test("golden: a computed column named after an input column its stage reads stays in the stage only if it reads that column itself; otherwise the verb opens a stage (decision 0039, point 9)", () => {
+test("golden: overwriting an input column name fuses only when the new expression reads that column; otherwise a new stage opens (decision 0039, point 9)", () => {
   // price reads price: one stage.
   assert.equal(
     trades.select("price", "qty").assign((r) => ({ price: r.price.mul(2), total: r.price.add(r.qty) })).sql().sql,
@@ -583,7 +583,7 @@ test("golden: a computed column named after an input column its stage reads stay
   assert.equal(trades.filter((r) => r.price.gt(param.optional("p"))).bind({ p: 1 }).assign((r) => ({ price: r.qty.mul(2) })).sql().sql.split("SELECT ").length - 1, 2);
 });
 
-test("golden: a table with a column named as an expression could be is read in a stage that only moves its columns, a filter after a grouping with no key opens a stage, and nunique of a column that can be NULL counts where it is not (decisions 0039, point 10, and 0040)", () => {
+test("golden: literal-like column names isolate into a scan stage, post-keyless-agg filters open a stage, and nullable nunique uses uniqExactIf (decisions 0039/0040)", () => {
   // A column named 0 is what 26.8 without the analyzer names a filter that folds to false: the table is a stage of its own.
   assert.equal(
     tableRef("market", "zero", { "0": t.Bool, b: t.Nullable(t.Float64) }).filter((r) => r.b.isNull()).sql().sql,
@@ -610,7 +610,7 @@ test("golden: a table with a column named as an expression could be is read in a
   );
 });
 
-test("golden: a null test of what cannot be NULL is over toNullable, of what can it stays, and an empty list is a parameter sent empty, written as a bound one is: no lowering drops its argument (decision 0040)", () => {
+test("golden: non-nullable isNull/notNull wrap in toNullable and empty isIn() lowers as a bound empty array parameter (decision 0040)", () => {
   const nullable = tableRef("market", "n", { a: t.Int8, b: t.Nullable(t.Int8), arr: t.Array(t.Int8) });
   assert.equal(nullable.select((r) => ({ x: r.a.isNull(), y: r.a.notNull() })).sql().sql, "SELECT toBool((toNullable(_chdf_0.`a`) IS NULL)) AS `x`, toBool((NOT (toNullable(_chdf_0.`a`) IS NULL))) AS `y` FROM `market`.`n` AS _chdf_0");
   assert.equal(nullable.select((r) => ({ x: r.b.isNull(), y: r.b.notNull() })).sql().sql, "SELECT toBool((_chdf_0.`b` IS NULL)) AS `x`, toBool((NOT (_chdf_0.`b` IS NULL))) AS `y` FROM `market`.`n` AS _chdf_0");
@@ -628,7 +628,7 @@ test("golden: a null test of what cannot be NULL is over toNullable, of what can
   assert.doesNotMatch([empty.sql, nullable.filter((r) => [r.a.gt(0), r.a.isIn([])]).sql().sql].join(), /false|\(0 = [01]\)/);
 });
 
-test("golden: a keyless reduction whose only measure is a null test or an empty isIn of a reduction is still one row, over rows and over none (decision 0040)", () => {
+test("golden: keyless agg() whose only measure is isNull() or empty isIn() retains the aggregate expression in SELECT (decision 0040)", () => {
   // A constant there would leave no reduction in the stage, and no aggregation: a row for every input row.
   for (const frame of [trades.agg((r) => ({ z: r.qty.sum().isNull() })), trades.agg((r) => ({ z: r.qty.sum().isIn([]) })), trades.agg((r) => ({ z: r.fee.mean().isIn([]) }))]) {
     assert.match(frame.sql().sql, /(ifNull\(sum|avgOrNull)\(/, frame.sql().sql);

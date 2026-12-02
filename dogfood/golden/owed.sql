@@ -1,4 +1,4 @@
--- owed: Which package builds each member of the contracts that is not built yet, and has an issue that is closed left any behind?
+-- owed: Which packages own unbuilt contract members, and are any tied to closed issues?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

@@ -1,4 +1,4 @@
--- closing: Which open pull requests say which issue they close, and where does that issue stand?
+-- closing: Which open pull requests link a closing issue, and what is that issue's status?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

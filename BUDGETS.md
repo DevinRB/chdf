@@ -1,37 +1,37 @@
 # BUDGETS.md
 
-What chdf may cost, as measured. This file is the only place a budget number lives: the `size` and `type cost` gates read the first table from here on every run (`tools/budgets.ts`), and they fail if a row and a measurement stop matching. How the numbers were measured, on what machine, and how much they moved between runs is in `experiments/E11/README.md`. Why they are held this way is decision 0010.
+Measured bundle-size and type-check cost budgets for chdf. This file is the single source of truth for budget numbers: the `size` and `type cost` gates parse the first table on every run (`tools/budgets.ts`) and fail when measurements drift outside bounds. See `experiments/E11/README.md` for measurement methodology and run-to-run variance, and decision 0010 for rationale.
 
 ## Held by the gates
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 133 266 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
-| `core.gzip.max` | 256 000 B | ceiling | The ceiling of spec §3.2, raised from 30 000 B to 40 000 B by decision 0032, to 60 000 B by the owner in decision 0043, to 75 000 B by the owner in decision 0056, to 100 000 B by the owner in decision 0074, to 130 000 B by the owner in decision 0084 and to 256 000 B by the owner in decision 0095. Still a hypothesis: see "Open" below |
-| `guide.gzip` | 14 392 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the five data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
-| `source.gzip` | 27 834 B | 10 % | The whole `chdf/source` entry point, `toSource()` and `parseSource()`, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decisions 0066, 0076) |
-| `arrow.gzip` | 27 713 B | 10 % | The whole `chdf/arrow` entry point, Flechette decode and encode, framing check, batched UTF-8 strings and LZ4 Frame decompression, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decisions 0011, 0029, 0078) |
-| `model.gzip` | 30 810 B | 10 % | The whole `chdf/model` entry point (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0082) |
-| `sealed.gzip` | 16 171 B | 10 % | The whole `chdf/sealed` compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped the same way. It carries zero bytes of the compiler and is not under `core.gzip.max` (decision 0083) |
-| `packs.ts.gzip` | 1 196 B | 10 % | The `chdf/packs/ts` time-series pack (`ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`), bundled with `chdf` external and gzipped (spec §3.2, §5.6; P2 #237) |
-| `packs.exact.gzip` | 930 B | 10 % | The `chdf/packs/exact` exact integer statistics pack (`wavg`, `var`, `std`, `cov` in `Int256` for <=64-bit ints), bundled with `chdf` external and gzipped (spec §3.2, §17; decision 0043, P1 #176) |
-| `local.gzip` | 32 880 B | 10 % | The whole `chdf/local` entry point (`toLocal`, `LocalFrame`), bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (spec §3.2, §5.7; M5 #49) |
-| `types.current.instantiations` | 298 901 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
-| `types.current.seconds.max` | 60 s | ceiling | Check time for that program on TypeScript 7.0. Measured: about 0.6 s on a quiet machine, and 12.1 s at worst on an overloaded one |
+| `core.gzip` | 133 266 B | 10 % | Full `chdf` entry point (all exports), bundled and minified with esbuild, gzipped |
+| `core.gzip.max` | 256 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB). See "Open" below |
+| `guide.gzip` | 14 392 B | 10 % | Full `chdf/guide` entry point (`guide()` and its five data files), bundled and gzipped; tracked separately from `core.gzip` (decision 0022) |
+| `source.gzip` | 27 834 B | 10 % | Full `chdf/source` entry point (`toSource()` and `parseSource()`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0066, 0076) |
+| `arrow.gzip` | 27 713 B | 10 % | Full `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; tracked separately from `core.gzip` (decisions 0011, 0029, 0078) |
+| `model.gzip` | 30 810 B | 10 % | Full `chdf/model` entry point (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), bundled and gzipped; tracked separately from `core.gzip` (decision 0082) |
+| `sealed.gzip` | 16 171 B | 10 % | Full `chdf/sealed` compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped; contains zero compiler code and is tracked separately from `core.gzip.max` (decision 0083) |
+| `packs.ts.gzip` | 1 196 B | 10 % | `chdf/packs/ts` time-series pack (`ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`), bundled with `chdf` external and gzipped (spec §3.2, §5.6; P2 #237) |
+| `packs.exact.gzip` | 930 B | 10 % | `chdf/packs/exact` exact integer statistics pack (`wavg`, `var`, `std`, `cov` in `Int256` for ≤64-bit integers), bundled with `chdf` external and gzipped (spec §3.2, §17; decision 0043, P1 #176) |
+| `local.gzip` | 32 880 B | 10 % | Full `chdf/local` entry point (`toLocal`, `LocalFrame`), bundled and gzipped; tracked separately from `core.gzip` (spec §3.2, §5.7; M5 #49) |
+| `types.current.instantiations` | 298 901 | 5 % | TypeScript 7.0 type instantiations (single-threaded checker) for the wide-catalog program against the contracts |
+| `types.current.seconds.max` | 60 s | ceiling | Maximum check time for the wide-catalog program on TypeScript 7.0 (~0.6 s idle, up to 12.1 s under heavy machine load) |
 
-**The wide-catalog program** is three files, generated by `tools/widecatalog.ts` and checked as one program: a table of 1 600 columns with five chains (a filtered resample, a left join, an as-of join, a grouped aggregate, and a drop, rename and select); a catalog of 300 tables of 40 columns, as `chdf pull` writes one, with three chains; and five columns that each suggest 200 values.
+**The wide-catalog program** consists of three files generated by `tools/widecatalog.ts` and checked together: a 1,600-column table with five chains (filtered resample, left join, as-of join, grouped aggregate, and drop/rename/select); a catalog of 300 tables × 40 columns (matching `chdf pull` output) with three chains; and five columns suggesting 200 values each.
 
-**How a row is held.**
+**How rows are enforced:**
 
-- A row with a margin is a measurement. The gate fails when the value is more than the margin *above* the pin: a regression. It also fails when the value is more than the margin *below* it, because a pin that has gone stale would let the next regression through. Either way the fix is deliberate: `npm run budgets -- --pin` writes the measured values into the table, and the pull request says why the number moved.
-- A row marked `ceiling` is a limit, and `--pin` never touches it. It moves by a decision record.
-- Bytes and instantiation counts came out the same on every run and on Node 22 and 24, so their margins are not there for noise. They are there so that a small change does not need a re-pin. Seconds are different: the same check of the same file on the same machine took between 1.3 and 2.3 s over seven runs, and its median moved by a factor of two between sessions. So seconds are held only by a ceiling a hundred times the quiet measurement, which catches a check that no longer ends and nothing smaller. It was first set at 8 s, thirteen times the measurement, and that failed once in about sixty runs: with the machine's load average at 20 on four cores, the 0.6 s check took 12.1 s. The instantiation count is what holds type-check cost.
-- The core grows as it is built: 177 of its 251 members exist, as of issue #31. Growth inside the margin passes. Growth past it is expected, and is accepted with a re-pin that a reviewer sees in the diff, which is how `dogfood/golden/surface.txt` already records what a pull request built.
-- Two pull requests that each grow the core inside the margin can pass apart and fail together once both are merged. The fix is a pull request that re-pins. Decision 0010 says why this was accepted.
+- Rows with a percentage margin track measurements. The gate fails if a value exceeds `pinned × (1 + margin)` (a regression) or drops below `pinned × (1 - margin)` (a stale pin that could mask a future regression). Update pins intentionally with `npm run budgets -- --pin` and explain the change in the PR description.
+- Rows marked `ceiling` are hard upper limits. `--pin` never modifies them; changing a ceiling requires a decision record.
+- Byte sizes and type-instantiation counts are deterministic across runs and across Node 22 and 24; their margins simply avoid re-pinning on minor edits. Wall-clock check times vary substantially on shared machines (1.3–2.3 s across seven runs on the same VM, and up to 12.1 s at load average 20 on four cores where an earlier 8 s limit flaked), so seconds are bounded only by a high ceiling (100× the idle time) to catch non-terminating checks while instantiation count guards type-check cost.
+- All 295 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
+- Two pull requests that each grow a bundle within the margin can pass independently and exceed it once both merge. Resolve that with a follow-up PR that re-pins (decision 0010).
 
 ## Measured, for reference
 
-Not held by a gate. Each time is the range of four sessions' medians, seven runs a session, on one shared four-core cloud machine that was busy with other work (TypeScript 7.0.2 and 5.0.4, Node 22.23 and 24.22). The instantiation counts are exact and the same in every run. The seconds are for orientation, and not comparable with another machine.
+Informational measurements not enforced by a gate. Times show the range of four sessions' medians (seven runs per session) on a shared four-core cloud VM under load (TypeScript 7.0.2 and 5.0.4, Node 22.23 and 24.22). Instantiation counts are exact and deterministic; wall-clock times are machine-dependent.
 
 | Program | Instantiations, 7.0 / 5.0 | Check time, 7.0 | Check time, 5.0 | Memory, 7.0 / 5.0 |
 | :-- | --: | --: | --: | --: |
@@ -45,9 +45,9 @@ Not held by a gate. Each time is the range of four sessions' medians, seven runs
 | Five columns with 3 200 suggested values each | 107 k / 81 k | 0.27–0.40 s | 1.49–1.83 s | 82 / 150 MB |
 | The wide-catalog program of the gate | 378 k / 307 k | 0.39–0.63 s | 1.41–2.14 s | 129 / 176 MB |
 
-The 7.0 column is the compiler as a user runs it, with its default of several checkers. The gate runs it with one, which reports fewer instantiations for the same program (267 752 against 377 820) and does not depend on how files are shared between threads.
+The 7.0 column reflects default multi-threaded checking. The gate passes `--singleThreaded` to avoid thread-scheduling variance, reporting fewer instantiations for the same program (267,752 vs. 377,820).
 
-The core, at the three commits measured in one day:
+Early core bundle progression across three commits on one day:
 
 | Commit | Core members built | gzip | Minified | Brotli |
 | :-- | --: | --: | --: | --: |
@@ -55,62 +55,62 @@ The core, at the three commits measured in one day:
 | 804c71b | 91 of 238 | 14 697 B | 41 682 B | 13 043 B |
 | b7f336e | 96 of 238 | 22 313 B | 77 807 B | 19 210 B |
 
-At b7f336e the four normative data files the bundle imports (`spec/data/types.json`, `rules.json`, `errors.json`, `verbs.json`) are 49 % of the minified bytes. Most of that arrived with `guide()`, which decision 0012 measured at 6.3 kB of the gzip total: an importer that does not call it does not pay for it, and the entry point as a whole does.
+At `b7f336e`, the four normative JSON files imported by the bundle (`spec/data/types.json`, `rules.json`, `errors.json`, `verbs.json`) accounted for 49% of minified bytes — largely pulled in by `guide()` (6.3 kB gzipped per decision 0012).
 
-That is no longer how the core is composed. Decision 0022 (issue #82) moved `guide()` to an entry point of its own, `chdf/guide`, and left the core one data file, `spec/data/fixes.json`: each code's fix, generated from `errors.json`. Measured on the commit before the move and on the move itself, with the same members built (97 of the 245 the contracts specify, `guide` among them):
+Decision 0022 (issue #82) later split `guide()` into its own entry point (`chdf/guide`), leaving the core with only `spec/data/fixes.json` (per-code fix strings generated from `errors.json`). Measured before and after the split with the same 97 of 245 contract members built:
 
 | | `chdf` gzip | `chdf/guide` gzip |
 | :-- | --: | --: |
 | Before: `guide()` exported from `chdf` | 25 190 B | none |
-| `guide()` in `chdf/guide`, the core still importing all of `errors.json` | 18 484 B | 8 660 B |
-| After: the core imports `fixes.json` | 17 714 B | 8 660 B |
+| `guide()` in `chdf/guide`, core still importing all of `errors.json` | 18 484 B | 8 660 B |
+| After: core imports `fixes.json` | 17 714 B | 8 660 B |
 
-One bundle that imports both entry points is 26 099 B. That is more than the 25 190 B of before, because the two no longer share `errors.json`: its fixes are in both.
+Bundling both entry points together yields 26,099 B (slightly above 25,190 B because fix strings appear in both bundles).
 
-Issue #26 built the rest of the builder surface: 35 more members, 132 of the 245 the contracts specify. The core went from 17 714 B to 23 524 B, which is 5 810 B, about 166 B a member, and is at 78 % of its ceiling. What each group costs is the core's size less its size with that group's source taken out and bundled again, so the groups do not add up to the total: what they share (reading durations, sort keys and options, the closed sets of words a plan may hold, and the hash of a node with two inputs) is the remaining 1.1 kB.
+Issue #26 added 35 builder members (132 of 245 built), increasing the core from 17,714 B to 23,524 B (+5,810 B, ~166 B per member, 78% of the then-30 KB ceiling). Per-group sizes below were measured by removing each group and re-bundling; shared helpers (duration/sort-key/option parsing, closed plan vocabularies, binary-node hashing) account for the remaining ~1.1 kB:
 
-| Group, with the rows `loadPlan` reads it by | gzip |
+| Group (with corresponding `loadPlan` decoders) | gzip |
 | :-- | --: |
 | `join`, `asofJoin` | 1 198 B |
-| `expect`, `withRoles`, `law.*`, and the roles a plan may declare | 1 071 B |
+| `expect`, `withRoles`, `law.*`, and plan role declarations | 1 071 B |
 | `fillNull`, `cast`, `as`, `floordiv`, `isNaN`, `nanToNull`, `at`, `when`, `ago` | 612 B |
 | `resample` and its bucket | 465 B |
-| `sql()` reading a plan once for what has no lowering, to refuse it by name | 402 B |
-| `union`, `latestBy`, the frame's `nanToNull` | 369 B |
+| `sql()` pass checking for unimplemented lowerings (`E-CAPABILITY`) | 402 B |
+| `union`, `latestBy`, frame `nanToNull` | 369 B |
 | `first`, `last`, `sumOrNull`, `std`, `var`, `cov`, `corr`, `wavg`, `ewm`, `distinct` | 286 B |
 | `shift`, `diff`, `cum`, `over` | 263 B |
 
-These are builders only: each makes its node of the plan, and the lowerings that turn the nodes into SQL are not in this number.
+These numbers cover plan builders only, not SQL lowerings.
 
-Issue #114 (decision 0037) built the 30 members that waited for the owner's rulings, and gave a `Date` accessors of its own. The core went from 28 669 B to 33 298 B, measured on `main` at b740158 and on the branch: the builders, the loader's rows for the `builtin`, `lambda`, `var` and `roll` nodes and a plan's grid, and the naming of lambda variables where a verb puts them into a plan. The type cost went from 269 482 to 287 661 instantiations. Of that, 17 100 is the result of a `Date`'s `plus` and `minus`, which is a `Date`: the expression type of a `Date` is worked out where the contracts declare it, and it is the same 17 100 with a table of 10, 100 or 1 600 columns, none of them a `Date`. The divisor of `floordiv` and `mod`, the dividend's own type for an integer, is 52. The other 1 027 are the accessors split by receiver and the `Builtin` list. `chdf/guide` went from 9 017 B to 9 827 B: `functions.json` and the section that renders it.
+Issue #114 (decision 0037) added 30 deferred members and dedicated `Date` accessors, growing the core from 28,669 B (`b740158`) to 33,298 B (builders, `loadPlan` handling for `builtin`/`lambda`/`var`/`roll` nodes and grids, and lambda variable naming). Type instantiations rose from 269,482 to 287,661: 17,100 from `Date` `plus`/`minus` return types (evaluated once in the contracts regardless of table width), 52 from integer `floordiv`/`mod` divisor typing, and 1,027 from receiver-split accessors and the `Builtin` list. `chdf/guide` grew from 9,017 B to 9,827 B with `functions.json`.
 
-Issue #29, first part (decision 0047), built roles: what each node of a plan does to them, `roles()`, `rolesOf`, a catalog's overlays and `annotate`, and `E-ROLE`. The core went from 40 903 B, on `main` at b95bb4a, to 46 289 B. Of the 5 386 B, 4 440 B is `src/roles.ts`: the core's size less its size with that file emptied, which `experiments/A7/size.ts` measures. That is the rules for fifteen kinds of node, and a reason in words for each drop. The other 946 B carries roles on a frame, reads them from a snapshot and from overlays, and declares them over a frame. `chdf/guide` went from 9 985 B to 10 591 B: the rows of `verbs.json` that decision 0047 restated, each of which now says its verb's exceptions.
+Issue #29 part 1 (decision 0047) added role propagation across 15 node kinds, `roles()`, `rolesOf`, catalog overlays/`annotate`, and `E-ROLE`, growing the core from 40,903 B (`b95bb4a`) to 46,289 B (+5,386 B: 4,440 B in `src/roles.ts` per `experiments/A7/size.ts`, plus 946 B for frame/snapshot/overlay plumbing). `chdf/guide` grew from 9,985 B to 10,591 B from updated `verbs.json` entries.
 
-Issue #29, second part (decision 0049), built uniqueness evidence, total order (`E-ORDER`), laws (`E-LAW`), `expect` compiling and `ledger()`. The core went from 46 289 B to 50 008 B. Of the 3 719 B, 2 872 B is `src/evidence.ts`, measured the same way: the key sets each node proves, the order check, the laws and the ledger, with the words of each refusal and entry. The other 847 B is pass 1 rebuilding `shift`, the windows and `first`, `last` and `ewm` so that their order can be checked before they are refused by name, `ledger()`, and carrying a proof on a frame. Checking a frame of 1 600 columns costs no time that can be measured: each verb looks into its own expressions, once.
+Issue #29 part 2 (decision 0049) added uniqueness proofs, total-order checking (`E-ORDER`), law checking (`E-LAW`), `expect`, and `ledger()`, growing the core from 46,289 B to 50,008 B (+3,719 B: 2,872 B in `src/evidence.ts`, plus 847 B for pass-1 order validation and frame proof propagation). Checking a 1,600-column frame adds no measurable overhead because each verb inspects only its own expressions once.
 
 ## Open
 
-These are budgets the spec states and nothing has measured, because what they bound is not built. None is held by a gate. Each keeps its **[HYP]** in spec §3.2 until the milestone named there builds the entry point.
+Budgets specified in spec §3.2 that are not yet finalized or whose entry points are not yet built. None are enforced by a gate; each keeps its **[HYP]** tag in spec §3.2 until finalized.
 
 | Entry point | Spec §3.2 | Standing |
 | :-- | :-- | :-- |
-| `chdf`, complete | 130 KB ceiling **[HYP M1]** | **Open.** Decision 0010 found the entry point at 22.3 kB with 96 of its 238 members built, three quarters of the 30 KB the ceiling then was, and judged that ceiling unlikely to hold as the core was then composed. The spec names the way out, a split, and the first one is made: with the guide and its data in `chdf/guide` (decision 0022) the core was 17.7 kB with 96 of its members built, three fifths of 30 KB, and the ceiling is a ceiling of what importing `chdf` costs. With every builder that needs no later milestone built (issue #26) it was 23.5 kB with 132 of 245, 78 % of that ceiling, and no lowering for what was added. Decision 0032 (issue #125) raised the ceiling to 40 KB: the core was 27.1 kB with 142 of 245 members built, the printer lowering a fraction of what A8 to A11 will add and the transport not begun, so 30 KB would have been passed by work the plan already holds. The ceiling is set from measurement twice more, by the record that closes M1A and at M1B, and either may split the entry point instead: the loader and the catalog, 4.9 kB together, are what a page that only builds and compiles a chain does not need. The `expr` parser, canonical source, the catalog, the probe, the transport and the fallback codec are still not started, and how large the complete core will be is still not measured: a straight line by member gave 29.6, 38.4 and 55.3 kB at the three commits of decision 0010, which shows that members do not predict bytes, not what the answer is. M1B measures the complete core. Decision 0043 raised the ceiling to 60 KB, on the owner's word: after the reductions of scope `none` (issue #31) the core was 38.3 kB with 177 of 251 members built, 1.7 kB under 40 KB, with A10, A11, the windows of M2 and the transport still to add. Decision 0056 raised it to 75 KB, on the owner's word: after the escape hatches (issue #188) the core was 58.5 kB with 186 of 250 members built, 1.5 kB under 60 KB, with A17, the `expr` parser, the windows of M2 and the transport still to add. Decision 0074 raised it to 100 KB, on the owner's word: after the ranks (issue #256) the core was 74.3 kB, 0.7 kB under 75 KB, with roll over time, buckets, ordered rows, time accessors, the rest of the built-ins, union and limitBy still to add in M2. Decision 0084 raised it to 130 KB, on the owner's word: after M2 Wave 1 and M4 `SEAL1` (decision 0083) the core was 99.9 kB (`99 913 B`), 87 B under 100 KB, with `M3-SLICE` (#284) and M2 Wave 2 still to add while `chdf/guide`, `chdf/source`, `chdf/arrow`, `chdf/model`, and `chdf/sealed` remain split out into standalone entry points |
+| `chdf`, complete | 256 KB ceiling **[HYP]** | **Open.** Raised from 30 KB with owner approval across decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB) as the full 295-member surface was implemented, while `chdf/guide`, `chdf/source`, `chdf/arrow`, `chdf/model`, `chdf/sealed`, `chdf/local`, and the packs were split into separate entry points. Currently 133.3 KB gzipped (52% of ceiling). |
 | `chdf/advise` | **[HYP M3]** | Open: not built |
 | `chdf/console` | **[HYP M4]** | Open: not built |
 
-When an entry point is built, it gets a row in the first table and a measurement in `tools/budgets.ts`, and its row here goes.
+Once an entry point is built, it moves to the first table with a measurement in `tools/budgets.ts`.
 
-## Measured, and not held on every commit: the floor compiler
+## Measured, not enforced on every commit: the floor compiler
 
-On TypeScript 5.0 the wide-catalog program costs **306 622 instantiations**, a check time of 1.4 to 2.1 s and 176 MB. `npm run budgets` measures it beside the rows above and prints it as "measured, not held".
+On TypeScript 5.0, the wide-catalog program takes **306,622 instantiations**, 1.4–2.1 s, and 176 MB. `npm run budgets` measures it alongside the enforced rows and prints it as "measured, not held".
 
-It is not in the first table because of what it would cost every commit. Timed in alternation with the same run without `type cost`, on four shared cores, the gate adds a median of 0.3 s with the current compiler alone and 1.7 s with the floor beside it, and several seconds when the machine is busy: one more single-threaded compiler in a run that already has more processes than cores (`npm run gates` already takes four to six minutes on a shared machine).
+It is omitted from the first table to keep commit gates fast: on a four-core shared machine, `type cost` adds a median of 0.3 s for TypeScript 7.0 alone versus 1.7 s (and several seconds under load) when also running TypeScript 5.0.
 
-The gate runs whichever compilers have rows. To hold the floor too, add these two rows to the first table and nothing else:
+The gate automatically runs every compiler that has rows in the first table. To enforce the floor compiler as well, add these two rows to the first table:
 
 ```
 | `types.floor.instantiations` | 306 622 | 5 % | The same program on TypeScript 5.0, the oldest compiler the contracts support |
 | `types.floor.seconds.max` | 180 s | ceiling | Check time for that program on TypeScript 5.0. Measured: 1.4 to 2.1 s |
 ```
 
-Until then a regression that only the floor sees is caught late, by `contracts (floor)` getting slower, and not by a number.
+Until then, floor-only regressions show up indirectly if `contracts (floor)` slows down.

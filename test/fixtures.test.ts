@@ -1,12 +1,6 @@
-// The fixtures of spec §14 (fixtures/): each loads on the engine from its own
-// declaration, and every answer the build can compute is the pinned one.
-//
-// The owner read every table and every case on 2026-11-28 and approved them
-// (decision 0044; fixtures/reviewed.json holds each as it was read). The names of
-// these tests still do not begin with a law or rule id. A test named
-// `S5 [fixture]: …` claims fixture evidence for a rule, and which test claims
-// which rule from these cases is the move decision 0024 describes, with the end
-// of LAWS.md's temporary reading of `fixture`: issue #178.
+// Semantic fixture suite (spec §14, fixtures/): loads fixture schemas into
+// ClickHouse, verifies computed cases against pinned expected rows on both the
+// engine and the reference interpreter, and guards owner-reviewed fixtures (decision 0044).
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -25,67 +19,58 @@ const engine = engineSource(db);
 
 const sorted = <T>(rows: readonly T[]): string[] => rows.map((row) => JSON.stringify(Object.entries(row as object).sort(([a], [b]) => (a < b ? -1 : 1)))).sort();
 
-test("fixtures: each loads on the engine from its own declaration, and the engine holds the rows it declares", () => {
+test("fixtures: all fixture tables, constraints, dictionaries, and row policies load accurately into ClickHouse", () => {
   for (const { name, inputs } of fixtures) {
     for (const [table, declared] of Object.entries(inputs.tables)) {
       const columns = Object.keys(declared.columns).map((column) => "`" + column + "`").join(", ");
       const held = canonicalRows(db, `SELECT ${columns} FROM \`${inputs.database}\`.\`${table}\``, {});
       assert.deepEqual(sorted(held), sorted(declared.rows), `${name}: ${table}`);
-      // The constraints are the declared ones, in the server's own words.
+      // Verify constraints reported by system.constraints match declarations.
       const constraints = db.query("SELECT name, lower(toString(type)) AS kind, expression FROM system.constraints WHERE database = {database:String} AND table = {table:String}", { database: inputs.database, table });
-      assert.deepEqual(sorted(constraints), sorted(declared.constraints ?? []), `${name}: the constraints of ${table}`);
+      assert.deepEqual(sorted(constraints), sorted(declared.constraints ?? []), `${name}: constraints of ${table}`);
     }
     for (const [dictionary, d] of Object.entries(inputs.dictionaries ?? {})) {
       const read = db.query(`SELECT ${[d.key, ...d.attributes].map(([column]) => `toString(\`${column}\`) AS \`${column}\``).join(", ")} FROM \`${inputs.database}\`.\`${dictionary}\``);
-      assert.deepEqual(sorted(read), sorted(inputs.tables[d.source]!.rows), `${name}: the dictionary ${dictionary}`);
+      assert.deepEqual(sorted(read), sorted(inputs.tables[d.source]!.rows), `${name}: dictionary ${dictionary}`);
     }
-    // Identities and row policies exist where the engine has access management, which the embedded one does not.
+    // Row policies are created on servers with access control (not supported in embedded chdb).
     if (hasAccess(db)) {
       const policies = db.query("SELECT count() AS n FROM system.row_policies WHERE database = {database:String}", { database: inputs.database })[0]?.["n"];
       const tables = new Set((inputs.policies ?? []).map((p) => p.table)).size;
-      assert.equal(policies, String((inputs.policies ?? []).length + tables), `${name}: one policy as declared, and one per table for everyone else`);
+      assert.equal(policies, String((inputs.policies ?? []).length + tables), `${name}: expected one declared policy plus one default per table`);
     }
   }
 });
 
-test("fixtures: the snapshot of the discovery database is what a pull of the engine gives", () => {
-  // fixtures/discovery.snapshot.json, which the stale-snapshot case is built from: the same as a fresh pull but for
-  // the server's version, which says what it was pulled from. So the constraints in it are the server's own text.
+test("fixtures: committed discovery.snapshot.json matches a fresh pull from the engine", () => {
   const snapshot = committed(COMMITTED.discovery);
   const fresh = pull(db, [discovery.inputs.database], { pulledAt: snapshot.pulledAt, stats: false });
   assert.deepEqual(asCommitted(fresh, snapshot), snapshot, "fixtures/discovery.snapshot.json is stale. Run: node tools/pull.ts");
 });
 
-test("fixtures: every answer the build can compute is the pinned one, on the engine and under each profile of the case", () => {
+test("fixtures: engine results match pinned expected rows across all computed cases and profiles", () => {
   const verdict = check(engine, fixtures);
   assert.equal(report(engine, verdict), "");
-  // A case asked as another identity is answered where the engine has identities, and is declined, not passed, where it has none.
+  // Cases requiring user identities run on servers with access control and are explicitly declined on embedded chdb.
   const identities = fixtures.flatMap((fixture) => fixture.cases.filter((one) => asked(one) && one.params.as !== undefined).map((one) => keyOf(fixture, one)));
   assert.ok(identities.length > 0);
   assert.deepEqual(verdict.declined, hasAccess(db) ? [] : identities.map((what) => ({ what, why: "no identities" })));
   const computed = fixtures.flatMap((fixture) => fixture.cases.filter(asked).flatMap((one) => (one.params.under ?? [{}]).map(() => keyOf(fixture, one))));
   assert.equal(verdict.agreed.length + verdict.declined.length, computed.length);
-  assert.ok(verdict.agreed.length >= 25, "the engine answered, and was compared");
+  assert.ok(verdict.agreed.length >= 25, "engine must evaluate and verify fixture cases");
 });
 
-test("fixtures: the reference interpreter answers the pinned rows from the tables and the plan alone, or declines by name", () => {
-  // The second caller of `check` (issue #34): no SQL, no engine, no code of the compiler.
+test("fixtures: reference interpreter matches pinned rows or explicitly declines unsupported cases", () => {
+  // Independent evaluation from tables + IR plan without SQL compilation (#34).
   const verdict = check(referenceSource, fixtures);
   assert.equal(report(referenceSource, verdict), "");
-  // What it declines is listed here, so that a decline is seen and never mistaken for agreement. Each is recorded
-  // in fixtures/sources.json and shown in REVIEW.md: the one asked as another identity. The two cases that sort by an
-  // Enum, which it declined while issue #110 held that order open, it answers now (decision 0036).
+  // Declined cases are pinned explicitly so unsupported cases are never mistaken for passes.
   assert.deepEqual(verdict.declined, [
     { what: "discovery / region, counted by the restricted identity", why: "no identities" },
   ]);
-  // 29 until decision 0045 lowered the numerics: the decimal quotients, with the one just below a tie, and the whole division by zero.
-  // 31 until the join was lowered (decision 0050): the left join to venues, asked under each value of join_use_nulls.
-  // 34 since T2 lowered resample() (decision 0085): one-second buckets.
-  // 35 since T4 lowered latestBy() (decision 0086): the latest quote of each symbol.
-  // 36 since T3e lowered roll() over time (decision 0087): a rolling quantity.
-  // 42 since J2 lowered asofJoin() (decision 0089): the three as-of join cases, each under both values of join_use_nulls.
+  // 42 computed cases verified (includes numerics 0045, joins 0050, resample 0085, latestBy 0086, roll time 0087, asofJoin 0089).
   assert.equal(verdict.agreed.length, 42);
-  // What is recorded of it is what it does now.
+  // Recorded status in fixtures/sources.json must match current interpreter behavior.
   const sources = readSources();
   for (const fixture of fixtures) {
     for (const one of fixture.cases.filter(asked)) {
@@ -95,7 +80,7 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
       assert.deepEqual(recorded && "declined" in recorded ? recorded.declined : recorded ? "agreed" : "not recorded", refused ? refused.why : "agreed", `${key}: run node tools/fixtures.ts record --server interpreter`);
     }
   }
-  // Canonical text goes into the interpreter and comes back as itself, for every cell the fixtures hold.
+  // Canonical text round-trips cleanly through the reference interpreter value codecs.
   for (const { inputs } of fixtures) {
     for (const table of Object.values(inputs.tables)) {
       for (const [column, type] of Object.entries(table.columns)) {
@@ -109,7 +94,7 @@ test("fixtures: the reference interpreter answers the pinned rows from the table
   assert.equal(fromReference(500n, parseType("Decimal(18, 4)")), "0.0500");
 });
 
-test("fixtures: a case is computed, or it waits for a member or a lowering this build refuses by name, and every plan survives the wire", () => {
+test("fixtures: every case is computed, answered offline, or blocked by a named capability/lowering refusal, and plans round-trip cleanly", () => {
   const loads = (what: string, plan: Parameters<typeof canonicalize>[0]): void => assert.equal(canonicalize(loadPlan(canonicalize(plan), { mode: "safe" })), canonicalize(plan), what);
   const kinds = { member: 0, lowering: 0, alone: 0 };
   for (const fixture of fixtures) {
@@ -117,32 +102,29 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
       const what = keyOf(fixture, one);
       const waits = one.params.waits;
       if (alone(one)) {
-        // Its answer is not a table: the build gives it with no engine, and it is held to the stated rows here.
-        // No source is asked, because there is no plan to hand one, and none is recorded as having agreed.
+        // Offline cases return non-table answers directly from the client without a server source.
         kinds.alone++;
         assert.deepEqual(one.params.flatten!(one.params.build), one.expected, what);
-        assert.equal(readSources()[what], undefined, `${what} is answered by the build alone, and fixtures/sources.json records a source for it`);
+        assert.equal(readSources()[what], undefined, `${what} runs offline and must not have a server entry in fixtures/sources.json`);
       } else {
         const made = built(one.params);
         if (waits === null) {
-          assert.ok("frame" in made, `${what} does not build: ${"refused" in made ? made.refused : ""}`);
-          // The plan is all a second source is given: it is data, and loads as itself (L11).
+          assert.ok("frame" in made, `${what} failed to build: ${"refused" in made ? made.refused : ""}`);
+          // Every computed plan must round-trip through safe loadPlan() (L11).
           const plan = made.frame.toIR();
           loads(what, plan);
-          // Ordered rows are compared in order, so every computed case of more than one row ends in a sort.
-          if (one.expected.length > 1) assert.equal((plan.root as { kind: string }).kind, "sort", `${what} has no order`);
+          // Multi-row cases must end in an explicit sort so row comparison is deterministic.
+          if (one.expected.length > 1) assert.equal((plan.root as { kind: string }).kind, "sort", `${what} must end with sortBy()`);
         } else if ("member" in waits) {
-          // The member refuses when called, so there is no plan. When it is built this fails, and the case is restated:
-          // as waiting for a lowering if `sql()` then refuses, or as computed.
+          // Case waiting on an unbuilt member must fail with E-CAPABILITY or E-OFFLINE naming it.
           kinds.member++;
-          assert.ok("refused" in made, `${what} waits for ${waits.member}, and its chain now builds: restate what it waits for, or set \`waits: null\`, record the sources and regenerate REVIEW.md`);
+          assert.ok("refused" in made, `${what} waited for ${waits.member} but now builds: update waits or set \`waits: null\`, record sources, and regenerate REVIEW.md`);
           assert.match(made.code, /^E-(CAPABILITY|OFFLINE)$/, `${what}: ${made.refused}`);
-          assert.ok(made.refused.includes(waits.member), `${what} waits for ${waits.member}, and the refusal is: ${made.refused}`);
+          assert.ok(made.refused.includes(waits.member), `${what} waited for ${waits.member}, got: ${made.refused}`);
         } else {
-          // The chain builds a plan, which is data like any other, and `sql()` refuses it by name (decision 0025).
-          // The moment `sql()` answers, the case can be computed and this fails until it is.
+          // Case waiting on a lowering must build valid IR and fail sql() with E-CAPABILITY.
           kinds.lowering++;
-          assert.ok("frame" in made, `${what} is recorded as building a plan, and its chain refuses: ${"refused" in made ? made.refused : ""}`);
+          assert.ok("frame" in made, `${what} expected valid IR plan, but build failed: ${"refused" in made ? made.refused : ""}`);
           loads(what, made.frame.toIR());
           let refusal: unknown;
           try {
@@ -150,38 +132,32 @@ test("fixtures: a case is computed, or it waits for a member or a lowering this 
           } catch (error) {
             refusal = error;
           }
-          assert.ok(refusal instanceof ChdfError, `${what} waits for the lowering of ${waits.lowering}, and sql() now compiles it: set \`waits: null\`, hold every source to its rows (node tools/fixtures.ts record) and regenerate REVIEW.md`);
+          assert.ok(refusal instanceof ChdfError, `${what} waited for lowering of ${waits.lowering} but now compiles: set \`waits: null\`, record sources, and regenerate REVIEW.md`);
           assert.equal(refusal.code, "E-CAPABILITY", `${what}: ${refusal.message}`);
-          assert.ok(refusal.message.includes(`Compiling ${waits.lowering}`), `${what} waits for the lowering of ${waits.lowering}, and the refusal is: ${refusal.message}`);
-          // No other source answers it either: the interpreter does not know the verb, and says so.
+          assert.ok(refusal.message.includes(`Compiling ${waits.lowering}`), `${what} waited for lowering of ${waits.lowering}, got: ${refusal.message}`);
+          // Reference interpreter must also report the unimplemented verb explicitly.
           assert.throws(() => referenceSource.rows(fixture.inputs, made.frame.toIR(), { fixture, case: one, plan: made.frame.toIR(), frame: made.frame, settings: {} }), /the reference interpreter does not know/, what);
         }
       }
-      assert.ok(one.params.rules.length > 0 && one.params.rules.every((rule) => /^[LS]\d+$/.test(rule)), `${what} names the laws and rules it is here for`);
-      for (const row of one.expected) for (const value of Object.values(row)) assert.ok(value === null || typeof value === "string", `${what}: an expected cell is canonical text or NULL`);
+      assert.ok(one.params.rules.length > 0 && one.params.rules.every((rule) => /^[LS]\d+$/.test(rule)), `${what} must cite valid law/rule IDs`);
+      for (const row of one.expected) for (const value of Object.values(row)) assert.ok(value === null || typeof value === "string", `${what}: expected cell must be canonical string or null`);
     }
-    assert.equal(new Set(fixture.cases.map((one) => one.name)).size, fixture.cases.length, `${fixture.name}: case names are distinct`);
+    assert.equal(new Set(fixture.cases.map((one) => one.name)).size, fixture.cases.length, `${fixture.name}: duplicate case name`);
   }
-  // Two cases moved from waiting for a member to waiting for its lowering when `roll()` and `mod()` were built (decision 0037),
-  // and two are computed since decision 0045: the decimal quotients, which waited for a member, and the whole division by zero,
-  // which waited for a lowering. The left join to venues is computed since decision 0050, the domains info() reports by the
-  // build alone since decision 0054, the constraints since decision 0077 (connect() built), one-second buckets since decision 0085 (T2),
-  // the latest quote of each symbol since decision 0086 (T4), a rolling quantity since decision 0087 (T3e),
-  // and the three as-of join cases since decision 0089 (J2).
   assert.deepEqual(kinds, { member: 3, lowering: 0, alone: 3 });
   assert.deepEqual(check(engine, fixtures).alone, ["discovery / info(): the domains", "discovery / the constraints, as the catalog shows them", "discovery / a stale snapshot"]);
 });
 
-test("fixtures: check() passes a source that answers the pinned rows and no other", () => {
-  const honest: Source = { name: "the pinned rows", rows: (_inputs, _plan, question) => question.case.expected };
+test("fixtures: check() accepts exact pinned rows and detects value, row-count, column, order, and type mismatches", () => {
+  const honest: Source = { name: "pinned rows", rows: (_inputs, _plan, question) => question.case.expected };
   const cases = fixtures.flatMap((fixture) => fixture.cases);
   const computed = cases.filter(asked);
   const questions = computed.reduce((n, one) => n + (one.params.under ?? [{}]).length, 0);
   const good = check(honest, fixtures);
   assert.deepEqual([good.agreed.length, good.disagreed.length, good.declined.length, good.waiting.length + good.alone.length], [questions, 0, 0, cases.length - computed.length]);
-  // A source is handed the fixture's tables and the plan, and nothing it has to compile.
+  // Verify check() passes fixture inputs and parsed IR plan to sources.
   const seen: Source = {
-    name: "a reader",
+    name: "reader",
     rows(inputs, plan, question) {
       assert.equal(inputs, question.fixture.inputs);
       assert.equal(typeof plan.irVersion, "string");
@@ -195,44 +171,44 @@ test("fixtures: check() passes a source that answers the pinned rows and no othe
     return [verdict.disagreed.length, verdict.declined.length];
   };
   const marketAsked = market.cases.filter((one) => one.params.waits === null).reduce((n, one) => n + (one.params.under ?? [{}]).length, 0);
-  // One cell, one row more or fewer, another order, another column, a number for its text: each is a disagreement on every case it touches.
-  assert.deepEqual(wrong("a cell off", (rows) => rows.map((row, i) => (i ? row : Object.fromEntries(Object.entries(row).map(([k, v], j) => [k, j ? v : `${v}x`]))))), [marketAsked, 0]);
-  assert.deepEqual(wrong("a row short", (rows) => rows.slice(1)), [marketAsked, 0]);
-  assert.deepEqual(wrong("a row over", (rows) => [...rows, rows[0]!]), [marketAsked, 0]);
-  assert.deepEqual(wrong("a column over", (rows) => rows.map((row) => ({ ...row, extra: null }))), [marketAsked, 0]);
-  assert.deepEqual(wrong("NULL for a value", (rows) => rows.map((row) => Object.fromEntries(Object.keys(row).map((k) => [k, null])))), [marketAsked, 0]);
-  assert.ok(wrong("a number for its text", (rows) => rows.map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, v !== null && /^\d+$/.test(v) ? (Number(v) as unknown as string) : v]))))[0] > 10);
+  // Mutations of cell value, row count, column set, nullability, JS type, and ordering must all fail.
+  assert.deepEqual(wrong("cell mismatch", (rows) => rows.map((row, i) => (i ? row : Object.fromEntries(Object.entries(row).map(([k, v], j) => [k, j ? v : `${v}x`]))))), [marketAsked, 0]);
+  assert.deepEqual(wrong("missing row", (rows) => rows.slice(1)), [marketAsked, 0]);
+  assert.deepEqual(wrong("extra row", (rows) => [...rows, rows[0]!]), [marketAsked, 0]);
+  assert.deepEqual(wrong("extra column", (rows) => rows.map((row) => ({ ...row, extra: null }))), [marketAsked, 0]);
+  assert.deepEqual(wrong("null instead of value", (rows) => rows.map((row) => Object.fromEntries(Object.keys(row).map((k) => [k, null])))), [marketAsked, 0]);
+  assert.ok(wrong("number instead of string", (rows) => rows.map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, v !== null && /^\d+$/.test(v) ? (Number(v) as unknown as string) : v]))))[0] > 10);
   const reversed = check({ name: "reversed", rows: (_inputs, _plan, question) => [...question.case.expected].reverse() }, [market]);
   assert.equal(reversed.disagreed.length, market.cases.filter((one) => one.params.waits === null && one.expected.length > 1).reduce((n, one) => n + (one.params.under ?? [{}]).length, 0));
-  // A source that cannot answer, and one that fails, are never agreement.
+  // Declined and throwing sources never count as agreement.
   assert.deepEqual(wrong("declines", () => ({ declined: "will not" }) as never), [0, marketAsked]);
-  const failing = check({ name: "fails", rows: () => { throw new Error("no"); } }, [market]);
+  const failing = check({ name: "throws", rows: () => { throw new Error("no"); } }, [market]);
   assert.deepEqual([failing.agreed.length, failing.disagreed.length], [0, marketAsked]);
 });
 
-test("fixtures: the trade and quote fixture holds what spec §14 names", () => {
+test("fixtures: market trades/quotes fixture satisfies spec §14 edge-case requirements", () => {
   const { trades, quotes } = market.inputs.tables;
   const names = trades!.rows.map((row) => row["name"]);
-  assert.equal(names.length, 14, "12 named trades and 2 boundary exclusions");
+  assert.equal(names.length, 14, "expected 12 named trades plus 2 boundary exclusions");
   assert.equal(new Set(names).size, 14);
-  assert.deepEqual(Object.keys(trades!.why ?? {}).sort(), [...names].sort(), "every trade says why it is here");
-  // The 2 boundary exclusions are the trades no as-of case matches; the 12 named are the rows of the inner join.
+  assert.deepEqual(Object.keys(trades!.why ?? {}).sort(), [...names].sort(), "every trade must document why it exists");
+  // Verify boundary exclusions remain unmatched in left as-of join and omitted from inner as-of join.
   const cases = Object.fromEntries(market.cases.map((one) => [one.name, one.expected]));
   const unmatched = cases["as-of join, exact matches allowed"]!.filter((row) => row["bid"] === null).map((row) => row["name"]);
   assert.deepEqual(unmatched, ["before_first_quote", "stale"]);
   assert.equal(cases["as-of join, matched trades only"]!.length, 12);
-  // The four cases added to the lab.
+  // Verify precision, tie-break, and rounding-tie edge cases.
   const key = (row: Record<string, string | null>): string => `${row["symbol"]} ${row["ts"]} ${row["seq"]}`;
-  assert.equal(quotes!.rows.length - new Set(quotes!.rows.map(key)).size, 1, "a duplicate (symbol, time, sequence)");
-  assert.ok(quotes!.rows.some((row) => BigInt(row["seq"]!) > 2n ** 53n), "a sequence above 2^53");
-  assert.ok([...trades!.rows, ...quotes!.rows].some((row) => BigInt(row["ts"]!) % 1_000_000n !== 0n), "sub-millisecond timestamps");
-  // A quotient just below a rounding tie at four places: its fifth place is 4 and the places after it are 9s.
+  assert.equal(quotes!.rows.length - new Set(quotes!.rows.map(key)).size, 1, "must include one duplicate (symbol, ts, seq) quote");
+  assert.ok(quotes!.rows.some((row) => BigInt(row["seq"]!) > 2n ** 53n), "must include sequence > 2^53");
+  assert.ok([...trades!.rows, ...quotes!.rows].some((row) => BigInt(row["ts"]!) % 1_000_000n !== 0n), "must include sub-millisecond timestamps");
+  // Trade `late` yields a quotient just below a half-way rounding tie at scale 4 (.xxxx499...).
   const late = trades!.rows.find((row) => row["name"] === "late")!;
   const places = (BigInt(late["price"]!.replace(".", "")) * 10n ** 8n) / BigInt(late["qty"]!);
   assert.match(String(places % 10n ** 8n).padStart(8, "0"), /^499/, `${late["price"]} / ${late["qty"]}`);
 });
 
-test("fixtures: canonical text goes to the engine and comes back as itself", () => {
+test("fixtures: canonical text conversion round-trips cleanly between ClickHouse and JS", () => {
   const ns = "DateTime64(9, 'UTC')";
   assert.equal(toEngine("1791210602000000499", ns), "1791210602.000000499");
   assert.equal(toCanonical("2026-10-05 14:30:02.000000499", ns), "1791210602000000499");
@@ -251,28 +227,27 @@ test("fixtures: canonical text goes to the engine and comes back as itself", () 
   assert.throws(() => toCanonical("[1]", "Array(UInt8)"), /no canonical text/);
 });
 
-test("fixtures: the review sheet is the fixtures, and a recorded agreement is of the case as it is", () => {
+test("fixtures: REVIEW.md, sources.json, and reviewed.json match current fixtures and detect modifications", () => {
   const sources = readSources();
   assert.equal(readFileSync(REVIEW, "utf8"), render(sources), "fixtures/REVIEW.md is stale. Run: node tools/fixtures.ts review");
   const computed = new Map(fixtures.flatMap((fixture) => fixture.cases.filter(asked).map((one) => [keyOf(fixture, one), one] as const)));
   for (const [key, record] of Object.entries(sources)) {
     const one = computed.get(key);
-    assert.ok(one, `fixtures/sources.json records "${key}", which is not a computed case`);
-    assert.equal(record.pin, pinOf(one), `"${key}" has changed since its sources agreed. Run: node tools/fixtures.ts record --server <id>, on each`);
+    assert.ok(one, `fixtures/sources.json references unknown computed case "${key}"`);
+    assert.equal(record.pin, pinOf(one), `"${key}" changed since sources agreed. Re-run: node tools/fixtures.ts record --server <id>`);
   }
-  // The owner's review is of each table and each case as it was read (decision 0044). People own the expected values (spec §14):
-  // one that is no longer as the owner read it waits for the owner again, and this fails until the review is renewed.
+  // Owner-reviewed tables and expected values cannot change without renewing fixtures/reviewed.json (decision 0044).
   const reviewed = readReviewed();
-  assert.ok(reviewed, "fixtures/reviewed.json records the owner's review");
-  assert.deepEqual(sinceReview(reviewed), [], `since ${reviewed.by} read the fixtures on ${reviewed.on}. A change to what was reviewed waits for the owner (AGENTS.md). When the owner has read it again: node tools/fixtures.ts reviewed`);
+  assert.ok(reviewed, "fixtures/reviewed.json must record owner review");
+  assert.deepEqual(sinceReview(reviewed), [], `fixtures changed since ${reviewed.by}'s review on ${reviewed.on} (AGENTS.md). After re-review, run: node tools/fixtures.ts reviewed`);
   assert.match(readFileSync(REVIEW, "utf8"), new RegExp(`\\*\\*Reviewed(?: in part)?\\.\\*\\* The owner \\(${reviewed.by}\\) read these tables and expected values and approved them on ${reviewed.on} \\(decision ${reviewed.decision}\\)`));
-  // A change is seen, and so is a case that goes: of a table's row, of an expected cell, of the chain as written.
+  // Modifying a reviewed table or removing a reviewed case is flagged.
   const now = asRead();
   const [table] = Object.keys(now.tables);
   const [one] = Object.keys(now.cases);
   assert.deepEqual(sinceReview(reviewed, { tables: { ...now.tables, [table!]: "0" }, cases: now.cases }), [`the table "${table}" has changed`]);
   assert.deepEqual(sinceReview(reviewed, { tables: now.tables, cases: Object.fromEntries(Object.entries(now.cases).slice(1)) }), [`the case "${one}" is gone`]);
-  // One added since is not a failure: the sheet shows it as not read, and the box of every other case stays ticked.
+  // Adding a new case leaves existing checkboxes intact and marks the new case unreviewed.
   assert.deepEqual(sinceReview(reviewed, { tables: now.tables, cases: { ...now.cases, "trades and quotes / a new case": "0" } }), []);
   const partly = render(sources, { ...reviewed, cases: Object.fromEntries(Object.entries(reviewed.cases).slice(1)) });
   assert.match(partly, /\*\*Reviewed in part\.\*\*/);

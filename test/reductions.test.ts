@@ -1,6 +1,6 @@
-// reductions.json is data established by a run (spec §5.3, decision 0041): the cells as derived on this engine, under this
-// run's profile, are the cells the file holds, and pass 1 compiles a reduction exactly where its cell is `ok`. The conformance
-// matrix runs this file on every server and profile (tools/conformance.ts).
+// Verify reductions.json against live engine execution (spec §5.3, decision 0041):
+// every cell matches the current engine and profile, and pass 1 compiles reductions
+// exactly where their cell is `ok`. The conformance matrix runs this file across all servers/profiles.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -12,17 +12,17 @@ import type { ReductionsFile } from "../tools/data.ts";
 const file = JSON.parse(readFileSync(new URL("../spec/data/reductions.json", import.meta.url), "utf8")) as ReductionsFile;
 const id = (cell: { kernel: string; combinators: readonly string[]; scope: string }): string => `${cell.kernel} [${cell.combinators.join(", ")}] ${cell.scope}`;
 
-test("§5.3 [property]: every cell of reductions.json is what running the SQL chdf writes for it gives on this engine, held to the reference interpreter", () => {
+test("§5.3 [property]: every cell in reductions.json matches engine SQL execution against the reference interpreter", () => {
   const derived = derive();
   assert.deepEqual(derived.problems, [], `on ${derived.server}`);
-  assert.deepEqual(derived.cells.map((cell) => [id(cell), cell.result]), file.cells.map((cell) => [id(cell), cell.result]), `on ${derived.server}: the cells derived here are not the cells reductions.json holds`);
+  assert.deepEqual(derived.cells.map((cell) => [id(cell), cell.result]), file.cells.map((cell) => [id(cell), cell.result]), `on ${derived.server}: derived cells differ from reductions.json`);
   assert.deepEqual(derived.unknown.map((cell) => [id(cell), cell.waits]), file.unknown.map((cell) => [id(cell), cell.waits]));
   // All 5 scopes (none, over, cum, roll.rows, roll.time) across all 18 kernels established (#253, #254, #255, #256, #259).
   assert.equal(file.cells.length, 360);
   assert.ok(file.servers.length >= 3, `established on ${file.servers.join(", ")}`);
 });
 
-test("§5.3 [fixture]: pass 1 compiles a reduction of scope none exactly where its cell is ok, and refuses it by name where the cell is not established", () => {
+test("§5.3 [fixture]: pass 1 compiles unscoped reductions where reductions.json is ok and rejects unestablished cells with E-CAPABILITY", () => {
   // An event time and a tie-break, so that first, last and ewm have a total order (S1), which the builder writes into the plan.
   const table = tableRef(DATABASE, "reductions", { x: t.Nullable(t.Float64), y: t.Float64, k: t.UInt8, ts: t.DateTime64(3, "UTC"), seq: t.UInt64 }).withRoles({ eventTime: "ts", tieBreakSeq: "seq" });
   const kernel = (name: string, r: any): any => {
@@ -55,8 +55,8 @@ test("§5.3 [fixture]: pass 1 compiles a reduction of scope none exactly where i
       if (!(error instanceof ChdfError)) throw error;
       refused = error;
     }
-    if (result === "ok") assert.equal(refused, undefined, `${cell} is ok in reductions.json, and pass 1 refuses it: ${refused?.message}`);
-    else if (result === "unknown") assert.equal(refused?.code, "E-CAPABILITY", `${cell} is not established, and pass 1 ${refused ? `refuses it with ${refused.code}` : "compiles it"}`);
+    if (result === "ok") assert.equal(refused, undefined, `${cell} is ok in reductions.json, but pass 1 rejected it: ${refused?.message}`);
+    else if (result === "unknown") assert.equal(refused?.code, "E-CAPABILITY", `${cell} is unestablished, but pass 1 ${refused ? `rejected it with ${refused.code}` : "compiled it"}`);
     else assert.equal(refused?.code, (result as { error: string }).error, cell);
   }
   assert.equal(asked, 72);

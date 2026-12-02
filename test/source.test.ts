@@ -1,12 +1,10 @@
-// Canonical source (spec §5.4, decisions 0060 and 0061; issues #39 and #218): a plan has one source text, and the text is the plan.
+// Canonical source round-trip and grammar tests (spec §5.4, decisions 0060/0061; issues #39, #218).
 //
-//   - parseSource(toSource(p)) is p, and toSource of what parseSource read is the text it read: on generated plans, over
-//     hostile names and values and with joins, on the plan of every member's use, and on every plan the permalink corpus
-//     holds that loads. The published grammar, spec/source.ebnf, reads each of those texts.
-//   - The grammar and the reader read the same texts: those of spec/source.corpus as they are marked, and texts made by
-//     changing texts toSource writes.
-//   - What parseSource reads is handed to loadPlan, so safe mode refuses what loadPlan refuses, and the limits are its.
-//   - A text that is not a plan's is E-IR, with where.
+//   - parseSource(toSource(p)) round-trips generated plans, hostile identifiers/values, joins,
+//     API member uses, and valid permalink corpus plans, and matches spec/source.ebnf.
+//   - spec/source.ebnf and parseSource agree on spec/source.corpus and randomly mutated inputs.
+//   - parseSource delegates to loadPlan for safe-mode restrictions and node/depth limits.
+//   - Invalid canonical source fails with E-IR and reports the error position.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -26,7 +24,7 @@ import { BINARY, KERNELS, RANKED, UNARY } from "../src/expr.ts";
 
 const GRAMMAR = readFileSync(new URL("../spec/source.ebnf", import.meta.url), "utf8");
 const rules = grammar(GRAMMAR, "spec/source.ebnf");
-/** Whether the published grammar reads a text as a source. */
+/** Whether the published grammar accepts a canonical source string. */
 const grammarReads = (text: string): boolean => reads(rules, "source", text);
 
 const SAFE = { mode: "safe" } as const;
@@ -41,23 +39,23 @@ const code = (run: () => unknown): string => {
     return error.code;
   }
 };
-/** What is wrong with a plan's round trip through its text, or nothing. */
+/** Check that a plan round-trips cleanly through canonical source; return an error string or undefined. */
 function roundTrip(plan: Plan, options: Parameters<typeof parseSource>[1] = ANY): string | undefined {
   const text = toSource(plan);
-  if (!grammarReads(text)) return `spec/source.ebnf does not read the text:\n${text}`;
+  if (!grammarReads(text)) return `spec/source.ebnf rejected canonical source:\n${text}`;
   let read: Plan;
   try {
     read = parseSource(text, options);
   } catch (error) {
-    return `its text is refused (${String(error)}):\n${text}`;
+    return `parseSource rejected canonical source (${String(error)}):\n${text}`;
   }
-  if (canonicalize(read) !== canonicalize(plan)) return `its text reads as another plan:\n${text}\n${canonicalize(read)}\n${canonicalize(plan)}`;
-  if (planHash(read) !== planHash(plan)) return "its text reads as a plan with another hash";
-  if (toSource(read) !== text) return `the text of what it read is not the text it read:\n${text}\n${toSource(read)}`;
+  if (canonicalize(read) !== canonicalize(plan)) return `parseSource produced a different plan:\n${text}\n${canonicalize(read)}\n${canonicalize(plan)}`;
+  if (planHash(read) !== planHash(plan)) return "parseSource produced a different planHash";
+  if (toSource(read) !== text) return `toSource(parseSource(text)) did not match original source:\n${text}\n${toSource(read)}`;
   return undefined;
 }
 
-test("L15 [property]: canonical source (§5.4): parseSource(toSource(p)) is p on generated plans, ordinary, over hostile names and values, and with joins, and the text of what it read is the text", () => {
+test("L15 [property]: canonical source (§5.4) round-trips generated plans, hostile identifiers/values, and joins identically", () => {
   let [plans, characters] = [0, 0];
   for (let seed = 1; seed <= 300; seed++) {
     for (const c of [sample(seed), sample(seed, { names: ["it's", "a`b", "select", "true", "fn", "2024", "_x", "né", "a b", "v0"], strings: ["'; DROP TABLE t; --", "a''b", "`x`", "\\", "\n", ""] }, "hostile"), joinSample(seed)]) {
@@ -73,7 +71,7 @@ test("L15 [property]: canonical source (§5.4): parseSource(toSource(p)) is p on
   assert.ok(characters / plans > 80, `${Math.round(characters / plans)} characters a plan`);
 });
 
-test("§5.4 [fixture]: every member's use writes a plan whose text reads back as it, and every plan of the permalink corpus that loads does too", () => {
+test("§5.4 [fixture]: every API member usage and every valid permalink corpus plan round-trips through canonical source", () => {
   let count = 0;
   for (const [member, use] of Object.entries(uses)) {
     const plan = use().toIR() as unknown as Plan;
@@ -107,7 +105,7 @@ test("§5.4 [fixture]: every member's use writes a plan whose text reads back as
   if (wrong) assert.fail(wrong);
 });
 
-test("L11 [fixture]: what parseSource reads is loaded as loadPlan loads it: safe mode refuses a raw fragment and a call off the allow-list, and the limits refuse what is too large", () => {
+test("L11 [fixture]: parseSource enforces loadPlan safe-mode restrictions, allowFunctions, and node/depth limits", () => {
   let trusted = 0;
   for (const permalink of permalinks) {
     if (!permalink.trusted || typeof permalink.plan !== "string") continue;
@@ -130,7 +128,7 @@ test("L11 [fixture]: what parseSource reads is loaded as loadPlan loads it: safe
   assert.equal(code(() => parseSource("chdf 9.0.0\nscan(market, trades)", SAFE)), "E-IR");
 });
 
-test("§5.4 [fixture]: the text of a plan, as the owner chose it (decision 0060): a fluent chain, typed literals, parameters, sort keys, durations and records", () => {
+test("§5.4 [fixture]: toSource formats fluent chains, typed literals, parameters, sort keys, durations, and records (decision 0060)", () => {
   const trades = tableRef("market", "trades", { price: t.Float64, qty: t.UInt32, symbol: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, "it's": t.Int32 }) as any;
   const frame = trades
     .filter((r: any) => [r.price.gt(10), r.symbol.isIn(["SPY", "QQQ"])])
@@ -156,7 +154,7 @@ test("§5.4 [fixture]: the text of a plan, as the owner chose it (decision 0060)
   );
 });
 
-test("§5.4 [fixture]: a text that is not a plan's is E-IR, and says where", () => {
+test("§5.4 [fixture]: malformed canonical source fails with E-IR and reports the error position", () => {
   const refusal = (text: string): string => {
     try {
       parseSource(text, SAFE);
@@ -172,7 +170,7 @@ test("§5.4 [fixture]: a text that is not a plan's is E-IR, and says where", () 
   assert.match(refusal("chdf 0.5.0\nscan(market, trades) extra"), /text after the plan/);
   assert.match(refusal("chdf 0.5.0\nscan(market, trades).filter('open)"), /a string that is not closed/);
   assert.match(refusal("chdf 0.5.0\nscan(market, trades).groupBy(s: s)"), /a plan expected|a grouping that agg\(\) does not finish/);
-  // What the text spells is held to the loader: a node the loader refuses is refused, however it is spelt.
+  // Invalid IR nodes parsed from source are still rejected by loadPlan.
   assert.match(refusal("chdf 0.5.0\nscan(market, trades).limit(-1)"), /^E-IR: The plan was refused/);
   assert.equal(code(() => toSource({} as Plan)), "E-TYPE");
 });
@@ -195,11 +193,11 @@ const corpus = readFileSync(new URL("../spec/source.corpus", import.meta.url), "
   .filter((line) => /^[+-] /.test(line))
   .map((line) => ({ valid: line[0] === "+", text: unescape(line.slice(2)) }));
 
-test("§5.4 [fixture]: the published grammar of canonical source and the reader read the texts of the corpus as they are marked, and the grammar's methods are the reader's", () => {
+test("§5.4 [fixture]: spec/source.ebnf and parseSource agree on every corpus case and support the same operator/reduction lists", () => {
   assert.ok(corpus.filter((c) => c.valid).length > 60 && corpus.filter((c) => !c.valid).length > 90, `${corpus.length} texts`);
   for (const { valid, text } of corpus) {
-    assert.equal(grammarReads(text), valid, `spec/source.ebnf ${valid ? "does not read" : "reads"} ${JSON.stringify(text)}`);
-    assert.equal(readerReads(text), valid, `src/source.ts ${valid ? "does not read" : "reads"} ${JSON.stringify(text)}`);
+    assert.equal(grammarReads(text), valid, `spec/source.ebnf ${valid ? "rejected valid" : "accepted invalid"} input ${JSON.stringify(text)}`);
+    assert.equal(readerReads(text), valid, `src/source.ts ${valid ? "rejected valid" : "accepted invalid"} input ${JSON.stringify(text)}`);
   }
   // A text the grammar reads can still be the loader's to refuse: a negative limit, a literal without its type.
   for (const text of ["chdf 0.5.0\nscan(market, trades).limit(-1)", "chdf 0.5.0\nscan(market, trades).filter(price.gt(10))"]) {
@@ -220,7 +218,7 @@ test("§5.4 [fixture]: the published grammar of canonical source and the reader 
   }
 });
 
-test("§5.4 [property]: on texts made by changing texts toSource writes, cutting, adding and copying a few characters or tokens, the published grammar and the reader read the same ones", () => {
+test("§5.4 [property]: spec/source.ebnf and parseSource agree on randomly mutated canonical source strings", () => {
   const bases = corpus.filter((c) => c.valid).map((c) => c.text);
   for (let seed = 1; seed <= 40; seed++) for (const c of [sample(seed), joinSample(seed)]) if (c) bases.push(toSource(planData(c) as unknown as Plan));
   const TOKENS = ["(", ")", ",", ".", ":", " ", "\n", "'", "`", "@left", "$p", "[]", "?", "1", "-", "5m", "x", "k: ", "true", "null", "[", "]", "{", "}", ".asc()", ".sum()", ".where(x)", ".distinct()", ".eq(1:Int8)", ".not()", "offset: 1", "else: 1", "params: []", "=>", "count()", ":Int8", ".nullsFirst()", ".dropNull()", ".agg(n: count())", ".groupBy(k: k)"];
@@ -240,7 +238,7 @@ test("§5.4 [property]: on texts made by changing texts toSource writes, cutting
       }
     }
     const said = grammarReads(text);
-    assert.equal(readerReads(text), said, `spec/source.ebnf ${said ? "reads" : "does not read"} ${JSON.stringify(text)}, and src/source.ts does not agree`);
+    assert.equal(readerReads(text), said, `spec/source.ebnf ${said ? "accepted" : "rejected"} ${JSON.stringify(text)}, disagreeing with src/source.ts`);
     if (said) read++;
     else refused++;
   }
@@ -248,7 +246,7 @@ test("§5.4 [property]: on texts made by changing texts toSource writes, cutting
   assert.ok(read > 300 && refused > 2000, `${read} read, ${refused} refused`);
 });
 
-test("§3.2: toSource and parseSource are the two exports of chdf/source, and the core entry point carries none of it", async () => {
+test("§3.2: chdf/source exports only toSource and parseSource without bundling them into core", async () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, { types: string; import: string }> };
   assert.deepEqual(pkg.exports["./source"], { types: "./dist/source.d.ts", import: "./dist/source.js" });
   assert.deepEqual(Object.keys(sourceEntry).sort(), ["parseSource", "toSource"]);

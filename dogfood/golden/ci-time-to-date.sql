@@ -1,4 +1,4 @@
--- ci-time-to-date: How much CI time has each workflow used in all, run by run?
+-- ci-time-to-date: What is each workflow's cumulative CI runtime, run by run?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

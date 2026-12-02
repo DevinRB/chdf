@@ -1,4 +1,4 @@
--- spec-pulls: How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?
+-- spec-pulls: How many merged pull requests have titles starting with 'spec:', and how long were they open?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

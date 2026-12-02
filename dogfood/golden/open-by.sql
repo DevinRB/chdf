@@ -1,4 +1,4 @@
--- open-by: How much is open in each milestone, of one kind of work or of every kind?
+-- open-by: How many issues are open per milestone, optionally filtered by kind?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

@@ -85,11 +85,11 @@ export const LESSONS: readonly Lesson[] = [
     summary:
       "Catalog snapshots carry ClickHouse types and closed Enum domains directly into TypeScript and the plan compiler.",
     prompt:
-      'Add a filter on `r.type` (press Ctrl+Space after `r.` and inside `.eq("")`). Try `"condo"` first to watch TypeScript and chdf refuse it with `E-VALUE`, then switch to `"detached"`.',
+      'Add a filter on `r.type` (press Ctrl+Space after `r.` and inside `.eq("")`). Try `"condo"` first to see TypeScript and chdf reject it with `E-VALUE`, then switch to `"detached"`.',
     hint: 'Add `.filter((r) => r.type.eq("detached"))` after the date filter (or pass both predicates into one `.filter(...)`).',
     starterCode: `// Step 1 — Autocomplete & Closed Domains (30.2M UK property sales)
 // Press Ctrl+Space after \`r.\` and inside \`.eq("")\` to see closed Enum8 labels.
-// Try "condo" first to watch TypeScript + chdf catch it before any query runs!
+// Try "condo" first to see TypeScript and chdf reject it before any query runs.
 db.default.uk_price_paid
   .filter((r) => r.date.ge("2024-01-01"))
   // Add: .filter((r) => r.type.eq("detached"))
@@ -108,7 +108,7 @@ db.default.uk_price_paid
       {
         id: "try-invalid-enum",
         label: 'Try invalid "condo"',
-        description: "See TypeScript red squiggle + E-VALUE refusal (S25)",
+        description: "Triggers a TypeScript type error and E-VALUE rejection (S25)",
         code: `db.default.uk_price_paid
   .filter(
     (r) => r.date.ge("2024-01-01"),
@@ -190,12 +190,12 @@ db.default.uk_price_paid
     tableLabel: "uk_price_paid · 30.2M rows",
     laws: ["L6", "L10", "L14"],
     summary:
-      "`values()` and `describe()` inspect high-cardinality columns in one bounded server pass with honest completeness. Once a `Table` lands in memory, `chdf/local` filters and sorts client-side with 0 B network.",
+      "`values()` and `describe()` inspect high-cardinality columns in one bounded server pass with explicit completeness metadata. Once a `Table` is in memory, `chdf/local` filters and sorts client-side with 0 B network.",
     prompt:
-      'Run `values("town", { limit: 10 })` or `describe({ columns: ["price", "type", "town"], top: 3 })` live — or load the county summary and slice it instantaneously in the `chdf/local` bar.',
+      'Run `values("town", { limit: 10 })` or `describe({ columns: ["price", "type", "town"], top: 3 })` live — or load the county summary and filter and sort it locally in the `chdf/local` bar.',
     hint: "Press Cmd/Ctrl+Enter to run bounded discovery live, or click County summary and try the `chdf/local` filter/sort controls in Results.",
     starterCode: `// Step 3 — Safe Data Discovery & Zero-Network Local Mode
-// values() & describe() stay bounded to budget.discoveryRows so exploration never blows up a cluster.
+// values() and describe() stay bounded to budget.discoveryRows to avoid unbounded cluster scans.
 db.default.uk_price_paid
   .values("town", { limit: 10 })`,
     solutionCode: `db.default.uk_price_paid
@@ -249,12 +249,12 @@ db.default.uk_price_paid
     summary:
       "Before running an unindexed scan, chdf runs `EXPLAIN ESTIMATE` and refuses queries exceeding the scan budget — naming the leading sorting keys to prune granules.",
     prompt:
-      'Click Run Live first to watch `E-BUDGET` stop an 11.2B-row scan in ~20 ms. Then filter on `event_type.eq("WatchEvent")` and `repo_name.eq("ClickHouse/ClickHouse")` and resample `"1y"` with `{ on: "created_at", tz: "UTC" }`.',
+      'Click Run Live first to see `E-BUDGET` block an 11.2B-row scan in ~20 ms. Then filter on `event_type.eq("WatchEvent")` and `repo_name.eq("ClickHouse/ClickHouse")` and resample `"1y"` with `{ on: "created_at", tz: "UTC" }`.',
     hint: 'Filter on the leading sorting keys `event_type` and `repo_name`, then `.resample("1y", { on: "created_at", tz: "UTC" }).agg(() => ({ stars: count() })).sortBy("created_at")`.',
-    starterCode: `// Step 4 — Budget Guard on 11.2 BILLION GitHub events
+    starterCode: `// Step 4 — Budget Guard on 11.2B GitHub events
 // Sorting key: (event_type, repo_name, created_at)
 // 1) Click Run Live first — E-BUDGET stops this full scan before ClickHouse reads data.
-// 2) Then filter on leading keys event_type + repo_name to prune 11.2B -> ~165K rows!
+// 2) Then filter on leading keys event_type + repo_name to prune 11.2B -> ~165K rows.
 db.default.github_events
   .filter((r) => r.actor_login.eq("torvalds"))
   .agg(() => ({ events: count() }))`,
@@ -306,9 +306,9 @@ db.default.github_events
     tableLabel: "stock · 14.9M rows",
     laws: ["L5", "S13", "S17"],
     summary:
-      "Packs expand to pure core IR: `ts.rollingStats` lowers a 30-day lookback over exact `Decimal(9, 3)` prices while `checkCausal()` certifies zero look-ahead leakage — and flags any forward `shift(-1)` instantly.",
+      "Packs expand to pure core IR: `ts.rollingStats` lowers a 30-day lookback over exact `Decimal(9, 3)` prices while `checkCausal()` certifies zero look-ahead leakage and flags any forward `shift(-1)`.",
     prompt:
-      "Run the 30-day rolling stats query on AAPL and confirm `checkCausal().ok === true` in Provenance. Click Introduce look-ahead to watch `checkCausal()` catch `shift(-1)` reading 1 row forward, or try `exact.std(r.price)` for Int256 variance.",
+      "Run the 30-day rolling stats query on AAPL and confirm `checkCausal().ok === true` in Provenance. Click Introduce look-ahead to see `checkCausal()` flag `shift(-1)` reading 1 row forward, or try `exact.std(r.price)` for Int256 variance.",
     hint: "Press Cmd/Ctrl+Enter to execute the causal rolling window live and check the Provenance tab.",
     starterCode: `// Step 5 — Causal Research & Exact Decimal Math (14.9M stock rows)
 // \`ts.rollingStats\` expands to core window IR with exact Decimal(9, 3) precision (S13, S17).
@@ -346,8 +346,8 @@ db.default.stock
       {
         id: "introduce-lookahead",
         label: "Introduce look-ahead",
-        description: "Watch checkCausal() catch shift(-1) reading 1 row forward",
-        code: `// Look-ahead leakage test: shift(-1) peeks 1 trading day into the future!
+        description: "See checkCausal() flag shift(-1) reading 1 row forward",
+        code: `// Look-ahead leakage test: shift(-1) reads 1 trading day forward.
 // Check Provenance -> checkCausal() flags: "shift(-1) reads 1 row(s) forward."
 db.default.stock
   .withRoles({ uniqueOrder: true })
@@ -397,9 +397,9 @@ db.default.uk_price_paid
     tableLabel: "github_events · 11.2B rows",
     laws: ["L8", "S15", "S26"],
     summary:
-      "Graduate hardcoded research literals into typed parameters (`{repo:String}`), bound out-of-band and never spliced into SQL (L8). Blank optional parameters omit their predicate completely (S26).",
+      "Replace hardcoded literals with typed parameters (`{repo:String}`), bound out-of-band and never interpolated into SQL (L8). Blank optional parameters omit their predicate completely (S26).",
     prompt:
-      'Run the parameterized query live, try the 1-click SQL injection payload (`\'; DROP TABLE uk_price_paid; --`) to verify SQL stays unchanged, and toggle `minDate` to watch S26 add/remove the `created_at` filter.',
+      'Run the parameterized query live, try the SQL injection payload (`\'; DROP TABLE uk_price_paid; --`) to verify SQL stays unchanged, and toggle `minDate` to see S26 add or omit the `created_at` filter.',
     hint: 'Click "Test SQL injection" or enter `2023-01-01T00:00:00Z` for `minDate`, then press Cmd/Ctrl+Enter.',
     defaultParams: {
       repo: "ClickHouse/ClickHouse",
@@ -410,8 +410,8 @@ db.default.uk_price_paid
       minDate: "2023-01-01T00:00:00Z (leave blank to omit)",
     },
     starterCode: `// Step 6 — Typed Contracts & Injection Immunity (L8, S26)
-// Graduate hardcoded research literals into typed parameters — bound out-of-band, never spliced into SQL.
-// Leave \`minDate\` empty and watch S26 omit the optional filter from the generated SQL.
+// Replace hardcoded literals with typed parameters — bound out-of-band, never interpolated into SQL.
+// Leave \`minDate\` empty to see S26 omit the optional filter from the generated SQL.
 const repo = param("repo", t.String);
 const minDate = param.optional("minDate", t.DateTime("UTC"));
 
@@ -479,7 +479,7 @@ db.default.github_events
     tableLabel: "uk_price_paid · 30.2M rows",
     laws: ["§4.3", "§8.1", "L11"],
     summary:
-      "Promote ad-hoc research chains into governed measures and dimensions via `createModel(conn, ...)`. Every declarative `summarize()`, ratio-safe `rollup()`, and closed-policy `fromRequest()` expands to pure core IR.",
+      "Define reusable measures and dimensions via `createModel(conn, ...)`. Every declarative `summarize()`, ratio-safe `rollup()`, and closed-policy `fromRequest()` expands to pure core IR.",
     prompt:
       "Run the governed `createModel` + `summarize()` query live. Then try Safe ratio rollup to verify `avgPrice` re-aggregates as `Σvolume / Σsales` (never a mean of means), or Governed JSON request via `fromRequest()`.",
     hint: "Press Cmd/Ctrl+Enter to run live, and inspect the SQL tab to see how `summarize()`, `rollup()`, and `fromRequest()` lower to core ClickHouse SQL.",
@@ -563,7 +563,7 @@ housing.db.default.uk_price_paid.summarize({
         label: "Safe ratio rollup()",
         description: "Re-aggregate ratio avgPrice as Σvolume / Σsales, never an average of averages",
         code: `// Safe ratio rollup (§8.1): avgPrice carries ratio(volume / sales).
-// Rolling county rows up by property type computes Σvolume / Σsales — never mean(avgPrice)!
+// Rolling county rows up by property type computes Σvolume / Σsales rather than mean(avgPrice).
 const byCounty = db.default.uk_price_paid
   .filter((r) => r.date.ge("2024-01-01"))
   .groupBy(["county", "type"])
@@ -633,7 +633,7 @@ fromRequest(housing, {
     tableLabel: "uk_price_paid · 30.2M rows",
     laws: ["§8.3", "L10", "L11"],
     summary:
-      "A checked declarative query becomes a stamped, reproducible artifact: machine-proved law ledger (`expect(law.*)`), deterministic `planHash` + `catalogVersion` + `toIR()` permalink, and SHA-256 `chdf/seal` route manifest for the 16.2 kB compiler-free `chdf/sealed` client.",
+      "A checked declarative query becomes a stamped, reproducible artifact: verified law ledger (`expect(law.*)`), deterministic `planHash` + `catalogVersion` + `toIR()` permalink, and SHA-256 `chdf/seal` route manifest for the 16.2 kB compiler-free `chdf/sealed` client.",
     prompt:
       "Run the stamped county model live, inspect the Artifact Stamp and proved laws (`unique`, `notNull`) in Provenance, and open Seal to inspect the SHA-256 route manifest and `chdf/sealed` browser snippet (or slice results client-side via `chdf/local`).",
     hint: "Press Cmd/Ctrl+Enter to execute live, then inspect Provenance (for proved laws + IR permalink) and Seal (for the SHA-256 route manifest).",

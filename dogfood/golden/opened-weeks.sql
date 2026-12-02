@@ -1,4 +1,4 @@
--- opened-weeks: How many issues were opened in each week, by the Monday it begins on?
+-- opened-weeks: How many issues were opened per week (grouped by Monday start date)?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

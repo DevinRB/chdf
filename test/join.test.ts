@@ -1,13 +1,12 @@
-// A join in pass 1 and in the printer (issue #33; spec S6 to S9, §8.1, §8.4; decisions/0050).
+// Join binding and SQL compilation (issue #33; spec S6-S9, §8.1, §8.4; decisions/0050).
 //
-//   - S7: a join whose right side has no uniqueness evidence for its keys is advised so (A-FANOUT), and ANY is never written.
-//   - §8.4, §8.1: where the right side's keys tell its rows apart, the join repeats no row of its left side: the left side's key
-//     sets stand, and so do its additive measures and what tells its rows apart.
-//   - S9: the names of the result, as the SQL gives them.
-//   - What has no lowering yet refuses by name, in pass 1.
+//   - S7: joins without right-side uniqueness evidence emit A-FANOUT, and SQL never emits ANY.
+//   - §8.4, §8.1: unique right-side join keys prevent left-side row duplication, preserving left key sets,
+//     additive measures, and tieBreakSeq.
+//   - S9: output column names and right-side collision suffixes match SQL.
+//   - Unsupported join forms fail with E-CAPABILITY in pass 1.
 //
-// What the SQL means is pinned on the engine in test/engine.test.ts, and held to the reference interpreter over generated joins in
-// test/reference.test.ts.
+// Live SQL execution is tested in test/engine.test.ts and differential tests in test/reference.test.ts.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -28,7 +27,7 @@ function refusal(run: () => unknown): ChdfError | undefined {
   return undefined;
 }
 
-test("S7 [fixture]: an inner or left join whose right side's keys have no uniqueness evidence raises A-FANOUT, one whose keys have it and a semi or an anti join raise none; ANY is never written", () => {
+test("S7 [fixture]: inner and left joins raise A-FANOUT without right-side uniqueness evidence, semi/anti joins never raise it, and SQL always uses ALL rather than ANY", () => {
   const { trades, quotes } = tables();
   // Nothing says sym tells the quotes apart: a trade can be there once for each quote of its symbol.
   assert.deepEqual(fanout(trades.join(quotes, { on: "sym", suffix: "_q" })), ["Nothing says the keys sym tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7)."]);
@@ -67,7 +66,7 @@ test("S7 [fixture]: an inner or left join whose right side's keys have no unique
   }
 });
 
-test("§8.4 [fixture]: where the right side's keys tell its rows apart, the join repeats no row of its left side, and the left side's key sets stand, as surely as the weaker of the two", () => {
+test("§8.4 [fixture]: a join with unique right-side keys preserves left-side uniqueness at the weaker of the two evidence levels", () => {
   const { trades, quotes } = tables();
   const left = trades.groupBy("sym").agg(() => ({ n: count() }));
   const byKey = quotes.groupBy("sym").agg(() => ({ m: count() }));
@@ -88,7 +87,7 @@ test("§8.4 [fixture]: where the right side's keys tell its rows apart, the join
   assert.ok(ledger.entries.some((entry: { source: string; what: string }) => entry.source === "uniqueOrder" && /no two rows share the entity keys "sym" and the event time "ts"/.test(entry.what)), JSON.stringify(ledger.entries));
 });
 
-test("§8.1 [fixture]: where the right side's keys tell its rows apart, the left side keeps its additive measures and what tells its rows apart", () => {
+test("§8.1 [fixture]: a join with unique right-side keys preserves left-side additive measures and tieBreakSeq unless nullsEqual allows NULL fanout", () => {
   const declared: Roles = { entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", measures: [["qty", { kind: "additive" }]] };
   const { trades } = tables(declared);
   const plain = tables(declared).quotes;
@@ -108,14 +107,14 @@ test("§8.1 [fixture]: where the right side's keys tell its rows apart, the left
   assert.deepEqual([nullSafe.roles.measures ?? [], nullSafe.roles.tieBreakSeq], [[], undefined]);
 });
 
-test("S9 [fixture]: the keys are one column, the left side's; another name both sides have takes the suffix on the right; the SQL names each so", () => {
+test("S9 [fixture]: join keys output once using left-side names and colliding non-key right-side columns take the configured suffix", () => {
   const l = tableRef("db", "l", { k: t.UInt32, a: t.String, b: t.Float64 });
   const r = tableRef("db", "r", { k: t.UInt32, a: t.String, c: t.Nullable(t.UInt8) });
   assert.deepEqual(Object.keys(l.join(r, { on: "k" }).c), ["k", "a", "b", "a_right", "c"]);
   assert.match(l.join(r, { on: "k", how: "left", suffix: "_r" }).sql().sql, /^SELECT _chdf_\d+\.`_chdf_l0` AS `k`, _chdf_\d+\.`_chdf_l1` AS `a`, _chdf_\d+\.`_chdf_l2` AS `b`, if\(_chdf_\d+\.`_chdf_seen` = 1, _chdf_\d+\.`_chdf_r1`, NULL\) AS `a_r`, if\(_chdf_\d+\.`_chdf_seen` = 1, _chdf_\d+\.`_chdf_r2`, NULL\) AS `c` FROM /);
 });
 
-test("S6, S27 [fixture]: permanently refused join key pairs and unsupported right-side composites refuse by name in pass 1, and no SQL is written", () => {
+test("S6, S27 [fixture]: unsupported join key pairs and right-side composites fail with E-CAPABILITY in pass 1 without emitting SQL", () => {
   const l = tableRef("db", "l", { k: t.UInt32, s: t.Int128, d: t.Decimal(76, 2), x: t.UInt8, fx: t.String, e: t.Enum("open", "paid"), ip: t.IPv4 });
   const r = tableRef("db", "r", { k: t.UInt64, s: t.Float64, d: t.Decimal(9, 4), y: t.UInt8, fx: t.FixedString(3), e: t.Enum("paid", "open"), ip: t.IPv6 });
   const message = (run: () => unknown): string | undefined => refusal(run)?.message;
@@ -130,7 +129,7 @@ test("S6, S27 [fixture]: permanently refused join key pairs and unsupported righ
   for (const key of ["s", "fx", "e", "ip"] as const) {
     assert.match(l.join(r, { on: key }).sql().sql, / ALL INNER JOIN /, key);
   }
-  // Permanently refused key pairs (decision 0094): Decimal256 mixed scale, Array/Map/Tuple keys, UInt256 beside signed int.
+  // Permanently refused key pairs (decision 0094): Decimal256 mixed scale, Array/Map/Tuple keys, UInt256 with signed int.
   assert.match(message(() => l.join(r, { on: "d" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "d", which is Decimal\(76, 2\) on the left and Decimal\(9, 4\) on the right/);
   const listed = tableRef("db", "a", { k: t.Array(t.Float64) });
   assert.match(message(() => listed.join(listed, { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is Array\(Float64\) is specified but not implemented yet\. A server joins an array/);
@@ -153,7 +152,7 @@ test("S6, S27 [fixture]: permanently refused join key pairs and unsupported righ
   assert.match(message(() => l.join(r, { on: "k", how: "full", knownAt: "later" }).sql())!, /^E-ROLE: /);
 });
 
-test("V1, J4, S1, S7, §8.4 [fixture]: limitBy(1) proves uniqueness on by, unordered limit/limitBy raises A-NONUNIQUE-ORDER, and full join proves uniqueness on on when both sides are unique", () => {
+test("V1, J4, S1, S7, §8.4 [fixture]: limitBy(1) proves uniqueness on by, unordered limit/limitBy raises A-NONUNIQUE-ORDER, and full join proves key uniqueness when both sides are unique", () => {
   const { trades, quotes } = tables({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
   const nonUnique = (frame: { advise(): readonly { code: string }[] }) => frame.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER");
   // Unordered or partially ordered limit / limitBy raises A-NONUNIQUE-ORDER; total order suppresses it.
@@ -201,7 +200,7 @@ function written(sql: string): string {
   return text.replace(/_chdf_\d+\.`_chdf_([lr])0`/g, "$1").replace(/_chdf_0\.`k`/g, "l").replace(/_chdf_1\.`k`/g, "r");
 }
 
-test("S6, S27 [fixture]: keys of two types are each written as a key both share, which the server compares by its bits as eq compares the two", () => {
+test("S6, S27 [fixture]: mixed-type join keys normalize to a shared representation whose equality matches eq()", () => {
   const on = (left: TypeSpec<any, boolean>, right: TypeSpec<any, boolean>, nullsEqual = false): string => written(tableRef("db", "l", { k: left }).join(tableRef("db", "r", { k: right }), { on: "k", nullsEqual }).sql().sql);
   // Two integers, each brought to one type that holds both.
   assert.equal(on(t.UInt32, t.UInt64), "(toUInt64(l) = r)");
@@ -234,7 +233,7 @@ test("S6, S27 [fixture]: keys of two types are each written as a key both share,
   assert.equal(on(t.Int32, t.Int32, true), "isNotDistinctFrom(l, r)");
 });
 
-test("S6 [fixture]: a condition on the left side of a left, semi or anti join is one more key, 1 where it holds, computed in the left side, beside the right side's column of 1s; one on the right side filters it", () => {
+test("S6 [fixture]: left-side where predicates on left/semi/anti joins lower to an extra join key while right-side predicates filter the right input", () => {
   const l = tableRef("db", "l", { k: t.UInt32, x: t.Nullable(t.UInt8) });
   const r = tableRef("db", "r", { k: t.UInt32, y: t.UInt8 });
   for (const how of ["left", "semi", "anti"] as const) {

@@ -1,13 +1,12 @@
-// The questions this project asks of its own data, written in chdf.
+// Dogfood queries over this project's own repository data, written in chdf.
 //
-// Every question is a thunk, because some use verbs the contracts specify and
-// the build does not have yet. Those still have to type-check here, which is
-// rung 1 of the ladder in dogfood/README.md. A question climbs on its own as the
-// tool grows: nobody edits this file to promote it.
+// Each query is wrapped in a thunk so queries referencing unbuilt verbs still
+// type-check at rung 1 (see dogfood/README.md). Queries advance automatically
+// as capabilities are built; nothing here is promoted by hand.
 //
-// A question that measures from "now" says so with a relative time, `ago()` or
-// `last()` (§11.3). Nothing here reads a clock: the report gives every question
-// the same instant, `sql({ now })`, the fixture's or the time of a live run.
+// Relative-time queries use `ago()` or `last()` (§11.3) rather than reading a
+// clock. The report passes one fixed timestamp to every query via `sql({ now })`
+// (either the fixture timestamp or the live run's timestamp).
 
 import { ago, count, desc, expr, law, lit, param, rank, t, where, type AnyFrame } from "../src/index.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -21,9 +20,9 @@ export interface Question {
   readonly frame: () => AnyFrame;
 }
 
-/** A claim with no activity for this long is stale. */
+/** Claims with no activity for this many days are marked stale. */
 export const STALE_DAYS = 3;
-/** How far back "what closed" looks. */
+/** Lookback window for recently closed issues. */
 export const CLOSED_DAYS = 7;
 
 export const questions: readonly Question[] = [
@@ -94,14 +93,14 @@ export const questions: readonly Question[] = [
   },
   {
     id: "open-pulls",
-    asks: "Which pull requests are open, for how long, and what does CI say?",
+    asks: "Which pull requests are open, how long have they been open, and what is their CI status?",
     frame: () => pulls.filter({ state: "open" }).select("number", "title", "closes", "hours_open", "ci").sortBy("number"),
   },
   {
     id: "closing",
-    asks: "Which open pull requests say which issue they close, and where does that issue stand?",
-    // A pull request names the issue it closes; issues are told apart by their number, which no two share. The model says that of
-    // the number and the time an issue was opened together (dogfood/tables.ts), so the join states it of the number alone.
+    asks: "Which open pull requests link a closing issue, and what is that issue's status?",
+    // Each PR links at most one closing issue by unique issue number. Because the model's entity key is
+    // `(number, created_at)` (dogfood/tables.ts), the join explicitly declares `expect: "m:1"` on `number`.
     frame: () =>
       pulls
         .filter({ state: "open" }, (r) => r.closes.notNull())
@@ -135,9 +134,9 @@ export const questions: readonly Question[] = [
   },
   {
     id: "landed",
-    asks: "Which pull requests say which issue they close, and in which milestone did each merged one land?",
-    // A left join whose condition reads its left side (S6): a pull request that is open or was closed unmerged keeps its row, and
-    // meets no issue, so it has no milestone.
+    asks: "Which pull requests close an issue, and in which milestone did each merged one land?",
+    // Left join with a predicate referencing the left side (S6): open or unmerged PRs remain in the output
+    // with a NULL milestone.
     frame: () =>
       pulls
         .filter((r) => r.closes.notNull())
@@ -147,9 +146,9 @@ export const questions: readonly Question[] = [
   },
   {
     id: "done-when",
-    asks: "When was each closed issue done: the later of its closing and the merge of the pull request that closes it?",
-    // Each side says when its rows are known, and the join keeps the later of the two (§8.1, decision 0062): an issue closed by
-    // hand, with no pull request merged for it, keeps its own.
+    asks: "When was each closed issue completed (the later of its close time and its closing PR's merge time)?",
+    // Both sides declare a `knownAt` role and the join preserves the later timestamp (§8.1, decision 0062);
+    // manually closed issues without a merged PR keep their own close time.
     frame: () =>
       issues
         .filter({ state: "closed" })
@@ -161,8 +160,8 @@ export const questions: readonly Question[] = [
   },
   {
     id: "in-review",
-    asks: "Which issues in a milestone have an open pull request that says it closes them?",
-    // Filtered after the join, as the question reads: pass 2 moves the milestone into the issues and the state into the pulls.
+    asks: "Which milestone issues have an open pull request that closes them?",
+    // Filtered after the join; Pass 2 pushes `milestone != ''` into `issues` and `state = 'open'` into `pulls`.
     frame: () =>
       issues
         .select("number", "title", "milestone")
@@ -174,7 +173,7 @@ export const questions: readonly Question[] = [
   {
     id: "closed",
     asks: "What closed in the last seven days?",
-    // The last seven days of closed_at: from seven days before now, up to now (§11.3).
+    // Trailing 7-day window on `closed_at` up to `now` (§11.3).
     frame: () =>
       issues
         .last(`${CLOSED_DAYS}d`, { on: "closed_at" })
@@ -189,9 +188,8 @@ export const questions: readonly Question[] = [
   },
   {
     id: "open-by",
-    asks: "How much is open in each milestone, of one kind of work or of every kind?",
-    // One query for both: the kind is optional and left unbound, so it compiles behind its presence flag and
-    // whoever runs it sets it or omits it (S26, spec §10). The report omits it. This refused until issue #53 was fixed.
+    asks: "How many issues are open per milestone, optionally filtered by kind?",
+    // Unbound optional `kind` compiles behind a presence flag so callers can bind or omit it (S26, spec §10; #53).
     frame: () =>
       issues
         .filter({ state: "open" }, where`milestone != ''`, { kind: param.optional("kind") })
@@ -201,10 +199,8 @@ export const questions: readonly Question[] = [
   },
   {
     id: "open-either",
-    asks: "How much is open of one kind of work or in one milestone, whichever is named, or in all?",
-    // Either parameter, both or neither: an `or` whose every operand may be omitted, which goes when both are and is then no
-    // restriction. The two forms of a presence flag could not say that, and this refused until decision 0032 gave them a guard
-    // (issue #125). The report omits both.
+    asks: "How many issues are open matching an optional kind, an optional milestone, or all open issues?",
+    // An `or` whose operands are both optional: drops the whole predicate when both are omitted (decision 0032, #125).
     frame: () =>
       issues
         .filter({ state: "open" }, (r) => r.kind.eq(param.optional("kind")).or(r.milestone.eq(param.optional("milestone"))))
@@ -229,7 +225,7 @@ export const questions: readonly Question[] = [
     frame: () =>
       sdb.chdf.runs
         .summarize({ by: "workflow", measures: ["runs", "failed", "mean_s", "p95_s", "slowest_s"] })
-        // One row a workflow: the grouping proves it, and a later change that breaks it is E-LAW where the plan compiles (§8.3).
+        // Grouping proves one row per workflow; any change breaking that fails compilation with E-LAW (§8.3).
         .expect(law.unique("workflow")),
   },
   {
@@ -239,7 +235,7 @@ export const questions: readonly Question[] = [
   },
   {
     id: "ci-spread",
-    asks: "How steady is each workflow's run time: the spread of its durations, and how many different durations it has had?",
+    asks: "How variable is each workflow's runtime (standard deviation and distinct duration count)?",
     frame: () =>
       runs
         .groupBy("workflow")
@@ -264,7 +260,7 @@ export const questions: readonly Question[] = [
   },
   {
     id: "off-budget",
-    asks: "Which runs were furthest from a one-minute run, either way?",
+    asks: "Which runs deviated furthest from one minute (faster or slower)?",
     frame: () =>
       runs
         .select((r) => ({ id: r.id, workflow: r.workflow, off_s: r.duration_s.sub(60).abs() }))
@@ -273,9 +269,8 @@ export const questions: readonly Question[] = [
   },
   {
     id: "slowest",
-    asks: "How long was each workflow's slowest run, in whole minutes and the seconds left over?",
-    // floordiv and mod of an integer (S14): the UInt32 seconds by 60, which takes their type. Both refused until decision 0045
-    // lowered them (issue #32). The seconds are a formula (spec §5.4): % is mod, and 60 takes the column's type, as in the fluent form.
+    asks: "How long was each workflow's slowest run, split into whole minutes and remaining seconds?",
+    // Integer `floordiv` and `mod` (S14, decision 0045, #32): 60 inherits UInt32 in both fluent and `expr` form (§5.4).
     frame: () =>
       runs
         .groupBy("workflow")
@@ -285,9 +280,8 @@ export const questions: readonly Question[] = [
   },
   {
     id: "slowest-when",
-    asks: "When did each workflow's slowest run start, and how did it end? Of runs as slow, the first.",
-    // An order whose keys go both ways (#210): the longest first, and of runs as long, the earliest, then the lower id, which the
-    // model says tell a workflow's runs apart (dogfood/tables.ts), so the order is total.
+    asks: "When did each workflow's slowest run start and how did it end (breaking ties by earliest run)?",
+    // Mixed-direction ordering (#210): longest first, then earliest `created_at` and lowest `id` for total order.
     frame: () =>
       runs
         .groupBy("workflow")
@@ -299,13 +293,13 @@ export const questions: readonly Question[] = [
   },
   {
     id: "laws",
-    asks: "How many rows of LAWS.md are checked at their recorded evidence, by the milestone that needs them?",
+    asks: "How many LAWS.md rows pass at their required evidence level, grouped by due milestone?",
     frame: () => sdb.chdf.laws.summarize({ by: "due", measures: ["checked", "rows"] }),
   },
 
   {
     id: "owed",
-    asks: "Which package builds each member of the contracts that is not built yet, and has an issue that is closed left any behind?",
+    asks: "Which packages own unbuilt contract members, and are any tied to closed issues?",
     frame: () =>
       members
         .filter((r) => r.built.not())
@@ -316,9 +310,8 @@ export const questions: readonly Question[] = [
 
   {
     id: "ci-last",
-    asks: "How did the last run of each workflow end, when was it, and how long do its runs take, weighted to the recent ones?",
-    // The order is the time a run started and its id, which the model says tell a workflow's runs apart (dogfood/tables.ts): the
-    // verb writes them into the plan (spec §8.5). The smoothed time halves its weight every five runs back.
+    asks: "How did each workflow's latest run end, when did it start, and what is its exponentially weighted mean duration?",
+    // Uses model roles (`created_at`, `id`) for total order (§8.5); `ewm` halves weight every 5 runs.
     frame: () =>
       runs
         .groupBy("workflow")
@@ -334,9 +327,8 @@ export const questions: readonly Question[] = [
 
   {
     id: "ci-time-to-date",
-    asks: "How much CI time has each workflow used in all, run by run?",
-    // Each workflow's runs in the order of the time they started and their id, which the model says tell them apart
-    // (dogfood/tables.ts): the verb writes them into the plan (spec §8.5).
+    asks: "What is each workflow's cumulative CI runtime, run by run?",
+    // Resolves default ordering (`created_at`, `id`) from model roles (§8.5).
     frame: () =>
       runs
         .assign((r) => ({ total_s: r.duration_s.sum().cum({ by: "workflow" }) }))
@@ -346,8 +338,8 @@ export const questions: readonly Question[] = [
 
   {
     id: "ci-last-three",
-    asks: "How long did each workflow's last three runs take on average, run by run, once it has had three?",
-    // The runs in the order the model gives (dogfood/tables.ts), which the verb writes into the plan (spec §8.5).
+    asks: "What is each workflow's rolling 3-run mean duration (once at least 3 runs exist)?",
+    // Resolves default ordering from model roles (§8.5).
     frame: () =>
       runs
         .assign((r) => ({ last3_s: r.duration_s.mean().roll({ rows: 3, by: "workflow", minPeriods: 3 }) }))
@@ -357,7 +349,7 @@ export const questions: readonly Question[] = [
 
   {
     id: "slowest-runs",
-    asks: "Which were each workflow's three slowest runs, runs as slow sharing a place?",
+    asks: "What were each workflow's three slowest runs (with ties sharing a rank)?",
     frame: () =>
       runs
         .assign({ place: rank({ orderBy: desc("duration_s") }).over({ by: "workflow" }) })
@@ -379,7 +371,6 @@ export const questions: readonly Question[] = [
         .sortBy("workflow"),
   },
 
-  // ---- Not compiled yet. The report says what each waits for. ------------------
   {
     id: "throughput",
     asks: "How many issues close each week?",
@@ -388,8 +379,7 @@ export const questions: readonly Question[] = [
   {
     id: "ci-week",
     asks: "How has CI behaved over the last seven days?",
-    // The seven days are of the time a run happened at, which the model says is `created_at` (dogfood/tables.ts): the
-    // verb takes the event-time role and writes the column into the plan (spec §8.5).
+    // Resolves `last: "7d"` against the table's `eventTime` role (`created_at`, §8.5).
     frame: () => sdb.chdf.runs.summarize({ last: "7d", by: "conclusion", measures: ["runs"] }),
   },
   {
@@ -399,7 +389,7 @@ export const questions: readonly Question[] = [
   },
   {
     id: "ci-trend",
-    asks: "How does each workflow's run time move: the mean of the week up to each run, and the change from the run before it?",
+    asks: "For each workflow run, what is the trailing 7-day mean duration and percent change from the previous run?",
     frame: () =>
       runs
         .assign((r) => ({
@@ -411,7 +401,7 @@ export const questions: readonly Question[] = [
   },
   {
     id: "spec-pulls",
-    asks: "How many merged pull requests changed the spec, by a title that begins with spec:, and how long were they open?",
+    asks: "How many merged pull requests have titles starting with 'spec:', and how long were they open?",
     frame: () =>
       sdb.chdf.pulls.summarize({
         where: [{ state: "merged" }, where`str.startsWith(title, 'spec:')`],
@@ -429,9 +419,8 @@ export const questions: readonly Question[] = [
   },
   {
     id: "opened-weeks",
-    asks: "How many issues were opened in each week, by the Monday it begins on?",
-    // chdf lists no function for the start of a week, so the question calls the server's own (spec §5.5), which the catalog's
-    // list of the server's functions vouches for, and states the type it gives.
+    asks: "How many issues were opened per week (grouped by Monday start date)?",
+    // Uses a ClickHouse function validated against the catalog's function list with an explicit return type (spec §5.5).
     frame: () => sdb.chdf.issues.summarize({ by: "week", measures: ["opened"] }),
   },
   {

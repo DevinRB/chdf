@@ -1,12 +1,6 @@
-// "The type chdf infers for an expression is the type the server gives it."
-//
-// The type table of spec §6.1, held on the embedded engine on every commit:
-// test/typetable.ts walks spec/data/types.json and, for every cell, compares
-// what the contracts say, what the library infers and what DESCRIBE answers for
-// the SQL the compiler emitted. This file pins what that walk must find.
-//
-// The nightly matrix (tools/conformance.ts) runs this file on the reference
-// servers too: `new Engine()` is whichever engine the environment names.
+// Type inference verification (spec §6.1): test/typetable.ts walks spec/data/types.json
+// and checks that TypeScript contracts, runtime inference, and ClickHouse DESCRIBE agree
+// for every cell. The nightly conformance matrix runs this file against live servers as well.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -24,34 +18,25 @@ const NARROW = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", 
 const INTS = [...NARROW.slice(0, 4), "int128", "int256", ...NARROW.slice(4), "uint128", "uint256"];
 
 /**
- * THE KNOWN DISAGREEMENTS, cell by cell: where ClickHouse contradicts the
- * contracts. Each line is an entry of `KNOWN` in test/typetable.ts, which says
- * what each side answers, and the cells of types.json it touches. In every one
- * of them the library refuses by name, and the owner decides which side moves.
+ * Known server-contract disagreements, cell by cell. Each entry corresponds to `KNOWN`
+ * in test/typetable.ts; affected cells throw E-CAPABILITY until resolved.
  *
- * A cell is listed here if and only if the walk finds it disagreeing. A line is
- * never deleted to get to green: it goes when the contracts or the server move.
- *
- * None stands. The forty cells that were here went by the owner's six rulings
- * (issue #87, decisions/0026): an integer of 128 bits or more beside a float
- * (24 cells), `neg` of UInt64 and of UInt128 (2), `pow` of a base of 128 bits
- * or more (4), and `pow` under an exponent of 128 bits or more or a Nullable
- * one (10). The values of each are pinned in test/engine.test.ts.
+ * Currently empty: the prior 40 cells were resolved by decisions/0026 (issue #87):
+ * wide integers with floats (24), `neg` of UInt64/UInt128 (2), `pow` with wide base (4),
+ * and `pow` with wide or Nullable exponent (10). Values are pinned in test/engine.test.ts.
  */
 const DISAGREEING: Readonly<Record<string, readonly string[]>> = {};
 
 /**
- * Specified and not built: these refuse by name (E-CAPABILITY) in every
- * instance, so the server was not asked and nothing here is checked.
+ * Specified but unimplemented cells: these throw E-CAPABILITY in every instance.
  */
 const NOT_BUILT: readonly string[] = [
-  // S14: the whole part of a decimal's quotient, and what it leaves. Of an integer and of a float they are lowered; of a decimal
-  // the places of the result and what happens past its digits are the owner's to rule (decisions/0045, point 7).
+  // S14: decimal floordiv/mod remain deferred pending scale/overflow design (decisions/0045, point 7).
   "floordiv decimal",
   "mod decimal",
 ];
 
-test("S14, S24 [fixture]: in every cell of the type table, the contracts, the library and the server's DESCRIBE give one type", () => {
+test("S14, S24 [fixture]: contracts, runtime type inference, and ClickHouse DESCRIBE agree across the type table", () => {
   assert.deepEqual(found.problems, []);
   // Every cell is accounted for, one way or another. Nothing is skipped.
   assert.deepEqual(
@@ -62,11 +47,11 @@ test("S14, S24 [fixture]: in every cell of the type table, the contracts, the li
   );
   assert.equal(found.agree + found.refused + found.disagree + found.notBuilt, found.cells);
   // 9 504 until decision 0037: an integer dividend of floordiv and mod takes a divisor of its own type and no other,
-  // so the walk asks those cells with that divisor alone. The test below holds every other divisor to E-TYPE.
-  assert.equal(found.instances, 7872, "each cell in every server type its keys stand for, with each operand Nullable and not");
+  // so the walk asks those cells with that divisor alone. The test below verifies every other divisor returns E-TYPE.
+  assert.equal(found.instances, 7872, "expected exact instance count across all concrete server types and nullability combinations");
 });
 
-test("S14 [fixture]: an integer's floordiv and mod take a divisor of the integer's own type, and any other is E-TYPE at plan compile (decisions/0037)", () => {
+test("S14 [fixture]: integer floordiv and mod require a matching divisor type and reject mismatches with E-TYPE (decisions/0037)", () => {
   const types = [...INTS.map((key) => key.replace(/^u?int/, (prefix) => (prefix === "uint" ? "UInt" : "Int"))), "Float32", "Float64", "Decimal(18, 4)"];
   const specs = t as unknown as Record<string, { readonly text: string }>;
   const spec = (text: string): unknown => (text.startsWith("Decimal") ? t.Decimal(18, 4) : specs[text]!);
@@ -91,7 +76,7 @@ test("S14 [fixture]: an integer's floordiv and mod take a divisor of the integer
   assert.deepEqual(outcomes, []);
 });
 
-test("§6.1: the cells where the server contradicts the contracts are the listed ones, and no others", () => {
+test("§6.1: server-contract type disagreements match the exact expected allowlist", () => {
   const touched: Record<string, string[]> = {};
   for (const { id, cell } of found.disagreements) (touched[id] ??= []).push(cell);
   assert.deepEqual(touched, DISAGREEING);
@@ -101,12 +86,12 @@ test("§6.1: the cells where the server contradicts the contracts are the listed
   assert.equal(cells.size, 0);
 });
 
-test("§6.1: the cells that are specified and not built are the listed ones, and each refuses by name", () => {
+test("§6.1: unimplemented type-table cells match NOT_BUILT and throw E-CAPABILITY", () => {
   assert.deepEqual([...found.verdicts].filter(([, verdict]) => verdict === "not built").map(([cell]) => cell).sort(), [...NOT_BUILT].sort());
   assert.equal(NOT_BUILT.length, 2);
 });
 
-test("§6.1: the walk fails when a listed cell starts agreeing, and when an unlisted one disagrees", () => {
+test("§6.1: type-table census detects stale allowlist entries and unlisted server divergences", () => {
   // The server, with one answer changed. Nothing else can show that the list is closed.
   const answering = (change: (sql: string, type: string) => string): Describer => ({
     exec: (statement) => db.exec(statement),
@@ -144,13 +129,13 @@ const OFF_DEFAULT: Settings = {
   data_type_default_nullable: 1,
 };
 
-test("§6.1: no session setting moves a described type (L9), with the analyzer and without it", () => {
+test("§6.1: inferred and described types are invariant to ClickHouse session settings (L9)", () => {
   // Where the server has them (§14): the baseline LTS has no `sql_compatible_division_for_integers`, and is walked under the rest.
   const off = db.existing(OFF_DEFAULT) as Settings;
   assert.ok(Object.keys(off).length >= 3, JSON.stringify(off));
   // By the server's own default, not the session's value: a profile of the nightly matrix may already have moved one.
   const defaults = Object.fromEntries(db.query(`SELECT name, default FROM system.settings WHERE name IN (${[...Object.keys(off), "enable_analyzer"].map((name) => `'${name}'`).join(", ")})`).map((row) => [row["name"], row["default"]]));
-  assert.deepEqual(defaults, { ...Object.fromEntries(Object.keys(off).map((name) => [name, "0"])), enable_analyzer: "1" }, "each setting below is moved off its default");
+  assert.deepEqual(defaults, { ...Object.fromEntries(Object.keys(off).map((name) => [name, "0"])), enable_analyzer: "1" }, "each tested session setting should start from its server default");
   const summary = ({ cells, agree, refused, disagree, notBuilt }: typeof found): object => ({ cells, agree, refused, disagree, notBuilt });
   // Every cell, in every server type, with its operands all Nullable and all not. The two mixtures add
   // nothing a setting could reach, and leaving them out halves the cost of asking twice more.
@@ -162,13 +147,12 @@ test("§6.1: no session setting moves a described type (L9), with the analyzer a
   }
 });
 
-test("§6.1: types.json cites this run: the engine, and what it found in each cell", () => {
+test("§6.1: spec/data/types.json metadata matches current census results", () => {
   const file = JSON.parse(readFileSync(new URL("../spec/data/types.json", import.meta.url), "utf8")) as TypesFile;
-  // The run it cites is the embedded engine's, on every commit. A server of the nightly matrix is another engine,
-  // and is held to everything that run found: the same cells, in the same standing.
+  // Compare against the embedded engine baseline; nightly matrix servers must match every cell verdict.
   assert.deepEqual(
     file.established,
     { by: "test/typetable.ts", server: db.target.url ? file.established?.server : found.server, cells: found.cells, instances: found.instances, agree: found.agree, refused: found.refused, disagree: found.disagree, notBuilt: found.notBuilt },
-    "the run types.json cites is not this one. If the engine or the table moved and that is intended: node tools/data.ts --write",
+    "types.json metadata is out of date; if this change is intended, run: node tools/data.ts --write",
   );
 });

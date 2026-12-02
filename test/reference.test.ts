@@ -268,7 +268,7 @@ function tableStage(c: Case): boolean {
   return stage.at(-1) === stage[0];
 }
 
-test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
+test("plan generator reaches every built verb, expression, reduction, constructor, and type", () => {
   // Draw the M2 generators (whose differential checks live in test/reference-m2.test.ts) without running the engine or interpreter,
   // so every built verb, expression, reduction, constructor and type they reach is still recorded in `reached`.
   const exprCases: Case[] = [];
@@ -296,39 +296,37 @@ test("the generator reaches every built verb, expression, reduction, constructor
   const built = coverage().members.filter((m) => m.status === "built").map((m) => m.name);
   assert.ok(built.length > 80, `${built.length} members are built`);
   const unreached = built.filter((member) => !reaches(member));
-  // A member built after this was written lands here until the generator draws it and the interpreter evaluates it.
-  assert.deepEqual(unreached.sort(), [...Object.keys(NOT_A_PLAN), ...NOT_COMPILED].sort(), "built and not reached by the generator, against the lists of what cannot be and of what has no lowering yet");
+  // Newly built members fail here until added to the generator and interpreter.
+  assert.deepEqual(unreached.sort(), [...Object.keys(NOT_A_PLAN), ...NOT_COMPILED].sort(), "unreached built members must match NOT_A_PLAN + NOT_COMPILED");
   for (const member of NOT_COMPILED) {
-    // Its use builds a plan, as "built" means (dogfood/coverage.ts), and compiling that plan refuses by name.
+    // Verify each member listed in NOT_COMPILED still fails to compile with E-CAPABILITY.
     const frame = uses[member]!() as unknown as { sql(): unknown };
-    assert.throws(() => frame.sql(), /^ChdfError: E-CAPABILITY: Compiling /, `${member} compiles now: take it off NOT_COMPILED, and have the generator draw it and the interpreter evaluate it`);
+    assert.throws(() => frame.sql(), /^ChdfError: E-CAPABILITY: Compiling /, `${member} now compiles: remove from NOT_COMPILED and add generator/interpreter coverage`);
   }
   for (const verb of ["filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "distinctValues", "valueCounts", "groupBy", "agg", "pipe", "untyped", "typed", "bind"]) {
     assert.ok(reached.has(`Frame.${verb}`) && built.includes(`Frame.${verb}`), verb);
   }
-  // The cells that refused until decisions/0026 are drawn now: each of its conversions is in the SQL of some case.
+  // Verify decisions/0026 numeric conversions appear in generated SQL.
   const compiledCases = cases.map((c) => lab.compile(c));
   const sent = compiledCases.map(({ compiled }) => compiled.sql);
-  const converted = { "neg of UInt64 or UInt128": /negate\(toInt(128|256)\(/, "a wide integer beside a float": / [-+*] toFloat64\(|\(toFloat64\((?:[^()]|\([^()]*\))*\) [-+*] /, "pow of a wide base": /pow\(toFloat64\(/, "pow under a wide exponent": /pow\(.*, toFloat64\(/ };
-  for (const [what, shape] of Object.entries(converted)) assert.ok(sent.some((sql) => shape.test(sql)), `no generated case holds ${what}`);
-  // Presence flags (spec §10): plans compiled without an optional parameter, which whoever runs them sets in some and omits in others,
-  // with a flag beside an and, beside an or, on a criterion under a not, in a reduction's where and in each guard, and in no other
-  // spelling (decisions 0030 and 0032): a flag is only ever compared with 0 or with 1, and none stands under a not.
+  const converted = { "neg of UInt64 or UInt128": /negate\(toInt(128|256)\(/, "wide integer with float": / [-+*] toFloat64\(|\(toFloat64\((?:[^()]|\([^()]*\))*\) [-+*] /, "pow of wide base": /pow\(toFloat64\(/, "pow with wide exponent": /pow\(.*, toFloat64\(/ };
+  for (const [what, shape] of Object.entries(converted)) assert.ok(sent.some((sql) => shape.test(sql)), `no generated case exercises ${what}`);
+  // Presence flags (spec §10): verify all expected flag patterns appear and none appear under NOT (decisions 0030, 0032).
   const late = cases.filter((c) => bindingsOf(c, true).size);
   assert.ok(late.length >= CASES / 25, `${late.length} cases leave a parameter unbound`);
-  assert.ok(late.some((c) => Object.keys(sentOf(c)).length) && late.some((c) => Object.keys(sentOf(c)).length < bindingsOf(c, true).size), "a parameter left unbound is set in one case and omitted in another");
+  assert.ok(late.some((c) => Object.keys(sentOf(c)).length) && late.some((c) => Object.keys(sentOf(c)).length < bindingsOf(c, true).size), "unbound optional parameters should be both bound and omitted across generated cases");
   const flag = "\\{_chdf_set_\\w+:UInt8\\}";
   const flagged = {
-    "beside an and": `\\(${flag} = 0 OR `, "beside an or": `\\(${flag} = 1 AND `, "on a criterion under a not": `\\(${flag} = [01] (?:OR|AND) \\(NOT `, "in a reduction's where": `If\\(\\(${flag}|\\(if\\(\\(${flag}`,
-    "in a guard before an or whose every operand may go": `${flag} = 0\\)? AND `, "in a guard before an and whose every operand may go": `${flag} = 1\\)? OR `,
+    "in AND": `\\(${flag} = 0 OR `, "in OR": `\\(${flag} = 1 AND `, "on negated predicate": `\\(${flag} = [01] (?:OR|AND) \\(NOT `, "in reduction where": `If\\(\\(${flag}|\\(if\\(\\(${flag}`,
+    "guarding all-optional OR": `${flag} = 0\\)? AND `, "guarding all-optional AND": `${flag} = 1\\)? OR `,
   };
-  for (const [what, shape] of Object.entries(flagged)) assert.ok(sent.some((sql) => new RegExp(shape).test(sql)), `no generated case holds a presence flag ${what}`);
+  for (const [what, shape] of Object.entries(flagged)) assert.ok(sent.some((sql) => new RegExp(shape).test(sql)), `no generated case exercises presence flag ${what}`);
   for (const sql of sent) {
-    assert.ok(!sql.replace(new RegExp(`${flag} = [01]\\b`, "g"), "").includes("_chdf_set_"), `a presence flag in a spelling that is not one of the four: ${sql}`);
+    assert.ok(!sql.replace(new RegExp(`${flag} = [01]\\b`, "g"), "").includes("_chdf_set_"), `unexpected presence flag form in SQL: ${sql}`);
     for (let at = sql.indexOf("(NOT "); at >= 0; at = sql.indexOf("(NOT ", at + 1)) {
       let [depth, to] = [0, at];
       do depth += sql[to] === "(" ? 1 : sql[to] === ")" ? -1 : 0; while (depth > 0 && ++to < sql.length);
-      assert.ok(!sql.slice(at, to).includes("_chdf_set_"), `a presence flag under a not: ${sql}`);
+      assert.ok(!sql.slice(at, to).includes("_chdf_set_"), `presence flag must not appear inside NOT: ${sql}`);
     }
   }
   // Staging (decision 0039): the chains that now share a stage are drawn, each counted where the source map puts the two verbs in
@@ -390,7 +388,7 @@ test("the generator reaches every built verb, expression, reduction, constructor
     "a computed column named after an input column another expression reads, which reads it itself, joined in the stage that reads the table where a literal would not": cases.filter((c) => hider(c) === "itself" && tableStage(c) && !tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingNothing(c.steps.at(-1)!)] })).length,
     "a computed column named after an input column another expression reads, which does not, in a stage of its own where reading itself would join": cases.filter((c) => hider(c) === "not" && !tableStage(c) && tableStage({ ...c, steps: [...c.steps.slice(0, -1), readingItself(c.steps.at(-1)!)] })).length,
   };
-  for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 50, `${n} generated cases hold ${what}: ${JSON.stringify(drawn)}`);
+  for (const [what, n] of Object.entries(drawn)) assert.ok(n >= CASES / 50, `too few generated cases (${n}) for ${what}: ${JSON.stringify(drawn)}`);
   if (process.env["CHDF_REFERENCE_REPORT"]) console.log(JSON.stringify(drawn));
   // And the edges are in the data: NULL, NaN, both zeros, the infinities, the ends of the integers, the empty string and the empty table.
   const cells = cases.flatMap((c) => c.rows.flat());
@@ -399,7 +397,7 @@ test("the generator reaches every built verb, expression, reduction, constructor
   assert.ok(cases.some((c) => new Set(c.rows.map((row) => show(row))).size < c.rows.length), "no table repeats a row");
 });
 
-test("the generator's tail moves nothing before it: the chain of a case with its tail taken off is the chain the generator draws with no tail", () => {
+test("enabling generator tails does not alter the prefix steps of generated cases", () => {
   let tails = 0;
   for (let seed = 1; seed <= 400; seed++) {
     for (const options of [{}, { names: hostileNames, strings: hostileValues }]) {
@@ -412,7 +410,7 @@ test("the generator's tail moves nothing before it: the chain of a case with its
   assert.ok(tails > 200, `${tails} of 800 cases have a tail`);
 });
 
-test("the generator is a function of its seed, and what it draws again is named", () => {
+test("generator output is deterministic per seed and all skipped cases cite a known open rule", () => {
   for (const seed of [1, 7, 42]) assert.equal(show(generateCase(seed)), show(generateCase(seed)));
   assert.notEqual(show(generateCase(1)), show(generateCase(2)));
   for (const why of refusals.keys()) assert.ok(why in UNSPECIFIED || why in INDETERMINATE, why);
@@ -420,7 +418,7 @@ test("the generator is a function of its seed, and what it draws again is named"
 
 // ---- generated cases ------------------------------------------------------------------------------
 
-test("a generated table arrives on the server as the interpreter reads it", () => {
+test("generated fixture tables load into ClickHouse identically to the reference interpreter", () => {
   for (const [i, c] of cases.slice(0, 60).entries()) {
     const bare = { ...c, steps: [] };
     const verdict = lab.check(bare);
@@ -428,7 +426,7 @@ test("a generated table arrives on the server as the interpreter reads it", () =
   }
 });
 
-test("S2, S3, S4, S5, S11, S12, S14, S15, S19, S21, S24, S25, S26 [property]: on generated plans and tables the compiler's SQL on the server gives the rows the reference interpreter gives", () => {
+test("S2, S3, S4, S5, S11, S12, S14, S15, S19, S21, S24, S25, S26 [property]: generated plans execute identically on ClickHouse and the reference interpreter", () => {
   const verdicts = { agree: 0, open: 0, disagree: 0 };
   for (const [i, c] of cases.entries()) {
     const verdict = lab.check(c);
@@ -439,12 +437,12 @@ test("S2, S3, S4, S5, S11, S12, S14, S15, S19, S21, S24, S25, S26 [property]: on
   // What a known limit of this server let through (spec §17), counted: none on the embedded engine or under the defaults.
   for (const issue of lab.limited.keys()) assert.ok(LIMITS.some((limit) => limit.issue === issue), issue);
   if (!lab.oldAnalyzerOff) assert.equal(lab.limited.size, 0);
-  // The statistical kernels, held to their tolerance (decision 0041): what was compared, and the largest difference seen.
+  // Statistical kernels checked within tolerance (decision 0041).
   console.log(`statistics compared: ${statistics.compared}, ${statistics.exact} of them exactly; largest difference ${statistics.largest} of their size, against a tolerance of ${STATISTIC_TOLERANCE}`);
   console.log(`known limits let through: ${JSON.stringify(Object.fromEntries(lab.limited))} over ${CASES} cases, ${lab.oldAnalyzerOff ? "on a server with the old analyzer, run with it off" : "where no limit applies"}`);
 });
 
-test("S3, S4, S5, S11, S12, S14, S21 [property]: on generated tables, one reduction of every row or of each group by what decision 0041 lowered, under distinct too, gives on the server the rows the reference interpreter gives", () => {
+test("S3, S4, S5, S11, S12, S14, S21 [property]: generated statistical and distinct reductions match between ClickHouse and the reference interpreter (decision 0041)", () => {
   // The cases above reach these kernels among everything else a chain holds. These are nothing else: var, std, cov, corr, wavg, sum
   // with minCount, mean, quantile and count, over the columns of numbers of each seed's table, where the ends of the types are.
   const verdicts = { agree: 0, open: 0, disagree: 0 };
@@ -464,7 +462,7 @@ test("S3, S4, S5, S11, S12, S14, S21 [property]: on generated tables, one reduct
   console.log(`reductions compared: ${compared} of ${CASES}`);
 });
 
-test("S6, S7, S8, S9, S27 [property]: on generated tables, a join of the table with itself, each side a chain the generator draws, gives on the server the rows the reference interpreter gives", () => {
+test("S6, S7, S8, S9, S27 [property]: generated multi-stage joins match between ClickHouse and the reference interpreter", () => {
   // The cases above have no join. These are (`joinCase`): each kind, keys that are NULL, NaN, both zeros and repeated, keys of two
   // integer types, NULL-safe keys, a condition on the right side and in an inner join one on both, a side that is any chain, and a
   // join of a join.
@@ -498,7 +496,7 @@ test("S6, S7, S8, S9, S27 [property]: on generated tables, a join of the table w
   console.log(`joins compared: ${joins.length} of ${CASES}; ${JSON.stringify(drawn)}`);
 });
 
-test("L3 [property]: on generated plans, the SQL with pass 2's rewrites and the SQL without them each give the rows the reference interpreter gives, so each gives the other's", () => {
+test("L3 [property]: generated plans produce identical results with pass 2 rewrites enabled vs disabled, and invalid pushdowns are caught", () => {
   // Pass 2 moves the predicates of a filter that reads a join into its inputs: the join cases are where it has something to do,
   // and the generator draws a filter after a join half the time, its predicates on one side or both (`joinCase`).
   let rewritten = 0;
@@ -531,7 +529,7 @@ test("L3 [property]: on generated plans, the SQL with pass 2's rewrites and the 
   console.log(`rewritten: ${rewritten} of ${joins.length} join cases; the wrong rewrite found at join seed ${found}`);
 });
 
-test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic and the quotient of decimals, floordiv and mod, a decimal compared with an integer or with a decimal of other places, and the mean and the wavg of a decimal give on the server the rows the reference interpreter gives, or fail as it says they fail", () => {
+test("S13, S14, S27 [property]: generated decimal arithmetic, comparisons, reductions, floordiv, and mod match ClickHouse and the reference interpreter (including overflow errors)", () => {
   // The cases above meet a decimal in one column of twenty. These are nothing else (`numericCase`): decimals of each size, integers
   // of each width and sign and floats, the ends of each type among their values, under what decision 0045 lowered.
   const verdicts = { agree: 0, open: 0, disagree: 0 };
@@ -546,7 +544,7 @@ test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic a
     "floordiv or mod of a signed integer": /(intDivOrNull|moduloOrNull)\(_chdf_x, _chdf_y\)/,
     "floordiv or mod of an unsigned integer": /(intDivOrNull|moduloOrNull)\(_chdf_\d+\./,
     "floordiv or mod of a float": /floor\((_chdf_x \/ _chdf_y|.* \/ nullIf\()/,
-    "a decimal beside an integer": /toInt256\((floor|ceil)\(/,
+    "decimal compared with integer": /toInt256\((floor|ceil)\(/,
     "two decimals of different places": /\(toDecimal256\((?:[^()]|\([^()]*\))*\) (=|!=|<|<=|>|>=) toDecimal256\(/,
     "the mean of a decimal": /sum(Distinct)?\(.*(count|uniqExact)\(/s,
     "the wavg of a decimal": /sum\(.* \* .*sum\(/s,
@@ -569,12 +567,12 @@ test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic a
   // (decimal-past-256, float-mod-range, float-sum-order): half and more are compared.
   assert.ok(compared * 2 >= CASES, `${compared} of ${CASES} numeric cases were compared`);
   // Not vacuous: each way a lowering is written is among them, and so are cases the reference says fail (error 407).
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= CASES / 100, `${n} numeric cases hold ${what}: ${JSON.stringify(held)}`);
+  for (const [what, n] of Object.entries(held)) assert.ok(n >= CASES / 100, `too few numeric cases (${n}) for ${what}: ${JSON.stringify(held)}`);
   assert.ok(failing >= CASES / 100, `${failing} numeric cases fail with the overflow error`);
   console.log(`numerics compared: ${compared} of ${CASES}, ${failing} of them failing with the overflow error; ${JSON.stringify(held)}`);
 });
 
-test("S15, S26 [property]: on generated tables of times, ago() beside a time and last() give on the server, as of one now, the rows the reference interpreter gives at that now, at every length drawn, at the bounds and between them (#229)", () => {
+test("S15, S26 [property]: generated ago() and last() queries evaluated at a fixed timestamp match between ClickHouse and the reference interpreter (#229)", () => {
   const verdicts = { agree: 0, open: 0, disagree: 0 };
   const held = { ago: 0, last: 0, now: 0 };
   const backs = new Set<string>();
@@ -600,62 +598,61 @@ test("S15, S26 [property]: on generated tables of times, ago() beside a time and
   console.log(`relative times compared: ${verdicts.agree} agree, ${verdicts.open} open; ${JSON.stringify(held)}`);
 });
 
-test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
+test("known ClickHouse server limits are allowed only where applicable and their minimal reproducers still fail as pinned", () => {
   for (const limit of LIMITS) {
     const frame = frameOf(limit.case);
     const before = lab.limited.get(limit.issue) ?? 0;
     assert.equal(lab.check(limit.case).kind, "agree", limit.issue);
     if (lab.oldAnalyzerOff) {
-      assert.equal(lab.limited.get(limit.issue), before + 1, `${limit.issue}: let through, and counted`);
-      assert.throws(() => db.query(frame.sql().sql, wireParams(frame.sql())), /\bCode: 59\b/, `${limit.issue}: ${limit.title}. If it no longer fails, the limit goes from LIMITS and spec §17.`);
+      assert.equal(lab.limited.get(limit.issue), before + 1, `${limit.issue}: expected limit allowance to trigger and increment counter`);
+      assert.throws(() => db.query(frame.sql().sql, wireParams(frame.sql())), /\bCode: 59\b/, `${limit.issue}: ${limit.title}. If this no longer fails, remove the entry from LIMITS and spec §17.`);
     } else {
-      // Anywhere else the case is held as any other: it agrees, and nothing is let through.
-      assert.equal(lab.limited.get(limit.issue) ?? 0, before, `${limit.issue}: nothing let through where the limit does not apply`);
+      // Otherwise the case must agree without triggering any limit allowance.
+      assert.equal(lab.limited.get(limit.issue) ?? 0, before, `${limit.issue}: expected no limit allowance where it does not apply`);
     }
   }
 });
 
-test("a known limit lets through its own signature and nothing wider: an error 59 that names another column's type, or a statement that is also wrong with the analyzer on, is a disagreement", () => {
-  // A table with a column named 0 (String) and a time d. Each mutant stands for a compiler bug, written into the SQL.
+test("known server limit allowances match only their exact signature and still flag other errors or analyzer-on mismatches", () => {
+  // Table with a column named 0 (String) and a timestamp d. Each mutant injects a compiler bug into the SQL.
   const c: Case = { table: "limit_narrow", columns: [["0", "String"], ["n", "Float32"], ["d", "DateTime('UTC')"]], rows: [["a", 1.5, "2026-01-01T00:00:00Z"]], steps: [] };
   const stage = (where: string) => (sql: string) => `SELECT _chdf_1.\`_chdf_a0\` AS \`0\`, _chdf_1.\`_chdf_a1\` AS \`n\`, _chdf_1.\`_chdf_a2\` AS \`d\` FROM (${sql.replace(/AS `0`, (.*) AS `n`, (.*) AS `d` FROM/, "AS `_chdf_a0`, $1 AS `_chdf_a1`, $2 AS `_chdf_a2` FROM")}) AS _chdf_1 WHERE ${where}`;
   const before = lab.limited.get("#162") ?? 0;
-  // A filter on the time: with the analyzer off, error 59 names DateTime, not the String of column 0.
-  assert.equal(lab.check(c, stage("_chdf_1.`_chdf_a2`")).kind, "disagree", "an error 59 for another column's type");
-  // A bug that drops every row with a constant filter: with the analyzer off error 59 names String, column 0's type, and with it on the
-  // statement gives no row where the reference has one.
-  assert.equal(lab.check(c, stage("(1 = 0)")).kind, "disagree", "a statement that is also wrong with the analyzer on");
-  assert.equal(lab.limited.get("#162") ?? 0, before, "neither is let through");
+  // Filter on timestamp: with analyzer off, error 59 names DateTime instead of column 0's String.
+  assert.equal(lab.check(c, stage("_chdf_1.`_chdf_a2`")).kind, "disagree", "error 59 for a different column type must be flagged as disagreement");
+  // Constant false filter: with analyzer off error 59 names String, and with analyzer on the query drops the row.
+  assert.equal(lab.check(c, stage("(1 = 0)")).kind, "disagree", "query that also fails with analyzer enabled must be flagged as disagreement");
+  assert.equal(lab.limited.get("#162") ?? 0, before, "neither mutant should match the #162 limit allowance");
 });
 
-test("S13 [property]: a decimal sum past its type is exact or the query fails with the server's overflow error, and the comparison holds a server that answers to the exact answer", () => {
-  // Hostile seed 2908: the sum leaves 128 bits, and the comparison over it is a range no number is in, so the server answers false
-  // without computing the sum. That is the exact answer, which S13 allows as it allows the error.
+test("S13 [property]: overflowing Decimal sums either return the exact result or fail with ClickHouse error 407", () => {
+  // Hostile seed 2908: the sum overflows 128 bits, and the empty between() range folds to false without computing the sum.
+  // That exact answer is allowed by S13 alongside overflow error 407.
   const folded: Case = { table: "s13_folded", columns: [["x", "Decimal(38, 10)"]], rows: [[MAX38], [MAX38]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["s", { x: "call", method: "sum", on: { x: "col", name: "x" }, args: [] }]] }, { verb: "assign", exprs: [["t", { x: "call", method: "between", on: { x: "col", name: "s" }, args: [{ v: 7 }, { v: 0 }] }]] }, { verb: "select", names: ["t"] }] };
   assert.equal(reference(folded).failure?.code, 407);
   assert.equal(compare([{ t: "false" }], reference(folded, undefined, true)), undefined);
   assert.equal(lab.check(folded).kind, "agree");
-  // Where the sum past the type is itself the output, no row the server gives can be it: a server that answered would disagree.
+  // When the overflowing sum itself is projected, no returned value can be exact: returning a value must disagree.
   const selected: Case = { table: "s13_selected", ...decimalSum(MAX38, MAX38) };
-  assert.equal(lab.check(selected).kind, "agree", "it fails with 407");
+  assert.equal(lab.check(selected).kind, "agree", "expected error 407 overflow");
   const answered = lab.check(selected, () => "SELECT toDecimal128(1, 10) AS m");
   assert.equal(answered.kind, "disagree");
-  // The exact answer can reach what the failing run never reached: two groups that both overflow, then a limit with no sort, whose row is
-  // arbitrary. The failing run is decided, the exact one open, so the generator draws such a case again rather than compare it.
+  // Exact evaluation can reach an indeterminate downstream step (e.g. unordered limit over two overflowing groups),
+  // so accepts() rejects such cases even though the failing path is determinate.
   const reaching: Case = { table: "s13_open", columns: [["k", "Int8"], ["x", "Decimal(38, 10)"]], rows: [[1, MAX38], [1, MAX38], [2, MAX38], [2, MAX38]], steps: [{ verb: "agg", keys: ["k"], dropNull: false, measures: [["s", { x: "call", method: "sum", on: { x: "col", name: "x" }, args: [] }]] }, { verb: "limit", n: 1, offset: 0 }] };
   assert.deepEqual([reference(reaching).failure?.code, reference(reaching).unspecified, reference(reaching).indeterminate], [407, [], []]);
   assert.deepEqual(reference(reaching, undefined, true).indeterminate, ["limit-arbitrary"]);
   assert.equal(accepts(reaching), false);
 });
 
-test("what is known to disagree still does, exactly as pinned, and agrees on a server from the version an entry says it is gone", () => {
+test("known engine/reference disagreements match pinned patterns until their fixed version and agree afterward", () => {
   const version = lab.engine.version();
   for (const known of KNOWN) {
-    assert.ok(known.avoid(known.case), `${known.id}: the generator does not avoid its own case`);
+    assert.ok(known.avoid(known.case), `${known.id}: generator must avoid its own known-disagreement case`);
     const verdict = lab.check(known.case);
-    if (stands(known, version)) assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If the two now agree, the entry goes, with what the generator avoided for it; if they agree on this server alone (${version}), the entry says from which version (until).`);
-    // A server that has mended it is held to that: a case that still disagrees there, or disagrees another way, is a finding.
-    else assert.equal(verdict.kind === "disagree" ? verdict.what : verdict.kind, "agree", `${known.id} (${known.rule}): gone from ${known.until!.join(".")} by its entry, and this server is ${version}`);
+    if (stands(known, version)) assert.match(verdict.kind === "disagree" ? verdict.what : verdict.kind, known.what, `${known.id} (${known.rule}): ${known.title}. If they now agree, remove this entry (and generator avoidance) or set its 'until' version (server is ${version}).`);
+    // Servers at or past the fixed version must agree cleanly.
+    else assert.equal(verdict.kind === "disagree" ? verdict.what : verdict.kind, "agree", `${known.id} (${known.rule}): expected fixed from ${known.until!.join(".")}, running on ${version}`);
   }
   // Which servers an entry stands on is by the four numbers of the version, the build included: the embedded engine is 26.11.1.1.
   const pow = KNOWN.find((known) => known.id === "pow-out-of-range")!;
@@ -714,14 +711,14 @@ const OPEN: Readonly<Record<keyof typeof UNSPECIFIED | keyof typeof INDETERMINAT
   "time-out-of-range": { columns: [["d", "Date"]], rows: [["1970-01-01"]], steps: [{ verb: "selectAs", exprs: [["m", { x: "call", method: "minus", on: on("d"), args: [{ v: "1d" }] }]] }] },
 };
 
-test("what the spec leaves open is named, case by case, and nothing else is: every entry of the lists has a smallest case, and each plain neighbour of one is decided", () => {
+test("every unspecified or indeterminate category has a minimal reproducer, and nearby well-defined cases remain determinate", () => {
   assert.deepEqual(Object.keys(OPEN).sort(), [...Object.keys(UNSPECIFIED), ...Object.keys(INDETERMINATE)].sort());
   for (const [id, c] of Object.entries(OPEN)) {
     const answer = reference({ table: "open", ...c });
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [id], id);
-    assert.ok(!accepts({ table: "open", ...c }), `${id}: the generator would draw it`);
+    assert.ok(!accepts({ table: "open", ...c }), `${id}: generator should skip open case`);
   }
-  // The same plans over plain values are decided.
+  // Equivalent plans over well-behaved values remain determinate.
   const plain: Case[] = [
     { table: "open", columns: [["a", "Float64"]], rows: [[1.5], [0.5], [1.5]], steps: [{ verb: "sortBy", keys: [{ by: "a" }] }, { verb: "limit", n: 1, offset: 0 }, { verb: "distinct" }] },
     { table: "open", columns: [["a", "Float64"]], rows: [[0.5], [0.25], [3]], steps: measured("sum", "a") },
@@ -730,12 +727,12 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
     { table: "open", columns: [["a", "Float64"]], rows: [[1e150], [-1e150]], steps: measured("var", "a") },
     { table: "open", columns: [["a", "Int256"], ["d", "Decimal(9, 2)"]], rows: [[10n ** 70n, "1.5"]], steps: [{ verb: "selectAs", exprs: [["m", { x: "call", method: "mul", on: on("a"), args: [on("d")] }]] }] },
     { table: "open", columns: [["a", "Float64"]], rows: [[1e15]], steps: [{ verb: "selectAs", exprs: [["m", one("mod", "a", 1001)]] }] },
-    // The whole part of a mean, which is no statistic of decision 0041, and a statistic compared, which is no step of its quotient.
+    // floordiv over mean (not a decision 0041 statistic) and addition over var (not a step discontinuity) remain determinate.
     { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("mean", "a"), { verb: "assign", exprs: [["w", one("floordiv", "m", 0.5)]] }] },
     { table: "open", columns: [["a", "Float64"]], rows: [[1], [2]], steps: [...measured("var", "a"), { verb: "assign", exprs: [["w", one("add", "m", 0.5)]] }] },
-    // The same join, its condition over a value that does not overflow; and over the one that does, where the row is one the join keeps.
+    // Same join with a non-overflowing condition.
     { table: "open", columns: [["k", "Int8"], ["d", "Int128"], ["q", "Decimal(38, 10)"]], rows: [[1, 7n, "1.50"]], steps: [{ verb: "filter", predicates: [{ x: "call", method: "eq", on: on("k"), args: [{ v: 2 }] }] }, { verb: "join", how: "inner", on: ["k"], right: [], where: [{ x: "call", method: "le", on: { x: "call", method: "sub", on: on("d"), args: [on("q")] }, args: [{ v: "3" }] }], nullsEqual: false, expect: "m:m", suffix: "_right" }] },
-    // Rows that tie with one value, or that tie where it does not matter; and an infinity whose weight a Float64 holds.
+    // Ties with identical values or irrelevant ties, plus an ewm infinity whose weight stays representable in Float64.
     { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [1, 1], [2, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "first", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
     { table: "open", columns: [["a", "Int32"], ["k", "Int32"]], rows: [[1, 1], [2, 1], [3, 2]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "last", on: on("a"), args: [{ o: { orderBy: "k" } }] }]] }] },
     { table: "open", columns: [["a", "Float64"], ["d", "DateTime('UTC')"]], rows: [[Infinity, "2000-01-01T00:00:00Z"], [1, "2000-01-01T00:16:40Z"]], steps: [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method: "ewm", on: on("a"), args: [{ o: { halflife: "1s", orderBy: "d" } }] }]] }] },
@@ -744,53 +741,53 @@ test("what the spec leaves open is named, case by case, and nothing else is: eve
   for (const c of plain) assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], [], show(c.steps));
 });
 
-test("a statistic the range of a Float64 decides is named for each way that happens, and its neighbours are decided (decision 0041): a spread too small to square, an infinity among the pairs of a covariance, and co-moments whose product alone passes the largest double", () => {
+test("Float64 range-dependent statistics (underflowed variance, infinity in cov, and large co-moments) are classified accurately (decision 0041)", () => {
   const paired = (method: string, a: string, b: string, options?: Record<string, number>): Case["steps"] => [{ verb: "agg", keys: null, dropNull: false, measures: [["m", { x: "call", method, on: on(a), args: [on(b), ...(options ? [{ o: options }] : [])] }]] }];
   const pairs = (rows: Case["rows"], steps: Case["steps"]): Case => ({ table: "open", columns: [["a", "Float64"], ["b", "Float64"]], rows, steps });
   const named: Case[] = [
-    // The deviation of a, 2.5e-324, has no square a Float64 holds: a server's variance of it is 0 and its covariance is not.
+    // Deviation 2.5e-324 squares to 0 in Float64, so server variance is 0 while covariance is nonzero.
     pairs([[0, -2.25], [5e-324, -7.75]], paired("corr", "a", "b")),
-    // A square of 2.5e-301 is among the subnormal doubles, which keep fewer digits the smaller they are.
+    // Square 2.5e-301 lands in subnormal doubles with reduced precision.
     pairs([[0, 1], [1e-150, 2]], measured("var", "a")),
-    // An infinity among several pairs of a covariance: NaN or an infinity by the order of the rows (experiment E19, infinity.ts).
+    // Infinity among multiple covariance pairs gives NaN or Infinity depending on row order (experiment E19, infinity.ts).
     pairs([[3, 3], [1.5, Infinity], [2, 7]], paired("cov", "a", "b", { ddof: 1 })),
     pairs([[3, 3], [1.5, Infinity]], paired("cov", "a", "b", { ddof: 0 })),
   ];
   for (const c of named) {
     assert.deepEqual([...reference(c).unspecified, ...reference(c).indeterminate], ["float-statistic-range"], show(c));
-    assert.ok(!accepts(c), `the generator would draw ${show(c)}`);
+    assert.ok(!accepts(c), `generator should skip ${show(c)}`);
   }
   const decided: (readonly [Case, number])[] = [
-    // One pair is (x − x)(y − y), which is NaN for an infinity in any order; corr and var are NaN wherever an infinity is.
+    // Single pair with Infinity is always NaN; corr and var are always NaN if any value is infinite.
     [pairs([[1.5, Infinity]], paired("cov", "a", "b", { ddof: 0 })), NaN],
     [pairs([[3, 3], [1.5, Infinity]], paired("corr", "a", "b")), NaN],
     [pairs([[3, 3], [1.5, Infinity]], measured("var", "b")), NaN],
-    // A NaN among the values is NaN whatever else is there (S3).
+    // Any NaN yields NaN regardless of other values (S3).
     [pairs([[3, NaN], [1.5, Infinity]], paired("cov", "a", "b", { ddof: 1 })), NaN],
-    // A spread a Float64 does square: two points, the one falling as the other rises.
+    // Spread representable when squared in Float64: two points with correlation -1.
     [pairs([[0, -2.25], [1e-140, -7.75]], paired("corr", "a", "b")), -1],
-    // Each co-moment is 2^512 and their product 2^1024, past the largest double, where the correlation of a column with itself is 1.
+    // Co-moments are 2^512 each (product 2^1024 overflows Float64), yet self-correlation is 1.
     [{ table: "open", columns: [["a", "Int256"]], rows: [[0n], [0n], [-(2n ** 255n)], [-(2n ** 255n)]], steps: paired("corr", "a", "a") }, 1],
   ];
   for (const [c, m] of decided) {
     const answer = reference(c);
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [], show(c));
-    assert.ok(Object.is(answer.rows[0]![0], m), `${show(c)}: the reference gives ${String(answer.rows[0]![0])}`);
+    assert.ok(Object.is(answer.rows[0]![0], m), `${show(c)}: reference returned ${String(answer.rows[0]![0])}`);
   }
 });
 
 const listed = (column: string, list: readonly number[]): Case["steps"] => [{ verb: "selectAs", exprs: [["b", { x: "call", method: "isIn", on: on(column), args: [{ v: list }] }]] }];
 
 /**
- * The smallest case of each row of issue #110 that is a rule for a result (decision 0036), as it was pinned while the
- * row was open. Each is decided now: the interpreter gives the pinned rows, the server agrees, and the generator draws it.
- * The rows that are refusals left for the plan-compile negatives of test/bind.test.ts, with their code.
+ * Minimal reproducers for each resolved result rule from issue #110 (decision 0036).
+ * Each case is determinate: the interpreter returns pinned rows, the server agrees, and the generator accepts it.
+ * Error-code rejections from #110 are covered in test/bind.test.ts.
  */
-/** A decimal of 38 digits at scale 10: its largest value, and the two raw sums either side of what 128 bits hold. */
+/** Largest Decimal(38, 10) value and raw sum boundaries around 128-bit overflow. */
 const MAX38 = "9999999999999999999999999999.9999999999";
 const decimalSum = (...rows: string[]): Omit<Case, "table"> => ({ columns: [["a", "Decimal(38, 10)"]], rows: rows.map((row) => [row]), steps: measured("sum", "a") });
 
-/** `rows` null: the query fails, with the server's error 407 (S13). */
+/** `rows` null means the query must fail with ClickHouse error 407 (S13). */
 const RULED: Readonly<Record<string, readonly [rule: string, c: Omit<Case, "table">, rows: readonly Record<string, string | null>[] | null]>> = {
   "nan-order": ["S2", { columns: [["a", "Float64"]], rows: [[NaN], [1]], steps: [{ verb: "sortBy", keys: [{ by: "a" }] }] }, [{ a: "1" }, { a: "nan" }]],
   "nan-order, nulls first": ["S2", { columns: [["a", "Nullable(Float64)"]], rows: [[1], [null], [NaN]], steps: [{ verb: "sortBy", keys: [{ by: "a", dir: "desc", nulls: "first" }] }] }, [{ a: null }, { a: "nan" }, { a: "1" }]],
@@ -814,20 +811,20 @@ const RULED: Readonly<Record<string, readonly [rule: string, c: Omit<Case, "tabl
   "decimal-overflow, the least raw sum 128 bits hold": ["S13", decimalSum(`-${MAX38}`, "-7014118346046923173168730371.5884105729"), [{ m: "-17014118346046923173168730371.5884105728" }]],
 };
 
-test("the smallest case of each result that issue #110 found open is decided (decision 0036): the interpreter gives its pinned rows, the server agrees, and the generator draws it", () => {
+test("resolved #110 semantic edge cases match pinned rows, engine output, and generator acceptance (decision 0036)", () => {
   for (const [id, [rule, c, rows]] of Object.entries(RULED)) {
     const one = { table: `ruled_${Object.keys(RULED).indexOf(id)}`, ...c };
     const answer = reference(one);
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [], id);
-    if (rows === null) assert.deepEqual(answer.failure?.code, 407, `${id} (${rule}): the reference says the query fails`);
-    else assert.equal(compare(rows as Record<string, string | null>[], answer), undefined, `${id} (${rule}): the pinned rows`);
-    assert.equal(lab.check(one).kind, "agree", `${id} (${rule}): the server`);
-    assert.ok(accepts(one), `${id}: the generator would not draw it`);
+    if (rows === null) assert.deepEqual(answer.failure?.code, 407, `${id} (${rule}): expected reference failure code 407`);
+    else assert.equal(compare(rows as Record<string, string | null>[], answer), undefined, `${id} (${rule}): pinned rows mismatch`);
+    assert.equal(lab.check(one).kind, "agree", `${id} (${rule}): engine/reference disagreement`);
+    assert.ok(accepts(one), `${id}: generator should accept resolved case`);
   }
-  // A plan no builder makes, a string ordered against an Enum, the interpreter refuses as the compiler does (S2).
+  // Ordering a String against an Enum (only possible in a forged IR plan) is rejected by the interpreter (S2).
   const forged = { irVersion: "0.5.0", root: { kind: "project", mode: "select", exprs: [["b", { kind: "bin", op: "LT", lhs: { kind: "col", name: "s" }, rhs: { kind: "col", name: "e" } }]], source: { kind: "scan", database: "ref", table: "forged", final: false } } } as unknown as Plan;
   assert.throws(() => interpret(forged, new Map([["ref.forged", { columns: [{ name: "s", type: "String" }, { name: "e", type: "Enum8('b' = 1, 'a' = 2)" }], rows: [["b", "a"]] }]])), /String ordered against Enum8/);
-  // Either zero from a reduction is the same result, and nowhere else: a -0 that is selected is still not 0.
+  // Signed zero equivalence applies to reductions, not direct selection of -0.
   const reduced = reference({ table: "ruled_zero", columns: [["a", "Float64"]], rows: [[-0], [0]], steps: measured("max", "a") });
   assert.equal(compare([{ m: "0" }], reduced), undefined);
   const kept = reference({ table: "ruled_zero", columns: [["a", "Float64"]], rows: [[-0]], steps: [] });
@@ -836,7 +833,7 @@ test("the smallest case of each result that issue #110 found open is decided (de
 
 // ---- the fixtures -----------------------------------------------------------------------------------
 
-/** A row of the dogfood fixture, which is JSON as the engine is loaded with it, as canonical text. */
+/** Converts dogfood fixture JSON rows into canonical reference Table format. */
 function fixtureTable(columns: Readonly<Record<string, { readonly text: string }>>, rows: readonly object[]): Table {
   const types = Object.entries(columns).map(([name, type]) => ({ name, type: type.text, ty: parseType(type.text) }));
   const cell = (value: unknown, kind: string): string | null =>
@@ -844,7 +841,7 @@ function fixtureTable(columns: Readonly<Record<string, { readonly text: string }
   return { columns: types.map(({ name, type }) => ({ name, type })), rows: rows.map((row) => types.map(({ name, ty }) => cell((row as Record<string, unknown>)[name], ty.kind))) };
 }
 
-/** The answer pinned in a golden file: the rows after "on the fixture". */
+/** Extracts pinned rows after `-- on the fixture:` from a golden SQL file. */
 function pinnedRows(id: string): Record<string, string | null>[] | undefined {
   const text = readFileSync(new URL(`../dogfood/golden/${id}.sql`, import.meta.url), "utf8");
   const at = text.indexOf("-- on the fixture:\n");
@@ -855,7 +852,7 @@ function pinnedRows(id: string): Record<string, string | null>[] | undefined {
   return lines.map((line) => Object.fromEntries(line.split("\t").map((value, i) => [names[i]!, value === "\\N" ? null : value])));
 }
 
-test("the interpreter agrees with the server on the dogfood fixture: every question that answers, against its pinned answer", () => {
+test("reference interpreter matches pinned engine output for all dogfood queries without server-only functions", () => {
   const tables = new Map(Object.entries(dogfoodSpec).map(([name, columns]) => [`${DOGFOOD}.${name}`, fixtureTable(columns, fixture[name as keyof typeof fixture])]));
   /** The questions whose answer rests on something the spec leaves open, and on what. */
   const open: Record<string, string[]> = {};
@@ -954,7 +951,7 @@ const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql():
     ],
   ],
   [
-    "S14, S24: a wide integer beside a float (decisions/0026)",
+    "S14, S24: wide integer with float (decisions/0026)",
     wide.select((r) => ({ k: r.k, add: r.i128.add(r.f64), sub: r.u128.sub(r.f64), mul: r.f32.mul(r.u256), nulls: r.i256n.sub(r.f64n), literal: r.f64.add(lit(2n ** 100n, t.Int128)) })).sortBy("k"),
     [
       { k: "1", add: "1.2676506002282294e30", sub: "3.402823669209385e38", mul: "8.034690221294951e59", nulls: "-4.5", literal: "1.2676506002282294e30" },
@@ -962,7 +959,7 @@ const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql():
     ],
   ],
   [
-    "S14: pow of and under a wide integer, and under NULL (decisions/0026)",
+    "S14: pow with wide integers and NULL (decisions/0026)",
     wide.select((r) => ({ k: r.k, base: r.u256.pow(r.f32), exponent: r.f64.pow(r.e), both: r.i128.pow(r.e), number: r.i128.pow(2), nulls: r.f64.pow(r.e_n), narrow: r.f64.pow(r.f64n) })).sortBy("k"),
     [
       { k: "1", base: "1.2676506002282294e30", exponent: "15.625", both: "2.037035976334486e90", number: "1.6069380442589903e60", nulls: "6.25", narrow: "3.952847075210474" },
@@ -988,17 +985,17 @@ const FRAMES: readonly (readonly [name: string, frame: { toIR(): unknown; sql():
   ["§4.4: distinctValues, dropNull", trades.distinctValues("venue", { dropNull: true }), [{ value: "ARCA" }, { value: "NYSE" }]],
 ];
 
-test("the interpreter agrees with the server on the engine fixture: the frames of test/engine.test.ts, against the server and against their pinned answers", () => {
+test("reference interpreter matches engine output and pinned answers across test/engine.test.ts frames", () => {
   const tables = new Map([[`${FIXTURE}.trades`, TRADES], [`${FIXTURE}.wide`, WIDE]]);
   for (const [name, frame, pinned, bind] of FRAMES) {
     const run = bind ? (frame as typeof bound).bind(bind) : (frame as typeof bound);
     const plan = JSON.parse(JSON.stringify(run.toIR())) as Plan;
     const answer = interpret(plan, tables, new Map(Object.entries(bind ?? {})));
-    assert.equal(compare(db.run(run), answer), undefined, `${name}: the server`);
-    if (pinned) assert.equal(compare(pinned, answer), undefined, `${name}: the pinned answer`);
+    assert.equal(compare(db.run(run), answer), undefined, `${name}: engine mismatch`);
+    if (pinned) assert.equal(compare(pinned, answer), undefined, `${name}: pinned answer mismatch`);
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], [], name);
   }
-  // The comparison can fail: one cell off, one row short, or the order turned, and it says so.
+  // Sanity-check compare() failure reporting for reordered rows, wrong row count, and NULL mismatch.
   const answer = interpret(JSON.parse(JSON.stringify(trades.select("venue").sortBy("venue").toIR())) as Plan, tables);
   assert.equal(compare([{ venue: "ARCA" }, { venue: "NYSE" }, { venue: null }, { venue: null }], answer), undefined);
   assert.match(compare([{ venue: "NYSE" }, { venue: "ARCA" }, { venue: null }, { venue: null }], answer) ?? "", /the reference has the row \("ARCA"\) at position 0/);
@@ -1008,7 +1005,7 @@ test("the interpreter agrees with the server on the engine fixture: the frames o
 
 // ---- laws ------------------------------------------------------------------------------------------------
 
-/** The SQL with every quoted name, every parameter slot and every float type name (the one string literal the compiler writes) taken out. What is left is the compiler's own text. */
+/** Strips every quoted identifier, parameter slot, and allowed float type literal, leaving only compiler-generated SQL tokens. */
 function skeleton(sql: string): string {
   let out = "";
   for (let i = 0; i < sql.length; i++) {
@@ -1038,27 +1035,25 @@ const hostileNames = corpus.filter((entry) => entry !== "" && !entry.includes("\
 const hostileValues = corpus.filter((entry) => !/\p{Surrogate}/u.test(entry));
 const hostileOptions = { names: hostileNames, strings: hostileValues, tablePrefix: "h_" } as const;
 
-test("L8 [property]: on generated plans over hostile names and values, nothing is spliced: the SQL is the compiler's own text around quoted names and parameter slots, and every name and value arrives as itself", () => {
+test("L8 [property]: generated plans with hostile names and values never splice user input into SQL and round-trip intact", () => {
   db.exec(`CREATE TABLE ${DATABASE}.canary (n UInt8) ENGINE = Memory`);
   db.exec(`INSERT INTO ${DATABASE}.canary VALUES (1)`);
-  /** What is wrong with a case, or nothing. */
+  /** Returns a diagnostic message if SQL contains spliced user text or disagrees with the reference, or undefined if clean. */
   const spliced = (c: Case): string | undefined => {
     const text = lab.compile(c).compiled.sql;
     let left: string;
     try {
       left = skeleton(text);
     } catch (error) {
-      return `the SQL holds ${String(error)}`;
+      return `SQL failed skeleton check: ${String(error)}`;
     }
-    // The quoted names are the user's, which never begin with the reserved prefix, and the names the compiler gives the outputs of
-    // a stage that another reads (decision 0039): `_chdf_a0`, `_chdf_b1`, each one an alias the SQL defines.
+    // Quoted identifiers must either be user names (never starting with _chdf_) or compiler-defined internal stage aliases (`_chdf_a0`, `_chdf_b1`, decision 0039).
     const names = [...text.matchAll(/`((?:[^`\\]|\\.)*)`/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1"));
     const ours = names.find((name) => name.startsWith("_chdf_") && !(/^_chdf_[ab]\d+$/.test(name) && text.includes(` AS \`${name}\``)));
-    if (ours !== undefined) return `a quoted name the compiler did not make as an internal alias: ${JSON.stringify(ours)}`;
-    // Its own text is names of functions and aliases, numbers and operators, and the brackets of the function a lowering hands an
-    // operand it reads more than once (`arrayMap((x, y) -> …, [a], [b])[1]`, decision 0045).
+    if (ours !== undefined) return `unexpected _chdf_ quoted identifier not defined as an internal alias: ${JSON.stringify(ours)}`;
+    // Remaining tokens may only be SQL keywords, identifiers, operators, numbers, and lambda arrayMap brackets (decision 0045).
     const stray = /[^A-Za-z0-9_ .,()[\]=<>!*+\-/]/.exec(left);
-    if (stray) return `outside its quoted names and parameter slots the SQL holds ${JSON.stringify(stray[0])}`;
+    if (stray) return `unexpected character outside quoted names and parameter slots: ${JSON.stringify(stray[0])}`;
     const verdict = lab.check(c);
     return verdict.kind === "disagree" ? verdict.what : undefined;
   };
@@ -1077,14 +1072,14 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
   }
   assert.ok(names > cases && values > cases, `${names} hostile names and ${values} hostile values over ${cases} cases`);
   assert.deepEqual(db.query(`SELECT n FROM ${DATABASE}.canary`), [{ n: "1" }]);
-  // The check can fail: a spliced value, an unquoted name and a raw string are each seen.
+  // Sanity-check skeleton(): spliced string literals and unquoted injection tokens are detected.
   assert.throws(() => skeleton("SELECT a FROM t WHERE x = 'it'"), /a string literal/);
   assert.equal(skeleton("(_chdf_0.`a` IN reinterpret(unhex({p:String}), 'Array(Float32)'))"), "(_chdf_0.N IN reinterpret(unhex(P), T))");
   assert.match(skeleton("SELECT _chdf_0.`a``b` FROM `d`.`t` AS _chdf_0 WHERE _chdf_0.x = 1; DROP TABLE t"), /;/);
   assert.equal(skeleton("SELECT _chdf_0.`x\\`; DROP` AS `{p:String}` FROM `d`.`t` AS _chdf_0 WHERE (_chdf_0.`a` = {p:Enum8('a}' = 1)}) AND reinterpret(unhex({q:String}), 'Float64')"), "SELECT _chdf_0.N AS N FROM N.N AS _chdf_0 WHERE (_chdf_0.N = P) AND reinterpret(unhex(P), T)");
 });
 
-test("§10 source map [property]: on generated plans, ordinary, over hostile names and values, and with joins, every character of the SQL is in an entry, entries nest, every path resolves to the node that asked for its text, and verb is that node's position on the chain", () => {
+test("§10 source map [property]: generated normal, hostile, and join plans produce complete, nested source maps with valid paths and verb indices", () => {
   let entries = 0;
   let plans = 0;
   const hostile = Array.from({ length: Math.max(60, Math.floor(CASES / 4)) }, (_, i) => sample(i + 1, hostileOptions, "hostile"));
@@ -1095,15 +1090,13 @@ test("§10 source map [property]: on generated plans, ordinary, over hostile nam
     entries += compiled.map.length;
     plans++;
   }
-  // And the joins: a join is on the chain of its left side, and its right side is a chain of its own (decision 0050).
+  // Include joins: a join sits on the left chain, and its right side is its own chain (decision 0050).
   assert.equal(plans, CASES + hostile.length + joins.length);
   assert.ok(entries > plans * 10, `${entries} entries over ${plans} plans`);
 });
 
 /**
- * The nodes of a plan and its depth, as src/load.ts counts them (L13), counted here from plain data:
- * a plan node, an expression node (one in the order of a reduction too), a name of a drop and a pair of a rename are each a node, and depth
- * is the number of plan and expression nodes on the longest path from the root.
+ * Independently counts IR nodes and max depth from plain plan JSON to verify src/load.ts (L13).
  */
 function measure(plan: Plan): { nodes: number; depth: number } {
   let nodes = 0;
@@ -1112,22 +1105,22 @@ function measure(plan: Plan): { nodes: number; depth: number } {
     if (Array.isArray(value)) return value.forEach((item) => visit(item, at));
     if (value === null || typeof value !== "object") return;
     const node = value as Record<string, unknown>;
-    // A sort key is not a node: its expression is.
+    // Sort key wrappers are not nodes; their inner expressions are.
     const counts = typeof node["kind"] === "string";
     const here = counts ? at + 1 : at;
     if (counts) nodes++;
     depth = Math.max(depth, here);
     for (const [key, child] of Object.entries(node)) {
-      // A name in a list counts as a node, as the loader counts it: of what a drop or a rename names, and of the columns of a law.
+      // Name lists in drop, rename, unique, and notNull count each item as a node, matching src/load.ts.
       if ((node["kind"] === "drop" && key === "names") || (node["kind"] === "rename" && key === "pairs") || (node["kind"] === "unique" && key === "keys") || (node["kind"] === "notNull" && key === "columns")) nodes += (child as unknown[]).length;
-      // How far back a relative time is, is data, as a duration is.
+      // Relative-time offsets are scalar data, like durations.
       else if (node["kind"] === "relativeTime" && key === "back") continue;
-      // A rolling window's frame is its shape, not a node: its order, or its time column, is.
+      // Rolling window frame descriptors are not nodes; their orderBy or time column expression is.
       else if (node["kind"] === "roll" && key === "frame") {
         const frame = child as { orderBy?: unknown; on?: unknown };
         visit(frame.orderBy ?? frame.on, here);
       }
-      // Of a reduction's options only its order holds expressions: a duration or a halflife is data.
+      // Among reduction options, only orderBy contains expression nodes; durations/halflife are scalar data.
       else if (key !== "options") visit(child, here);
       else visit((child as { orderBy?: unknown }).orderBy, here);
     }
@@ -1136,7 +1129,7 @@ function measure(plan: Plan): { nodes: number; depth: number } {
   return { nodes, depth };
 }
 
-test("L13 [property]: a generated plan loads exactly when it is within the node and depth limits it is given, and one node or one level over is E-IR", () => {
+test("L13 [property]: generated plans load within exact maxNodes and maxDepth bounds and fail with E-IR when exceeded by 1", () => {
   const outcome = (bytes: string, maxNodes: number, maxDepth: number): string => {
     try {
       loadPlan(bytes, { mode: "safe", maxNodes, maxDepth });
@@ -1146,7 +1139,7 @@ test("L13 [property]: a generated plan loads exactly when it is within the node 
       throw error;
     }
   };
-  /** What is wrong with a case, or nothing. */
+  /** Returns a diagnostic if limit enforcement disagrees with measured nodes/depth, or undefined if exact. */
   const unbounded = (c: Case): string | undefined => {
     const plan = planData(c);
     const bytes = JSON.stringify(plan);
@@ -1154,7 +1147,7 @@ test("L13 [property]: a generated plan loads exactly when it is within the node 
     for (const [maxNodes, maxDepth, wanted] of [[nodes, depth, "loaded"], [nodes - 1, depth, "E-IR"], [nodes, depth - 1, "E-IR"], [nodes + 1, depth + 1, "loaded"]] as const) {
       if (maxNodes < 1 || maxDepth < 1) continue;
       const got = outcome(bytes, maxNodes, maxDepth);
-      if (got !== wanted) return `a plan of ${nodes} nodes, ${depth} deep, under maxNodes ${maxNodes} and maxDepth ${maxDepth}: ${got}, not ${wanted}`;
+      if (got !== wanted) return `plan with ${nodes} nodes and depth ${depth} under maxNodes=${maxNodes}, maxDepth=${maxDepth}: got ${got}, expected ${wanted}`;
     }
     return undefined;
   };
@@ -1167,7 +1160,7 @@ test("L13 [property]: a generated plan loads exactly when it is within the node 
       assert.fail(`seed ${i + 1}: ${unbounded(least) ?? wrong}\nshrunk to ${show(least.steps)}`);
     }
   }
-  assert.ok(most > 30, `the largest generated plan has ${most} nodes`);
+  assert.ok(most > 30, `largest generated plan has ${most} nodes`);
 });
 
 test("§6.1 [fixture]: an assigned comparison returns Bool true/false with no uint8 allowance (#78)", () => {

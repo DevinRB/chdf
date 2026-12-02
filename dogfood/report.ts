@@ -1,16 +1,16 @@
-// The dogfood report: load the project's own data into the embedded engine,
-// ask every question in queries.ts through chdf's own transport and collect(),
-// and say what came back.
+// Dogfood status report: load repository data into embedded ClickHouse,
+// run every query in queries.ts through chdf's transport and collect(),
+// and render the status report.
 //
-//   node dogfood/report.ts            the fixture, printed
-//   node dogfood/report.ts --live     this repository's live data (GITHUB_TOKEN, GITHUB_REPOSITORY)
-//   node dogfood/report.ts --live --issue   and write the result to the status issue
+//   node dogfood/report.ts                print the report using the fixture
+//   node dogfood/report.ts --live         fetch live repository data (GITHUB_TOKEN, GITHUB_REPOSITORY)
+//   node dogfood/report.ts --live --issue publish the live report to the status issue
 //
-// A question is on one of four rungs, and climbs without anyone editing it:
-//   1 written   it type-checks against the contracts, and waits for a capability
-//   2 compiles  sql() returns; the SQL is pinned in dogfood/golden/
-//   3 answers   the SQL runs on the engine; the answer on the fixture is pinned
-//   4 native    collect() over chdf's own transport returns typed results
+// Each query sits on one of four rungs and advances automatically as capabilities are built:
+//   1 written   type-checks against the contracts, waiting on an unbuilt capability
+//   2 compiles  sql() succeeds; SQL is pinned in dogfood/golden/
+//   3 answers   compiled SQL runs on ClickHouse; fixture results are pinned
+//   4 native    collect() returns typed results over chdf's transport
 
 import { appendFileSync, readFileSync } from "node:fs";
 import type { Capabilities, CausalCertificate, Table } from "../spec/contracts.ts";
@@ -33,16 +33,16 @@ export interface Answer {
   readonly id: string;
   readonly asks: string;
   readonly rung: 1 | 2 | 3 | 4;
-  /** Rung 1: what the question waits for, in the library's own words. */
+  /** Rung 1: missing capability reported by E-CAPABILITY. */
   readonly waits?: string;
   readonly sql?: string;
-  /** The question's plan as canonical source (spec §5.4), where it builds one. */
+  /** Canonical source for the query plan (spec §5.4), when the plan builds. */
   readonly source?: string;
-  /** Rungs 2–4: the hash of the question's plan (spec §3.1). A question that does not build has no plan, so it has none. */
+  /** Rungs 2–4: plan hash (spec §3.1); absent if the plan does not build. */
   readonly planHash?: string;
   readonly params?: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
   readonly rows?: readonly Row[];
-  /** Rung 2: why the engine refused. This is a defect, and the tests fail on it. */
+  /** Rung 2: engine rejection message (treated as a compiler bug and fails tests). */
   readonly error?: string;
 }
 
@@ -95,7 +95,7 @@ function tableToRows(result: Table<Record<string, never>>): Row[] {
   return out;
 }
 
-/** `now` is the instant "stale" and "the last seven days" are measured from: the fixture's, or the time of a live run. */
+/** `now` anchors relative-time queries (`stale`, last 7 days) to either the fixture timestamp or the live run time. */
 export async function ask(question: Question, engine: Engine, now: string): Promise<Answer> {
   const { id, asks } = question;
   let frame;
@@ -104,7 +104,7 @@ export async function ask(question: Question, engine: Engine, now: string): Prom
   try {
     frame = question.frame();
     source = toSource(frame.toIR());
-    // Every question is given the same instant, and only a question with a relative time reads it (§11.3).
+    // Pass one shared timestamp to every query; only relative-time queries consume it (§11.3).
     compiled = frame.sql({ now });
   } catch (error) {
     if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, ...(source === undefined ? {} : { source }), waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
@@ -125,7 +125,7 @@ export async function ask(question: Question, engine: Engine, now: string): Prom
 
 const cell = (value: string | null): string => (value === null ? "" : value.replace(/\|/g, "\\|"));
 
-/** The columns that hold an issue or a pull request number. Written `#n`, the host links them. */
+/** Columns holding issue or PR numbers; formatted as `#n` so GitHub auto-links them. */
 const REFERENCES = new Set(["number", "pull", "closes", "issue"]);
 
 export function table(rows: readonly Row[], empty = "_Nothing._"): string {
@@ -138,8 +138,8 @@ export function table(rows: readonly Row[], empty = "_Nothing._"): string {
 const RUNG = { 1: "written", 2: "compiles", 3: "answers", 4: "native" } as const;
 
 /**
- * What chdf knows of the tables the questions read before a row is read: `info()` of each (spec §4.4), from the catalog snapshot
- * the questions are typed by, with no request. Its type, its roles, its domain and its comment, each column as the catalog has it.
+ * Offline catalog metadata for the primary tables via `info()` (spec §4.4):
+ * column types, roles, domains, and comments from the committed snapshot.
  */
 export function described(names: readonly ("issues" | "pulls" | "runs")[] = ["issues", "pulls", "runs"]): string {
   return names
@@ -153,10 +153,10 @@ ${table(fields.map((field) => ({ column: field.name, type: field.typeText ?? "",
     .join("\n");
 }
 
-/** One golden file per question: what was asked, what was sent, and what came back on the fixture. */
+/** Render one golden snapshot file: query prompt, canonical source, SQL, params, and fixture rows. */
 export function golden(answer: Answer): string {
   const lines = [`-- ${answer.id}: ${answer.asks}`, `-- rung ${answer.rung}, ${RUNG[answer.rung]}${answer.rung === 1 ? `. Waits for: ${answer.waits}` : ""}`];
-  // The plan as canonical source (spec §5.4), beside the SQL it compiles to.
+  // Canonical source (spec §5.4) paired with the compiled SQL.
   if (answer.source) lines.push("-- source:", ...answer.source.trimEnd().split("\n").map((line) => `--   ${line}`));
   if (answer.rung === 1) return `${lines.join("\n")}\n`;
   lines.push(`-- plan ${answer.planHash}`, answer.sql ?? "");
@@ -193,18 +193,18 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
   const percent = Math.round((built.built / built.total) * 100);
   const causal = causalChecks();
   return [
-    `Every table here is a chdf query over this repository's own issues, pull requests and workflow runs, run on an embedded ClickHouse. The questions are in [\`dogfood/queries.ts\`](../blob/main/dogfood/queries.ts). ${source}`,
+    `Every table here is produced by a chdf query over this repository's issues, pull requests, and workflow runs on embedded ClickHouse. Queries live in [\`dogfood/queries.ts\`](../blob/main/dogfood/queries.ts). ${source}`,
     "",
     "## The plan",
     "",
     section("plan", "Milestones", "_No milestones yet._"),
-    section("next", "Ready to pick up", "_Nothing is ready: everything open is blocked or in flight._"),
-    section("doing", "In flight", "_Nothing is in flight._"),
-    section("open-pulls", "Open pull requests", "_No pull request is open._"),
-    section("closing", "What the open pull requests close", "_No open pull request says which issue it closes._"),
-    section("in-review", "Issues in a milestone with an open pull request", "_No issue in a milestone has an open pull request that closes it._"),
-    section("owner", "Waiting on the owner", "_Nothing needs the owner._"),
-    section("triage", "Open and not in the plan", "_Everything open has a milestone._"),
+    section("next", "Ready to pick up", "_No ready issues: all open issues are blocked or in progress._"),
+    section("doing", "In progress", "_Nothing is in progress._"),
+    section("open-pulls", "Open pull requests", "_No open pull requests._"),
+    section("closing", "Open pull requests linked to issues", "_No open pull request links a closing issue._"),
+    section("in-review", "Milestone issues with an open pull request", "_No milestone issue has an open pull request closing it._"),
+    section("owner", "Waiting on owner", "_Nothing is waiting on the owner._"),
+    section("triage", "Open issues outside any milestone", "_All open issues have a milestone._"),
     section("kinds", "Open work by kind"),
     section("closed", "Closed in the last seven days", "_Nothing closed in the last seven days._"),
     "## The process",
@@ -212,21 +212,21 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     section("ci", "CI", "_No completed runs yet._"),
     section("review", "Pull requests"),
     section("friction", "Friction found by dogfooding"),
-    section("laws", "Rows of LAWS.md checked at their recorded evidence, by the milestone that cannot close without them"),
+    section("laws", "LAWS.md coverage by due milestone"),
     "## The data",
     "",
-    "What chdf knows of the tables the questions read, before it reads a row: `info()` of three of them.",
+    "Catalog metadata known offline via `info()` before querying any rows:",
     "",
     described(),
     "## The tool",
     "",
-    `**${built.built} of ${built.total}** specified members are built (${percent}%), measured by probing the library against the contracts.`,
+    `**${built.built} of ${built.total}** specified contract members are built (${percent}%), verified by probing the library against the contracts.`,
     "",
     "| area | built | specified |",
     "| --- | --- | --- |",
     ...built.groups.map((g) => `| ${g.group} | ${g.built} | ${g.total} |`),
     "",
-    section("owed", "Members not built, by the package that builds them", "_Every member the contracts specify is built._"),
+    section("owed", "Unbuilt contract members by package", "_All specified contract members are built._"),
     "### Causal checks (time-dependent questions)",
     "",
     "| question | ok | findings |",
@@ -245,7 +245,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     "| --- | --- | --- |",
     ...parseBudgets(readFileSync(new URL("../BUDGETS.md", import.meta.url), "utf8")).map((b) => `| \`${b.id}\` | ${b.pinned.toLocaleString("en-US")} | ${b.margin === "ceiling" ? "ceiling" : `±${b.margin * 100}%`} |`),
     "",
-    "Tracked performance & bundle work: `#268` (PERF1 Pass 2 projection pushdown), `#269` (PERF2 `arrayMap` benchmark), `#270` (PERF3 CTE/ewm advisories), `#170` (L13 wide-chain SQL).",
+    "Tracked performance and bundle work: `#268` (PERF1 Pass 2 projection pushdown), `#269` (PERF2 `arrayMap` benchmark), `#270` (PERF3 CTE/ewm advisories), `#170` (L13 wide-chain SQL).",
     "",
     `**${answering} of ${answers.length}** questions answer.`,
     "",
@@ -270,9 +270,8 @@ async function publish(repository: string, token: string, body: string): Promise
         ...init,
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "content-type": "application/json" },
       });
-    // The questions and the test run sit between the export and this write, and by then the host has closed the
-    // connection the export left in the pool. A request that never reached it is sent once more, on a new one.
-    // Reading the issue and replacing its body can be repeated; creating one cannot, so that is not retried.
+    // Queries and tests run between the export and this write, so the pooled keep-alive socket may have
+    // closed by now. Retry idempotent GET/PATCH calls once on network error; never retry POST creation.
     const response = await request().catch((error: unknown) => {
       if (!(error instanceof TypeError) || init.method === "POST") throw error;
       return request();
@@ -292,10 +291,8 @@ if (import.meta.main) {
   const repository = process.env["GITHUB_REPOSITORY"];
   const token = process.env["GITHUB_TOKEN"];
   if (live && (!repository || !token)) throw new Error("--live needs GITHUB_REPOSITORY (owner/name) and GITHUB_TOKEN.");
-  // Live, the laws are LAWS.md against a test run of this checkout, as in the `laws` gate.
-  // The only clock in the report: a live run is measured from when it ran, the fixture from its own instant.
+  // In live mode, evaluate LAWS.md against a fresh test run and anchor relative times to the current UTC timestamp.
   const now = live ? new Date().toISOString().replace(/\.\d+Z$/, "Z") : NOW;
-  // Live, the members are the probe of this checkout against the issues as they are now.
   const fetched = live ? await fetchRows(repository!, token!, Math.floor(Date.parse(now) / 1000)) : undefined;
   const rows: Rows = fetched ? { ...fetched, laws: lawRows(suite(readLaws(), runTests()).verdicts), members: memberRows(coverage().members, fetched.issues) } : fixture;
   const engine = load(rows);
@@ -304,14 +301,14 @@ if (import.meta.main) {
   const commit = process.env["GITHUB_SHA"]?.slice(0, 7);
   const source = live
     ? `Updated ${now.slice(0, 16).replace("T", " ")} UTC${commit ? ` at \`${commit}\`` : ""}, on ClickHouse ${engine.version()}.`
-    : "This run used the fixture, not live data.";
+    : "Generated from the test fixture (not live data).";
   const body = render(answers, coverage(), source);
   console.log(body);
   if (process.env["GITHUB_STEP_SUMMARY"]) appendFileSync(process.env["GITHUB_STEP_SUMMARY"], `${body}\n`);
   if (live && process.argv.includes("--issue")) console.error(`status issue: ${await publish(repository!, token!, body)}`);
   const broken = answers.filter((answer) => answer.rung === 2);
   if (broken.length) {
-    for (const answer of broken) console.error(`${answer.id}: compiles, and the engine refused it: ${answer.error}`);
+    for (const answer of broken) console.error(`${answer.id}: compiled SQL was rejected by ClickHouse: ${answer.error}`);
     process.exit(1);
   }
 }

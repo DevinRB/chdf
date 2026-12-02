@@ -1,12 +1,9 @@
-// What a pull shows an identity that reads some of a table's columns (spec §4.1,
-// §4.2; decision 0030, rulings 8a to 8c): a constraint is kept only when every
-// column it names is one the pull read for that table, and a table whose
-// definition the server withholds has no constraints.
+// Catalog pull visibility and DDL parsing tests (spec §4.1, §4.2; decision 0030, rulings 8a-8c):
+// constraints are kept only when all referenced columns are readable by the pulling user,
+// and withheld table definitions produce no constraints.
 //
-// The embedded engine cannot create an identity (`CREATE USER` is refused there),
-// so what runs on every commit is the reading itself, on the rows two servers
-// gave such an identity. They were recorded on 2026-11-26 from 26.8.47.5 and
-// 26.11.2.4, by sending `STATEMENTS` as `r8_cols` after:
+// Embedded chdb does not support CREATE USER, so these tests replay rows captured on 2026-11-26
+// from ClickHouse 26.8.47.5 and 26.11.2.4 for a column-grant user `r8_cols` after:
 //
 //   CREATE TABLE r8.accounts (id UInt64, region LowCardinality(String), tier String, balance Decimal(18, 2), `risk score` UInt8,
 //     CONSTRAINT region_known CHECK region IN ('EU', 'US', 'APAC'), CONSTRAINT balance_floor CHECK balance >= 0,
@@ -15,13 +12,8 @@
 //   CREATE USER r8_cols IDENTIFIED WITH no_password
 //   GRANT SELECT(id, region, tier) ON r8.accounts TO r8_cols
 //
-// The pull of that day also sent a third statement, to `system.dictionaries`,
-// and needed a grant on it. A pull reads a dictionary from its definition now
-// (decision 0033), so that grant is no longer part of it.
-//
-// That a pull which reads every column drops nothing is held on the engine by
-// test/catalog.test.ts (the constraints of E6's corpus are the rows of the
-// system table) and by the committed snapshots.
+// Dictionaries are now parsed directly from CREATE DICTIONARY DDL (decision 0033), so no grant on
+// system.dictionaries is required. Full-access constraint extraction is verified live in test/catalog.test.ts.
 
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
@@ -58,7 +50,7 @@ const WHOLE = pulled("26.8.47.5", tableRow("region, id", DEFINITION), ALL);
 const names = (list: readonly { readonly name: string }[]): string[] => list.map((one) => one.name);
 const declared = (snapshot: ReturnType<typeof snapshotOf>): Record<string, unknown> => Object.fromEntries(snapshot.tables[0]!.columns.filter((c) => Object.keys(c.domain).length).map((c) => [c.name, c.domain]));
 
-test("what 26.8 gives an identity granted three of five columns: the whole definition arrives, and the snapshot holds no constraint and no domain that names a column it cannot read", () => {
+test("ClickHouse 26.8 partial column grant: snapshot omits constraints and domains referencing unreadable columns", () => {
   const snapshot = snapshotOf(ON_26_8);
   const table = snapshot.tables[0]!;
   assert.deepEqual(names(table.columns), ["id", "region", "tier"]);
@@ -77,7 +69,7 @@ test("what 26.8 gives an identity granted three of five columns: the whole defin
   for (const hidden of ["balance", "risk", "gold", "1000", "100"]) assert.equal(text.includes(hidden), false, hidden);
 });
 
-test("what 26.11 gives the same identity: an empty definition, which is no constraints and no failure", () => {
+test("ClickHouse 26.11 partial column grant: withheld table definition yields empty constraints without error", () => {
   const snapshot = snapshotOf(ON_26_11);
   const table = snapshot.tables[0]!;
   assert.deepEqual(names(table.columns), ["id", "region", "tier"]);
@@ -88,14 +80,14 @@ test("what 26.11 gives the same identity: an empty definition, which is no const
   assert.equal(snapshot.catalogVersion, snapshotOf(ON_26_8).catalogVersion);
 });
 
-test("an identity that reads every column is shown every constraint, in the order declared, and every domain", () => {
+test("full table grant preserves all declared constraints in order and all column domains", () => {
   const snapshot = snapshotOf(WHOLE);
   assert.deepEqual(names(snapshot.tables[0]!.constraints), ["region_known", "balance_floor", "tier_by_balance", "risk_range", "region_len", "id_positive"]);
   assert.deepEqual(Object.keys(declared(snapshot)), ["id", "region", "balance", "risk score"]);
   assert.deepEqual(shownConstraints(DEFINITION, new Set(names(ALL as never))), constraintsOf(DEFINITION));
 });
 
-test("hiding each column in turn drops exactly the constraints that name it", () => {
+test("hiding any column drops exactly the constraints that reference it", () => {
   const mentions: Readonly<Record<string, readonly string[]>> = {
     id: ["id_positive"],
     region: ["region_known", "region_len"],
@@ -112,7 +104,7 @@ test("hiding each column in turn drops exactly the constraints that name it", ()
   assert.deepEqual(shownConstraints(DEFINITION, new Set()), []);
 });
 
-test("a name counts wherever it stands in the expression, and only where it is a name", () => {
+test("constraint column filtering tracks identifier references while ignoring literals, functions, and lambda parameters", () => {
   const shown = (columns: string, constraints: string, readable: readonly string[]): string[] =>
     names(shownConstraints(`CREATE TABLE d.t (${columns}, ${constraints}) ENGINE = MergeTree ORDER BY tuple()`, new Set(readable)));
   const columns = "`a` UInt8, `b` String, `odd name` String, `point` Tuple(x Float64, y Float64), `n.f` Array(UInt8), `B` String";
@@ -130,7 +122,7 @@ test("a name counts wherever it stands in the expression, and only where it is a
   assert.deepEqual(shown("`a` UInt8, INDEX b a TYPE minmax GRANULARITY 1, PROJECTION p (SELECT a ORDER BY a)", "CONSTRAINT c1 CHECK a > 0, CONSTRAINT c2 CHECK b > 0", ["a"]), ["c1", "c2"]);
 });
 
-test("a definition the server withholds is no constraints, and one that cannot be read to the end is still refused", () => {
+test("empty or missing definitions return no constraints while malformed DDL throws", () => {
   assert.deepEqual(shownConstraints("", new Set(["a"])), []);
   assert.deepEqual(shownConstraints(null, new Set(["a"])), []);
   assert.deepEqual(shownConstraints(undefined, new Set(["a"])), []);
@@ -138,7 +130,7 @@ test("a definition the server withholds is no constraints, and one that cannot b
   assert.throws(() => shownConstraints("SELECT 1", new Set(["a"])));
 });
 
-test("constraints are read from the table definition and from nowhere else: no statement of the pull, and no code in src/ or in tools/pull.ts, names the system table of constraints", () => {
+test("pull parses constraints strictly from CREATE TABLE DDL and never queries system.constraints", () => {
   for (const statement of Object.values(STATEMENTS)) assert.equal(/system\.constraints/i.test(statement), false);
   assert.match(STATEMENTS.tables, /create_table_query AS definition/);
   const src = readdirSync(new URL("../src/", import.meta.url)).filter((name) => name.endsWith(".ts")).map((name) => `../src/${name}`);
@@ -165,7 +157,7 @@ const listed = (table: string, list: readonly (readonly [string, string])[]): Ro
   list.map(([name, type], i) => ({ database: "d", table, name, ordinal: String(i + 1), type, comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" }));
 const VENUES = { database: "d", name: "venues", engine: "MergeTree", comment: "", sorting_key: "id", primary_key: "id", partition_key: "", sampling_key: "", rows: "0", bytes: "0", definition: "CREATE TABLE d.venues (`id` UInt8, `name` String) ENGINE = MergeTree ORDER BY id" };
 
-test("a dictionary is read from its definition: the column list gives each name its declared type, PRIMARY KEY names the keys, and the comment is the row's", () => {
+test("dictionaries are parsed from CREATE DICTIONARY DDL using declared column types, PRIMARY KEY, and comments", () => {
   const snapshot = snapshotOf({
     serverVersion: "26.11.1.1",
     pulledAt: "2026-11-27T12:00:00Z",
@@ -182,7 +174,7 @@ test("a dictionary is read from its definition: the column list gives each name 
   catalog(snapshot);
 });
 
-test("what a dictionary's definition may hold besides names and types: attributes with a default or a flag, types with brackets and quotes, a bracketed key, quoted names", () => {
+test("dictionary DDL parser handles defaults, attribute flags, parameterized types, parenthesized keys, and quoted identifiers", () => {
   assert.deepEqual(
     dictionaryOf(
       "CREATE DICTIONARY `my db`.`odd, name` (`id` UInt64, `parent` UInt64 DEFAULT 0 HIERARCHICAL, `when` DateTime64(3, 'UTC') EXPRESSION now64(3), `price` Decimal(18, 2) DEFAULT 1.5, `odd name` Nullable(String) INJECTIVE) " +
@@ -197,7 +189,7 @@ test("what a dictionary's definition may hold besides names and types: attribute
   });
 });
 
-test("a dictionary whose definition the identity is not shown is left out, a table over a dictionary is neither, and a definition that cannot be read to the end fails the pull", () => {
+test("withheld dictionary definitions and ENGINE=Dictionary tables are skipped while malformed dictionary DDL throws", () => {
   const rows = (definition: string, engine = "Dictionary"): Pulled => ({ serverVersion: "26.11.1.1", pulledAt: "2026-11-27T12:00:00Z", tables: [{ ...dictionaryRow("x", definition), engine }], columns: listed("x", [["id", "UInt64"], ["name", "String"]]) });
   // An empty definition (decision 0030: 26.11 gives one to an identity with a grant on some columns) says nothing.
   assert.deepEqual([snapshotOf(rows("")).tables, snapshotOf(rows("")).dictionaries], [[], []]);
@@ -227,7 +219,7 @@ test("a dictionary whose definition the identity is not shown is left out, a tab
   }
 });
 
-test("dictionaries are read from their definitions and from nowhere else: no statement of the pull, and no code in src/ or in tools/pull.ts, names the system table of dictionaries", () => {
+test("pull parses dictionaries strictly from DDL and never queries system.dictionaries", () => {
   assert.deepEqual(Object.keys(STATEMENTS), ["tables", "columns", "functions", "combinators"]);
   for (const statement of Object.values(STATEMENTS)) assert.equal(/system\.dictionaries/i.test(statement), false);
   // The first statement no longer leaves dictionaries out.
@@ -239,7 +231,7 @@ test("dictionaries are read from their definitions and from nowhere else: no sta
   }
 });
 
-test("a table for which the server lists no column is left out of the snapshot, which then loads; catalog() still refuses such a table in a snapshot it is handed", () => {
+test("pull skips columnless tables (e.g. parameterized views) while catalog() rejects snapshots containing them", () => {
   // The Cloud catalog of experiment E12: `stackoverflow.search_stackoverflow`, a view whose definition takes a parameter,
   // listed by system.tables and given no row by system.columns (results/named.json). It stopped 324 tables from loading.
   const view = { ...VENUES, name: "search", engine: "View", sorting_key: "", primary_key: "", rows: null, bytes: null, definition: "CREATE VIEW d.search AS SELECT id, name FROM d.venues WHERE name = {text:String}" };
@@ -251,7 +243,7 @@ test("a table for which the server lists no column is left out of the snapshot, 
   assert.throws(() => catalog(handed), /E-IR: The snapshot was refused: the table "search" with no column/);
 });
 
-test("L8 [fixture]: a dictionary's type is a word and at most one bracket group, followed only by the options the server prints, and passes the type grammar, or the pull fails: nothing unclassified is written into a snapshot", () => {
+test("L8 [fixture]: dictionary DDL validates every column type against the type grammar and rejects unclassified trailing tokens", () => {
   const read = (columns: string): unknown => dictionaryOf(`CREATE DICTIONARY d.x (\`id\` UInt64, ${columns}) PRIMARY KEY id SOURCE(NULL()) LAYOUT(HASHED()) LIFETIME(0)`);
   // A type with brackets, quotes and commas inside, and an expression with them after it, as the server prints both.
   assert.deepEqual(read("`e` Enum8('a,b' = 1, ')' = 2) DEFAULT 'a,b' INJECTIVE, `t` DateTime64(3, 'UTC') EXPRESSION toDateTime64(concat('2026', '-01-01'), 3)"), {
@@ -272,7 +264,7 @@ test("L8 [fixture]: a dictionary's type is a word and at most one bracket group,
   }
 });
 
-test("issue #123: sorting, primary, partition and sampling keys never reveal a column the pulling identity cannot read (plain or expression, with or without definition)", () => {
+test("issue #123: sorting, primary, partition, and sampling keys never leak unreadable columns", () => {
   const def =
     "CREATE TABLE d.trades (`region` LowCardinality(String), `t` UInt64, `id` UInt64, `secret` String, `secret_ts` DateTime('UTC')) " +
     "ENGINE = MergeTree PARTITION BY toYYYYMM(secret_ts) ORDER BY (secret, id) PRIMARY KEY (secret, id) SAMPLE BY intHash32(secret)";

@@ -1,4 +1,4 @@
--- off-budget: Which runs were furthest from a one-minute run, either way?
+-- off-budget: Which runs deviated furthest from one minute (faster or slower)?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

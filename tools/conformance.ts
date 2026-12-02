@@ -1,25 +1,23 @@
-// The conformance matrix (spec §14, law L9): the engine tests, the dogfood
-// tests and the type table, on each server, under each settings profile. One
-// cell is one run of those test files with the profile as the session's settings.
+// Conformance matrix runner (spec §14, law L9): runs the engine, dogfood,
+// type-table, fixture, reduction, and differential tests across each server
+// and settings profile.
 //
 //   node tools/conformance.ts run --server baseline --out cells/
-//       one cell, on the engine the environment names (dogfood/engine.ts):
-//       CHDF_ENGINE_URL and CHDF_ENGINE_PROFILE. Exits 1 if a test fails.
+//       run one matrix cell using CHDF_ENGINE_URL and CHDF_ENGINE_PROFILE; exits 1 on failure
 //   node tools/conformance.ts merge cells/ --out test/support.json
-//       the cells that ran, as the data the README's support table is made from
+//       merge recorded cell JSON files into test/support.json
 //   node tools/conformance.ts readme
-//       rewrites the support table in README.md from test/support.json
+//       regenerate the support table in README.md from test/support.json
 //
-// The nightly workflow runs the first two and uploads the result. It does not
-// push: test/support.json changes in a pull request like anything else, and
-// test/conformance.test.ts fails when the README and the file disagree.
+// The nightly workflow runs `run` and `merge` and uploads the artifact.
+// test/conformance.test.ts verifies that README.md matches test/support.json.
 
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Engine, parseProfile, profileName, targetOf } from "../dogfood/engine.ts";
 import { parseRun } from "./laws.ts";
 
-/** The servers of §14. `tag` is the image tag: the baseline LTS by its number, the newest release by the tag that follows it. */
+/** Target servers from spec §14 (embedded chdb, baseline LTS, and newest release). */
 export const SERVERS = [
   { id: "embedded", title: "Embedded (chdb)", image: "" },
   { id: "baseline", title: "26.8 LTS (baseline)", image: "clickhouse/clickhouse-server:26.8" },
@@ -28,10 +26,9 @@ export const SERVERS = [
 export type ServerId = (typeof SERVERS)[number]["id"];
 
 /**
- * The profiles of §14 that a test names (test/engine.test.ts pins each of these settings), and the
- * server's defaults as the control. The rest of §14 waits for tests that name them: `readonly` (transport),
- * `enable_nullable_tuple_type` and the overflow modes. The join algorithms and the default strictness are not profiles: the
- * engine test of joins runs every value of each beside both values of `join_use_nulls` (decision 0050).
+ * Settings profiles from spec §14 covered by engine tests, plus server defaults.
+ * Join algorithms and default strictness are tested inside test/engine.test.ts
+ * alongside both values of `join_use_nulls` (decision 0050).
  */
 export const PROFILES = [
   "default",
@@ -41,52 +38,48 @@ export const PROFILES = [
   "prefer_column_name_to_alias=1",
   "sql_compatible_division_for_integers=0",
   "sql_compatible_division_for_integers=1",
-  // What the right side of a join is where no row met it: one lowering for both (S8, decision 0050).
+  // Right-side unmatched join values: one lowering must handle both settings (S8, decision 0050).
   "join_use_nulls=0",
   "join_use_nulls=1",
-  // Every expression compiled at first sight. A server compiles an expression once it has met it three times
-  // (`compile_expressions`), and experiment E18's compiled.ts is what that changed: a statement right three times failed from the
-  // fourth. A test asks each statement once, so this profile is what a server that keeps running does.
+  // Force JIT compilation on first execution (normally triggered after 3 runs; see E18).
   "min_count_to_compile_expression=0",
-  // Everything compiled at first sight: aggregate functions are compiled on their own threshold (`compile_aggregate_expressions`,
-  // `min_count_to_compile_aggregate_expression`), which the profile above leaves at 3 (decision 0041, experiment E19). A second
-  // profile and not a new name for the first, so that the cells a nightly run recorded under that name keep it.
+  // Also JIT-compile aggregate functions on first execution (decision 0041, E19).
   "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
 ] as const;
 
-/** What a cell runs: the engine tests, and the differential test of the compiler against the reference interpreter. */
+/** Test files executed for each matrix cell. */
 export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts", "test/reference-m2.test.ts", "test/reference-mutants.test.ts", "test/reductions.test.ts"] as const;
 
-/** `absent`: the server has no such setting, so the profile does not exist there (§14: "where they exist"). */
+/** `absent` means the server does not support one or more settings in the profile (spec §14). */
 export type Status = "pass" | "fail" | "absent";
 
 export interface Cell {
   readonly server: ServerId;
-  /** What the server said it is: `SELECT version()`. */
+  /** Server version returned by `SELECT version()`. */
   readonly version: string;
   readonly profile: string;
   readonly status: Status;
   readonly passed: number;
   readonly failed: number;
-  /** The names of the tests that failed. */
+  /** Names of failing tests. */
   readonly failing: readonly string[];
-  /** Where it ran: `nightly` in the workflow, `local` on someone's machine, `commit` for what the gates run on every commit. */
+  /** Execution origin: `nightly` (CI workflow), `local` (container), or `commit` (gates). */
   readonly ran: "nightly" | "local" | "commit";
-  /** The day it ran, UTC. */
+  /** UTC run date (YYYY-MM-DD). */
   readonly date: string;
-  /** The workflow run, when there was one. */
+  /** Workflow run URL, if run in GitHub Actions. */
   readonly run: string | null;
 }
 
 export interface Support {
   readonly servers: readonly {
     readonly id: ServerId;
-    /** Every version the cells of this server reported. More than one means the tag moved during the run. */
+    /** Distinct server versions observed across cells (multiple indicates the tag moved mid-run). */
     readonly versions: readonly string[];
     readonly ran: Cell["ran"];
     readonly date: string;
     readonly run: string | null;
-    /** By profile. What runs on every commit carries no counts: they would move with every test added. */
+    /** Results keyed by profile. Commit-gate entries omit counts so adding tests does not churn support.json. */
     readonly cells: Readonly<Record<string, Pick<Cell, "status" | "failing"> & Partial<Pick<Cell, "passed" | "failed">>>>;
   }[];
 }
@@ -97,34 +90,34 @@ export const README = new URL("README.md", root);
 
 const titleOf = (id: ServerId): string => SERVERS.find((server) => server.id === id)!.title;
 
-/** How a cell is named wherever it is reported: the server, the version it said it is, and the profile. */
+/** Human-readable cell label: server version, server title, and profile. */
 export const cellName = (cell: Pick<Cell, "server" | "version" | "profile">): string => `ClickHouse ${cell.version} (${titleOf(cell.server)}) / profile ${cell.profile}`;
 
-/** Runs one cell on the engine `env` names. `output` is what the tests printed. */
+/** Runs one matrix cell against the engine configured in `env`. */
 export function runCell(server: ServerId, env: Readonly<Record<string, string | undefined>> = process.env): { cell: Cell; output: string } {
   const target = targetOf(env);
   const profile = profileName(target.profile);
-  // Asked without the profile: a server that lacks the setting refuses every statement that carries it.
+  // Probe without the profile first so unsupported settings do not reject the version check.
   const probe = new Engine({ ...target, profile: {}, reset: false });
   const version = probe.version();
   const known = new Set(probe.query("SELECT name FROM system.settings").map((row) => row["name"]));
   const missing = Object.keys(target.profile).filter((name) => !known.has(name));
   const base = { server, version, profile, ran: env["GITHUB_ACTIONS"] ? "nightly" : "local", date: new Date().toISOString().slice(0, 10), run: env["GITHUB_RUN_ID"] ? `${env["GITHUB_SERVER_URL"]}/${env["GITHUB_REPOSITORY"]}/actions/runs/${env["GITHUB_RUN_ID"]}` : null } as const;
-  if (missing.length) return { cell: { ...base, status: "absent", passed: 0, failed: 0, failing: [] }, output: `ClickHouse ${version} has no setting ${missing.join(", ")}: the profile does not exist on this server.\n` };
+  if (missing.length) return { cell: { ...base, status: "absent", passed: 0, failed: 0, failing: [] }, output: `ClickHouse ${version} does not support setting(s): ${missing.join(", ")}. Skipping profile.\n` };
   const result = spawnSync(process.execPath, ["--test", "--test-reporter=spec", ...FILES], { cwd: root, env: { ...env }, encoding: "utf8", maxBuffer: 1 << 28 });
   const output = `${result.stdout}${result.stderr}`;
   const ran = [...parseRun(output)];
   const failing = ran.filter(([, ok]) => !ok).map(([name]) => name);
   const passed = ran.length - failing.length;
-  // No test that ran is not a pass, and neither is a runner that died after the last one.
+  // Require exit 0, zero failing tests, and at least one passing test.
   const ok = result.status === 0 && failing.length === 0 && passed > 0;
-  return { cell: { ...base, status: ok ? "pass" : "fail", passed, failed: failing.length, failing: ok || failing.length ? failing : ["the test run itself failed"] }, output };
+  return { cell: { ...base, status: ok ? "pass" : "fail", passed, failed: failing.length, failing: ok || failing.length ? failing : ["test runner exited with failure"] }, output };
 }
 
 /**
- * The cells that ran, by server. A server with no cell keeps what `before` says of it. The embedded
- * engine is not taken from cells: what is claimed of it is what the gates run on every commit, which
- * is the server's defaults on the version given.
+ * Merges newly recorded cells into existing support data. Servers absent from
+ * `cells` retain their prior entry in `before`. The embedded entry always
+ * reflects the commit-gate defaults at the given version.
  */
 export function merge(cells: readonly Cell[], embedded: string, before: Support = { servers: [] }): Support {
   const servers = SERVERS.flatMap((server): Support["servers"] => {
@@ -147,9 +140,9 @@ export function merge(cells: readonly Cell[], embedded: string, before: Support 
   return { servers };
 }
 
-const RAN = { commit: "on every commit, by `npm run gates`", nightly: "by the nightly workflow", local: "by hand on a local container, not yet by the nightly workflow" } as const;
+const RAN = { commit: "on every commit, by `npm run gates`", nightly: "by the nightly workflow", local: "manually on a local container (not yet in the nightly workflow)" } as const;
 
-/** The support table: one row per profile, one column per server, and under it where each column came from and what fails. */
+/** Renders the Markdown support table and per-server provenance notes. */
 export function table(support: Support): string {
   const by = new Map(support.servers.map((server) => [server.id, server]));
   const head = SERVERS.map((server) => `${server.title}${by.has(server.id) ? `<br>${by.get(server.id)!.versions.join(", ")}` : ""}`);
@@ -177,7 +170,7 @@ export function table(support: Support): string {
 const BEGIN = "<!-- support: generated from test/support.json by `npm run support`. Do not edit by hand. -->";
 const END = "<!-- /support -->";
 
-/** The README with its support table replaced. Undefined when the README has no place for one. */
+/** Replaces the support table between markers in README.md, or returns undefined if markers are missing. */
 export function withTable(readme: string, support: Support): string | undefined {
   const from = readme.indexOf(BEGIN);
   const to = readme.indexOf(END);
@@ -195,13 +188,13 @@ if (import.meta.main) {
   };
   if (command === "run") {
     const server = option("--server") as ServerId | undefined;
-    if (!server || !SERVERS.some((s) => s.id === server)) throw new Error(`--server takes one of ${SERVERS.map((s) => s.id).join(", ")}`);
-    if ((server === "embedded") !== !process.env["CHDF_ENGINE_URL"]) throw new Error(server === "embedded" ? "The embedded engine is run with CHDF_ENGINE_URL unset." : `--server ${server} needs CHDF_ENGINE_URL: the cell would otherwise run on the embedded engine and be recorded as a server.`);
+    if (!server || !SERVERS.some((s) => s.id === server)) throw new Error(`--server must be one of: ${SERVERS.map((s) => s.id).join(", ")}`);
+    if ((server === "embedded") !== !process.env["CHDF_ENGINE_URL"]) throw new Error(server === "embedded" ? "Unset CHDF_ENGINE_URL when running --server embedded." : `--server ${server} requires CHDF_ENGINE_URL (otherwise tests would run against embedded chdb).`);
     parseProfile(process.env["CHDF_ENGINE_PROFILE"]);
     const { cell, output } = runCell(server);
     const name = cellName(cell);
     console.log(output.trimEnd());
-    const verdict = cell.status === "absent" ? "no such setting on this server, nothing run" : `${cell.passed} passed, ${cell.failed} failed`;
+    const verdict = cell.status === "absent" ? "unsupported setting on this server; skipped" : `${cell.passed} passed, ${cell.failed} failed`;
     console.log(`\n${cell.status === "fail" ? "FAIL" : "ok  "} ${name}: ${verdict}`);
     for (const test of cell.failing) {
       console.log(`FAIL ${name}: ${test}`);
@@ -216,19 +209,19 @@ if (import.meta.main) {
     process.exit(cell.status === "fail" ? 1 : 0);
   } else if (command === "merge") {
     const dir = rest[0];
-    if (!dir || dir.startsWith("--")) throw new Error("merge takes the directory the cells were written to");
+    if (!dir || dir.startsWith("--")) throw new Error("merge requires the directory containing cell JSON files");
     const cells = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".json")).sort().map((name) => JSON.parse(readFileSync(`${dir}/${name}`, "utf8")) as Cell);
     const support = merge(cells, new Engine({ profile: {}, reset: false }).version(), rest.includes("--fresh") ? { servers: [] } : readSupport());
     const out = option("--out");
     if (out) writeFileSync(out, `${JSON.stringify(support, null, 2)}\n`);
     console.log(table(support));
-    summary(`## The matrix that ran\n\n${table(support)}\n\nTo publish it: put the \`support\` artifact at \`test/support.json\`, run \`npm run support\`, and open a pull request.`);
+    summary(`## Conformance matrix results\n\n${table(support)}\n\nTo update README.md: save the \`support\` artifact to \`test/support.json\`, run \`npm run support\`, and open a PR.`);
   } else if (command === "readme") {
     const next = withTable(readFileSync(README, "utf8"), readSupport());
-    if (next === undefined) throw new Error("README.md has no support table markers.");
+    if (next === undefined) throw new Error("README.md is missing support table markers.");
     writeFileSync(README, next);
-    console.log("README.md: the support table is test/support.json.");
+    console.log("Updated support table in README.md from test/support.json.");
   } else {
-    throw new Error("usage: node tools/conformance.ts run --server <id> [--out dir] | merge <dir> [--out file] [--fresh] | readme");
+    throw new Error("Usage: node tools/conformance.ts run --server <id> [--out dir] | merge <dir> [--out file] [--fresh] | readme");
   }
 }

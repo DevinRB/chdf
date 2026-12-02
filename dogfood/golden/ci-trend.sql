@@ -1,4 +1,4 @@
--- ci-trend: How does each workflow's run time move: the mean of the week up to each run, and the change from the run before it?
+-- ci-trend: For each workflow run, what is the trailing 7-day mean duration and percent change from the previous run?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0

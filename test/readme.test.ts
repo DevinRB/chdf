@@ -1,5 +1,4 @@
-// The README's example is run, not trusted: its code block is executed and its
-// SQL block is compared with what the compiler returns.
+// Verify README code examples against the compiler and documented SQL/error output.
 
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -9,9 +8,9 @@ import { ChdfError, t, tableRef } from "../src/index.ts";
 const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
 const block = (language: string): string => new RegExp("```" + language + "\\n([\\s\\S]*?)```").exec(readme)?.[1] ?? "";
 
-test("README: the example compiles to the SQL shown", async () => {
+test("README: example query compiles to the documented SQL", async () => {
   const code = block("ts").replace(/\nbought\.bind\(/, "\nexport default bought.bind(");
-  assert.match(code, /export default/, "the example ends by compiling the chain");
+  assert.match(code, /export default/, "the example should end by compiling the chain");
   const dir = new URL("../.scratch/", import.meta.url);
   mkdirSync(dir, { recursive: true });
   writeFileSync(new URL("readme-example.ts", dir), code);
@@ -19,7 +18,7 @@ test("README: the example compiles to the SQL shown", async () => {
   assert.equal(compiled.sql, block("sql").trim().replace(/\s*\n\s*/g, " "));
 });
 
-test("README: the errors shown are the errors raised", () => {
+test("README: documented error examples match thrown ChdfErrors", () => {
   const trades = tableRef("market", "trades", { side: t.Enum("BUY", "SELL"), price: t.Float64, ts: t.DateTime64(3, "UTC"), tags: t.Array(t.String) });
   const shown = /```\n\s*(E-VALUE[\s\S]*?)```/.exec(readme)?.[1]?.trim().split("\n").map((line) => line.trim()) ?? [];
   const raised = [

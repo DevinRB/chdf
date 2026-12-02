@@ -1,4 +1,4 @@
--- laws: How many rows of LAWS.md are checked at their recorded evidence, by the milestone that needs them?
+-- laws: How many LAWS.md rows pass at their required evidence level, grouped by due milestone?
 -- rung 4, native
 -- source:
 --   chdf 0.5.0
