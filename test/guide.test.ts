@@ -195,15 +195,10 @@ test("§3.2: guide() is exported only from chdf/guide and omitted from core chdf
   const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string }> }).exports;
   assert.deepEqual(exports, {
     ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
-    "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js" },
-    "./source": { types: "./dist/source.d.ts", import: "./dist/source.js" },
-    "./arrow": { types: "./dist/arrow.d.ts", import: "./dist/arrow.js" },
-    "./model": { types: "./dist/model.d.ts", import: "./dist/model.js" },
     "./sealed": { types: "./dist/sealed.d.ts", import: "./dist/sealed.js" },
+    "./arrow": { types: "./dist/arrow.d.ts", import: "./dist/arrow.js" },
     "./seal": { types: "./dist/seal.d.ts", import: "./dist/seal.js" },
-    "./packs/ts": { types: "./dist/packs/ts.d.ts", import: "./dist/packs/ts.js" },
-    "./packs/exact": { types: "./dist/packs/exact.d.ts", import: "./dist/packs/exact.js" },
-    "./local": { types: "./dist/local.d.ts", import: "./dist/local.js" },
+    "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js" },
   });
   assert.deepEqual(Object.keys(entry), ["guide"]);
   assert.equal(typeof entry.guide, "function");

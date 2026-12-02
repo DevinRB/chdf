@@ -1,19 +1,21 @@
-// P1: chdf/packs/exact — exact Int256 integer statistics as an optional import (§3.2, §17; S11, S12, S14; decision 0043, #176).
+// P1: `exact` — exact Int256 integer statistics in `chdf` (§3.2, §17; S11, S12, S14; decisions 0043, 0097; #176).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canonicalize,
   ChdfError,
+  exact,
   loadPlan,
+  parseSource,
   planHash,
   t,
   tableRef,
+  toSource,
   type Agg,
   type TFloat,
 } from "../src/index.ts";
-import { cov, exact, std, var as exactVar, wavg } from "../src/packs/exact.ts";
-import { parseSource, toSource } from "../src/source.ts";
+import { cov, std, var as exactVar, wavg } from "../src/packs/exact.ts";
 import { engine } from "./fixture.ts";
 
 type ExactType<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;

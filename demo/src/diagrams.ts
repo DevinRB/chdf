@@ -128,7 +128,7 @@ const LESSON_DIAGRAMS: Readonly<Record<LessonDiagramId, LessonDiagramSpec>> = {
   },
 
   seal: {
-    svg: `<svg viewBox="0 0 320 84" width="100%" role="img" aria-label="Explore to Seal pipeline: Frame to IR to Seal to 16.2 kB chdf/sealed client">
+    svg: `<svg viewBox="0 0 320 84" width="100%" role="img" aria-label="Explore to Seal pipeline: Frame to IR to Seal to 18.3 kB chdf/sealed client">
   <g ${MONO}>
     <!-- Scope headers and server/browser deploy boundary -->
     <text x="107" y="11" text-anchor="middle" font-size="8" fill="var(--ink-faint)">build · server</text>
@@ -165,11 +165,11 @@ const LESSON_DIAGRAMS: Readonly<Record<LessonDiagramId, LessonDiagramSpec>> = {
     <!-- Node 4: chdf/sealed -->
     <rect x="224" y="20" width="90" height="24" fill="var(--accent-tint, rgba(38, 83, 120, 0.10))" stroke="var(--accent)" stroke-width="1"/>
     <text x="269" y="35" text-anchor="middle" font-size="9" font-weight="500" fill="var(--accent)">chdf/sealed</text>
-    <text x="269" y="59" text-anchor="middle" font-size="8" font-weight="500" fill="var(--accent)">16.2 kB · 0 SQL</text>
+    <text x="269" y="59" text-anchor="middle" font-size="8" font-weight="500" fill="var(--accent)">18.3 kB · 0 SQL</text>
   </g>
 </svg>`,
     caption:
-      "Fig. 4 — Sealing freezes compiled SQL on the server; the browser ships only a 16.2 kB typed runner.",
+      "Fig. 4 — Sealing freezes compiled SQL on the server; the browser ships only a 18.3 kB typed runner.",
   },
 };
 

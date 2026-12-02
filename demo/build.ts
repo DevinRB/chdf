@@ -23,13 +23,8 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   chdf: resolve(ROOT, "src/index.ts"),
   "chdf/arrow": resolve(ROOT, "src/arrow.ts"),
   "chdf/guide": resolve(ROOT, "src/guide.ts"),
-  "chdf/source": resolve(ROOT, "src/source.ts"),
-  "chdf/model": resolve(ROOT, "src/model.ts"),
-  "chdf/local": resolve(ROOT, "src/local.ts"),
   "chdf/seal": resolve(ROOT, "src/seal.ts"),
   "chdf/sealed": resolve(ROOT, "src/sealed.ts"),
-  "chdf/packs/ts": resolve(ROOT, "src/packs/ts.ts"),
-  "chdf/packs/exact": resolve(ROOT, "src/packs/exact.ts"),
 };
 
 /** Resolve bare `"chdf"` / `"chdf/*"` imports directly to `src/` so every import shares one singleton graph. */
@@ -53,14 +48,9 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/contracts.d.ts", resolve(DIST, "contracts.d.ts")],
     ["file:///node_modules/chdf/index.d.ts", resolve(DIST, "index.d.ts")],
     ["file:///node_modules/chdf/arrow.d.ts", resolve(DIST, "arrow.d.ts")],
-    ["file:///node_modules/chdf/model.d.ts", resolve(DIST, "model.d.ts")],
-    ["file:///node_modules/chdf/local.d.ts", resolve(DIST, "local.d.ts")],
     ["file:///node_modules/chdf/seal.d.ts", resolve(DIST, "seal.d.ts")],
     ["file:///node_modules/chdf/sealed.d.ts", resolve(DIST, "sealed.d.ts")],
     ["file:///node_modules/chdf/guide.d.ts", resolve(DIST, "guide.d.ts")],
-    ["file:///node_modules/chdf/source.d.ts", resolve(DIST, "source.d.ts")],
-    ["file:///node_modules/chdf/packs/ts.d.ts", resolve(DIST, "packs/ts.d.ts")],
-    ["file:///node_modules/chdf/packs/exact.d.ts", resolve(DIST, "packs/exact.d.ts")],
     ["file:///playground.catalog.d.ts", resolve(DEMO, "catalog/playground.catalog.d.ts")],
   ];
 
@@ -174,7 +164,7 @@ export async function buildDemo(options: { readonly standalone?: boolean } = {})
   readonly standalone?: { readonly outPath: string; readonly bytes: number };
 }> {
   // Step A: Ensure dist/contracts.d.ts (and companion dist/*.d.ts) exist.
-  if (!existsSync(resolve(DIST, "contracts.d.ts")) || !existsSync(resolve(DIST, "packs/ts.d.ts"))) {
+  if (!existsSync(resolve(DIST, "contracts.d.ts")) || !existsSync(resolve(DIST, "sealed.d.ts"))) {
     console.log("dist/ declarations missing — running tools/build.ts ...");
     await buildDist();
   }

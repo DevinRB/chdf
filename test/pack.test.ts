@@ -1,11 +1,12 @@
-// End-to-end release tarball packaging smoke test (§3.2):
+// End-to-end release tarball packaging smoke test (§3.2, decision 0097):
 // Builds dist/, packs a real npm tarball via `npm pack`, installs it into an isolated
 // consumer workspace, and verifies:
-//   1. Node 22+ ESM imports of all 10 public entry points with zero runtime dependencies
-//   2. Cross-entry singleton identity (`ChdfError`, `chdf/arrow` codec registration -> `toArrow()`, `chdf/local`)
-//   3. Executable CLI (`chdf --help`)
-//   4. Browser bundling via esbuild (`platform: "browser"`)
-//   5. TypeScript 5.0 (floor) and TypeScript 7.0 (current) type-checking against emitted `.d.ts` files.
+//   1. Node 22+ ESM imports of all 5 public entry points with zero runtime dependencies
+//   2. Automatic `ArrowStream` codec registration on `import ... from "chdf"` (zero separate `chdf/arrow` import)
+//   3. Cross-entry singleton identity (`ChdfError`, `chdf/arrow` framing, `toLocal`)
+//   4. Executable CLI (`chdf --help`)
+//   5. Browser bundling via esbuild (`platform: "browser"`), minimal-consumer tree-shaking, and Arrow-free `chdf/sealed`
+//   6. TypeScript 5.0 (floor) and TypeScript 7.0 (current) type-checking against emitted `.d.ts` files.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -13,14 +14,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { build as esbuild } from "esbuild";
 import { buildDist } from "../tools/build.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
-test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ESM, browser esbuild, CLI, TS 5.0, and TS 7.0", async () => {
+test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ESM, browser esbuild (with tree-shaking), CLI, TS 5.0, and TS 7.0", async () => {
   const built = await buildDist();
   assert.equal(built.sealedCompilerFree, true, "dist/sealed.js must carry zero compiler modules");
+  assert.equal(built.sealedArrowFree, true, "dist/sealed.js must carry zero Arrow/Flechette modules");
 
   const work = mkdtempSync(join(tmpdir(), "chdf-pack-smoke-"));
   try {
@@ -69,28 +72,101 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
       version: string;
       dependencies?: Record<string, string>;
       sideEffects?: string[] | boolean;
+      exports?: Record<string, unknown>;
     };
     assert.equal(pkgJson.version, "0.1.0-beta.0");
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./seal", "./sealed"]);
 
-    // 3. Consumer ESM smoke script testing all 10 entry points + cross-entry singletons.
+    // 3a. Consumer ESM check importing ONLY "chdf" (zero `import "chdf/arrow"`): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
     writeFileSync(join(consumer, "catalog.json"), readFileSync(join(ROOT, "dogfood/catalog.json"), "utf8"));
+    writeFileSync(
+      join(consumer, "arrow-auto.mjs"),
+      `import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { connect, t, tableRef } from "chdf";
+
+const snap = JSON.parse(readFileSync(new URL("./catalog.json", import.meta.url), "utf8"));
+// Minimal RowBinaryWithNamesAndTypes payload: 1 column ("n": Int32), 1 row (42).
+const rbBytes = new Uint8Array([
+  0x01,
+  0x01, 0x6e,
+  0x05, 0x49, 0x6e, 0x74, 0x33, 0x32,
+  0x2a, 0x00, 0x00, 0x00,
+]);
+const conn = await connect({
+  url: "http://127.0.0.1:8123",
+  transport: {
+    kind: "mock",
+    probe: async () => ({
+      capabilities: {
+        serverVersion: "26.11.0.0",
+        serverTimeZone: "UTC",
+        multiReplica: false,
+        headersReadable: true,
+        framedResponses: false,
+        exceptionTag: true,
+        codec: "row_binary",
+        dictionaryEncoding: true,
+        httpCompression: true,
+        serverQueryCache: true,
+        nullSafeJoin: true,
+        cancel: "on-disconnect",
+        overflow: [],
+        settings: [],
+      },
+      catalog: snap,
+    }),
+    execute: async () => ({
+      codec: "row_binary",
+      batches: (async function* () { yield rbBytes; })(),
+    }),
+  },
+});
+const tbl = await conn.attach(tableRef("market", "t", { n: t.Int32 })).collect();
+assert.equal(tbl.numRows, 1);
+assert.equal(tbl.col("n").get(0), 42);
+// Auto-registered arrowCodec encodes the Table to ArrowStream IPC bytes with zero separate chdf/arrow import.
+const ipc = tbl.toArrow();
+assert.ok(ipc instanceof Uint8Array && ipc.byteLength > 16, "toArrow() must emit non-empty ArrowStream bytes");
+assert.deepEqual([...ipc.subarray(0, 4)], [0xff, 0xff, 0xff, 0xff], "ArrowStream continuation marker");
+assert.deepEqual([...ipc.subarray(ipc.byteLength - 8)], [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0], "ArrowStream EOS marker");
+console.log("AUTO_ARROW_OK");
+`,
+    );
+    const autoArrowOut = execFileSync(process.execPath, [join(consumer, "arrow-auto.mjs")], {
+      cwd: consumer,
+      encoding: "utf8",
+    });
+    assert.ok(autoArrowOut.includes("AUTO_ARROW_OK"), autoArrowOut);
+
+    // 3b. Consumer ESM smoke script testing all 5 entry points + folded exports + cross-entry singletons.
     writeFileSync(
       join(consumer, "smoke.mjs"),
       `import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ChdfError, count, law, param, t, tableRef, connect } from "chdf";
+import {
+  ChdfError,
+  connect,
+  count,
+  createModel,
+  exact,
+  law,
+  param,
+  parseSource,
+  summarize,
+  t,
+  tableRef,
+  toLocal,
+  toSource,
+  ts,
+} from "chdf";
 import { guide } from "chdf/guide";
-import { toSource, parseSource } from "chdf/source";
-import { walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "chdf/arrow";
-import { createModel, summarize } from "chdf/model";
+import { arrowCodec, walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "chdf/arrow";
 import { verifyManifest, createSealedClient } from "chdf/sealed";
 import { seal, pruneHashes } from "chdf/seal";
-import { ts } from "chdf/packs/ts";
-import { exact } from "chdf/packs/exact";
-import { toLocal } from "chdf/local";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -99,7 +175,7 @@ const trades = tableRef("market", "trades", {
   qty: t.Int64,
 });
 
-// Core + packs/exact + source round-trip
+// Core + exact + canonical source round-trip (all from "chdf")
 const agg = trades.groupBy("sym").agg((r) => ({
   n: count(),
   v: exact.var(r.price),
@@ -110,13 +186,13 @@ assert.ok(sqlOut.sql.includes("Int256"));
 const srcText = toSource(agg.toIR());
 assert.ok(parseSource(srcText, { mode: "safe" }).root.kind === "aggregate");
 
-// packs/ts (with S1 uniqueness proof on (sym, ts))
+// ts helpers (with S1 uniqueness proof on (sym, ts))
 const bars = trades
   .expect(law.unique("sym", "ts"), { assume: true })
   .pipe(ts.ohlcv({ on: "ts", every: "5m", price: "price", size: "qty", by: "sym", orderBy: "ts" }));
 assert.ok(bars.sql().sql.includes("SELECT "));
 
-// arrow framing exports + codec registration side effect
+// chdf/arrow standalone framing exports
 const emptyWalk = walkArrowStream(new Uint8Array(0));
 assert.equal(emptyWalk.end, "boundary");
 assert.equal(emptyWalk.at, 0);
@@ -128,11 +204,12 @@ assert.equal(eosWalk.end, "eos");
 assert.equal(eosWalk.at, 0);
 assert.match(checkArrowFraming(bareEos) ?? "", /schema/);
 assert.equal(typeof createArrowBatchDecoder, "function");
+assert.equal(typeof arrowCodec.encode, "function");
 
 // guide
 assert.ok(guide().includes("chdf v0.1.0-beta.0"));
 
-// model
+// semantic model (from "chdf")
 const model = createModel({ market: { trades } });
 assert.ok(summarize(trades, { by: "sym", measures: { n: count() } }).sql().sql.includes("GROUP BY"));
 assert.ok(model.describe().tables.length === 1);
@@ -194,34 +271,99 @@ console.log("CONSUMER_ESM_OK");
     assert.match(symlinkOut, /^\s+pull\s+/m);
     assert.match(symlinkOut, /^\s+seal\s+/m);
 
-    // 5. Browser esbuild bundle of browser-safe entry points (`chdf`, `chdf/sealed`, `chdf/packs/ts`, `chdf/packs/exact`, `chdf/local`, `chdf/arrow`).
+    // 5a. Browser esbuild bundle of browser-safe entry points (`chdf`, `chdf/sealed`, `chdf/arrow`).
     writeFileSync(
       join(consumer, "browser-entry.js"),
-      `export { tableRef, t, count } from "chdf";
+      `export { tableRef, t, count, createModel, summarize, toSource, parseSource, ts, exact, toLocal } from "chdf";
 export { createSealedClient } from "chdf/sealed";
-export { ts } from "chdf/packs/ts";
-export { exact } from "chdf/packs/exact";
-export { toLocal } from "chdf/local";
-import "chdf/arrow";
+export { walkArrowStream } from "chdf/arrow";
 `,
     );
     const browserBundle = await esbuild({
       entryPoints: [join(consumer, "browser-entry.js")],
       bundle: true,
+      minify: true,
       format: "esm",
       platform: "browser",
       target: "es2022",
       write: false,
       logLevel: "silent",
     });
+    const fullGzip = gzipSync(browserBundle.outputFiles[0]!.contents).byteLength;
     assert.ok(browserBundle.outputFiles[0]!.contents.byteLength > 10_000);
+
+    // 5b. Tree-shaking check: minimal `{ tableRef, t }` consumer drops folded pure modules while retaining `registerArrowCodec`.
+    writeFileSync(join(consumer, "minimal-entry.js"), `export { tableRef, t } from "chdf";\n`);
+    const [minimalUnmin, minimalMin] = await Promise.all([
+      esbuild({
+        entryPoints: [join(consumer, "minimal-entry.js")],
+        bundle: true,
+        minify: false,
+        format: "esm",
+        platform: "browser",
+        target: "es2022",
+        write: false,
+        metafile: true,
+        logLevel: "silent",
+      }),
+      esbuild({
+        entryPoints: [join(consumer, "minimal-entry.js")],
+        bundle: true,
+        minify: true,
+        format: "esm",
+        platform: "browser",
+        target: "es2022",
+        write: false,
+        logLevel: "silent",
+      }),
+    ]);
+    const minimalText = minimalUnmin.outputFiles[0]!.text;
+    assert.ok(minimalText.includes("registerArrowCodec"), "minimal consumer must retain automatic ArrowStream registration via sideEffects");
+    for (const folded of ["createModel", "semanticOverlay", "toLocal", "toSource", "parseSource", "ohlcvImpl", "exactVarImpl"]) {
+      assert.equal(minimalText.includes(folded), false, `minimal { tableRef, t } consumer must tree-shake out ${folded}`);
+    }
+    const minimalGzip = gzipSync(minimalMin.outputFiles[0]!.contents).byteLength;
+    assert.ok(minimalGzip < fullGzip - 30_000, `expected minimal consumer (${minimalGzip} B) to tree-shake >=30 kB vs full (${fullGzip} B)`);
+
+    // 5c. Sealed-only browser bundle pulls zero Arrow/Flechette and zero compiler code.
+    writeFileSync(join(consumer, "sealed-entry.js"), `export { createSealedClient, verifyManifest } from "chdf/sealed";\n`);
+    const sealedBundle = await esbuild({
+      entryPoints: [join(consumer, "sealed-entry.js")],
+      bundle: true,
+      minify: false,
+      format: "esm",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+      metafile: true,
+      logLevel: "silent",
+    });
+    const sealedInputs = Object.keys(sealedBundle.metafile.inputs);
+    assert.equal(sealedInputs.some((p) => p.endsWith("/dist/arrow.js") || p.endsWith("/dist/index.js")), false, `sealed consumer pulled arrow/index: ${sealedInputs.join(", ")}`);
+    assert.equal(sealedBundle.outputFiles[0]!.text.includes("registerArrowCodec"), false, "sealed consumer must not pull registerArrowCodec");
 
     // 6. Consumer TypeScript type-check against BOTH TS 5.0 (floor) and TS 7.0 (current)!
     writeFileSync(
       join(consumer, "types-smoke.ts"),
-      `import { ChdfError, count, param, t, tableRef, type CompiledQuery, type SchemaOfSpec, type Table } from "chdf";
+      `import {
+  ChdfError,
+  count,
+  createModel,
+  exact,
+  param,
+  parseSource,
+  summarize,
+  t,
+  tableRef,
+  toLocal,
+  toSource,
+  ts,
+  type CompiledQuery,
+  type LocalFrame,
+  type SchemaOfSpec,
+  type Table,
+} from "chdf";
 import { guide } from "chdf/guide";
-import { toSource, parseSource } from "chdf/source";
 import {
   arrowCodec,
   walkArrowStream,
@@ -230,12 +372,8 @@ import {
   type ArrowMessageSpan,
   type ArrowWalkResult,
 } from "chdf/arrow";
-import { createModel, summarize } from "chdf/model";
 import { verifyManifest, createSealedClient } from "chdf/sealed";
 import { seal, pruneHashes } from "chdf/seal";
-import { ts } from "chdf/packs/ts";
-import { exact } from "chdf/packs/exact";
-import { toLocal, type LocalFrame } from "chdf/local";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,

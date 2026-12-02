@@ -1,6 +1,6 @@
-// Thin registry shared between core (`src/catalog.ts`, `src/frame.ts`) and the optional
-// `chdf/model` entry point (`src/model.ts`), matching the `src/codec.ts` pattern so `chdf/model`
-// stays decoupled from the core SQL compiler bundle (spec §3.2; decision 0082).
+// Thin registry shared between `src/catalog.ts`, `src/frame.ts`, and `src/model.ts`
+// (spec §3.2, §4.3; decisions 0082, 0097), keeping semantic-model helpers tree-shakeable
+// when unused by a `chdf` consumer.
 
 import type { CatalogSnapshot } from "../spec/contracts.ts";
 

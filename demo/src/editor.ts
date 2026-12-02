@@ -48,8 +48,12 @@ function ensureMonacoEnvironment(): void {
 export const SANDBOX_ENV_DTS = `import type {
   AnyFrame,
   Catalog,
+  CatalogOfFrames,
   CatalogTypes,
   Connection,
+  ModelOverlay,
+  SemanticCatalogTypes,
+  SemanticModel,
   TypeSpecs,
   ParamBuilder,
   FnNamespace,
@@ -73,22 +77,17 @@ export const SANDBOX_ENV_DTS = `import type {
   planHash as _planHash,
   loadPlan as _loadPlan,
   rolesOf as _rolesOf,
-} from "chdf";
-import type { ts as _ts } from "chdf/packs/ts";
-import type { exact as _exact } from "chdf/packs/exact";
-import type { toLocal as _toLocal } from "chdf/local";
-import type {
-  CatalogOfFrames,
-  ModelOverlay,
-  SemanticCatalogTypes,
-  SemanticModel,
+  ts as _ts,
+  exact as _exact,
+  toLocal as _toLocal,
   summarize as _summarize,
   rollup as _rollup,
   validateRequest as _validateRequest,
   fromRequest as _fromRequest,
-} from "chdf/model";
+  toSource as _toSource,
+  parseSource as _parseSource,
+} from "chdf";
 import type { seal as _seal } from "chdf/seal";
-import type { toSource as _toSource, parseSource as _parseSource } from "chdf/source";
 import type { Playground } from "./playground.catalog";
 
 interface _CreateModelFn {
@@ -136,22 +135,22 @@ declare global {
   /** Validate untrusted JSON into a branded chdf Plan (\`{ mode: "safe" }\`). */
   const loadPlan: typeof _loadPlan;
   const rolesOf: typeof _rolesOf;
-  /** Time-series pack (\`ts.rollingStats\`, \`ts.ohlcv\`, \`ts.returns\`, \`ts.zscore\`, \`ts.vwap\`, \`ts.lagFeatures\`). */
+  /** Time-series helpers (\`ts.rollingStats\`, \`ts.ohlcv\`, \`ts.returns\`, \`ts.zscore\`, \`ts.vwap\`, \`ts.lagFeatures\`). */
   const ts: typeof _ts;
-  /** Overflow-free exact Int256 statistics pack (\`exact.std\`, \`exact.var\`, \`exact.cov\`, \`exact.wavg\`). */
+  /** Overflow-free exact Int256 statistics (\`exact.std\`, \`exact.var\`, \`exact.cov\`, \`exact.wavg\`). */
   const exact: typeof _exact;
-  /** Zero-network local execution over a fetched Table (\`chdf/local\`). */
+  /** Zero-network local execution over a fetched Table. */
   const toLocal: typeof _toLocal;
-  /** Build a declarative semantic model with governed measures, dimensions, and m:1 relations (\`chdf/model\`). */
+  /** Build a declarative semantic model with governed measures, dimensions, and m:1 relations. */
   const createModel: _CreateModelFn;
   const defineModel: _CreateModelFn;
-  /** Expand a declarative summary over a Frame or SemanticTable (\`chdf/model\`). */
+  /** Expand a declarative summary over a Frame or SemanticTable. */
   const summarize: typeof _summarize;
-  /** Role-driven safe roll-up re-aggregating ratios as Σnum/Σden (\`chdf/model\`). */
+  /** Role-driven safe roll-up re-aggregating ratios as Σnum/Σden. */
   const rollup: typeof _rollup;
-  /** Validate an untrusted JSON AnalyticalRequest against a SemanticModel and RequestPolicy (\`chdf/model\`). */
+  /** Validate an untrusted JSON AnalyticalRequest against a SemanticModel and RequestPolicy. */
   const validateRequest: typeof _validateRequest;
-  /** Validate and expand a governed JSON AnalyticalRequest into a core chdf Frame (\`chdf/model\`). */
+  /** Validate and expand a governed JSON AnalyticalRequest into a core chdf Frame. */
   const fromRequest: typeof _fromRequest;
   /** Seal named frames into a SHA-256 manifest and server artifact (\`chdf/seal\`). */
   const seal: typeof _seal;

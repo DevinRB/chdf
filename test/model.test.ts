@@ -42,15 +42,15 @@ const codeOf = (fn: () => unknown): string => {
 
 // ---- 1. Entry point & bundle isolation (§3.2) ---------------------------------------------
 
-test("§3.2: chdf/model exports its 6 functions from its own entry point, and the core bundle carries zero bytes of src/model.ts", async () => {
+test("§3.2: semantic model functions are exported from core chdf, ./model subpath is removed, and chdf/sealed carries zero bytes of src/model.ts", async () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, { types: string; import: string }> };
-  assert.deepEqual(pkg.exports["./model"], { types: "./dist/model.d.ts", import: "./dist/model.js" });
+  assert.equal(pkg.exports["./model"], undefined, "./model subpath was folded into core chdf (decision 0097)");
   assert.deepEqual(Object.keys(modelEntry).sort(), ["createModel", "fromRequest", "rollup", "semanticOverlay", "summarize", "validateRequest"]);
   for (const name of Object.keys(modelEntry)) {
-    assert.ok(!(name in core), `${name} belongs to chdf/model, not core chdf`);
+    assert.equal((core as Record<string, unknown>)[name], (modelEntry as Record<string, unknown>)[name], `${name} must be exported from core chdf`);
   }
-  const { metafile } = await bundleEntry("core");
-  assert.ok(!Object.keys(metafile.inputs).some((path) => path.endsWith("src/model.ts")), "core bundle must not include src/model.ts");
+  const { metafile: sealedMeta } = await bundleEntry("sealed");
+  assert.ok(!Object.keys(sealedMeta.inputs).some((path) => path.endsWith("src/model.ts")), "chdf/sealed bundle must not include src/model.ts");
 });
 
 // ---- 2. Snapshot serialization, pull, typesOf & validation (L8, L11, L14) -----------------

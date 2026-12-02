@@ -35,7 +35,7 @@ npm run demo -- --base /chdf
 Initial page load makes zero external network requests. Chains compile synchronously in-browser (<2 ms) as you edit, and queries run only when explicitly triggered (`L1`). Switch targets from the toolbar selector:
 
 - **ClickHouse Playground (live)** — connects directly to `https://play.clickhouse.com` across curated public tables (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows, and `hackernews_history`).
-- **Offline Snapshot** — compiles and inspects chains against the committed catalog (`demo/catalog/playground.catalog.json`) and pre-captured sample results (`demo/catalog/samples.json`) with zero network traffic, including in-memory slicing via `chdf/local`.
+- **Offline Snapshot** — compiles and inspects chains against the committed catalog (`demo/catalog/playground.catalog.json`) and pre-captured sample results (`demo/catalog/samples.json`) with zero network traffic, including in-memory slicing via `toLocal()` from `chdf`.
 - **Local ClickHouse** — points the SPA at a local ClickHouse HTTP server (for example, `http://127.0.0.1:8123` or `http://127.0.0.1:28123`). When running via `npm run demo`, enable **Use `/ch-proxy`** to route requests through the local server's built-in CORS proxy without changing ClickHouse server headers.
 
 ## Building static output and GitHub Pages

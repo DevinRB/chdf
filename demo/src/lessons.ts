@@ -76,7 +76,7 @@ export const LAW_REFS: Readonly<Record<string, string>> = Object.freeze({
   L5: "Exact non-float values: Int64, UInt64, and Decimal values arrive as bigint or DecimalValue and never pass through an IEEE 754 double.",
   L6: "Explicit completeness: meta.complete is true only when the server could not have silently truncated the result.",
   L8: "Parameterization and quoting: every value travels out-of-band as a typed ClickHouse parameter and every identifier is validated and quoted—never string-interpolated.",
-  L10: "Pure synchronous APIs: every non-Promise call (including compilation and chdf/local transforms) runs with zero network, clock, randomness, or storage access.",
+  L10: "Pure synchronous APIs: every non-Promise call (including compilation and toLocal() transforms) runs with zero network, clock, randomness, or storage access.",
   L11: "Closed-set validation: external plans and JSON analytical requests validate against a closed operator allow-list in safe mode, rejecting raw SQL.",
   L14: "Domain and observation discipline: observed value lists carry completeness and read-time metadata and never enter compiled plans, schemas, or sealed manifests.",
   S1: "Total order requirement: an order-dependent operation compiles only when its order is total within its partition; otherwise compilation fails with E-ORDER.",
@@ -235,10 +235,10 @@ db.default.uk_price_paid
     tableLabel: "uk_price_paid · 30.2M rows",
     laws: ["L6", "L10", "L14"],
     summary:
-      "`values()` and `describe()` inspect high-cardinality columns in one bounded server pass with explicit completeness metadata. Once a `Table` is in memory, `chdf/local` filters and sorts client-side with 0 B network.",
+      "`values()` and `describe()` inspect high-cardinality columns in one bounded server pass with explicit completeness metadata. Once a `Table` is in memory, `toLocal()` filters and sorts client-side with 0 B network.",
     prompt:
-      'Run `values("town", { limit: 10 })` or `describe({ columns: ["price", "type", "town"], top: 3 })` live — or load the county summary and filter and sort it locally in the `chdf/local` bar.',
-    hint: "Press Cmd/Ctrl+Enter to run bounded discovery live, or click County summary and try the `chdf/local` filter/sort controls in Results.",
+      'Run `values("town", { limit: 10 })` or `describe({ columns: ["price", "type", "town"], top: 3 })` live — or load the county summary and filter and sort it locally in the `toLocal()` bar.',
+    hint: "Press Cmd/Ctrl+Enter to run bounded discovery live, or click County summary and try the `toLocal()` filter/sort controls in Results.",
     refs: refsFor(["L6", "L10", "L14"]),
     starterCode: `// Step 3 — Safe Data Discovery & Zero-Network Local Mode
 // values() and describe() stay bounded to budget.discoveryRows to avoid unbounded cluster scans.
@@ -263,9 +263,9 @@ db.default.uk_price_paid
       },
       {
         id: "county-for-local",
-        label: "County summary (chdf/local)",
+        label: "County summary (toLocal)",
         description: "Fetch 30 UK counties, then filter & sort client-side with 0 B network",
-        code: `// Fetch a compact county Table, then filter & sort in <1 ms via chdf/local (0 B network)
+        code: `// Fetch a compact county Table, then filter & sort in <1 ms via toLocal() (0 B network)
 db.default.uk_price_paid
   .filter((r) => r.date.ge("2024-01-01"))
   .groupBy("county")
@@ -420,7 +420,7 @@ db.default.stock
         id: "exact-std",
         label: "Try exact.std() (Int256)",
         description: "Overflow-free Int256 standard deviation on uk_price_paid",
-        code: `// Exact Int256 statistics via chdf/packs/exact (E19, decision 0043)
+        code: `// Exact Int256 statistics via exact.std() in chdf (E19, decisions 0043, 0097)
 db.default.uk_price_paid
   .filter((r) => r.date.ge("2024-01-01"))
   .groupBy("type")
@@ -542,7 +542,7 @@ db.default.github_events
     aside:
       "Ratio roll-ups require explicit numerator and denominator roles via `withRoles()` because ClickHouse SQL alone cannot recover whether a pre-aggregated float came from `sum(a) / sum(b)`.",
     refs: refsFor(["§4.3", "§8.1", "L11"]),
-    starterCode: `// Step 7 — Declarative Semantic Model (chdf/model)
+    starterCode: `// Step 7 — Declarative Semantic Model (createModel in chdf)
 // Define governed measures and derived dimensions once, then query with summarize(),
 // role-safe rollup(), or closed-policy JSON fromRequest().
 const housing = createModel(conn, {
@@ -692,9 +692,9 @@ fromRequest(housing, {
     tableLabel: "uk_price_paid · 30.2M rows",
     laws: ["§8.3", "L10", "L11"],
     summary:
-      "A checked declarative query becomes a stamped, reproducible artifact: verified law ledger (`expect(law.*)`), deterministic `planHash` + `catalogVersion` + `toIR()` permalink, and SHA-256 `chdf/seal` route manifest for the 16.2 kB compiler-free `chdf/sealed` client.",
+      "A checked declarative query becomes a stamped, reproducible artifact: verified law ledger (`expect(law.*)`), deterministic `planHash` + `catalogVersion` + `toIR()` permalink, and SHA-256 `chdf/seal` route manifest for the 18.3 kB compiler-free `chdf/sealed` client.",
     prompt:
-      "Run the stamped county model live, inspect the Artifact Stamp and proved laws (`unique`, `notNull`) in Provenance, and open Seal to inspect the SHA-256 route manifest and `chdf/sealed` browser snippet (or slice results client-side via `chdf/local`).",
+      "Run the stamped county model live, inspect the Artifact Stamp and proved laws (`unique`, `notNull`) in Provenance, and open Seal to inspect the SHA-256 route manifest and `chdf/sealed` browser snippet (or slice results client-side via `toLocal()`).",
     hint: "Press Cmd/Ctrl+Enter to execute live, then inspect Provenance (for proved laws + IR permalink) and Seal (for the SHA-256 route manifest).",
     diagram: "seal",
     aside:
@@ -709,7 +709,7 @@ fromRequest(housing, {
     starterCode: `// Step 8 — Stamp, Prove Laws & Seal for Production
 // 1) Combine the declarative model, typed \`minDate\` contract, and compile-time law proofs.
 // 2) Open Provenance to inspect proved laws, \`planHash\`, \`catalogVersion\`, and Copy IR Permalink.
-// 3) Open Seal to preview the SHA-256 route manifest for the 16.2 kB \`chdf/sealed\` client.
+// 3) Open Seal to preview the SHA-256 route manifest for the 18.3 kB \`chdf/sealed\` client.
 const minDate = param("minDate", t.Date);
 
 const housing = createModel(conn, {

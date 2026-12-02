@@ -60,32 +60,37 @@ import {
   canonicalize,
   catalog as buildCatalog,
   count,
+  createModel,
   denseRank,
   desc,
+  exact,
   expr,
   fn,
+  fromRequest,
   law,
   lit,
   loadPlan,
   param,
+  parseSource,
   planHash,
   rank,
   rolesOf,
+  rollup,
   rowNumber,
   sql,
+  summarize,
   t,
   tableRef,
+  toLocal,
+  toSource,
+  ts,
+  validateRequest,
   when,
   where,
 } from "../../src/index.ts";
-import { toLocal } from "../../src/local.ts";
-import { createModel, fromRequest, rollup, summarize, validateRequest } from "../../src/model.ts";
-import { exact } from "../../src/packs/exact.ts";
-import { ts } from "../../src/packs/ts.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
 import { verifyManifest } from "../../src/sealed.ts";
-import { parseSource, toSource } from "../../src/source.ts";
 import { quote as quoteIdent, type Compiled } from "../../src/sql.ts";
 import {
   annotateCanonicalSource,

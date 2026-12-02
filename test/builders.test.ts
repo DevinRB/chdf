@@ -13,11 +13,8 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import * as chdf from "../src/index.ts";
 import { ChdfError, ago, count, law, lit, loadPlan, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
-import * as sourceEntry from "../src/source.ts";
-import * as modelEntry from "../src/model.ts";
 import * as sealedEntry from "../src/sealed.ts";
 import * as sealEntry from "../src/seal.ts";
-import * as localEntry from "../src/local.ts";
 import { syncMockConnection } from "../src/connect.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
@@ -306,8 +303,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
   // Newly built members must be added here or the test fails.
   const plan = probe.limit(1).toIR();
   const roledProbe = probe.withRoles({ measures: [["n", { kind: "additive" }]] });
-  const semModel = modelEntry.createModel({ probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } });
-  const semLib = modelEntry as unknown as Record<string, unknown>;
+  const semModel = chdf.createModel({ probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } });
   const sealedLib = sealedEntry as unknown as Record<string, unknown>;
   const sealLib = sealEntry as unknown as Record<string, unknown>;
   const sealedQueryFrame = probe.filter((row) => row.s.eq(param("s"))).select("n", "s");
@@ -339,8 +335,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     expr: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} + ${2}`, 1, 2],
     where: [() => lib, ((strings: TemplateStringsArray, ..._: unknown[]) => strings)`${1} = ${2}`, 1, 2],
     canonicalize: [() => lib, plan],
-    toSource: [() => sourceEntry as unknown as Record<string, unknown>, plan],
-    parseSource: [() => sourceEntry as unknown as Record<string, unknown>, sourceEntry.toSource(plan), { mode: "safe" }],
+    toSource: [() => lib, plan],
+    parseSource: [() => lib, chdf.toSource(plan), { mode: "safe" }],
     planHash: [() => lib, plan],
     rolesOf: [() => lib, model.db.probe.listed.limit(1).toIR(), snapshot],
     verifyManifest: [() => sealedLib, sealedSample.manifest],
@@ -352,12 +348,12 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "SealedClient.call": [() => sealedClientSample, "by_s", { s: "a" }],
     "SealedClient.run": [() => sealedClientSample, "by_s", { s: "a" }],
     "SealedClient.options": [() => sealedClientSample, "by_s", "s"],
-    createModel: [() => semLib, model],
-    summarize: [() => semLib, probe, { by: "s", measures: { rows: count() } }],
-    rollup: [() => semLib, roledProbe, { by: "s" }],
-    validateRequest: [() => semLib, semModel, sampleReq],
-    fromRequest: [() => semLib, semModel, sampleReq],
-    semanticOverlay: [() => semLib, { probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } }],
+    createModel: [() => lib, model],
+    summarize: [() => lib, probe, { by: "s", measures: { rows: count() } }],
+    rollup: [() => lib, roledProbe, { by: "s" }],
+    validateRequest: [() => lib, semModel, sampleReq],
+    fromRequest: [() => lib, semModel, sampleReq],
+    semanticOverlay: [() => lib, { probe: { listed: roledProbe } }, { probe: { listed: { measures: { rows: count() } } } }],
     "SemanticModel.summarize": [() => semModel, "listed", { by: "s", measures: ["rows"] }],
     "SemanticModel.rollup": [() => semModel, "listed", { by: "s" }],
     "SemanticModel.request": [() => semModel, sampleReq],
@@ -553,13 +549,23 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Builders.agg": [() => chdf.build, chdf.build.exprOf(probe.c.n.sum()), t.UInt64],
     "Builders.ident": [() => chdf.build, "n"],
     "Builders.fnName": [() => chdf.build, "abs"],
-    toLocal: [() => localEntry as unknown as Record<string, unknown>, new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } })],
-    "LocalFrame.filter": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: 1 }, { m: 2 }],
-    "LocalFrame.select": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
-    "LocalFrame.sortBy": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
-    "LocalFrame.head": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1],
-    "LocalFrame.groupBy": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n"],
-    "LocalFrame.collect": [() => localEntry.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
+    "ts.ohlcv": [() => chdf.ts, { on: "ts", every: "5m", price: "x", size: "n", by: "s" }],
+    "ts.rollingStats": [() => chdf.ts, { value: "x", window: "1h", on: "ts", by: "s" }],
+    "ts.returns": [() => chdf.ts, { value: "x", by: "s", orderBy: "ts" }],
+    "ts.zscore": [() => chdf.ts, { value: "x", window: "1h", on: "ts", by: "s" }],
+    "ts.vwap": [() => chdf.ts, { price: "x", size: "n", by: "s", orderBy: "ts" }],
+    "ts.lagFeatures": [() => chdf.ts, { value: "x", lags: [1, 2], by: "s", orderBy: "ts" }],
+    "exact.wavg": [() => chdf.exact, r.n, r.n],
+    "exact.var": [() => chdf.exact, r.n, { ddof: 0 }],
+    "exact.std": [() => chdf.exact, r.n, { ddof: 1 }],
+    "exact.cov": [() => chdf.exact, r.n, r.n, { ddof: 1 }],
+    toLocal: [() => lib, new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } })],
+    "LocalFrame.filter": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: 1 }, { m: 2 }],
+    "LocalFrame.select": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
+    "LocalFrame.sortBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
+    "LocalFrame.head": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1],
+    "LocalFrame.groupBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n"],
+    "LocalFrame.collect": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
   };
   // guide() lives in the separate chdf/guide entry point (decision 0022) and takes no arguments.
   const apart = new Set(["guide (chdf/guide)"]);

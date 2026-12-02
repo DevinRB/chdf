@@ -1,6 +1,7 @@
 // Optional `chdf/arrow` entry point tests (spec §3.2, §9.3, §9.4 rule 6; L4, L5; decisions 0011, 0029, 0078).
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { Session } from "chdb";
 import type {
@@ -448,15 +449,34 @@ test("arrow §9.4 rule 6: framing walk detects missing EOS, partial messages, tr
 
 // ---- §3.2 Bundle isolation --------------------------------------------------
 
-test("arrow §3.2: core bundle contains zero bytes of chdf/arrow or Flechette, and chdf/arrow pulls zero compiler/rowbinary code", async () => {
+test("arrow §3.2: core chdf auto-registers arrowCodec, chdf/arrow pulls zero compiler/rowbinary code, and chdf/sealed pulls zero compiler or Arrow/Flechette code", async () => {
+  // 1. Fresh process importing ONLY core `src/index.ts` (no `src/arrow.ts` import) must auto-register arrowCodec.
+  const autoReg = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      'import "./src/index.ts"; import { getArrowCodec } from "./src/codec.ts"; const c = getArrowCodec(); if (!c || typeof c.decode !== "function" || typeof c.encode !== "function") process.exit(1); console.log("AUTO_ARROW_OK");',
+    ],
+    { encoding: "utf8" },
+  );
+  assert.ok(autoReg.includes("AUTO_ARROW_OK"), `core chdf must auto-register arrowCodec on import: ${autoReg}`);
+
   const coreBundle = await bundleEntry("core");
   const coreInputs = Object.keys(coreBundle.metafile.inputs);
-  assert.equal(coreInputs.some((p) => p.includes("src/arrow.ts") || p.includes("flechette") || p.includes("wk-geojson")), false, `core pulled arrow: ${coreInputs.join(", ")}`);
+  assert.ok(coreInputs.some((p) => p.includes("src/arrow.ts")), "core bundles src/arrow.ts for automatic ArrowStream registration");
 
+  // 2. Standalone chdf/arrow pulls zero compiler/rowbinary code and bundles Flechette.
   const arrowBundle = await bundleEntry("arrow");
   const arrowInputs = Object.keys(arrowBundle.metafile.inputs);
   assert.equal(arrowInputs.some((p) => /src\/(sql|expr|load|rowbinary|evidence|plan|wire)\.ts$/.test(p)), false, `arrow pulled compiler/rowbinary: ${arrowInputs.join(", ")}`);
   assert.ok(arrowInputs.some((p) => p.includes("flechette")), "arrow bundles Flechette");
+
+  // 3. chdf/sealed pulls zero compiler code AND zero Arrow/Flechette code.
+  const sealedBundle = await bundleEntry("sealed");
+  const sealedInputs = Object.keys(sealedBundle.metafile.inputs);
+  assert.equal(sealedInputs.some((p) => /src\/(sql|expr|bind|frame|formula|load|catalog|roles|evidence|rewrite|model|source|local)\.ts$/.test(p)), false, `sealed pulled compiler: ${sealedInputs.join(", ")}`);
+  assert.equal(sealedInputs.some((p) => p.includes("src/arrow.ts") || p.includes("flechette") || p.includes("wk-geojson")), false, `sealed pulled Arrow/Flechette: ${sealedInputs.join(", ")}`);
 });
 
 // ---- Codec selection, schemaDrift, detach, L5, and Frame.toArrow ------------

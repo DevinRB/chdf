@@ -3,9 +3,8 @@
 // - 0 ms offline boot from committed catalog snapshot (zero Playground requests on page load)
 // - Full Monaco TypeScript IntelliSense with clean ClickHouse hover types
 // - Lazy live ClickHouse connection (Playground, Local ClickHouse w/ optional /ch-proxy, or Offline Snapshot)
-// - Inline chdf/local zero-network filter & sort, SQL source-map verb highlighting, Provenance, Console, and Seal
+// - Inline toLocal() zero-network filter & sort, SQL source-map verb highlighting, Provenance, Console, and Seal
 
-import "../../src/arrow.ts";
 // @ts-expect-error CSS side-effect bundled by esbuild
 import "./fonts.css";
 // @ts-expect-error CSS side-effect bundled by esbuild
@@ -34,8 +33,7 @@ import type {
   TableInfo,
 } from "../../spec/contracts.ts";
 import { daysFromCivil, parseDtype } from "../../src/dtype.ts";
-import { asc, catalog, connect, desc, t, wireParams } from "../../src/index.ts";
-import { toLocal } from "../../src/local.ts";
+import { asc, catalog, connect, desc, t, toLocal, wireParams } from "../../src/index.ts";
 import {
   DateValueImpl,
   DecimalValueImpl,
@@ -223,7 +221,7 @@ function isTransientOrRateLimitError(code: string, message: string): boolean {
   );
 }
 
-// ---- Offline Sample -> Immutable chdf TableImpl (for chdf/local parity) -----
+// ---- Offline Sample -> Immutable chdf TableImpl (for toLocal() parity) ------
 
 function parseSampleDecimal(raw: string, scale: number): DecimalValueImpl {
   const s = raw.trim();
@@ -678,7 +676,7 @@ function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames:
       ? `, {\n  ${paramNames.map((p) => `${p}: /* bound value */`).join(",\n  ")}\n}`
       : "";
   return [
-    `// Compiler-free browser client (16.2 kB gzipped, zero SQL in browser bundle)`,
+    `// Compiler-free browser client (18.3 kB gzipped, zero SQL in browser bundle)`,
     `import { createSealedClient } from "chdf/sealed";`,
     `import manifest from "./manifest.json" with { type: "json" };`,
     ``,
@@ -1520,7 +1518,7 @@ class PlaygroundApp {
     this.#checkActiveLessonCompletion();
   }
 
-  // ---- Inline Local Mode (`chdf/local`, 0 B network) ------------------------
+  // ---- Inline Local Mode (`toLocal()`, 0 B network) -------------------------
 
   #resetLocalFilterState(): void {
     this.#localFilterCol = this.#baseTable?.columns[0]?.name ?? "";
@@ -2257,7 +2255,7 @@ class PlaygroundApp {
 
     return `
       <div class="local-bar" data-testid="local-bar">
-        <span class="local-tag">chdf/local</span>
+        <span class="local-tag">toLocal()</span>
         <span class="select-wrap">
           <select class="local-select" id="local-col" aria-label="Filter column">${colOpts}</select>
           <span class="select-caret" aria-hidden="true">▾</span>
@@ -2872,7 +2870,7 @@ class PlaygroundApp {
     this.#elPanelConsole.innerHTML = `<pre class="console-pre">${escHtml(blocks.join("\n\n") || "// Ready.")}</pre>`;
   }
 
-  // ---- Seal Panel (`chdf/seal` + `chdf/sealed` 16.2 kB Client) --------------
+  // ---- Seal Panel (`chdf/seal` + `chdf/sealed` 18.3 kB Client) --------------
 
   #renderSealPanel(): void {
     const outcome = this.#compileOutcome;
@@ -2923,7 +2921,7 @@ class PlaygroundApp {
         irVersion: outcome.irVersion ?? "0.5.0",
         ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
         labelSha256: true,
-        runtime: "16.2 kB",
+        runtime: "18.3 kB",
         hasIrPermalink: Boolean(outcome.canonicalPlanJson),
       });
       bodyHtml = this.#renderSealBody(
@@ -2952,7 +2950,7 @@ class PlaygroundApp {
           irVersion: outcome?.irVersion ?? "0.5.0",
           ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
           labelSha256: true,
-          runtime: "16.2 kB",
+          runtime: "18.3 kB",
           hasIrPermalink: Boolean(outcome?.canonicalPlanJson),
         });
         bodyHtml = this.#renderSealBody(

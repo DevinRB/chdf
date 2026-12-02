@@ -140,22 +140,18 @@ For sealing, `seal` addresses queries using SHA-256 over the exact query payload
 
 ### 3.2 Packages
 
-`chdf` ships as a single npm package with multiple subpath entry points (decision 0003). Each entry point is bundled and tree-shaken independently with its own size budget. Budgets are targets locked from measurement once an entry point is implemented. `BUDGETS.md` at the repository root is the single source of truth for measured numbers enforced by CI gates (decision 0010). Exceeding a ceiling requires an explicit scope or package-split decision (as was done when moving `parseSource`/`toSource` out of core into `chdf/source`).
+`chdf` ships as a single npm package with five published subpath entry points (decisions 0003, 0097): `chdf`, `chdf/sealed`, `chdf/arrow`, `chdf/seal`, and `chdf/guide`. Pure folded modules exported from `chdf` (semantic model, local execution, canonical source, `ts`, and `exact`) remain tree-shakeable when unused, while `chdf` automatically registers the `ArrowStream` + LZ4 codec via `chdf/arrow`. Each browser-facing entry point is bundled and measured independently with its own size budget. `BUDGETS.md` at the repository root is the single source of truth for measured numbers enforced by CI gates (decision 0010). Exceeding a ceiling requires an explicit decision record.
 
 | Tier | Entry point | Contents | Budget (gzip) |
 | :-- | :-- | :-- | :-- |
-| Core | `chdf` | Builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, fallback codec. Zero runtime dependencies. | 256 KB ceiling **[HYP]**, raised with owner approval from 30 KB via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB). Tracked with a ±10% pin in `BUDGETS.md` by the `size` gate. |
+| Core | `chdf` | Full everyday toolkit: builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, RowBinary fallback codec, automatic `ArrowStream` + LZ4 codec registration (`chdf/arrow`), declarative semantic model (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), local execution (`toLocal`), canonical source (`toSource`, `parseSource`), time-series helpers (`ts`), and exact integer statistics (`exact`). Zero runtime dependencies; pure folded modules remain tree-shakeable when unused (decision 0097). | 256 KB ceiling **[HYP]**, raised with owner approval from 30 KB via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB); consolidated under decision 0097. Tracked with a ±10% pin in `BUDGETS.md` by the `size` gate. |
+| Core | `chdf/sealed` | Compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`). Not imported by `chdf`, and imports zero compiler or Arrow/Flechette code (decisions 0083, 0097). | Measured standalone (decision 0083). Tracked in `BUDGETS.md` by the `size` gate. |
+| Core | `chdf/arrow` | Standalone `ArrowStream` codec and framing utilities: IPC framing verification (§9.4), Flechette decode and encode (`Table.toArrow`, `Frame.toArrow`), per-batch UTF-8 string decoding (§9.3), and built-in LZ4 Frame decompression. Auto-registered by `chdf`; retained as a standalone entry point so `chdf/sealed` apps can opt into `ArrowStream` without pulling the compiler (decisions 0011, 0029, 0078, 0097). | Measured standalone (initially 26.9 kB in decision 0078). Tracked in `BUDGETS.md` by the `size` gate. |
+| Core | `chdf/seal` and the `chdf` CLI | Node-only build-time sealer (`seal`, `pruneHashes`) and CLI tool (`pull`, `seal`, `check`, `doctor`, `guide`). Not imported by `chdf` or `chdf/sealed` (decision 0083). | Node-only build tooling. |
 | Core | `chdf/guide` | `guide()` and the `spec/data/` files it renders from (§14). Imports nothing from `chdf`, and `chdf` imports nothing from it; core bundles only error fix strings (`fixes.json`, decision 0022). | Measured standalone (initially 8.7 kB in decision 0022). Tracked in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/source` | `toSource()` and `parseSource()` (§5.4). Not imported by `chdf` (decisions 0066, 0076). | Measured standalone (initially 26.2 kB in decision 0076). Tracked in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/arrow` | ArrowStream framing verification (§9.4), Flechette decode and encode (`Table.toArrow`, `Frame.toArrow`), per-batch UTF-8 string decoding (§9.3), and built-in LZ4 Frame decompression. Not imported by `chdf` (decisions 0011, 0029, 0078). | Measured standalone (initially 26.9 kB in decision 0078). Tracked in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/model` | Declarative semantic model over a catalog: named measures, derived dimensions, declared m:1 relations, `summarize()`, role-driven `rollup()`, and validated JSON requests (`fromRequest()`, `validateRequest()`). Not imported by `chdf` (decision 0082). | Measured standalone (decision 0082). Tracked in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/packs/ts` | Time-series functions and static schema helpers (§5.6). | Measured with `chdf` external. Tracked in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
+| Next | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
 | Next | `chdf/console` | Custom element, safe evaluator, result grid, and filter controls generated from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
-| Next | `chdf/sealed`, `chdf/seal`, and the `chdf` CLI | Compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`); build-time sealer (`seal`, `pruneHashes`); CLI tool (`pull`, `seal`, `check`, `doctor`). Not imported by `chdf`, and `chdf/sealed` imports zero compiler code (decision 0083). | Measured standalone (decision 0083). Tracked in `BUDGETS.md` by the `size` gate. |
 | Next | `chdf/packs/qf`, `otel` | Quantitative finance (including symbolic differentiation and root solver) and OpenTelemetry packs. | |
-| Next | `chdf/packs/exact` | Exact `var`, `std`, `cov`, and `wavg` over integers up to 64 bits, expanding to core `Int256` nodes. Core computes these in `Float64` (S11, §17); this optional entry point provides full integer precision at 2–6× execution cost (decision 0043). | Measured with `chdf` external. Tracked in `BUDGETS.md` by the `size` gate. |
-| Next | `chdf/local` | Supported subset of verbs executed locally over a fetched `Table` (§5.7). | Measured standalone. Tracked in `BUDGETS.md` by the `size` gate. |
 | Deferred | `macro`, `geo`, `graph`, `sim`, DuckDB-WASM, rollup routing | Out of scope for 1.0. | |
 
 **The `chdf` CLI**
@@ -287,7 +283,7 @@ const annotated = chdf.annotate([{
 
 When `frame.withRoles({ dimensions: [...] })` declares inline string `values` on a `TStr` column in TypeScript (via `as const` or a tuple literal), the returned `Frame` statically narrows that column's suggestion union (`TStr<"new" | "filled" | "cancelled">`), enabling editor autocompletion and `.is.<label>` immediately on offline frames. Because dimension annotations never change query results, they are not recorded in the assumption ledger (§8.3).
 
-**Declarative semantic model (`chdf/model`).** A table in a `CatalogSnapshot` may also define optional `measures` (`NamedMeasure`), derived `dimensions` (`NamedDimension`, stored as validated closed IR expression trees with raw SQL rejected per L8 and L11), and declared `m:1` or `1:1` `relations` (`TableRelation`, decision 0082). `chdf/model` exports `createModel()`, `summarize()`, role-driven `rollup()`, `validateRequest()`, `fromRequest()`, and `semanticOverlay()`. Every declarative request expands into core plan nodes (§3.1 rule 7):
+**Declarative semantic model.** A table in a `CatalogSnapshot` may also define optional `measures` (`NamedMeasure`), derived `dimensions` (`NamedDimension`, stored as validated closed IR expression trees with raw SQL rejected per L8 and L11), and declared `m:1` or `1:1` `relations` (`TableRelation`, decision 0082). `chdf` exports `createModel()`, `summarize()`, role-driven `rollup()`, `validateRequest()`, `fromRequest()`, and `semanticOverlay()` (folded into core in decision 0097). Every declarative request expands into core plan nodes (§3.1 rule 7):
 - `summarize()` resolves derived dimensions and declared relations, rejecting any join target that lacks §8.4 uniqueness evidence (`E-LAW`);
 - `rollup()` re-aggregates `additive`, `ratio` (via numerator/denominator sums or `wavg`, never averaging ratios), and `snapshot` measures according to their §8.1 roles (throwing `E-ROLE` on unroled columns or cross-entity snapshot sums);
 - `fromRequest()` validates untrusted JSON `AnalyticalRequest` payloads against the model and an optional `RequestPolicy` (L8, L11).
@@ -396,8 +392,7 @@ Semantics of each built-in group:
 To call a ClickHouse function outside this built-in list, use `fn.<name>` (§5.5), which emits a `call` node.
 
 ```ts
-import { connect, tableRef } from "chdf";
-import * as ts from "chdf/packs/ts";
+import { connect, tableRef, ts } from "chdf";
 
 const chdf = await connect({ url, auth });
 const trades = chdf.db.market.trades; // or tableRef("market", "trades", schema), offline
@@ -471,7 +466,7 @@ A reduction combines a kernel, optional combinators, and an optional window scop
 - **Scopes:** `none` (no scope, inside `.agg(...)`), `roll.time` and `roll.rows` (`.roll(...)` over elapsed time or over a count of rows), `cum` (`.cum(...)`), `over` (`.over(...)`).
 
 **General reduction semantics.** Unless a specific rule in §7 overrides it, a reduction returns NULL when given too few non-NULL inputs (S4: zero inputs; S12: fewer than `ddof + 1` inputs) and otherwise returns the IEEE 754 result of its formula (decision 0041):
-- **`wavg(w)`** computes $\sum x w / \sum w$ using true division (S14) over rows where both $x$ and $w$ are non-NULL (S21), evaluated in `Float64` (including for integer inputs, per owner ruling in decision 0041; S11, §17). If weights sum to zero, it returns ±Inf (matching the numerator's sign) or NaN (if the numerator is also zero). For exact integer sums, write `x.widen().mul(w.widen()).sum().div(w.widen().sum())` or use `chdf/packs/exact` (§3.2, §17).
+- **`wavg(w)`** computes $\sum x w / \sum w$ using true division (S14) over rows where both $x$ and $w$ are non-NULL (S21), evaluated in `Float64` (including for integer inputs, per owner ruling in decision 0041; S11, §17). If weights sum to zero, it returns ±Inf (matching the numerator's sign) or NaN (if the numerator is also zero). For exact integer sums, write `x.widen().mul(w.widen()).sum().div(w.widen().sum())` or use `exact.wavg` from `chdf` (§3.2, §17).
 - **`.distinct()`** applies the reduction to distinct non-NULL argument values (or argument tuples) under S5 equality, evaluated after `.where`. Under `.distinct()`, `sum({ minCount: k })` counts distinct values; `min`, `max`, and `nunique` are unaffected; and `count()` (which has no argument) fails with `E-COMBO`.
 
 **Ordered reductions (`first`, `last`, `ewm`).**
@@ -529,7 +524,7 @@ Formula rules:
 
 Formulas have no assignment, member-access, or statement syntax. The grammar is formally published in `spec/expr.ebnf` alongside its parser corpus `spec/expr.corpus`, and the parser and grammar agree on every corpus case. Syntax errors throw `E-TYPE` with the offending character offset.
 
-**Canonical source (`chdf/source`).** `toSource(plan)` formats any `Plan` as a canonical fluent chain, and `parseSource(source, options)` parses that text back into the exact same `Plan` without `eval` (§3.2, decisions 0066, 0076). Permalinks carry canonical source instead of raw JSON so both humans and AI models can read them directly. The grammar is published in `spec/source.ebnf` with corpus `spec/source.corpus` and is frozen per IR version; `parseSource` and the grammar agree across the corpus and mutated `toSource` outputs (decision 0061). Fixtures and golden tests are authored in canonical source (built in M1B, §15).
+**Canonical source.** `toSource(plan)` formats any `Plan` as a canonical fluent chain, and `parseSource(source, options)` parses that text back into the exact same `Plan` without `eval` (exported from `chdf`, §3.2, decisions 0066, 0076, 0097). Permalinks carry canonical source instead of raw JSON so both humans and AI models can read them directly. The grammar is published in `spec/source.ebnf` with corpus `spec/source.corpus` and is frozen per IR version; `parseSource` and the grammar agree across the corpus and mutated `toSource` outputs (decision 0061). Fixtures and golden tests are authored in canonical source (built in M1B, §15).
 
 Format rules (chosen by the owner in decision 0060, O-24):
 - **Header and chain:** Starts with `chdf` and the IR version (`chdf 0.5.0`), optionally followed by the quantization grid (`chdf 0.5.0 grid 1m`), then `scan(database, table)` and one verb per line (`.filter(...)`, `.select(name: expr)`, `.groupBy(key: expr).agg(name: expr)`, `.sortBy(expr.desc())`, `.limit(10, offset: 5)`, `.join(plan, on: ['k'])`).
@@ -577,7 +572,7 @@ Iterative pack algorithms MUST return structured diagnostics (for example, `{ va
 
 ### 5.7 Local execution
 
-`chdf/local` executes a fixed, small subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `sortBy`, `head`, and `groupBy().agg()` with `count`, `sum`, `min`, `max`, and `mean`. Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `chdf/local` is not intended as a general local SQL engine.
+`toLocal(table)` (exported from `chdf`, §3.2, decision 0097) executes a fixed, small subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `sortBy`, `head`, and `groupBy().agg()` with `count`, `sum`, `min`, `max`, and `mean`. Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
 
 ---
 
@@ -894,11 +889,11 @@ Two ClickHouse error-formatting settings (studied in E3) are omitted from the ta
 
 ### 9.3 Codecs and the transport projection
 
-**Arrow (`FORMAT ArrowStream`)** is the primary data codec. When changeable, `chdf` disables Arrow-internal compression, enables HTTP-level compression, and requests dictionary output for `LowCardinality` columns. Otherwise `chdf` accepts server defaults and loads a decompression plug-in as needed.
+**Arrow (`FORMAT ArrowStream`)** is the primary data codec. Importing `chdf` registers `chdf/arrow` automatically (decision 0097); `chdf/sealed` stays Arrow-free by default and opts into `ArrowStream` by importing `chdf/arrow`. When changeable, `chdf` disables Arrow-internal compression, enables HTTP-level compression, and requests dictionary output for `LowCardinality` columns. Otherwise `chdf` accepts server defaults and decodes LZ4-compressed batches with its built-in LZ4 Frame decoder.
 
 `chdf/arrow` uses Flechette (decision 0029), whose reader is one-fifth the bundle size of `apache-arrow` and decodes 2–3× faster (E2). `chdf/arrow` adds two features Flechette omits: explicit IPC stream end-of-stream framing verification (§9.4 rule 6), and per-batch UTF-8 string decoding (decoding an entire batch in one call and slicing substrings, yielding a 2.4–2.9× speedup in Chromium, E2).
 
-**RowBinary (`RowBinaryWithNamesAndTypes`)** is the fallback codec (decision 0029, closing O-2). It handles metadata requests and data queries when `chdf/arrow` is not loaded, with its 1.5 kB gzip decoder built into core. JSON is not a supported result codec. Benchmarks (E2, decision 0011) showed that RowBinary carries every type in the table below losslessly without casts (unlike JSON, which requires casting 64-bit integers and decimals), reads $10^6$ mixed rows in 40% of JSON's time and one-seventh of its peak Node memory from half the payload size, and avoids JSON settings that turn server exceptions into data rows (E3). Fallback RowBinary responses are always buffered rather than streamed (§9.4 rule 7).
+**RowBinary (`RowBinaryWithNamesAndTypes`)** is the fallback codec (decision 0029, closing O-2). It handles metadata requests, `chdf/sealed` apps that omit `chdf/arrow`, and servers whose Arrow compression cannot be changed to a supported codec, with its 1.5 kB gzip decoder built into core and `chdf/sealed`. JSON is not a supported result codec. Benchmarks (E2, decision 0011) showed that RowBinary carries every type in the table below losslessly without casts (unlike JSON, which requires casting 64-bit integers and decimals), reads $10^6$ mixed rows in 40% of JSON's time and one-seventh of its peak Node memory from half the payload size, and avoids JSON settings that turn server exceptions into data rows (E3). Fallback RowBinary responses are always buffered rather than streamed (§9.4 rule 7).
 
 **Transport projection** is the final compiler pass (§10) and the only place generated SQL may differ across codecs (`sql()` exposes both semantic `sql` and codec-specific `wireSql`). Without JSON, no numeric casts are needed; the pass only casts opaque types to a documented text form across all codecs. Under RowBinary, plans with no opaque columns have `wireSql === sql`.
 
@@ -1230,17 +1225,17 @@ Milestones are ordered by technical risk so fundamental assumptions are validate
 
 **M1 — Core semantics.**
 - *M1A (Fluent AST & Kernel):* Typed builder surface (`Frame` verbs and expression types), type lattice, semantic rules (including S25/S26 and `inRange` expressions/placeholders), compiler, alias hygiene (O-3), `tableRef`, offline `catalog` with `attach` and `frame(plan)`, kernel verification, assumption ledger (`expect`, `annotate`, `as`), uniqueness evidence (§8.4), `LAWS.md` gate, normative `spec/data/` files (§14), declared domains, `withRoles` hint narrowing, `info()`, `distinctValues`, `valueCounts`, and the semantics, differential, type, determinism, and negative-compile suites.
-- *M1B (Formula and canonical source):* `expr` parser and corpus; canonical source (`toSource`, `parseSource`, `source.ebnf`, round-trip suite) so fixtures and goldens can be authored in canonical source; core bundle measurement (extracting `chdf/source` as a separate entry point).
+- *M1B (Formula and canonical source):* `expr` parser and corpus; canonical source (`toSource`, `parseSource`, `source.ebnf`, round-trip suite) so fixtures and goldens can be authored in canonical source; core bundle measurement (later consolidated back into `chdf` under decision 0097).
 - *M1C (Wire and results):* `connect`, capability probe, `direct` and `mock` transports, wire parameter encoding, failure detection, RowBinary fallback codec and `chdf/arrow`, `Table`, and terminals with the truncation probe.
 - *Exit:* All fixtures pass across the server matrix via `chdf`'s own transport; bundle and compile-time budgets locked from measurement.
 
-**M2 — Time and joins.** `resample`, `roll`, `asofJoin` with audit, role propagation, model inference (§8.5), `checkCausal`, and `chdf/packs/ts` with schema helpers (`PreserveCol`, `SumCol`, `MeanCol`).
+**M2 — Time and joins.** `resample`, `roll`, `asofJoin` with audit, role propagation, model inference (§8.5), `checkCausal`, and `ts` time-series helpers with schema helpers (`PreserveCol`, `SumCol`, `MeanCol`).
 
 **M3 — Guards and cache.** Static advisor, cost guard (`auto`, `preflight`, `server`), completeness reporting, in-memory and server caches, and bounded discovery (`values` with `counts: false`, `describe`, `observe`, auto-observation, `chdf pull --profile`).
 
 **M4 — Console and sealing.** Safe-mode console and permalinks; UI controls driven by `info()` and unbound parameters (including optional filters and time ranges); sealed options queries with frequency-disclosure warnings; `chdf check` and `chdf guide`; `chdf seal` for `endpoints`, `handlers`, and `views`.
 
-**M5 — By demand.** `chdf/packs/qf`, `otel`, `chdf/local`, and persistent OPFS cache.
+**M5 — By demand.** `chdf/packs/qf`, `otel`, `toLocal`, and persistent OPFS cache.
 
 ---
 
@@ -1331,9 +1326,9 @@ A consolidated checklist of limitations to review before relying on query result
 - Whether a reduction returns `+0` or `-0` is unspecified (`min` and `max` return whichever zero is encountered first, S3).
 - `mean` of 256-bit integers averages in `Float64` (`avgOrNull(toFloat64(x))`)—avoiding overflow at the cost of floating-point precision (S14).
 - For integer `mean`, ClickHouse converts the exact intermediate sum to `Float64` before dividing by count (S14). Above $2^{64}$, double rounding can shift the result by 1 ULP (for example, the mean of `UInt64` $2^{64}-1$ and $2050$ returns $2^{63}$ instead of $2^{63}+2048$; experiment E19).
-- Reductions returning `Float64` convert inputs to `Float64` before aggregating (S11, owner ruling in decision 0043). Integers above $2^{53}$ and high-precision decimals round prior to aggregation (for example, `median(Int64 max, Int64 min)` yields `0` instead of `-0.5`, matching numpy 2.5 and pandas 3.0; experiment E19). For full precision on ≤64-bit integers, import the optional `chdf/packs/exact` entry point (§3.2).
-- `wavg` multiplies and sums in `Float64` (§5.3, owner ruling in decision 0041), avoiding integer wrap but losing precision past $2^{53}$ (for instance, weights $-(2^{63}-1)$ and $2^{63}-2$ both round to $\pm 2^{63}$ and cancel; experiment E19). Exact 256-bit integer `wavg` costs 3–4× longer over 50M rows; users needing exact integer weights can write `x.widen().mul(w.widen()).sum().div(w.widen().sum())` (2× cost up to 128-bit sums, 4–6× widened twice—note differing NULL-weight and empty-row semantics) or use `chdf/packs/exact` (§3.2).
-- `var`, `std`, `cov`, and `corr` use ClickHouse's `Float64` algorithms (S12), which lose precision on tightly clustered large values (e.g., `Int32` values near $2^{31}-1$ lose digits beyond 7 places in E19; `chdf/packs/exact` keeps full integer precision, §3.2). Intermediate overflow yields NaN or ±Inf depending on evaluation order (and underflow of tiny deviation products in `corr` can yield ±Inf); infinite inputs yield NaN for `var`/`std`/`corr` and NaN or ±Inf for multi-pair `cov` (decision 0041).
+- Reductions returning `Float64` convert inputs to `Float64` before aggregating (S11, owner ruling in decision 0043). Integers above $2^{53}$ and high-precision decimals round prior to aggregation (for example, `median(Int64 max, Int64 min)` yields `0` instead of `-0.5`, matching numpy 2.5 and pandas 3.0; experiment E19). For full precision on ≤64-bit integers, use `exact` (`exact.wavg`, `exact.var`, `exact.std`, `exact.cov` exported from `chdf`, §3.2).
+- `wavg` multiplies and sums in `Float64` (§5.3, owner ruling in decision 0041), avoiding integer wrap but losing precision past $2^{53}$ (for instance, weights $-(2^{63}-1)$ and $2^{63}-2$ both round to $\pm 2^{63}$ and cancel; experiment E19). Exact 256-bit integer `wavg` costs 3–4× longer over 50M rows; users needing exact integer weights can write `x.widen().mul(w.widen()).sum().div(w.widen().sum())` (2× cost up to 128-bit sums, 4–6× widened twice—note differing NULL-weight and empty-row semantics) or use `exact.wavg` from `chdf` (§3.2).
+- `var`, `std`, `cov`, and `corr` use ClickHouse's `Float64` algorithms (S12), which lose precision on tightly clustered large values (e.g., `Int32` values near $2^{31}-1$ lose digits beyond 7 places in E19; `exact.var`, `exact.std`, and `exact.cov` keep full integer precision, §3.2). Intermediate overflow yields NaN or ±Inf depending on evaluation order (and underflow of tiny deviation products in `corr` can yield ±Inf); infinite inputs yield NaN for `var`/`std`/`corr` and NaN or ±Inf for multi-pair `cov` (decision 0041).
 - `ewm` buffers and sorts all values and order positions in each group in memory, scaling linearly with group size (§5.3; `first` and `last` retain only one row). Its `Float64` weight $2^{-d/h}$ underflows to `0` below $\approx 2^{-1074}$, turning a distant infinite value into `0 * Inf = NaN`.
 - Float `mod` evaluates $a - b \lfloor a / b \rfloor$ in `Float64` (S14), losing precision when $\lfloor a / b \rfloor > 2^{53}$ (e.g., `1e300 mod 1001` does not match exact integer modulo).
 
@@ -1360,7 +1355,7 @@ A consolidated checklist of limitations to review before relying on query result
 - Fallback RowBinary responses are always buffered by the server and do not stream incrementally (§9.4).
 - In-transit corruption preserving framing and row counts is not detected at the codec layer and relies on TLS (§9.4).
 - Node's built-in `fetch` (undici) can crash with an uncaught internal error on mid-stream truncated 4–5 MB gzip responses (§9.4).
-- `chdf/local` supports only a small listed subset of operations (no windows, resamples, or ASOF joins offline), and `chdf` performs no writes.
+- `toLocal()` supports only a small listed subset of operations (no windows, resamples, or ASOF joins offline), and `chdf` performs no writes.
 
 ---
 
@@ -1377,7 +1372,7 @@ A consolidated checklist of limitations to review before relying on query result
 | Packs | Baked into core AST | Pure functions via `.pipe()`; `untyped()` / `typed()` | Adds schema-derivation helpers (`PreserveCol`, `SumCol`, `MeanCol`, `FloatCol`, `CountCol`) | Single generic pattern (`untyped()` in, `typed<Out>()` out); `typed` is static-only; `AnyFrame` |
 | Cost guard | Cached by plan shape only | Parameter-aware `EXPLAIN ESTIMATE` | Adds `guardMode` (`"auto"`, `"preflight"`, `"server"`) | Specification aligned with contracts |
 | Sealing | — | Hash-addressed routes and views | Count-free options | Hash covers exact server payload; `planHash` recorded alongside |
-| Core bundle | Hard 22 KB gate with solvers + parser | Solvers moved to `qf`; 22 KB `[HYP M1]` | M1A/M1B split; 22–30 KB `[HYP M1]` | Canonical source extracted to `chdf/source`; ceiling updated per `BUDGETS.md` |
+| Core bundle | Hard 22 KB gate with solvers + parser | Solvers moved to `qf`; 22 KB `[HYP M1]` | M1A/M1B split; 22–30 KB `[HYP M1]` | Consolidated to 5 entry points (`chdf`, `chdf/sealed`, `chdf/arrow`, `chdf/seal`, `chdf/guide`, decision 0097); ceiling updated per `BUDGETS.md` |
 
 ---
 

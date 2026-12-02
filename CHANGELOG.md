@@ -9,20 +9,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - **Core compiler and typed query DSL (`chdf`)**
-  - All 294 / 294 contract members from [`spec/contracts.ts`](spec/contracts.ts) implemented with zero runtime dependencies (`140.4 kB` gzipped against a `256 kB` ceiling in [`BUDGETS.md`](BUDGETS.md)).
+  - All 304 / 304 contract members from [`spec/contracts.ts`](spec/contracts.ts) implemented with zero runtime dependencies across 5 consolidated entry points ([`decisions/0097-consolidate-entry-points.md`](decisions/0097-consolidate-entry-points.md)): `186.8 kB` gzipped full (`130.7 kB` minimal tree-shaken) against the `256 kB` ceiling in [`BUDGETS.md`](BUDGETS.md).
   - Fluent immutable `Frame` chains compiling to a single ClickHouse `SELECT`: `filter`, `select`, `assign`, `drop`, `rename`, `sort`, `limit`, `distinct`, `groupBy`/`agg`, `resample`, `latestBy`, `limitBy`, `union`, `join` (`inner`, `left`, `full`, `semi`, `anti`), `asofJoin`, window functions (`over`, `shift`, `diff`, `cum`, `roll`, `rowNumber`, `rank`, `denseRank`), `when`, `ago`, typed `param()` / `param.optional()`, `fn.*` / `aggFn.*`, `expr` / `where` formulas, and `build.*` pack constructors.
   - Pure compilation (`sql()`, `toIR()`, `canonicalize()`, `planHash()`, `loadPlan()`, `rolesOf()`, `advise()`, `info()`, `ledger()`, `checkCausal()`) with deterministic single-line SQL output (L15) and human-readable Node console formatters for compiled queries, frames, and tables.
-  - Live execution client (`connect()`) supporting direct ClickHouse HTTP transport, bounded in-memory result caching, request concurrency controls, and lossless decoding for integers, decimals, dates, and sub-millisecond timestamps (L5).
-- **Modular ESM entry points**
-  - `chdf/sealed` (`18.3 kB` gzipped): compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`) with zero SQL or compiler code in browser bundles.
-  - `chdf/arrow` (`29.8 kB` gzipped): native `ArrowStream` codec via `@uwdata/flechette` with framing validation, batched UTF-8 decoding, and pure-JS bounds-checked LZ4 Frame decompression.
-  - `chdf/model` (`31.7 kB` gzipped): declarative semantic models (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`) with ratio-safe roll-ups and role provenance.
-  - `chdf/local` (`31.0 kB` gzipped): in-memory `LocalFrame` (`toLocal`) for client-side filtering, sorting, and aggregation without network round trips.
+  - Folded everyday toolkit exported directly from `chdf` (pure and tree-shakeable when unused): declarative semantic models (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`) with ratio-safe roll-ups and role provenance; in-memory `LocalFrame` (`toLocal`) for client-side filtering, sorting, and aggregation; canonical source text serializer and parser (`toSource`, `parseSource`); time-series helpers (`ts`: `ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`); and exact `Int256` statistics (`exact`: `wavg`, `var`, `std`, `cov`) for integer columns up to 64 bits.
+  - Live execution client (`connect()`) with automatic `ArrowStream` + LZ4 codec registration out of the box, bounded in-memory result caching, request concurrency controls, and lossless decoding for integers, decimals, dates, and sub-millisecond timestamps (L5).
+- **Dedicated subpath entry points**
+  - `chdf/sealed` (`18.3 kB` gzipped): compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`) with zero SQL, compiler, or Arrow/Flechette code in browser bundles.
+  - `chdf/arrow` (`29.8 kB` gzipped): standalone `ArrowStream` codec via `@uwdata/flechette` with framing validation, batched UTF-8 decoding, and pure-JS bounds-checked LZ4 Frame decompression (auto-registered by `chdf`; retained standalone so `chdf/sealed` apps can opt into Arrow without pulling the compiler).
   - `chdf/seal` (Node build-time): `seal()` and `pruneHashes()` generating SHA-256 content-addressed manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`).
-  - `chdf/source` (`29.6 kB` gzipped): canonical source text serializer and parser (`toSource`, `parseSource`).
   - `chdf/guide` (`14.9 kB` gzipped): programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables.
-  - `chdf/packs/ts` (`1.2 kB` gzipped, `chdf` external): time-series helpers (`ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`).
-  - `chdf/packs/exact` (`0.9 kB` gzipped, `chdf` external): exact `Int256` statistics (`wavg`, `var`, `std`, `cov`) for integer columns up to 64 bits.
 - **Command-line interface (`chdf`)**
   - `chdf pull`: reads ClickHouse system catalogs into a deterministic `catalog.json` snapshot and JSDoc-annotated `.d.ts` declarations.
   - `chdf check`: compiles every exported query offline against a catalog snapshot, reporting plan hashes, unbound parameters, and advisories.

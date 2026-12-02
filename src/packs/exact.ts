@@ -1,9 +1,9 @@
-// chdf/packs/exact: exact integer statistics in Int256 as an optional import (§3.2, §17; S11, S12, S14; decision 0043, P1 #176).
+// Exact integer statistics in Int256 exported via `exact` from `chdf` (§3.2, §17; S11, S12, S14; decisions 0043, 0097; P1 #176).
 //
 // Pure, zero runtime dependencies, zero custom IR nodes, zero new lowerings.
 // Every function expands to core `chdf` `Agg` expressions (`cast(t.Int256)`, `sum({ minCount })`,
 // `count()`, `mul`, `sub`, `div`, `pow`) before a plan exists, so plans round-trip cleanly through
-// `loadPlan` and `chdf/source`.
+// `loadPlan` and `toSource`/`parseSource`.
 //
 // Scope & non-goals (documented per #176):
 // - Supported inputs: integer row expressions up to 64 bits (`Int8..Int64`, `UInt8..UInt64`, nullable or not).
@@ -27,23 +27,16 @@
 //   * `exact.std`:  51.3 ms vs core `std`  31.4 ms (1.6x)
 //   * `exact.cov`:  76.4 ms vs core `cov`  35.3 ms (2.2x)
 
-import {
-  ChdfError,
-  count,
-  t,
-  type Agg,
-  type Expr,
-  type TFloat,
-  type TInt,
-} from "../index.ts";
+import type * as C from "../../spec/contracts.ts";
+import type { Agg, ExactDdofOptions, Expr, NarrowInt, TFloat } from "../../spec/contracts.ts";
+import { ChdfError } from "../errors.ts";
+import { count } from "../expr.ts";
+import { takes } from "../takes.ts";
+import { t as tImpl } from "../types.ts";
 
-/** Integer scalar types up to 64 bits supported by `chdf/packs/exact`. */
-export type NarrowInt = TInt<8 | 16 | 32 | 64, boolean>;
+const t = tImpl as unknown as C.TypeSpecs;
 
-/** Options for exact variance, standard deviation, and covariance (S12). */
-export interface ExactDdofOptions {
-  readonly ddof?: 0 | 1;
-}
+export type { ExactDdofOptions, NarrowInt };
 
 type RuntimeExpr = Expr<NarrowInt, boolean> & {
   readonly grain?: string;
@@ -66,7 +59,7 @@ function requireNarrowInt(value: unknown, fnName: string, role: string): Runtime
     if (rt.kind !== "int" || (rt.bits !== undefined && rt.bits > 64)) {
       throw new ChdfError(
         "E-TYPE",
-        `${fnName} only supports integer columns up to 64 bits (got ${rt.text || rt.kind}). Integers wider than 64 bits, floats, and decimals (S13) are outside chdf/packs/exact.`,
+        `${fnName} only supports integer columns up to 64 bits (got ${rt.text || rt.kind}). Integers wider than 64 bits, floats, and decimals (S13) are outside exact.*.`,
       );
     }
   }
@@ -90,14 +83,7 @@ function readDdof(options: unknown, fnName: string): 0 | 1 {
   return ddof;
 }
 
-/**
- * Exact weighted average `sum(x * w) / sum(w)` in `Int256` for <=64-bit integers, rounded once to `Float64`.
- * Preserves full accuracy past 2^53 and when large positive/negative weights cancel (E19, decision 0043).
- *
- * Joint sample (S21): rows where either `x` or `w` is NULL are skipped; an empty joint sample returns NULL (S4).
- * Does not cover `.distinct()`, >64-bit integers, decimals (S13), or `quantile`.
- */
-export function wavg<T1 extends NarrowInt, N1 extends boolean, T2 extends NarrowInt, N2 extends boolean>(
+function wavgImpl<T1 extends NarrowInt, N1 extends boolean, T2 extends NarrowInt, N2 extends boolean>(
   x: Expr<T1, N1>,
   w: Expr<T2, N2>,
 ): Agg<TFloat, true> {
@@ -112,14 +98,19 @@ export function wavg<T1 extends NarrowInt, N1 extends boolean, T2 extends Narrow
 }
 
 /**
- * Exact variance `(n * sum(x^2) - sum(x)^2) / (n * (n - ddof))` in `Int256` for <=64-bit integers,
- * rounded once to `Float64`. Eliminates catastrophic cancellation for values far from zero and close
- * together (e.g. `2147483647, 2147483647, 2147483646` -> exact `2/9`, E19, decision 0043).
+ * Exact weighted average `sum(x * w) / sum(w)` in `Int256` for <=64-bit integers, rounded once to `Float64`.
+ * Preserves full accuracy past 2^53 and when large positive/negative weights cancel (E19, decision 0043).
  *
- * Defaults to sample variance (`ddof: 1`, S12); returns NULL when non-NULL count < `ddof + 1` (S4, S12).
+ * Joint sample (S21): rows where either `x` or `w` is NULL are skipped; an empty joint sample returns NULL (S4).
  * Does not cover `.distinct()`, >64-bit integers, decimals (S13), or `quantile`.
  */
-function exactVar<T extends NarrowInt, N extends boolean>(
+export const wavg: typeof C.exact.wavg = /* @__PURE__ */ takes(
+  "exact.wavg",
+  2,
+  wavgImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.exact.wavg;
+
+function exactVarImpl<T extends NarrowInt, N extends boolean>(
   x: Expr<T, N>,
   options?: ExactDdofOptions,
 ): Agg<TFloat, true> {
@@ -135,7 +126,30 @@ function exactVar<T extends NarrowInt, N extends boolean>(
   return num.div(den) as Agg<TFloat, true>;
 }
 
+/**
+ * Exact variance `(n * sum(x^2) - sum(x)^2) / (n * (n - ddof))` in `Int256` for <=64-bit integers,
+ * rounded once to `Float64`. Eliminates catastrophic cancellation for values far from zero and close
+ * together (e.g. `2147483647, 2147483647, 2147483646` -> exact `2/9`, E19, decision 0043).
+ *
+ * Defaults to sample variance (`ddof: 1`, S12); returns NULL when non-NULL count < `ddof + 1` (S4, S12).
+ * Does not cover `.distinct()`, >64-bit integers, decimals (S13), or `quantile`.
+ */
+const exactVar: typeof C.exact.var = /* @__PURE__ */ takes(
+  "exact.var",
+  "2 ddof",
+  exactVarImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.exact.var;
+
 export { exactVar as var };
+
+function stdImpl<T extends NarrowInt, N extends boolean>(
+  x: Expr<T, N>,
+  options?: ExactDdofOptions,
+): Agg<TFloat, true> {
+  const rx = requireNarrowInt(x, "exact.std", "value");
+  const ddof = readDdof(options, "exact.std");
+  return (exactVarImpl(rx, { ddof }) as any).pow(0.5) as Agg<TFloat, true>;
+}
 
 /**
  * Exact standard deviation `sqrt(exact.var(x, options))` in `Int256` for <=64-bit integers,
@@ -144,24 +158,13 @@ export { exactVar as var };
  * Defaults to sample standard deviation (`ddof: 1`, S12); returns NULL when non-NULL count < `ddof + 1`.
  * Does not cover `.distinct()`, >64-bit integers, decimals (S13), or `quantile`.
  */
-export function std<T extends NarrowInt, N extends boolean>(
-  x: Expr<T, N>,
-  options?: ExactDdofOptions,
-): Agg<TFloat, true> {
-  const rx = requireNarrowInt(x, "exact.std", "value");
-  const ddof = readDdof(options, "exact.std");
-  return (exactVar(rx, { ddof }) as any).pow(0.5) as Agg<TFloat, true>;
-}
+export const std: typeof C.exact.std = /* @__PURE__ */ takes(
+  "exact.std",
+  "2 ddof",
+  stdImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.exact.std;
 
-/**
- * Exact covariance `(n * sum(x * y) - sum(x) * sum(y)) / (n * (n - ddof))` in `Int256` for <=64-bit integers,
- * rounded once to `Float64` (E19, decision 0043).
- *
- * Joint sample (S21): rows where either `x` or `y` is NULL are skipped; defaults to `ddof: 1` (S12)
- * and returns NULL when joint non-NULL count < `ddof + 1`.
- * Does not cover `.distinct()`, >64-bit integers, decimals (S13), or `quantile`.
- */
-export function cov<T1 extends NarrowInt, N1 extends boolean, T2 extends NarrowInt, N2 extends boolean>(
+function covImpl<T1 extends NarrowInt, N1 extends boolean, T2 extends NarrowInt, N2 extends boolean>(
   x: Expr<T1, N1>,
   y: Expr<T2, N2>,
   options?: ExactDdofOptions,
@@ -182,8 +185,22 @@ export function cov<T1 extends NarrowInt, N1 extends boolean, T2 extends NarrowI
   return num.div(den) as Agg<TFloat, true>;
 }
 
-/** Frozen namespace for `import { exact } from "chdf/packs/exact"` usage (§3.2, §5.6). */
-export const exact = Object.freeze({
+/**
+ * Exact covariance `(n * sum(x * y) - sum(x) * sum(y)) / (n * (n - ddof))` in `Int256` for <=64-bit integers,
+ * rounded once to `Float64` (E19, decision 0043).
+ *
+ * Joint sample (S21): rows where either `x` or `y` is NULL are skipped; defaults to `ddof: 1` (S12)
+ * and returns NULL when joint non-NULL count < `ddof + 1`.
+ * Does not cover `.distinct()`, >64-bit integers, decimals (S13), or `quantile`.
+ */
+export const cov: typeof C.exact.cov = /* @__PURE__ */ takes(
+  "exact.cov",
+  "3 ddof",
+  covImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.exact.cov;
+
+/** Frozen namespace for `import { exact } from "chdf"` usage (§3.2, §5.6, §17; decision 0097). */
+export const exact: typeof C.exact = /* @__PURE__ */ Object.freeze({
   wavg,
   var: exactVar,
   std,

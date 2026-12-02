@@ -26,16 +26,16 @@ built     createEndpointTransport (chdf/sealed)
 built     createSealedClient (chdf/sealed)
 built     seal (chdf/seal)
 built     pruneHashes (chdf/seal)
-built     toLocal (chdf/local)
-built     toSource (chdf/source)
-built     parseSource (chdf/source)
+built     toLocal
+built     toSource
+built     parseSource
 built     guide (chdf/guide)
-built     createModel (chdf/model)
-built     summarize (chdf/model)
-built     rollup (chdf/model)
-built     validateRequest (chdf/model)
-built     fromRequest (chdf/model)
-built     semanticOverlay (chdf/model)
+built     createModel
+built     summarize
+built     rollup
+built     validateRequest
+built     fromRequest
+built     semanticOverlay
 built     DecimalValue.unscaled
 built     DecimalValue.scale
 built     DecimalValue.toString
@@ -271,6 +271,16 @@ built     Builders.row
 built     Builders.agg
 built     Builders.ident
 built     Builders.fnName
+built     ts.ohlcv
+built     ts.rollingStats
+built     ts.returns
+built     ts.zscore
+built     ts.vwap
+built     ts.lagFeatures
+built     exact.wavg
+built     exact.var
+built     exact.std
+built     exact.cov
 built     LocalFrame.filter
 built     LocalFrame.select
 built     LocalFrame.sortBy

@@ -246,14 +246,14 @@ test("§5.4 [property]: spec/source.ebnf and parseSource agree on randomly mutat
   assert.ok(read > 300 && refused > 2000, `${read} read, ${refused} refused`);
 });
 
-test("§3.2: chdf/source exports only toSource and parseSource without bundling them into core", async () => {
+test("§3.2: toSource and parseSource are exported from core chdf, ./source subpath is removed, and chdf/sealed carries zero bytes of src/source.ts", async () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, { types: string; import: string }> };
-  assert.deepEqual(pkg.exports["./source"], { types: "./dist/source.d.ts", import: "./dist/source.js" });
+  assert.equal(pkg.exports["./source"], undefined, "./source subpath was folded into core chdf (decision 0097)");
   assert.deepEqual(Object.keys(sourceEntry).sort(), ["parseSource", "toSource"]);
-  assert.equal(typeof sourceEntry.toSource, "function");
-  assert.equal(typeof sourceEntry.parseSource, "function");
-  assert.ok(!("toSource" in core), "toSource() is exported from chdf/source, not from chdf (decisions 0066, 0076)");
-  assert.ok(!("parseSource" in core), "parseSource() is exported from chdf/source, not from chdf (decisions 0066, 0076)");
-  const { metafile } = await bundleEntry("core");
-  assert.ok(!Object.keys(metafile.inputs).some((path) => path.endsWith("src/source.ts")), "core bundle must not include src/source.ts");
+  assert.equal(typeof core.toSource, "function");
+  assert.equal(typeof core.parseSource, "function");
+  assert.equal(core.toSource, sourceEntry.toSource, "toSource() is exported from core chdf (decision 0097)");
+  assert.equal(core.parseSource, sourceEntry.parseSource, "parseSource() is exported from core chdf (decision 0097)");
+  const { metafile: sealedMeta } = await bundleEntry("sealed");
+  assert.ok(!Object.keys(sealedMeta.inputs).some((path) => path.endsWith("src/source.ts")), "chdf/sealed bundle must not include src/source.ts");
 });

@@ -1,4 +1,4 @@
-// chdf/source: canonical source entry point (spec §3.2, §5.4; decisions 0060, 0066, 0076).
+// Canonical source formatting and parsing (spec §3.2, §5.4; decisions 0060, 0066, 0076, 0097).
 // `toSource` prints a plan as one fluent chain, and `parseSource` reads that
 // text back without eval. What it reads is plain data handed to `loadPlan`, which refuses what it refuses (L11, L13): the
 // source is a spelling of the plan, one to one, and checks nothing the loader does not.
@@ -24,12 +24,12 @@ type Obj = { readonly [key: string]: Json };
 
 const WORD = /^[\p{L}_][\p{L}0-9_]*$/u;
 /** Words a bare name cannot be: they begin something else. */
-const RESERVED = new Set(["true", "false", "null", "fn", "aggFn"]);
+const RESERVED = /* @__PURE__ */ new Set(["true", "false", "null", "fn", "aggFn"]);
 const BIN: Readonly<Record<string, string>> = { ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
 const UN: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
-const OP = Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>;
-const NAMESPACES = new Set(["str", "dt", "arr", "bytes"]);
-const PLAN_KINDS = new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
+const OP = /* @__PURE__ */ (() => Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>)();
+const NAMESPACES = /* @__PURE__ */ new Set(["str", "dt", "arr", "bytes"]);
+const PLAN_KINDS = /* @__PURE__ */ new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
 const FIXED: readonly (readonly [string, bigint])[] = [["w", 604_800_000_000_000n], ["d", 86_400_000_000_000n], ["h", 3_600_000_000_000n], ["m", 60_000_000_000n], ["s", 1_000_000_000n], ["ms", 1_000_000n], ["us", 1000n], ["ns", 1n]];
 const NUMBER_LIKE = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 /** Deeper than this the printer stops rather than run out of stack; no plan the loader reads is near it. */
@@ -510,5 +510,5 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
   return loadPlan({ irVersion: version, root, ...(quantize ? { quantize } : {}) }, options);
 }
 
-export const toSource = takes("toSource", 1, toSourceImpl) as unknown as typeof C.toSource;
-export const parseSource = takes("parseSource", "2 mode allowFunctions maxNodes maxDepth", parseSourceImpl) as unknown as typeof C.parseSource;
+export const toSource = /* @__PURE__ */ takes("toSource", 1, toSourceImpl) as unknown as typeof C.toSource;
+export const parseSource = /* @__PURE__ */ takes("parseSource", "2 mode allowFunctions maxNodes maxDepth", parseSourceImpl) as unknown as typeof C.parseSource;

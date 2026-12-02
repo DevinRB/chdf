@@ -1,8 +1,8 @@
-// chdf/model: declarative semantic model over a chdf catalog (spec §3.2, §4.3, §5.6; decision 0082).
+// Declarative semantic model over a chdf catalog (spec §3.2, §4.3, §5.6; decisions 0082, 0097).
 //
-// Pure, zero run-time dependencies, L10-clean. Everything here expands to core chdf plan nodes
-// (§3.1 rule 7) so planHash(), canonicalize(), toSource(), pass 1/2, roles, and differential tests
-// apply without any new IR node kind.
+// Pure, zero run-time dependencies, L10-clean, tree-shakeable when unused. Everything here
+// expands to core chdf plan nodes (§3.1 rule 7) so planHash(), canonicalize(), toSource(),
+// pass 1/2, roles, and differential tests apply without any new IR node kind.
 
 import type {
   AggRecord,
@@ -333,8 +333,8 @@ interface ModelInternals {
   readonly ordered: readonly ModelTableEntry[];
 }
 
-const MODELS = new WeakMap<object, ModelInternals>();
-const TABLE_ENTRIES = new WeakMap<object, { readonly model: ModelInternals; readonly entry: ModelTableEntry }>();
+const MODELS = /* @__PURE__ */ new WeakMap<object, ModelInternals>();
+const TABLE_ENTRIES = /* @__PURE__ */ new WeakMap<object, { readonly model: ModelInternals; readonly entry: ModelTableEntry }>();
 
 const tableKey = (database: string, table: string): string => `${database}.${table}`;
 
@@ -844,10 +844,10 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
 
 // ---- validated JSON request-as-data (L8, L11; #168 Part 5) ---------------------------------
 
-const REQUEST_KEYS = new Set(["from", "by", "measures", "rollup", "where", "last", "every", "on", "tz", "orderBy", "limit", "offset"]);
-const WHERE_KEYS = new Set(["col", "op", "value", "values", "low", "high"]);
-const ORDER_KEYS = new Set(["by", "dir", "nulls"]);
-const WHERE_OPS = new Set<WhereOp>(["eq", "ne", "lt", "lte", "gt", "gte", "in", "isNull", "notNull", "contains", "startsWith", "endsWith", "between"]);
+const REQUEST_KEYS = /* @__PURE__ */ new Set(["from", "by", "measures", "rollup", "where", "last", "every", "on", "tz", "orderBy", "limit", "offset"]);
+const WHERE_KEYS = /* @__PURE__ */ new Set(["col", "op", "value", "values", "low", "high"]);
+const ORDER_KEYS = /* @__PURE__ */ new Set(["by", "dir", "nulls"]);
+const WHERE_OPS = /* @__PURE__ */ new Set<WhereOp>(["eq", "ne", "lt", "lte", "gt", "gte", "in", "isNull", "notNull", "contains", "startsWith", "endsWith", "between"]);
 
 function checkStringList(val: unknown, what: string): readonly string[] {
   if (!Array.isArray(val) || !val.every((v) => typeof v === "string" && v.length > 0)) {
@@ -1311,9 +1311,9 @@ function internalsOf(model: unknown, what: string): ModelInternals {
   return found ?? fail("E-TYPE", `${what} requires a SemanticModel created by createModel().`);
 }
 
-// ---- public exports of `chdf/model` --------------------------------------------------------
+// ---- public semantic model exports (exported from `chdf`, decision 0097) -------------------
 
-export const createModel = takes("createModel", 2, createModelImpl) as unknown as {
+export const createModel = /* @__PURE__ */ takes("createModel", 2, createModelImpl) as unknown as {
   <C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
     source: Catalog<C>,
     overlay?: ModelOverlay<C>,
@@ -1324,7 +1324,7 @@ export const createModel = takes("createModel", 2, createModelImpl) as unknown a
   ): SemanticModel<CatalogOfFrames<M>, Sem>;
 };
 
-export const summarize = takes("summarize", 2, (first: unknown, second?: unknown): unknown => {
+export const summarize = /* @__PURE__ */ takes("summarize", 2, (first: unknown, second?: unknown): unknown => {
   if (isFrame(first)) return summarizeImpl(first as Fr, second as SummarizeSpec<any, any, any>);
   if (first !== null && typeof first === "object" && TABLE_ENTRIES.has(first)) {
     const { model, entry } = TABLE_ENTRIES.get(first)!;
@@ -1340,7 +1340,7 @@ export const summarize = takes("summarize", 2, (first: unknown, second?: unknown
   <S extends Schema>(spec: SummarizeSpec<S>): (frame: Frame<S>) => Frame<Schema>;
 };
 
-export const rollup = takes("rollup", 2, (first?: unknown, second?: unknown): unknown => {
+export const rollup = /* @__PURE__ */ takes("rollup", 2, (first?: unknown, second?: unknown): unknown => {
   if (isFrame(first)) return rollupImpl(first as Fr, second as RollupSpec<any>);
   if (first !== null && typeof first === "object" && TABLE_ENTRIES.has(first)) {
     const { model, entry } = TABLE_ENTRIES.get(first)!;
@@ -1356,15 +1356,15 @@ export const rollup = takes("rollup", 2, (first?: unknown, second?: unknown): un
   <S extends Schema>(spec?: RollupSpec<S>): (frame: Frame<S>) => Frame<Schema>;
 };
 
-export const validateRequest = takes("validateRequest", 3, (model: unknown, raw: unknown, policy?: RequestPolicy): AnalyticalRequest =>
+export const validateRequest = /* @__PURE__ */ takes("validateRequest", 3, (model: unknown, raw: unknown, policy?: RequestPolicy): AnalyticalRequest =>
   validateRequestImpl(internalsOf(model, "validateRequest()"), raw, policy),
 ) as (model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy) => AnalyticalRequest;
 
-export const fromRequest = takes("fromRequest", 3, (model: unknown, raw: unknown, policy?: RequestPolicy): Frame<Schema> =>
+export const fromRequest = /* @__PURE__ */ takes("fromRequest", 3, (model: unknown, raw: unknown, policy?: RequestPolicy): Frame<Schema> =>
   fromRequestImpl(internalsOf(model, "fromRequest()"), raw, policy) as unknown as Frame<Schema>,
 ) as (model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy) => Frame<Schema>;
 
-export const semanticOverlay = takes("semanticOverlay", 2, (source: unknown, overlay: unknown): readonly TableSemanticsOverlay[] =>
+export const semanticOverlay = /* @__PURE__ */ takes("semanticOverlay", 2, (source: unknown, overlay: unknown): readonly TableSemanticsOverlay[] =>
   serializeInternals(buildInternals(source, overlay)),
 ) as {
   <C extends CatalogTypes>(source: Catalog<C>, overlay: ModelOverlay<C>): readonly TableSemanticsOverlay[];
