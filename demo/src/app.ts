@@ -90,6 +90,7 @@ const SHORTCUT_SUGGEST = IS_MAC ? "⌥Esc" : "Ctrl+Space";
 const SHORTCUT_SUGGEST_TITLE = IS_MAC
   ? "Trigger TypeScript autocomplete (⌥Esc or ⌘I)"
   : "Trigger TypeScript autocomplete (Ctrl+Space, Alt+Esc, or Ctrl+I)";
+const SHORTCUT_AVAILABLE = IS_MAC ? "⌘K" : "Ctrl+K";
 const SHORTCUT_RUN = IS_MAC ? "⌘↵" : "Ctrl+↵";
 
 const STORAGE_THEME_KEY = "chdf.playground.theme";
@@ -785,6 +786,9 @@ class PlaygroundApp {
   #elPanelSeal!: HTMLElement;
   #elDoctorModal!: HTMLElement;
   #elDoctorBody!: HTMLElement;
+  #elAvailableModal!: HTMLElement;
+  #elAvailableSearch!: HTMLInputElement;
+  #elAvailableBody!: HTMLElement;
 
   #compileDebounce: number | null = null;
 
@@ -891,6 +895,8 @@ class PlaygroundApp {
           <div class="editor-toolbar">
             <span class="dataset-label" id="dataset-label">default.uk_price_paid</span>
             <div class="toolbar-spacer"></div>
+            <button type="button" class="link-btn" data-testid="available-btn" id="available-btn" title="Show available tables, columns, models, and helpers (${SHORTCUT_AVAILABLE})">Available <span class="kbd-hint">${SHORTCUT_AVAILABLE}</span></button>
+            <span class="topbar-dot" aria-hidden="true">·</span>
             <button type="button" class="link-btn" id="autocomplete-btn" title="${SHORTCUT_SUGGEST_TITLE}">Autocomplete <span class="kbd-hint">${SHORTCUT_SUGGEST}</span></button>
             <button type="button" class="btn btn-danger btn-sm" data-testid="cancel-btn" id="cancel-btn" style="display:none">Cancel</button>
             <button type="button" class="btn btn-primary" data-testid="run-btn" id="run-btn">Run Live <span class="kbd-hint">${SHORTCUT_RUN}</span></button>
@@ -937,6 +943,20 @@ class PlaygroundApp {
           <div class="modal-body" id="doctor-body"></div>
         </div>
       </div>
+
+      <div class="modal-backdrop hidden" data-testid="available-modal" id="available-modal" role="dialog" aria-modal="true" aria-labelledby="available-modal-title">
+        <div class="modal modal-wide">
+          <div class="modal-header">
+            <h2 class="modal-title" id="available-modal-title">What’s Available</h2>
+            <span class="available-hint">Click any item to insert at cursor · Esc to close</span>
+            <button type="button" class="btn btn-sm" id="available-close-btn">Close</button>
+          </div>
+          <div class="available-search-bar">
+            <input type="search" class="available-search" data-testid="available-search" id="available-search" placeholder="Filter models, tables, columns, values, or verbs…" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="modal-body available-body" id="available-body"></div>
+        </div>
+      </div>
     `;
 
     this.#elTopbar = this.#root.querySelector("#topbar")!;
@@ -962,6 +982,9 @@ class PlaygroundApp {
     this.#elPanelSeal = this.#root.querySelector("#panel-seal")!;
     this.#elDoctorModal = this.#root.querySelector("#doctor-modal")!;
     this.#elDoctorBody = this.#root.querySelector("#doctor-body")!;
+    this.#elAvailableModal = this.#root.querySelector("#available-modal")!;
+    this.#elAvailableSearch = this.#root.querySelector("#available-search")!;
+    this.#elAvailableBody = this.#root.querySelector("#available-body")!;
 
     this.#wireTopbarEvents();
     this.#wireResizer();
@@ -1042,6 +1065,13 @@ class PlaygroundApp {
     proxyToggle.addEventListener("change", resetLocalConn);
 
     // Editor toolbar
+    const availableBtn = this.#root.querySelector("#available-btn")!;
+    availableBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+    availableBtn.addEventListener("click", () => {
+      this.#openAvailableModal();
+    });
     const autocompleteBtn = this.#root.querySelector("#autocomplete-btn")!;
     autocompleteBtn.addEventListener("mousedown", (e) => {
       e.preventDefault();
@@ -1097,9 +1127,35 @@ class PlaygroundApp {
     this.#elDoctorModal.addEventListener("click", (e) => {
       if (e.target === this.#elDoctorModal) this.#elDoctorModal.classList.add("hidden");
     });
+
+    const closeAvailable = (): void => {
+      this.#elAvailableModal.classList.add("hidden");
+      this.#editor?.focus();
+    };
+    this.#root.querySelector("#available-close-btn")!.addEventListener("click", closeAvailable);
+    this.#elAvailableModal.addEventListener("click", (e) => {
+      if (e.target === this.#elAvailableModal) closeAvailable();
+    });
+    this.#elAvailableSearch.addEventListener("input", () => {
+      this.#renderAvailableBody(this.#elAvailableSearch.value);
+    });
+
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !this.#elDoctorModal.classList.contains("hidden")) {
-        this.#elDoctorModal.classList.add("hidden");
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (this.#elAvailableModal.classList.contains("hidden")) {
+          this.#openAvailableModal();
+        } else {
+          closeAvailable();
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        if (!this.#elAvailableModal.classList.contains("hidden")) {
+          closeAvailable();
+        } else if (!this.#elDoctorModal.classList.contains("hidden")) {
+          this.#elDoctorModal.classList.add("hidden");
+        }
       }
     });
   }
@@ -1117,6 +1173,9 @@ class PlaygroundApp {
       },
       onRun: () => {
         void this.#runCurrent();
+      },
+      onOpenAvailable: () => {
+        this.#openAvailableModal();
       },
       onDiagnostics: (diags) => {
         this.#diagnostics = diags;
@@ -2536,9 +2595,10 @@ class PlaygroundApp {
     }
 
     const thead = `<thead><tr>${colMeta
-      .map(({ col, badge, right }) => {
+      .map(({ col, badge, right, showBar }) => {
         const spark = sparklines.get(col.name) ?? "";
-        return `<th class="${right ? "align-right" : ""}" title="${escHtml(`${col.name}: ${badge.full}`)}"><span class="th-head-row"><span class="th-name">${escHtml(col.name)}</span>${spark}</span><span class="th-type">${escHtml(badge.short)}</span></th>`;
+        const cls = [right ? "align-right" : "", showBar ? "has-bar" : "", spark ? "has-spark" : ""].filter(Boolean).join(" ");
+        return `<th class="${cls}" title="${escHtml(`${col.name}: ${badge.full}`)}"><span class="th-head-row"><span class="th-name">${escHtml(col.name)}</span>${spark}</span><span class="th-type">${escHtml(badge.short)}</span></th>`;
       })
       .join("")}</tr></thead>`;
 
@@ -3242,6 +3302,264 @@ class PlaygroundApp {
       void copyText(report.text, e.currentTarget as HTMLButtonElement);
     });
     this.#renderConsolePanel();
+  }
+
+  // ---- What's Available Modal (Cmd/Ctrl+K) ----------------------------------
+
+  #openAvailableModal(): void {
+    this.#elAvailableModal.classList.remove("hidden");
+    this.#elAvailableSearch.value = "";
+    this.#renderAvailableBody("");
+    window.setTimeout(() => {
+      this.#elAvailableSearch.focus();
+    }, 10);
+  }
+
+  #renderAvailableBody(rawFilter: string): void {
+    const q = rawFilter.trim().toLowerCase();
+    const matches = (...parts: (string | undefined)[]): boolean => {
+      if (!q) return true;
+      return parts.some((p) => p && p.toLowerCase().includes(q));
+    };
+
+    const sections: string[] = [];
+
+    // 1. Active Semantic Models defined in the current editor
+    const models = this.#compileOutcome?.models ?? [];
+    if (models.length > 0) {
+      const cards: string[] = [];
+      for (const m of models) {
+        for (const tbl of m.tables) {
+          const hasModelItems = tbl.measures.length > 0 || tbl.dimensions.length > 0 || tbl.relations.length > 0;
+          if (!hasModelItems) continue;
+          const fullName = `${tbl.database}.${tbl.table}`;
+          const mItems = tbl.measures.filter((x) => matches(fullName, x.name, x.description, x.unit, "measure"));
+          const dItems = tbl.dimensions.filter((x) => matches(fullName, x.name, x.description, "dimension"));
+          const rItems = tbl.relations.filter((x) => matches(fullName, x.name, x.to, x.expect, "relation"));
+          if (!matches(fullName, "model") && mItems.length === 0 && dItems.length === 0 && rItems.length === 0) continue;
+
+          const showMeasures = mItems.length > 0 ? mItems : tbl.measures;
+          const showDims = dItems.length > 0 ? dItems : tbl.dimensions;
+          const showRels = rItems.length > 0 ? rItems : tbl.relations;
+
+          cards.push(`
+            <div class="avail-card">
+              <div class="avail-card-head">
+                <span class="avail-card-title">${escHtml(fullName)}</span>
+                <span class="avail-card-meta">Semantic model table</span>
+              </div>
+              ${
+                showMeasures.length
+                  ? `<div class="avail-group"><span class="avail-group-label">Measures</span><div class="avail-chips">${showMeasures
+                      .map(
+                        (ms) =>
+                          `<button type="button" class="avail-chip" data-insert="${escHtml(JSON.stringify(ms.name))}" title="${escHtml(ms.description ?? `Insert measure "${ms.name}"`)}"><span class="avail-chip-name">${escHtml(ms.name)}</span>${ms.unit ? `<span class="avail-chip-meta">${escHtml(ms.unit)}</span>` : ""}</button>`,
+                      )
+                      .join("")}</div></div>`
+                  : ""
+              }
+              ${
+                showDims.length
+                  ? `<div class="avail-group"><span class="avail-group-label">Dimensions</span><div class="avail-chips">${showDims
+                      .map(
+                        (dm) =>
+                          `<button type="button" class="avail-chip" data-insert="${escHtml(JSON.stringify(dm.name))}" title="${escHtml(dm.description ?? `Insert dimension "${dm.name}"`)}"><span class="avail-chip-name">${escHtml(dm.name)}</span></button>`,
+                      )
+                      .join("")}</div></div>`
+                  : ""
+              }
+              ${
+                showRels.length
+                  ? `<div class="avail-group"><span class="avail-group-label">Relations</span><div class="avail-chips">${showRels
+                      .map(
+                        (rl) =>
+                          `<button type="button" class="avail-chip" data-insert="${escHtml(JSON.stringify(rl.name))}" title="Join ${escHtml(rl.expect)} to ${escHtml(rl.to)}"><span class="avail-chip-name">${escHtml(rl.name)}</span><span class="avail-chip-meta">→ ${escHtml(rl.to)} (${escHtml(rl.expect)})</span></button>`,
+                      )
+                      .join("")}</div></div>`
+                  : ""
+              }
+            </div>
+          `);
+        }
+      }
+      if (cards.length > 0) {
+        sections.push(`
+          <section class="avail-section">
+            <div class="avail-section-title">Active Semantic Model</div>
+            ${cards.join("")}
+          </section>
+        `);
+      }
+    }
+
+    // 2. Current Query Columns in scope
+    const fields = this.#compileOutcome?.info?.fields ?? [];
+    if (fields.length > 0) {
+      const matchedFields = fields.filter((f) => {
+        const vals = f.domain?.list?.values.map((v) => v.value ?? "").join(" ") ?? "";
+        return matches(f.name, f.typeText, vals, "column", "query");
+      });
+      if (matchedFields.length > 0) {
+        const chipsHtml = matchedFields
+          .map((f) => {
+            const b = formatTypeBadge(f.typeText ?? "");
+            const closed = f.domain?.list?.standing === "closed" ? f.domain.list.values.map((v) => v.value).filter((v): v is string => v !== null) : [];
+            const valsHtml = closed.length
+              ? `<div class="avail-enum-row">${closed
+                  .slice(0, 8)
+                  .map(
+                    (v) =>
+                      `<button type="button" class="avail-val-chip" data-insert="${escHtml(JSON.stringify(v))}" title="Insert allowed value ${escHtml(JSON.stringify(v))}">${escHtml(v)}</button>`,
+                  )
+                  .join("")}${closed.length > 8 ? `<span class="avail-chip-meta">+${closed.length - 8} more</span>` : ""}</div>`
+              : "";
+            return `
+              <div class="avail-col-item">
+                <button type="button" class="avail-chip" data-insert="${escHtml(JSON.stringify(f.name))}" title="Insert column name ${escHtml(JSON.stringify(f.name))}">
+                  <span class="avail-chip-name">${escHtml(f.name)}</span>
+                  <span class="avail-chip-meta">${escHtml(b.short)}</span>
+                </button>
+                ${valsHtml}
+              </div>
+            `;
+          })
+          .join("");
+        sections.push(`
+          <section class="avail-section">
+            <div class="avail-section-title">Current Query Columns (${matchedFields.length})</div>
+            <div class="avail-col-grid">${chipsHtml}</div>
+          </section>
+        `);
+      }
+    }
+
+    // 3. Catalog Tables & their columns
+    const primaryTbl = this.#compileOutcome?.primaryTable?.table;
+    const sortedTables = [...playgroundSnapshot.tables].sort((a, b) => {
+      if (a.table === primaryTbl) return -1;
+      if (b.table === primaryTbl) return 1;
+      const ra = a.rows ? BigInt(a.rows) : 0n;
+      const rb = b.rows ? BigInt(b.rows) : 0n;
+      return rb > ra ? 1 : rb < ra ? -1 : a.table.localeCompare(b.table);
+    });
+    const tableCards: string[] = [];
+    for (const tbl of sortedTables) {
+      const tableMatches = matches(tbl.table, tbl.database, tbl.sortingKey.join(" "), "table");
+      const matchedCols = tbl.columns.filter((c) => {
+        const vals = c.domain.list?.values.map((v) => v.value ?? "").join(" ") ?? "";
+        return matches(c.name, c.typeText, vals);
+      });
+      if (!tableMatches && matchedCols.length === 0) continue;
+      const showCols = q && !tableMatches ? matchedCols : tbl.columns.slice(0, 14);
+      const hiddenCount = q && !tableMatches ? 0 : Math.max(0, tbl.columns.length - showCols.length);
+      const sk = tbl.sortingKey.length ? `Key: (${tbl.sortingKey.join(", ")})` : tbl.engine;
+      tableCards.push(`
+        <div class="avail-card">
+          <div class="avail-card-head">
+            <button type="button" class="avail-table-btn" data-insert="${escHtml(`db.${tbl.database}.${tbl.table}`)}" title="Insert db.${escHtml(tbl.database)}.${escHtml(tbl.table)}">db.${escHtml(tbl.database)}.<strong>${escHtml(tbl.table)}</strong></button>
+            <span class="avail-card-meta">${escHtml(formatTableRowCount(tbl.rows))} rows · ${escHtml(sk)}</span>
+          </div>
+          <div class="avail-chips">
+            ${showCols
+              .map((c) => {
+                const b = formatTypeBadge(c.typeText);
+                const keyMark = c.keys.sorting ? " ★" : "";
+                return `<button type="button" class="avail-chip" data-insert="${escHtml(c.name)}" title="${escHtml(`${c.name}: ${b.full}${c.keys.sorting ? " (sorting key)" : ""}`)}"><span class="avail-chip-name">${escHtml(c.name)}${keyMark}</span><span class="avail-chip-meta">${escHtml(b.short)}</span></button>`;
+              })
+              .join("")}
+            ${hiddenCount > 0 ? `<span class="avail-chip-meta">+${hiddenCount} more cols (search to filter)</span>` : ""}
+          </div>
+        </div>
+      `);
+    }
+    if (tableCards.length > 0) {
+      sections.push(`
+        <section class="avail-section">
+          <div class="avail-section-title">Catalog Tables</div>
+          ${tableCards.join("")}
+        </section>
+      `);
+    }
+
+    // 4. Plain-English Verbs & Helpers Reference
+    const helperGroups: readonly {
+      readonly group: string;
+      readonly items: readonly { readonly label: string; readonly insert: string; readonly desc: string }[];
+    }[] = [
+      {
+        group: "Filter & Shape",
+        items: [
+          { label: ".filter((r) => ...)", insert: '.filter((r) => r.)', desc: "Keep rows matching typed predicates (eq, ge, isIn, contains)" },
+          { label: ".select(...cols)", insert: '.select("")', desc: "Pick output columns or rename via { alias: 'col' }" },
+          { label: ".assign((r) => ({ ... }))", insert: ".assign((r) => ({  }))", desc: "Add computed columns while keeping existing ones" },
+          { label: ".sortBy(desc(...))", insert: '.sortBy(desc(""))', desc: "Order rows explicitly with deterministic nulls" },
+          { label: ".limit(n)", insert: ".limit(20)", desc: "Cap returned rows" },
+        ],
+      },
+      {
+        group: "Aggregate & Semantic Models",
+        items: [
+          { label: ".groupBy(...).agg(...)", insert: '.groupBy("")\n  .agg((r) => ({ n: count() }))', desc: "Group rows and compute aggregates (narrows schema)" },
+          { label: "createModel(conn, { ... })", insert: "createModel(conn, {\n  default: {\n    \n  },\n})", desc: "Define reusable measures, derived dimensions, and relations" },
+          { label: "summarize(table, { by, measures })", insert: 'summarize(, { by: [""], measures: [""] })', desc: "Query a model table by named dimensions and measures" },
+          { label: "rollup(frame, { by })", insert: 'rollup(, { by: [""] })', desc: "Safely re-aggregate additive and ratio measures (Σnum / Σden)" },
+          { label: "fromRequest(model, req, policy)", insert: "fromRequest(, , )", desc: "Validate and compile a governed JSON analytical request" },
+        ],
+      },
+      {
+        group: "Time Series, Discovery & Safety",
+        items: [
+          { label: ".resample('1y', { on, tz })", insert: '.resample("1y", { on: "", tz: "UTC" })', desc: "Bucket timestamps into calendar or fixed windows" },
+          { label: "ts.rollingStats({ on, by, value, window })", insert: '.pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))', desc: "Causal rolling mean, std, min, and max" },
+          { label: ".values('col', { limit: 10 })", insert: '.values("", { limit: 10 })', desc: "Bounded distinct value counts with completeness metadata" },
+          { label: ".describe({ columns, top: 3 })", insert: '.describe({ columns: [""], top: 3 })', desc: "Bounded column profile (nulls, distinct, min, max, top)" },
+          { label: ".expect(law.unique(...))", insert: '.expect(law.unique(""))', desc: "Prove or check uniqueness, non-null, and causal laws" },
+          { label: "param('name', t.String)", insert: 'param("name", t.String)', desc: "Typed out-of-band query parameter (SQL-injection proof)" },
+        ],
+      },
+    ];
+
+    const matchedHelpers: string[] = [];
+    for (const grp of helperGroups) {
+      const items = grp.items.filter((it) => matches(grp.group, it.label, it.desc, "verb", "helper"));
+      if (items.length === 0) continue;
+      matchedHelpers.push(`
+        <div class="avail-card">
+          <div class="avail-card-head"><span class="avail-card-title">${escHtml(grp.group)}</span></div>
+          <div class="avail-verb-list">
+            ${items
+              .map(
+                (it) =>
+                  `<button type="button" class="avail-verb-row" data-insert="${escHtml(it.insert)}"><code class="avail-verb-code">${escHtml(it.label)}</code><span class="avail-verb-desc">${escHtml(it.desc)}</span></button>`,
+              )
+              .join("")}
+          </div>
+        </div>
+      `);
+    }
+    if (matchedHelpers.length > 0) {
+      sections.push(`
+        <section class="avail-section">
+          <div class="avail-section-title">Common Verbs &amp; Helpers</div>
+          ${matchedHelpers.join("")}
+        </section>
+      `);
+    }
+
+    this.#elAvailableBody.innerHTML =
+      sections.join("") || `<div class="prov-empty">Nothing matched “${escHtml(rawFilter)}”.</div>`;
+
+    this.#elAvailableBody.querySelectorAll<HTMLButtonElement>("[data-insert]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const snippet = btn.dataset["insert"];
+        this.#elAvailableModal.classList.add("hidden");
+        if (snippet) {
+          this.#editor.insertText(snippet);
+        } else {
+          this.#editor.focus();
+        }
+      });
+    });
   }
 
   // ---- Debug Hook (Read-Only Getters for E2E Verification) ------------------

@@ -90,17 +90,6 @@ export const SANDBOX_ENV_DTS = `import type {
 import type { seal as _seal } from "chdf/seal";
 import type { Playground } from "./playground.catalog";
 
-interface _CreateModelFn {
-  <C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
-    source: Catalog<C>,
-    overlay?: ModelOverlay<NoInfer<C>>,
-  ): SemanticModel<C, Sem>;
-  <M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
-    source: M,
-    overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>,
-  ): SemanticModel<CatalogOfFrames<M>, Sem>;
-}
-
 declare global {
   /** Connected or offline playground Connection over the curated ClickHouse Playground catalog. */
   const conn: Connection<Playground>;
@@ -141,9 +130,26 @@ declare global {
   const exact: typeof _exact;
   /** Zero-network local execution over a fetched Table. */
   const toLocal: typeof _toLocal;
-  /** Build a declarative semantic model with governed measures, dimensions, and m:1 relations. */
-  const createModel: _CreateModelFn;
-  const defineModel: _CreateModelFn;
+  /** Define a reusable semantic model with governed measures, derived dimensions, and m:1 relations. */
+  function createModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
+    source: Catalog<C>,
+    overlay?: ModelOverlay<NoInfer<C>>,
+  ): SemanticModel<C, Sem>;
+  /** Define a reusable semantic model over a nested record of chdf frames. */
+  function createModel<
+    M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
+    Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
+  >(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
+  /** Alias for \`createModel\`: define a reusable semantic model with governed measures, dimensions, and relations. */
+  function defineModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
+    source: Catalog<C>,
+    overlay?: ModelOverlay<NoInfer<C>>,
+  ): SemanticModel<C, Sem>;
+  /** Alias for \`createModel\`: define a reusable semantic model over a nested record of chdf frames. */
+  function defineModel<
+    M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
+    Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
+  >(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
   /** Expand a declarative summary over a Frame or SemanticTable. */
   const summarize: typeof _summarize;
   /** Role-driven safe roll-up re-aggregating ratios as Σnum/Σden. */
@@ -286,6 +292,127 @@ function formatTagInfo(tag: TsJSDocTagInfo): string {
   return body ? `*@${tag.name}* — ${body}` : `*@${tag.name}*`;
 }
 
+function extractQuotedLiterals(src: string): readonly string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /"([^"]+)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const val = m[1]!;
+    if (!seen.has(val)) {
+      seen.add(val);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function summarizeSemanticModelHover(cleanedDisplay: string): string | null {
+  if (!cleanedDisplay.includes("SemanticModel<") && !cleanedDisplay.includes("SemanticTable<")) return null;
+  const measuresMatch = /readonly measures:\s*([^;}\n]+)/.exec(cleanedDisplay);
+  const dimsMatch = /readonly dimensions:\s*([^;}\n]+)/.exec(cleanedDisplay);
+  const relsMatch = /readonly relations:\s*([^;}\n]+)/.exec(cleanedDisplay);
+  const measures = measuresMatch ? extractQuotedLiterals(measuresMatch[1]!) : [];
+  const dims = dimsMatch ? extractQuotedLiterals(dimsMatch[1]!) : [];
+  const rels = relsMatch ? extractQuotedLiterals(relsMatch[1]!) : [];
+  const lines: string[] = [
+    cleanedDisplay.includes("SemanticTable<") ? "**Semantic Table**" : "**Semantic Model**",
+  ];
+  if (measures.length) lines.push(`- **Measures:** ${measures.map((x) => `\`${x}\``).join(", ")}`);
+  if (dims.length) lines.push(`- **Dimensions:** ${dims.map((x) => `\`${x}\``).join(", ")}`);
+  if (rels.length) lines.push(`- **Relations:** ${rels.map((x) => `\`${x}\``).join(", ")}`);
+  return lines.length > 1 ? lines.join("\n") : null;
+}
+
+function replaceBalancedGeneric(
+  text: string,
+  name: string,
+  formatInner: (inner: string) => string,
+): string {
+  const re = new RegExp(`\\b${name}<`, "g");
+  let out = "";
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const start = m.index;
+    const openIdx = start + name.length;
+    let depth = 0;
+    let i = openIdx;
+    for (; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "<") depth++;
+      else if (ch === ">") {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    if (depth !== 0) break;
+    out += text.slice(pos, start) + formatInner(text.slice(openIdx + 1, i));
+    pos = i + 1;
+    re.lastIndex = pos;
+  }
+  return out + text.slice(pos);
+}
+
+function stripMethodTypeParams(text: string): string {
+  const re = /(\b[A-Za-z_]\w*)\s*</g;
+  let out = "";
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    let depth = 0;
+    let i = openIdx;
+    for (; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "<") depth++;
+      else if (ch === ">") {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    if (depth !== 0) break;
+    // Strip generic parameter list only when immediately followed by `(` (function/method call signature)
+    if (text[i + 1] === "(" && i - openIdx >= 6) {
+      out += text.slice(pos, m.index + m[1]!.length);
+      pos = i + 1;
+      re.lastIndex = pos;
+    }
+  }
+  return out + text.slice(pos);
+}
+
+function simplifyTypeSignature(cleanedDisplay: string): string {
+  let s = cleanedDisplay.replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  // Strip verbose TS declaration prefixes
+  s = s
+    .replace(/^\((?:property|parameter|local var|var|const|let)\)\s+/, "")
+    .replace(/^\(method\)\s+/, "")
+    .replace(/^(?:const|var|let|function)\s+/, "");
+  // Unwrap RowExpr<T> / AggExpr<T> / Expr<T> / NoInfer<T> wrappers into plain ClickHouse types
+  s = replaceBalancedGeneric(s, "RowExpr", (inner) => inner.trim());
+  s = replaceBalancedGeneric(s, "AggExpr", (inner) => inner.trim());
+  s = replaceBalancedGeneric(s, "Expr", (inner) => inner.trim());
+  s = replaceBalancedGeneric(s, "NoInfer", (inner) => inner.trim());
+  // Collapse huge structural container types into concise names
+  s = replaceBalancedGeneric(s, "Frame", () => "Frame");
+  s = replaceBalancedGeneric(s, "CatalogTable", () => "Table");
+  s = replaceBalancedGeneric(s, "SemanticTable", () => "SemanticTable");
+  s = replaceBalancedGeneric(s, "SemanticModel", () => "SemanticModel");
+  s = replaceBalancedGeneric(s, "ModelOverlay", () => "ModelOverlay");
+  s = replaceBalancedGeneric(s, "CatalogOfFrames", () => "Catalog");
+  s = replaceBalancedGeneric(s, "Catalog", () => "Catalog");
+  s = replaceBalancedGeneric(s, "Connection", () => "Connection");
+  s = replaceBalancedGeneric(s, "RowOf", () => "Row");
+  // Strip intimidating TypeScript generic parameter lists on verbs like `select<const K extends ...>(`
+  s = stripMethodTypeParams(s);
+  if (s.length > 120) {
+    s = `${s.slice(0, 117)}…`;
+  }
+  return s;
+}
+
 function registerCleanHoverProvider(): void {
   monaco.languages.registerHoverProvider("typescript", {
     async provideHover(model, position): Promise<monaco.languages.Hover | null> {
@@ -301,14 +428,20 @@ function registerCleanHoverProvider(): void {
         const cleanedDisplay = cleanTsHoverText(rawDisplay).trim();
         const docText = partsToString(info.documentation).trim();
         const tagsText = info.tags?.length ? info.tags.map(formatTagInfo).join("\n\n") : "";
+        const modelSummary = summarizeSemanticModelHover(cleanedDisplay);
+        const quietSig = simplifyTypeSignature(cleanedDisplay);
 
+        // Human-first layout: plain-English summary & catalog docs on top, concise type quietly below.
         const contents: monaco.IMarkdownString[] = [];
-        if (cleanedDisplay) {
-          contents.push({ value: `\`\`\`typescript\n${cleanedDisplay}\n\`\`\`` });
+        if (modelSummary) {
+          contents.push({ value: modelSummary });
         }
         const docParts = [docText, tagsText].filter(Boolean).join("\n\n");
         if (docParts) {
           contents.push({ value: docParts });
+        }
+        if (quietSig && !modelSummary) {
+          contents.push({ value: `\`${quietSig}\`` });
         }
         if (contents.length === 0) return null;
 
@@ -528,18 +661,26 @@ function convertTsCompletionKind(kind: string): monaco.languages.CompletionItemK
   }
 }
 
-function cleanCompletionDetail(rawDisplay: string, entryName: string): string {
+function cleanCompletionDetail(rawDisplay: string, entryName: string, docText: string): string {
+  // For catalog tables, prefer concise table summary (`30.2M rows · ReplicatedMergeTree`) from JSDoc.
+  if (rawDisplay.includes("CatalogTable<") && docText) {
+    const firstLine = docText.split("\n")[0]?.replace(/`/g, "").trim() ?? "";
+    const parts = firstLine.split("·").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      return parts.slice(1).join(" · ");
+    }
+  }
   const cleaned = cleanTsHoverText(rawDisplay).replace(/\s+/g, " ").trim();
   if (!cleaned) return "";
-  // Strip verbose TS prefix like `(property) price: ` or `(parameter) r: ` for concise inline display.
-  let concise = cleaned
-    .replace(/^\((?:property|parameter|local var|var|const|let)\)\s+[^:]+:\s*/, "")
-    .replace(/^\(method\)\s+/, "");
-  // Collapse huge `Frame<{ ... }>.method(` receiver schemas into `Frame.method(` for single-line clarity.
-  concise = concise.replace(/^Frame<\{[\s\S]*?\}>\./, "Frame.");
-  concise = concise.replace(/^CatalogTable<\{[\s\S]*?\}>$/, `CatalogTable<${entryName}>`);
-  if (concise.length > 110) {
-    concise = `${concise.slice(0, 107)}…`;
+  let concise = simplifyTypeSignature(cleaned);
+  // Drop leading `<name>: ` when the completion row already shows `<name>` on the left.
+  const namePrefix = `${entryName}: `;
+  if (concise.startsWith(namePrefix)) {
+    concise = concise.slice(namePrefix.length);
+  }
+  if (concise === entryName) return "";
+  if (concise.length > 76) {
+    concise = `${concise.slice(0, 73)}…`;
   }
   return concise;
 }
@@ -671,15 +812,20 @@ function registerCleanCompletionProvider(): void {
 
         const rawDisplay = partsToString(details.displayParts);
         const cleanedFull = cleanTsHoverText(rawDisplay).trim();
-        const detail = cleanCompletionDetail(rawDisplay, details.name);
         const docText = partsToString(details.documentation).trim();
+        const detail = cleanCompletionDetail(rawDisplay, details.name, docText);
         const tagsText = details.tags?.length ? details.tags.map(formatTagInfo).join("\n\n") : "";
+        const modelSummary = summarizeSemanticModelHover(cleanedFull);
+        const quietSig = simplifyTypeSignature(cleanedFull);
         const docSections: string[] = [];
-        if (cleanedFull && cleanedFull !== details.name) {
-          docSections.push(`\`\`\`typescript\n${cleanedFull}\n\`\`\``);
-        }
+        if (modelSummary) docSections.push(modelSummary);
         if (docText) docSections.push(docText);
         if (tagsText) docSections.push(tagsText);
+        const isDuplicateFieldSig = Boolean(detail) && (quietSig === detail || quietSig === `${details.name}: ${detail}`);
+        const isCatalogTable = rawDisplay.includes("CatalogTable<");
+        if (quietSig && quietSig !== details.name && !modelSummary && !isDuplicateFieldSig && !isCatalogTable) {
+          docSections.push(`\`${quietSig}\``);
+        }
 
         return {
           ...item,
@@ -859,6 +1005,7 @@ export interface CreateEditorOptions {
   readonly theme: "light" | "dark";
   readonly onChange: (code: string) => void;
   readonly onRun: () => void;
+  readonly onOpenAvailable?: () => void;
   readonly onDiagnostics?: (diagnostics: readonly EditorDiagnostic[]) => void;
 }
 
@@ -984,6 +1131,13 @@ export function createEditor(container: HTMLElement, options: CreateEditorOption
   editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Escape, openSuggest);
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, openSuggest);
   editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.KeyI, openSuggest);
+
+  // Cmd/Ctrl+K opens the plain-English "What's Available" explorer popup
+  if (options.onOpenAvailable) {
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, () => {
+      options.onOpenAvailable?.();
+    });
+  }
 
   let suppressChange = false;
   let cachedEmitVersion = -1;

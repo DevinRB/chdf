@@ -277,7 +277,9 @@ def main() -> None:
             )
             page.keyboard.press("Escape")
             print(f"[2d-detail] r. first column detail: {first_detail!r}")
-            assert "CoreOps<" not in first_detail and "RowExpr<" in first_detail, f"Raw TS internals leaked in completion detail: {first_detail!r}"
+            assert "CoreOps<" not in first_detail and "RowExpr<" not in first_detail and first_detail == "String", (
+                f"Expected plain ClickHouse type 'String' in completion detail, got: {first_detail!r}"
+            )
 
             # 2e. Strict Monaco TypeScriptWorker check across ALL 8 lessons (starters, solutions, quick actions) & 6 recipes
             ts_report = page.evaluate("""async () => {
@@ -321,6 +323,26 @@ def main() -> None:
             page.locator('[data-testid="quick-action-use-detached"]').click()
             time.sleep(0.25)
             assert page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 1 detached failed to compile"
+
+            # 3b. What's Available popup (toolbar button + Cmd/Ctrl+K) shows Active Semantic Model, Columns, Tables, Verbs
+            page.locator('[data-testid="lesson-step-7"]').click()
+            time.sleep(0.3)
+            page.locator('[data-testid="available-btn"]').click()
+            page.wait_for_selector('[data-testid="available-modal"]:not(.hidden)', timeout=5000)
+            avail_text = page.locator('[data-testid="available-modal"]').inner_text()
+            avail_lower = avail_text.lower()
+            for expected in ["active semantic model", "sales", "volume", "avgprice", "saleyear", "catalog tables", "common verbs"]:
+                assert expected in avail_lower, f"Available modal missing {expected!r}: {avail_text[:300]}"
+            page.locator('[data-testid="available-search"]').fill("avgPrice")
+            time.sleep(0.1)
+            filtered_text = page.locator('#available-body').inner_text()
+            assert "avgPrice" in filtered_text, f"Available modal search failed for avgPrice: {filtered_text[:200]}"
+            page.keyboard.press("Escape")
+            time.sleep(0.15)
+            assert page.locator('[data-testid="available-modal"]').is_hidden(), "Available modal did not close on Escape"
+            print("[3b] What's Available popup (Active Semantic Model, filter, Escape) OK")
+            page.locator('[data-testid="lesson-step-1"]').click()
+            time.sleep(0.25)
 
             if args.offline:
                 # 4-offline. Lesson 4 — SQL tab pretty-print (purely offline compile)
@@ -488,6 +510,25 @@ def main() -> None:
                 print(f"[9a] Lesson 7 createModel+summarize live columns={cols7a}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
                 for expected in ["saleYear", "type", "sales", "volume", "avgPrice"]:
                     assert expected in cols7a, f"Missing column {expected} in Lesson 7 summarize result: {cols7a}"
+                align_deltas = page.evaluate("""() => {
+                  const ths = Array.from(document.querySelectorAll('#panel-results .data-table thead th'));
+                  const tds = Array.from(document.querySelectorAll('#panel-results .data-table tbody tr:first-child td'));
+                  const out = [];
+                  for (let i = 0; i < ths.length; i++) {
+                    const th = ths[i];
+                    if (!th.classList.contains('has-bar')) continue;
+                    const thName = th.querySelector('.th-name');
+                    const numVal = tds[i]?.querySelector('.cell-num-val');
+                    if (thName && numVal) {
+                      const d = Math.abs(thName.getBoundingClientRect().right - numVal.getBoundingClientRect().right);
+                      out.push({ col: (thName.textContent || '').trim(), deltaPx: Number(d.toFixed(1)) });
+                    }
+                  }
+                  return out;
+                }""")
+                print(f"[9a-align] Lesson 7 barred header alignment deltas: {align_deltas}")
+                assert len(align_deltas) == 3, f"Expected 3 barred headers on Lesson 7, got {align_deltas}"
+                assert all(item["deltaPx"] <= 2.0 for item in align_deltas), f"Barred column header misaligned with digits: {align_deltas}"
                 if args.screenshots:
                     page.screenshot(path=os.path.join(args.screenshots, "04_lesson7_declarative_model.png"))
 
