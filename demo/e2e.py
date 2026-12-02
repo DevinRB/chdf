@@ -209,6 +209,76 @@ def main() -> None:
             page.keyboard.press("Escape")
             assert "fromRequest" in req_suggest, f"Missing fromRequest in completions: {req_suggest}"
 
+            # 2d-ext. Auto-trigger on `"`, macOS Option+Esc (Alt+Escape), clean details, and zero noise
+            page.evaluate("""() => {
+              const ed = window.__chdfDemo.editor;
+              ed.setValue('db.default.uk_price_paid.filter((r) => r.type.eq())');
+              ed.setCursor(1, 50);
+              ed.focus();
+            }""")
+            time.sleep(0.25)
+            page.keyboard.type('"')
+            auto_enums = get_suggest_labels(page)
+            page.keyboard.press("Escape")
+            print(f"[2d-auto] Typing '\"' in r.type.eq() auto-opened: {auto_enums}")
+            assert "detached" in auto_enums and "semi-detached" in auto_enums, f"Quote auto-trigger failed: {auto_enums}"
+
+            page.evaluate("""() => {
+              const ed = window.__chdfDemo.editor;
+              ed.setValue('db.default.uk_price_paid.filter((r) => r.type.eq(""))');
+              ed.setCursor(1, 51);
+              ed.focus();
+            }""")
+            time.sleep(0.2)
+            page.keyboard.press("Alt+Escape")
+            opt_esc_enums = get_suggest_labels(page)
+            page.keyboard.press("Escape")
+            assert "detached" in opt_esc_enums and "flat" in opt_esc_enums, f"Alt+Escape shortcut failed: {opt_esc_enums}"
+
+            page.evaluate("""() => {
+              const ed = window.__chdfDemo.editor;
+              ed.setValue('db.default.uk_price_paid.filter((r) => r.town.eq(""))');
+              ed.setCursor(1, 51);
+              ed.focus();
+              ed.triggerSuggest();
+            }""")
+            time.sleep(0.5)
+            town_items = page.eval_on_selector_all(
+                ".monaco-editor .suggest-widget.visible .monaco-list-row .label-name",
+                "els => els.map(e => (e.textContent || '').trim()).filter(Boolean)",
+            )
+            page.keyboard.press("Escape")
+            assert len(town_items) == 0, f"Unexpected word/global noise inside open string r.town.eq(''): {town_items}"
+
+            page.evaluate("""() => {
+              const ed = window.__chdfDemo.editor;
+              ed.setValue('');
+              ed.setCursor(1, 1);
+              ed.focus();
+              ed.triggerSuggest();
+            }""")
+            top_globals = get_suggest_labels(page)
+            page.keyboard.press("Escape")
+            assert "db" in top_globals[:4] and "conn" in top_globals[:4], f"Expected db/conn at top of global suggest: {top_globals[:8]}"
+            assert "AggregateError" not in top_globals and "Atomics" not in top_globals, f"ES2022 noise leaked into globals: {top_globals[:10]}"
+
+            page.evaluate("""() => {
+              const ed = window.__chdfDemo.editor;
+              ed.setValue('db.default.uk_price_paid.filter((r) => r)');
+              ed.setCursor(1, 41);
+              ed.focus();
+            }""")
+            time.sleep(0.2)
+            page.keyboard.type(".")
+            _ = get_suggest_labels(page)
+            first_detail = page.eval_on_selector(
+                ".monaco-editor .suggest-widget.visible .monaco-list-row .details-label",
+                "el => (el.textContent || '').trim()",
+            )
+            page.keyboard.press("Escape")
+            print(f"[2d-detail] r. first column detail: {first_detail!r}")
+            assert "CoreOps<" not in first_detail and "RowExpr<" in first_detail, f"Raw TS internals leaked in completion detail: {first_detail!r}"
+
             # 2e. Strict Monaco TypeScriptWorker check across ALL 8 lessons (starters, solutions, quick actions) & 6 recipes
             ts_report = page.evaluate("""async () => {
               const ed = window.__chdfDemo.editor;

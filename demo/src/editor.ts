@@ -325,6 +325,374 @@ function registerCleanHoverProvider(): void {
   });
 }
 
+interface TsCompletionEntry {
+  readonly name: string;
+  readonly kind: string;
+  readonly kindModifiers?: string;
+  readonly sortText?: string;
+  readonly insertText?: string;
+  readonly replacementSpan?: { readonly start: number; readonly length: number };
+}
+
+interface TsCompletionInfo {
+  readonly isGlobalCompletion?: boolean;
+  readonly isMemberCompletion?: boolean;
+  readonly entries: readonly TsCompletionEntry[];
+}
+
+interface TsCompletionEntryDetails {
+  readonly name: string;
+  readonly kind: string;
+  readonly displayParts?: readonly TsSymbolDisplayPart[];
+  readonly documentation?: readonly TsSymbolDisplayPart[];
+  readonly tags?: readonly TsJSDocTagInfo[];
+}
+
+interface CleanCompletionItem extends monaco.languages.CompletionItem {
+  readonly _chdfUri?: monaco.Uri;
+  readonly _chdfOffset?: number;
+  readonly _chdfEntryName?: string;
+}
+
+const CHDF_SANDBOX_GLOBALS = new Set<string>([
+  "db",
+  "conn",
+  "t",
+  "param",
+  "count",
+  "desc",
+  "asc",
+  "lit",
+  "ago",
+  "when",
+  "law",
+  "expr",
+  "where",
+  "rowNumber",
+  "rank",
+  "denseRank",
+  "fn",
+  "aggFn",
+  "sql",
+  "tableRef",
+  "catalog",
+  "canonicalize",
+  "planHash",
+  "loadPlan",
+  "rolesOf",
+  "ts",
+  "exact",
+  "toLocal",
+  "createModel",
+  "defineModel",
+  "summarize",
+  "rollup",
+  "validateRequest",
+  "fromRequest",
+  "seal",
+  "toSource",
+  "parseSource",
+]);
+
+const NOISY_ES_GLOBALS = new Set<string>([
+  "AggregateError",
+  "ArrayBuffer",
+  "Atomics",
+  "BigInt64Array",
+  "BigUint64Array",
+  "DataView",
+  "EvalError",
+  "FinalizationRegistry",
+  "Float32Array",
+  "Float64Array",
+  "Function",
+  "Int8Array",
+  "Int16Array",
+  "Int32Array",
+  "Intl",
+  "Proxy",
+  "RangeError",
+  "ReferenceError",
+  "Reflect",
+  "SharedArrayBuffer",
+  "Symbol",
+  "SyntaxError",
+  "TypeError",
+  "URIError",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Uint16Array",
+  "Uint32Array",
+  "WeakMap",
+  "WeakRef",
+  "WeakSet",
+  "decodeURI",
+  "decodeURIComponent",
+  "encodeURI",
+  "encodeURIComponent",
+  "escape",
+  "eval",
+  "globalThis",
+  "isFinite",
+  "isNaN",
+  "parseFloat",
+  "parseInt",
+  "unescape",
+]);
+
+function isQuotedLiteralName(name: string): boolean {
+  return (
+    name.length >= 2 &&
+    ((name.startsWith('"') && name.endsWith('"')) || (name.startsWith("'") && name.endsWith("'")))
+  );
+}
+
+function getStringLiteralContext(
+  lineText: string,
+  column: number,
+): { readonly quote: '"' | "'"; readonly startCol: number; readonly endCol: number } | null {
+  const prefix = lineText.slice(0, column - 1);
+  let quote: '"' | "'" | null = null;
+  let startCol = 1;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else {
+      if (ch === "/" && prefix[i + 1] === "/") return null;
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        startCol = i + 2; // 1-based column immediately after opening quote
+      }
+    }
+  }
+  if (!quote) return null;
+
+  // Scan forward for the matching closing quote on the same line so replacing inside `"old"` stays clean.
+  let endCol = column;
+  for (let i = column - 1; i < lineText.length; i++) {
+    const ch = lineText[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === quote) {
+      endCol = i + 1; // 1-based column right before closing quote
+      break;
+    }
+  }
+  return { quote, startCol, endCol };
+}
+
+function convertTsCompletionKind(kind: string): monaco.languages.CompletionItemKind {
+  switch (kind) {
+    case "primitive type":
+    case "keyword":
+      return monaco.languages.CompletionItemKind.Keyword;
+    case "var":
+    case "let":
+    case "const":
+    case "local var":
+    case "parameter":
+      return monaco.languages.CompletionItemKind.Variable;
+    case "property":
+    case "getter":
+    case "setter":
+      return monaco.languages.CompletionItemKind.Field;
+    case "function":
+    case "local function":
+    case "method":
+    case "construct":
+    case "call":
+    case "index":
+      return monaco.languages.CompletionItemKind.Method;
+    case "enum":
+    case "enum member":
+      return monaco.languages.CompletionItemKind.Enum;
+    case "string":
+      return monaco.languages.CompletionItemKind.Value;
+    case "module":
+    case "external module name":
+      return monaco.languages.CompletionItemKind.Module;
+    case "class":
+      return monaco.languages.CompletionItemKind.Class;
+    case "interface":
+    case "type":
+      return monaco.languages.CompletionItemKind.Interface;
+    default:
+      return monaco.languages.CompletionItemKind.Property;
+  }
+}
+
+function cleanCompletionDetail(rawDisplay: string, entryName: string): string {
+  const cleaned = cleanTsHoverText(rawDisplay).replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  // Strip verbose TS prefix like `(property) price: ` or `(parameter) r: ` for concise inline display.
+  let concise = cleaned
+    .replace(/^\((?:property|parameter|local var|var|const|let)\)\s+[^:]+:\s*/, "")
+    .replace(/^\(method\)\s+/, "");
+  // Collapse huge `Frame<{ ... }>.method(` receiver schemas into `Frame.method(` for single-line clarity.
+  concise = concise.replace(/^Frame<\{[\s\S]*?\}>\./, "Frame.");
+  concise = concise.replace(/^CatalogTable<\{[\s\S]*?\}>$/, `CatalogTable<${entryName}>`);
+  if (concise.length > 110) {
+    concise = `${concise.slice(0, 107)}…`;
+  }
+  return concise;
+}
+
+function registerCleanCompletionProvider(): void {
+  monaco.languages.registerCompletionItemProvider("typescript", {
+    triggerCharacters: [".", '"', "'", "(", "["],
+
+    async provideCompletionItems(
+      model,
+      position,
+      context,
+    ): Promise<monaco.languages.CompletionList | null> {
+      try {
+        const getWorker = await monaco.typescript.getTypeScriptWorker();
+        const worker = await getWorker(model.uri);
+        if (model.isDisposed()) return null;
+
+        const offset = model.getOffsetAt(position);
+        const info = (await worker.getCompletionsAtPosition(
+          model.uri.toString(),
+          offset,
+        )) as TsCompletionInfo | undefined;
+        if (!info || !info.entries?.length || model.isDisposed()) {
+          return { suggestions: [] };
+        }
+
+        const lineText = model.getLineContent(position.lineNumber);
+        const strCtx = getStringLiteralContext(lineText, position.column);
+        const wordInfo = model.getWordUntilPosition(position);
+        const wordRange = new monaco.Range(
+          position.lineNumber,
+          wordInfo.startColumn,
+          position.lineNumber,
+          wordInfo.endColumn,
+        );
+        const stringRange = strCtx
+          ? new monaco.Range(position.lineNumber, strCtx.startCol, position.lineNumber, strCtx.endCol)
+          : null;
+
+        const isBracketTrigger = context.triggerCharacter === "(" || context.triggerCharacter === "[";
+        const isQuoteTrigger = context.triggerCharacter === '"' || context.triggerCharacter === "'";
+        const isGlobal = Boolean(info.isGlobalCompletion) && !info.isMemberCompletion;
+
+        const suggestions: CleanCompletionItem[] = [];
+        for (const entry of info.entries) {
+          const isLiteral = entry.kind === "string" || isQuotedLiteralName(entry.name);
+
+          // On `(` or `[` auto-trigger, only show typed string-literal candidates (columns, Enum values)
+          // so numeric/predicate calls like `limit(` or `r.price.gt(` stay uncluttered.
+          if (isBracketTrigger && !isLiteral) continue;
+
+          // Inside a string literal (`"..."` / `'...'`), never fall back to global JS identifiers.
+          if ((strCtx || isQuoteTrigger) && isGlobal && !isLiteral) continue;
+
+          // Drop noisy ES2022 runtime globals (AggregateError, Atomics, DataView, ...) from global scope.
+          if (isGlobal && NOISY_ES_GLOBALS.has(entry.name)) continue;
+
+          // Compute exact replacement span.
+          let range: monaco.IRange = wordRange;
+          if (entry.replacementSpan) {
+            const p1 = model.getPositionAt(entry.replacementSpan.start);
+            const p2 = model.getPositionAt(entry.replacementSpan.start + entry.replacementSpan.length);
+            range = new monaco.Range(p1.lineNumber, p1.column, p2.lineNumber, p2.column);
+          } else if (stringRange) {
+            range = stringRange;
+          }
+
+          // Prioritize string literals, local parameters (`r`), primary handles (`db`, `conn`), and chdf globals ahead of JS globals.
+          let sortPrefix = "5";
+          if (isLiteral) {
+            sortPrefix = "0";
+          } else if (isGlobal) {
+            if (
+              entry.kind === "parameter" ||
+              entry.kind === "local var" ||
+              entry.kind === "local function"
+            ) {
+              sortPrefix = "1";
+            } else if (entry.name === "db" || entry.name === "conn") {
+              sortPrefix = "2";
+            } else if (CHDF_SANDBOX_GLOBALS.has(entry.name)) {
+              sortPrefix = "3";
+            } else if (entry.kind === "keyword") {
+              sortPrefix = "4";
+            } else {
+              sortPrefix = "6";
+            }
+          }
+
+          const tags: monaco.languages.CompletionItemTag[] = [];
+          if (entry.kindModifiers?.includes("deprecated")) {
+            tags.push(monaco.languages.CompletionItemTag.Deprecated);
+          }
+
+          suggestions.push({
+            label: entry.name,
+            insertText: entry.insertText ?? entry.name,
+            kind: convertTsCompletionKind(entry.kind),
+            sortText: `${sortPrefix}_${entry.sortText ?? "11"}_${entry.name}`,
+            range,
+            ...(tags.length ? { tags } : {}),
+            _chdfUri: model.uri,
+            _chdfOffset: offset,
+            _chdfEntryName: entry.name,
+          });
+        }
+
+        return { suggestions };
+      } catch {
+        return { suggestions: [] };
+      }
+    },
+
+    async resolveCompletionItem(item): Promise<monaco.languages.CompletionItem> {
+      const cleanItem = item as CleanCompletionItem;
+      if (!cleanItem._chdfUri || cleanItem._chdfOffset === undefined || !cleanItem._chdfEntryName) {
+        return item;
+      }
+      try {
+        const getWorker = await monaco.typescript.getTypeScriptWorker();
+        const worker = await getWorker(cleanItem._chdfUri);
+        const details = (await worker.getCompletionEntryDetails(
+          cleanItem._chdfUri.toString(),
+          cleanItem._chdfOffset,
+          cleanItem._chdfEntryName,
+        )) as TsCompletionEntryDetails | undefined;
+        if (!details) return item;
+
+        const rawDisplay = partsToString(details.displayParts);
+        const cleanedFull = cleanTsHoverText(rawDisplay).trim();
+        const detail = cleanCompletionDetail(rawDisplay, details.name);
+        const docText = partsToString(details.documentation).trim();
+        const tagsText = details.tags?.length ? details.tags.map(formatTagInfo).join("\n\n") : "";
+        const docSections: string[] = [];
+        if (cleanedFull && cleanedFull !== details.name) {
+          docSections.push(`\`\`\`typescript\n${cleanedFull}\n\`\`\``);
+        }
+        if (docText) docSections.push(docText);
+        if (tagsText) docSections.push(tagsText);
+
+        return {
+          ...item,
+          detail: detail || undefined,
+          ...(docSections.length ? { documentation: { value: docSections.join("\n\n") } } : {}),
+        };
+      } catch {
+        return item;
+      }
+    },
+  });
+}
+
 function initMonacoOnce(): void {
   if (monacoInitialized) return;
   monacoInitialized = true;
@@ -350,9 +718,9 @@ function initMonacoOnce(): void {
     // Permit top-level `await` in Scratchpad snippets without forcing `export {}`
     diagnosticCodesToIgnore: [1375, 1378],
   });
-  // Replace raw built-in hover with our cleanTsHoverText() hover provider
+  // Replace raw built-in completions & hover with our clean chdf providers
   tsDefaults.setModeConfiguration({
-    completionItems: true,
+    completionItems: false,
     hovers: false,
     documentSymbols: true,
     definitions: true,
@@ -372,6 +740,7 @@ function initMonacoOnce(): void {
   }
   tsDefaults.addExtraLib(SANDBOX_ENV_DTS, "file:///env.d.ts");
 
+  registerCleanCompletionProvider();
   registerCleanHoverProvider();
 }
 
@@ -569,16 +938,21 @@ export function createEditor(container: HTMLElement, options: CreateEditorOption
       horizontalScrollbarSize: 8,
       useShadows: false,
     },
+    wordBasedSuggestions: "off",
+    suggestOnTriggerCharacters: true,
     suggest: {
       showKeywords: true,
       showSnippets: false,
+      showWords: false,
       preview: true,
+      showStatusBar: true,
     },
     quickSuggestions: {
       other: true,
       comments: false,
       strings: true,
     },
+    quickSuggestionsDelay: 80,
     parameterHints: {
       enabled: true,
     },
@@ -601,6 +975,15 @@ export function createEditor(container: HTMLElement, options: CreateEditorOption
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
     options.onRun();
   });
+
+  // macOS-safe autocomplete shortcuts (Ctrl+Space switches input language and Cmd+Space opens Spotlight on macOS).
+  // Option+Esc (native macOS / VS Code completion), Cmd/Ctrl+I (VS Code secondary triggerSuggest), and Ctrl+I.
+  const openSuggest = (): void => {
+    editor.trigger("chdf", "editor.action.triggerSuggest", {});
+  };
+  editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Escape, openSuggest);
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, openSuggest);
+  editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.KeyI, openSuggest);
 
   let suppressChange = false;
   let cachedEmitVersion = -1;

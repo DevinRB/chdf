@@ -124,13 +124,13 @@ export const LESSONS: readonly Lesson[] = [
     summary:
       "Catalog snapshots carry ClickHouse types and closed Enum domains directly into TypeScript and the plan compiler.",
     prompt:
-      'Add a filter on `r.type` (press Ctrl+Space after `r.` and inside `.eq("")`). Try `"condo"` first to see TypeScript and chdf reject it with `E-VALUE`, then switch to `"detached"`.',
+      'Add a filter on `r.type` — autocomplete opens as you type `r.` and `.eq("` (or press Option+Esc on Mac / Ctrl+Space on Windows & Linux). Try `"condo"` first to see TypeScript and chdf reject it with `E-VALUE`, then switch to `"detached"`.',
     hint: 'Add `.filter((r) => r.type.eq("detached"))` after the date filter (or pass both predicates into one `.filter(...)`).',
     aside:
       "Closed `Enum8`/`Enum16` domains reject typos before any query leaves the browser, while open `LowCardinality(String)` columns like `town` stay permissive until bounded by declared or observed value lists.",
     refs: refsFor(["S25"]),
     starterCode: `// Step 1 — Autocomplete & Closed Domains (30.2M UK property sales)
-// Press Ctrl+Space after \`r.\` and inside \`.eq("")\` to see closed Enum8 labels.
+// Autocomplete opens on \`r.\` and \`.eq("\` (reopen anytime with Option+Esc / Ctrl+Space).
 // Try "condo" first to see TypeScript and chdf reject it before any query runs.
 db.default.uk_price_paid
   .filter((r) => r.date.ge("2024-01-01"))
