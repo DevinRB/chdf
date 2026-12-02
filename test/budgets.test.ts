@@ -65,8 +65,8 @@ test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, chdf/seale
     assert.match(verdict(stated, unmeasured).problems.join("\n"), new RegExp(`^${esc}: BUDGETS\\.md states it, and no gate measures it`));
   }
   // Moving the guide and canonical source out did not move the core's ceiling (decisions 0022, 0066, 0076). Rulings did, from 30 kB: a ceiling moves by a decision record and in no other way
-  // (decisions 0032, 0043, 0056, 0074 and 0084).
-  assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 130_000, margin: "ceiling" });
+  // (decisions 0032, 0043, 0056, 0074, 0084 and 0095).
+  assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 256_000, margin: "ceiling" });
 });
 
 test("budgets §3.2: every built entry point is measured by one method, and the core's ceiling reads the core alone", async () => {

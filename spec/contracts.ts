@@ -2755,7 +2755,9 @@ export type AdvisoryCode =
   | "A-INT-WRAP"         // 64-bit arithmetic or integer sum that can wrap (S14)
   | "A-NONUNIQUE-ORDER"  // a pick made deterministic by a fallback tie-break (S10)
   | "A-ASSUMED-LAG"      // a causal result that rests on an assumed publication lag
-  | "A-VALUE-OUTSIDE";   // a literal outside a declared list, or an observed list that was complete (S25)
+  | "A-VALUE-OUTSIDE"    // a literal outside a declared list, or an observed list that was complete (S25)
+  | "A-CTE-RESCAN"       // a repeated subplan or self-join ClickHouse executes more than once (E9, §3.1)
+  | "A-EWM-LARGE";       // ewm over an unpartitioned or large group where memory scales with group size (§17)
 
 /** Advisories never throw. */
 export interface Advisory {

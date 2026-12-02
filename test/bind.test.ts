@@ -776,3 +776,70 @@ test("S26 [property]: on generated plans, one thing made wrong (a column that is
   assert.deepEqual([...kinds].sort(), ["E-DUPCOL", "E-NAME", "E-PARAM", "E-TYPE"]);
   assert.ok(wrong >= plans * 3, `${wrong} wrong plans from ${plans}`);
 });
+
+test("PERF3 (#270) [fixture]: advise() flags repeated subplans and self-joins with A-CTE-RESCAN, without false positives on distinct union branches", () => {
+  const tr = trades as unknown as Row;
+  const codes = (f: Row): string[] => (f.advise() as { code: string }[]).map((a) => a.code);
+
+  // Direct self-join and self-asofJoin trigger A-CTE-RESCAN.
+  const selfJoin = tr.join(tr, { on: "symbol", suffix: "_r", expect: "m:m" });
+  assert.deepEqual(codes(selfJoin).filter((c) => c === "A-CTE-RESCAN"), ["A-CTE-RESCAN"]);
+  assert.ok((selfJoin.advise() as { code: string; message: string; suggestion?: string }[]).find((a) => a.code === "A-CTE-RESCAN")!.suggestion?.includes("CTE"));
+
+  const selfAsof = tr.asofJoin(tr, { on: "symbol", time: ["ts", "ts"], direction: "backward", tieBreak: "unique", suffix: "_r" });
+  assert.deepEqual(codes(selfAsof).filter((c) => c === "A-CTE-RESCAN"), ["A-CTE-RESCAN"]);
+
+  // Differently filtered self-join also triggers A-CTE-RESCAN.
+  const filteredSelf = tr.filter((r: Row) => r.side.eq("BUY")).join(tr.filter((r: Row) => r.side.eq("SELL")), { on: "symbol", suffix: "_r", expect: "m:m" });
+  assert.deepEqual(codes(filteredSelf).filter((c) => c === "A-CTE-RESCAN"), ["A-CTE-RESCAN"]);
+
+  // Repeated non-trivial subplan in union or join triggers exactly one A-CTE-RESCAN (no double-reporting).
+  const base = tr.filter((r: Row) => r.qty.gt(10));
+  assert.deepEqual(codes(base.union(base)).filter((c) => c === "A-CTE-RESCAN"), ["A-CTE-RESCAN"]);
+  assert.deepEqual(codes(base.join(base, { on: "symbol", suffix: "_r", expect: "m:m" })).filter((c) => c === "A-CTE-RESCAN"), ["A-CTE-RESCAN"]);
+  const derivedJoin = base.select((r: Row) => ({ symbol: r.symbol, a: r.price })).join(base.select((r: Row) => ({ symbol: r.symbol, b: r.qty })), { on: "symbol", expect: "m:m" });
+  assert.deepEqual(codes(derivedJoin).filter((c) => c === "A-CTE-RESCAN"), ["A-CTE-RESCAN"]);
+
+  // Distinctly filtered union branches of the same base table, or joining two distinct tables, do NOT trigger A-CTE-RESCAN.
+  const distinctUnion = tr.filter((r: Row) => r.side.eq("BUY")).union(tr.filter((r: Row) => r.side.eq("SELL")));
+  assert.deepEqual(codes(distinctUnion).filter((c) => c === "A-CTE-RESCAN"), []);
+  const other = tableRef("market", "quotes", { symbol: t.String, bid: t.Float64 }) as unknown as Row;
+  assert.deepEqual(codes(tr.join(other, { on: "symbol", expect: "m:1" })).filter((c) => c === "A-CTE-RESCAN"), []);
+
+  // advise() never alters compiled SQL or planHash.
+  const before = selfJoin.sql();
+  selfJoin.advise();
+  assert.deepEqual(selfJoin.sql(), before);
+});
+
+test("PERF3 (#270) [fixture]: advise() flags unpartitioned ewm() and partitioned ewm() over large catalog tables with A-EWM-LARGE", () => {
+  const tr = (trades as unknown as Row).expect(law.unique("ts"), { assume: true });
+  const codes = (f: Row): string[] => (f.advise() as { code: string }[]).map((a) => a.code);
+
+  // Unpartitioned ewm() always raises A-EWM-LARGE.
+  const unpart = tr.agg((r: Row) => ({ e: r.price.ewm({ halflife: "1h", orderBy: r.ts }) }));
+  assert.deepEqual(codes(unpart), ["A-EWM-LARGE"]);
+  assert.ok((unpart.advise() as { suggestion?: string }[])[0]!.suggestion?.includes("ewm"));
+
+  // Partitioned ewm() on a table with no known row estimate (or <= 100,000 rows) is silent.
+  const partUnknown = tr.groupBy("symbol").agg((r: Row) => ({ e: r.price.ewm({ halflife: "1h", orderBy: r.ts }) }));
+  assert.deepEqual(codes(partUnknown), []);
+
+  const smallTbl = { ...table("market", "small_ticks", [["symbol", "String"], ["ts", "DateTime64(3, 'UTC')"], ["price", "Float64"]]), rows: "5000" };
+  const largeTbl = { ...table("market", "large_ticks", [["symbol", "String"], ["ts", "DateTime64(3, 'UTC')"], ["price", "Float64"]]), rows: "250000" };
+  const cat = catalog(snapshotOf([smallTbl, largeTbl])) as unknown as { table(d: string, t: string): Row };
+
+  const small = cat.table("market", "small_ticks").expect(law.unique("symbol", "ts"), { assume: true });
+  const large = cat.table("market", "large_ticks").expect(law.unique("symbol", "ts"), { assume: true });
+
+  const partSmall = small.groupBy("symbol").agg((r: Row) => ({ e: r.price.ewm({ halflife: "1h", orderBy: r.ts }) }));
+  assert.deepEqual(codes(partSmall), []);
+
+  // Partitioned ewm() on a large catalog table (> 100,000 rows) raises A-EWM-LARGE.
+  const partLarge = large.groupBy("symbol").agg((r: Row) => ({ e: r.price.ewm({ halflife: "1h", orderBy: r.ts }) }));
+  assert.deepEqual(codes(partLarge), ["A-EWM-LARGE"]);
+
+  // An explicit limit <= 100,000 bounds the input and clears A-EWM-LARGE for partitioned ewm().
+  const cappedLarge = large.sortBy("symbol", "ts").limit(1000).groupBy("symbol").agg((r: Row) => ({ e: r.price.ewm({ halflife: "1h", orderBy: r.ts }) }));
+  assert.deepEqual(codes(cappedLarge).filter((c) => c === "A-EWM-LARGE"), []);
+});

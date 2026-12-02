@@ -133,6 +133,14 @@
     "A-VALUE-OUTSIDE": {
       "when": "A literal outside a declared list, or outside an observed list that was complete (S25)",
       "fix": "Check the value against the column's list, or refresh the list if the data has changed."
+    },
+    "A-CTE-RESCAN": {
+      "when": "A repeated subplan or self-join that ClickHouse executes more than once without CTE materialization (E9, §3.1)",
+      "fix": "Filter before the join or union, or materialize an expensive shared subplan on the server; ClickHouse evaluates each CTE reference separately."
+    },
+    "A-EWM-LARGE": {
+      "when": "`ewm` over an unpartitioned or large group where memory scales linearly with group size (§17)",
+      "fix": "Partition `ewm` by an entity key or filter to a smaller window; `ewm` buffers and sorts every row of its group."
     }
   }
 }

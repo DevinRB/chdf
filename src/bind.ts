@@ -19,6 +19,7 @@ import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, node
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
+import { described } from "./info.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
@@ -954,7 +955,195 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
   }
+  if (advice) advisePlan(root, sources, advice);
   return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak };
+}
+
+const EWM_LARGE_ROWS = 100_000n;
+
+function planChildren(node: PlanNode): readonly PlanNode[] {
+  if ("source" in node) return [node.source];
+  if (node.kind === "join" || node.kind === "asofJoin") return [node.left, node.right];
+  if (node.kind === "union") return node.inputs;
+  return [];
+}
+
+function exprHasEwm(root: Node): boolean {
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      continue;
+    }
+    const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "agg" && obj["kernel"] === "ewm") return true;
+    for (const v of Object.values(obj)) if (v !== null && typeof v === "object") stack.push(v);
+  }
+  return false;
+}
+
+/** Plan-level cost advisories: repeated subplans / self-joins (A-CTE-RESCAN, E9, §3.1) and unpartitioned or large ewm (A-EWM-LARGE, §17). Strictly O(N) over the plan tree (L13). */
+function advisePlan(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[]): void {
+  const order: PlanNode[] = [];
+  const stack: PlanNode[] = [root];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    order.push(cur);
+    for (const child of planChildren(cur)) stack.push(child);
+  }
+  order.reverse();
+
+  const intern = new Map<string, number>();
+  const nodeId = new Map<PlanNode, number>();
+  const idCount = new Map<number, number>();
+  const scans = new Map<PlanNode, ReadonlySet<string>>();
+  const maxRows = new Map<PlanNode, bigint | undefined>();
+
+  for (const node of order) {
+    const kids = planChildren(node);
+    const kidIds = kids.map((k) => nodeId.get(k)!);
+    const own: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (k !== "source" && k !== "left" && k !== "right" && k !== "inputs") own[k] = v;
+    }
+    const key = canonicalText([kidIds, own]);
+    let id = intern.get(key);
+    if (id === undefined) {
+      id = intern.size;
+      intern.set(key, id);
+    }
+    nodeId.set(node, id);
+    if (node.kind !== "scan") idCount.set(id, (idCount.get(id) ?? 0) + 1);
+
+    const sc = new Set<string>();
+    if (node.kind === "scan") {
+      sc.add(`${node.database}.${node.table}`);
+    } else {
+      for (const k of kids) for (const s of scans.get(k)!) sc.add(s);
+    }
+    scans.set(node, sc);
+
+    let rows: bigint | undefined;
+    if (node.kind === "scan") {
+      const cols = sources.get(sourceKey(node.database, node.table));
+      const raw = cols && described.get(cols)?.rows;
+      if (raw !== undefined && /^\d+$/.test(raw)) rows = BigInt(raw);
+    } else if (node.kind === "limit") {
+      const childRows = maxRows.get(node.source);
+      const lim = BigInt(node.n);
+      rows = childRows !== undefined && childRows < lim ? childRows : lim;
+    } else if (node.kind === "union") {
+      let sum = 0n;
+      let any = false;
+      for (const k of kids) {
+        const r = maxRows.get(k);
+        if (r !== undefined) {
+          sum += r;
+          any = true;
+        }
+      }
+      rows = any ? sum : undefined;
+    } else {
+      for (const k of kids) {
+        const r = maxRows.get(k);
+        if (r !== undefined && (rows === undefined || r > rows)) rows = r;
+      }
+    }
+    maxRows.set(node, rows);
+  }
+
+  // Track maximal repeated non-scan subplan IDs per subtree so join self-scan checks don't double-report a shared subplan.
+  const repIn = new Map<PlanNode, ReadonlySet<number>>();
+  for (const node of order) {
+    const id = nodeId.get(node)!;
+    if (node.kind !== "scan" && (idCount.get(id) ?? 0) >= 2) {
+      repIn.set(node, new Set([id]));
+    } else {
+      const set = new Set<number>();
+      for (const k of planChildren(node)) for (const r of repIn.get(k)!) set.add(r);
+      repIn.set(node, set);
+    }
+  }
+
+  const reportedRepeat = new Set<number>();
+  const reportedEwm = new Set<number>();
+  const top: (readonly [PlanNode, boolean])[] = [[root, false]];
+  while (top.length) {
+    const [node, inRepeat] = top.pop()!;
+    const id = nodeId.get(node)!;
+    const repeated = node.kind !== "scan" && (idCount.get(id) ?? 0) >= 2;
+    if (repeated && !inRepeat) {
+      if (reportedRepeat.has(id)) continue;
+      reportedRepeat.add(id);
+      advice.push(
+        Object.freeze({
+          code: "A-CTE-RESCAN",
+          message: "A subplan is referenced more than once; ClickHouse executes each CTE reference separately without materialization (E9, §3.1).",
+          suggestion: fixFor("A-CTE-RESCAN"),
+        }),
+      );
+    }
+    if (node.kind === "join" || node.kind === "asofJoin") {
+      const lScans = scans.get(node.left)!;
+      const rScans = scans.get(node.right)!;
+      const shared = [...lScans].filter((s) => rScans.has(s)).sort();
+      if (shared.length > 0) {
+        const lRep = repIn.get(node.left)!;
+        const rRep = repIn.get(node.right)!;
+        let sharesSubplan = false;
+        for (const r of lRep) if (rRep.has(r)) { sharesSubplan = true; break; }
+        if (!sharesSubplan) {
+          advice.push(
+            Object.freeze({
+              code: "A-CTE-RESCAN",
+              message: `Self-join reads ${listed(shared)} more than once; ClickHouse executes each branch separately without CTE materialization (E9, §3.1).`,
+              suggestion: fixFor("A-CTE-RESCAN"),
+            }),
+          );
+        }
+      }
+    }
+    if (!reportedEwm.has(id)) {
+      const emitEwm = (unpartitioned: boolean, srcRows: bigint | undefined): boolean => {
+        if (unpartitioned) {
+          reportedEwm.add(id);
+          advice.push(
+            Object.freeze({
+              code: "A-EWM-LARGE",
+              message: "Unpartitioned ewm() buffers and sorts every row of its input in memory (§17).",
+              suggestion: fixFor("A-EWM-LARGE"),
+            }),
+          );
+          return true;
+        }
+        if (srcRows !== undefined && srcRows > EWM_LARGE_ROWS) {
+          reportedEwm.add(id);
+          advice.push(
+            Object.freeze({
+              code: "A-EWM-LARGE",
+              message: `ewm() over an input estimated at ${srcRows} rows buffers and sorts every row of each group in memory (§17).`,
+              suggestion: fixFor("A-EWM-LARGE"),
+            }),
+          );
+          return true;
+        }
+        return false;
+      };
+      if (node.kind === "aggregate" && node.measures.some(([, expr]) => exprHasEwm(expr))) {
+        emitEwm(node.keys.length === 0 && node.bucket === null, maxRows.get(node.source));
+      } else if (node.kind === "project") {
+        const srcRows = maxRows.get(node.source);
+        for (const [, expr] of node.exprs) {
+          if (expr.kind === "window" && exprHasEwm(expr.body) && emitEwm(expr.scope.by.length === 0, srcRows)) break;
+        }
+      }
+    }
+    const nextInRepeat = inRepeat || repeated;
+    const kids = planChildren(node);
+    for (let i = kids.length - 1; i >= 0; i--) top.push([kids[i]!, nextInRepeat]);
+  }
 }
 
 /**

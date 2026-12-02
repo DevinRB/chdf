@@ -31,5 +31,7 @@
   "A-INT-WRAP": "Call widen() on an operand to promote it before the arithmetic.",
   "A-NONUNIQUE-ORDER": "Declare a tieBreakSeq or uniqueOrder role, or end the order in a unique column.",
   "A-ASSUMED-LAG": "Annotate a knownAt column in place of the assumed lag, or accept the assumption as listed.",
-  "A-VALUE-OUTSIDE": "Check the value against the column's list, or refresh the list if the data has changed."
+  "A-VALUE-OUTSIDE": "Check the value against the column's list, or refresh the list if the data has changed.",
+  "A-CTE-RESCAN": "Filter before the join or union, or materialize an expensive shared subplan on the server; ClickHouse evaluates each CTE reference separately.",
+  "A-EWM-LARGE": "Partition `ewm` by an entity key or filter to a smaller window; `ewm` buffers and sorts every row of its group."
 }

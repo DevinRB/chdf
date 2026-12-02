@@ -22,7 +22,7 @@ const reductions = file<ReductionsFile>("reductions.json");
 
 test("§14: errors.json is the tables of §13, and a change to either side is a disagreement", () => {
   assert.deepEqual(errorsProblems(spec, contracts, errors), []);
-  assert.equal(Object.keys(errors.codes).length, 33);
+  assert.equal(Object.keys(errors.codes).length, 35);
 
   const { "E-NAME": name, ...rest } = errors.codes;
   assert.match(errorsProblems(spec, contracts, { codes: rest }).join("\n"), /no entry for E-NAME/);
