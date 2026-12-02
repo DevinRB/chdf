@@ -555,10 +555,11 @@ function formatFloatDisplay(n: number): string {
  * - Clean ISO dates & timestamps for `DateValue` / `InstantValue`
  * - Distinct `"null"` / `"nan"` / `"enum"` kinds for understated pills
  */
-export function formatCellDisplay(value: unknown, typeText: string): CellDisplay {
+export function formatCellDisplay(value: unknown, typeText: string, columnName?: string): CellDisplay {
   const parsed = typeText ? parseDtype(typeText) : ({ kind: "opaque", text: "" } as const);
   const base = unwrapDtypeFlags(parsed).inner;
   const numericCol = base.kind === "int" || base.kind === "float" || base.kind === "decimal";
+  const noGroupInt = columnName !== undefined && /(?:^|_)(?:year|id|parent)$|Year$|Id$/i.test(columnName);
 
   if (value === null || value === undefined) {
     return { text: "NULL", raw: "NULL", align: numericCol ? "right" : "left", kind: "null" };
@@ -590,13 +591,13 @@ export function formatCellDisplay(value: unknown, typeText: string): CellDisplay
 
   if (typeof value === "bigint") {
     const raw = value.toString();
-    return { text: addThousandsSep(raw), raw, align: "right", kind: "num" };
+    return { text: noGroupInt ? raw : addThousandsSep(raw), raw, align: "right", kind: "num" };
   }
 
   if (typeof value === "number") {
     const raw = Object.is(value, -0) ? "-0" : String(value);
     const text = base.kind === "int" && Number.isFinite(value)
-      ? addThousandsSep(String(Math.trunc(value)))
+      ? (noGroupInt ? String(Math.trunc(value)) : addThousandsSep(String(Math.trunc(value))))
       : formatFloatDisplay(value);
     return { text, raw, align: "right", kind: "num" };
   }

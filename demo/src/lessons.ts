@@ -1,8 +1,17 @@
-// 7 progressive hands-on lessons and 6 scratchpad starter recipes for the chdf interactive playground.
+// 8 progressive hands-on lessons across 3 lifecycle phases (Explore & Research -> Declarative -> Stamp & Publish)
+// and 6 scratchpad starter recipes for the chdf interactive playground.
 // Every snippet is verified against the real ClickHouse Playground catalog schemas:
 // default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
 
 import type { CompileOutcome, LiveRunOutcome } from "./sandbox.ts";
+
+export type LessonPhase = "explore" | "declarative" | "publish";
+
+export const LESSON_PHASES = [
+  { id: "explore", label: "Explore & Research" },
+  { id: "declarative", label: "Declarative" },
+  { id: "publish", label: "Stamp & Publish" },
+] as const;
 
 export interface LessonQuickAction {
   readonly id: string;
@@ -19,10 +28,12 @@ export interface LessonCheckContext {
   readonly hadBudgetBlock?: boolean;
   readonly usedLocalMode?: boolean;
   readonly openedSealTab?: boolean;
+  readonly openedProvenanceTab?: boolean;
 }
 
 export interface Lesson {
   readonly id: string;
+  readonly phase: LessonPhase;
   readonly step: number;
   readonly title: string;
   readonly shortTitle: string;
@@ -61,8 +72,10 @@ function filtersOnColumn(rawCanonicalSource: string | undefined, column: string)
 }
 
 export const LESSONS: readonly Lesson[] = [
+  // ---- Phase 1: Explore & Research (Steps 1-5) ------------------------------
   {
     id: "autocomplete-domains",
+    phase: "explore",
     step: 1,
     title: "Autocomplete & Closed Domains",
     shortTitle: "Domains",
@@ -128,6 +141,7 @@ db.default.uk_price_paid
   },
   {
     id: "schema-aggregation",
+    phase: "explore",
     step: 2,
     title: "Schema Evolution & Aggregation",
     shortTitle: "Aggregation",
@@ -168,19 +182,20 @@ db.default.uk_price_paid
   },
   {
     id: "safe-discovery",
+    phase: "explore",
     step: 3,
-    title: "Safe Data Discovery",
-    shortTitle: "Discovery",
+    title: "Safe Discovery & Local Exploration",
+    shortTitle: "Discovery & Local",
     table: "default.uk_price_paid",
     tableLabel: "uk_price_paid · 30.2M rows",
-    laws: ["L6", "L14"],
+    laws: ["L6", "L10", "L14"],
     summary:
-      "`values()` and `describe()` inspect high-cardinality columns in one bounded server pass — reporting completeness honestly instead of silently truncating.",
+      "`values()` and `describe()` inspect high-cardinality columns in one bounded server pass with honest completeness. Once a `Table` lands in memory, `chdf/local` filters and sorts client-side with 0 B network.",
     prompt:
-      'Run `values("town", { limit: 10 })` live, or switch to `describe({ columns: ["price", "type", "town"], top: 3 })` to profile nulls, distinct counts, ranges, and top values in one query.',
-    hint: "Press Cmd/Ctrl+Enter to run the bounded discovery query live, and inspect the generated single-pass SQL.",
-    starterCode: `// Step 3 — Safe Data Discovery: values() & describe()
-// Bounded to budget.discoveryRows by default so exploration never blows up a cluster.
+      'Run `values("town", { limit: 10 })` or `describe({ columns: ["price", "type", "town"], top: 3 })` live — or load the county summary and slice it instantaneously in the `chdf/local` bar.',
+    hint: "Press Cmd/Ctrl+Enter to run bounded discovery live, or click County summary and try the `chdf/local` filter/sort controls in Results.",
+    starterCode: `// Step 3 — Safe Data Discovery & Zero-Network Local Mode
+// values() & describe() stay bounded to budget.discoveryRows so exploration never blows up a cluster.
 db.default.uk_price_paid
   .values("town", { limit: 10 })`,
     solutionCode: `db.default.uk_price_paid
@@ -200,13 +215,31 @@ db.default.uk_price_paid
         code: `db.default.uk_price_paid
   .describe({ columns: ["price", "type", "town"], top: 3 })`,
       },
+      {
+        id: "county-for-local",
+        label: "County summary (chdf/local)",
+        description: "Fetch 30 UK counties, then filter & sort client-side with 0 B network",
+        code: `// Fetch a compact county Table, then filter & sort in <1 ms via chdf/local (0 B network)
+db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  .groupBy("county")
+  .agg((r) => ({
+    sales: count(),
+    meanPrice: r.price.mean(),
+    maxPrice: r.price.max(),
+  }))
+  .sortBy(desc("sales"))
+  .limit(30)`,
+      },
     ],
     defaultInspectorTab: "sql",
     checkComplete: (ctx) =>
-      ctx.liveRun?.ok === true && (ctx.liveRun.kind === "values" || ctx.liveRun.kind === "profile"),
+      ctx.liveRun?.ok === true &&
+      (ctx.liveRun.kind === "values" || ctx.liveRun.kind === "profile" || ctx.usedLocalMode === true),
   },
   {
     id: "budget-guard",
+    phase: "explore",
     step: 4,
     title: "Budget Guard on 11.2B Rows",
     shortTitle: "Budget Guard",
@@ -264,15 +297,107 @@ db.default.github_events
     },
   },
   {
-    id: "typed-params",
+    id: "causality-exact-math",
+    phase: "explore",
     step: 5,
-    title: "Typed Parameters & Injection Immunity",
-    shortTitle: "Parameters",
+    title: "Causal Research & Exact Math",
+    shortTitle: "Causal Research",
+    table: "default.stock",
+    tableLabel: "stock · 14.9M rows",
+    laws: ["L5", "S13", "S17"],
+    summary:
+      "Packs expand to pure core IR: `ts.rollingStats` lowers a 30-day lookback over exact `Decimal(9, 3)` prices while `checkCausal()` certifies zero look-ahead leakage — and flags any forward `shift(-1)` instantly.",
+    prompt:
+      "Run the 30-day rolling stats query on AAPL and confirm `checkCausal().ok === true` in Provenance. Click Introduce look-ahead to watch `checkCausal()` catch `shift(-1)` reading 1 row forward, or try `exact.std(r.price)` for Int256 variance.",
+    hint: "Press Cmd/Ctrl+Enter to execute the causal rolling window live and check the Provenance tab.",
+    starterCode: `// Step 5 — Causal Research & Exact Decimal Math (14.9M stock rows)
+// \`ts.rollingStats\` expands to core window IR with exact Decimal(9, 3) precision (S13, S17).
+// Open the Provenance tab to inspect \`checkCausal()\`, or click "Introduce look-ahead" to test leakage detection.
+db.default.stock
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
+  .sortBy(desc("date"))
+  .limit(10)`,
+    solutionCode: `db.default.stock
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
+  .sortBy(desc("date"))
+  .limit(10)`,
+    quickActions: [
+      {
+        id: "stock-rolling",
+        label: "AAPL 30d rolling",
+        description: "Causal rolling mean/std/min/max over Decimal(9,3)",
+        code: `db.default.stock
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
+  .sortBy(desc("date"))
+  .limit(10)`,
+      },
+      {
+        id: "introduce-lookahead",
+        label: "Introduce look-ahead",
+        description: "Watch checkCausal() catch shift(-1) reading 1 row forward",
+        code: `// Look-ahead leakage test: shift(-1) peeks 1 trading day into the future!
+// Check Provenance -> checkCausal() flags: "shift(-1) reads 1 row(s) forward."
+db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .assign((r) => ({
+    nextPrice: r.price.shift(-1, { by: "symbol", orderBy: "date" }),
+  }))
+  .select("date", "price", "nextPrice")
+  .sortBy(desc("date"))
+  .limit(10)`,
+      },
+      {
+        id: "exact-std",
+        label: "Try exact.std() (Int256)",
+        description: "Overflow-free Int256 standard deviation on uk_price_paid",
+        code: `// Exact Int256 statistics via chdf/packs/exact (E19, decision 0043)
+db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  .groupBy("type")
+  .agg((r) => ({
+    n: count(),
+    floatStd: r.price.std(),
+    exactStd: exact.std(r.price),
+  }))
+  .sortBy(desc("n"))`,
+      },
+    ],
+    defaultInspectorTab: "provenance",
+    checkComplete: (ctx) => {
+      if (!ctx.compile?.ok || !ctx.compile.causal?.ok || !ctx.liveRun?.ok) return false;
+      const src = ctx.compile.rawCanonicalSource ?? "";
+      return src.includes(".window(");
+    },
+  },
+
+  // ---- Phase 2: Declarative (Steps 6-7) -------------------------------------
+  {
+    id: "typed-params",
+    phase: "declarative",
+    step: 6,
+    title: "Typed Contracts & Injection Immunity",
+    shortTitle: "Typed Contracts",
     table: "default.github_events",
     tableLabel: "github_events · 11.2B rows",
     laws: ["L8", "S15", "S26"],
     summary:
-      "Every user value binds as a typed ClickHouse parameter (`{repo:String}`), never spliced into SQL (L8). Blank optional parameters omit their predicate completely (S26).",
+      "Graduate hardcoded research literals into typed parameters (`{repo:String}`), bound out-of-band and never spliced into SQL (L8). Blank optional parameters omit their predicate completely (S26).",
     prompt:
       'Run the parameterized query live, try the 1-click SQL injection payload (`\'; DROP TABLE uk_price_paid; --`) to verify SQL stays unchanged, and toggle `minDate` to watch S26 add/remove the `created_at` filter.',
     hint: 'Click "Test SQL injection" or enter `2023-01-01T00:00:00Z` for `minDate`, then press Cmd/Ctrl+Enter.',
@@ -284,8 +409,8 @@ db.default.github_events
       repo: "ClickHouse/ClickHouse",
       minDate: "2023-01-01T00:00:00Z (leave blank to omit)",
     },
-    starterCode: `// Step 5 — Typed Parameters & Injection Immunity (L8, S26)
-// Every user string binds out-of-band as {repo:String} — never spliced into SQL.
+    starterCode: `// Step 6 — Typed Contracts & Injection Immunity (L8, S26)
+// Graduate hardcoded research literals into typed parameters — bound out-of-band, never spliced into SQL.
 // Leave \`minDate\` empty and watch S26 omit the optional filter from the generated SQL.
 const repo = param("repo", t.String);
 const minDate = param.optional("minDate", t.DateTime("UTC"));
@@ -345,114 +470,301 @@ db.default.github_events
       ctx.compile?.ok === true && (ctx.compile.params?.length ?? 0) > 0 && ctx.liveRun?.ok === true,
   },
   {
-    id: "causality-exact-math",
-    step: 6,
-    title: "Time-Series Causality & Exact Math",
-    shortTitle: "Causality",
-    table: "default.stock",
-    tableLabel: "stock · 14.9M rows",
-    laws: ["L5", "S13", "S17"],
-    summary:
-      "Packs expand to pure core IR: `ts.rollingStats` lowers a 30-day lookback over exact `Decimal(9, 3)` prices while `checkCausal()` certifies zero look-ahead leakage.",
-    prompt:
-      "Run the 30-day rolling stats query on AAPL (`2006-01-01` onward) and inspect the Provenance tab to confirm `checkCausal().ok === true`. Also try `exact.std(r.price)` on `uk_price_paid` for Int256 variance.",
-    hint: "Press Cmd/Ctrl+Enter to execute the causal rolling window live and check the Provenance tab.",
-    starterCode: `// Step 6 — Time-Series Causality & Exact Decimal Math (14.9M stock rows)
-// \`ts.rollingStats\` expands to core window IR with exact Decimal(9, 3) precision (S13, S17).
-// Open the Provenance tab to inspect \`checkCausal()\`.
-db.default.stock
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
-  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
-  .sortBy(desc("date"))
-  .limit(10)`,
-    solutionCode: `db.default.stock
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
-  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
-  .sortBy(desc("date"))
-  .limit(10)`,
-    quickActions: [
-      {
-        id: "stock-rolling",
-        label: "AAPL 30d rolling",
-        description: "Causal rolling mean/std/min/max over Decimal(9,3)",
-        code: `db.default.stock
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
-  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
-  .sortBy(desc("date"))
-  .limit(10)`,
-      },
-      {
-        id: "exact-std",
-        label: "Try exact.std() (Int256)",
-        description: "Overflow-free Int256 standard deviation on uk_price_paid",
-        code: `// Exact Int256 statistics via chdf/packs/exact (E19, decision 0043)
-db.default.uk_price_paid
-  .filter((r) => r.date.ge("2024-01-01"))
-  .groupBy("type")
-  .agg((r) => ({
-    n: count(),
-    floatStd: r.price.std(),
-    exactStd: exact.std(r.price),
-  }))
-  .sortBy(desc("n"))`,
-      },
-    ],
-    defaultInspectorTab: "provenance",
-    checkComplete: (ctx) => {
-      if (!ctx.compile?.ok || !ctx.compile.causal?.ok || !ctx.liveRun?.ok) return false;
-      const src = ctx.compile.rawCanonicalSource ?? "";
-      return src.includes(".window(");
-    },
-  },
-  {
-    id: "local-and-sealing",
+    id: "declarative-model",
+    phase: "declarative",
     step: 7,
-    title: "Local Exploration & Query Sealing",
-    shortTitle: "Local & Seal",
+    title: "Declarative Semantic Model & Safe Rollups",
+    shortTitle: "Declarative Model",
     table: "default.uk_price_paid",
     tableLabel: "uk_price_paid · 30.2M rows",
-    laws: ["L10", "L11"],
+    laws: ["§4.3", "§8.1", "L11"],
     summary:
-      "Once a `Table` lands in memory, `chdf/local` filters and sorts client-side in <1 ms with 0 B network. For production, `chdf/seal` locks queries to SHA-256 routes for the 16.2 kB compiler-free `chdf/sealed` client.",
+      "Promote ad-hoc research chains into governed measures and dimensions via `createModel(conn, ...)`. Every declarative `summarize()`, ratio-safe `rollup()`, and closed-policy `fromRequest()` expands to pure core IR.",
     prompt:
-      "Run the county summary live, then filter or re-sort in the Local Mode bar (`chdf/local`, 0 B network) — or open the Seal tab to inspect the SHA-256 manifest and server artifact.",
-    hint: "Press Cmd/Ctrl+Enter to fetch the county table, then use the Local Mode filter/sort bar or click the Seal inspector tab.",
-    starterCode: `// Step 7 — Zero-Network Local Mode (\`chdf/local\`) & Sealing (\`chdf/seal\`)
-// 1) Click Run Live to fetch UK counties into an immutable columnar Table.
-// 2) Filter & sort instantaneously in Local Mode (0 B network, parity-tested against ClickHouse).
-// 3) Inspect the Seal tab for the SHA-256 route manifest used by \`chdf/sealed\` (16.2 kB).
-db.default.uk_price_paid
+      "Run the governed `createModel` + `summarize()` query live. Then try Safe ratio rollup to verify `avgPrice` re-aggregates as `Σvolume / Σsales` (never a mean of means), or Governed JSON request via `fromRequest()`.",
+    hint: "Press Cmd/Ctrl+Enter to run live, and inspect the SQL tab to see how `summarize()`, `rollup()`, and `fromRequest()` lower to core ClickHouse SQL.",
+    starterCode: `// Step 7 — Declarative Semantic Model (chdf/model)
+// Define governed measures and derived dimensions once, then query with summarize(),
+// role-safe rollup(), or closed-policy JSON fromRequest().
+const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+      dimensions: (r) => ({
+        saleYear: r.date.dt.year(),
+      }),
+    },
+  },
+});
+
+housing.db.default.uk_price_paid.summarize({
+  where: (r) => r.date.ge("2020-01-01"),
+  by: ["saleYear", "type"],
+  measures: ["sales", "volume", "avgPrice"],
+  orderBy: [desc("saleYear"), desc("avgPrice")],
+  limit: 15,
+})`,
+    solutionCode: `const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+      dimensions: (r) => ({
+        saleYear: r.date.dt.year(),
+      }),
+    },
+  },
+});
+
+housing.db.default.uk_price_paid.summarize({
+  where: (r) => r.date.ge("2020-01-01"),
+  by: ["saleYear", "type"],
+  measures: ["sales", "volume", "avgPrice"],
+  orderBy: [desc("saleYear"), desc("avgPrice")],
+  limit: 15,
+})`,
+    quickActions: [
+      {
+        id: "model-summarize",
+        label: "Model summarize()",
+        description: "Query declared measures & saleYear dimension via summarize()",
+        code: `const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+      dimensions: (r) => ({
+        saleYear: r.date.dt.year(),
+      }),
+    },
+  },
+});
+
+housing.db.default.uk_price_paid.summarize({
+  where: (r) => r.date.ge("2020-01-01"),
+  by: ["saleYear", "type"],
+  measures: ["sales", "volume", "avgPrice"],
+  orderBy: [desc("saleYear"), desc("avgPrice")],
+  limit: 15,
+})`,
+      },
+      {
+        id: "safe-ratio-rollup",
+        label: "Safe ratio rollup()",
+        description: "Re-aggregate ratio avgPrice as Σvolume / Σsales, never an average of averages",
+        code: `// Safe ratio rollup (§8.1): avgPrice carries ratio(volume / sales).
+// Rolling county rows up by property type computes Σvolume / Σsales — never mean(avgPrice)!
+const byCounty = db.default.uk_price_paid
   .filter((r) => r.date.ge("2024-01-01"))
-  .groupBy("county")
+  .groupBy(["county", "type"])
   .agg((r) => ({
     sales: count(),
-    meanPrice: r.price.mean(),
-    maxPrice: r.price.max(),
+    volume: r.price.sum(),
+    avgPrice: r.price.sum().div(count()),
   }))
+  .withRoles({
+    measures: [
+      ["sales", { kind: "additive" }],
+      ["volume", { kind: "additive", currency: "GBP" }],
+      ["avgPrice", { kind: "ratio", numerator: "volume", denominator: "sales" }],
+    ],
+  });
+
+byCounty
+  .pipe(rollup({ by: "type", columns: ["sales", "volume", "avgPrice"] }))
+  .sortBy(desc("avgPrice"))`,
+      },
+      {
+        id: "governed-request",
+        label: "Governed JSON request",
+        description: "Serve closed-policy dashboard/agent JSON requests via fromRequest()",
+        code: `// Governed JSON request (L8, L11): dashboards and agents query the same semantic model
+// through a closed operator allow-list — zero raw SQL or string interpolation.
+const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+      dimensions: (r) => ({
+        saleYear: r.date.dt.year(),
+      }),
+    },
+  },
+});
+
+fromRequest(housing, {
+  from: "uk_price_paid",
+  by: ["type"],
+  measures: ["sales", "avgPrice"],
+  where: [{ col: "date", op: "gte", value: "2024-01-01" }],
+  orderBy: [{ by: "avgPrice", dir: "desc" }],
+  limit: 10,
+})`,
+      },
+    ],
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) =>
+      ctx.liveRun?.ok === true &&
+      ctx.compile?.ok === true &&
+      (ctx.code.includes("createModel") || ctx.code.includes("rollup(") || ctx.code.includes("fromRequest(")),
+  },
+
+  // ---- Phase 3: Stamp & Publish (Step 8) ------------------------------------
+  {
+    id: "stamp-and-publish",
+    phase: "publish",
+    step: 8,
+    title: "Stamp, Prove Laws & Seal for Production",
+    shortTitle: "Stamp & Seal",
+    table: "default.uk_price_paid",
+    tableLabel: "uk_price_paid · 30.2M rows",
+    laws: ["§8.3", "L10", "L11"],
+    summary:
+      "A checked declarative query becomes a stamped, reproducible artifact: machine-proved law ledger (`expect(law.*)`), deterministic `planHash` + `catalogVersion` + `toIR()` permalink, and SHA-256 `chdf/seal` route manifest for the 16.2 kB compiler-free `chdf/sealed` client.",
+    prompt:
+      "Run the stamped county model live, inspect the Artifact Stamp and proved laws (`unique`, `notNull`) in Provenance, and open Seal to inspect the SHA-256 route manifest and `chdf/sealed` browser snippet (or slice results client-side via `chdf/local`).",
+    hint: "Press Cmd/Ctrl+Enter to execute live, then inspect Provenance (for proved laws + IR permalink) and Seal (for the SHA-256 route manifest).",
+    defaultParams: {
+      minDate: "2024-01-01",
+    },
+    paramPlaceholders: {
+      minDate: "2024-01-01",
+    },
+    starterCode: `// Step 8 — Stamp, Prove Laws & Seal for Production
+// 1) Combine the declarative model, typed \`minDate\` contract, and compile-time law proofs.
+// 2) Open Provenance to inspect proved laws, \`planHash\`, \`catalogVersion\`, and Copy IR Permalink.
+// 3) Open Seal to preview the SHA-256 route manifest for the 16.2 kB \`chdf/sealed\` client.
+const minDate = param("minDate", t.Date);
+
+const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+    },
+  },
+});
+
+housing.db.default.uk_price_paid
+  .summarize({
+    where: (r) => r.date.ge(minDate),
+    by: ["county"],
+    measures: ["sales", "volume", "avgPrice"],
+  })
+  .expect(law.unique("county"))
+  .expect(law.notNull("sales", "volume"))
   .sortBy(desc("sales"))
-  .limit(30)`,
-    solutionCode: `db.default.uk_price_paid
-  .filter((r) => r.date.ge("2024-01-01"))
-  .groupBy("county")
-  .agg((r) => ({
-    sales: count(),
-    meanPrice: r.price.mean(),
-    maxPrice: r.price.max(),
-  }))
+  .limit(25)`,
+    solutionCode: `const minDate = param("minDate", t.Date);
+
+const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+    },
+  },
+});
+
+housing.db.default.uk_price_paid
+  .summarize({
+    where: (r) => r.date.ge(minDate),
+    by: ["county"],
+    measures: ["sales", "volume", "avgPrice"],
+  })
+  .expect(law.unique("county"))
+  .expect(law.notNull("sales", "volume"))
   .sortBy(desc("sales"))
-  .limit(30)`,
+  .limit(25)`,
+    quickActions: [
+      {
+        id: "stamped-model",
+        label: "Stamped model",
+        description: "Declarative model + typed param + compile-time proved laws",
+        params: {
+          minDate: "2024-01-01",
+        },
+        code: `const minDate = param("minDate", t.Date);
+
+const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+    },
+  },
+});
+
+housing.db.default.uk_price_paid
+  .summarize({
+    where: (r) => r.date.ge(minDate),
+    by: ["county"],
+    measures: ["sales", "volume", "avgPrice"],
+  })
+  .expect(law.unique("county"))
+  .expect(law.notNull("sales", "volume"))
+  .sortBy(desc("sales"))
+  .limit(25)`,
+      },
+      {
+        id: "raw-sealed-manifest",
+        label: "Seal manifest via seal()",
+        description: "Call seal() directly to emit the production SHA-256 manifest in the Seal tab",
+        code: `// Emit the production SHA-256 route manifest directly via chdf/seal
+const minDate = param("minDate", t.Date);
+
+const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+    },
+  },
+});
+
+const countyReport = housing.db.default.uk_price_paid
+  .summarize({
+    where: (r) => r.date.ge(minDate),
+    by: ["county"],
+    measures: ["sales", "volume", "avgPrice"],
+  })
+  .expect(law.unique("county"))
+  .expect(law.notNull("sales", "volume"))
+  .sortBy(desc("sales"))
+  .limit(25);
+
+seal({ uk_county_report: countyReport }, { target: "endpoints" })`,
+      },
+    ],
     defaultInspectorTab: "seal",
     checkComplete: (ctx) =>
-      ctx.liveRun?.ok === true && (ctx.usedLocalMode === true || ctx.openedSealTab === true),
+      ctx.liveRun?.ok === true &&
+      (ctx.openedSealTab === true || ctx.openedProvenanceTab === true || ctx.usedLocalMode === true),
   },
 ];
 

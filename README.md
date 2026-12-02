@@ -94,7 +94,7 @@ Node 22.18 or later. Tests run against ClickHouse in-process through the [`chdb`
 
 ## Interactive Playground SPA
 
-Try `chdf` locally in a browser with full TypeScript autocomplete (powered by `chdf pull` declarations), a 7-step interactive walkthrough, and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows) — or point it at your own local ClickHouse server:
+Try `chdf` locally in a browser with full TypeScript autocomplete (powered by `chdf pull` declarations), an 8-step interactive walkthrough (**Explore & Research → Declarative → Stamp & Publish**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows) — or point it at your own local ClickHouse server:
 
 ```bash
 npm run build

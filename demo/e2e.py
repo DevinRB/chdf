@@ -3,16 +3,27 @@
 Headless Chromium end-to-end verification for the chdf ClickHouse Playground SPA.
 Verifies:
   1. Zero console/page errors and zero Playground network traffic on initial load.
-  2. Real Monaco TypeScript autocomplete (tables, closed Enum8 values, post-agg schema narrowing) and red squiggle on invalid Enum8 ("condo").
-  3. Live ClickHouse Playground execution (uk_price_paid 30.2M rows, github_events 11.2B-row E-BUDGET stop + leading-key pruning).
-  4. SQL tab pretty-printing & compiled.map verb highlighting, Console tab, Local Mode (chdf/local), and Seal tab.
-  5. GitHub Pages subpath hosting (--base /chdf) with zero 404s.
-  6. Optional screenshots saved to --screenshots <dir> for visual review.
+  2. All 3 lifecycle phase dividers (Explore & Research, Declarative, Stamp & Publish) and all 8 steps visible.
+  3. Real Monaco TypeScript autocomplete (tables, closed Enum8 values, post-agg schema narrowing,
+     and declarative/stamp globals: createModel, summarize, rollup, fromRequest, law.*, planHash).
+  4. Strict Monaco TypeScriptWorker validation across ALL 8 lessons (starters, solutions, quick actions)
+     and ALL 6 recipes: 0 unexpected diagnostics (only Lesson 1's invalid "condo" raises a diagnostic).
+  5. Live ClickHouse Playground execution across all 8 lessons:
+     - Step 1: invalid "condo" triggers TS diagnostic + E-VALUE; "detached" compiles cleanly.
+     - Step 2: uk_price_paid post-agg live execution.
+     - Step 3: bounded discovery values("town") & describe() + county-for-local.
+     - Step 4: github_events 11.2B-row E-BUDGET stop + leading-key pruning + SQL/Console/Seal/Local Mode.
+     - Step 5: stock ts.rollingStats causal live run + introduce-lookahead triggers checkCausal().ok === false ("shift(-1)").
+     - Step 6: typed params + SQLi binding immunity (L8) + optional minDate omission (S26) + live run.
+     - Step 7: declarative createModel + summarize live, safe-ratio-rollup (Σvolume / Σsales) live, and fromRequest live.
+     - Step 8: stamped declarative model + expect(law.unique/notNull) live, Provenance proved laws + planHash +
+       catalogVersion + Copy IR Permalink, and Seal SHA-256 manifest + chdf/sealed snippet.
+  6. GitHub Pages subpath hosting (--base /chdf) with zero 404s.
+  7. Optional screenshots saved to --screenshots <dir> for visual review.
 """
 import argparse
 import os
 import subprocess
-import sys
 import time
 import urllib.request
 from playwright.sync_api import sync_playwright
@@ -56,6 +67,20 @@ def get_suggest_labels(page) -> list[str]:
     )
 
 
+def run_live_and_wait(page, expected_kind: str = "table", timeout_ms: int = 35000) -> None:
+    page.evaluate("() => { window.__chdfE2ePrevLive = window.__chdfDemo.liveOutcome || null; }")
+    page.locator('[data-testid="run-btn"]').click()
+    page.wait_for_function(
+        """() => {
+          const cur = window.__chdfDemo.liveOutcome;
+          return cur && cur !== window.__chdfE2ePrevLive;
+        }""",
+        timeout=timeout_ms,
+    )
+    actual = page.evaluate("() => ({ kind: window.__chdfDemo.liveOutcome?.kind, error: window.__chdfDemo.liveOutcome?.error })")
+    assert actual["kind"] == expected_kind, f"Expected liveOutcome.kind={expected_kind!r}, got {actual}"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--screenshots", default="", help="Optional directory to save screenshots")
@@ -82,7 +107,7 @@ def main() -> None:
             page.on("request", lambda req: play_requests.append(req.url) if "play.clickhouse.com" in req.url else None)
             page.on("response", lambda res: failed_local.append(f"{res.status} {res.url}") if "127.0.0.1" in res.url and res.status >= 400 else None)
 
-            # 1. Boot on root URL — 0 Playground requests on initial load
+            # 1. Boot on root URL — 0 Playground requests on initial load + 3 phases & 8 steps visible
             page.goto("http://127.0.0.1:4183/", wait_until="networkidle")
             wait_ts_worker(page)
             time.sleep(1.5)  # allow TS worker to warm up
@@ -90,6 +115,22 @@ def main() -> None:
             telemetry_boot = page.locator('[data-testid="telemetry-bar"]').inner_text()
             print(f"[1] Boot telemetry: {telemetry_boot}")
             assert "uk_price_paid" in telemetry_boot and "30.2M" in telemetry_boot, f"Unexpected boot telemetry: {telemetry_boot}"
+
+            for phase_id, expected_label in [
+                ("phase-explore", "Explore & Research"),
+                ("phase-declarative", "Declarative"),
+                ("phase-publish", "Stamp & Publish"),
+            ]:
+                el = page.locator(f'[data-testid="{phase_id}"]')
+                assert el.is_visible(), f"Phase divider {phase_id} not visible"
+                txt = el.inner_text().strip()
+                assert expected_label.lower() in txt.lower(), f"Expected {expected_label!r} in {phase_id}, got {txt!r}"
+            for step_num in range(1, 9):
+                step_el = page.locator(f'[data-testid="lesson-step-{step_num}"]')
+                assert step_el.is_visible(), f"Lesson step {step_num} not visible"
+            progress_text = page.locator(".rail-progress").inner_text().strip()
+            assert "/ 8" in progress_text, f"Expected '/ 8' rail progress counter, got {progress_text!r}"
+            print(f"[1b] Rail phases (3) and steps (1..8) verified, progress: {progress_text}")
 
             # 2. Real Monaco TypeScript Autocomplete checks
             # 2a. Table completion on `db.default.`
@@ -101,6 +142,7 @@ def main() -> None:
               ed.triggerSuggest();
             }""")
             tables = get_suggest_labels(page)
+            page.keyboard.press("Escape")
             print(f"[2a] db.default. completions: {tables}")
             for expected in ["uk_price_paid", "github_events", "stock", "hackernews"]:
                 assert expected in tables, f"Missing table {expected} in completions: {tables}"
@@ -119,6 +161,7 @@ def main() -> None:
                 assert any(expected in item for item in enums), f"Missing Enum8 member {expected} in {enums}"
             if args.screenshots:
                 page.screenshot(path=os.path.join(args.screenshots, "01_autocomplete_enum8.png"))
+            page.keyboard.press("Escape")
 
             # 2c. Post-aggregation schema narrowing on `.sortBy(desc("`
             page.evaluate("""() => {
@@ -130,68 +173,127 @@ def main() -> None:
               ed.triggerSuggest();
             }""")
             agg_cols = get_suggest_labels(page)
+            page.keyboard.press("Escape")
             print(f"[2c] Post-agg sortBy(desc(\"\")) completions: {agg_cols}")
             assert any("meanPrice" in x for x in agg_cols), f"Missing meanPrice in post-agg completions: {agg_cols}"
             assert not any("town" in x for x in agg_cols), f"Stale pre-agg column town leaked into completions: {agg_cols}"
 
-            # 2d. Invalid Enum8 "condo" triggers BOTH Monaco TS diagnostic AND offline E-VALUE
+            # 2d. Declarative & Stamp globals completion (law.*, createModel, fromRequest, planHash)
+            page.evaluate("""() => {
+              const ed = window.__chdfDemo.editor;
+              ed.setValue('law.');
+              ed.setCursor(1, 5);
+              ed.focus();
+              ed.triggerSuggest();
+            }""")
+            law_members = get_suggest_labels(page)
+            page.keyboard.press("Escape")
+            print(f"[2d] law. completions: {law_members}")
+            for expected in ["unique", "notNull", "causal"]:
+                assert expected in law_members, f"Missing law.{expected} in completions: {law_members}"
+
+            page.evaluate("""() => {
+              const ed = window.__chdfDemo.editor;
+              ed.setValue('fromReq');
+              ed.setCursor(1, 8);
+              ed.focus();
+              ed.triggerSuggest();
+            }""")
+            req_suggest = get_suggest_labels(page)
+            page.keyboard.press("Escape")
+            assert "fromRequest" in req_suggest, f"Missing fromRequest in completions: {req_suggest}"
+
+            # 2e. Strict Monaco TypeScriptWorker check across ALL 8 lessons (starters, solutions, quick actions) & 6 recipes
+            ts_report = page.evaluate("""async () => {
+              const ed = window.__chdfDemo.editor;
+              const results = [];
+              const checkOne = async (label, code, expectErr) => {
+                ed.setValue(code);
+                const diags = await ed.validateCurrent();
+                results.push({ label, expectErr, count: diags.length, messages: diags.map(d => `${d.code}:${d.startLineNumber}:${d.startColumn} ${d.message}`) });
+              };
+              for (const l of window.__chdfDemo.lessons) {
+                await checkOne(`lesson-${l.step}:${l.id}:starter`, l.starterCode, false);
+                await checkOne(`lesson-${l.step}:${l.id}:solution`, l.solutionCode, false);
+                for (const qa of (l.quickActions || [])) {
+                  if (qa.code) {
+                    await checkOne(`lesson-${l.step}:${l.id}:qa:${qa.id}`, qa.code, qa.id === 'try-invalid-enum');
+                  }
+                }
+              }
+              for (const r of window.__chdfDemo.recipes) {
+                await checkOne(`recipe:${r.id}`, r.code, false);
+              }
+              return results;
+            }""")
+            unexpected_ts = [
+                r for r in ts_report
+                if (not r["expectErr"] and r["count"] > 0) or (r["expectErr"] and r["count"] == 0)
+            ]
+            print(f"[2e] Monaco TypeScriptWorker strict check across {len(ts_report)} snippets: {len(unexpected_ts)} unexpected")
+            assert len(unexpected_ts) == 0, f"Unexpected Monaco TS diagnostics: {unexpected_ts}"
+
+            # 3. Lesson 1 — Invalid Enum8 "condo" triggers BOTH Monaco TS diagnostic AND offline E-VALUE
             page.locator('[data-testid="lesson-step-1"]').click()
             time.sleep(0.3)
             page.locator('[data-testid="quick-action-try-invalid-enum"]').click()
             page.wait_for_function("() => (window.__chdfDemo.diagnostics || []).length > 0", timeout=15000)
             diags = page.evaluate("() => window.__chdfDemo.diagnostics")
             compile_err = page.evaluate("() => window.__chdfDemo.compileOutcome?.error?.code")
-            print(f"[2d] Invalid 'condo' -> TS diags: {len(diags)} ({diags[0]['message'][:80]}), runtime compile: {compile_err}")
+            print(f"[3a] Lesson 1 invalid 'condo' -> TS diags: {len(diags)} ({diags[0]['message'][:80]}), runtime compile: {compile_err}")
             assert compile_err == "E-VALUE", f"Expected E-VALUE, got {compile_err}"
+            page.locator('[data-testid="quick-action-use-detached"]').click()
+            time.sleep(0.25)
+            assert page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 1 detached failed to compile"
 
-            # 3. Live Playground execution — Lesson 2 (uk_price_paid 30.2M rows)
+            # 4. Lesson 2 — Live Playground execution (uk_price_paid 30.2M rows)
             page.locator('[data-testid="lesson-step-2"]').click()
             time.sleep(0.3)
             page.get_by_role("button", name="Fill solution").click()
-            time.sleep(0.35)
-            page.locator('[data-testid="run-btn"]').click()
-            page.wait_for_function(
-                "() => window.__chdfDemo.liveOutcome && window.__chdfDemo.liveOutcome.kind === 'table'",
-                timeout=30000,
-            )
+            time.sleep(0.3)
+            run_live_and_wait(page, "table")
             tel2 = page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[3] Lesson 2 live telemetry: {tel2}")
+            print(f"[4] Lesson 2 live telemetry: {tel2}")
             assert "rows" in tel2 and "ms" in tel2 and "complete" in tel2, f"Unexpected Lesson 2 telemetry: {tel2}"
 
-            # 4. Lesson 4 — Budget Guard on 11.2B rows (E-BUDGET), then leading-key prune
+            # 5. Lesson 3 — Safe Discovery & Local (values, describe, county-for-local)
+            page.locator('[data-testid="lesson-step-3"]').click()
+            time.sleep(0.3)
+            run_live_and_wait(page, "values")
+            print(f"[5a] Lesson 3 values('town') live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+            page.locator('[data-testid="quick-action-use-describe"]').click()
+            time.sleep(0.25)
+            run_live_and_wait(page, "profile")
+            print(f"[5b] Lesson 3 describe() live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+            page.locator('[data-testid="quick-action-county-for-local"]').click()
+            time.sleep(0.25)
+            assert page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 3 county-for-local failed to compile"
+            print("[5c] Lesson 3 county-for-local compiled OK")
+
+            # 6. Lesson 4 — Budget Guard on 11.2B rows (E-BUDGET), then leading-key prune + SQL/Console/Seal/Local Mode
             page.locator('[data-testid="lesson-step-4"]').click()
             time.sleep(0.3)
-            page.locator('[data-testid="run-btn"]').click()
-            page.wait_for_function(
-                "() => window.__chdfDemo.liveOutcome && window.__chdfDemo.liveOutcome.kind === 'error'",
-                timeout=30000,
-            )
+            run_live_and_wait(page, "error")
             tel4_stop = page.locator('[data-testid="telemetry-bar"]').inner_text()
             err4 = page.evaluate("() => window.__chdfDemo.liveOutcome.error.code")
-            print(f"[4a] Lesson 4 budget stop ({err4}): {tel4_stop}")
+            print(f"[6a] Lesson 4 budget stop ({err4}): {tel4_stop}")
             assert err4 == "E-BUDGET", f"Expected E-BUDGET, got {err4}"
             assert "stopped before scan" in tel4_stop, f"Unexpected budget telemetry: {tel4_stop}"
 
-            # Fill solution (leading sorting keys event_type + repo_name) and run live
             page.get_by_role("button", name="Fill solution").click()
-            time.sleep(0.4)
-            page.locator('[data-testid="run-btn"]').click()
-            page.wait_for_function(
-                "() => window.__chdfDemo.liveOutcome && window.__chdfDemo.liveOutcome.kind === 'table'",
-                timeout=30000,
-            )
+            time.sleep(0.35)
+            run_live_and_wait(page, "table")
             tel4_ok = page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[4b] Lesson 4 pruned live telemetry: {tel4_ok}")
+            print(f"[6b] Lesson 4 pruned live telemetry: {tel4_ok}")
             assert "pruned" in tel4_ok and "11.2B" in tel4_ok and "ms" in tel4_ok, f"Unexpected pruned telemetry: {tel4_ok}"
             if args.screenshots:
                 page.screenshot(path=os.path.join(args.screenshots, "02_lesson4_pruned_results.png"))
 
-            # 5. Check SQL tab (pretty multi-line + verb highlight), Console tab, Local Mode, Seal tab
             page.get_by_role("tab", name="SQL").click()
             time.sleep(0.2)
             sql_text = page.locator('[data-testid="sql-code"]').inner_text()
             assert "\n" in sql_text and "FROM" in sql_text and "WHERE" in sql_text, f"SQL not pretty-formatted: {sql_text[:120]}"
-            print(f"[5a] SQL tab multi-line OK ({len(sql_text.splitlines())} lines)")
+            print(f"[6c] SQL tab multi-line OK ({len(sql_text.splitlines())} lines)")
             if args.screenshots:
                 page.screenshot(path=os.path.join(args.screenshots, "03_sql_map_tab.png"))
 
@@ -199,15 +301,8 @@ def main() -> None:
             time.sleep(0.2)
             console_text = page.locator('[data-testid="panel-console"]').inner_text()
             assert "rows ×" in console_text, f"Console table preview missing: {console_text[:160]}"
-            print("[5b] Console tab preview OK")
+            print("[6d] Console tab preview OK")
 
-            page.get_by_role("tab", name="Seal").click()
-            time.sleep(0.2)
-            seal_text = page.locator('[data-testid="panel-seal"]').inner_text()
-            assert "chdf/sealed" in seal_text and "planHash" in seal_text, f"Seal tab missing manifest/snippet: {seal_text[:160]}"
-            print("[5c] Seal tab manifest & snippet OK")
-
-            # Local Mode (chdf/local) zero-network sort on Lesson 4 results
             page.get_by_role("tab", name="Results").click()
             time.sleep(0.2)
             local_bar = page.locator('[data-testid="local-bar"]')
@@ -215,14 +310,120 @@ def main() -> None:
             local_bar.locator("select").nth(2).select_option("stars")
             time.sleep(0.25)
             tel_local = page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[5d] Local Mode telemetry: {tel_local}")
+            print(f"[6e] Local Mode telemetry: {tel_local}")
             assert "local" in tel_local and "0 B network" in tel_local, f"Unexpected local telemetry: {tel_local}"
+
+            # 7. Lesson 5 — Causal Research (ts.rollingStats live + introduce-lookahead shift(-1) violation)
+            page.locator('[data-testid="lesson-step-5"]').click()
+            time.sleep(0.3)
+            assert page.evaluate("() => window.__chdfDemo.compileOutcome?.causal?.ok === true"), "Lesson 5 starter expected causal.ok === true"
+            run_live_and_wait(page, "table")
+            print(f"[7a] Lesson 5 AAPL 30d rolling live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+
+            page.locator('[data-testid="quick-action-introduce-lookahead"]').click()
+            time.sleep(0.3)
+            causal_leak = page.evaluate("() => window.__chdfDemo.compileOutcome?.causal")
+            assert causal_leak and causal_leak["ok"] is False, f"Expected causal.ok === false for look-ahead, got {causal_leak}"
+            reasons = " | ".join(v["reason"] for v in causal_leak.get("violations", []))
+            assert "shift(-1)" in reasons, f"Expected shift(-1) violation reason, got {reasons!r}"
+            page.get_by_role("tab", name="Provenance").click()
+            time.sleep(0.2)
+            prov5_text = page.locator('[data-testid="panel-provenance"]').inner_text()
+            assert "shift(-1)" in prov5_text and "not certified" in prov5_text, f"Provenance missing look-ahead violation: {prov5_text[:200]}"
+            print(f"[7b] Lesson 5 introduce-lookahead caught in Provenance: {reasons}")
+
+            # 8. Lesson 6 — Typed Contracts & Injection Immunity (L8, S26)
+            page.locator('[data-testid="lesson-step-6"]').click()
+            time.sleep(0.3)
+            page.locator('[data-testid="quick-action-sqli-test"]').click()
+            time.sleep(0.25)
+            sql6_sqli = page.evaluate("() => window.__chdfDemo.compileOutcome?.rawSql || ''")
+            assert "{repo:String}" in sql6_sqli and "DROP TABLE" not in sql6_sqli, f"SQLi leaked into SQL: {sql6_sqli}"
+            page.locator('[data-testid="quick-action-reset-params"]').click()
+            time.sleep(0.25)
+            run_live_and_wait(page, "table")
+            print(f"[8] Lesson 6 typed params live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+
+            # 9. Lesson 7 — Declarative Semantic Model (createModel + summarize, safe-ratio-rollup, fromRequest)
+            page.locator('[data-testid="lesson-step-7"]').click()
+            time.sleep(0.35)
+            run_live_and_wait(page, "table")
+            cols7a = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
+            print(f"[9a] Lesson 7 createModel+summarize live columns={cols7a}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+            for expected in ["saleYear", "type", "sales", "volume", "avgPrice"]:
+                assert expected in cols7a, f"Missing column {expected} in Lesson 7 summarize result: {cols7a}"
+            if args.screenshots:
+                page.screenshot(path=os.path.join(args.screenshots, "04_lesson7_declarative_model.png"))
+
+            page.locator('[data-testid="quick-action-safe-ratio-rollup"]').click()
+            time.sleep(0.3)
+            sql7b = page.evaluate("() => window.__chdfDemo.compileOutcome?.rawSql || ''")
+            assert "sum(" in sql7b and "/" in sql7b, f"Expected Σvolume / Σsales ratio rollup SQL, got: {sql7b}"
+            run_live_and_wait(page, "table")
+            cols7b = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
+            print(f"[9b] Lesson 7 safe-ratio-rollup live columns={cols7b}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+            for expected in ["type", "sales", "volume", "avgPrice"]:
+                assert expected in cols7b, f"Missing column {expected} in safe-ratio-rollup result: {cols7b}"
+
+            page.locator('[data-testid="quick-action-governed-request"]').click()
+            time.sleep(0.3)
+            run_live_and_wait(page, "table")
+            cols7c = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
+            print(f"[9c] Lesson 7 governed-request (fromRequest) live columns={cols7c}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+            for expected in ["type", "sales", "avgPrice"]:
+                assert expected in cols7c, f"Missing column {expected} in governed-request result: {cols7c}"
+
+            # 10. Lesson 8 — Stamp, Prove Laws & Seal for Production
+            page.locator('[data-testid="lesson-step-8"]').click()
+            time.sleep(0.35)
+            run_live_and_wait(page, "table")
+            print(f"[10a] Lesson 8 stamped county model live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+
+            page.get_by_role("tab", name="Provenance").click()
+            time.sleep(0.25)
+            prov8_text = page.locator('[data-testid="panel-provenance"]').inner_text()
+            stamp8_prov = page.locator('[data-testid="artifact-stamp-provenance"]').inner_text()
+            assert "planHash" in stamp8_prov and "catalogVersion" in stamp8_prov and "0.5.0" in stamp8_prov, (
+                f"Provenance stamp missing fields: {stamp8_prov!r}"
+            )
+            assert "2 laws proved" in stamp8_prov and "proved" in prov8_text, (
+                f"Provenance missing proved laws: {prov8_text[:280]}"
+            )
+            assert "law.unique" in prov8_text and "law.notNull" in prov8_text, (
+                f"Provenance ledger missing law details: {prov8_text[:280]}"
+            )
+            assert page.locator('[data-testid="artifact-stamp-provenance"] [data-copy-ir-permalink]').is_visible(), (
+                "Copy IR Permalink button missing in Provenance"
+            )
+            print(f"[10b] Lesson 8 Provenance stamp & proved laws OK: {stamp8_prov.replace(chr(10), ' ')}")
+
+            page.get_by_role("tab", name="Seal").click()
+            time.sleep(0.25)
+            seal8_text = page.locator('[data-testid="panel-seal"]').inner_text()
+            stamp8_seal = page.locator('[data-testid="artifact-stamp-seal"]').inner_text()
+            assert "planHash" in stamp8_seal and "catalogVersion" in stamp8_seal and "/q/" in stamp8_seal, (
+                f"Seal stamp missing fields: {stamp8_seal!r}"
+            )
+            assert "chdf/sealed" in seal8_text and "sealVersion" in seal8_text and "sha256" in seal8_text, (
+                f"Seal tab missing manifest/snippet: {seal8_text[:280]}"
+            )
+            print(f"[10c] Lesson 8 Seal tab manifest & snippet OK")
+            if args.screenshots:
+                page.screenshot(path=os.path.join(args.screenshots, "05_lesson8_stamp_and_seal.png"))
+
+            page.locator('[data-testid="quick-action-raw-sealed-manifest"]').click()
+            time.sleep(0.25)
+            seal8_raw = page.locator('[data-testid="panel-seal"]').inner_text()
+            assert "uk_county_report" in seal8_raw and "chdf/sealed" in seal8_raw, (
+                f"raw-sealed-manifest preview missing uk_county_report: {seal8_raw[:240]}"
+            )
+            print("[10d] Lesson 8 raw-sealed-manifest preview OK")
 
             assert len(console_errors) == 0, f"Console errors on root: {console_errors}"
             assert len(page_errors) == 0, f"Page errors on root: {page_errors}"
             assert len(failed_local) == 0, f"HTTP >=400 local asset failures: {failed_local}"
 
-            # 6. GitHub Pages subpath simulation (/chdf/)
+            # 11. GitHub Pages subpath simulation (/chdf/)
             sub_page = context.new_page()
             sub_errors: list[str] = []
             sub_failed: list[str] = []
@@ -232,16 +433,11 @@ def main() -> None:
 
             sub_page.goto("http://127.0.0.1:4184/chdf/", wait_until="networkidle")
             wait_ts_worker(sub_page)
-            sub_page.locator('[data-testid="lesson-step-2"]').click()
-            sub_page.get_by_role("button", name="Fill solution").click()
-            time.sleep(0.3)
-            sub_page.locator('[data-testid="run-btn"]').click()
-            sub_page.wait_for_function(
-                "() => window.__chdfDemo.liveOutcome && window.__chdfDemo.liveOutcome.kind === 'table'",
-                timeout=30000,
-            )
+            sub_page.locator('[data-testid="lesson-step-7"]').click()
+            time.sleep(0.35)
+            run_live_and_wait(sub_page, "table")
             sub_tel = sub_page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[6] GitHub Pages subpath /chdf/ live telemetry: {sub_tel}")
+            print(f"[11] GitHub Pages subpath /chdf/ live telemetry: {sub_tel}")
             assert len(sub_errors) == 0, f"Errors on /chdf/: {sub_errors}"
             assert len(sub_failed) == 0, f"404/failed assets on /chdf/: {sub_failed}"
 

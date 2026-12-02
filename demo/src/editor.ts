@@ -46,6 +46,9 @@ function ensureMonacoEnvironment(): void {
 // ---- Ambient sandbox globals (matches demo/src/sandbox.ts 1:1) --------------
 
 export const SANDBOX_ENV_DTS = `import type {
+  AnyFrame,
+  Catalog,
+  CatalogTypes,
   Connection,
   TypeSpecs,
   ParamBuilder,
@@ -75,13 +78,29 @@ import type { ts as _ts } from "chdf/packs/ts";
 import type { exact as _exact } from "chdf/packs/exact";
 import type { toLocal as _toLocal } from "chdf/local";
 import type {
-  createModel as _createModel,
+  CatalogOfFrames,
+  ModelOverlay,
+  SemanticCatalogTypes,
+  SemanticModel,
   summarize as _summarize,
   rollup as _rollup,
+  validateRequest as _validateRequest,
+  fromRequest as _fromRequest,
 } from "chdf/model";
 import type { seal as _seal } from "chdf/seal";
 import type { toSource as _toSource, parseSource as _parseSource } from "chdf/source";
 import type { Playground } from "./playground.catalog";
+
+interface _CreateModelFn {
+  <C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
+    source: Catalog<C>,
+    overlay?: ModelOverlay<NoInfer<C>>,
+  ): SemanticModel<C, Sem>;
+  <M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
+    source: M,
+    overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>,
+  ): SemanticModel<CatalogOfFrames<M>, Sem>;
+}
 
 declare global {
   /** Connected or offline playground Connection over the curated ClickHouse Playground catalog. */
@@ -98,6 +117,7 @@ declare global {
   const lit: typeof _lit;
   const ago: typeof _ago;
   const when: typeof _when;
+  /** Declarative frame laws (\`law.unique(...)\`, \`law.notNull(...)\`, \`law.causal()\`) checked via \`.expect(...)\`. */
   const law: typeof _law;
   const expr: typeof _expr;
   const where: typeof _where;
@@ -109,8 +129,11 @@ declare global {
   const sql: typeof _sql;
   const tableRef: typeof _tableRef;
   const catalog: typeof _catalog;
+  /** Canonical UTF-8 JSON serializer for a chdf Plan (\`toIR()\`). */
   const canonicalize: typeof _canonicalize;
+  /** Deterministic 128-bit Merkle fingerprint of a canonical chdf Plan. */
   const planHash: typeof _planHash;
+  /** Validate untrusted JSON into a branded chdf Plan (\`{ mode: "safe" }\`). */
   const loadPlan: typeof _loadPlan;
   const rolesOf: typeof _rolesOf;
   /** Time-series pack (\`ts.rollingStats\`, \`ts.ohlcv\`, \`ts.returns\`, \`ts.zscore\`, \`ts.vwap\`, \`ts.lagFeatures\`). */
@@ -119,10 +142,17 @@ declare global {
   const exact: typeof _exact;
   /** Zero-network local execution over a fetched Table (\`chdf/local\`). */
   const toLocal: typeof _toLocal;
-  const createModel: typeof _createModel;
-  const defineModel: typeof _createModel;
+  /** Build a declarative semantic model with governed measures, dimensions, and m:1 relations (\`chdf/model\`). */
+  const createModel: _CreateModelFn;
+  const defineModel: _CreateModelFn;
+  /** Expand a declarative summary over a Frame or SemanticTable (\`chdf/model\`). */
   const summarize: typeof _summarize;
+  /** Role-driven safe roll-up re-aggregating ratios as Σnum/Σden (\`chdf/model\`). */
   const rollup: typeof _rollup;
+  /** Validate an untrusted JSON AnalyticalRequest against a SemanticModel and RequestPolicy (\`chdf/model\`). */
+  const validateRequest: typeof _validateRequest;
+  /** Validate and expand a governed JSON AnalyticalRequest into a core chdf Frame (\`chdf/model\`). */
+  const fromRequest: typeof _fromRequest;
   /** Seal named frames into a SHA-256 manifest and server artifact (\`chdf/seal\`). */
   const seal: typeof _seal;
   const toSource: typeof _toSource;
@@ -475,6 +505,7 @@ export interface PlaygroundEditor {
   setTheme(theme: "light" | "dark"): void;
   layout(): void;
   getDiagnostics(): readonly EditorDiagnostic[];
+  validateCurrent(): Promise<readonly EditorDiagnostic[]>;
   transpileSync(code?: string): string;
   transpileCurrent(): Promise<string>;
   getModel(): monaco.editor.ITextModel;
@@ -602,6 +633,8 @@ export function createEditor(container: HTMLElement, options: CreateEditorOption
       if (model.getValue() === code) return;
       suppressChange = true;
       try {
+        editor.trigger("chdf", "hideSuggestWidget", {});
+        editor.setPosition({ lineNumber: 1, column: 1 });
         model.setValue(code);
         editor.setPosition({ lineNumber: 1, column: 1 });
         editor.setScrollTop(0);
@@ -649,6 +682,42 @@ export function createEditor(container: HTMLElement, options: CreateEditorOption
 
     getDiagnostics(): readonly EditorDiagnostic[] {
       return readModelDiagnostics(model.uri);
+    },
+
+    async validateCurrent(): Promise<readonly EditorDiagnostic[]> {
+      const getWorker = await monaco.typescript.getTypeScriptWorker();
+      const worker = await getWorker(model.uri);
+      const uriStr = model.uri.toString();
+      const [syn, sem] = await Promise.all([
+        worker.getSyntacticDiagnostics(uriStr),
+        worker.getSemanticDiagnostics(uriStr),
+      ]);
+      const ignored = new Set([1375, 1378]);
+      const flatten = (msg: string | { readonly messageText: string; readonly next?: readonly unknown[] }): string => {
+        if (typeof msg === "string") return msg;
+        const rest = Array.isArray(msg.next)
+          ? msg.next.map((n) => flatten(n as string | { readonly messageText: string; readonly next?: readonly unknown[] })).join("\n")
+          : "";
+        return rest ? `${msg.messageText}\n${rest}` : msg.messageText;
+      };
+      const out: EditorDiagnostic[] = [];
+      for (const d of [...syn, ...sem]) {
+        if (ignored.has(d.code)) continue;
+        const startPos = model.getPositionAt(d.start ?? 0);
+        const endPos = model.getPositionAt((d.start ?? 0) + (d.length ?? 0));
+        const rawMessage = flatten(d.messageText as string | { readonly messageText: string; readonly next?: readonly unknown[] });
+        out.push({
+          severity: d.category === 0 ? "warning" : "error",
+          message: cleanTsHoverText(rawMessage),
+          rawMessage,
+          startLineNumber: startPos.lineNumber,
+          startColumn: startPos.column,
+          endLineNumber: endPos.lineNumber,
+          endColumn: endPos.column,
+          code: String(d.code),
+        });
+      }
+      return out;
     },
 
     transpileSync(code?: string): string {
