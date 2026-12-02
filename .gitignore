@@ -3,3 +3,6 @@ dist/
 .scratch/
 *.log
 .DS_Store
+demo/node_modules/
+demo/dist/
+demo/src/generated-libs.ts

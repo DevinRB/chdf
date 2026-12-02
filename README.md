@@ -92,6 +92,18 @@ npm run status    # the dogfood report, on a fixture
 
 Node 22.18 or later. Tests run against ClickHouse in-process through the [`chdb`](https://www.npmjs.com/package/chdb) package, a development dependency whose name resembles this one by coincidence.
 
+## Interactive Playground SPA
+
+Try `chdf` locally in a browser with full TypeScript autocomplete (powered by `chdf pull` declarations), a 7-step interactive walkthrough, and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows) — or point it at your own local ClickHouse server:
+
+```bash
+npm run build
+npm --prefix demo ci
+npm run demo            # builds demo/dist/ and serves http://127.0.0.1:4173 (add -- --open to launch browser)
+```
+
+`demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages (see [`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or via `node demo/build.ts --standalone`.
+
 ## Which servers
 
 The engine tests, the dogfood tests, the type table and the differential test of the compiler against the reference interpreter run on every commit against the embedded engine, and each night over HTTP against server containers at the baseline LTS and the newest release, once under each settings profile the tests name ([`nightly.yml`](.github/workflows/nightly.yml), specification §14). This table is generated from the matrix that ran, and a test fails when the two disagree. A cell says what was run, not what is promised, and a profile no run has reached yet says "not run".

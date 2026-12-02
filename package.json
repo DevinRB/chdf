@@ -70,7 +70,9 @@
     "status": "node dogfood/report.ts",
     "surface": "node dogfood/coverage.ts --list",
     "browsers": "node tools/browsers.ts",
-    "support": "node tools/conformance.ts readme"
+    "support": "node tools/conformance.ts readme",
+    "demo:build": "node demo/build.ts",
+    "demo": "node demo/server.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.10",

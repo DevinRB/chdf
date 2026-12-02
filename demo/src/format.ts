@@ -1,0 +1,842 @@
+// Quiet, high-legibility formatting for the chdf interactive playground:
+// SQL with remapped spans, compact type badges, Monaco TS hover cleaning,
+// exact cell display (L5), understated live telemetry, and canonical source annotations.
+
+import type { ChDtype, Codec } from "../../spec/contracts.ts";
+import { civilDate, instantISO, parseDtype } from "../../src/dtype.ts";
+import {
+  formatCell,
+  formatCompiledSummary,
+  formatFrameSummary,
+  formatHumanBytes,
+  formatHumanCount,
+  formatSql,
+  formatSqlWithMap,
+  formatTablePreview,
+  type CompiledLike,
+  type FrameLike,
+  type PreviewableTable,
+  type TablePreviewOptions,
+} from "../../src/format.ts";
+
+export {
+  formatCell,
+  formatCompiledSummary,
+  formatFrameSummary,
+  formatHumanBytes,
+  formatHumanCount,
+  formatSql,
+  formatSqlWithMap,
+  formatTablePreview,
+};
+export type { CompiledLike, FrameLike, PreviewableTable, TablePreviewOptions };
+
+// ---- Elapsed time & exact integer grouping ----------------------------------
+
+const toBigInt = (n: number | bigint): bigint =>
+  typeof n === "bigint" ? n : BigInt(Math.trunc(n));
+
+function addThousandsSep(intStr: string): string {
+  const neg = intStr.startsWith("-");
+  const digits = neg ? intStr.slice(1) : intStr;
+  if (digits.length <= 3) return intStr;
+  const out: string[] = [];
+  let i = digits.length;
+  while (i > 3) {
+    out.push(digits.slice(i - 3, i));
+    i -= 3;
+  }
+  out.push(digits.slice(0, i));
+  out.reverse();
+  return `${neg ? "-" : ""}${out.join(",")}`;
+}
+
+function formatExactInt(n: number | bigint): string {
+  if (typeof n === "bigint") return addThousandsSep(n.toString());
+  if (!Number.isFinite(n)) return String(n);
+  return addThousandsSep(String(Math.trunc(n)));
+}
+
+/** Format an elapsed duration cleanly (`0.0 ms`, `0.4 ms`, `13.2 ms`, `19 ms`, `1.24 s`). */
+export function formatElapsedMs(ms: number): string {
+  if (!Number.isFinite(ms)) return String(ms);
+  const clamped = ms < 0 ? 0 : ms;
+  if (clamped >= 1000) {
+    const sec = clamped / 1000;
+    return sec >= 100 ? `${sec.toFixed(1)} s` : `${sec.toFixed(2)} s`;
+  }
+  if (clamped >= 100) return `${Math.round(clamped)} ms`;
+  if (clamped < 0.05) return "0.0 ms";
+  if (clamped >= 10 && Math.abs(clamped - Math.round(clamped)) < 0.05) {
+    return `${Math.round(clamped)} ms`;
+  }
+  return `${clamped.toFixed(1)} ms`;
+}
+
+/** Format a wire codec name concisely for quiet telemetry. */
+export function formatCodecLabel(codec: Codec | string | undefined): string {
+  switch (codec) {
+    case "arrow_lz4_worker":
+      return "Arrow LZ4";
+    case "arrow_zstd_worker":
+      return "Arrow Zstd";
+    case "arrow_uncompressed":
+      return "Arrow";
+    case "row_binary":
+      return "RowBinary";
+    default:
+      return codec ?? "RowBinary";
+  }
+}
+
+// ---- Compact type badges ----------------------------------------------------
+
+export type TypeFamily = "num" | "str" | "enum" | "date" | "bool" | "other";
+
+export interface TypeBadge {
+  readonly short: string;
+  readonly full: string;
+  readonly nullable: boolean;
+  readonly family: TypeFamily;
+}
+
+function unwrapDtypeFlags(dtype: ChDtype): { readonly inner: ChDtype; readonly nullable: boolean } {
+  let cur = dtype;
+  let nullable = false;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality") {
+    if (cur.kind === "nullable") nullable = true;
+    cur = cur.inner;
+  }
+  return { inner: cur, nullable };
+}
+
+function shortDtype(dtype: ChDtype): { readonly short: string; readonly family: TypeFamily } {
+  const { inner, nullable } = unwrapDtypeFlags(dtype);
+  let base: string;
+  let family: TypeFamily;
+  switch (inner.kind) {
+    case "int":
+      base = `${inner.signed ? "" : "U"}Int${inner.bits}`;
+      family = "num";
+      break;
+    case "float":
+      base = `Float${inner.bits}`;
+      family = "num";
+      break;
+    case "decimal":
+      base = `Decimal(${inner.precision},${inner.scale})`;
+      family = "num";
+      break;
+    case "string":
+      base = inner.fixed !== undefined ? `FixedString(${inner.fixed})` : "String";
+      family = "str";
+      break;
+    case "enum":
+      base = `Enum${inner.bits}(${inner.members.length})`;
+      family = "enum";
+      break;
+    case "date":
+      base = inner.wide ? "Date32" : "Date";
+      family = "date";
+      break;
+    case "datetime":
+      base = "DateTime";
+      family = "date";
+      break;
+    case "datetime64":
+      base = `DateTime64(${inner.precision})`;
+      family = "date";
+      break;
+    case "bool":
+      base = "Bool";
+      family = "bool";
+      break;
+    case "uuid":
+      base = "UUID";
+      family = "str";
+      break;
+    case "ipv4":
+      base = "IPv4";
+      family = "str";
+      break;
+    case "ipv6":
+      base = "IPv6";
+      family = "str";
+      break;
+    case "array":
+      base = `Array<${shortDtype(inner.item).short}>`;
+      family = "other";
+      break;
+    case "map":
+      base = `Map<${shortDtype(inner.key).short},${shortDtype(inner.value).short}>`;
+      family = "other";
+      break;
+    case "tuple":
+      base = `Tuple(${inner.elements.length})`;
+      family = "other";
+      break;
+    case "opaque":
+      base = inner.text.length > 28 ? `${inner.text.slice(0, 27)}…` : inner.text;
+      family = "other";
+      break;
+    default:
+      base = "Any";
+      family = "other";
+      break;
+  }
+  return { short: nullable ? `${base}?` : base, family };
+}
+
+/** Produce a calm, compact badge label for any ClickHouse type while preserving `full`. */
+export function formatTypeBadge(typeText: string): TypeBadge {
+  const full = typeText.trim();
+  if (!full) return { short: "Any", full: "", nullable: false, family: "other" };
+  const parsed = parseDtype(full);
+  const { nullable } = unwrapDtypeFlags(parsed);
+  const { short, family } = shortDtype(parsed);
+  return { short, full, nullable, family };
+}
+
+// ---- Monaco TypeScript QuickInfo hover cleaning -----------------------------
+
+/** Find the matching `>` for a `<` at `openIdx`, respecting quotes and nested brackets. */
+function findMatchingAngle(text: string, openIdx: number): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === "\\") {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "<") {
+      depth++;
+    } else if (ch === ">") {
+      // Skip `=>` arrows inside function types
+      if (i > 0 && text[i - 1] === "=") continue;
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Split top-level comma-separated generic type arguments. */
+function splitTypeArgs(inner: string): string[] {
+  const out: string[] = [];
+  let angle = 0;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (quote !== null) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    else if (ch === "<") angle++;
+    else if (ch === ">" && !(i > 0 && inner[i - 1] === "=")) angle = Math.max(0, angle - 1);
+    else if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    else if (ch === "{") brace++;
+    else if (ch === "}") brace = Math.max(0, brace - 1);
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket = Math.max(0, bracket - 1);
+    else if (ch === "," && angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
+      out.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail || out.length > 0) out.push(tail);
+  return out;
+}
+
+const OPS_MIXIN_NAMES = new Set([
+  "NumericOps",
+  "OrderOps",
+  "BoolOps",
+  "FloatOps",
+  "NumericKernels",
+  "OrderKernels",
+  "BoolKernels",
+  "CommonKernels",
+  "StringAccessors",
+  "EnumAccessors",
+  "TimeAccessors",
+  "DateAccessors",
+  "MapAccessors",
+  "ArrayAccessors",
+  "DynamicAccessors",
+  "OpsFor",
+  "IfRow",
+  "SortOps",
+  "AggOps",
+  "unknown",
+]);
+
+function applyNullable(base: string, flag: string | undefined): string {
+  const f = (flag ?? "").trim();
+  if (f === "true") return `Nullable(${base})`;
+  if (f === "boolean") return `${base}?`;
+  return base;
+}
+
+function summarizeUnion(unionText: string, maxItems = 6): string {
+  const parts: string[] = [];
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < unionText.length; i++) {
+    const ch = unionText[i]!;
+    if (quote !== null) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "|") {
+      parts.push(unionText.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(unionText.slice(start).trim());
+  const nonEmpty = parts.filter(Boolean);
+  if (nonEmpty.length <= maxItems) return nonEmpty.join(" | ");
+  return `${nonEmpty.slice(0, maxItems).join(" | ")} | … (+${nonEmpty.length - maxItems})`;
+}
+
+/** Replace every balanced `Name<...>` occurrence matching `name` using `transform`. */
+function replaceGeneric(
+  text: string,
+  name: string,
+  transform: (args: readonly string[]) => string | null,
+): string {
+  const re = new RegExp(`\\b${name}<`, "g");
+  let out = "";
+  let cursor = 0;
+  for (;;) {
+    re.lastIndex = cursor;
+    const m = re.exec(text);
+    if (!m) break;
+    const start = m.index;
+    const open = start + name.length;
+    const close = findMatchingAngle(text, open);
+    if (close < 0) break;
+    const args = splitTypeArgs(text.slice(open + 1, close));
+    const replacement = transform(args);
+    if (replacement !== null) {
+      out += text.slice(cursor, start) + replacement;
+      cursor = close + 1;
+    } else {
+      out += text.slice(cursor, open + 1);
+      cursor = open + 1;
+    }
+  }
+  return out + text.slice(cursor);
+}
+
+/** Collapse verbose `CoreOps<"row" | "agg", T, N> & ... & SortOps | AggOps<T, N>` intersections. */
+function collapseCoreOpsIntersections(text: string): string {
+  const re = /\bCoreOps</g;
+  let out = "";
+  let cursor = 0;
+  for (;;) {
+    re.lastIndex = cursor;
+    const m = re.exec(text);
+    if (!m) break;
+    const start = m.index;
+    const open = start + "CoreOps".length;
+    const close = findMatchingAngle(text, open);
+    if (close < 0) break;
+    const args = splitTypeArgs(text.slice(open + 1, close));
+    const kindLit = (args[0] ?? "").trim();
+    const rawT = (args[1] ?? "Any").trim();
+    const rawN = (args[2] ?? "false").trim();
+
+    // Advance across `& <Mixin>(<...>)?` terms that belong to Val<K, T, N>
+    let end = close + 1;
+    for (;;) {
+      const rest = text.slice(end);
+      const amp = /^\s*&\s*([A-Za-z_]\w*)/.exec(rest);
+      if (!amp) break;
+      const ident = amp[1]!;
+      if (!OPS_MIXIN_NAMES.has(ident)) break;
+      let nextPos = end + amp[0].length;
+      if (text[nextPos] === "<") {
+        const mixinClose = findMatchingAngle(text, nextPos);
+        if (mixinClose < 0) break;
+        nextPos = mixinClose + 1;
+      }
+      end = nextPos;
+      if (ident === "SortOps" || ident === "AggOps") break;
+    }
+
+    const cleanedInner = applyNullable(cleanDTypeFragment(rawT), rawN);
+    const wrapper =
+      kindLit === '"agg"' || kindLit === "'agg'"
+        ? "AggExpr"
+        : kindLit === '"row"' || kindLit === "'row'"
+          ? "RowExpr"
+          : "Expr";
+    out += text.slice(cursor, start) + `${wrapper}<${cleanedInner}>`;
+    cursor = end;
+  }
+  return out + text.slice(cursor);
+}
+
+function cleanDTypeFragment(raw: string): string {
+  let s = raw.trim();
+
+  // Recursively clean nested generic chdf type wrappers
+  s = replaceGeneric(s, "ColType", ([tArg, nArg]) => {
+    if (!tArg) return null;
+    return applyNullable(cleanDTypeFragment(tArg), nArg);
+  });
+
+  s = replaceGeneric(s, "TInt", ([width, signed]) => {
+    const w = (width ?? "").trim();
+    const sgn = (signed ?? "").trim();
+    if (!w || w === "IntWidth") {
+      return sgn === "false" ? "UInt" : "Int";
+    }
+    if (sgn === "false") return `UInt${w}`;
+    if (sgn === "true") return `Int${w}`;
+    return `Int${w}`;
+  });
+
+  s = replaceGeneric(s, "TStr", ([hint]) => {
+    const h = (hint ?? "").trim();
+    if (!h || h === "string") return "String";
+    return `String (${summarizeUnion(h)})`;
+  });
+
+  s = replaceGeneric(s, "TEnum", ([labels]) => {
+    const l = (labels ?? "").trim();
+    if (!l || l === "string") return "Enum";
+    return `Enum(${summarizeUnion(l)})`;
+  });
+
+  s = replaceGeneric(s, "TArray", ([item, itemNull]) => {
+    if (!item) return "Array";
+    return `Array(${applyNullable(cleanDTypeFragment(item), itemNull)})`;
+  });
+
+  s = replaceGeneric(s, "TMap", ([k, v]) => {
+    if (!k || !v) return "Map";
+    return `Map(${cleanDTypeFragment(k)}, ${cleanDTypeFragment(v)})`;
+  });
+
+  s = replaceGeneric(s, "TInvalid", ([msg]) => (msg ? `Invalid(${msg})` : "Invalid"));
+  s = replaceGeneric(s, "Suggest", ([hint]) => (hint ? `${summarizeUnion(hint)} | string` : "string"));
+
+  // Bare marker types (without generic args)
+  s = s
+    .replace(/\bTInt\b/g, "Int")
+    .replace(/\bTFloat\b/g, "Float64")
+    .replace(/\bTDecimal\b/g, "Decimal")
+    .replace(/\bTBool\b/g, "Bool")
+    .replace(/\bTDate\b/g, "Date")
+    .replace(/\bTTime\b/g, "DateTime")
+    .replace(/\bTStr\b/g, "String")
+    .replace(/\bTEnum\b/g, "Enum")
+    .replace(/\bTUuid\b/g, "UUID")
+    .replace(/\bTIp\b/g, "IP")
+    .replace(/\bTOpaque\b/g, "Opaque")
+    .replace(/\bTAny\b/g, "Any")
+    .replace(/\s*\|\s*\(string\s*&\s*\{\}\)/g, " | string");
+
+  return s;
+}
+
+/**
+ * Clean verbose TypeScript QuickInfo strings from Monaco into calm, readable
+ * ClickHouse / chdf type signatures (`UInt32`, `Nullable(Float64)`, `Enum(...)`, `RowExpr<...>`, `AggExpr<...>`).
+ */
+export function cleanTsHoverText(raw: string): string {
+  if (!raw) return raw;
+  let out = collapseCoreOpsIntersections(raw);
+
+  // Clean explicit Val / Expr / Agg wrappers as well
+  out = replaceGeneric(out, "Val", ([kArg, tArg, nArg]) => {
+    if (!kArg || !tArg) return null;
+    const k = kArg.trim();
+    const inner = applyNullable(cleanDTypeFragment(tArg), nArg);
+    if (k === '"agg"' || k === "'agg'") return `AggExpr<${inner}>`;
+    if (k === '"row"' || k === "'row'") return `RowExpr<${inner}>`;
+    return `Expr<${inner}>`;
+  });
+  out = replaceGeneric(out, "Expr", ([tArg, nArg]) => {
+    if (!tArg) return null;
+    return `RowExpr<${applyNullable(cleanDTypeFragment(tArg), nArg)}>`;
+  });
+  out = replaceGeneric(out, "Agg", ([tArg, nArg]) => {
+    if (!tArg) return null;
+    return `AggExpr<${applyNullable(cleanDTypeFragment(tArg), nArg)}>`;
+  });
+
+  out = cleanDTypeFragment(out);
+  return out;
+}
+
+// ---- Cell display formatting (exact raw tooltip, calm aligned text) ---------
+
+export interface CellDisplay {
+  readonly text: string;
+  readonly raw: string;
+  readonly align: "left" | "right";
+  readonly kind: "null" | "nan" | "num" | "enum" | "date" | "text";
+}
+
+function isDecimalValue(v: unknown): v is { readonly unscaled: bigint; readonly scale: number; toString(): string } {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    "unscaled" in v &&
+    "scale" in v &&
+    typeof (v as { unscaled?: unknown }).unscaled === "bigint" &&
+    typeof (v as { scale?: unknown }).scale === "number"
+  );
+}
+
+function isDateValue(v: unknown): v is { readonly days: number; toISOString(): string } {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    "days" in v &&
+    typeof (v as { days?: unknown }).days === "number" &&
+    "toISOString" in v &&
+    typeof (v as { toISOString?: unknown }).toISOString === "function"
+  );
+}
+
+function isInstantValue(v: unknown): v is { readonly ticks: bigint; readonly precision: number; toISOString(): string } {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    "ticks" in v &&
+    "precision" in v &&
+    typeof (v as { ticks?: unknown }).ticks === "bigint" &&
+    "toISOString" in v &&
+    typeof (v as { toISOString?: unknown }).toISOString === "function"
+  );
+}
+
+function formatGroupedDecimalString(exact: string): string {
+  const dot = exact.indexOf(".");
+  if (dot < 0) return addThousandsSep(exact);
+  return `${addThousandsSep(exact.slice(0, dot))}${exact.slice(dot)}`;
+}
+
+function formatFloatDisplay(n: number): string {
+  if (!Number.isFinite(n)) return String(n);
+  if (Object.is(n, -0)) return "-0";
+  if (Number.isInteger(n) && Math.abs(n) < 1e15) return addThousandsSep(String(n));
+  const abs = Math.abs(n);
+  if (abs >= 1e15) return n.toExponential(2);
+  if (abs > 0 && abs < 0.01) return n.toPrecision(3);
+  const fixed = n.toFixed(2);
+  return formatGroupedDecimalString(fixed);
+}
+
+/**
+ * Format a single result cell for data-grid presentation:
+ * - Right-aligned grouped integers & cleanly rounded floats (exact value kept in `raw`)
+ * - Exact string (never float-rounded) for `DecimalValue` and `bigint` (L5)
+ * - Clean ISO dates & timestamps for `DateValue` / `InstantValue`
+ * - Distinct `"null"` / `"nan"` / `"enum"` kinds for understated pills
+ */
+export function formatCellDisplay(value: unknown, typeText: string): CellDisplay {
+  const parsed = typeText ? parseDtype(typeText) : ({ kind: "opaque", text: "" } as const);
+  const base = unwrapDtypeFlags(parsed).inner;
+  const numericCol = base.kind === "int" || base.kind === "float" || base.kind === "decimal";
+
+  if (value === null || value === undefined) {
+    return { text: "NULL", raw: "NULL", align: numericCol ? "right" : "left", kind: "null" };
+  }
+
+  if (typeof value === "number" && Number.isNaN(value)) {
+    return { text: "NaN", raw: "NaN", align: "right", kind: "nan" };
+  }
+
+  if (isDecimalValue(value)) {
+    const raw = value.toString();
+    return { text: formatGroupedDecimalString(raw), raw, align: "right", kind: "num" };
+  }
+
+  if (isDateValue(value)) {
+    const iso = value.toISOString();
+    return { text: iso, raw: iso, align: "left", kind: "date" };
+  }
+
+  if (isInstantValue(value)) {
+    const iso = value.toISOString();
+    return { text: iso, raw: iso, align: "left", kind: "date" };
+  }
+
+  if (value instanceof Date) {
+    const iso = Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+    return { text: iso, raw: iso, align: "left", kind: "date" };
+  }
+
+  if (typeof value === "bigint") {
+    const raw = value.toString();
+    return { text: addThousandsSep(raw), raw, align: "right", kind: "num" };
+  }
+
+  if (typeof value === "number") {
+    const raw = Object.is(value, -0) ? "-0" : String(value);
+    const text = base.kind === "int" && Number.isFinite(value)
+      ? addThousandsSep(String(Math.trunc(value)))
+      : formatFloatDisplay(value);
+    return { text, raw, align: "right", kind: "num" };
+  }
+
+  if (typeof value === "boolean") {
+    const s = value ? "true" : "false";
+    return { text: s, raw: s, align: "left", kind: "enum" };
+  }
+
+  if (typeof value === "string") {
+    const text = formatCell(value);
+    if (base.kind === "enum") return { text, raw: value, align: "left", kind: "enum" };
+    if (base.kind === "date" || base.kind === "datetime" || base.kind === "datetime64") {
+      return { text, raw: value, align: "left", kind: "date" };
+    }
+    return { text, raw: value, align: "left", kind: "text" };
+  }
+
+  const text = formatCell(value);
+  return { text, raw: text, align: "left", kind: "text" };
+}
+
+// ---- Quiet live telemetry line ----------------------------------------------
+
+export type TelemetryState =
+  | {
+      readonly mode: "typing";
+      readonly tableName?: string;
+      readonly tableRows?: bigint | number;
+      readonly compileMs: number;
+      readonly advisoryCount: number;
+    }
+  | {
+      readonly mode: "streaming";
+      readonly rowsRead?: bigint | number;
+      readonly totalRows?: bigint | number;
+      readonly bytesRead?: bigint | number;
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly mode: "live";
+      readonly resultRows: number;
+      readonly tableRows?: bigint | number;
+      readonly rowsRead?: bigint | number;
+      readonly bytesRead?: bigint | number;
+      readonly elapsedMs: number;
+      readonly codecLabel?: string;
+      readonly complete: boolean | "unknown";
+      readonly host?: string;
+    }
+  | {
+      readonly mode: "budget-stop";
+      readonly estimatedRows: bigint | number;
+      readonly budgetRows?: bigint | number;
+      readonly elapsedMs?: number;
+    }
+  | {
+      readonly mode: "cache";
+      readonly resultRows: number;
+      readonly tier?: "memory" | "inflight" | "persistent";
+      readonly elapsedMs?: number;
+    }
+  | {
+      readonly mode: "local";
+      readonly resultRows: number;
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly mode: "offline";
+      readonly sampleRows?: number;
+      readonly compileMs?: number;
+    };
+
+/** Render any of the 7 quiet single-line playground telemetry states. */
+export function formatTelemetryLine(state: TelemetryState): string {
+  switch (state.mode) {
+    case "typing": {
+      const parts: string[] = [];
+      if (state.tableName) parts.push(state.tableName);
+      if (state.tableRows !== undefined) {
+        const rows = toBigInt(state.tableRows);
+        if (rows > 0n) parts.push(`${formatHumanCount(rows)} rows`);
+      }
+      parts.push(`compiled ${formatElapsedMs(state.compileMs)}`);
+      parts.push(`${state.advisoryCount} ${state.advisoryCount === 1 ? "advisory" : "advisories"}`);
+      return parts.join(" · ");
+    }
+
+    case "streaming": {
+      const parts: string[] = [];
+      if (state.rowsRead !== undefined && state.totalRows !== undefined && toBigInt(state.totalRows) > 0n) {
+        parts.push(`scanning ${formatHumanCount(state.rowsRead)} / ${formatHumanCount(state.totalRows)} rows`);
+      } else if (state.rowsRead !== undefined) {
+        parts.push(`scanning ${formatHumanCount(state.rowsRead)} rows`);
+      } else {
+        parts.push("running query");
+      }
+      if (state.bytesRead !== undefined) parts.push(formatHumanBytes(state.bytesRead));
+      parts.push(formatElapsedMs(state.elapsedMs));
+      return parts.join(" · ");
+    }
+
+    case "live": {
+      const parts: string[] = [
+        `${formatExactInt(state.resultRows)} ${state.resultRows === 1 ? "row" : "rows"}`,
+      ];
+      const tableRows = state.tableRows !== undefined ? toBigInt(state.tableRows) : 0n;
+      const rowsRead = state.rowsRead !== undefined ? toBigInt(state.rowsRead) : undefined;
+      const bytesPart = state.bytesRead !== undefined ? ` (${formatHumanBytes(state.bytesRead)})` : "";
+      if (rowsRead !== undefined) {
+        if (tableRows > 0n && rowsRead > 0n && tableRows > rowsRead * 4n) {
+          parts.push(
+            `pruned ${formatHumanCount(tableRows)} -> ${formatExactInt(rowsRead)} rows${bytesPart} in ${formatElapsedMs(state.elapsedMs)}`,
+          );
+        } else {
+          parts.push(`scanned ${formatExactInt(rowsRead)} rows${bytesPart} in ${formatElapsedMs(state.elapsedMs)}`);
+        }
+      } else {
+        parts.push(`in ${formatElapsedMs(state.elapsedMs)}`);
+      }
+      if (state.codecLabel) parts.push(state.codecLabel);
+      parts.push(
+        state.complete === true ? "complete" : state.complete === false ? "incomplete" : "completeness unknown",
+      );
+      if (state.host) parts.push(state.host);
+      return parts.join(" · ");
+    }
+
+    case "budget-stop": {
+      const parts: string[] = ["stopped before scan"];
+      const est = formatExactInt(state.estimatedRows);
+      const budgetNote = state.budgetRows !== undefined ? ` (budget ${formatHumanCount(state.budgetRows)})` : "";
+      parts.push(`estimated ${est} rows${budgetNote}`);
+      if (state.elapsedMs !== undefined) parts.push(`checked in ${formatElapsedMs(state.elapsedMs)}`);
+      return parts.join(" · ");
+    }
+
+    case "cache": {
+      const tier = state.tier ?? "memory";
+      return [
+        `${formatExactInt(state.resultRows)} ${state.resultRows === 1 ? "row" : "rows"}`,
+        `${tier} cache`,
+        formatElapsedMs(state.elapsedMs ?? 0),
+        "0 B network",
+      ].join(" · ");
+    }
+
+    case "local": {
+      return [
+        "local",
+        `${formatExactInt(state.resultRows)} ${state.resultRows === 1 ? "row" : "rows"} in ${formatElapsedMs(state.elapsedMs)}`,
+        "0 B network",
+      ].join(" · ");
+    }
+
+    case "offline": {
+      const parts: string[] = ["offline snapshot"];
+      if (state.sampleRows !== undefined) {
+        parts.push(`${formatExactInt(state.sampleRows)} sample ${state.sampleRows === 1 ? "row" : "rows"}`);
+      }
+      if (state.compileMs !== undefined) {
+        parts.push(`compiled ${formatElapsedMs(state.compileMs)}`);
+      }
+      return parts.join(" · ");
+    }
+  }
+}
+
+// ---- Canonical source human annotations -------------------------------------
+
+const TEMPORAL_LIT_RE =
+  /^(-?\d+):(Date32|Date|DateTime64\(\s*(\d)\s*(?:,\s*'[^']*')?\)|DateTime(?:\(\s*'[^']*'\s*\))?)(?![A-Za-z0-9_])/;
+
+/**
+ * Annotate canonical source temporal integer literals with inline ISO comments
+ * for readability (e.g. `19723:Date` -> `19723:Date /* 2024-01-01 *\/`), skipping quoted strings.
+ */
+export function annotateCanonicalSource(source: string): string {
+  if (!source) return source;
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i]!;
+    // Preserve single-quoted strings and backtick-quoted identifiers untouched
+    if (ch === "'" || ch === "`") {
+      let j = i + 1;
+      while (j < n) {
+        if (source[j] === ch) {
+          if (source[j + 1] === ch) {
+            j += 2;
+            continue;
+          }
+          j++;
+          break;
+        }
+        j++;
+      }
+      out += source.slice(i, j);
+      i = j;
+      continue;
+    }
+    // Preserve existing block comments untouched
+    if (ch === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const j = end >= 0 ? end + 2 : n;
+      out += source.slice(i, j);
+      i = j;
+      continue;
+    }
+    if ((ch >= "0" && ch <= "9") || (ch === "-" && i + 1 < n && source[i + 1]! >= "0" && source[i + 1]! <= "9")) {
+      const prev = i > 0 ? source[i - 1]! : "";
+      if (!/[A-Za-z0-9_`]/.test(prev)) {
+        const m = TEMPORAL_LIT_RE.exec(source.slice(i));
+        if (m) {
+          const full = m[0];
+          const numStr = m[1]!;
+          const typeStr = m[2]!;
+          const precStr = m[3];
+          let note: string | undefined;
+          try {
+            const val = BigInt(numStr);
+            if (typeStr === "Date" || typeStr === "Date32") {
+              note = civilDate(val).text;
+            } else if (precStr !== undefined) {
+              note = instantISO(val, Number(precStr));
+            } else {
+              note = instantISO(val, 0);
+            }
+          } catch {
+            note = undefined;
+          }
+          out += note ? `${full} /* ${note} */` : full;
+          i += full.length;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}

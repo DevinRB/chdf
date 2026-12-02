@@ -1,0 +1,4980 @@
+{
+  "snapshotVersion": "0.5",
+  "serverVersion": "26.12.1.396",
+  "pulledAt": "2026-12-02T02:51:37Z",
+  "catalogVersion": "435b690903f977d8f42cd32c7b5b9066",
+  "tables": [
+    {
+      "database": "default",
+      "table": "github_events",
+      "engine": "ReplicatedMergeTree",
+      "sortingKey": [
+        "event_type",
+        "repo_name",
+        "created_at"
+      ],
+      "primaryKey": [
+        "event_type",
+        "repo_name",
+        "created_at"
+      ],
+      "rows": "11204824107",
+      "bytes": "455771657216",
+      "columns": [
+        {
+          "name": "file_time",
+          "position": 1,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "18547373793",
+          "domain": {}
+        },
+        {
+          "name": "event_type",
+          "position": 2,
+          "typeText": "Enum8('CommitCommentEvent' = 1, 'CreateEvent' = 2, 'DeleteEvent' = 3, 'ForkEvent' = 4, 'GollumEvent' = 5, 'IssueCommentEvent' = 6, 'IssuesEvent' = 7, 'MemberEvent' = 8, 'PublicEvent' = 9, 'PullRequestEvent' = 10, 'PullRequestReviewCommentEvent' = 11, 'PushEvent' = 12, 'ReleaseEvent' = 13, 'SponsorshipEvent' = 14, 'WatchEvent' = 15, 'GistEvent' = 16, 'FollowEvent' = 17, 'DownloadEvent' = 18, 'PullRequestReviewEvent' = 19, 'ForkApplyEvent' = 20, 'Event' = 21, 'TeamAddEvent' = 22, 'DiscussionEvent' = 23)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "CommitCommentEvent",
+                1
+              ],
+              [
+                "CreateEvent",
+                2
+              ],
+              [
+                "DeleteEvent",
+                3
+              ],
+              [
+                "ForkEvent",
+                4
+              ],
+              [
+                "GollumEvent",
+                5
+              ],
+              [
+                "IssueCommentEvent",
+                6
+              ],
+              [
+                "IssuesEvent",
+                7
+              ],
+              [
+                "MemberEvent",
+                8
+              ],
+              [
+                "PublicEvent",
+                9
+              ],
+              [
+                "PullRequestEvent",
+                10
+              ],
+              [
+                "PullRequestReviewCommentEvent",
+                11
+              ],
+              [
+                "PushEvent",
+                12
+              ],
+              [
+                "ReleaseEvent",
+                13
+              ],
+              [
+                "SponsorshipEvent",
+                14
+              ],
+              [
+                "WatchEvent",
+                15
+              ],
+              [
+                "GistEvent",
+                16
+              ],
+              [
+                "FollowEvent",
+                17
+              ],
+              [
+                "DownloadEvent",
+                18
+              ],
+              [
+                "PullRequestReviewEvent",
+                19
+              ],
+              [
+                "ForkApplyEvent",
+                20
+              ],
+              [
+                "Event",
+                21
+              ],
+              [
+                "TeamAddEvent",
+                22
+              ],
+              [
+                "DiscussionEvent",
+                23
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "7770384",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "CommitCommentEvent"
+                },
+                {
+                  "value": "CreateEvent"
+                },
+                {
+                  "value": "DeleteEvent"
+                },
+                {
+                  "value": "ForkEvent"
+                },
+                {
+                  "value": "GollumEvent"
+                },
+                {
+                  "value": "IssueCommentEvent"
+                },
+                {
+                  "value": "IssuesEvent"
+                },
+                {
+                  "value": "MemberEvent"
+                },
+                {
+                  "value": "PublicEvent"
+                },
+                {
+                  "value": "PullRequestEvent"
+                },
+                {
+                  "value": "PullRequestReviewCommentEvent"
+                },
+                {
+                  "value": "PushEvent"
+                },
+                {
+                  "value": "ReleaseEvent"
+                },
+                {
+                  "value": "SponsorshipEvent"
+                },
+                {
+                  "value": "WatchEvent"
+                },
+                {
+                  "value": "GistEvent"
+                },
+                {
+                  "value": "FollowEvent"
+                },
+                {
+                  "value": "DownloadEvent"
+                },
+                {
+                  "value": "PullRequestReviewEvent"
+                },
+                {
+                  "value": "ForkApplyEvent"
+                },
+                {
+                  "value": "Event"
+                },
+                {
+                  "value": "TeamAddEvent"
+                },
+                {
+                  "value": "DiscussionEvent"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "actor_login",
+          "position": 3,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "11047875641",
+          "domain": {}
+        },
+        {
+          "name": "repo_name",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "15811971843",
+          "domain": {}
+        },
+        {
+          "name": "created_at",
+          "position": 5,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "39297552072",
+          "domain": {}
+        },
+        {
+          "name": "updated_at",
+          "position": 6,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "6739837341",
+          "domain": {}
+        },
+        {
+          "name": "action",
+          "position": 7,
+          "typeText": "Enum8('none' = 0, 'created' = 1, 'added' = 2, 'edited' = 3, 'deleted' = 4, 'opened' = 5, 'closed' = 6, 'reopened' = 7, 'assigned' = 8, 'unassigned' = 9, 'labeled' = 10, 'unlabeled' = 11, 'review_requested' = 12, 'review_request_removed' = 13, 'synchronize' = 14, 'started' = 15, 'published' = 16, 'update' = 17, 'create' = 18, 'fork' = 19, 'merged' = 20, 'forked' = 21, 'updated' = 22, 'dismissed' = 23)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "none",
+                0
+              ],
+              [
+                "created",
+                1
+              ],
+              [
+                "added",
+                2
+              ],
+              [
+                "edited",
+                3
+              ],
+              [
+                "deleted",
+                4
+              ],
+              [
+                "opened",
+                5
+              ],
+              [
+                "closed",
+                6
+              ],
+              [
+                "reopened",
+                7
+              ],
+              [
+                "assigned",
+                8
+              ],
+              [
+                "unassigned",
+                9
+              ],
+              [
+                "labeled",
+                10
+              ],
+              [
+                "unlabeled",
+                11
+              ],
+              [
+                "review_requested",
+                12
+              ],
+              [
+                "review_request_removed",
+                13
+              ],
+              [
+                "synchronize",
+                14
+              ],
+              [
+                "started",
+                15
+              ],
+              [
+                "published",
+                16
+              ],
+              [
+                "update",
+                17
+              ],
+              [
+                "create",
+                18
+              ],
+              [
+                "fork",
+                19
+              ],
+              [
+                "merged",
+                20
+              ],
+              [
+                "forked",
+                21
+              ],
+              [
+                "updated",
+                22
+              ],
+              [
+                "dismissed",
+                23
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "195927160",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "none"
+                },
+                {
+                  "value": "created"
+                },
+                {
+                  "value": "added"
+                },
+                {
+                  "value": "edited"
+                },
+                {
+                  "value": "deleted"
+                },
+                {
+                  "value": "opened"
+                },
+                {
+                  "value": "closed"
+                },
+                {
+                  "value": "reopened"
+                },
+                {
+                  "value": "assigned"
+                },
+                {
+                  "value": "unassigned"
+                },
+                {
+                  "value": "labeled"
+                },
+                {
+                  "value": "unlabeled"
+                },
+                {
+                  "value": "review_requested"
+                },
+                {
+                  "value": "review_request_removed"
+                },
+                {
+                  "value": "synchronize"
+                },
+                {
+                  "value": "started"
+                },
+                {
+                  "value": "published"
+                },
+                {
+                  "value": "update"
+                },
+                {
+                  "value": "create"
+                },
+                {
+                  "value": "fork"
+                },
+                {
+                  "value": "merged"
+                },
+                {
+                  "value": "forked"
+                },
+                {
+                  "value": "updated"
+                },
+                {
+                  "value": "dismissed"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "comment_id",
+          "position": 8,
+          "typeText": "UInt64",
+          "dtype": {
+            "kind": "int",
+            "bits": 64,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "2156628688",
+          "domain": {}
+        },
+        {
+          "name": "body",
+          "position": 9,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "250155402682",
+          "domain": {}
+        },
+        {
+          "name": "path",
+          "position": 10,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "826077246",
+          "domain": {}
+        },
+        {
+          "name": "position",
+          "position": 11,
+          "typeText": "Int32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": true
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "220157354",
+          "domain": {}
+        },
+        {
+          "name": "line",
+          "position": 12,
+          "typeText": "Int32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": true
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "170661554",
+          "domain": {}
+        },
+        {
+          "name": "ref",
+          "position": 13,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "10863123434",
+          "domain": {}
+        },
+        {
+          "name": "ref_type",
+          "position": 14,
+          "typeText": "Enum8('none' = 0, 'branch' = 1, 'tag' = 2, 'repository' = 3, 'unknown' = 4)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "none",
+                0
+              ],
+              [
+                "branch",
+                1
+              ],
+              [
+                "tag",
+                2
+              ],
+              [
+                "repository",
+                3
+              ],
+              [
+                "unknown",
+                4
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "218230075",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "none"
+                },
+                {
+                  "value": "branch"
+                },
+                {
+                  "value": "tag"
+                },
+                {
+                  "value": "repository"
+                },
+                {
+                  "value": "unknown"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "creator_user_login",
+          "position": 15,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "2108210186",
+          "domain": {}
+        },
+        {
+          "name": "number",
+          "position": 16,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "2189124077",
+          "domain": {}
+        },
+        {
+          "name": "title",
+          "position": 17,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "14808017555",
+          "domain": {}
+        },
+        {
+          "name": "labels",
+          "position": 18,
+          "typeText": "Array(LowCardinality(String))",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "lowCardinality",
+              "inner": {
+                "kind": "string"
+              }
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "951674356",
+          "domain": {}
+        },
+        {
+          "name": "state",
+          "position": 19,
+          "typeText": "Enum8('none' = 0, 'open' = 1, 'closed' = 2)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "none",
+                0
+              ],
+              [
+                "open",
+                1
+              ],
+              [
+                "closed",
+                2
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "239378521",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "none"
+                },
+                {
+                  "value": "open"
+                },
+                {
+                  "value": "closed"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "locked",
+          "position": 20,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "6808624",
+          "domain": {}
+        },
+        {
+          "name": "assignee",
+          "position": 21,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "327835035",
+          "domain": {}
+        },
+        {
+          "name": "assignees",
+          "position": 22,
+          "typeText": "Array(LowCardinality(String))",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "lowCardinality",
+              "inner": {
+                "kind": "string"
+              }
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "420526567",
+          "domain": {}
+        },
+        {
+          "name": "comments",
+          "position": 23,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "581337055",
+          "domain": {}
+        },
+        {
+          "name": "author_association",
+          "position": 24,
+          "typeText": "Enum8('NONE' = 0, 'CONTRIBUTOR' = 1, 'OWNER' = 2, 'COLLABORATOR' = 3, 'MEMBER' = 4, 'MANNEQUIN' = 5)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "NONE",
+                0
+              ],
+              [
+                "CONTRIBUTOR",
+                1
+              ],
+              [
+                "OWNER",
+                2
+              ],
+              [
+                "COLLABORATOR",
+                3
+              ],
+              [
+                "MEMBER",
+                4
+              ],
+              [
+                "MANNEQUIN",
+                5
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "231856785",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "NONE"
+                },
+                {
+                  "value": "CONTRIBUTOR"
+                },
+                {
+                  "value": "OWNER"
+                },
+                {
+                  "value": "COLLABORATOR"
+                },
+                {
+                  "value": "MEMBER"
+                },
+                {
+                  "value": "MANNEQUIN"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "closed_at",
+          "position": 25,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "2140175814",
+          "domain": {}
+        },
+        {
+          "name": "merged_at",
+          "position": 26,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1029351849",
+          "domain": {}
+        },
+        {
+          "name": "merge_commit_sha",
+          "position": 27,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "7559106735",
+          "domain": {}
+        },
+        {
+          "name": "requested_reviewers",
+          "position": 28,
+          "typeText": "Array(LowCardinality(String))",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "lowCardinality",
+              "inner": {
+                "kind": "string"
+              }
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "329890530",
+          "domain": {}
+        },
+        {
+          "name": "requested_teams",
+          "position": 29,
+          "typeText": "Array(LowCardinality(String))",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "lowCardinality",
+              "inner": {
+                "kind": "string"
+              }
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "83906103",
+          "domain": {}
+        },
+        {
+          "name": "head_ref",
+          "position": 30,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "4613803487",
+          "domain": {}
+        },
+        {
+          "name": "head_sha",
+          "position": 31,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "15847103360",
+          "domain": {}
+        },
+        {
+          "name": "base_ref",
+          "position": 32,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "237163678",
+          "domain": {}
+        },
+        {
+          "name": "base_sha",
+          "position": 33,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "8954125336",
+          "domain": {}
+        },
+        {
+          "name": "merged",
+          "position": 34,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "74117178",
+          "domain": {}
+        },
+        {
+          "name": "mergeable",
+          "position": 35,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "55623275",
+          "domain": {}
+        },
+        {
+          "name": "rebaseable",
+          "position": 36,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "42548411",
+          "domain": {}
+        },
+        {
+          "name": "mergeable_state",
+          "position": 37,
+          "typeText": "Enum8('unknown' = 0, 'dirty' = 1, 'clean' = 2, 'unstable' = 3, 'draft' = 4, 'blocked' = 5)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "unknown",
+                0
+              ],
+              [
+                "dirty",
+                1
+              ],
+              [
+                "clean",
+                2
+              ],
+              [
+                "unstable",
+                3
+              ],
+              [
+                "draft",
+                4
+              ],
+              [
+                "blocked",
+                5
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "98262945",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "unknown"
+                },
+                {
+                  "value": "dirty"
+                },
+                {
+                  "value": "clean"
+                },
+                {
+                  "value": "unstable"
+                },
+                {
+                  "value": "draft"
+                },
+                {
+                  "value": "blocked"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "merged_by",
+          "position": 38,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "366334624",
+          "domain": {}
+        },
+        {
+          "name": "review_comments",
+          "position": 39,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "59356633",
+          "domain": {}
+        },
+        {
+          "name": "maintainer_can_modify",
+          "position": 40,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "33661590",
+          "domain": {}
+        },
+        {
+          "name": "commits",
+          "position": 41,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "306467692",
+          "domain": {}
+        },
+        {
+          "name": "additions",
+          "position": 42,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "856313568",
+          "domain": {}
+        },
+        {
+          "name": "deletions",
+          "position": 43,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "714335827",
+          "domain": {}
+        },
+        {
+          "name": "changed_files",
+          "position": 44,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "449821802",
+          "domain": {}
+        },
+        {
+          "name": "diff_hunk",
+          "position": 45,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "26614222928",
+          "domain": {}
+        },
+        {
+          "name": "original_position",
+          "position": 46,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "215506744",
+          "domain": {}
+        },
+        {
+          "name": "commit_id",
+          "position": 47,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1748902926",
+          "domain": {}
+        },
+        {
+          "name": "original_commit_id",
+          "position": 48,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1031997541",
+          "domain": {}
+        },
+        {
+          "name": "push_size",
+          "position": 49,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1070972959",
+          "domain": {}
+        },
+        {
+          "name": "push_distinct_size",
+          "position": 50,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "802784855",
+          "domain": {}
+        },
+        {
+          "name": "member_login",
+          "position": 51,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "273352930",
+          "domain": {}
+        },
+        {
+          "name": "release_tag_name",
+          "position": 52,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "180345553",
+          "domain": {}
+        },
+        {
+          "name": "release_name",
+          "position": 53,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "248032472",
+          "domain": {}
+        },
+        {
+          "name": "review_state",
+          "position": 54,
+          "typeText": "Enum8('none' = 0, 'approved' = 1, 'changes_requested' = 2, 'commented' = 3, 'dismissed' = 4, 'pending' = 5)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "none",
+                0
+              ],
+              [
+                "approved",
+                1
+              ],
+              [
+                "changes_requested",
+                2
+              ],
+              [
+                "commented",
+                3
+              ],
+              [
+                "dismissed",
+                4
+              ],
+              [
+                "pending",
+                5
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "36851297",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "none"
+                },
+                {
+                  "value": "approved"
+                },
+                {
+                  "value": "changes_requested"
+                },
+                {
+                  "value": "commented"
+                },
+                {
+                  "value": "dismissed"
+                },
+                {
+                  "value": "pending"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {
+          "entityKeys": [
+            "event_type",
+            "repo_name"
+          ],
+          "eventTime": "created_at",
+          "dimensions": [
+            [
+              "event_type",
+              {}
+            ],
+            [
+              "actor_login",
+              {}
+            ],
+            [
+              "repo_name",
+              {}
+            ],
+            [
+              "action",
+              {}
+            ],
+            [
+              "ref",
+              {}
+            ],
+            [
+              "ref_type",
+              {}
+            ],
+            [
+              "creator_user_login",
+              {}
+            ],
+            [
+              "state",
+              {}
+            ],
+            [
+              "assignee",
+              {}
+            ],
+            [
+              "author_association",
+              {}
+            ],
+            [
+              "head_ref",
+              {}
+            ],
+            [
+              "base_ref",
+              {}
+            ],
+            [
+              "mergeable_state",
+              {}
+            ],
+            [
+              "merged_by",
+              {}
+            ],
+            [
+              "member_login",
+              {}
+            ],
+            [
+              "review_state",
+              {}
+            ]
+          ]
+        },
+        "annotated": {
+          "eventTime": "created_at"
+        }
+      }
+    },
+    {
+      "database": "default",
+      "table": "hackernews",
+      "engine": "ReplicatedMergeTree",
+      "sortingKey": [
+        "id"
+      ],
+      "primaryKey": [
+        "id"
+      ],
+      "rows": "37171166",
+      "bytes": "6462590785",
+      "columns": [
+        {
+          "name": "id",
+          "position": 1,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "149325678",
+          "domain": {}
+        },
+        {
+          "name": "deleted",
+          "position": 2,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1141873",
+          "domain": {}
+        },
+        {
+          "name": "type",
+          "position": 3,
+          "typeText": "Enum8('story' = 1, 'comment' = 2, 'poll' = 3, 'pollopt' = 4, 'job' = 5)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "story",
+                1
+              ],
+              [
+                "comment",
+                2
+              ],
+              [
+                "poll",
+                3
+              ],
+              [
+                "pollopt",
+                4
+              ],
+              [
+                "job",
+                5
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "13528371",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "story"
+                },
+                {
+                  "value": "comment"
+                },
+                {
+                  "value": "poll"
+                },
+                {
+                  "value": "pollopt"
+                },
+                {
+                  "value": "job"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "by",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "198348165",
+          "domain": {}
+        },
+        {
+          "name": "time",
+          "position": 5,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "146042900",
+          "domain": {}
+        },
+        {
+          "name": "text",
+          "position": 6,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "5334988108",
+          "domain": {}
+        },
+        {
+          "name": "dead",
+          "position": 7,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1627241",
+          "domain": {}
+        },
+        {
+          "name": "parent",
+          "position": 8,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "106511496",
+          "domain": {}
+        },
+        {
+          "name": "poll",
+          "position": 9,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "36214",
+          "domain": {}
+        },
+        {
+          "name": "kids",
+          "position": 10,
+          "typeText": "Array(UInt32)",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "int",
+              "bits": 32,
+              "signed": false
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "192636710",
+          "domain": {}
+        },
+        {
+          "name": "url",
+          "position": 11,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "154209880",
+          "domain": {}
+        },
+        {
+          "name": "score",
+          "position": 12,
+          "typeText": "Int32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": true
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "23417629",
+          "domain": {}
+        },
+        {
+          "name": "title",
+          "position": 13,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "135379163",
+          "domain": {}
+        },
+        {
+          "name": "parts",
+          "position": 14,
+          "typeText": "Array(UInt32)",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "int",
+              "bits": 32,
+              "signed": false
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1385267",
+          "domain": {}
+        },
+        {
+          "name": "descendants",
+          "position": 15,
+          "typeText": "Int32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": true
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "3734329",
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {
+          "dimensions": [
+            [
+              "type",
+              {}
+            ],
+            [
+              "by",
+              {}
+            ]
+          ]
+        },
+        "annotated": {
+          "entityKeys": [
+            "id"
+          ],
+          "eventTime": "time"
+        }
+      }
+    },
+    {
+      "database": "default",
+      "table": "hackernews_history",
+      "engine": "ReplicatedReplacingMergeTree",
+      "sortingKey": [
+        "id"
+      ],
+      "primaryKey": [
+        "id"
+      ],
+      "rows": "50899512",
+      "bytes": "12202588217",
+      "columns": [
+        {
+          "name": "update_time",
+          "position": 1,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "defaultKind": "DEFAULT",
+          "compressedBytes": "28804245",
+          "domain": {}
+        },
+        {
+          "name": "id",
+          "position": 2,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "201805806",
+          "domain": {}
+        },
+        {
+          "name": "deleted",
+          "position": 3,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1653895",
+          "domain": {}
+        },
+        {
+          "name": "type",
+          "position": 4,
+          "typeText": "Enum8('story' = 1, 'comment' = 2, 'poll' = 3, 'pollopt' = 4, 'job' = 5)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "story",
+                1
+              ],
+              [
+                "comment",
+                2
+              ],
+              [
+                "poll",
+                3
+              ],
+              [
+                "pollopt",
+                4
+              ],
+              [
+                "job",
+                5
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "16106270",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "story"
+                },
+                {
+                  "value": "comment"
+                },
+                {
+                  "value": "poll"
+                },
+                {
+                  "value": "pollopt"
+                },
+                {
+                  "value": "job"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "by",
+          "position": 5,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "272065838",
+          "domain": {}
+        },
+        {
+          "name": "time",
+          "position": 6,
+          "typeText": "DateTime",
+          "dtype": {
+            "kind": "datetime"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "196801649",
+          "domain": {}
+        },
+        {
+          "name": "text",
+          "position": 7,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "10466540445",
+          "domain": {}
+        },
+        {
+          "name": "dead",
+          "position": 8,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "2507609",
+          "domain": {}
+        },
+        {
+          "name": "parent",
+          "position": 9,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "147041981",
+          "domain": {}
+        },
+        {
+          "name": "poll",
+          "position": 10,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "69072",
+          "domain": {}
+        },
+        {
+          "name": "kids",
+          "position": 11,
+          "typeText": "Array(UInt32)",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "int",
+              "bits": 32,
+              "signed": false
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "267433654",
+          "domain": {}
+        },
+        {
+          "name": "url",
+          "position": 12,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "281770103",
+          "domain": {}
+        },
+        {
+          "name": "score",
+          "position": 13,
+          "typeText": "Int32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": true
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "27137730",
+          "domain": {}
+        },
+        {
+          "name": "title",
+          "position": 14,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "248983081",
+          "domain": {}
+        },
+        {
+          "name": "parts",
+          "position": 15,
+          "typeText": "Array(UInt32)",
+          "dtype": {
+            "kind": "array",
+            "item": {
+              "kind": "int",
+              "bits": 32,
+              "signed": false
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1722935",
+          "domain": {}
+        },
+        {
+          "name": "descendants",
+          "position": 16,
+          "typeText": "Int32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": true
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "5019794",
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {
+          "dimensions": [
+            [
+              "type",
+              {}
+            ],
+            [
+              "by",
+              {}
+            ]
+          ]
+        },
+        "annotated": {
+          "entityKeys": [
+            "id"
+          ],
+          "eventTime": "update_time"
+        }
+      }
+    },
+    {
+      "database": "default",
+      "table": "stock",
+      "engine": "ReplicatedMergeTree",
+      "sortingKey": [
+        "symbol",
+        "date"
+      ],
+      "primaryKey": [
+        "symbol",
+        "date"
+      ],
+      "rows": "14910341",
+      "bytes": "214688909",
+      "columns": [
+        {
+          "name": "symbol",
+          "position": 1,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "336709",
+          "domain": {}
+        },
+        {
+          "name": "date",
+          "position": 2,
+          "typeText": "Date",
+          "dtype": {
+            "kind": "date",
+            "wide": false
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "6419819",
+          "domain": {}
+        },
+        {
+          "name": "price",
+          "position": 3,
+          "typeText": "Decimal(9, 3)",
+          "dtype": {
+            "kind": "decimal",
+            "precision": 9,
+            "scale": 3
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "41349835",
+          "domain": {}
+        },
+        {
+          "name": "volume",
+          "position": 4,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "47005250",
+          "domain": {}
+        },
+        {
+          "name": "open",
+          "position": 5,
+          "typeText": "Decimal(9, 3)",
+          "dtype": {
+            "kind": "decimal",
+            "precision": 9,
+            "scale": 3
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "38456119",
+          "domain": {}
+        },
+        {
+          "name": "low",
+          "position": 6,
+          "typeText": "Decimal(9, 3)",
+          "dtype": {
+            "kind": "decimal",
+            "precision": 9,
+            "scale": 3
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "40229628",
+          "domain": {}
+        },
+        {
+          "name": "high",
+          "position": 7,
+          "typeText": "Decimal(9, 3)",
+          "dtype": {
+            "kind": "decimal",
+            "precision": 9,
+            "scale": 3
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "40573763",
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {
+          "entityKeys": [
+            "symbol"
+          ],
+          "eventTime": "date"
+        },
+        "annotated": {
+          "entityKeys": [
+            "symbol"
+          ],
+          "eventTime": "date"
+        }
+      }
+    },
+    {
+      "database": "default",
+      "table": "uk_price_paid",
+      "engine": "ReplicatedMergeTree",
+      "sortingKey": [
+        "postcode1",
+        "postcode2",
+        "addr1",
+        "addr2"
+      ],
+      "primaryKey": [
+        "postcode1",
+        "postcode2",
+        "addr1",
+        "addr2"
+      ],
+      "rows": "30212555",
+      "bytes": "264857293",
+      "columns": [
+        {
+          "name": "price",
+          "position": 1,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "88086350",
+          "domain": {}
+        },
+        {
+          "name": "date",
+          "position": 2,
+          "typeText": "Date",
+          "dtype": {
+            "kind": "date",
+            "wide": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "60617273",
+          "domain": {}
+        },
+        {
+          "name": "postcode1",
+          "position": 3,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "300440",
+          "domain": {}
+        },
+        {
+          "name": "postcode2",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "6560646",
+          "domain": {}
+        },
+        {
+          "name": "type",
+          "position": 5,
+          "typeText": "Enum8('other' = 0, 'terraced' = 1, 'semi-detached' = 2, 'detached' = 3, 'flat' = 4)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "other",
+                0
+              ],
+              [
+                "terraced",
+                1
+              ],
+              [
+                "semi-detached",
+                2
+              ],
+              [
+                "detached",
+                3
+              ],
+              [
+                "flat",
+                4
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "11396077",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "other"
+                },
+                {
+                  "value": "terraced"
+                },
+                {
+                  "value": "semi-detached"
+                },
+                {
+                  "value": "detached"
+                },
+                {
+                  "value": "flat"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "is_new",
+          "position": 6,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "4654643",
+          "domain": {}
+        },
+        {
+          "name": "duration",
+          "position": 7,
+          "typeText": "Enum8('unknown' = 0, 'freehold' = 1, 'leasehold' = 2)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "unknown",
+                0
+              ],
+              [
+                "freehold",
+                1
+              ],
+              [
+                "leasehold",
+                2
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "3697062",
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "unknown"
+                },
+                {
+                  "value": "freehold"
+                },
+                {
+                  "value": "leasehold"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "addr1",
+          "position": 8,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "48296959",
+          "domain": {}
+        },
+        {
+          "name": "addr2",
+          "position": 9,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "9138926",
+          "domain": {}
+        },
+        {
+          "name": "street",
+          "position": 10,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "11772304",
+          "domain": {}
+        },
+        {
+          "name": "locality",
+          "position": 11,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "14450931",
+          "domain": {}
+        },
+        {
+          "name": "town",
+          "position": 12,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "650739",
+          "domain": {}
+        },
+        {
+          "name": "district",
+          "position": 13,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "3575851",
+          "domain": {}
+        },
+        {
+          "name": "county",
+          "position": 14,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "compressedBytes": "1549256",
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {
+          "dimensions": [
+            [
+              "postcode1",
+              {}
+            ],
+            [
+              "postcode2",
+              {}
+            ],
+            [
+              "type",
+              {}
+            ],
+            [
+              "duration",
+              {}
+            ],
+            [
+              "street",
+              {}
+            ],
+            [
+              "locality",
+              {}
+            ],
+            [
+              "town",
+              {}
+            ],
+            [
+              "district",
+              {}
+            ],
+            [
+              "county",
+              {}
+            ]
+          ]
+        },
+        "annotated": {
+          "eventTime": "date"
+        }
+      }
+    }
+  ],
+  "dictionaries": [],
+  "functions": {
+    "scalar": [
+      "AIClassify",
+      "AIEmbed",
+      "AIExtract",
+      "AIFilter",
+      "AIGenerate",
+      "AIRedact",
+      "AISimilarity",
+      "AITranslate",
+      "BLAKE3",
+      "CARDINALITY",
+      "CAST",
+      "CHARACTER_LENGTH",
+      "CHAR_LENGTH",
+      "CRC32",
+      "CRC32IEEE",
+      "CRC64",
+      "DATABASE",
+      "DATE",
+      "DATE_DIFF",
+      "DATE_FORMAT",
+      "DATE_TRUNC",
+      "DAY",
+      "DAYOFMONTH",
+      "DAYOFWEEK",
+      "DAYOFYEAR",
+      "DAY_OF_MONTH",
+      "DAY_OF_WEEK",
+      "DAY_OF_YEAR",
+      "FORMAT_BYTES",
+      "FORMAT_DATETIME",
+      "FQDN",
+      "FROM_BASE64",
+      "FROM_DAYS",
+      "FROM_UNIXTIME",
+      "HMAC",
+      "HOUR",
+      "INET6_ATON",
+      "INET6_NTOA",
+      "INET_ATON",
+      "INET_NTOA",
+      "IPv4CIDRToRange",
+      "IPv4NumToString",
+      "IPv4NumToStringClassC",
+      "IPv4StringToNum",
+      "IPv4StringToNumOrDefault",
+      "IPv4StringToNumOrNull",
+      "IPv4ToIPv6",
+      "IPv6CIDRToRange",
+      "IPv6NumToString",
+      "IPv6StringToNum",
+      "IPv6StringToNumOrDefault",
+      "IPv6StringToNumOrNull",
+      "JSONAllPaths",
+      "JSONAllPathsWithTypes",
+      "JSONAllValues",
+      "JSONArrayLength",
+      "JSONDynamicPaths",
+      "JSONDynamicPathsWithTypes",
+      "JSONExtract",
+      "JSONExtractArrayRaw",
+      "JSONExtractArrayRawCaseInsensitive",
+      "JSONExtractBool",
+      "JSONExtractBoolCaseInsensitive",
+      "JSONExtractCaseInsensitive",
+      "JSONExtractFloat",
+      "JSONExtractFloatCaseInsensitive",
+      "JSONExtractInt",
+      "JSONExtractIntCaseInsensitive",
+      "JSONExtractKeys",
+      "JSONExtractKeysAndValues",
+      "JSONExtractKeysAndValuesCaseInsensitive",
+      "JSONExtractKeysAndValuesRaw",
+      "JSONExtractKeysAndValuesRawCaseInsensitive",
+      "JSONExtractKeysCaseInsensitive",
+      "JSONExtractLeafPathsAndValues",
+      "JSONExtractLeafValues",
+      "JSONExtractRaw",
+      "JSONExtractRawCaseInsensitive",
+      "JSONExtractString",
+      "JSONExtractStringCaseInsensitive",
+      "JSONExtractUInt",
+      "JSONExtractUIntCaseInsensitive",
+      "JSONHas",
+      "JSONKey",
+      "JSONLength",
+      "JSONMergePatch",
+      "JSONRemove",
+      "JSONSharedDataPaths",
+      "JSONSharedDataPathsWithTypes",
+      "JSONType",
+      "JSON_ARRAY_LENGTH",
+      "JSON_EXISTS",
+      "JSON_QUERY",
+      "JSON_REMOVE",
+      "JSON_VALUE",
+      "L1Distance",
+      "L1Norm",
+      "L1Normalize",
+      "L2Distance",
+      "L2DistanceTransposed",
+      "L2DistanceTransposedQuantized",
+      "L2Norm",
+      "L2Normalize",
+      "L2SquaredDistance",
+      "L2SquaredNorm",
+      "LAST_DAY",
+      "LAST_DAY_OF_MONTH",
+      "LinfDistance",
+      "LinfNorm",
+      "LinfNormalize",
+      "LpDistance",
+      "LpNorm",
+      "LpNormalize",
+      "MACNumToString",
+      "MACStringToNum",
+      "MACStringToOUI",
+      "MAP_FROM_ARRAYS",
+      "MD4",
+      "MD5",
+      "MGRSToGeo",
+      "MICROSECOND",
+      "MILLISECOND",
+      "MINUTE",
+      "MONTH",
+      "MVTBoundingBox",
+      "MVTBoundingBoxMercator",
+      "MVTEncodeGeom",
+      "NANOSECOND",
+      "NATURAL_SORT_KEY",
+      "OCTET_LENGTH",
+      "QUARTER",
+      "REGEXP_EXTRACT",
+      "REGEXP_LIKE",
+      "REGEXP_MATCHES",
+      "REGEXP_REPLACE",
+      "REGEXP_SUBSTR",
+      "RIPEMD160",
+      "SCHEMA",
+      "SECOND",
+      "SHA1",
+      "SHA224",
+      "SHA256",
+      "SHA384",
+      "SHA512",
+      "SHA512_256",
+      "ST_AsMVTGeom",
+      "ST_ExteriorRing",
+      "ST_InteriorRingN",
+      "ST_Length",
+      "ST_LineFromWKB",
+      "ST_MLineFromWKB",
+      "ST_MPointFromWKB",
+      "ST_MPolyFromWKB",
+      "ST_PointFromWKB",
+      "ST_PointN",
+      "ST_PolyFromWKB",
+      "SUBSTRING_INDEX",
+      "SVG",
+      "TIMESTAMP_DIFF",
+      "TO_BASE64",
+      "TO_DAYS",
+      "TO_UNIXTIME",
+      "ULIDStringToDateTime",
+      "URLHash",
+      "URLHierarchy",
+      "URLPathHierarchy",
+      "UTCTimestamp",
+      "UTC_timestamp",
+      "UTMToGeo",
+      "UUIDNumToString",
+      "UUIDStringToNum",
+      "UUIDToNum",
+      "UUIDv7ToDateTime",
+      "WEEK_OF_YEAR",
+      "WKB",
+      "WKT",
+      "YEAR",
+      "YEAR_OF_WEEK",
+      "YYYYMMDDToDate",
+      "YYYYMMDDToDate32",
+      "YYYYMMDDhhmmssToDateTime",
+      "YYYYMMDDhhmmssToDateTime64",
+      "_CAST",
+      "__actionName",
+      "__applyFilter",
+      "__bitBoolMaskAnd",
+      "__bitBoolMaskOr",
+      "__bitSwapLastTwo",
+      "__bitWrapperFunc",
+      "__divideIntegers",
+      "__getScalar",
+      "__groupingForCube",
+      "__groupingForGroupingSets",
+      "__groupingForRollup",
+      "__groupingOrdinary",
+      "__patchPartitionID",
+      "__scalarSubqueryResult",
+      "__toYearCalendarOnly",
+      "abs",
+      "accurateCast",
+      "accurateCastOrDefault",
+      "accurateCastOrNull",
+      "acos",
+      "acosh",
+      "addDate",
+      "addDays",
+      "addHours",
+      "addInterval",
+      "addMicroseconds",
+      "addMilliseconds",
+      "addMinutes",
+      "addMonths",
+      "addNanoseconds",
+      "addQuarters",
+      "addSeconds",
+      "addTupleOfIntervals",
+      "addWeeks",
+      "addYears",
+      "addressToLine",
+      "addressToLineWithInlines",
+      "addressToSymbol",
+      "aes_decrypt_mysql",
+      "aes_encrypt_mysql",
+      "age",
+      "aiClassify",
+      "aiEmbed",
+      "aiExtract",
+      "aiFilter",
+      "aiGenerate",
+      "aiRedact",
+      "aiSimilarity",
+      "aiTranslate",
+      "alphaTokens",
+      "and",
+      "appendTrailingCharIfAbsent",
+      "areaCartesian",
+      "areaSpherical",
+      "array",
+      "arrayAUC",
+      "arrayAUCPR",
+      "arrayAll",
+      "arrayAutocorrelation",
+      "arrayAvg",
+      "arrayBottomK",
+      "arrayCombinations",
+      "arrayCompact",
+      "arrayConcat",
+      "arrayCount",
+      "arrayCumSum",
+      "arrayCumSumNonNegative",
+      "arrayDifference",
+      "arrayDistinct",
+      "arrayDotProduct",
+      "arrayElement",
+      "arrayElementOrNull",
+      "arrayEnumerate",
+      "arrayEnumerateDense",
+      "arrayEnumerateDenseRanked",
+      "arrayEnumerateUniq",
+      "arrayEnumerateUniqRanked",
+      "arrayExcept",
+      "arrayExists",
+      "arrayFill",
+      "arrayFilter",
+      "arrayFirst",
+      "arrayFirstIndex",
+      "arrayFirstOrNull",
+      "arrayFlatten",
+      "arrayFlattenedLength",
+      "arrayFold",
+      "arrayIntersect",
+      "arrayJaccardIndex",
+      "arrayJoin",
+      "arrayLast",
+      "arrayLastIndex",
+      "arrayLastOrNull",
+      "arrayLevenshteinDistance",
+      "arrayLevenshteinDistanceWeighted",
+      "arrayMap",
+      "arrayMax",
+      "arrayMaxIndex",
+      "arrayMin",
+      "arrayMinIndex",
+      "arrayNormalizedGini",
+      "arrayPRAUC",
+      "arrayPackBitGroupsToFixedString",
+      "arrayPackBitGroupsToString",
+      "arrayPackBitGroupsToUInt64",
+      "arrayPackBitsToFixedString",
+      "arrayPackBitsToString",
+      "arrayPackBitsToUInt64",
+      "arrayPartialPermutations",
+      "arrayPartialReverseSort",
+      "arrayPartialShuffle",
+      "arrayPartialSort",
+      "arrayPermutations",
+      "arrayPopBack",
+      "arrayPopFront",
+      "arrayProduct",
+      "arrayPushBack",
+      "arrayPushFront",
+      "arrayROCAUC",
+      "arrayRandomSample",
+      "arrayReduce",
+      "arrayReduceInRanges",
+      "arrayRemove",
+      "arrayRemoveAt",
+      "arrayResize",
+      "arrayReverse",
+      "arrayReverseFill",
+      "arrayReverseSort",
+      "arrayReverseSplit",
+      "arrayRotateLeft",
+      "arrayRotateRight",
+      "arrayShiftLeft",
+      "arrayShiftRight",
+      "arrayShingles",
+      "arrayShuffle",
+      "arraySimilarity",
+      "arraySlice",
+      "arraySort",
+      "arraySplit",
+      "arrayStringConcat",
+      "arraySum",
+      "arraySymmetricDifference",
+      "arrayTopK",
+      "arrayTranspose",
+      "arrayTreePreorder",
+      "arrayUnion",
+      "arrayUniq",
+      "arrayWithConstant",
+      "arrayZip",
+      "arrayZipUnaligned",
+      "array_position",
+      "array_remove",
+      "array_to_string",
+      "array_union",
+      "ascii",
+      "asin",
+      "asinh",
+      "assignCentroid",
+      "assumeNotNull",
+      "atan",
+      "atan2",
+      "atanh",
+      "authUser",
+      "authenticatedUser",
+      "avg2",
+      "bar",
+      "base32Decode",
+      "base32Encode",
+      "base58Decode",
+      "base58Encode",
+      "base64Decode",
+      "base64Encode",
+      "base64URLDecode",
+      "base64URLEncode",
+      "basename",
+      "bech32Decode",
+      "bech32Encode",
+      "bin",
+      "bitAnd",
+      "bitCount",
+      "bitHammingDistance",
+      "bitNot",
+      "bitOr",
+      "bitPositionsToArray",
+      "bitRotateLeft",
+      "bitRotateRight",
+      "bitShiftLeft",
+      "bitShiftRight",
+      "bitSlice",
+      "bitTest",
+      "bitTestAll",
+      "bitTestAny",
+      "bitXor",
+      "bitmapAnd",
+      "bitmapAndCardinality",
+      "bitmapAndnot",
+      "bitmapAndnotCardinality",
+      "bitmapBuild",
+      "bitmapCardinality",
+      "bitmapContains",
+      "bitmapHasAll",
+      "bitmapHasAny",
+      "bitmapMax",
+      "bitmapMin",
+      "bitmapOr",
+      "bitmapOrCardinality",
+      "bitmapSubsetInRange",
+      "bitmapSubsetLimit",
+      "bitmapToArray",
+      "bitmapTransform",
+      "bitmapXor",
+      "bitmapXorCardinality",
+      "bitmaskToArray",
+      "bitmaskToList",
+      "bitwise_and",
+      "bitwise_or",
+      "bitwise_xor",
+      "blockNumber",
+      "blockSerializedSize",
+      "blockSize",
+      "buildId",
+      "byteHammingDistance",
+      "byteSize",
+      "byteSlice",
+      "byteSwap",
+      "caseFoldUTF8",
+      "caseWithExpr",
+      "caseWithExpression",
+      "caseWithoutExpr",
+      "caseWithoutExpression",
+      "cbrt",
+      "ceil",
+      "ceiling",
+      "changeDay",
+      "changeHour",
+      "changeMinute",
+      "changeMonth",
+      "changeSecond",
+      "changeYear",
+      "char",
+      "cityHash64",
+      "clamp",
+      "coalesce",
+      "colorOKLABToSRGB",
+      "colorOKLCHToSRGB",
+      "colorSRGBToOKLAB",
+      "colorSRGBToOKLCH",
+      "compareSubstrings",
+      "concat",
+      "concatAssumeInjective",
+      "concatWithSeparator",
+      "concatWithSeparatorAssumeInjective",
+      "concat_ws",
+      "connectionId",
+      "connection_id",
+      "conv",
+      "convertCharset",
+      "cos",
+      "cosh",
+      "cosineDistance",
+      "cosineDistanceTransposed",
+      "cosineDistanceTransposedQuantized",
+      "countDigits",
+      "countEqual",
+      "countMatches",
+      "countMatchesCaseInsensitive",
+      "countSubstrings",
+      "countSubstringsCaseInsensitive",
+      "countSubstringsCaseInsensitiveUTF8",
+      "cume_dist",
+      "curdate",
+      "currentDatabase",
+      "currentHandler",
+      "currentProfiles",
+      "currentQueryID",
+      "currentRequestURL",
+      "currentRoles",
+      "currentSchemas",
+      "currentUser",
+      "current_database",
+      "current_date",
+      "current_query_id",
+      "current_schema",
+      "current_schemas",
+      "current_setting",
+      "current_timestamp",
+      "current_timezone",
+      "current_user",
+      "cutFragment",
+      "cutIPv6",
+      "cutQueryString",
+      "cutQueryStringAndFragment",
+      "cutToFirstSignificantSubdomain",
+      "cutToFirstSignificantSubdomainCustom",
+      "cutToFirstSignificantSubdomainCustomRFC",
+      "cutToFirstSignificantSubdomainCustomWithWWW",
+      "cutToFirstSignificantSubdomainCustomWithWWWRFC",
+      "cutToFirstSignificantSubdomainRFC",
+      "cutToFirstSignificantSubdomainWithWWW",
+      "cutToFirstSignificantSubdomainWithWWWRFC",
+      "cutURLParameter",
+      "cutWWW",
+      "damerauLevenshteinDistance",
+      "dateDiff",
+      "dateName",
+      "dateTime64ToSnowflakeID",
+      "dateTimeToSnowflakeID",
+      "dateTimeToUUIDv7",
+      "dateTrunc",
+      "date_bin",
+      "date_diff",
+      "decodeHTMLComponent",
+      "decodeQuotedPrintable",
+      "decodeURLComponent",
+      "decodeURLFormComponent",
+      "decodeXMLComponent",
+      "decrypt",
+      "defaultProfiles",
+      "defaultRoles",
+      "defaultValueOfArgumentType",
+      "defaultValueOfTypeName",
+      "degrees",
+      "demangle",
+      "denseRank",
+      "dense_rank",
+      "dequantizeInt8ToBFloat16",
+      "detectLanguage",
+      "detectLanguageMixed",
+      "dictGet",
+      "dictGetAll",
+      "dictGetChildren",
+      "dictGetDate",
+      "dictGetDateOrDefault",
+      "dictGetDateTime",
+      "dictGetDateTimeOrDefault",
+      "dictGetDescendants",
+      "dictGetFloat32",
+      "dictGetFloat32OrDefault",
+      "dictGetFloat64",
+      "dictGetFloat64OrDefault",
+      "dictGetHierarchy",
+      "dictGetIPv4",
+      "dictGetIPv4OrDefault",
+      "dictGetIPv6",
+      "dictGetIPv6OrDefault",
+      "dictGetInt16",
+      "dictGetInt16OrDefault",
+      "dictGetInt32",
+      "dictGetInt32OrDefault",
+      "dictGetInt64",
+      "dictGetInt64OrDefault",
+      "dictGetInt8",
+      "dictGetInt8OrDefault",
+      "dictGetKeys",
+      "dictGetOrDefault",
+      "dictGetOrNull",
+      "dictGetRoot",
+      "dictGetString",
+      "dictGetStringOrDefault",
+      "dictGetUInt16",
+      "dictGetUInt16OrDefault",
+      "dictGetUInt32",
+      "dictGetUInt32OrDefault",
+      "dictGetUInt64",
+      "dictGetUInt64OrDefault",
+      "dictGetUInt8",
+      "dictGetUInt8OrDefault",
+      "dictGetUUID",
+      "dictGetUUIDOrDefault",
+      "dictHas",
+      "dictIsIn",
+      "digits",
+      "displayName",
+      "distanceCosine",
+      "distanceCosineTransposed",
+      "distanceL1",
+      "distanceL2",
+      "distanceL2Squared",
+      "distanceL2Transposed",
+      "distanceLinf",
+      "distanceLp",
+      "divide",
+      "divideDecimal",
+      "divideExact",
+      "divideOrNull",
+      "domain",
+      "domainRFC",
+      "domainWithoutWWW",
+      "domainWithoutWWWRFC",
+      "dotProduct",
+      "dotProductTransposed",
+      "dotProductTransposedQuantized",
+      "dumpColumnStructure",
+      "dynamicElement",
+      "dynamicType",
+      "e",
+      "editDistance",
+      "editDistanceRatio",
+      "editDistanceRatioUTF8",
+      "editDistanceUTF8",
+      "empty",
+      "emptyArrayDate",
+      "emptyArrayDateTime",
+      "emptyArrayFloat32",
+      "emptyArrayFloat64",
+      "emptyArrayInt16",
+      "emptyArrayInt32",
+      "emptyArrayInt64",
+      "emptyArrayInt8",
+      "emptyArrayString",
+      "emptyArrayToSingle",
+      "emptyArrayUInt16",
+      "emptyArrayUInt32",
+      "emptyArrayUInt64",
+      "emptyArrayUInt8",
+      "enabledProfiles",
+      "enabledRoles",
+      "encodeQuotedPrintable",
+      "encodeURLComponent",
+      "encodeURLFormComponent",
+      "encodeXMLComponent",
+      "encrypt",
+      "endsWith",
+      "endsWithCaseInsensitive",
+      "endsWithCaseInsensitiveUTF8",
+      "endsWithUTF8",
+      "ends_with",
+      "equals",
+      "erf",
+      "erfc",
+      "errorCodeToName",
+      "evalMLMethod",
+      "exp",
+      "exp10",
+      "exp2",
+      "exponentialTimeDecayedAvg",
+      "exponentialTimeDecayedCount",
+      "exponentialTimeDecayedMax",
+      "exponentialTimeDecayedSum",
+      "exteriorRing",
+      "extract",
+      "extractAll",
+      "extractAllGroups",
+      "extractAllGroupsHorizontal",
+      "extractAllGroupsVertical",
+      "extractGroups",
+      "extractKeyValuePairs",
+      "extractKeyValuePairsWithEscaping",
+      "extractTextFromHTML",
+      "extractURLParameter",
+      "extractURLParameterNames",
+      "extractURLParameters",
+      "factorial",
+      "farmFingerprint64",
+      "farmHash64",
+      "file",
+      "filesystemAvailable",
+      "filesystemCapacity",
+      "filesystemUnreserved",
+      "finalizeAggregation",
+      "financialInternalRateOfReturn",
+      "financialInternalRateOfReturnExtended",
+      "financialNetPresentValue",
+      "financialNetPresentValueExtended",
+      "firstLine",
+      "firstNonDefault",
+      "firstSignificantSubdomain",
+      "firstSignificantSubdomainCustom",
+      "firstSignificantSubdomainCustomRFC",
+      "firstSignificantSubdomainRFC",
+      "flatten",
+      "flattenTuple",
+      "flipCoordinates",
+      "floor",
+      "format",
+      "formatDateTime",
+      "formatDateTimeInJodaSyntax",
+      "formatQuery",
+      "formatQueryFromJSON",
+      "formatQueryOrNull",
+      "formatQuerySingleLine",
+      "formatQuerySingleLineOrNull",
+      "formatReadableDecimalSize",
+      "formatReadableQuantity",
+      "formatReadableSize",
+      "formatReadableTimeDelta",
+      "formatRow",
+      "formatRowNoNewline",
+      "format_type",
+      "fragment",
+      "fromDaysSinceYearZero",
+      "fromDaysSinceYearZero32",
+      "fromModifiedJulianDay",
+      "fromModifiedJulianDayOrNull",
+      "fromUTCTimestamp",
+      "fromUnixTimestamp",
+      "fromUnixTimestamp64Micro",
+      "fromUnixTimestamp64Milli",
+      "fromUnixTimestamp64Nano",
+      "fromUnixTimestamp64Second",
+      "fromUnixTimestampInJodaSyntax",
+      "from_base32",
+      "from_base64url",
+      "from_hex",
+      "from_utc_timestamp",
+      "fullHostName",
+      "fullMatch",
+      "fuzzBits",
+      "fuzzQuery",
+      "gccMurmurHash",
+      "gcd",
+      "generateRandomStructure",
+      "generateSerialID",
+      "generateSnowflakeID",
+      "generateULID",
+      "generateUUIDv4",
+      "generateUUIDv7",
+      "geoDistance",
+      "geoToH3",
+      "geoToMGRS",
+      "geoToS2",
+      "geoToUTM",
+      "geohashDecode",
+      "geohashEncode",
+      "geohashesInBox",
+      "geometryIntersectCartesian",
+      "geometryIntersectSpherical",
+      "getClientHTTPHeader",
+      "getMacro",
+      "getMaxTableNameLengthForDatabase",
+      "getMergeTreeSetting",
+      "getOSKernelVersion",
+      "getQueryProfileEvent",
+      "getServerPort",
+      "getServerSetting",
+      "getSetting",
+      "getSettingOrDefault",
+      "getSizeOfEnumType",
+      "getSubcolumn",
+      "getTypeSerializationStreams",
+      "globalIn",
+      "globalInIgnoreSet",
+      "globalNotIn",
+      "globalNotInIgnoreSet",
+      "globalNotNullIn",
+      "globalNotNullInIgnoreSet",
+      "globalNullIn",
+      "globalNullInIgnoreSet",
+      "globalVariable",
+      "greatCircleAngle",
+      "greatCircleDistance",
+      "greater",
+      "greaterOrEquals",
+      "greatest",
+      "h3CellAreaM2",
+      "h3CellAreaRads2",
+      "h3Distance",
+      "h3EdgeAngle",
+      "h3EdgeLengthKm",
+      "h3EdgeLengthM",
+      "h3ExactEdgeLengthKm",
+      "h3ExactEdgeLengthM",
+      "h3ExactEdgeLengthRads",
+      "h3GetBaseCell",
+      "h3GetDestinationIndexFromUnidirectionalEdge",
+      "h3GetFaces",
+      "h3GetIndexesFromUnidirectionalEdge",
+      "h3GetOriginIndexFromUnidirectionalEdge",
+      "h3GetPentagonIndexes",
+      "h3GetRes0Indexes",
+      "h3GetResolution",
+      "h3GetUnidirectionalEdge",
+      "h3GetUnidirectionalEdgeBoundary",
+      "h3GetUnidirectionalEdgesFromHexagon",
+      "h3HexAreaKm2",
+      "h3HexAreaM2",
+      "h3HexRing",
+      "h3IndexesAreNeighbors",
+      "h3IsPentagon",
+      "h3IsResClassIII",
+      "h3IsValid",
+      "h3Line",
+      "h3NumHexagons",
+      "h3PointDistKm",
+      "h3PointDistM",
+      "h3PointDistRads",
+      "h3PolygonToCells",
+      "h3PolygonToCellsWithContainment",
+      "h3ToCenterChild",
+      "h3ToChildren",
+      "h3ToGeo",
+      "h3ToGeoBoundary",
+      "h3ToParent",
+      "h3ToString",
+      "h3UnidirectionalEdgeIsValid",
+      "h3kRing",
+      "halfMD5",
+      "has",
+      "hasAll",
+      "hasAllToken",
+      "hasAllTokens",
+      "hasAny",
+      "hasAnyToken",
+      "hasAnyTokens",
+      "hasColumnInTable",
+      "hasPhrase",
+      "hasSubsequence",
+      "hasSubsequenceCaseInsensitive",
+      "hasSubsequenceCaseInsensitiveUTF8",
+      "hasSubsequenceUTF8",
+      "hasSubstr",
+      "hasThreadFuzzer",
+      "hasToken",
+      "hasTokenCaseInsensitive",
+      "hasTokenCaseInsensitiveOrNull",
+      "hasTokenOrNull",
+      "hex",
+      "highlight",
+      "highlightQuery",
+      "hilbertDecode",
+      "hilbertEncode",
+      "hiveHash",
+      "hop",
+      "hopEnd",
+      "hopStart",
+      "hostName",
+      "hostname",
+      "hypot",
+      "icebergBucket",
+      "icebergDay",
+      "icebergHash",
+      "icebergHour",
+      "icebergMonth",
+      "icebergTruncate",
+      "icebergYear",
+      "identity",
+      "idnaDecode",
+      "idnaEncode",
+      "if",
+      "ifNotFinite",
+      "ifNull",
+      "ignore",
+      "ilike",
+      "in",
+      "inIgnoreSet",
+      "indexHint",
+      "indexOf",
+      "indexOfAssumeSorted",
+      "initcap",
+      "initcapUTF8",
+      "initialQueryID",
+      "initialQueryStartTime",
+      "initial_query_id",
+      "initial_query_start_time",
+      "initializeAggregation",
+      "instr",
+      "intDiv",
+      "intDivOrNull",
+      "intDivOrZero",
+      "intExp10",
+      "intExp2",
+      "intHash32",
+      "intHash64",
+      "interiorRingN",
+      "ipcryptDecrypt",
+      "ipcryptEncrypt",
+      "ipcryptPrefixDecrypt",
+      "ipcryptPrefixEncrypt",
+      "isASCII",
+      "isConstant",
+      "isDecimalOverflow",
+      "isDistinctFrom",
+      "isDynamicElementInSharedData",
+      "isFinite",
+      "isIPAddressInRange",
+      "isIPv4String",
+      "isIPv6String",
+      "isInfinite",
+      "isMergeTreePartCoveredBy",
+      "isNaN",
+      "isNotDistinctFrom",
+      "isNotNull",
+      "isNull",
+      "isNullable",
+      "isPrime",
+      "isProbablePrime",
+      "isValidASCII",
+      "isValidJSON",
+      "isValidUTF8",
+      "isZeroOrNull",
+      "is_finite",
+      "is_infinite",
+      "is_nan",
+      "jaroSimilarity",
+      "jaroWinklerSimilarity",
+      "javaHash",
+      "javaHashUTF16LE",
+      "joinGet",
+      "joinGetOrNull",
+      "jsonMergePatch",
+      "jumpConsistentHash",
+      "kafkaMurmurHash",
+      "keccak256",
+      "kostikConsistentHash",
+      "kqlBin",
+      "kqlBinAt",
+      "kqlDateTimeBinAt",
+      "kqlDivide",
+      "kqlMultiply",
+      "kqlParameterCast",
+      "kqlRangeCount",
+      "kqlToTimespan",
+      "lag",
+      "lagInFrame",
+      "lcase",
+      "lcm",
+      "lead",
+      "leadInFrame",
+      "least",
+      "left",
+      "leftPad",
+      "leftPadUTF8",
+      "leftUTF8",
+      "lemmatize",
+      "length",
+      "lengthCartesian",
+      "lengthSpherical",
+      "lengthSpheroid",
+      "lengthUTF8",
+      "less",
+      "lessOrEquals",
+      "levenshteinDistance",
+      "levenshteinDistanceUTF8",
+      "levenshteinRatio",
+      "levenshteinRatioUTF8",
+      "levenshtein_distance",
+      "lgamma",
+      "like",
+      "ln",
+      "localtime",
+      "localtimestamp",
+      "locate",
+      "log",
+      "log10",
+      "log1p",
+      "log2",
+      "logTrace",
+      "lowCardinalityIndices",
+      "lowCardinalityKeys",
+      "lower",
+      "lowerUTF8",
+      "lpad",
+      "ltrim",
+      "makeDate",
+      "makeDate32",
+      "makeDateTime",
+      "makeDateTime64",
+      "map",
+      "mapAdd",
+      "mapAll",
+      "mapApply",
+      "mapConcat",
+      "mapContains",
+      "mapContainsKey",
+      "mapContainsKeyLike",
+      "mapContainsKeyValue",
+      "mapContainsValue",
+      "mapContainsValueLike",
+      "mapEntries",
+      "mapExists",
+      "mapExtractKeyLike",
+      "mapExtractValueLike",
+      "mapFilter",
+      "mapFromArrays",
+      "mapFromString",
+      "mapKeys",
+      "mapPartialReverseSort",
+      "mapPartialSort",
+      "mapPopulateSeries",
+      "mapRemove",
+      "mapReverseSort",
+      "mapSort",
+      "mapSubtract",
+      "mapUpdate",
+      "mapValues",
+      "map_keys",
+      "map_values",
+      "match",
+      "matchCaseInsensitive",
+      "matchPhrase",
+      "materialize",
+      "max2",
+      "mergeTreePartInfo",
+      "metroHash64",
+      "mid",
+      "midpoint",
+      "min2",
+      "minSampleSizeContinous",
+      "minSampleSizeContinuous",
+      "minSampleSizeConversion",
+      "minus",
+      "mismatches",
+      "mod",
+      "modOrNull",
+      "modulo",
+      "moduloLegacy",
+      "moduloOrNull",
+      "moduloOrZero",
+      "monthName",
+      "mortonDecode",
+      "mortonEncode",
+      "multiFuzzyMatchAllIndices",
+      "multiFuzzyMatchAny",
+      "multiFuzzyMatchAnyIndex",
+      "multiIf",
+      "multiMatchAllIndices",
+      "multiMatchAny",
+      "multiMatchAnyIndex",
+      "multiSearchAllPositions",
+      "multiSearchAllPositionsCaseInsensitive",
+      "multiSearchAllPositionsCaseInsensitiveUTF8",
+      "multiSearchAllPositionsUTF8",
+      "multiSearchAny",
+      "multiSearchAnyCaseInsensitive",
+      "multiSearchAnyCaseInsensitiveUTF8",
+      "multiSearchAnyUTF8",
+      "multiSearchFirstIndex",
+      "multiSearchFirstIndexCaseInsensitive",
+      "multiSearchFirstIndexCaseInsensitiveUTF8",
+      "multiSearchFirstIndexUTF8",
+      "multiSearchFirstPosition",
+      "multiSearchFirstPositionCaseInsensitive",
+      "multiSearchFirstPositionCaseInsensitiveUTF8",
+      "multiSearchFirstPositionUTF8",
+      "multiply",
+      "multiplyDecimal",
+      "murmurHash2_32",
+      "murmurHash2_64",
+      "murmurHash3_128",
+      "murmurHash3_32",
+      "murmurHash3_64",
+      "naiveBayesClassifier",
+      "naiveBayesClassifierWithAllProbs",
+      "naiveBayesClassifierWithProb",
+      "naiveBayesNgrams",
+      "naturalSortKey",
+      "negate",
+      "neighbor",
+      "nested",
+      "netloc",
+      "ngramDistance",
+      "ngramDistanceCaseInsensitive",
+      "ngramDistanceCaseInsensitiveUTF8",
+      "ngramDistanceUTF8",
+      "ngramMinHash",
+      "ngramMinHashArg",
+      "ngramMinHashArgCaseInsensitive",
+      "ngramMinHashArgCaseInsensitiveUTF8",
+      "ngramMinHashArgUTF8",
+      "ngramMinHashCaseInsensitive",
+      "ngramMinHashCaseInsensitiveUTF8",
+      "ngramMinHashUTF8",
+      "ngramSearch",
+      "ngramSearchCaseInsensitive",
+      "ngramSearchCaseInsensitiveUTF8",
+      "ngramSearchUTF8",
+      "ngramSimHash",
+      "ngramSimHashCaseInsensitive",
+      "ngramSimHashCaseInsensitiveUTF8",
+      "ngramSimHashUTF8",
+      "ngrams",
+      "nonNegativeDerivative",
+      "normL1",
+      "normL2",
+      "normL2Squared",
+      "normLinf",
+      "normLp",
+      "normalizeL1",
+      "normalizeL2",
+      "normalizeLinf",
+      "normalizeLp",
+      "normalizeQuery",
+      "normalizeQueryKeepNames",
+      "normalizeUTF8NFC",
+      "normalizeUTF8NFD",
+      "normalizeUTF8NFKC",
+      "normalizeUTF8NFKCCasefold",
+      "normalizeUTF8NFKD",
+      "normalizedQueryHash",
+      "normalizedQueryHashKeepNames",
+      "normalizedQueryHashUnordered",
+      "not",
+      "notEmpty",
+      "notEquals",
+      "notHas",
+      "notILike",
+      "notIn",
+      "notInIgnoreSet",
+      "notLike",
+      "notMatch",
+      "notMatchCaseInsensitive",
+      "notNullIn",
+      "notNullInIgnoreSet",
+      "notSimilarTo",
+      "now",
+      "now64",
+      "nowInBlock",
+      "nowInBlock64",
+      "nth_value",
+      "ntile",
+      "nullIf",
+      "nullIn",
+      "nullInIgnoreSet",
+      "numericIndexedVectorAllValueSum",
+      "numericIndexedVectorBuild",
+      "numericIndexedVectorCardinality",
+      "numericIndexedVectorGetValue",
+      "numericIndexedVectorPointwiseAdd",
+      "numericIndexedVectorPointwiseDivide",
+      "numericIndexedVectorPointwiseEqual",
+      "numericIndexedVectorPointwiseGreater",
+      "numericIndexedVectorPointwiseGreaterEqual",
+      "numericIndexedVectorPointwiseLess",
+      "numericIndexedVectorPointwiseLessEqual",
+      "numericIndexedVectorPointwiseMultiply",
+      "numericIndexedVectorPointwiseNotEqual",
+      "numericIndexedVectorPointwiseSubtract",
+      "numericIndexedVectorShortDebugString",
+      "numericIndexedVectorToMap",
+      "obfuscateQuery",
+      "obfuscateQueryWithSeed",
+      "or",
+      "overlay",
+      "overlayUTF8",
+      "parseDateTime",
+      "parseDateTime32BestEffort",
+      "parseDateTime32BestEffortOrNull",
+      "parseDateTime32BestEffortOrZero",
+      "parseDateTime64",
+      "parseDateTime64BestEffort",
+      "parseDateTime64BestEffortOrNull",
+      "parseDateTime64BestEffortOrZero",
+      "parseDateTime64BestEffortUS",
+      "parseDateTime64BestEffortUSOrNull",
+      "parseDateTime64BestEffortUSOrZero",
+      "parseDateTime64InJodaSyntax",
+      "parseDateTime64InJodaSyntaxOrNull",
+      "parseDateTime64InJodaSyntaxOrZero",
+      "parseDateTime64OrNull",
+      "parseDateTime64OrZero",
+      "parseDateTimeBestEffort",
+      "parseDateTimeBestEffortOrNull",
+      "parseDateTimeBestEffortOrZero",
+      "parseDateTimeBestEffortUS",
+      "parseDateTimeBestEffortUSOrNull",
+      "parseDateTimeBestEffortUSOrZero",
+      "parseDateTimeInJodaSyntax",
+      "parseDateTimeInJodaSyntaxOrNull",
+      "parseDateTimeInJodaSyntaxOrZero",
+      "parseDateTimeOrNull",
+      "parseDateTimeOrZero",
+      "parseISO8601Duration",
+      "parseQueryToJSON",
+      "parseReadableSize",
+      "parseReadableSizeOrNull",
+      "parseReadableSizeOrZero",
+      "parseTimeDelta",
+      "partitionID",
+      "partitionId",
+      "path",
+      "pathFull",
+      "percentRank",
+      "percent_rank",
+      "perimeterCartesian",
+      "perimeterSpherical",
+      "pgGetUserById",
+      "pgTableIsVisible",
+      "pg_get_userbyid",
+      "pg_table_is_visible",
+      "pi",
+      "plus",
+      "pmod",
+      "pmodOrNull",
+      "pointInEllipses",
+      "pointInPolygon",
+      "pointN",
+      "polygonAreaCartesian",
+      "polygonAreaSpherical",
+      "polygonConvexHullCartesian",
+      "polygonMinimumRotatedRectangleCartesian",
+      "polygonPerimeterCartesian",
+      "polygonPerimeterSpherical",
+      "polygonsDistanceCartesian",
+      "polygonsDistanceSpherical",
+      "polygonsEqualsCartesian",
+      "polygonsIntersectCartesian",
+      "polygonsIntersectSpherical",
+      "polygonsIntersectionCartesian",
+      "polygonsIntersectionSpherical",
+      "polygonsSymDifferenceCartesian",
+      "polygonsSymDifferenceSpherical",
+      "polygonsUnionCartesian",
+      "polygonsUnionSpherical",
+      "polygonsWithinCartesian",
+      "polygonsWithinSpherical",
+      "port",
+      "portRFC",
+      "position",
+      "positionCaseInsensitive",
+      "positionCaseInsensitiveUTF8",
+      "positionUTF8",
+      "positiveModulo",
+      "positiveModuloOrNull",
+      "positive_modulo",
+      "positive_modulo_or_null",
+      "pow",
+      "power",
+      "predictXGBoost",
+      "prettyPrintJSON",
+      "printf",
+      "proportionsZTest",
+      "protocol",
+      "punycodeDecode",
+      "punycodeEncode",
+      "quantizeBFloat16ToInt8",
+      "queryID",
+      "queryString",
+      "queryStringAndFragment",
+      "query_id",
+      "radians",
+      "rand",
+      "rand32",
+      "rand64",
+      "randBernoulli",
+      "randBinomial",
+      "randCanonical",
+      "randChiSquared",
+      "randConstant",
+      "randExponential",
+      "randFisherF",
+      "randLogNormal",
+      "randNegativeBinomial",
+      "randNormal",
+      "randPoisson",
+      "randStudentT",
+      "randUniform",
+      "randomFixedString",
+      "randomHadamardTransform",
+      "randomPrintableASCII",
+      "randomString",
+      "randomStringUTF8",
+      "range",
+      "rank",
+      "readWKB",
+      "readWKBLineString",
+      "readWKBMultiLineString",
+      "readWKBMultiPoint",
+      "readWKBMultiPolygon",
+      "readWKBPoint",
+      "readWKBPolygon",
+      "readWKT",
+      "readWKTLineString",
+      "readWKTMultiLineString",
+      "readWKTMultiPoint",
+      "readWKTMultiPolygon",
+      "readWKTPoint",
+      "readWKTPolygon",
+      "readWKTRing",
+      "readWkb",
+      "readWkt",
+      "regexpExtract",
+      "regexpInstr",
+      "regexpPosition",
+      "regexpQuoteMeta",
+      "regexp_full_match",
+      "regexp_instr",
+      "regionHierarchy",
+      "regionIn",
+      "regionToArea",
+      "regionToCity",
+      "regionToContinent",
+      "regionToCountry",
+      "regionToDistrict",
+      "regionToName",
+      "regionToPopulation",
+      "regionToTopContinent",
+      "reinterpret",
+      "reinterpretAsBFloat16",
+      "reinterpretAsDate",
+      "reinterpretAsDateTime",
+      "reinterpretAsFixedString",
+      "reinterpretAsFloat32",
+      "reinterpretAsFloat64",
+      "reinterpretAsInt128",
+      "reinterpretAsInt16",
+      "reinterpretAsInt256",
+      "reinterpretAsInt32",
+      "reinterpretAsInt64",
+      "reinterpretAsInt8",
+      "reinterpretAsString",
+      "reinterpretAsUInt128",
+      "reinterpretAsUInt16",
+      "reinterpretAsUInt256",
+      "reinterpretAsUInt32",
+      "reinterpretAsUInt64",
+      "reinterpretAsUInt8",
+      "reinterpretAsUUID",
+      "removeAccentsUTF8",
+      "removeDiacriticsUTF8",
+      "repeat",
+      "replace",
+      "replaceAll",
+      "replaceOne",
+      "replaceRegexpAll",
+      "replaceRegexpOne",
+      "replicate",
+      "reverse",
+      "reverseBySeparator",
+      "reverseUTF8",
+      "revision",
+      "right",
+      "rightPad",
+      "rightPadUTF8",
+      "rightUTF8",
+      "round",
+      "roundAge",
+      "roundBankers",
+      "roundDown",
+      "roundDuration",
+      "roundToExp2",
+      "rowNumberInAllBlocks",
+      "rowNumberInBlock",
+      "row_number",
+      "rpad",
+      "rtrim",
+      "runningAccumulate",
+      "runningConcurrency",
+      "runningDifference",
+      "runningDifferenceStartingWithFirstValue",
+      "s2CapContains",
+      "s2CapUnion",
+      "s2CellsIntersect",
+      "s2GetNeighbors",
+      "s2RectAdd",
+      "s2RectContains",
+      "s2RectIntersection",
+      "s2RectUnion",
+      "s2ToGeo",
+      "scalarProduct",
+      "scalarProductTransposed",
+      "seriesDecomposeSTL",
+      "seriesOutliersDetectTukey",
+      "seriesPeriodDetectFFT",
+      "serverTimeZone",
+      "serverTimezone",
+      "serverUUID",
+      "session_user",
+      "shardCount",
+      "shardNum",
+      "showCertificate",
+      "sigmoid",
+      "sign",
+      "similarTo",
+      "simpleJSONExtractBool",
+      "simpleJSONExtractFloat",
+      "simpleJSONExtractInt",
+      "simpleJSONExtractRaw",
+      "simpleJSONExtractString",
+      "simpleJSONExtractUInt",
+      "simpleJSONHas",
+      "sin",
+      "sinh",
+      "sipHash128",
+      "sipHash128Keyed",
+      "sipHash128Reference",
+      "sipHash128ReferenceKeyed",
+      "sipHash64",
+      "sipHash64Keyed",
+      "sleep",
+      "sleepEachRow",
+      "slice",
+      "snowflakeIDToDateTime",
+      "snowflakeIDToDateTime64",
+      "soundex",
+      "space",
+      "sparseGrams",
+      "sparseGramsHashes",
+      "sparseGramsHashesUTF8",
+      "sparseGramsUTF8",
+      "splitByAlpha",
+      "splitByChar",
+      "splitByNonAlpha",
+      "splitByRegexp",
+      "splitByString",
+      "splitByWhitespace",
+      "sqid",
+      "sqidDecode",
+      "sqidEncode",
+      "sqr",
+      "sqrt",
+      "startsWith",
+      "startsWithCaseInsensitive",
+      "startsWithCaseInsensitiveUTF8",
+      "startsWithUTF8",
+      "starts_with",
+      "stem",
+      "str_to_date",
+      "str_to_map",
+      "stringBytesEntropy",
+      "stringBytesUniq",
+      "stringJaccardIndex",
+      "stringJaccardIndexUTF8",
+      "stringSimilarityRatio",
+      "stringSimilarityRatioUTF8",
+      "stringToH3",
+      "structureToCapnProtoSchema",
+      "structureToProtobufSchema",
+      "subBitmap",
+      "subDate",
+      "substr",
+      "substring",
+      "substringIndex",
+      "substringIndexUTF8",
+      "substringUTF8",
+      "subtractDays",
+      "subtractHours",
+      "subtractInterval",
+      "subtractMicroseconds",
+      "subtractMilliseconds",
+      "subtractMinutes",
+      "subtractMonths",
+      "subtractNanoseconds",
+      "subtractQuarters",
+      "subtractSeconds",
+      "subtractTupleOfIntervals",
+      "subtractWeeks",
+      "subtractYears",
+      "svg",
+      "synonyms",
+      "tan",
+      "tanh",
+      "tcpPort",
+      "tgamma",
+      "throwIf",
+      "tid",
+      "timeDiff",
+      "timeSeriesCopyTag",
+      "timeSeriesCopyTags",
+      "timeSeriesExtractTag",
+      "timeSeriesFromGrid",
+      "timeSeriesGroupToSamplingKey",
+      "timeSeriesGroupToTags",
+      "timeSeriesIdToGroup",
+      "timeSeriesIdToTags",
+      "timeSeriesIdToTagsGroup",
+      "timeSeriesJoinTags",
+      "timeSeriesMetricTypeToSuffixes",
+      "timeSeriesPrometheusValueToString",
+      "timeSeriesRange",
+      "timeSeriesRemoveAllTagsExcept",
+      "timeSeriesRemoveTag",
+      "timeSeriesRemoveTags",
+      "timeSeriesReplaceTag",
+      "timeSeriesSliceSortedArray",
+      "timeSeriesStoreTags",
+      "timeSeriesTagsGroupToTags",
+      "timeSeriesTagsToGroup",
+      "timeSeriesTagsToMap",
+      "timeSeriesThrowDuplicateSeriesIf",
+      "timeSlot",
+      "timeSlots",
+      "timeZone",
+      "timeZoneOf",
+      "timeZoneOffset",
+      "time_bucket",
+      "timestamp",
+      "timestampDiff",
+      "timestamp_diff",
+      "timezone",
+      "timezoneOf",
+      "timezoneOffset",
+      "toBFloat16",
+      "toBFloat16OrNull",
+      "toBFloat16OrZero",
+      "toBool",
+      "toColumnTypeName",
+      "toDate",
+      "toDate32",
+      "toDate32OrDefault",
+      "toDate32OrNull",
+      "toDate32OrZero",
+      "toDateOrDefault",
+      "toDateOrNull",
+      "toDateOrZero",
+      "toDateTime",
+      "toDateTime32",
+      "toDateTime64",
+      "toDateTime64OrDefault",
+      "toDateTime64OrNull",
+      "toDateTime64OrZero",
+      "toDateTimeOrDefault",
+      "toDateTimeOrNull",
+      "toDateTimeOrZero",
+      "toDayOfMonth",
+      "toDayOfWeek",
+      "toDayOfYear",
+      "toDaysInMonth",
+      "toDaysSinceYearZero",
+      "toDecimal128",
+      "toDecimal128OrDefault",
+      "toDecimal128OrNull",
+      "toDecimal128OrZero",
+      "toDecimal256",
+      "toDecimal256OrDefault",
+      "toDecimal256OrNull",
+      "toDecimal256OrZero",
+      "toDecimal32",
+      "toDecimal32OrDefault",
+      "toDecimal32OrNull",
+      "toDecimal32OrZero",
+      "toDecimal64",
+      "toDecimal64OrDefault",
+      "toDecimal64OrNull",
+      "toDecimal64OrZero",
+      "toDecimalString",
+      "toFixedString",
+      "toFloat32",
+      "toFloat32OrDefault",
+      "toFloat32OrNull",
+      "toFloat32OrZero",
+      "toFloat64",
+      "toFloat64OrDefault",
+      "toFloat64OrNull",
+      "toFloat64OrZero",
+      "toHour",
+      "toIPv4",
+      "toIPv4OrDefault",
+      "toIPv4OrNull",
+      "toIPv4OrZero",
+      "toIPv6",
+      "toIPv6OrDefault",
+      "toIPv6OrNull",
+      "toIPv6OrZero",
+      "toISOWeek",
+      "toISOYear",
+      "toInt128",
+      "toInt128OrDefault",
+      "toInt128OrNull",
+      "toInt128OrZero",
+      "toInt16",
+      "toInt16OrDefault",
+      "toInt16OrNull",
+      "toInt16OrZero",
+      "toInt256",
+      "toInt256OrDefault",
+      "toInt256OrNull",
+      "toInt256OrZero",
+      "toInt32",
+      "toInt32OrDefault",
+      "toInt32OrNull",
+      "toInt32OrZero",
+      "toInt64",
+      "toInt64OrDefault",
+      "toInt64OrNull",
+      "toInt64OrZero",
+      "toInt8",
+      "toInt8OrDefault",
+      "toInt8OrNull",
+      "toInt8OrZero",
+      "toInterval",
+      "toIntervalDay",
+      "toIntervalHour",
+      "toIntervalMicrosecond",
+      "toIntervalMillisecond",
+      "toIntervalMinute",
+      "toIntervalMonth",
+      "toIntervalNanosecond",
+      "toIntervalQuarter",
+      "toIntervalSecond",
+      "toIntervalWeek",
+      "toIntervalYear",
+      "toJSONString",
+      "toLastDayOfMonth",
+      "toLastDayOfWeek",
+      "toLowCardinality",
+      "toMicrosecond",
+      "toMillisecond",
+      "toMinute",
+      "toModifiedJulianDay",
+      "toModifiedJulianDayOrNull",
+      "toMonday",
+      "toMonth",
+      "toMonthNumSinceEpoch",
+      "toNanosecond",
+      "toNullable",
+      "toQuarter",
+      "toRelativeDayNum",
+      "toRelativeHourNum",
+      "toRelativeMinuteNum",
+      "toRelativeMonthNum",
+      "toRelativeQuarterNum",
+      "toRelativeSecondNum",
+      "toRelativeWeekNum",
+      "toRelativeYearNum",
+      "toSecond",
+      "toStartOfDay",
+      "toStartOfFifteenMinutes",
+      "toStartOfFiveMinute",
+      "toStartOfFiveMinutes",
+      "toStartOfHour",
+      "toStartOfISOYear",
+      "toStartOfInterval",
+      "toStartOfMicrosecond",
+      "toStartOfMillisecond",
+      "toStartOfMinute",
+      "toStartOfMonth",
+      "toStartOfNanosecond",
+      "toStartOfQuarter",
+      "toStartOfSecond",
+      "toStartOfTenMinutes",
+      "toStartOfWeek",
+      "toStartOfYear",
+      "toString",
+      "toStringCutToZero",
+      "toTime",
+      "toTime64",
+      "toTime64OrNull",
+      "toTime64OrZero",
+      "toTimeOrNull",
+      "toTimeOrZero",
+      "toTimeWithFixedDate",
+      "toTimeZone",
+      "toTimezone",
+      "toTypeName",
+      "toUInt128",
+      "toUInt128OrDefault",
+      "toUInt128OrNull",
+      "toUInt128OrZero",
+      "toUInt16",
+      "toUInt16OrDefault",
+      "toUInt16OrNull",
+      "toUInt16OrZero",
+      "toUInt256",
+      "toUInt256OrDefault",
+      "toUInt256OrNull",
+      "toUInt256OrZero",
+      "toUInt32",
+      "toUInt32OrDefault",
+      "toUInt32OrNull",
+      "toUInt32OrZero",
+      "toUInt64",
+      "toUInt64OrDefault",
+      "toUInt64OrNull",
+      "toUInt64OrZero",
+      "toUInt8",
+      "toUInt8OrDefault",
+      "toUInt8OrNull",
+      "toUInt8OrZero",
+      "toUTCTimestamp",
+      "toUUID",
+      "toUUIDOrDefault",
+      "toUUIDOrNull",
+      "toUUIDOrZero",
+      "toUnixTimestamp",
+      "toUnixTimestamp64Micro",
+      "toUnixTimestamp64Milli",
+      "toUnixTimestamp64Nano",
+      "toUnixTimestamp64Second",
+      "toValidUTF8",
+      "toWeek",
+      "toYYYYMM",
+      "toYYYYMMDD",
+      "toYYYYMMDDhhmmss",
+      "toYear",
+      "toYearNumSinceEpoch",
+      "toYearWeek",
+      "to_base32",
+      "to_base64url",
+      "to_hex",
+      "to_utc_timestamp",
+      "today",
+      "tokenizeQuery",
+      "tokens",
+      "tokensForLikePattern",
+      "topLevelDomain",
+      "topLevelDomainRFC",
+      "transactionID",
+      "transactionLatestSnapshot",
+      "transactionOldestSnapshot",
+      "transform",
+      "translate",
+      "translateUTF8",
+      "trim",
+      "trimBoth",
+      "trimLeft",
+      "trimRight",
+      "trunc",
+      "truncate",
+      "tryBase32Decode",
+      "tryBase58Decode",
+      "tryBase64Decode",
+      "tryBase64URLDecode",
+      "tryDecrypt",
+      "tryIdnaEncode",
+      "tryPunycodeDecode",
+      "tumble",
+      "tumbleEnd",
+      "tumbleStart",
+      "tuple",
+      "tupleConcat",
+      "tupleDivide",
+      "tupleDivideByNumber",
+      "tupleElement",
+      "tupleHammingDistance",
+      "tupleIntDiv",
+      "tupleIntDivByNumber",
+      "tupleIntDivOrZero",
+      "tupleIntDivOrZeroByNumber",
+      "tupleMinus",
+      "tupleModulo",
+      "tupleModuloByNumber",
+      "tupleMultiply",
+      "tupleMultiplyByNumber",
+      "tupleNames",
+      "tupleNegate",
+      "tuplePlus",
+      "tuplePositiveModuloByNumber",
+      "tupleToNameValuePairs",
+      "ucase",
+      "unbin",
+      "unhex",
+      "uniqThetaIntersect",
+      "uniqThetaNot",
+      "uniqThetaUnion",
+      "unnest",
+      "upper",
+      "upperUTF8",
+      "uptime",
+      "url_decode",
+      "url_encode",
+      "url_extract_host",
+      "url_extract_protocol",
+      "user",
+      "uuid",
+      "validateNestedArraySizes",
+      "variantElement",
+      "variantType",
+      "vectorDifference",
+      "vectorSum",
+      "version",
+      "visibleWidth",
+      "visitParamExtractBool",
+      "visitParamExtractFloat",
+      "visitParamExtractInt",
+      "visitParamExtractRaw",
+      "visitParamExtractString",
+      "visitParamExtractUInt",
+      "visitParamHas",
+      "week",
+      "widthBucket",
+      "width_bucket",
+      "wkb",
+      "wkt",
+      "wordShingleMinHash",
+      "wordShingleMinHashArg",
+      "wordShingleMinHashArgCaseInsensitive",
+      "wordShingleMinHashArgCaseInsensitiveUTF8",
+      "wordShingleMinHashArgUTF8",
+      "wordShingleMinHashCaseInsensitive",
+      "wordShingleMinHashCaseInsensitiveUTF8",
+      "wordShingleMinHashUTF8",
+      "wordShingleSimHash",
+      "wordShingleSimHashCaseInsensitive",
+      "wordShingleSimHashCaseInsensitiveUTF8",
+      "wordShingleSimHashUTF8",
+      "wyHash64",
+      "xor",
+      "xxHash32",
+      "xxHash64",
+      "xxHash64Spark",
+      "xxh3",
+      "xxh3_128",
+      "yandexConsistentHash",
+      "yearweek",
+      "yesterday",
+      "zip",
+      "zookeeperSessionUptime"
+    ],
+    "aggregate": [
+      "BIT_AND",
+      "BIT_OR",
+      "BIT_XOR",
+      "COVAR_POP",
+      "COVAR_SAMP",
+      "MVTEncode",
+      "STD",
+      "STDDEV",
+      "STDDEV_POP",
+      "STDDEV_SAMP",
+      "ST_AsMVT",
+      "VAR_POP",
+      "VAR_SAMP",
+      "aggThrow",
+      "analysisOfVariance",
+      "anova",
+      "any",
+      "anyHeavy",
+      "anyLast",
+      "anyLastRespectNulls",
+      "anyLast_respect_nulls",
+      "anyRespectNulls",
+      "anyValueRespectNulls",
+      "any_respect_nulls",
+      "any_value",
+      "any_value_respect_nulls",
+      "approx_top_count",
+      "approx_top_k",
+      "approx_top_sum",
+      "arbitrary",
+      "argAndMax",
+      "argAndMin",
+      "argMax",
+      "argMin",
+      "array_agg",
+      "array_concat_agg",
+      "avg",
+      "avgWeighted",
+      "bitwise_and_agg",
+      "bitwise_or_agg",
+      "bitwise_xor_agg",
+      "bool_and",
+      "bool_or",
+      "boundingRatio",
+      "categoricalInformationValue",
+      "contingency",
+      "corr",
+      "corrMatrix",
+      "corrStable",
+      "count",
+      "covarPop",
+      "covarPopMatrix",
+      "covarPopStable",
+      "covarSamp",
+      "covarSampMatrix",
+      "covarSampStable",
+      "cramersV",
+      "cramersVBiasCorrected",
+      "deltaSum",
+      "deltaSumTimestamp",
+      "distinctDynamicTypes",
+      "distinctJSONPaths",
+      "distinctJSONPathsAndTypes",
+      "entropy",
+      "estimateCompressionRatio",
+      "exponentialMovingAverage",
+      "firstValueRespectNulls",
+      "first_value",
+      "first_value_respect_nulls",
+      "flameGraph",
+      "gini",
+      "groupArray",
+      "groupArrayInsertAt",
+      "groupArrayIntersect",
+      "groupArrayLast",
+      "groupArrayMovingAvg",
+      "groupArrayMovingSum",
+      "groupArraySample",
+      "groupArraySorted",
+      "groupBitAnd",
+      "groupBitOr",
+      "groupBitXor",
+      "groupBitmap",
+      "groupBitmapAnd",
+      "groupBitmapOr",
+      "groupBitmapXor",
+      "groupConcat",
+      "groupFormat",
+      "groupNumericIndexedVector",
+      "groupUniqArray",
+      "group_concat",
+      "hierarchicalKMeans",
+      "histogram",
+      "intervalLengthSum",
+      "kolmogorovSmirnovTest",
+      "kurtPop",
+      "kurtSamp",
+      "largestTriangleThreeBuckets",
+      "lastValueRespectNulls",
+      "last_value",
+      "last_value_respect_nulls",
+      "lttb",
+      "mannWhitneyUTest",
+      "max",
+      "maxIntersections",
+      "maxIntersectionsPosition",
+      "maxMappedArrays",
+      "max_by",
+      "meanZTest",
+      "median",
+      "medianBFloat16",
+      "medianBFloat16Weighted",
+      "medianDD",
+      "medianDeterministic",
+      "medianExact",
+      "medianExactHigh",
+      "medianExactLow",
+      "medianExactWeighted",
+      "medianExactWeightedInterpolated",
+      "medianGK",
+      "medianInterpolatedWeighted",
+      "medianTDigest",
+      "medianTDigestWeighted",
+      "medianTiming",
+      "medianTimingWeighted",
+      "mergedJSONPatch",
+      "min",
+      "minMappedArrays",
+      "min_by",
+      "nothing",
+      "nothingNull",
+      "nothingUInt64",
+      "quantile",
+      "quantileBFloat16",
+      "quantileBFloat16Weighted",
+      "quantileDD",
+      "quantileDeterministic",
+      "quantileExact",
+      "quantileExactExclusive",
+      "quantileExactHigh",
+      "quantileExactInclusive",
+      "quantileExactLow",
+      "quantileExactWeighted",
+      "quantileExactWeightedInterpolated",
+      "quantileGK",
+      "quantileInterpolatedWeighted",
+      "quantilePrometheusHistogram",
+      "quantileTDigest",
+      "quantileTDigestWeighted",
+      "quantileTiming",
+      "quantileTimingWeighted",
+      "quantiles",
+      "quantilesBFloat16",
+      "quantilesBFloat16Weighted",
+      "quantilesDD",
+      "quantilesDeterministic",
+      "quantilesExact",
+      "quantilesExactExclusive",
+      "quantilesExactHigh",
+      "quantilesExactInclusive",
+      "quantilesExactLow",
+      "quantilesExactWeighted",
+      "quantilesExactWeightedInterpolated",
+      "quantilesGK",
+      "quantilesInterpolatedWeighted",
+      "quantilesPrometheusHistogram",
+      "quantilesTDigest",
+      "quantilesTDigestWeighted",
+      "quantilesTiming",
+      "quantilesTimingWeighted",
+      "rankCorr",
+      "regrAvgX",
+      "regrAvgY",
+      "regrCount",
+      "regrIntercept",
+      "regrR2",
+      "regrSXX",
+      "regrSXY",
+      "regrSYY",
+      "regrSlope",
+      "regr_avgx",
+      "regr_avgy",
+      "regr_count",
+      "regr_intercept",
+      "regr_r2",
+      "regr_slope",
+      "regr_sxx",
+      "regr_sxy",
+      "regr_syy",
+      "retention",
+      "sequenceCount",
+      "sequenceMatch",
+      "sequenceMatchEvents",
+      "sequenceNextNode",
+      "simpleLinearRegression",
+      "singleValueOrNull",
+      "skewPop",
+      "skewSamp",
+      "sparkBar",
+      "sparkbar",
+      "stddevPop",
+      "stddevPopStable",
+      "stddevSamp",
+      "stddevSampStable",
+      "stochasticLinearRegression",
+      "stochasticLogisticRegression",
+      "string_agg",
+      "studentTTest",
+      "studentTTestOneSample",
+      "sum",
+      "sumCount",
+      "sumKahan",
+      "sumMapFiltered",
+      "sumMapFilteredWithOverflow",
+      "sumMapWithOverflow",
+      "sumMappedArrays",
+      "sumWithOverflow",
+      "theilsU",
+      "timeSeriesAvgToGrid",
+      "timeSeriesBottomKMasks",
+      "timeSeriesChangesToGrid",
+      "timeSeriesCountToGrid",
+      "timeSeriesDeltaToGrid",
+      "timeSeriesDerivToGrid",
+      "timeSeriesFirstToGrid",
+      "timeSeriesGroupArray",
+      "timeSeriesIncreaseToGrid",
+      "timeSeriesInstantDeltaToGrid",
+      "timeSeriesInstantRateToGrid",
+      "timeSeriesLastToGrid",
+      "timeSeriesLastTwoSamples",
+      "timeSeriesLimitKMasks",
+      "timeSeriesLinearRegressionToGrid",
+      "timeSeriesMadToGrid",
+      "timeSeriesMaxToGrid",
+      "timeSeriesMinToGrid",
+      "timeSeriesPredictLinearToGrid",
+      "timeSeriesPresentToGrid",
+      "timeSeriesQuantileToGrid",
+      "timeSeriesRateToGrid",
+      "timeSeriesResampleToGridWithStaleness",
+      "timeSeriesResetsToGrid",
+      "timeSeriesStddevToGrid",
+      "timeSeriesStdvarToGrid",
+      "timeSeriesSumToGrid",
+      "timeSeriesTimestampOfFirstToGrid",
+      "timeSeriesTimestampOfLastToGrid",
+      "timeSeriesTimestampOfMaxToGrid",
+      "timeSeriesTimestampOfMinToGrid",
+      "timeSeriesTopKMasks",
+      "topK",
+      "topKWeighted",
+      "uniq",
+      "uniqCombined",
+      "uniqCombined64",
+      "uniqExact",
+      "uniqHLL12",
+      "uniqTheta",
+      "uniqUpTo",
+      "varPop",
+      "varPopStable",
+      "varSamp",
+      "varSampStable",
+      "welchTTest",
+      "windowFunnel"
+    ],
+    "combinators": [
+      "ArgMax",
+      "ArgMin",
+      "Array",
+      "Distinct",
+      "ForEach",
+      "If",
+      "Map",
+      "Merge",
+      "Null",
+      "OrDefault",
+      "OrNull",
+      "Resample",
+      "SimpleState",
+      "State",
+      "Tuple"
+    ]
+  }
+}

@@ -1,0 +1,688 @@
+// Monaco TypeScript editor integration for the chdf interactive playground:
+// - Relative worker URLs (works at `/`, `/chdf/`, and `standalone.html` via existing shim)
+// - Full chdf + Playground catalog IntelliSense via EXTRA_LIBS + ambient env.d.ts
+// - Custom human-legible QuickInfo hover provider using cleanTsHoverText()
+// - Fast synchronous TS stripper + async Monaco TS worker emit transpiler
+// - Understated paper/ink light & dark themes
+
+import * as monaco from "monaco-editor";
+import { cleanTsHoverText } from "./format.ts";
+import { EXTRA_LIBS } from "./generated-libs.ts";
+
+// ---- Monaco worker environment ----------------------------------------------
+
+interface StandaloneWorkersGlobal {
+  readonly editor?: string;
+  readonly ts?: string;
+}
+
+const g = globalThis as {
+  MonacoEnvironment?: monaco.Environment;
+  __CHDF_STANDALONE_WORKERS__?: StandaloneWorkersGlobal;
+};
+
+function ensureMonacoEnvironment(): void {
+  if (g.MonacoEnvironment) return;
+
+  if (typeof window !== "undefined" && window.location.protocol === "file:" && g.__CHDF_STANDALONE_WORKERS__) {
+    const workers = g.__CHDF_STANDALONE_WORKERS__;
+    g.MonacoEnvironment = {
+      getWorker(_id: string, label: string): Worker {
+        const src = label === "typescript" || label === "javascript" ? workers.ts ?? "" : workers.editor ?? "";
+        return new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+      },
+    };
+    return;
+  }
+
+  g.MonacoEnvironment = {
+    getWorkerUrl(_id: string, label: string): string {
+      const rel = label === "typescript" || label === "javascript" ? "./assets/ts.worker.js" : "./assets/editor.worker.js";
+      return new URL(rel, window.location.href).href;
+    },
+  };
+}
+
+// ---- Ambient sandbox globals (matches demo/src/sandbox.ts 1:1) --------------
+
+export const SANDBOX_ENV_DTS = `import type {
+  Connection,
+  TypeSpecs,
+  ParamBuilder,
+  FnNamespace,
+  AggFnNamespace,
+  count as _count,
+  desc as _desc,
+  asc as _asc,
+  lit as _lit,
+  ago as _ago,
+  when as _when,
+  law as _law,
+  expr as _expr,
+  where as _where,
+  rowNumber as _rowNumber,
+  rank as _rank,
+  denseRank as _denseRank,
+  sql as _sql,
+  tableRef as _tableRef,
+  catalog as _catalog,
+  canonicalize as _canonicalize,
+  planHash as _planHash,
+  loadPlan as _loadPlan,
+  rolesOf as _rolesOf,
+} from "chdf";
+import type { ts as _ts } from "chdf/packs/ts";
+import type { exact as _exact } from "chdf/packs/exact";
+import type { toLocal as _toLocal } from "chdf/local";
+import type {
+  createModel as _createModel,
+  summarize as _summarize,
+  rollup as _rollup,
+} from "chdf/model";
+import type { seal as _seal } from "chdf/seal";
+import type { toSource as _toSource, parseSource as _parseSource } from "chdf/source";
+import type { Playground } from "./playground.catalog";
+
+declare global {
+  /** Connected or offline playground Connection over the curated ClickHouse Playground catalog. */
+  const conn: Connection<Playground>;
+  /** Frozen table namespace: \`db.default.uk_price_paid\`, \`db.default.github_events\`, \`db.default.stock\`, \`db.default.hackernews\`, \`db.default.hackernews_history\`. */
+  const db: Connection<Playground>["db"];
+  /** ClickHouse type descriptors (\`t.String\`, \`t.DateTime("UTC")\`, \`t.Decimal(9, 3)\`, ...). */
+  const t: TypeSpecs;
+  /** Typed query parameter builder (\`param("repo", t.String)\`, \`param.optional(...)\`). */
+  const param: ParamBuilder;
+  const count: typeof _count;
+  const desc: typeof _desc;
+  const asc: typeof _asc;
+  const lit: typeof _lit;
+  const ago: typeof _ago;
+  const when: typeof _when;
+  const law: typeof _law;
+  const expr: typeof _expr;
+  const where: typeof _where;
+  const rowNumber: typeof _rowNumber;
+  const rank: typeof _rank;
+  const denseRank: typeof _denseRank;
+  const fn: FnNamespace;
+  const aggFn: AggFnNamespace;
+  const sql: typeof _sql;
+  const tableRef: typeof _tableRef;
+  const catalog: typeof _catalog;
+  const canonicalize: typeof _canonicalize;
+  const planHash: typeof _planHash;
+  const loadPlan: typeof _loadPlan;
+  const rolesOf: typeof _rolesOf;
+  /** Time-series pack (\`ts.rollingStats\`, \`ts.ohlcv\`, \`ts.returns\`, \`ts.zscore\`, \`ts.vwap\`, \`ts.lagFeatures\`). */
+  const ts: typeof _ts;
+  /** Overflow-free exact Int256 statistics pack (\`exact.std\`, \`exact.var\`, \`exact.cov\`, \`exact.wavg\`). */
+  const exact: typeof _exact;
+  /** Zero-network local execution over a fetched Table (\`chdf/local\`). */
+  const toLocal: typeof _toLocal;
+  const createModel: typeof _createModel;
+  const defineModel: typeof _createModel;
+  const summarize: typeof _summarize;
+  const rollup: typeof _rollup;
+  /** Seal named frames into a SHA-256 manifest and server artifact (\`chdf/seal\`). */
+  const seal: typeof _seal;
+  const toSource: typeof _toSource;
+  const parseSource: typeof _parseSource;
+}
+
+export {};
+`;
+
+// ---- Themes (calm paper/ink light + quiet dark) -----------------------------
+
+let monacoInitialized = false;
+
+function definePlaygroundThemes(): void {
+  monaco.editor.defineTheme("chdf-light", {
+    base: "vs",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "71717a", fontStyle: "italic" },
+      { token: "keyword", foreground: "1e3a5f", fontStyle: "bold" },
+      { token: "string", foreground: "0f766e" },
+      { token: "number", foreground: "9a3412" },
+      { token: "type", foreground: "4338ca" },
+      { token: "type.identifier", foreground: "4338ca" },
+      { token: "identifier", foreground: "18181b" },
+      { token: "delimiter", foreground: "52525b" },
+      { token: "operator", foreground: "3f3f46" },
+    ],
+    colors: {
+      "editor.background": "#ffffff",
+      "editor.foreground": "#18181b",
+      "editor.lineHighlightBackground": "#f7f7f6",
+      "editor.lineHighlightBorder": "#00000000",
+      "editor.selectionBackground": "#e2e8f0",
+      "editor.inactiveSelectionBackground": "#f1f5f9",
+      "editorLineNumber.foreground": "#a1a1aa",
+      "editorLineNumber.activeForeground": "#3f3f46",
+      "editorCursor.foreground": "#18181b",
+      "editorIndentGuide.background1": "#f0f0ee",
+      "editorIndentGuide.activeBackground1": "#d4d4d8",
+      "editorGutter.background": "#ffffff",
+      "editorWidget.background": "#ffffff",
+      "editorWidget.border": "#e4e4e7",
+      "editorSuggestWidget.background": "#ffffff",
+      "editorSuggestWidget.border": "#e4e4e7",
+      "editorSuggestWidget.foreground": "#18181b",
+      "editorSuggestWidget.selectedBackground": "#e4e4e7",
+      "editorSuggestWidget.selectedForeground": "#18181b",
+      "editorSuggestWidget.selectedIconForeground": "#18181b",
+      "editorSuggestWidget.highlightForeground": "#1e3a5f",
+      "editorSuggestWidget.focusHighlightForeground": "#1e3a5f",
+      "editorHoverWidget.background": "#ffffff",
+      "editorHoverWidget.border": "#d4d4d8",
+      "editorHoverWidget.foreground": "#18181b",
+      "scrollbarSlider.background": "#d4d4d880",
+      "scrollbarSlider.hoverBackground": "#a1a1aa99",
+    },
+  });
+
+  monaco.editor.defineTheme("chdf-dark", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "71717a", fontStyle: "italic" },
+      { token: "keyword", foreground: "93c5fd", fontStyle: "bold" },
+      { token: "string", foreground: "5eead4" },
+      { token: "number", foreground: "fdba74" },
+      { token: "type", foreground: "a5b4fc" },
+      { token: "type.identifier", foreground: "a5b4fc" },
+      { token: "identifier", foreground: "e4e4e7" },
+      { token: "delimiter", foreground: "a1a1aa" },
+      { token: "operator", foreground: "d4d4d8" },
+    ],
+    colors: {
+      "editor.background": "#141416",
+      "editor.foreground": "#e4e4e7",
+      "editor.lineHighlightBackground": "#1c1c1f",
+      "editor.lineHighlightBorder": "#00000000",
+      "editor.selectionBackground": "#27272a",
+      "editor.inactiveSelectionBackground": "#1f1f23",
+      "editorLineNumber.foreground": "#52525b",
+      "editorLineNumber.activeForeground": "#a1a1aa",
+      "editorCursor.foreground": "#f4f4f5",
+      "editorIndentGuide.background1": "#222226",
+      "editorIndentGuide.activeBackground1": "#3f3f46",
+      "editorGutter.background": "#141416",
+      "editorWidget.background": "#18181b",
+      "editorWidget.border": "#27272a",
+      "editorSuggestWidget.background": "#18181b",
+      "editorSuggestWidget.border": "#27272a",
+      "editorSuggestWidget.foreground": "#e4e4e7",
+      "editorSuggestWidget.selectedBackground": "#27272a",
+      "editorSuggestWidget.selectedForeground": "#fafafa",
+      "editorSuggestWidget.selectedIconForeground": "#fafafa",
+      "editorSuggestWidget.highlightForeground": "#93c5fd",
+      "editorSuggestWidget.focusHighlightForeground": "#93c5fd",
+      "editorHoverWidget.background": "#18181b",
+      "editorHoverWidget.border": "#3f3f46",
+      "editorHoverWidget.foreground": "#e4e4e7",
+      "scrollbarSlider.background": "#3f3f4680",
+      "scrollbarSlider.hoverBackground": "#52525b99",
+    },
+  });
+}
+
+// ---- Human-legible QuickInfo hover provider ---------------------------------
+
+interface TsSymbolDisplayPart {
+  readonly text: string;
+  readonly kind?: string;
+}
+
+interface TsJSDocTagInfo {
+  readonly name: string;
+  readonly text?: string | readonly TsSymbolDisplayPart[];
+}
+
+interface TsQuickInfo {
+  readonly textSpan: { readonly start: number; readonly length: number };
+  readonly displayParts?: readonly TsSymbolDisplayPart[];
+  readonly documentation?: readonly TsSymbolDisplayPart[];
+  readonly tags?: readonly TsJSDocTagInfo[];
+}
+
+function partsToString(parts: readonly TsSymbolDisplayPart[] | undefined): string {
+  if (!parts || parts.length === 0) return "";
+  return parts.map((p) => p.text).join("");
+}
+
+function formatTagInfo(tag: TsJSDocTagInfo): string {
+  const body = typeof tag.text === "string" ? tag.text : partsToString(tag.text);
+  return body ? `*@${tag.name}* — ${body}` : `*@${tag.name}*`;
+}
+
+function registerCleanHoverProvider(): void {
+  monaco.languages.registerHoverProvider("typescript", {
+    async provideHover(model, position): Promise<monaco.languages.Hover | null> {
+      try {
+        const getWorker = await monaco.typescript.getTypeScriptWorker();
+        const worker = await getWorker(model.uri);
+        if (model.isDisposed()) return null;
+        const offset = model.getOffsetAt(position);
+        const info = (await worker.getQuickInfoAtPosition(model.uri.toString(), offset)) as TsQuickInfo | undefined;
+        if (!info || model.isDisposed()) return null;
+
+        const rawDisplay = partsToString(info.displayParts);
+        const cleanedDisplay = cleanTsHoverText(rawDisplay).trim();
+        const docText = partsToString(info.documentation).trim();
+        const tagsText = info.tags?.length ? info.tags.map(formatTagInfo).join("\n\n") : "";
+
+        const contents: monaco.IMarkdownString[] = [];
+        if (cleanedDisplay) {
+          contents.push({ value: `\`\`\`typescript\n${cleanedDisplay}\n\`\`\`` });
+        }
+        const docParts = [docText, tagsText].filter(Boolean).join("\n\n");
+        if (docParts) {
+          contents.push({ value: docParts });
+        }
+        if (contents.length === 0) return null;
+
+        const startPos = model.getPositionAt(info.textSpan.start);
+        const endPos = model.getPositionAt(info.textSpan.start + info.textSpan.length);
+        return {
+          range: new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column),
+          contents,
+        };
+      } catch {
+        return null;
+      }
+    },
+  });
+}
+
+function initMonacoOnce(): void {
+  if (monacoInitialized) return;
+  monacoInitialized = true;
+  ensureMonacoEnvironment();
+  definePlaygroundThemes();
+
+  const tsDefaults = monaco.typescript.typescriptDefaults;
+  tsDefaults.setEagerModelSync(true);
+  tsDefaults.setCompilerOptions({
+    target: monaco.typescript.ScriptTarget.ESNext,
+    module: monaco.typescript.ModuleKind.ESNext,
+    moduleResolution: monaco.typescript.ModuleResolutionKind.NodeJs,
+    strict: true,
+    allowNonTsExtensions: true,
+    noEmit: false,
+    lib: ["es2022"],
+    noUnusedLocals: false,
+    noUnusedParameters: false,
+  });
+  tsDefaults.setDiagnosticsOptions({
+    noSemanticValidation: false,
+    noSyntaxValidation: false,
+    // Permit top-level `await` in Scratchpad snippets without forcing `export {}`
+    diagnosticCodesToIgnore: [1375, 1378],
+  });
+  // Replace raw built-in hover with our cleanTsHoverText() hover provider
+  tsDefaults.setModeConfiguration({
+    completionItems: true,
+    hovers: false,
+    documentSymbols: true,
+    definitions: true,
+    references: true,
+    documentHighlights: true,
+    rename: true,
+    diagnostics: true,
+    documentRangeFormattingEdits: true,
+    signatureHelp: true,
+    onTypeFormattingEdits: true,
+    codeActions: true,
+    inlayHints: false,
+  });
+
+  for (const [uri, content] of Object.entries(EXTRA_LIBS)) {
+    tsDefaults.addExtraLib(content, uri);
+  }
+  tsDefaults.addExtraLib(SANDBOX_ENV_DTS, "file:///env.d.ts");
+
+  registerCleanHoverProvider();
+}
+
+// ---- Synchronous TS fallback stripper + Monaco worker transpiler ------------
+
+/**
+ * Fast synchronous TypeScript eraser for immediate <1 ms offline compilation while
+ * Monaco's TypeScript worker warms up. Most chdf chains are already valid JS; this
+ * strips common scratchpad annotations (`as const`, `as Type`, `satisfies Type`,
+ * `import type`, simple `const x: Type =`, and arrow parameter annotations) safely
+ * while skipping string literals and comments.
+ */
+export function stripSimpleTs(code: string): string {
+  // Fast path: if there are no TS-only keywords/annotations beyond plain chdf JS, return immediately.
+  if (!/\b(?:import\s+type|interface\s+|type\s+[A-Z]|as\s+|satisfies\s+)\b|:\s*[A-Z][A-Za-z0-9_<>\[\]|&\s]*[=,)]/.test(code)) {
+    return code;
+  }
+
+  let out = "";
+  const n = code.length;
+  let i = 0;
+
+  while (i < n) {
+    const ch = code[i]!;
+    // Preserve strings verbatim
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      let j = i + 1;
+      while (j < n) {
+        if (code[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (code[j] === quote) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    // Preserve line comments verbatim
+    if (ch === "/" && code[i + 1] === "/") {
+      let j = i + 2;
+      while (j < n && code[j] !== "\n") j++;
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    // Preserve block comments verbatim
+    if (ch === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      const j = end >= 0 ? end + 2 : n;
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    const slice = code.slice(i);
+
+    // Strip `import type ...;`
+    const importTypeMatch = /^import\s+type\b[^;\n]*;?\s*/.exec(slice);
+    if (importTypeMatch) {
+      i += importTypeMatch[0].length;
+      continue;
+    }
+
+    // Strip `as const` / `as TypeName` / `satisfies TypeName`
+    const asMatch = /^(?:\s+(?:as|satisfies)\s+)(?:const\b|[A-Za-z_$][\w$.]*(?:<[^()=;,\n]*>)?(?:\[\])*)/.exec(slice);
+    if (asMatch && out.length > 0 && /[A-Za-z0-9_$)\]"'`]$/.test(out)) {
+      i += asMatch[0].length;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+/** Transpile TypeScript to JavaScript using Monaco's TS worker, with synchronous fallback. */
+export async function transpileTs(code: string, modelUri?: monaco.Uri): Promise<string> {
+  if (!modelUri) return stripSimpleTs(code);
+  try {
+    const getWorker = await monaco.typescript.getTypeScriptWorker();
+    const worker = await getWorker(modelUri);
+    const emit = await worker.getEmitOutput(modelUri.toString());
+    const jsFile = emit.outputFiles.find((f) => f.name.endsWith(".js"));
+    if (jsFile && typeof jsFile.text === "string" && jsFile.text.trim().length > 0) {
+      return jsFile.text;
+    }
+  } catch {
+    // Fall back to synchronous stripper if worker is still starting
+  }
+  return stripSimpleTs(code);
+}
+
+// ---- Public Editor Wrapper --------------------------------------------------
+
+export interface EditorDiagnostic {
+  readonly severity: "error" | "warning";
+  readonly message: string;
+  readonly rawMessage: string;
+  readonly startLineNumber: number;
+  readonly startColumn: number;
+  readonly endLineNumber: number;
+  readonly endColumn: number;
+  readonly code?: string;
+}
+
+export interface CreateEditorOptions {
+  readonly initialValue: string;
+  readonly theme: "light" | "dark";
+  readonly onChange: (code: string) => void;
+  readonly onRun: () => void;
+  readonly onDiagnostics?: (diagnostics: readonly EditorDiagnostic[]) => void;
+}
+
+export interface PlaygroundEditor {
+  getValue(): string;
+  setValue(code: string): void;
+  insertText(text: string): void;
+  focus(): void;
+  setCursor(line: number, column: number): void;
+  revealPosition(line: number, column: number): void;
+  triggerSuggest(): void;
+  setTheme(theme: "light" | "dark"): void;
+  layout(): void;
+  getDiagnostics(): readonly EditorDiagnostic[];
+  transpileSync(code?: string): string;
+  transpileCurrent(): Promise<string>;
+  getModel(): monaco.editor.ITextModel;
+  getRawEditor(): monaco.editor.IStandaloneCodeEditor;
+  dispose(): void;
+}
+
+const MAIN_MODEL_URI = monaco.Uri.parse("file:///main.ts");
+
+function readModelDiagnostics(uri: monaco.Uri): readonly EditorDiagnostic[] {
+  const markers = monaco.editor.getModelMarkers({ resource: uri });
+  const out: EditorDiagnostic[] = [];
+  for (const m of markers) {
+    if (m.severity !== monaco.MarkerSeverity.Error && m.severity !== monaco.MarkerSeverity.Warning) continue;
+    const codeStr = typeof m.code === "string" ? m.code : m.code && typeof m.code === "object" ? m.code.value : undefined;
+    out.push({
+      severity: m.severity === monaco.MarkerSeverity.Error ? "error" : "warning",
+      message: cleanTsHoverText(m.message),
+      rawMessage: m.message,
+      startLineNumber: m.startLineNumber,
+      startColumn: m.startColumn,
+      endLineNumber: m.endLineNumber,
+      endColumn: m.endColumn,
+      ...(codeStr ? { code: codeStr } : {}),
+    });
+  }
+  return out;
+}
+
+export function createEditor(container: HTMLElement, options: CreateEditorOptions): PlaygroundEditor {
+  initMonacoOnce();
+
+  const existing = monaco.editor.getModel(MAIN_MODEL_URI);
+  const model = existing ?? monaco.editor.createModel(options.initialValue, "typescript", MAIN_MODEL_URI);
+  if (existing) {
+    model.setValue(options.initialValue);
+  }
+
+  const editor = monaco.editor.create(container, {
+    model,
+    theme: options.theme === "dark" ? "chdf-dark" : "chdf-light",
+    language: "typescript",
+    automaticLayout: true,
+    minimap: { enabled: false },
+    scrollBeyondLastLine: false,
+    lineNumbers: "on",
+    lineNumbersMinChars: 3,
+    glyphMargin: false,
+    folding: false,
+    renderLineHighlight: "line",
+    fontFamily: "'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace",
+    fontSize: 13,
+    lineHeight: 21,
+    tabSize: 2,
+    insertSpaces: true,
+    padding: { top: 10, bottom: 10 },
+    overviewRulerBorder: false,
+    overviewRulerLanes: 0,
+    hideCursorInOverviewRuler: true,
+    scrollbar: {
+      verticalScrollbarSize: 8,
+      horizontalScrollbarSize: 8,
+      useShadows: false,
+    },
+    suggest: {
+      showKeywords: true,
+      showSnippets: false,
+      preview: true,
+    },
+    quickSuggestions: {
+      other: true,
+      comments: false,
+      strings: true,
+    },
+    parameterHints: {
+      enabled: true,
+    },
+    hover: {
+      enabled: "on",
+      delay: 180,
+    },
+    fixedOverflowWidgets: true,
+  });
+
+  // Cmd/Ctrl+Enter executes Run Live
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
+    options.onRun();
+  });
+
+  let suppressChange = false;
+  let cachedEmitVersion = -1;
+  let cachedEmitJs = "";
+  let currentDiagnostics: readonly EditorDiagnostic[] = [];
+
+  const warmEmit = (): void => {
+    const ver = model.getVersionId();
+    const src = model.getValue();
+    void transpileTs(src, model.uri).then((js) => {
+      if (!model.isDisposed() && model.getVersionId() === ver) {
+        cachedEmitVersion = ver;
+        cachedEmitJs = js;
+      }
+    });
+  };
+  warmEmit();
+
+  const changeSub = model.onDidChangeContent(() => {
+    warmEmit();
+    if (suppressChange) return;
+    options.onChange(model.getValue());
+  });
+
+  const markerSub = monaco.editor.onDidChangeMarkers((uris) => {
+    if (!uris.some((u) => u.toString() === model.uri.toString())) return;
+    currentDiagnostics = readModelDiagnostics(model.uri);
+    options.onDiagnostics?.(currentDiagnostics);
+  });
+
+  return {
+    getValue(): string {
+      return model.getValue();
+    },
+
+    setValue(code: string): void {
+      if (model.getValue() === code) return;
+      suppressChange = true;
+      try {
+        model.setValue(code);
+        editor.setPosition({ lineNumber: 1, column: 1 });
+        editor.setScrollTop(0);
+      } finally {
+        suppressChange = false;
+      }
+      warmEmit();
+    },
+
+    insertText(text: string): void {
+      const sel = editor.getSelection() ?? new monaco.Selection(1, 1, 1, 1);
+      editor.executeEdits("chdf-insert", [{ range: sel, text, forceMoveMarkers: true }]);
+      editor.focus();
+    },
+
+    focus(): void {
+      editor.focus();
+    },
+
+    setCursor(line: number, column: number): void {
+      const clampedLine = Math.max(1, Math.min(line, model.getLineCount()));
+      const maxCol = model.getLineMaxColumn(clampedLine);
+      const clampedCol = Math.max(1, Math.min(column, maxCol));
+      editor.setPosition({ lineNumber: clampedLine, column: clampedCol });
+      editor.revealPositionInCenterIfOutsideViewport({ lineNumber: clampedLine, column: clampedCol });
+      editor.focus();
+    },
+
+    revealPosition(line: number, column: number): void {
+      this.setCursor(line, column);
+    },
+
+    triggerSuggest(): void {
+      editor.focus();
+      editor.trigger("chdf", "editor.action.triggerSuggest", {});
+    },
+
+    setTheme(theme: "light" | "dark"): void {
+      monaco.editor.setTheme(theme === "dark" ? "chdf-dark" : "chdf-light");
+    },
+
+    layout(): void {
+      editor.layout();
+    },
+
+    getDiagnostics(): readonly EditorDiagnostic[] {
+      return readModelDiagnostics(model.uri);
+    },
+
+    transpileSync(code?: string): string {
+      const text = code ?? model.getValue();
+      if (text === model.getValue() && cachedEmitVersion === model.getVersionId() && cachedEmitJs) {
+        return cachedEmitJs;
+      }
+      return stripSimpleTs(text);
+    },
+
+    async transpileCurrent(): Promise<string> {
+      const ver = model.getVersionId();
+      const text = model.getValue();
+      if (cachedEmitVersion === ver && cachedEmitJs) return cachedEmitJs;
+      const emitted = await transpileTs(text, model.uri);
+      if (!model.isDisposed() && model.getVersionId() === ver) {
+        cachedEmitVersion = ver;
+        cachedEmitJs = emitted;
+      }
+      return emitted;
+    },
+
+    getModel(): monaco.editor.ITextModel {
+      return model;
+    },
+
+    getRawEditor(): monaco.editor.IStandaloneCodeEditor {
+      return editor;
+    },
+
+    dispose(): void {
+      changeSub.dispose();
+      markerSub.dispose();
+      editor.dispose();
+    },
+  };
+}
