@@ -17,7 +17,7 @@ const asPinned = (): Record<string, number> =>
 test("budgets §3.2: BUDGETS.md states every number the gates hold, and passes at what it states", () => {
   // Deleting a row is not a way to pass. The floor compiler's two rows are the owner's to add (BUDGETS.md).
   const optional = ["types.floor.instantiations", "types.floor.seconds.max"];
-  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "model.gzip", "packs.exact.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip", "types.current.instantiations", "types.current.seconds.max"]);
+  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "local.gzip", "model.gzip", "packs.exact.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip", "types.current.instantiations", "types.current.seconds.max"]);
   for (const { id, pinned, margin } of stated) {
     assert.ok(Number.isFinite(pinned) && pinned > 0, `${id} is a number`);
     assert.ok(margin === "ceiling" || (margin > 0 && margin <= 0.1), `${id} has a margin of at most 10 %`);
@@ -48,8 +48,8 @@ test("budgets §3.2: a core that grew past the margin fails, and one inside it p
   assert.equal(verdict(roomy, { ...asPinned(), "core.gzip": inside, "core.gzip.max": inside }).ok, true);
 });
 
-test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, chdf/sealed, chdf/packs/ts, and chdf/packs/exact are held like the core: grown past their margin they fail, and the core's rows do not hide them", () => {
-  for (const id of ["guide.gzip", "source.gzip", "arrow.gzip", "model.gzip", "sealed.gzip", "packs.ts.gzip", "packs.exact.gzip"] as const) {
+test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, chdf/sealed, chdf/packs/ts, chdf/packs/exact, and chdf/local are held like the core: grown past their margin they fail, and the core's rows do not hide them", () => {
+  for (const id of ["guide.gzip", "source.gzip", "arrow.gzip", "model.gzip", "sealed.gzip", "packs.ts.gzip", "packs.exact.gzip", "local.gzip"] as const) {
     const { pinned, margin } = at(id);
     assert.equal(margin, 0.1);
     const grown = Math.ceil(pinned * (1 + margin)) + 1;
@@ -70,11 +70,11 @@ test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, chdf/seale
 });
 
 test("budgets §3.2: every built entry point is measured by one method, and the core's ceiling reads the core alone", async () => {
-  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts", "packs.ts": "src/packs/ts.ts", "packs.exact": "src/packs/exact.ts" });
+  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts", "packs.ts": "src/packs/ts.ts", "packs.exact": "src/packs/exact.ts", local: "src/local.ts" });
   const measured = await measureSize();
-  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "model.gzip", "packs.exact.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip"]);
+  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "local.gzip", "model.gzip", "packs.exact.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip"]);
   assert.equal(measured["core.gzip.max"], measured["core.gzip"]);
-  for (const entry of ["core", "guide", "source", "arrow", "model", "sealed", "packs.ts", "packs.exact"] as const) assert.equal(measured[`${entry}.gzip`], gzipBytes((await bundleEntry(entry)).code));
+  for (const entry of ["core", "guide", "source", "arrow", "model", "sealed", "packs.ts", "packs.exact", "local"] as const) assert.equal(measured[`${entry}.gzip`], gzipBytes((await bundleEntry(entry)).code));
 });
 
 test("budgets §3.2: a core over the ceiling fails even when the pin was moved to meet it", () => {
@@ -121,7 +121,7 @@ test("budgets: a row nobody measures and a measurement with no row both fail", (
   const base = asPinned();
   const { "types.current.instantiations": _dropped, ...fewer } = base;
   assert.match(verdict(stated, fewer).problems.join("\n"), /types\.current\.instantiations: BUDGETS\.md states it, and no gate measures it/);
-  assert.match(verdict(stated, { ...base, "local.gzip": 1 }).problems.join("\n"), /local\.gzip: measured, and BUDGETS\.md has no row for it/);
+  assert.match(verdict(stated, { ...base, "console.gzip": 1 }).problems.join("\n"), /console\.gzip: measured, and BUDGETS\.md has no row for it/);
 });
 
 test("budgets: pinning rewrites the measured rows of a document and leaves ceilings and prose alone", () => {

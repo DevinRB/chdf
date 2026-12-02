@@ -26,6 +26,7 @@ import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
 import { syncMockConnection } from "../src/connect.ts";
+import * as localEntry from "../src/local.ts";
 import * as modelEntry from "../src/model.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import * as sealEntry from "../src/seal.ts";
@@ -50,7 +51,6 @@ export interface Coverage {
   readonly groups: readonly { readonly group: string; readonly built: number; readonly total: number }[];
 }
 
-const offline = probe as unknown as Record<string, (...args: unknown[]) => unknown>;
 const lib = chdf as unknown as Record<string, unknown>;
 const mockConn = () => syncMockConnection(snapshot);
 const semanticSample = () => modelEntry.createModel(model);
@@ -117,7 +117,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   DecimalValue: ["Results", () => new DecimalValueImpl(1234n, 2)],
   InstantValue: ["Results", () => new InstantValueImpl(1_700_000_000_000n, 3, "UTC")],
   DateValue: ["Results", () => new DateValueImpl(20_000)],
-  LocalFrame: ["Local frames", () => offline["collect"]!()],
+  LocalFrame: ["Local frames", () => localEntry.toLocal(sampleTable() as never)],
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
@@ -129,7 +129,7 @@ const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "Fi
  * either kind: what an entry point is for is that the core does not carry it.
  */
 const elsewhere: Record<string, { readonly entry: string; readonly group: string; readonly exports?: Record<string, unknown> }> = {
-  toLocal: { entry: "chdf/local", group: "Local frames" },
+  toLocal: { entry: "chdf/local", group: "Local frames", exports: localEntry },
   guide: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
   toSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
   parseSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
@@ -181,9 +181,7 @@ function status(receiver: unknown, path: string): Status {
  * to say, from the repository: a member that waits for a closed issue was left behind.
  */
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
-const WAITS: Waits = [
-  [49, "M5", ["toLocal", "LocalFrame.*"]],
-];
+const WAITS: Waits = [];
 
 /** Each member with what it waits for, where it is not built. Throws where the table and the library disagree. */
 export function waiting(members: readonly Member[], table: Waits = WAITS): Member[] {

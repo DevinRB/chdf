@@ -228,6 +228,13 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "SealedClient.call": "pure sealed parameter binder returning SealedCall (L10; decision 0083): test/sealed.test.ts holds it",
   "SealedClient.run": "executes a sealed query by alias or hash (§12.2; decision 0083): test/sealed.test.ts holds it",
   "SealedClient.options": "executes a sealed parameter options query (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "toLocal (chdf/local)": "in-memory local subset entry point over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.filter": "in-memory local filter over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.select": "in-memory local column selection over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.sortBy": "in-memory local S2 sort over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.head": "in-memory local head returning a Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.groupBy": "in-memory local groupBy().agg() over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.collect": "in-memory local collect returning a Table (§5.7, M5 #49): test/local.test.ts holds it",
 };
 
 /**
