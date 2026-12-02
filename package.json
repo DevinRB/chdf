@@ -84,7 +84,7 @@
     "check:demo": "node demo/build.ts && node node_modules/typescript/bin/tsc -p demo/tsconfig.json --pretty false"
   },
   "devDependencies": {
-    "@types/node": "^26.6.10",
+    "@types/node": "^26.6.11",
     "@uwdata/flechette": "^2.8.1",
     "chdb": "^3.6.0",
     "esbuild": "^0.28.2",
