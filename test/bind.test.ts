@@ -402,7 +402,7 @@ test("S27 [fixture]: Decimal-vs-Float and Date-vs-DateTime comparisons fail with
     ["Date32 vs DateTime", (r: Row) => r.day.ge(r.at), "E-TYPE: Date32 is not comparable with DateTime('UTC') (S27).", "Cast one side, in a stated zone."],
     ["DateTime vs Date32", (r: Row) => r.at.ne(r.day), "E-TYPE: DateTime('UTC') is not comparable with Date32 (S27).", "Cast one side, in a stated zone."],
     // String vs Int64 is a standard type mismatch, not an S27 pair.
-    ["String vs Int64", (r: Row) => r.s.eq(r.n), "E-TYPE: String is not comparable with Int64.", "Pass a value the type can hold exactly, or cast one side so that the types agree."],
+    ["String vs Int64", (r: Row) => r.s.eq(r.n), "E-TYPE: String is not comparable with Int64.", "Pass a value the target type can represent exactly, or cast one side so the types match."],
   ] as const) {
     const error = refusal(() => pairs.filter(attempt).sql());
     assert.equal(error?.code, "E-TYPE", what);

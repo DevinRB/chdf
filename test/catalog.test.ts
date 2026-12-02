@@ -249,7 +249,7 @@ test("L14, S25 [fixture]: values outside closed domains fail compilation, while 
   assert.deepEqual(one, { code: "A-VALUE-OUTSIDE", message: '"glod" is outside the declared list of the column it stands beside (S25).', suggestion: 'Did you mean "gold"?' });
   assert.ok(Object.isFrozen(one));
   // Without a close match, advise() falls back to the generic A-VALUE-OUTSIDE suggestion.
-  assert.equal(frame.filter(tier!.eq("xxxxxxxxxxxx")).advise()[0]!.suggestion, "Check the value against the column's list, or refresh the list if the data has changed.");
+  assert.equal(frame.filter(tier!.eq("xxxxxxxxxxxx")).advise()[0]!.suggestion, "Check the value against the column's known values, or refresh the list if the data has changed.");
   // Numeric declared lists also advise using canonical text comparison.
   assert.deepEqual(frame.filter(size!.eq(2)).advise(), []);
   assert.deepEqual(frame.filter(size!.eq(9)).advise().map((a) => a.message), ['"9" is outside the declared list of the column it stands beside (S25).']);

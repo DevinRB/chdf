@@ -272,7 +272,7 @@ test("L3 [fixture]: invalid rewrites that break schema or binding fail with E-IN
   };
   // A left join made inner: the right side's columns are no longer nullable, whatever the rows.
   assert.match(under("into the right side of a left join, which becomes inner")!.message, /^E-INTERNAL: Pass 2 changed the schema of the plan: .*"y","UInt8",true.* became .*"y","UInt8",false/);
-  assert.equal(under("into the right side of a left join, which becomes inner")!.suggestion, "Report it with the plan from toIR(): this is a defect in chdf, not in the chain.");
+  assert.equal(under("into the right side of a left join, which becomes inner")!.suggestion, "Report this bug with the plan from toIR(): this is a defect in chdf, not in your query.");
   // A predicate moved to a side that does not have its column: the plan pass 2 gave does not bind.
   assert.match(under("into the wrong side")!.message, /^E-INTERNAL: Pass 2 gave a plan the kernel refuses \(E-NAME: /);
   // A predicate on the right side moved into the right side of a left join keeps the schema, the roles, the parameters and the

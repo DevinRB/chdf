@@ -3,60 +3,60 @@
   "reviewed": null,
   "codes": {
     "E-NAME": {
-      "when": "Unknown column, table or database, or a user-written name with the reserved prefix (§10)",
-      "fix": "Use a column the frame has or a table the catalog has, and leave the _chdf_ prefix to the compiler."
+      "when": "Unknown column, table, or database, or a user-provided name using the reserved prefix (§10)",
+      "fix": "Use a column present in the frame or a table present in the catalog, and leave the _chdf_ prefix to the compiler."
     },
     "E-DUPCOL": {
       "when": "Duplicate output column name",
-      "fix": "Give each output column its own name: rename one, or set the join's suffix."
+      "fix": "Give each output column a unique name by renaming one or setting a join suffix."
     },
     "E-TYPE": {
-      "when": "Typing error, including S23 non-integer JS number literals at plan compile",
-      "fix": "Pass a value the type can hold exactly, or cast one side so that the types agree."
+      "when": "Type error, including S23 non-integer JavaScript number literals at plan compile",
+      "fix": "Pass a value the target type can represent exactly, or cast one side so the types match."
     },
     "E-COMBO": {
       "when": "Invalid reduction or scope combination",
-      "fix": "Put a reduction where a reduction is expected and a row expression elsewhere; inside a row expression a reduction needs a scope."
+      "fix": "Use reductions only where reductions are expected and row expressions elsewhere; inside a row expression, attach a window scope to the reduction."
     },
     "E-ORDER": {
-      "when": "Missing or non-total order where an order-dependent operation requires one",
-      "fix": "Give the operation an order that is total within its partition: an orderBy that ends in a unique key, or annotated eventTime and tieBreakSeq roles."
+      "when": "Missing or non-total order for an order-dependent operation",
+      "fix": "Provide an order that is total within each partition: an orderBy ending in a unique key, or annotated eventTime and tieBreakSeq roles."
     },
     "E-ROLE": {
-      "when": "Measure or clock role misuse",
-      "fix": "Aggregate the column as its measure allows: sum an additive, take first, last or mean of a snapshot, and aggregate a ratio's numerator and denominator separately."
+      "when": "Invalid aggregation or misuse of a measure or clock role",
+      "fix": "Aggregate the column according to its measure role: sum additive measures, take first, last, or mean of snapshots, and aggregate a ratio's numerator and denominator separately."
     },
     "E-LAW": {
-      "when": "A stated law is not proved and may not be checked or assumed, or a run-time check found it broken",
-      "fix": "Supply the evidence that proves the law, or say in expect() that it is to be checked or assumed."
+      "when": "A stated law cannot be proved and is neither checked nor assumed, or failed its runtime check",
+      "fix": "Provide evidence that proves the law, or pass { check: true } or { assume: true } to expect()."
     },
     "E-VALUE": {
-      "when": "A literal or a bound parameter outside a closed domain (S25)",
-      "fix": "Use one of the values the column's type lists."
+      "when": "A literal or bound parameter outside a closed domain (S25)",
+      "fix": "Use one of the values allowed by the column's type."
     },
     "E-CAPABILITY": {
-      "when": "Server or build lacks a required feature",
-      "fix": "Use a server or an engine that has the feature, or a form of the query that does not need it."
+      "when": "The server or build does not support a required feature",
+      "fix": "Use a server or engine that supports this feature, or rewrite the query without it."
     },
     "E-UNSUPPORTED-LOCAL": {
-      "when": "Operation outside the listed local execution subset (§5.7)",
-      "fix": "Run it on the server: local execution covers filter, select, sortBy, head, and groupBy().agg() with count, sum, min, max and mean."
+      "when": "Operation outside the supported local execution subset (§5.7)",
+      "fix": "Run this query on the server: local execution supports filter, select, sortBy, head, and groupBy().agg() with count, sum, min, max, and mean."
     },
     "E-UNBOUND": {
-      "when": "A required parameter with no value at execution (S26)",
-      "fix": "Bind every required parameter with bind() before the terminal."
+      "when": "A required parameter has no bound value at execution (S26)",
+      "fix": "Bind every required parameter with bind() before calling a terminal."
     },
     "E-PARAM": {
-      "when": "A parameter used inconsistently, an optional parameter where nothing can be omitted, or a binding for a name the plan does not use (S26)",
-      "fix": "Use a parameter one way throughout, keep an optional one inside a filter criterion, and bind only names the plan uses."
+      "when": "A parameter used inconsistently, an optional parameter outside a removable criterion, or a binding for an unused parameter name (S26)",
+      "fix": "Use each parameter consistently, place optional parameters only inside filter criteria, and bind only names the plan uses."
     },
     "E-OFFLINE": {
-      "when": "A terminal on a frame with no connection (§4.1)",
-      "fix": "Attach the frame to a connection, or compile it with sql() and run the result with any ClickHouse client."
+      "when": "A terminal called on a frame with no connection (§4.1)",
+      "fix": "Attach the frame to a connection, or compile it with sql() and run the SQL with any ClickHouse client."
     },
     "E-UNOPENED": {
-      "when": "Any use of a name-only table before `open()` (§4.1)",
-      "fix": "Await open() on the table first, or put it in the connection's eager scope."
+      "when": "Use of a name-only table before calling `open()` (§4.1)",
+      "fix": "Await open() on the table first, or include it in the connection's eager scope."
     },
     "E-BUDGET": {
       "when": "Query exceeds configured scan or row guard limits (§11.1)",
@@ -64,75 +64,75 @@
     },
     "E-CATALOG-SIZE": {
       "when": "Catalog or eager scope exceeds configured size limits",
-      "fix": "Load less: fewer tables in the eager scope, or fewer databases in the snapshot."
+      "fix": "Reduce the catalog size by loading fewer tables in the eager scope or fewer databases in the snapshot."
     },
     "E-SERVER": {
       "when": "Server exception, mapped to a plan node",
-      "fix": "Read the server's message and the verb it is mapped to; the query id finds the run in the server's query log."
+      "fix": "Inspect the server's error message and the mapped verb; use the query ID to look up the run in the server's query log."
     },
     "E-STREAM-TRUNCATED": {
-      "when": "Transport stream ended early or failed integrity framing (§9.4)",
-      "fix": "Run the query again: the response ended early, and a partial result is never returned as a whole one."
+      "when": "Transport stream ended early or failed framing checks (§9.4)",
+      "fix": "Retry the query: the response ended early, and chdf never returns a partial stream as a complete result."
     },
     "E-CODEC-LOSSY": {
       "when": "`toFloat64Array` precision loss above 2^53 without opt-in",
-      "fix": "Read the column in its exact form, or pass allowPrecisionLoss to accept rounding above 2^53."
+      "fix": "Read the column in its exact representation, or pass allowPrecisionLoss to accept rounding above 2^53."
     },
     "E-DETACHED": {
-      "when": "Use of a table whose buffers were handed away",
-      "fix": "Use the buffers that detach() returned, or run the query again."
+      "when": "Use of a table whose buffers have been detached",
+      "fix": "Use the buffers returned by detach(), or run the query again."
     },
     "E-IR": {
-      "when": "Invalid, oversized or unsupported plan; a catalog snapshot this version cannot read",
-      "fix": "Load a plan or a catalog snapshot that this version can read: for a plan, known nodes only and within the size limits."
+      "when": "Invalid, oversized, or unsupported plan, or a catalog snapshot this version cannot read",
+      "fix": "Load a supported plan or catalog snapshot: plans must use known nodes only and stay within size limits."
     },
     "E-INTERNAL": {
-      "when": "The kernel rejected a pass's output: a compiler defect",
-      "fix": "Report it with the plan from toIR(): this is a defect in chdf, not in the chain."
+      "when": "The kernel rejected a compiler pass's output (compiler bug)",
+      "fix": "Report this bug with the plan from toIR(): this is a defect in chdf, not in your query."
     },
     "A-KEY-FILTER": {
       "when": "No filter on the leading sorting-key columns",
-      "fix": "Filter on the leading sorting-key columns, so the server can skip data."
+      "fix": "Filter on the leading sorting-key columns so the server can skip granules."
     },
     "A-KEY-WRAPPED": {
       "when": "A sorting-key column wrapped in a non-monotonic function",
-      "fix": "Compare the key column itself with a range, not a function of it."
+      "fix": "Compare the sorting-key column directly against a range instead of wrapping it in a function."
     },
     "A-WIDE-STRING": {
       "when": "An unbounded string scan",
-      "fix": "Bound the scan with a filter on a key column."
+      "fix": "Narrow the scan with a filter on a key column."
     },
     "A-EXACT-LARGE": {
-      "when": "An exact distinct or quantile over a large estimate",
-      "fix": "Set approx if an approximate answer will do, or filter first."
+      "when": "An exact distinct count or quantile over a large estimated row count",
+      "fix": "Pass approx if an approximate result is acceptable, or filter the data first."
     },
     "A-RIGHT-UNFILTERED": {
-      "when": "An unfiltered right join input",
-      "fix": "Filter the right input before the join."
+      "when": "An unfiltered right-hand join input",
+      "fix": "Filter the right-hand input before joining."
     },
     "A-FINAL-LARGE": {
       "when": "`FINAL` on a large table",
-      "fix": "Filter on the sorting key first, so FINAL reads less."
+      "fix": "Filter on the sorting key first so FINAL reads fewer rows."
     },
     "A-FANOUT": {
-      "when": "An inner, left or full join whose right side has no uniqueness evidence for its keys (S7, §8.4)",
-      "fix": "State the join's cardinality with expect, or give the right side's keys uniqueness evidence."
+      "when": "An inner, left, or full join whose right side lacks uniqueness evidence for its join keys (S7, §8.4)",
+      "fix": "Declare the join's expected cardinality with expect, or provide uniqueness evidence for the right side's join keys."
     },
     "A-INT-WRAP": {
-      "when": "64-bit arithmetic or an integer sum that can wrap (S14)",
-      "fix": "Call widen() on an operand to promote it before the arithmetic."
+      "when": "64-bit integer arithmetic or integer sum that can wrap (S14)",
+      "fix": "Call widen() on an operand to promote it before the operation."
     },
     "A-NONUNIQUE-ORDER": {
       "when": "A row pick made deterministic by a fallback tie-break (S10), or a `limit` or `limitBy` without a total order (S1, §8.4)",
-      "fix": "Declare a tieBreakSeq or uniqueOrder role, or end the order in a unique column."
+      "fix": "Declare a tieBreakSeq or uniqueOrder role, or end the order with a unique column."
     },
     "A-ASSUMED-LAG": {
-      "when": "A causal result that rests on an assumed publication lag (§8.2)",
-      "fix": "Annotate a knownAt column in place of the assumed lag, or accept the assumption as listed."
+      "when": "A causal check that relies on an assumed publication lag (§8.2)",
+      "fix": "Annotate a knownAt column instead of relying on an assumed lag, or accept the listed assumption."
     },
     "A-VALUE-OUTSIDE": {
       "when": "A literal outside a declared list, or outside an observed list that was complete (S25)",
-      "fix": "Check the value against the column's list, or refresh the list if the data has changed."
+      "fix": "Check the value against the column's known values, or refresh the list if the data has changed."
     },
     "A-CTE-RESCAN": {
       "when": "A repeated subplan or self-join that ClickHouse executes more than once without CTE materialization (E9, §3.1)",
@@ -140,7 +140,7 @@
     },
     "A-EWM-LARGE": {
       "when": "`ewm` over an unpartitioned or large group where memory scales linearly with group size (§17)",
-      "fix": "Partition `ewm` by an entity key or filter to a smaller window; `ewm` buffers and sorts every row of its group."
+      "fix": "Partition ewm by an entity key or filter to a smaller window; ewm buffers and sorts every row of its group."
     }
   }
 }
