@@ -373,7 +373,100 @@ function own(from: object, key: string | number): unknown {
   return property && "value" in property ? property.value : refuse(`${show(String(key))} is missing or is not plain data`);
 }
 
+const COUNTABLE = new WeakMap<Shape, readonly (readonly [string, Type])[]>();
+
+/** Whether a value of `type` can contribute to `walk`'s node count or depth (a tagged node, a list, or a container of one). */
+function hasCountable(type: Type): boolean {
+  if (typeof type === "function") return false;
+  if (typeof type === "number" || "l" in type) return true;
+  if ("q" in type) return hasCountable(type.t);
+  if ("arr" in type) return hasCountable(type.arr) || hasCountable(type.obj);
+  if ("p" in type) return type.p.some(hasCountable);
+  return countableFields(type).length > 0;
+}
+
+/** Required and optional fields of a shape that can contribute to `walk`'s node count or depth, cached per shape. */
+function countableFields(s: Shape): readonly (readonly [string, Type])[] {
+  let cached = COUNTABLE.get(s);
+  if (!cached) {
+    const fields: [string, Type][] = [];
+    for (const [k, v] of Object.entries(s.f)) if (hasCountable(v)) fields.push([k, v]);
+    if (s.o) for (const [k, v] of Object.entries(s.o)) if (hasCountable(v)) fields.push([k, v]);
+    COUNTABLE.set(s, (cached = fields));
+  }
+  return cached;
+}
+
+/**
+ * Iterative breadth-first size and depth pre-check (L13). Runs before `walk` allocates, clones or
+ * freezes anything, so wide nested inputs (such as thousands of tables each holding thousands of
+ * entries) refuse immediately. Reads only own enumerable data descriptors via
+ * `Object.getOwnPropertyDescriptor` so hostile getters never run.
+ */
+function checkSize(json: unknown, root: Type, maxNodes: number, maxDepth: number, tables: readonly Record<string, Shape>[]): void {
+  const nodes: unknown[] = [json, root, 0];
+  const lists: unknown[] = [];
+  let head = 0;
+  let listHead = 0;
+  let count = 0;
+  while (head < nodes.length || listHead < lists.length) {
+    if (head === nodes.length) {
+      nodes.length = 0;
+      head = 0;
+      const arr = lists[listHead++] as object;
+      const length = lists[listHead++] as number;
+      const elem = lists[listHead++] as Type;
+      const d = lists[listHead++] as number;
+      if (listHead === lists.length) { lists.length = 0; listHead = 0; }
+      for (let i = 0; i < length; i++) nodes.push(own(arr, i), elem, d);
+      continue;
+    }
+    const value = nodes[head++];
+    let type = nodes[head++] as Type;
+    let depth = nodes[head++] as number;
+    if (head === nodes.length) { nodes.length = 0; head = 0; }
+    if (typeof type === "object" && "q" in type) {
+      if (value === type.q || (type.q === TEXT && typeof value === "string" && value !== "" && !illFormed(value))) continue;
+      type = type.t as Exclude<Type, Or>;
+    }
+    if (typeof type === "object" && "arr" in type) {
+      type = (Array.isArray(value) ? type.arr : type.obj) as Exclude<Type, Or | Choice>;
+    }
+    if (typeof type === "function") continue;
+    if (value === null || typeof value !== "object") return wrong(value, typeof type === "number" ? "a node" : "f" in type ? "an object" : "a list");
+    if (typeof type === "number") {
+      const kind = own(value, "kind");
+      const table = tables[type]!;
+      if (typeof kind !== "string" || !Object.hasOwn(table, kind)) return wrong(kind, "the kind of a node");
+      if (!(++count <= maxNodes && ++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes, or more than ${maxDepth} deep`);
+      type = table[kind]!;
+    }
+    const isList = Array.isArray(value);
+    if ("f" in type) {
+      const proto: unknown = Object.getPrototypeOf(value);
+      if (isList || (proto !== null && Object.getPrototypeOf(proto) !== null)) return wrong(value, "a plain object");
+      for (const [field, of] of countableFields(type)) {
+        const prop = Object.getOwnPropertyDescriptor(value, field);
+        if (!prop || !prop.enumerable) continue;
+        if (!("value" in prop)) return refuse(`${show(field)} is missing or is not plain data`);
+        nodes.push(prop.value, of, depth);
+      }
+    } else {
+      const length = isList ? (own(value, "length") as number) : wrong(value, "a list");
+      if ("l" in type) {
+        if (!(length <= (type.c ? maxNodes - count : maxNodes))) return refuse(`more than ${maxNodes} nodes`);
+        if (type.c) count += length;
+        if (length > 0 && hasCountable(type.l)) lists.push(value, length, type.l, depth);
+      } else {
+        if (length !== type.p.length) return wrong(value, "a pair");
+        for (let i = 0; i < length; i++) if (hasCountable(type.p[i]!)) nodes.push(own(value, i), type.p[i]!, depth);
+      }
+    }
+  }
+}
+
 export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: number, tables: readonly Record<string, Shape>[] = TABLES): T {
+  checkSize(json, root, maxNodes, maxDepth, tables);
   const top: { plan?: T } = {};
   const sink: Record<string, unknown> = {};
   // A task is five entries: a value, its type, where the result goes (an object and a key), and the depth it is at.

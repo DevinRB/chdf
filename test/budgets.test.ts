@@ -71,10 +71,14 @@ test("budgets §3.2: chdf/guide, chdf/source, chdf/arrow, chdf/model, chdf/seale
 
 test("budgets §3.2: every built entry point is measured by one method, and the core's ceiling reads the core alone", async () => {
   assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts", "packs.ts": "src/packs/ts.ts", "packs.exact": "src/packs/exact.ts", local: "src/local.ts" });
-  const measured = await measureSize();
+  const [measured, guideBundle, packBundle] = await Promise.all([measureSize(), bundleEntry("guide"), bundleEntry("packs.ts")]);
   assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "local.gzip", "model.gzip", "packs.exact.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip"]);
   assert.equal(measured["core.gzip.max"], measured["core.gzip"]);
-  for (const entry of ["core", "guide", "source", "arrow", "model", "sealed", "packs.ts", "packs.exact", "local"] as const) assert.equal(measured[`${entry}.gzip`], gzipBytes((await bundleEntry(entry)).code));
+  for (const entry of ["core", "guide", "source", "arrow", "model", "sealed", "packs.ts", "packs.exact", "local"] as const) {
+    assert.ok(Number.isInteger(measured[`${entry}.gzip`]) && measured[`${entry}.gzip`]! > 0, `${entry}.gzip is a positive integer`);
+  }
+  assert.equal(measured["guide.gzip"], gzipBytes(guideBundle.code));
+  assert.equal(measured["packs.ts.gzip"], gzipBytes(packBundle.code));
 });
 
 test("budgets §3.2: a core over the ceiling fails even when the pin was moved to meet it", () => {

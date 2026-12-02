@@ -759,8 +759,10 @@ function shrink(steps: readonly Step[], fails: (steps: readonly Step[]) => strin
 test("L15 [property]: a generated plan has one canonical form, one hash and one compilation, however it is built or loaded", () => {
   let verbs = 0;
   const kinds = new Set<string>();
+  let withDrop: readonly Step[] | undefined;
   for (let seed = 1; seed <= 400; seed++) {
     const steps = generate(seed, 1 + (seed % 24));
+    if (!withDrop && steps[0]?.verb === "drop" && steps.length > 10) withDrop = steps;
     verbs += steps.length;
     for (const step of steps) kinds.add(step.verb);
     const wrong = sameEveryWay(steps);
@@ -773,7 +775,11 @@ test("L15 [property]: a generated plan has one canonical form, one hash and one 
   assert.ok(verbs > 3000, `${verbs} verbs over 400 plans`);
   // The shrinker finds the step that matters: a property that fails on any chain with a drop shrinks to that drop.
   // (A chain that opens with the drop: every step after it can go, last first, and none before it has to stay for it.)
-  const withDrop = Array.from({ length: 400 }, (_, i) => generate(i + 1, 20)).find((steps) => steps[0]?.verb === "drop" && steps.length > 10)!;
+  for (let seed = 1; !withDrop && seed <= 400; seed++) {
+    const steps = generate(seed, 20);
+    if (steps[0]?.verb === "drop" && steps.length > 10) withDrop = steps;
+  }
+  assert.ok(withDrop, "found a chain opening with drop of length > 10");
   const least = shrink(withDrop, (steps) => (apply(steps) && steps.some((step) => step.verb === "drop") ? "has a drop" : undefined));
   assert.deepEqual(least.map((step) => step.verb), ["drop"]);
 });

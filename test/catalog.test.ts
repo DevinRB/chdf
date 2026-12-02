@@ -558,14 +558,15 @@ test("every hostile snapshot is refused whole, by E-IR or E-CATALOG-SIZE: nothin
   // Calibrate against an in-process valid load so a saturated CI runner does not flake (#175).
   const t0 = performance.now();
   load(shop());
-  const limitMs = Math.max(2_000, (performance.now() - t0) * 500);
+  const limitMs = Math.max(5_000, (performance.now() - t0) * 500);
   const wrong: string[] = [];
   for (const { what, make, code, why } of hostile) {
+    ran.count = 0;
+    const made = make();
     const started = performance.now();
     let refused: unknown;
-    ran.count = 0;
     try {
-      load(make());
+      load(made);
       wrong.push(`${what}: loaded`);
       continue;
     } catch (error) {

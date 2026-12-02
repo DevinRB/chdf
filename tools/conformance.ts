@@ -55,7 +55,7 @@ export const PROFILES = [
 ] as const;
 
 /** What a cell runs: the engine tests, and the differential test of the compiler against the reference interpreter. */
-export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts", "test/reductions.test.ts"] as const;
+export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts", "test/reference-m2.test.ts", "test/reference-mutants.test.ts", "test/reductions.test.ts"] as const;
 
 /** `absent`: the server has no such setting, so the profile does not exist there (§14: "where they exist"). */
 export type Status = "pass" | "fail" | "absent";
