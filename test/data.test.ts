@@ -3,13 +3,14 @@
 // are made on copies, never on the files.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { ChdfError, t, tableRef } from "../src/index.ts";
 import { fixFor } from "../src/errors.ts";
 import { BUILTINS } from "../src/expr.ts";
 import { type ErrorsFile, type FixesFile, type FunctionsFile, type ReductionsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, functionsProblems, functionsTable, opaqueProblems, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
+import { xrefProblems } from "../tools/xref.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
@@ -19,6 +20,7 @@ const file = <T>(name: string): T => JSON.parse(read(`spec/data/${name}`)) as T;
 const errors = file<ErrorsFile>("errors.json");
 const verbs = file<VerbsFile>("verbs.json");
 const reductions = file<ReductionsFile>("reductions.json");
+const generatedTypes = typesTable();
 
 test("§14: errors.json is the tables of §13, and a change to either side is a disagreement", () => {
   assert.deepEqual(errorsProblems(spec, contracts, errors), []);
@@ -146,7 +148,7 @@ test("§5.3: reductions.json holds every cell of the contracts once: all five sc
 });
 
 test("§6.1: types.json is what the contracts generate (S13, S14)", () => {
-  const generated = typesTable();
+  const generated = generatedTypes;
   const types = file<typeof generated>("types.json");
   assert.deepEqual(typesProblems(types, generated), []);
   // Spot checks that the table says what the rules say.
@@ -168,7 +170,7 @@ test("§6.1: types.json is what the contracts generate (S13, S14)", () => {
 });
 
 test("§6.1: types.json cites the run on a server that covered every cell, and a table that outgrows the run is a disagreement", () => {
-  const generated = typesTable();
+  const generated = generatedTypes;
   const types = file<typeof generated>("types.json");
   const cited = types.established!;
   assert.equal(typeCells(generated), 4 * 14 * 14 + 8 * 14);
@@ -187,7 +189,7 @@ test("§6.1: types.json cites the run on a server that covered every cell, and a
 });
 
 test("§5.1: functions.json is what the contracts generate, each built-in once, and the library's table of built-ins agrees with it (decisions/0037)", () => {
-  const generated = functionsTable(contracts, typesTable());
+  const generated = functionsTable(contracts, generatedTypes);
   const functions = file<FunctionsFile>("functions.json");
   assert.deepEqual(functionsProblems(functions, generated), []);
   assert.deepEqual(Object.keys(functions.functions), Object.keys(BUILTINS), "the names of Builtin, in its order, are the library's");
@@ -214,61 +216,72 @@ test("§5.1: functions.json is what the contracts generate, each built-in once, 
   const edited = structuredClone(functions) as unknown as { functions: Record<string, { result: string }[]> };
   edited.functions["str.len"]![0]!.result = "TInt<32, false>";
   assert.match(functionsProblems(edited, generated).join("\n"), /functions\.json: str\.len is .*"TInt<32, false>".*, and the contracts give .*"TInt<64, false>"/);
-  assert.throws(() => functionsTable(contracts.replace('| "keys"', '| "keys"\n  | "str.reverse"'), typesTable()), /the built-in str\.reverse is offered by no type of the lattice/);
-  assert.throws(() => functionsTable(contracts.replace('  | "str.like"\n', ""), typesTable()), /str\.like is offered and is not in Builtin/);
+  assert.throws(() => functionsTable(contracts.replace('| "keys"', '| "keys"\n  | "str.reverse"'), generatedTypes), /the built-in str\.reverse is offered by no type of the lattice/);
+  assert.throws(() => functionsTable(contracts.replace('  | "str.like"\n', ""), generatedTypes), /str\.like is offered and is not in Builtin/);
 });
 
-test("§14: the xref gate fails when a data file and the table it mirrors disagree", () => {
-  // A copy of what the gate reads, inside the repository so that it finds the compiler.
+test("§14: the xref gate fails when a data file and the table it mirrors disagree", async () => {
+  // Copies of what the gate reads, inside the repository so that they find the compiler.
   const copy = new URL(`.scratch/xref-${process.pid}/`, root);
-  const xref = (): { status: number | null; output: string } => {
-    const run = spawnSync(process.execPath, [new URL("tools/xref.ts", copy).pathname], { encoding: "utf8" });
-    return { status: run.status, output: run.stdout + run.stderr };
-  };
+  const bad = new URL(`.scratch/xref-bad-${process.pid}/`, root);
+  const xref = (dir: URL): Promise<{ status: number | null; output: string }> =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [new URL("tools/xref.ts", dir).pathname]);
+      let output = "";
+      child.stdout.on("data", (chunk) => (output += chunk));
+      child.stderr.on("data", (chunk) => (output += chunk));
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, output }));
+    });
   try {
     mkdirSync(copy, { recursive: true });
-    for (const path of ["spec", "tools/xref.ts", "tools/data.ts", "tools/surface.ts", "LAWS.md", "package.json", "dogfood/golden/surface.txt"]) cpSync(new URL(path, root), new URL(path, copy), { recursive: true });
-    assert.equal(xref().status, 0, "the copy agrees before it is edited");
+    mkdirSync(bad, { recursive: true });
+    for (const path of ["spec", "tools/xref.ts", "tools/data.ts", "tools/surface.ts", "LAWS.md", "package.json", "dogfood/golden/surface.txt"]) {
+      cpSync(new URL(path, root), new URL(path, copy), { recursive: true });
+      cpSync(new URL(path, root), new URL(path, bad), { recursive: true });
+    }
+    const stale = "Give each output column its own name: rename one, or set the join's suffix.";
+    const document = new URL("spec/spec.md", bad);
+    const documentWas = readFileSync(document, "utf8");
+    assert.ok(documentWas.includes(`| ${stale} |`));
+    writeFileSync(document, documentWas.replace(`| ${stale} |`, "| Rename one. |"));
+
+    // Run both real CLI checks concurrently: exit 0 on an agreeing copy, exit 1 + summary on a disagreeing copy.
+    const [okCli, respecified] = await Promise.all([xref(copy), xref(bad)]);
+    assert.equal(okCli.status, 0, "the copy agrees before it is edited");
+    assert.equal(respecified.status, 1);
+    assert.match(respecified.output, /errors\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and spec §13 says "Rename one\."/);
+    assert.match(respecified.output, /xref: 1 problem\(s\)/);
 
     const path = new URL("spec/data/verbs.json", copy);
     const verbsWas = readFileSync(path, "utf8");
     writeFileSync(path, verbsWas.replace('"order": "total if keys are unique"', '"order": "total"'));
-    const failed = xref();
-    assert.equal(failed.status, 1);
-    assert.match(failed.output, /verbs\.json: sortBy is \["same","total","S2\. A UUID [^"]*"\], and spec §5\.2 says \["same","total if keys are unique","S2\. A UUID [^"]*"\]/);
+    const failed = xrefProblems(copy);
+    assert.equal(failed.length, 1);
+    assert.match(failed.join("\n"), /verbs\.json: sortBy is \["same","total","S2\. A UUID [^"]*"\], and spec §5\.2 says \["same","total if keys are unique","S2\. A UUID [^"]*"\]/);
     writeFileSync(path, verbsWas);
 
     // The slice the core imports, against the file it is generated from: an edit to either fails the gate.
     const fixes = new URL("spec/data/fixes.json", copy);
     const source = new URL("spec/data/errors.json", copy);
     const [fixesWas, sourceWas] = [readFileSync(fixes, "utf8"), readFileSync(source, "utf8")];
-    const stale = "Give each output column its own name: rename one, or set the join's suffix.";
     assert.ok(fixesWas.includes(stale) && sourceWas.includes(stale));
     writeFileSync(fixes, fixesWas.replace(stale, "Rename one."));
-    const sliced = xref();
-    assert.equal(sliced.status, 1);
-    assert.match(sliced.output, /fixes\.json: the fix of E-DUPCOL is "Rename one\.", and errors\.json gives "Give each output column its own name/);
+    const sliced = xrefProblems(copy);
+    assert.equal(sliced.length, 1);
+    assert.match(sliced.join("\n"), /fixes\.json: the fix of E-DUPCOL is "Rename one\.", and errors\.json gives "Give each output column its own name/);
     writeFileSync(fixes, fixesWas);
     writeFileSync(source, sourceWas.replace(stale, "Rename one."));
-    const moved = xref();
-    assert.equal(moved.status, 1);
-    assert.match(moved.output, /fixes\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and errors\.json gives "Rename one\."/);
+    const moved = xrefProblems(copy);
+    assert.equal(moved.length, 2);
+    assert.match(moved.join("\n"), /fixes\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and errors\.json gives "Rename one\."/);
     // The same edit is a disagreement with the Fix column of §13, which errors.json transcribes (decision 0027).
-    assert.match(moved.output, /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column its own name/);
+    assert.match(moved.join("\n"), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column its own name/);
     writeFileSync(source, sourceWas);
-    assert.equal(xref().status, 0, "the copy agrees again");
-
-    // The other direction: a fix moves in the spec, and errors.json and its slice stay.
-    const document = new URL("spec/spec.md", copy);
-    const documentWas = readFileSync(document, "utf8");
-    assert.ok(documentWas.includes(`| ${stale} |`));
-    writeFileSync(document, documentWas.replace(`| ${stale} |`, "| Rename one. |"));
-    const respecified = xref();
-    assert.equal(respecified.status, 1);
-    assert.match(respecified.output, /errors\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and spec §13 says "Rename one\."/);
-    assert.match(respecified.output, /xref: 1 problem\(s\)/);
+    assert.deepEqual(xrefProblems(copy), [], "the copy agrees again");
   } finally {
     rmSync(copy, { recursive: true, force: true });
+    rmSync(bad, { recursive: true, force: true });
   }
 });
 

@@ -82,8 +82,14 @@ def run_live_and_wait(page, expected_kind: str = "table", timeout_ms: int = 3500
 
 
 def main() -> None:
+    t_start = time.monotonic()
     ap = argparse.ArgumentParser()
     ap.add_argument("--screenshots", default="", help="Optional directory to save screenshots")
+    ap.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run only deterministic zero-external-network checks (skip live play.clickhouse.com queries)",
+    )
     args = ap.parse_args()
     if args.screenshots:
         os.makedirs(args.screenshots, exist_ok=True)
@@ -246,178 +252,229 @@ def main() -> None:
             time.sleep(0.25)
             assert page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 1 detached failed to compile"
 
-            # 4. Lesson 2 — Live Playground execution (uk_price_paid 30.2M rows)
-            page.locator('[data-testid="lesson-step-2"]').click()
-            time.sleep(0.3)
-            page.get_by_role("button", name="Fill solution").click()
-            time.sleep(0.3)
-            run_live_and_wait(page, "table")
-            tel2 = page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[4] Lesson 2 live telemetry: {tel2}")
-            assert "rows" in tel2 and "ms" in tel2 and "complete" in tel2, f"Unexpected Lesson 2 telemetry: {tel2}"
+            if args.offline:
+                # 4-offline. Lesson 4 — SQL tab pretty-print (purely offline compile)
+                page.locator('[data-testid="lesson-step-4"]').click()
+                time.sleep(0.25)
+                page.get_by_role("button", name="Fill solution").click()
+                time.sleep(0.25)
+                assert page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 4 solution failed to compile"
+                page.get_by_role("tab", name="SQL").click()
+                time.sleep(0.15)
+                sql_text = page.locator('[data-testid="sql-code"]').inner_text()
+                assert "\n" in sql_text and "FROM" in sql_text and "WHERE" in sql_text, f"SQL not pretty-formatted: {sql_text[:120]}"
+                print(f"[4-offline] SQL tab multi-line OK ({len(sql_text.splitlines())} lines)")
 
-            # 5. Lesson 3 — Safe Discovery & Local (values, describe, county-for-local)
-            page.locator('[data-testid="lesson-step-3"]').click()
-            time.sleep(0.3)
-            run_live_and_wait(page, "values")
-            print(f"[5a] Lesson 3 values('town') live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
-            page.locator('[data-testid="quick-action-use-describe"]').click()
-            time.sleep(0.25)
-            run_live_and_wait(page, "profile")
-            print(f"[5b] Lesson 3 describe() live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
-            page.locator('[data-testid="quick-action-county-for-local"]').click()
-            time.sleep(0.25)
-            assert page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 3 county-for-local failed to compile"
-            print("[5c] Lesson 3 county-for-local compiled OK")
+                # 5-offline. Lesson 5 — Causal look-ahead violation (`introduce-lookahead` -> shift(-1))
+                page.locator('[data-testid="lesson-step-5"]').click()
+                time.sleep(0.25)
+                assert page.evaluate("() => window.__chdfDemo.compileOutcome?.causal?.ok === true"), "Lesson 5 starter expected causal.ok === true"
+                page.locator('[data-testid="quick-action-introduce-lookahead"]').click()
+                time.sleep(0.25)
+                causal_leak = page.evaluate("() => window.__chdfDemo.compileOutcome?.causal")
+                assert causal_leak and causal_leak["ok"] is False, f"Expected causal.ok === false for look-ahead, got {causal_leak}"
+                reasons = " | ".join(v["reason"] for v in causal_leak.get("violations", []))
+                assert "shift(-1)" in reasons, f"Expected shift(-1) violation reason, got {reasons!r}"
+                page.get_by_role("tab", name="Provenance").click()
+                time.sleep(0.15)
+                prov5_text = page.locator('[data-testid="panel-provenance"]').inner_text()
+                assert "shift(-1)" in prov5_text and "not certified" in prov5_text, f"Provenance missing look-ahead violation: {prov5_text[:200]}"
+                print(f"[5-offline] Lesson 5 introduce-lookahead caught in Provenance: {reasons}")
 
-            # 6. Lesson 4 — Budget Guard on 11.2B rows (E-BUDGET), then leading-key prune + SQL/Console/Seal/Local Mode
-            page.locator('[data-testid="lesson-step-4"]').click()
-            time.sleep(0.3)
-            run_live_and_wait(page, "error")
-            tel4_stop = page.locator('[data-testid="telemetry-bar"]').inner_text()
-            err4 = page.evaluate("() => window.__chdfDemo.liveOutcome.error.code")
-            print(f"[6a] Lesson 4 budget stop ({err4}): {tel4_stop}")
-            assert err4 == "E-BUDGET", f"Expected E-BUDGET, got {err4}"
-            assert "stopped before scan" in tel4_stop, f"Unexpected budget telemetry: {tel4_stop}"
+                # 8-offline. Lesson 8 — Seal tab manifest & raw-sealed-manifest preview (purely offline)
+                page.locator('[data-testid="lesson-step-8"]').click()
+                time.sleep(0.25)
+                page.get_by_role("tab", name="Seal").click()
+                time.sleep(0.2)
+                seal8_text = page.locator('[data-testid="panel-seal"]').inner_text()
+                stamp8_seal = page.locator('[data-testid="artifact-stamp-seal"]').inner_text()
+                assert "planHash" in stamp8_seal and "catalogVersion" in stamp8_seal and "/q/" in stamp8_seal, (
+                    f"Seal stamp missing fields: {stamp8_seal!r}"
+                )
+                assert "chdf/sealed" in seal8_text and "sealVersion" in seal8_text and "sha256" in seal8_text, (
+                    f"Seal tab missing manifest/snippet: {seal8_text[:280]}"
+                )
+                page.locator('[data-testid="quick-action-raw-sealed-manifest"]').click()
+                time.sleep(0.2)
+                seal8_raw = page.locator('[data-testid="panel-seal"]').inner_text()
+                assert "uk_county_report" in seal8_raw and "chdf/sealed" in seal8_raw, (
+                    f"raw-sealed-manifest preview missing uk_county_report: {seal8_raw[:240]}"
+                )
+                print("[8-offline] Lesson 8 Seal tab manifest & raw-sealed-manifest OK")
+                assert len(play_requests) == 0, f"Expected 0 Playground requests in --offline mode, got {play_requests}"
+            else:
+                # 4. Lesson 2 — Live Playground execution (uk_price_paid 30.2M rows)
+                page.locator('[data-testid="lesson-step-2"]').click()
+                time.sleep(0.3)
+                page.get_by_role("button", name="Fill solution").click()
+                time.sleep(0.3)
+                run_live_and_wait(page, "table")
+                tel2 = page.locator('[data-testid="telemetry-bar"]').inner_text()
+                print(f"[4] Lesson 2 live telemetry: {tel2}")
+                assert "rows" in tel2 and "ms" in tel2 and "complete" in tel2, f"Unexpected Lesson 2 telemetry: {tel2}"
 
-            page.get_by_role("button", name="Fill solution").click()
-            time.sleep(0.35)
-            run_live_and_wait(page, "table")
-            tel4_ok = page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[6b] Lesson 4 pruned live telemetry: {tel4_ok}")
-            assert "pruned" in tel4_ok and "11.2B" in tel4_ok and "ms" in tel4_ok, f"Unexpected pruned telemetry: {tel4_ok}"
-            if args.screenshots:
-                page.screenshot(path=os.path.join(args.screenshots, "02_lesson4_pruned_results.png"))
+                # 5. Lesson 3 — Safe Discovery & Local (values, describe, county-for-local)
+                page.locator('[data-testid="lesson-step-3"]').click()
+                time.sleep(0.3)
+                run_live_and_wait(page, "values")
+                print(f"[5a] Lesson 3 values('town') live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                page.locator('[data-testid="quick-action-use-describe"]').click()
+                time.sleep(0.25)
+                run_live_and_wait(page, "profile")
+                print(f"[5b] Lesson 3 describe() live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                page.locator('[data-testid="quick-action-county-for-local"]').click()
+                time.sleep(0.25)
+                assert page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 3 county-for-local failed to compile"
+                print("[5c] Lesson 3 county-for-local compiled OK")
 
-            page.get_by_role("tab", name="SQL").click()
-            time.sleep(0.2)
-            sql_text = page.locator('[data-testid="sql-code"]').inner_text()
-            assert "\n" in sql_text and "FROM" in sql_text and "WHERE" in sql_text, f"SQL not pretty-formatted: {sql_text[:120]}"
-            print(f"[6c] SQL tab multi-line OK ({len(sql_text.splitlines())} lines)")
-            if args.screenshots:
-                page.screenshot(path=os.path.join(args.screenshots, "03_sql_map_tab.png"))
+                # 6. Lesson 4 — Budget Guard on 11.2B rows (E-BUDGET), then leading-key prune + SQL/Console/Seal/Local Mode
+                page.locator('[data-testid="lesson-step-4"]').click()
+                time.sleep(0.3)
+                run_live_and_wait(page, "error")
+                tel4_stop = page.locator('[data-testid="telemetry-bar"]').inner_text()
+                err4 = page.evaluate("() => window.__chdfDemo.liveOutcome.error.code")
+                print(f"[6a] Lesson 4 budget stop ({err4}): {tel4_stop}")
+                assert err4 == "E-BUDGET", f"Expected E-BUDGET, got {err4}"
+                assert "stopped before scan" in tel4_stop, f"Unexpected budget telemetry: {tel4_stop}"
 
-            page.get_by_role("tab", name="Console").click()
-            time.sleep(0.2)
-            console_text = page.locator('[data-testid="panel-console"]').inner_text()
-            assert "rows ×" in console_text, f"Console table preview missing: {console_text[:160]}"
-            print("[6d] Console tab preview OK")
+                page.get_by_role("button", name="Fill solution").click()
+                time.sleep(0.35)
+                run_live_and_wait(page, "table")
+                tel4_ok = page.locator('[data-testid="telemetry-bar"]').inner_text()
+                print(f"[6b] Lesson 4 pruned live telemetry: {tel4_ok}")
+                assert "pruned" in tel4_ok and "11.2B" in tel4_ok and "ms" in tel4_ok, f"Unexpected pruned telemetry: {tel4_ok}"
+                if args.screenshots:
+                    page.screenshot(path=os.path.join(args.screenshots, "02_lesson4_pruned_results.png"))
 
-            page.get_by_role("tab", name="Results").click()
-            time.sleep(0.2)
-            local_bar = page.locator('[data-testid="local-bar"]')
-            assert local_bar.is_visible(), "Expected local-bar to be visible after table result"
-            local_bar.locator("select").nth(2).select_option("stars")
-            time.sleep(0.25)
-            tel_local = page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[6e] Local Mode telemetry: {tel_local}")
-            assert "local" in tel_local and "0 B network" in tel_local, f"Unexpected local telemetry: {tel_local}"
+                page.get_by_role("tab", name="SQL").click()
+                time.sleep(0.2)
+                sql_text = page.locator('[data-testid="sql-code"]').inner_text()
+                assert "\n" in sql_text and "FROM" in sql_text and "WHERE" in sql_text, f"SQL not pretty-formatted: {sql_text[:120]}"
+                print(f"[6c] SQL tab multi-line OK ({len(sql_text.splitlines())} lines)")
+                if args.screenshots:
+                    page.screenshot(path=os.path.join(args.screenshots, "03_sql_map_tab.png"))
 
-            # 7. Lesson 5 — Causal Research (ts.rollingStats live + introduce-lookahead shift(-1) violation)
-            page.locator('[data-testid="lesson-step-5"]').click()
-            time.sleep(0.3)
-            assert page.evaluate("() => window.__chdfDemo.compileOutcome?.causal?.ok === true"), "Lesson 5 starter expected causal.ok === true"
-            run_live_and_wait(page, "table")
-            print(f"[7a] Lesson 5 AAPL 30d rolling live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                page.get_by_role("tab", name="Console").click()
+                time.sleep(0.2)
+                console_text = page.locator('[data-testid="panel-console"]').inner_text()
+                assert "rows ×" in console_text, f"Console table preview missing: {console_text[:160]}"
+                print("[6d] Console tab preview OK")
 
-            page.locator('[data-testid="quick-action-introduce-lookahead"]').click()
-            time.sleep(0.3)
-            causal_leak = page.evaluate("() => window.__chdfDemo.compileOutcome?.causal")
-            assert causal_leak and causal_leak["ok"] is False, f"Expected causal.ok === false for look-ahead, got {causal_leak}"
-            reasons = " | ".join(v["reason"] for v in causal_leak.get("violations", []))
-            assert "shift(-1)" in reasons, f"Expected shift(-1) violation reason, got {reasons!r}"
-            page.get_by_role("tab", name="Provenance").click()
-            time.sleep(0.2)
-            prov5_text = page.locator('[data-testid="panel-provenance"]').inner_text()
-            assert "shift(-1)" in prov5_text and "not certified" in prov5_text, f"Provenance missing look-ahead violation: {prov5_text[:200]}"
-            print(f"[7b] Lesson 5 introduce-lookahead caught in Provenance: {reasons}")
+                page.get_by_role("tab", name="Results").click()
+                time.sleep(0.2)
+                local_bar = page.locator('[data-testid="local-bar"]')
+                assert local_bar.is_visible(), "Expected local-bar to be visible after table result"
+                local_bar.locator("select").nth(2).select_option("stars")
+                time.sleep(0.25)
+                tel_local = page.locator('[data-testid="telemetry-bar"]').inner_text()
+                print(f"[6e] Local Mode telemetry: {tel_local}")
+                assert "local" in tel_local and "0 B network" in tel_local, f"Unexpected local telemetry: {tel_local}"
 
-            # 8. Lesson 6 — Typed Contracts & Injection Immunity (L8, S26)
-            page.locator('[data-testid="lesson-step-6"]').click()
-            time.sleep(0.3)
-            page.locator('[data-testid="quick-action-sqli-test"]').click()
-            time.sleep(0.25)
-            sql6_sqli = page.evaluate("() => window.__chdfDemo.compileOutcome?.rawSql || ''")
-            assert "{repo:String}" in sql6_sqli and "DROP TABLE" not in sql6_sqli, f"SQLi leaked into SQL: {sql6_sqli}"
-            page.locator('[data-testid="quick-action-reset-params"]').click()
-            time.sleep(0.25)
-            run_live_and_wait(page, "table")
-            print(f"[8] Lesson 6 typed params live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                # 7. Lesson 5 — Causal Research (ts.rollingStats live + introduce-lookahead shift(-1) violation)
+                page.locator('[data-testid="lesson-step-5"]').click()
+                time.sleep(0.3)
+                assert page.evaluate("() => window.__chdfDemo.compileOutcome?.causal?.ok === true"), "Lesson 5 starter expected causal.ok === true"
+                run_live_and_wait(page, "table")
+                print(f"[7a] Lesson 5 AAPL 30d rolling live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
 
-            # 9. Lesson 7 — Declarative Semantic Model (createModel + summarize, safe-ratio-rollup, fromRequest)
-            page.locator('[data-testid="lesson-step-7"]').click()
-            time.sleep(0.35)
-            run_live_and_wait(page, "table")
-            cols7a = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
-            print(f"[9a] Lesson 7 createModel+summarize live columns={cols7a}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
-            for expected in ["saleYear", "type", "sales", "volume", "avgPrice"]:
-                assert expected in cols7a, f"Missing column {expected} in Lesson 7 summarize result: {cols7a}"
-            if args.screenshots:
-                page.screenshot(path=os.path.join(args.screenshots, "04_lesson7_declarative_model.png"))
+                page.locator('[data-testid="quick-action-introduce-lookahead"]').click()
+                time.sleep(0.3)
+                causal_leak = page.evaluate("() => window.__chdfDemo.compileOutcome?.causal")
+                assert causal_leak and causal_leak["ok"] is False, f"Expected causal.ok === false for look-ahead, got {causal_leak}"
+                reasons = " | ".join(v["reason"] for v in causal_leak.get("violations", []))
+                assert "shift(-1)" in reasons, f"Expected shift(-1) violation reason, got {reasons!r}"
+                page.get_by_role("tab", name="Provenance").click()
+                time.sleep(0.2)
+                prov5_text = page.locator('[data-testid="panel-provenance"]').inner_text()
+                assert "shift(-1)" in prov5_text and "not certified" in prov5_text, f"Provenance missing look-ahead violation: {prov5_text[:200]}"
+                print(f"[7b] Lesson 5 introduce-lookahead caught in Provenance: {reasons}")
 
-            page.locator('[data-testid="quick-action-safe-ratio-rollup"]').click()
-            time.sleep(0.3)
-            sql7b = page.evaluate("() => window.__chdfDemo.compileOutcome?.rawSql || ''")
-            assert "sum(" in sql7b and "/" in sql7b, f"Expected Σvolume / Σsales ratio rollup SQL, got: {sql7b}"
-            run_live_and_wait(page, "table")
-            cols7b = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
-            print(f"[9b] Lesson 7 safe-ratio-rollup live columns={cols7b}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
-            for expected in ["type", "sales", "volume", "avgPrice"]:
-                assert expected in cols7b, f"Missing column {expected} in safe-ratio-rollup result: {cols7b}"
+                # 8. Lesson 6 — Typed Contracts & Injection Immunity (L8, S26)
+                page.locator('[data-testid="lesson-step-6"]').click()
+                time.sleep(0.3)
+                page.locator('[data-testid="quick-action-sqli-test"]').click()
+                time.sleep(0.25)
+                sql6_sqli = page.evaluate("() => window.__chdfDemo.compileOutcome?.rawSql || ''")
+                assert "{repo:String}" in sql6_sqli and "DROP TABLE" not in sql6_sqli, f"SQLi leaked into SQL: {sql6_sqli}"
+                page.locator('[data-testid="quick-action-reset-params"]').click()
+                time.sleep(0.25)
+                run_live_and_wait(page, "table")
+                print(f"[8] Lesson 6 typed params live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
 
-            page.locator('[data-testid="quick-action-governed-request"]').click()
-            time.sleep(0.3)
-            run_live_and_wait(page, "table")
-            cols7c = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
-            print(f"[9c] Lesson 7 governed-request (fromRequest) live columns={cols7c}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
-            for expected in ["type", "sales", "avgPrice"]:
-                assert expected in cols7c, f"Missing column {expected} in governed-request result: {cols7c}"
+                # 9. Lesson 7 — Declarative Semantic Model (createModel + summarize, safe-ratio-rollup, fromRequest)
+                page.locator('[data-testid="lesson-step-7"]').click()
+                time.sleep(0.35)
+                run_live_and_wait(page, "table")
+                cols7a = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
+                print(f"[9a] Lesson 7 createModel+summarize live columns={cols7a}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                for expected in ["saleYear", "type", "sales", "volume", "avgPrice"]:
+                    assert expected in cols7a, f"Missing column {expected} in Lesson 7 summarize result: {cols7a}"
+                if args.screenshots:
+                    page.screenshot(path=os.path.join(args.screenshots, "04_lesson7_declarative_model.png"))
 
-            # 10. Lesson 8 — Stamp, Prove Laws & Seal for Production
-            page.locator('[data-testid="lesson-step-8"]').click()
-            time.sleep(0.35)
-            run_live_and_wait(page, "table")
-            print(f"[10a] Lesson 8 stamped county model live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                page.locator('[data-testid="quick-action-safe-ratio-rollup"]').click()
+                time.sleep(0.3)
+                sql7b = page.evaluate("() => window.__chdfDemo.compileOutcome?.rawSql || ''")
+                assert "sum(" in sql7b and "/" in sql7b, f"Expected Σvolume / Σsales ratio rollup SQL, got: {sql7b}"
+                run_live_and_wait(page, "table")
+                cols7b = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
+                print(f"[9b] Lesson 7 safe-ratio-rollup live columns={cols7b}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                for expected in ["type", "sales", "volume", "avgPrice"]:
+                    assert expected in cols7b, f"Missing column {expected} in safe-ratio-rollup result: {cols7b}"
 
-            page.get_by_role("tab", name="Provenance").click()
-            time.sleep(0.25)
-            prov8_text = page.locator('[data-testid="panel-provenance"]').inner_text()
-            stamp8_prov = page.locator('[data-testid="artifact-stamp-provenance"]').inner_text()
-            assert "planHash" in stamp8_prov and "catalogVersion" in stamp8_prov and "0.5.0" in stamp8_prov, (
-                f"Provenance stamp missing fields: {stamp8_prov!r}"
-            )
-            assert "2 laws proved" in stamp8_prov and "proved" in prov8_text, (
-                f"Provenance missing proved laws: {prov8_text[:280]}"
-            )
-            assert "law.unique" in prov8_text and "law.notNull" in prov8_text, (
-                f"Provenance ledger missing law details: {prov8_text[:280]}"
-            )
-            assert page.locator('[data-testid="artifact-stamp-provenance"] [data-copy-ir-permalink]').is_visible(), (
-                "Copy IR Permalink button missing in Provenance"
-            )
-            print(f"[10b] Lesson 8 Provenance stamp & proved laws OK: {stamp8_prov.replace(chr(10), ' ')}")
+                page.locator('[data-testid="quick-action-governed-request"]').click()
+                time.sleep(0.3)
+                run_live_and_wait(page, "table")
+                cols7c = page.evaluate("() => (window.__chdfDemo.liveOutcome.columns || []).map(c => c.name)")
+                print(f"[9c] Lesson 7 governed-request (fromRequest) live columns={cols7c}: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
+                for expected in ["type", "sales", "avgPrice"]:
+                    assert expected in cols7c, f"Missing column {expected} in governed-request result: {cols7c}"
 
-            page.get_by_role("tab", name="Seal").click()
-            time.sleep(0.25)
-            seal8_text = page.locator('[data-testid="panel-seal"]').inner_text()
-            stamp8_seal = page.locator('[data-testid="artifact-stamp-seal"]').inner_text()
-            assert "planHash" in stamp8_seal and "catalogVersion" in stamp8_seal and "/q/" in stamp8_seal, (
-                f"Seal stamp missing fields: {stamp8_seal!r}"
-            )
-            assert "chdf/sealed" in seal8_text and "sealVersion" in seal8_text and "sha256" in seal8_text, (
-                f"Seal tab missing manifest/snippet: {seal8_text[:280]}"
-            )
-            print(f"[10c] Lesson 8 Seal tab manifest & snippet OK")
-            if args.screenshots:
-                page.screenshot(path=os.path.join(args.screenshots, "05_lesson8_stamp_and_seal.png"))
+                # 10. Lesson 8 — Stamp, Prove Laws & Seal for Production
+                page.locator('[data-testid="lesson-step-8"]').click()
+                time.sleep(0.35)
+                run_live_and_wait(page, "table")
+                print(f"[10a] Lesson 8 stamped county model live telemetry: {page.locator('[data-testid=\"telemetry-bar\"]').inner_text()}")
 
-            page.locator('[data-testid="quick-action-raw-sealed-manifest"]').click()
-            time.sleep(0.25)
-            seal8_raw = page.locator('[data-testid="panel-seal"]').inner_text()
-            assert "uk_county_report" in seal8_raw and "chdf/sealed" in seal8_raw, (
-                f"raw-sealed-manifest preview missing uk_county_report: {seal8_raw[:240]}"
-            )
-            print("[10d] Lesson 8 raw-sealed-manifest preview OK")
+                page.get_by_role("tab", name="Provenance").click()
+                time.sleep(0.25)
+                prov8_text = page.locator('[data-testid="panel-provenance"]').inner_text()
+                stamp8_prov = page.locator('[data-testid="artifact-stamp-provenance"]').inner_text()
+                assert "planHash" in stamp8_prov and "catalogVersion" in stamp8_prov and "0.5.0" in stamp8_prov, (
+                    f"Provenance stamp missing fields: {stamp8_prov!r}"
+                )
+                assert "2 laws proved" in stamp8_prov and "proved" in prov8_text, (
+                    f"Provenance missing proved laws: {prov8_text[:280]}"
+                )
+                assert "law.unique" in prov8_text and "law.notNull" in prov8_text, (
+                    f"Provenance ledger missing law details: {prov8_text[:280]}"
+                )
+                assert page.locator('[data-testid="artifact-stamp-provenance"] [data-copy-ir-permalink]').is_visible(), (
+                    "Copy IR Permalink button missing in Provenance"
+                )
+                print(f"[10b] Lesson 8 Provenance stamp & proved laws OK: {stamp8_prov.replace(chr(10), ' ')}")
+
+                page.get_by_role("tab", name="Seal").click()
+                time.sleep(0.25)
+                seal8_text = page.locator('[data-testid="panel-seal"]').inner_text()
+                stamp8_seal = page.locator('[data-testid="artifact-stamp-seal"]').inner_text()
+                assert "planHash" in stamp8_seal and "catalogVersion" in stamp8_seal and "/q/" in stamp8_seal, (
+                    f"Seal stamp missing fields: {stamp8_seal!r}"
+                )
+                assert "chdf/sealed" in seal8_text and "sealVersion" in seal8_text and "sha256" in seal8_text, (
+                    f"Seal tab missing manifest/snippet: {seal8_text[:280]}"
+                )
+                print(f"[10c] Lesson 8 Seal tab manifest & snippet OK")
+                if args.screenshots:
+                    page.screenshot(path=os.path.join(args.screenshots, "05_lesson8_stamp_and_seal.png"))
+
+                page.locator('[data-testid="quick-action-raw-sealed-manifest"]').click()
+                time.sleep(0.25)
+                seal8_raw = page.locator('[data-testid="panel-seal"]').inner_text()
+                assert "uk_county_report" in seal8_raw and "chdf/sealed" in seal8_raw, (
+                    f"raw-sealed-manifest preview missing uk_county_report: {seal8_raw[:240]}"
+                )
+                print("[10d] Lesson 8 raw-sealed-manifest preview OK")
 
             assert len(console_errors) == 0, f"Console errors on root: {console_errors}"
             assert len(page_errors) == 0, f"Page errors on root: {page_errors}"
@@ -427,22 +484,31 @@ def main() -> None:
             sub_page = context.new_page()
             sub_errors: list[str] = []
             sub_failed: list[str] = []
+            sub_play_requests: list[str] = []
             sub_page.on("console", lambda m: sub_errors.append(m.text) if m.type == "error" else None)
             sub_page.on("pageerror", lambda e: sub_errors.append(str(e)))
+            sub_page.on("request", lambda req: sub_play_requests.append(req.url) if "play.clickhouse.com" in req.url else None)
             sub_page.on("response", lambda r: sub_failed.append(f"{r.status} {r.url}") if "127.0.0.1" in r.url and r.status >= 400 else None)
 
             sub_page.goto("http://127.0.0.1:4184/chdf/", wait_until="networkidle")
             wait_ts_worker(sub_page)
             sub_page.locator('[data-testid="lesson-step-7"]').click()
-            time.sleep(0.35)
-            run_live_and_wait(sub_page, "table")
-            sub_tel = sub_page.locator('[data-testid="telemetry-bar"]').inner_text()
-            print(f"[11] GitHub Pages subpath /chdf/ live telemetry: {sub_tel}")
+            time.sleep(0.25)
+            if args.offline:
+                assert sub_page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 7 failed to compile under /chdf/"
+                assert len(sub_play_requests) == 0, f"Expected 0 Playground requests under /chdf/ in --offline mode, got {sub_play_requests}"
+                print("[11-offline] GitHub Pages subpath /chdf/ assets & offline compile OK (0 Playground requests)")
+            else:
+                run_live_and_wait(sub_page, "table")
+                sub_tel = sub_page.locator('[data-testid="telemetry-bar"]').inner_text()
+                print(f"[11] GitHub Pages subpath /chdf/ live telemetry: {sub_tel}")
             assert len(sub_errors) == 0, f"Errors on /chdf/: {sub_errors}"
             assert len(sub_failed) == 0, f"404/failed assets on /chdf/: {sub_failed}"
 
             browser.close()
-            print("\nALL E2E CHECKS PASSED (0 console errors, 0 page errors, 0 asset failures)!")
+            elapsed = time.monotonic() - t_start
+            mode = "OFFLINE E2E" if args.offline else "E2E"
+            print(f"\nALL {mode} CHECKS PASSED (0 console errors, 0 page errors, 0 asset failures) in {elapsed:.1f}s!")
     finally:
         srv_root.terminate()
         srv_sub.terminate()

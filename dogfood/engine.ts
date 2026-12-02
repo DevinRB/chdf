@@ -38,8 +38,10 @@ export interface Runnable {
  * which is what `wireParams` sends.
  */
 export function setParams(frame: { bind(values: Record<string, never>): Runnable }, values: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const keys = Object.keys(values);
+  if (keys.length === 0) return {};
   const bound = wireParams(frame.bind(values as Record<string, never>).sql() as never);
-  return Object.fromEntries(Object.keys(values).flatMap((name) => [[name, bound[name]], [`_chdf_set_${name}`, "1"]]));
+  return Object.fromEntries(keys.flatMap((name) => [[name, bound[name]], [`_chdf_set_${name}`, "1"]]));
 }
 
 /** Session settings applied to every statement of a run. */
@@ -185,7 +187,7 @@ function embedded(profile: Profile): Backend {
       const names = Object.keys(asked);
       for (const name of names) set(name, asked[name]);
       try {
-        return session.queryBind(sql, params, "TSVWithNames");
+        return Object.keys(params).length ? session.queryBind(sql, params, "TSVWithNames") : session.query(sql, "TSVWithNames");
       } finally {
         // Back to what the run holds: the profile's value, or the server's own.
         for (const name of names) set(name, profile[name]);
@@ -285,14 +287,15 @@ export class Engine {
    * cannot be moved to a database of its own. One run, one fresh server. CHDF_ENGINE_RESET=1
    * drops what is there instead, for a server that is only ever a test server.
    */
-  create(database: string): void {
+  create(database: string, options: { readonly memory?: boolean } = {}): void {
     const name = "`" + database.replace(/[\\`]/g, "\\$&") + "`";
-    if (!this.target.url) return this.exec(`CREATE DATABASE IF NOT EXISTS ${name}`);
+    const engineClause = options.memory ? " ENGINE = Memory" : "";
+    if (!this.target.url) return this.exec(`CREATE DATABASE IF NOT EXISTS ${name}${engineClause}`);
     if (this.target.reset) this.exec(`DROP DATABASE IF EXISTS ${name} SYNC`);
     else if (this.query("SELECT count() AS n FROM system.databases WHERE name = {name:String}", { name: database })[0]?.["n"] !== "0") {
       throw new Error(`ClickHouse at ${new URL(this.target.url).host} already has a database ${database}. A run needs a fresh server; CHDF_ENGINE_RESET=1 drops it.`);
     }
-    this.exec(`CREATE DATABASE ${name}`);
+    this.exec(`CREATE DATABASE ${name}${engineClause}`);
   }
 
   /** Loads rows as JSON objects, one per row. */

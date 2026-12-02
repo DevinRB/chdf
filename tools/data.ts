@@ -19,6 +19,7 @@
 //                                      and walk the type table on the embedded engine to cite the run
 
 import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import ts from "ts-floor";
 import { takes } from "./surface.ts";
 
@@ -314,19 +315,49 @@ const UNARY: Record<string, (a: string) => string> = {
   mean: (a) => `MeanOf<${a}>`,
 };
 
+const COMPILER_OPTIONS: ts.CompilerOptions = {
+  noEmit: true,
+  strict: true,
+  target: ts.ScriptTarget.ES2022,
+  lib: ["lib.es2022.d.ts"],
+  types: [],
+  allowImportingTsExtensions: true,
+  skipLibCheck: true,
+};
+const DEFAULT_CONTRACTS = new URL("spec/contracts.ts", root).pathname;
+const LIB_FILES = new Map<string, ts.SourceFile>();
+
+interface ContractsProgram {
+  readonly program: ts.Program;
+  readonly checker: ts.TypeChecker;
+  readonly contractsFile: ts.SourceFile;
+  readonly tags: readonly string[];
+  readonly want: readonly [string, string][];
+  readonly alias: (name: string) => ts.Type;
+}
+const PROGRAM_CACHE = new Map<string, ContractsProgram>();
+
 /**
- * The table the contracts imply, by asking the floor compiler what each type
- * resolves to. An integer whose width or sign the contracts leave open is `int`.
+ * Shared TypeScript 5.0 (`ts-floor`) program over `spec/contracts.ts` (cached by content, and by
+ * path too if the file imports anything), serving both `typesTable()` and `functionsTable()` with
+ * lazy per-alias type resolution so callers only pay for the aliases they inspect.
  */
-export function typesTable(path = "spec/contracts.ts"): TypesFile {
-  const contracts = new URL(path, root).pathname;
-  const probe = new URL("types-probe.ts", new URL(path, root)).pathname;
-  const tags = all(union(readFileSync(contracts, "utf8"), "ValidType"), /\b(T[A-Z]\w*)/g);
+function contractsProgram(contractsPath: string, contractsText: string): ContractsProgram {
+  const hasImports = /^\s*import\b/m.test(contractsText);
+  const key = hasImports ? `${contractsPath}\0${contractsText}` : contractsText;
+  const cached = PROGRAM_CACHE.get(key);
+  if (cached) return cached;
+
+  const tags = all(union(contractsText, "ValidType"), /\b(T[A-Z]\w*)/g);
   const want: [string, string][] = [];
   for (const [op, make] of Object.entries(BINARY)) for (const [a, ta] of Object.entries(NUMERIC)) for (const [b, tb] of Object.entries(NUMERIC)) want.push([`${op} ${a} ${b}`, `Name<${make(ta, tb)}>`]);
   for (const [op, make] of Object.entries(UNARY)) for (const [a, ta] of Object.entries(NUMERIC)) want.push([`${op} ${a}`, `Name<${make(ta)}>`]);
+
+  const virtualContracts = hasImports ? contractsPath : DEFAULT_CONTRACTS;
+  const probe = new URL("contracts-probe.ts", pathToFileURL(virtualContracts)).pathname;
+  const baseName = virtualContracts.slice(virtualContracts.lastIndexOf("/") + 1);
   const source = [
-    `import type * as C from "./contracts.ts";`,
+    `import type * as C from "./${baseName}";`,
     `type TInt<W extends C.IntWidth = C.IntWidth, S extends boolean = boolean> = C.TInt<W, S>; type TFloat = C.TFloat; type TDecimal = C.TDecimal; type TStr = C.TStr;`,
     `type TEnum<L extends string> = C.TEnum<L>; type TArray<E extends C.ValidType, N extends boolean> = C.TArray<E, N>; type TMap<K extends C.ValidType, V extends C.ValidType> = C.TMap<K, V>;`,
     `type Arith<Op extends C.ArithOp, A extends TInt | TFloat | TDecimal, B extends TInt | TFloat | TDecimal> = C.Arith<Op, A, B>; type Quotient<A extends TInt | TFloat | TDecimal, B extends TInt | TFloat | TDecimal> = C.Quotient<A, B>;`,
@@ -337,22 +368,54 @@ export function typesTable(path = "spec/contracts.ts"): TypesFile {
     ...want.map(([, type], i) => `type r${i} = ${type};`),
   ].join("\n");
 
-  const options: ts.CompilerOptions = { noEmit: true, strict: true, target: ts.ScriptTarget.ES2022, lib: ["lib.es2022.d.ts"], types: [], allowImportingTsExtensions: true, skipLibCheck: true };
-  const host = ts.createCompilerHost(options);
+  const host = ts.createCompilerHost(COMPILER_OPTIONS);
   const fromDisk = host.getSourceFile.bind(host);
-  host.getSourceFile = (name, version, ...rest) => (name === probe ? ts.createSourceFile(name, source, version, true) : fromDisk(name, version, ...rest));
+  host.getSourceFile = (name, version, ...rest) => {
+    if (name === probe) return ts.createSourceFile(name, source, version, true);
+    if (name === virtualContracts) return ts.createSourceFile(name, contractsText, version, true);
+    const lib = LIB_FILES.get(name);
+    if (lib) return lib;
+    const loaded = fromDisk(name, version, ...rest);
+    if (loaded && name.includes("/lib.") && name.endsWith(".d.ts")) LIB_FILES.set(name, loaded);
+    return loaded;
+  };
   const onDisk = host.fileExists.bind(host);
-  host.fileExists = (name) => name === probe || onDisk(name);
-  const program = ts.createProgram([probe], options, host);
+  host.fileExists = (name) => name === probe || name === virtualContracts || onDisk(name);
+  const program = ts.createProgram([probe], COMPILER_OPTIONS, host);
   const checker = program.getTypeChecker();
-  const aliases = new Map<string, ts.Type>();
-  for (const statement of program.getSourceFile(probe)!.statements) if (ts.isTypeAliasDeclaration(statement)) aliases.set(statement.name.text, checker.getTypeFromTypeNode(statement.type));
+  const decls = new Map<string, ts.TypeNode>();
+  for (const statement of program.getSourceFile(probe)!.statements) {
+    if (ts.isTypeAliasDeclaration(statement)) decls.set(statement.name.text, statement.type);
+  }
+  const resolved = new Map<string, ts.Type>();
+  const alias = (name: string): ts.Type => {
+    let type = resolved.get(name);
+    if (!type) {
+      const node = decls.get(name);
+      if (!node) throw new Error(`types: ${name} did not resolve to one name (missing).`);
+      type = checker.getTypeFromTypeNode(node);
+      resolved.set(name, type);
+    }
+    return type;
+  };
+  const entry: ContractsProgram = { program, checker, contractsFile: program.getSourceFile(virtualContracts)!, tags, want, alias };
+  PROGRAM_CACHE.set(key, entry);
+  return entry;
+}
+
+/**
+ * The table the contracts imply, by asking the floor compiler what each type
+ * resolves to. An integer whose width or sign the contracts leave open is `int`.
+ */
+export function typesTable(path = "spec/contracts.ts"): TypesFile {
+  const contracts = path.startsWith("/") ? path : new URL(path, root).pathname;
+  const { checker, tags, want, alias } = contractsProgram(contracts, readFileSync(contracts, "utf8"));
   const literal = (name: string): string => {
-    const type = aliases.get(name);
-    if (!type?.isStringLiteral()) throw new Error(`types: ${name} did not resolve to one name (${type ? checker.typeToString(type) : "missing"}).`);
+    const type = alias(name);
+    if (!type.isStringLiteral()) throw new Error(`types: ${name} did not resolve to one name (${checker.typeToString(type)}).`);
     return type.value;
   };
-  const members = (name: string): string[] => checker.getPropertiesOfType(aliases.get(name)!).map((p) => p.name).filter((p) => !p.startsWith("__@")).sort();
+  const members = (name: string): string[] => checker.getPropertiesOfType(alias(name)).map((p) => p.name).filter((p) => !p.startsWith("__@")).sort();
 
   const types = tags.map((tag) => literal(`tag_${tag}`));
   const operators = { row: {} as Record<string, string[]>, agg: {} as Record<string, string[]> };
@@ -460,23 +523,11 @@ export interface FunctionsFile {
 export function functionsTable(contracts: string, types: TypesFile): FunctionsFile {
   const names = all(union(contracts, "Builtin"), /"([\w.]+)"/g);
   if (!names.length) throw new Error("The contracts no longer declare Builtin in the form tools/data.ts reads.");
-  const path = new URL("spec/contracts.ts", root).pathname;
-  const probe = new URL("spec/functions-probe.ts", root).pathname;
+  const { checker, contractsFile, tags: validTypes, alias } = contractsProgram(DEFAULT_CONTRACTS, contracts);
   // The types of the lattice in the order types.json lists their tags, which is the order of `ValidType`.
-  const names_ = all(union(contracts, "ValidType"), /\b(T[A-Z]\w*)/g);
   const tags = types.types.filter((tag) => tag !== "any");
-  const sample = (tag: string): string => (SAMPLE[tag] ?? names_[types.types.indexOf(tag)]!).replace(/\bT(?=[A-Z])/g, "C.T");
-  const source = [`import type * as C from "./contracts.ts";`, ...tags.map((tag) => `type row_${tag} = C.Expr<${sample(tag)}, false>;`)].join("\n");
-  const options: ts.CompilerOptions = { noEmit: true, strict: true, target: ts.ScriptTarget.ES2022, lib: ["lib.es2022.d.ts"], types: [], allowImportingTsExtensions: true, skipLibCheck: true };
-  const host = ts.createCompilerHost(options);
-  const fromDisk = host.getSourceFile.bind(host);
-  host.getSourceFile = (name, version, ...rest) => (name === probe ? ts.createSourceFile(name, source, version, true) : name === path ? ts.createSourceFile(name, contracts, version, true) : fromDisk(name, version, ...rest));
-  const onDisk = host.fileExists.bind(host);
-  host.fileExists = (name) => name === probe || onDisk(name);
-  const program = ts.createProgram([probe], options, host);
-  const checker = program.getTypeChecker();
   const rows = new Map<string, ts.Type>();
-  for (const statement of program.getSourceFile(probe)!.statements) if (ts.isTypeAliasDeclaration(statement)) rows.set(statement.name.text.slice(4), checker.getTypeFromTypeNode(statement.type));
+  for (const tag of tags) rows.set(tag, alias(`row_${validTypes[types.types.indexOf(tag)]!}`));
 
   const one = (named: string, type: string, optional: boolean): FunctionParam => ({ name: named, type, ...(optional ? { optional: true as const } : {}) });
   const functions: Record<string, FunctionRow[]> = {};
@@ -507,8 +558,7 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
     });
   }
   // Every member of an accessor's namespace is a built-in: nothing is offered that a plan cannot name.
-  const file = program.getSourceFile(path)!;
-  for (const face of file.statements) {
+  for (const face of contractsFile.statements) {
     if (!ts.isInterfaceDeclaration(face) || !/Accessors$/.test(face.name.text) || /^(Dynamic|Enum)/.test(face.name.text)) continue;
     for (const holder of face.members) {
       if (ts.isPropertySignature(holder) && holder.type && ts.isTypeLiteralNode(holder.type)) {
@@ -667,10 +717,18 @@ function interfaceSigs(
   return out;
 }
 
+const TAKES_CACHE = new Map<string, ReturnType<typeof takes>>();
+function cachedTakes(contractsPath: string, contractsText: string): ReturnType<typeof takes> {
+  const key = `${contractsPath}\0${contractsText}`;
+  let hit = TAKES_CACHE.get(key);
+  if (!hit) TAKES_CACHE.set(key, (hit = takes(contractsPath)));
+  return hit;
+}
+
 /** Extract package version, unbuilt surface, and call signatures from contracts, package.json and surface.txt. */
-export function signaturesTable(contracts: string, pkgText: string, surfaceText: string): SignaturesFile {
+export function signaturesTable(contracts: string, pkgText: string, surfaceText: string, contractsPath = DEFAULT_CONTRACTS): SignaturesFile {
   const file = ts.createSourceFile("spec/contracts.ts", contracts, ts.ScriptTarget.ES2022, true);
-  const taken = takes("spec/contracts.ts");
+  const taken = cachedTakes(contractsPath, contracts);
   const faces = new Map<string, ts.InterfaceDeclaration>();
   const funcs = new Map<string, ts.FunctionDeclaration[]>();
   const varTypes = new Map<string, ts.TypeNode>();
@@ -803,12 +861,18 @@ export function signaturesProblems(file: unknown, generated: SignaturesFile): st
 
 // ---- All of it --------------------------------------------------------------
 
+const toDirUrl = (dir: string | URL): URL =>
+  dir instanceof URL ? (dir.href.endsWith("/") ? dir : new URL(`${dir.href}/`)) : pathToFileURL(dir.endsWith("/") ? dir : `${dir}/`);
+
 /** Every disagreement between the files under spec/data/ and what they mirror. */
-export function dataProblems(): string[] {
-  const spec = read("spec/spec.md");
-  const contracts = read("spec/contracts.ts");
-  const file = (name: string): unknown => JSON.parse(read(`spec/data/${name}`));
-  const types = typesTable();
+export function dataProblems(baseDir: string | URL = root): string[] {
+  const base = toDirUrl(baseDir);
+  const readAt = (path: string): string => readFileSync(new URL(path, base), "utf8");
+  const spec = readAt("spec/spec.md");
+  const contractsPath = new URL("spec/contracts.ts", base).pathname;
+  const contracts = readFileSync(contractsPath, "utf8");
+  const file = (name: string): unknown => JSON.parse(readAt(`spec/data/${name}`));
+  const types = typesTable(contractsPath);
   return [
     ...errorsProblems(spec, contracts, file("errors.json") as ErrorsFile),
     ...verbsProblems(spec, file("verbs.json") as VerbsFile),
@@ -816,10 +880,10 @@ export function dataProblems(): string[] {
     ...typesProblems(file("types.json"), types),
     ...opaqueProblems(spec, types),
     ...functionsProblems(file("functions.json"), functionsTable(contracts, types)),
-    ...rulesProblems(file("rules.json"), rulesTable(read("LAWS.md"))),
+    ...rulesProblems(file("rules.json"), rulesTable(readAt("LAWS.md"))),
     ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
     ...cellsProblems(file("cells.json"), cellsTable(file("reductions.json") as ReductionsFile)),
-    ...signaturesProblems(file("signatures.json"), signaturesTable(contracts, read("package.json"), read("dogfood/golden/surface.txt"))),
+    ...signaturesProblems(file("signatures.json"), signaturesTable(contracts, readAt("package.json"), readAt("dogfood/golden/surface.txt"), contractsPath)),
   ];
 }
 

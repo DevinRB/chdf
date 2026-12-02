@@ -72,7 +72,8 @@
     "browsers": "node tools/browsers.ts",
     "support": "node tools/conformance.ts readme",
     "demo:build": "node demo/build.ts",
-    "demo": "node demo/server.ts"
+    "demo": "node demo/server.ts",
+    "check:demo": "node demo/build.ts && node node_modules/typescript/bin/tsc -p demo/tsconfig.json --pretty false"
   },
   "devDependencies": {
     "@types/node": "^26.6.10",

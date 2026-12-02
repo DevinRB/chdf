@@ -6,7 +6,7 @@
 
 import { Engine, setParams, type Row } from "../dogfood/engine.ts";
 import { canonicalize, type Plan, type PlanNode } from "../src/plan.ts";
-import { reads, type Context, type Rule } from "../src/rewrite.ts";
+import { reads, testing, type Context, type Rule } from "../src/rewrite.ts";
 import type { Node } from "../src/expr.ts";
 import { canonical } from "../src/value.ts";
 import type { RType } from "../src/types.ts";
@@ -260,19 +260,43 @@ export function planData(c: Case): Plan {
   return JSON.parse(canonicalize(frameOf(c).toIR())) as Plan;
 }
 
+const refCache = new WeakMap<Case, Answer>();
+const refExactCache = new WeakMap<Case, Answer>();
+
 /**
  * What the reference says a case means. A parameter set when the plan runs is a parameter that is bound, and one
  * omitted then is one that is omitted (S26): the interpreter is handed both as bindings, and knows no flag.
  */
 export function reference(c: Case, watch?: Watch, exact = false): Answer {
   // As of the instant the server's query is compiled as of, so that a relative time is the same instant on both sides (§11.3).
+  if (!watch) {
+    const cache = exact ? refExactCache : refCache;
+    const hit = cache.get(c);
+    if (hit) {
+      reached.add("Frame.toIR");
+      return hit;
+    }
+    const answer = interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), new Map([...bindingsOf(c), ...bindingsOf(c, true)]), undefined, exact, REFERENCE_NOW_NS);
+    cache.set(c, answer);
+    return answer;
+  }
   return interpret(planData(c), new Map([[`${DATABASE}.${c.table}`, asFramed(c)]]), new Map([...bindingsOf(c), ...bindingsOf(c, true)]), watch, exact, REFERENCE_NOW_NS);
+}
+
+export interface CompiledCase {
+  readonly frame: ReturnType<typeof frameOf>;
+  readonly compiled: ReturnType<ReturnType<typeof frameOf>["sql"]>;
+  readonly params: Record<string, unknown>;
 }
 
 /** An engine with the generated tables in it. */
 export class Lab {
   readonly engine: Engine;
+  readonly database: string;
   readonly #loaded = new Map<string, string>();
+  readonly #loadedSchema = new Map<string, string>();
+  readonly #loadedCase = new Map<string, Pick<Case, "table" | "columns" | "rows">>();
+  readonly #compiled = new WeakMap<Case["steps"], WeakMap<Case["columns"], Map<string, CompiledCase>>>();
   /** How many queries have been sent. */
   queries = 0;
   /** The cases a known limit of the server let through, by its issue (`LIMITS`): counted, and printed by the tests. */
@@ -304,18 +328,59 @@ export class Lab {
     return this.#oldAnalyzerOff;
   }
 
-  constructor(engine: Engine = new Engine()) {
+  constructor(engine: Engine = new Engine(), options: { readonly database?: string } = {}) {
     this.engine = engine;
-    engine.create(DATABASE);
+    this.database = options.database ?? DATABASE;
+    engine.create(this.database, { memory: true });
+  }
+
+  /** Compiles a case against this lab's database, memoizing by (steps, columns, table) when no custom rewrite rules are active. */
+  compile(c: Case, options: { readonly rewrites?: boolean } = {}): CompiledCase {
+    const cacheable = options.rewrites !== false && testing.rules === undefined;
+    if (cacheable) {
+      const hit = this.#compiled.get(c.steps)?.get(c.columns)?.get(c.table);
+      if (hit) {
+        reached.add("Frame.sql");
+        if (hit.compiled.unbound.length) reached.add("presence flags");
+        return hit;
+      }
+    }
+    const frame = frameOf(c, this.database);
+    const compiled = frame.sql({ now: REFERENCE_NOW, ...(options.rewrites === false ? { rewrites: false } : {}) });
+    reached.add("Frame.sql");
+    const required = compiled.unbound.filter((p) => p.required);
+    if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
+    if (compiled.unbound.length) reached.add("presence flags");
+    // An optional parameter the plan was compiled without is sent as omitted, unless the case sets it: its flag, and its value.
+    const params = { ...wireParams(compiled), ...setParams(frame, sentOf(c)) };
+    const entry: CompiledCase = { frame, compiled, params };
+    if (cacheable) {
+      let byCols = this.#compiled.get(c.steps);
+      if (!byCols) this.#compiled.set(c.steps, (byCols = new WeakMap()));
+      let byTable = byCols.get(c.columns);
+      if (!byTable) byCols.set(c.columns, (byTable = new Map()));
+      byTable.set(c.table, entry);
+    }
+    return entry;
   }
 
   /** The case's table, on the engine. A table of that name with other contents is replaced. */
   load(c: Pick<Case, "table" | "columns" | "rows">): void {
+    if (this.#loadedCase.get(c.table) === c) return;
     const key = show([c.columns, c.rows]);
-    if (this.#loaded.get(c.table) === key) return;
-    const name = `${tick(DATABASE)}.${tick(c.table)}`;
-    if (this.#loaded.has(c.table)) this.engine.exec(`DROP TABLE ${name}`);
-    this.engine.exec(`CREATE TABLE ${name} (${c.columns.map(([column, type]) => `${tick(column)} ${type}`).join(", ")}) ENGINE = Memory`);
+    if (this.#loaded.get(c.table) === key) {
+      this.#loadedCase.set(c.table, c);
+      return;
+    }
+    const name = `${tick(this.database)}.${tick(c.table)}`;
+    const schema = c.columns.map(([column, type]) => `${tick(column)} ${type}`).join(", ");
+    if (this.#loadedSchema.get(c.table) === schema) {
+      this.engine.exec(`TRUNCATE TABLE ${name}`);
+    } else {
+      if (this.#loaded.has(c.table)) this.engine.exec(`DROP TABLE ${name}`);
+      this.engine.exec(`CREATE TABLE ${name} (${schema}) ENGINE = Memory`);
+      this.#loadedSchema.set(c.table, schema);
+    }
     const types = c.columns.map(([, type]) => parseType(type));
     // A NULL of a number is made over a column, not written, so that a value stays stored under it (`underNull`): the rows are a
     // `values` table of each value and whether it is NULL. (Not a UNION ALL of constants: the server gives -0 and 0 so joined
@@ -330,15 +395,16 @@ export class Lab {
       const base = ty.text.startsWith("DateTime64") ? `DateTime64(${ty.scale}, 'UTC')` : "DateTime('UTC')";
       return { tz, valueType: ty.nullable ? `Nullable(${base})` : base, loadTy: { ...ty, text: base } };
     });
-    const structure = c.columns
-      .map(([, type], i) => (utcLoad[i] ? `v${i} ${quoted(utcLoad[i]!.valueType)}` : under[i] === null ? `v${i} ${quoted(type)}` : `v${i} ${quoted(types[i]!.text)}, n${i} UInt8`))
-      .join(", ");
     const rows = tableData(c).rows.map((row) => `(${row.map((cell, i) => (utcLoad[i] ? cellSql(cell, utcLoad[i]!.loadTy) : under[i] === null ? cellSql(cell, types[i]!) : `${cell === null ? under[i] : cellSql(cell, types[i]!)}, ${cell === null ? 1 : 0}`)).join(", ")})`);
     if (rows.length) {
+      const structure = c.columns
+        .map(([, type], i) => (utcLoad[i] ? `v${i} ${quoted(utcLoad[i]!.valueType)}` : under[i] === null ? `v${i} ${quoted(type)}` : `v${i} ${quoted(types[i]!.text)}, n${i} UInt8`))
+        .join(", ");
       const sel = types.map((_, i) => (utcLoad[i] ? `toTimeZone(v${i}, '${utcLoad[i]!.tz}')` : under[i] === null ? `v${i}` : `if(n${i} = 1, NULL, v${i})`)).join(", ");
       this.engine.exec(`INSERT INTO ${name} SELECT ${sel} FROM values('${structure}', ${rows.join(", ")})`);
     }
     this.#loaded.set(c.table, key);
+    this.#loadedCase.set(c.table, c);
   }
 
   /**
@@ -346,12 +412,7 @@ export class Lab {
    * Throws where the case is not a plan; a query the server refuses is a disagreement, not an error.
    */
   check(c: Case, mutate: (sql: string) => string = (sql) => sql, options: { readonly rewrites?: boolean } = {}): Verdict {
-    const frame = frameOf(c);
-    const compiled = frame.sql({ now: REFERENCE_NOW, ...(options.rewrites === false ? { rewrites: false } : {}) });
-    reached.add("Frame.sql");
-    const required = compiled.unbound.filter((p) => p.required);
-    if (required.length) throw new Error(`unbound: ${required.map((p) => p.name).join(", ")}`);
-    if (compiled.unbound.length) reached.add("presence flags");
+    const { compiled, params } = this.compile(c, options);
     const answer = reference(c);
     if (answer.unspecified.length || answer.indeterminate.length) return { kind: "open", why: [...answer.unspecified, ...answer.indeterminate] };
     const sql = mutate(compiled.sql);
@@ -359,8 +420,7 @@ export class Lab {
     let rows: Row[];
     try {
       this.queries++;
-      // An optional parameter the plan was compiled without is sent as omitted, unless the case sets it: its flag, and its value.
-      rows = this.engine.query(sql, { ...wireParams(compiled), ...setParams(frame, sentOf(c)) });
+      rows = this.engine.query(sql, params);
     } catch (error) {
       // Where the spec says the query fails, the server is held to failing with the error it names (S13).
       const said = String(error).split("\n")[0]!;
@@ -368,7 +428,7 @@ export class Lab {
       // A known limit lets the case through only where its own signature matches and the same statement, sent again with the
       // settings that do not show it, agrees: a defect of the compiler that is also wrong there still shows.
       const limit = LIMITS.find((known) => known.applies(this, c, said));
-      if (limit && this.#agreesUnder(limit.otherwise, sql, { ...wireParams(compiled), ...setParams(frame, sentOf(c)) }, c, answer)) {
+      if (limit && this.#agreesUnder(limit.otherwise, sql, params, c, answer)) {
         this.limited.set(limit.issue, (this.limited.get(limit.issue) ?? 0) + 1);
         return { kind: "agree" };
       }
@@ -602,98 +662,52 @@ export function accepts(c: Case): boolean {
 export const refusals = new Map<string, number>();
 
 const drawn = new Map<string, Case>();
+const accepted = new Map<string, Case | undefined>();
+function cachedSample(id: string, make: () => Case): Case | undefined {
+  if (accepted.has(id)) return accepted.get(id);
+  let found = drawn.get(id);
+  if (!found) drawn.set(id, (found = make()));
+  const out = found.steps.length && accepts(found) ? found : undefined;
+  accepted.set(id, out);
+  return out;
+}
 /** The case of a seed, as the differential tests draw it. Drawn once: the tests share them. */
 /** The reduction case of a seed (`reductionCase`), as the comparison accepts it, or none. */
-export function reductionSample(seed: number): Case | undefined {
-  const id = `reductions:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = reductionCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const reductionSample = (seed: number): Case | undefined => cachedSample(`reductions:${seed}`, () => reductionCase(seed));
 
 /** The join case of a seed (`joinCase`), as the comparison accepts it, or none. */
-export function joinSample(seed: number): Case | undefined {
-  const id = `joins:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = joinCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const joinSample = (seed: number): Case | undefined => cachedSample(`joins:${seed}`, () => joinCase(seed));
 
 /** The numeric case of a seed (`numericCase`), as the comparison accepts it, or none. */
-export function numericSample(seed: number): Case | undefined {
-  const id = `numerics:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = numericCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const numericSample = (seed: number): Case | undefined => cachedSample(`numerics:${seed}`, () => numericCase(seed));
 
 /** The A18 expression case of a seed (`exprCase`), as the comparison accepts it, or none. */
-export function exprSample(seed: number): Case | undefined {
-  const id = `exprs:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = exprCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const exprSample = (seed: number): Case | undefined => cachedSample(`exprs:${seed}`, () => exprCase(seed));
 
 /** The T5 temporal built-in case of a seed (`temporalCase`), as the comparison accepts it, or none. */
-export function temporalSample(seed: number): Case | undefined {
-  const id = `temporals:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = temporalCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const temporalSample = (seed: number): Case | undefined => cachedSample(`temporals:${seed}`, () => temporalCase(seed));
 
 /** The T2 resample case of a seed (`resampleCase`), as the comparison accepts it, or none. */
-export function resampleSample(seed: number): Case | undefined {
-  const id = `resamples:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = resampleCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const resampleSample = (seed: number): Case | undefined => cachedSample(`resamples:${seed}`, () => resampleCase(seed));
 
 /** The T4 ordered-row case of a seed (`orderedRowCase`), as the comparison accepts it, or none. */
-export function orderedRowSample(seed: number): Case | undefined {
-  const id = `orderedRows:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = orderedRowCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const orderedRowSample = (seed: number): Case | undefined => cachedSample(`orderedRows:${seed}`, () => orderedRowCase(seed));
 
 /** The T3e rolling-time-window case of a seed (`rollTimeCase`), as the comparison accepts it, or none. */
-export function rollTimeSample(seed: number): Case | undefined {
-  const id = `rollTimes:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = rollTimeCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const rollTimeSample = (seed: number): Case | undefined => cachedSample(`rollTimes:${seed}`, () => rollTimeCase(seed));
 
 /** The J3 union case of a seed (`unionCase`), as the comparison accepts it, or none. */
-export function unionSample(seed: number): Case | undefined {
-  const id = `unions:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = unionCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const unionSample = (seed: number): Case | undefined => cachedSample(`unions:${seed}`, () => unionCase(seed));
 
 /** The J2 as-of join case of a seed (`asofCase`), as the comparison accepts it, or none. */
-export function asofSample(seed: number): Case | undefined {
-  const id = `asofs:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = asofCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const asofSample = (seed: number): Case | undefined => cachedSample(`asofs:${seed}`, () => asofCase(seed));
 
 /** The V1 limitBy case of a seed (`limitByCase`), as the comparison accepts it, or none. */
-export function limitBySample(seed: number): Case | undefined {
-  const id = `limitBys:${seed}`;
-  let found = drawn.get(id);
-  if (!found) drawn.set(id, (found = limitByCase(seed)));
-  return found.steps.length && accepts(found) ? found : undefined;
-}
+export const limitBySample = (seed: number): Case | undefined => cachedSample(`limitBys:${seed}`, () => limitByCase(seed));
 
 /** A case over a table of times (`TIME_TYPES`), where relative times are drawn most: `ago()` beside a time, and `last` (#229). */
 export function timeSample(seed: number): Case {
-  return sample(seed, { types: TIME_TYPES }, "times");
+  return sample(seed, { types: TIME_TYPES, tablePrefix: "ts_" }, "times");
 }
 
 export function sample(seed: number, options: Omit<Options, "accept"> = {}, key = ""): Case {

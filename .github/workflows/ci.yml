@@ -1,5 +1,5 @@
-# Every gate, on every push and pull request. The job is one command, the same
-# one a person or an agent runs before pushing: npm run gates.
+# Every gate, on every push and pull request. Parallel jobs run the same
+# commands a person or an agent runs locally via `npm run gates` and `npm run check:demo`.
 name: ci
 
 on:
@@ -17,8 +17,41 @@ permissions:
   contents: read
 
 jobs:
-  matrix:
-    name: gates (node ${{ matrix.node }})
+  static:
+    name: static & budgets (node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the spec lock compares with the base branch
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run gates -- "spec lock" typecheck "contracts (floor)" "contracts (current)" rejections xref size "type cost"
+
+  demo:
+    name: demo build & typecheck (node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            demo/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm --prefix demo ci
+      - run: npm run check:demo
+
+  tests:
+    name: tests & laws (node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -27,23 +60,25 @@ jobs:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0 # the spec lock compares with the base branch
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npm run gates
+      - run: npm run gates -- tests laws
 
   # The one check the host requires on main. It fails, rather than being
-  # skipped, when a matrix job fails, so the rule never has to name a Node
-  # version.
+  # skipped, when any parallel job fails, so branch protection only ever
+  # needs to name `gates`.
   gates:
     name: gates
     if: always()
-    needs: matrix
+    needs: [static, demo, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - run: test "${{ needs.matrix.result }}" = "success"
+      - run: |
+          echo "static=${{ needs.static.result }} demo=${{ needs.demo.result }} tests=${{ needs.tests.result }}"
+          test "${{ needs.static.result }}" = "success"
+          test "${{ needs.demo.result }}" = "success"
+          test "${{ needs.tests.result }}" = "success"

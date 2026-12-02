@@ -536,8 +536,9 @@ export function applyStep(frame: Fr, step: Step): Fr {
         ...(step.eventTime ? { eventTime: step.eventTime } : {}),
         ...(step.tieBreakSeq ? { tieBreakSeq: step.tieBreakSeq } : {}),
       });
-    case "join":
-      return frame.join(applySteps(tableOf(beneath(frame)), step.right), {
+    case "join": {
+      const base = beneath(frame);
+      return frame.join(applySteps(tableOf(base, base.database), step.right), {
         on: [...step.on],
         how: step.how,
         ...(step.where.length ? { where: (l: Row, r: Row) => step.where.map((x) => build(x, r, l)) } : {}),
@@ -546,12 +547,15 @@ export function applyStep(frame: Fr, step: Step): Fr {
         ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
         ...(step.knownAt ? { knownAt: "later" as const } : {}),
       });
+    }
     case "union": {
-      const base = tableOf(beneath(frame));
+      const b = beneath(frame);
+      const base = tableOf(b, b.database);
       return frame.union(...step.others.map((branch) => applySteps(base, branch)));
     }
-    case "asofJoin":
-      return frame.asofJoin(applySteps(tableOf(beneath(frame)), step.right), {
+    case "asofJoin": {
+      const base = beneath(frame);
+      return frame.asofJoin(applySteps(tableOf(base, base.database), step.right), {
         ...(step.on.length ? { on: [...step.on] } : {}),
         time: [...step.time],
         how: step.how,
@@ -562,6 +566,7 @@ export function applyStep(frame: Fr, step: Step): Fr {
         ...(step.validateMatch ? { validateMatch: { valid: (r: Row) => build(step.validateMatch!.valid, r), as: step.validateMatch.as } } : {}),
         ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
       });
+    }
   }
 }
 
@@ -569,18 +574,19 @@ export function applyStep(frame: Fr, step: Step): Fr {
 const TABLES = new Map<string, Case["columns"]>();
 
 /** The table a frame's chain began with: down its sources, down the left side of a join, and down the first input of a union. */
-function beneath(frame: Fr): Pick<Case, "table" | "columns"> {
-  let node = frame.toIR().root as { kind: string; source?: unknown; left?: unknown; inputs?: readonly unknown[]; table?: string };
+function beneath(frame: Fr): Pick<Case, "table" | "columns"> & { readonly database: string } {
+  let node = frame.toIR().root as { kind: string; source?: unknown; left?: unknown; inputs?: readonly unknown[]; database?: string; table?: string };
   while (node.kind !== "scan") node = (node.source ?? node.left ?? node.inputs?.[0]) as typeof node;
-  return { table: node.table!, columns: TABLES.get(node.table!)! };
+  return { database: node.database!, table: node.table!, columns: TABLES.get(`${node.database!}.${node.table!}`) ?? TABLES.get(node.table!)! };
 }
 
 export const applySteps = (frame: Fr, steps: readonly Step[]): Fr => steps.reduce(applyStep, frame);
 
 /** The frame a case's table is: an offline `tableRef` with its columns. */
-export function tableOf(c: Pick<Case, "table" | "columns">): Fr {
+export function tableOf(c: Pick<Case, "table" | "columns">, database: string = DATABASE): Fr {
+  TABLES.set(`${database}.${c.table}`, c.columns);
   TABLES.set(c.table, c.columns);
-  return tableRef(DATABASE, c.table, Object.fromEntries(c.columns.map(([name, type]) => [name, spec(type)])));
+  return tableRef(database, c.table, Object.fromEntries(c.columns.map(([name, type]) => [name, spec(type)])));
 }
 
 /** The search options of a value list's step, as the builders take them. */
@@ -592,7 +598,7 @@ function searchOf(step: Search): { search?: string | ReturnType<typeof param>; m
 }
 
 /** The case as a frame. Throws where it is not one: a step that names a column an earlier step no longer makes. */
-export const frameOf = (c: Case): Fr => applySteps(tableOf(c), c.steps);
+export const frameOf = (c: Case, database: string = DATABASE): Fr => applySteps(tableOf(c, database), c.steps);
 
 /** Every value a case binds where its plan is compiled, by parameter name; with `late`, what is sent when it runs instead. */
 export function bindingsOf(c: Pick<Case, "steps">, late = false): Map<string, unknown> {
@@ -651,6 +657,8 @@ export interface Options {
   readonly windows?: boolean;
   /** The types a generated column may have, in place of the generator's own: a table made for one kind of expression. */
   readonly types?: readonly string[];
+  /** Prefix for the generated table name. Default `"t"`. */
+  readonly tablePrefix?: string;
   /** Asked of the steps so far after each draw. A step it refuses is drawn again: the differential test refuses what the spec leaves open. */
   readonly accept?: (steps: readonly Step[]) => boolean;
 }
@@ -1159,7 +1167,9 @@ function stepsOf(seed: number, start: Fr, length: number, options: Options): Ste
       // It compiles, or it is not a plan anyone could run: a name that is taken, an operator that is specified and not built.
       frame.sql();
       // And with every parameter bound here, none left for later: a bind of a name the plan does not use is refused wherever it is made.
-      applySteps(drawing.frame, drawn.map((step) => (step.verb === "bind" ? { verb: "bind", values: step.values } : step))).sql();
+      if (drawn.some((step) => step.verb === "bind" && step.late && step.late.length > 0)) {
+        applySteps(drawing.frame, drawn.map((step) => (step.verb === "bind" ? { verb: "bind", values: step.values } : step))).sql();
+      }
       reached.add("Frame.sql");
     } catch (error) {
       if (!(error instanceof ChdfError)) throw error;
@@ -1235,7 +1245,7 @@ const NUMERIC_TYPES = [
  * where these meet what shows a bug in their lowering too rarely: one column in twenty there is a decimal.
  */
 export function numericCase(seed: number, options: Omit<Options, "accept" | "types"> = {}): Case {
-  const data = generateData(seed, `t${seed}`, { ...options, types: NUMERIC_TYPES });
+  const data = generateData(seed, `n_${seed}`, { ...options, types: NUMERIC_TYPES });
   const next = rng(seed ^ 0x27d4eb2f);
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const frame = tableOf(data);
@@ -2502,7 +2512,7 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
     // And one for two-sided `where` on left, semi, anti, and full joins (A11c, decision 0094).
     const twoSided = rng(seed ^ 0x3b8a2f71);
 
-    const generated = generateData(seed, `t${seed}`, options);
+    const generated = generateData(seed, `j_${seed}`, options);
     // A table in four with no time gets one, so that when its rows are known has a column to say it by.
     const drawnData = !generated.columns.some(([, type]) => /^(Nullable\()?(Date|DateTime)/.test(type)) && clocks() < 0.25 ? timed(generated, clocks) : generated;
     const partner = pairs() < 1 / 3 ? partnered(drawnData, pairs) : undefined;
@@ -2725,7 +2735,7 @@ export function generateCase(seed: number, options: Omit<Options, "accept"> = {}
   return drawn(options, () => caseOf(seed, options, accept));
 }
 function caseOf(seed: number, options: Omit<Options, "accept">, accept?: (candidate: Case) => boolean): Case {
-  const data = generateData(seed, `t${seed}`, options);
+  const data = generateData(seed, `${options.tablePrefix ?? "t"}${seed}`, options);
   const steps = generateSteps(seed, tableOf(data), 1 + (seed % 6), { ...options, ...(accept ? { accept: (steps) => accept({ ...data, steps }) } : {}) });
   if (options.tails === false) return { ...data, steps };
   const tail = tailSteps(seed, applySteps(tableOf(data), steps), options);
@@ -2734,7 +2744,9 @@ function caseOf(seed: number, options: Omit<Options, "accept">, accept?: (candid
   try {
     const frame = frameOf(whole);
     frame.sql();
-    applySteps(tableOf(data), whole.steps.map((step) => (step.verb === "bind" ? { verb: "bind", values: step.values } : step))).sql();
+    if (whole.steps.some((step) => step.verb === "bind" && step.late && step.late.length > 0)) {
+      applySteps(tableOf(data), whole.steps.map((step) => (step.verb === "bind" ? { verb: "bind", values: step.values } : step))).sql();
+    }
   } catch (error) {
     if (!(error instanceof ChdfError)) throw error;
     return { ...data, steps };

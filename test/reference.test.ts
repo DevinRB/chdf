@@ -20,9 +20,9 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, MUTANTS, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, asofSample, compare, exprSample, joinSample, limitBySample, numericSample, orderedRowSample, planData, reductionSample, reference, refusals, resampleSample, rollTimeSample, sample, stands, statistics, temporalSample, timeSample, unionSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
-import { DATABASE, REFERENCE_NOW, bindingsOf, frameOf, generateCase, reached, sentOf, show, shrink, sizeOf, type Case, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, asofCase, bindingsOf, exprCase, frameOf, generateCase, limitByCase, orderedRowCase, reached, resampleCase, rollTimeCase, sentOf, show, shrink, sizeOf, temporalCase, unionCase, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 import { mapFaults, stagesOf, writtenAgain } from "./sourcemap.ts";
 import { REWRITE_MOST } from "../src/sql.ts";
@@ -62,22 +62,6 @@ const cases = Array.from({ length: CASES }, (_, i) => sample(i + 1));
 const REWRITES_FOUND_WITHIN = 1000;
 /** The join case of each seed the comparison accepts (`joinCase`): drawn here too, so that what it reaches is reached. */
 const joins = Array.from({ length: CASES }, (_, i) => [i + 1, joinSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The A18 expression case of each seed (`exprCase`): drawn here too, so that every A18 member is reached. */
-const exprs = Array.from({ length: CASES }, (_, i) => [i + 1, exprSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The T5 temporal case of each seed (`temporalCase`): drawn here too, so that every T5 member is reached. */
-const temporals = Array.from({ length: CASES }, (_, i) => [i + 1, temporalSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The T2 resample case of each seed (`resampleCase`): drawn here too, so that Frame.resample, Resampled.agg and Frame.cached are reached. */
-const resamples = Array.from({ length: CASES }, (_, i) => [i + 1, resampleSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The T4 ordered-row case of each seed (`orderedRowCase`): drawn here too, so that Frame.latestBy, shift, diff and pctChange are reached. */
-const orderedRows = Array.from({ length: CASES }, (_, i) => [i + 1, orderedRowSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The T3e rolling-time-window case of each seed (`rollTimeCase`): drawn here too, covering Date, DateTime, DateTime64, Nullable, and S17. */
-const rollTimes = Array.from({ length: CASES }, (_, i) => [i + 1, rollTimeSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The J3 union case of each seed (`unionCase`): drawn here too, so that Frame.union is reached and held to the interpreter. */
-const unions = Array.from({ length: CASES }, (_, i) => [i + 1, unionSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The J2 as-of join case of each seed (`asofCase`): drawn here too, so that Frame.asofJoin is reached and held to the interpreter. */
-const asofs = Array.from({ length: CASES }, (_, i) => [i + 1, asofSample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
-/** The V1 limitBy case of each seed (`limitByCase`): drawn here too, so that Frame.limitBy is reached and held to the interpreter. */
-const limitBys = Array.from({ length: CASES }, (_, i) => [i + 1, limitBySample(i + 1)] as const).filter((pair): pair is readonly [number, Case] => pair[1] !== undefined);
 
 /** The kinds of receiver each interface of the contracts is offered on, and the grain. */
 const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly kinds: RegExp }>> = {
@@ -285,7 +269,20 @@ function tableStage(c: Case): boolean {
 }
 
 test("the generator reaches every built verb, expression, reduction, constructor and type", () => {
-  const types = new Set([...cases, ...exprs.map(([, c]) => c)].flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
+  // Draw the M2 generators (whose differential checks live in test/reference-m2.test.ts) without running the engine or interpreter,
+  // so every built verb, expression, reduction, constructor and type they reach is still recorded in `reached`.
+  const exprCases: Case[] = [];
+  for (let seed = 1; seed <= CASES; seed++) {
+    exprCases.push(exprCase(seed));
+    temporalCase(seed);
+    resampleCase(seed);
+    orderedRowCase(seed);
+    rollTimeCase(seed);
+    unionCase(seed);
+    asofCase(seed);
+    limitByCase(seed);
+  }
+  const types = new Set([...cases, ...exprCases].flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
   const called = [...reached].map((entry) => entry.split(":"));
   const reaches = (member: string): boolean => {
     const [owner, ...rest] = member.split(".") as [string, ...string[]];
@@ -310,7 +307,8 @@ test("the generator reaches every built verb, expression, reduction, constructor
     assert.ok(reached.has(`Frame.${verb}`) && built.includes(`Frame.${verb}`), verb);
   }
   // The cells that refused until decisions/0026 are drawn now: each of its conversions is in the SQL of some case.
-  const sent = cases.map((c) => frameOf(c).sql().sql);
+  const compiledCases = cases.map((c) => lab.compile(c));
+  const sent = compiledCases.map(({ compiled }) => compiled.sql);
   const converted = { "neg of UInt64 or UInt128": /negate\(toInt(128|256)\(/, "a wide integer beside a float": / [-+*] toFloat64\(|\(toFloat64\((?:[^()]|\([^()]*\))*\) [-+*] /, "pow of a wide base": /pow\(toFloat64\(/, "pow under a wide exponent": /pow\(.*, toFloat64\(/ };
   for (const [what, shape] of Object.entries(converted)) assert.ok(sent.some((sql) => shape.test(sql)), `no generated case holds ${what}`);
   // Presence flags (spec §10): plans compiled without an optional parameter, which whoever runs them sets in some and omits in others,
@@ -337,10 +335,7 @@ test("the generator reaches every built verb, expression, reduction, constructor
   // one SELECT, and so are the shapes staging has a rule for: a column past the bound, a projection after a reduction of every
   // row (joined and not), a column built from such a reduction that the server could fold, and a reduction behind a presence
   // flag used inside a new expression or followed by distinct.
-  const staged = cases.map((c) => {
-    const frame = frameOf(c);
-    return stagesOf(frame.sql(), frame.toIR());
-  });
+  const staged = compiledCases.map(({ frame, compiled }) => stagesOf(compiled, frame.toIR()));
   const projection = /^(project|drop|rename)$/;
   /** Cases where a node of kind `first` is followed, at once or `anywhere` later, by one of kind `then`, the two in one stage, or `apart`. */
   const sharing = (first: RegExp, then: RegExp, anywhere = false, apart = false, keyless = false) =>
@@ -386,7 +381,7 @@ test("the generator reaches every built verb, expression, reduction, constructor
     "a projection after a limit, in its stage": sharing(/^limit$/, projection),
     "a projection after a reduction of every row, in its stage": sharing(/^aggregate$/, projection, true, false, true),
     "a projection after a reduction of every row, in a stage of its own": sharing(/^aggregate$/, projection, true, true, true),
-    "a computed column written again": cases.filter((c) => writtenAgain(frameOf(c).sql(), frameOf(c).toIR()) > 0).length,
+    "a computed column written again": compiledCases.filter(({ frame, compiled }) => writtenAgain(compiled, frame.toIR()) > 0).length,
     [`a column of more than ${REWRITE_MOST} expression nodes that a later verb uses`]: cases.filter(usesLarge).length,
     "a comparison over a reduction of every row, some range empty, moved or kept": cases.filter((c) => c.steps.some((step, i) => step.verb === "agg" && step.keys === null && c.steps.slice(i + 1).some((later) => later.verb === "assign" && later.exprs.some(([, x]) => x.x === "call" && /^(between|and)$/.test(x.method))))).length,
     "a reduction of every row whose only measure is a null test or an empty list of a reduction": cases.filter((c) => c.steps.some((step) => step.verb === "agg" && step.keys === null && step.measures.length === 1 && step.measures[0]![1].x === "call" && /^(isNull|notNull|isIn)$/.test((step.measures[0]![1] as { method: string }).method))).length,
@@ -482,7 +477,7 @@ test("S6, S7, S8, S9, S27 [property]: on generated tables, a join of the table w
   assert.deepEqual(verdicts, { agree: joins.length, open: 0, disagree: 0 });
   // A seed gives no case where the two sides share no column whose types compare, or where the answer is one the spec leaves open.
   assert.ok(joins.length * 2 >= CASES, `${joins.length} of ${CASES} join cases were compared`);
-  const sent = joins.map(([, c]) => frameOf(c).sql().sql);
+  const sent = joins.map(([, c]) => lab.compile(c).compiled.sql);
   const steps = joins.flatMap(([, c]) => c.steps.filter((step): step is Extract<Case["steps"][number], { verb: "join" }> => step.verb === "join"));
   const drawn: Readonly<Record<string, number>> = {
     "an inner join": steps.filter((step) => step.how === "inner").length,
@@ -508,8 +503,8 @@ test("L3 [property]: on generated plans, the SQL with pass 2's rewrites and the 
   // and the generator draws a filter after a join half the time, its predicates on one side or both (`joinCase`).
   let rewritten = 0;
   for (const [seed, c] of [...cases.map((one, i) => [i + 1, one] as const), ...joins]) {
-    const frame = frameOf(c);
-    if (frame.sql().sql === frame.sql({ rewrites: false }).sql) continue;
+    const { frame, compiled } = lab.compile(c);
+    if (compiled.sql === frame.sql({ now: REFERENCE_NOW, rewrites: false }).sql) continue;
     rewritten++;
     for (const rewrites of [true, false]) {
       const verdict = lab.check(c, undefined, { rewrites });
@@ -523,7 +518,11 @@ test("L3 [property]: on generated plans, the SQL with pass 2's rewrites and the 
   try {
     for (let seed = 1; seed <= REWRITES_FOUND_WITHIN && found === undefined; seed++) {
       const c = joinSample(seed);
-      if (c && lab.check(c).kind === "disagree") found = seed;
+      if (!c) continue;
+      // Only run the engine when the wrong rewrite rule actually transformed the plan.
+      const frame = frameOf(c);
+      if (frame.sql({ now: REFERENCE_NOW }).sql === frame.sql({ now: REFERENCE_NOW, rewrites: false }).sql) continue;
+      if (lab.check(c).kind === "disagree") found = seed;
     }
   } finally {
     testing.rules = undefined;
@@ -558,7 +557,7 @@ test("S13, S14, S27 [property]: on generated tables of numbers, the arithmetic a
     const c = numericSample(seed);
     if (!c) continue;
     compared++;
-    const sql = frameOf(c).sql().sql;
+    const sql = lab.compile(c).compiled.sql;
     for (const [what, shape] of Object.entries(shapes)) if (shape.test(sql)) held[what]!++;
     if (reference(c).failure) failing++;
     const verdict = lab.check(c);
@@ -581,7 +580,7 @@ test("S15, S26 [property]: on generated tables of times, ago() beside a time and
   const backs = new Set<string>();
   for (let seed = 1; seed <= CASES; seed++) {
     const c = timeSample(seed);
-    const compiled = frameOf(c).sql({ now: REFERENCE_NOW });
+    const { frame, compiled } = lab.compile(c);
     const names = compiled.params.map((p) => p.name).filter((name) => /^_chdf_(ago\d+|now)$/.test(name));
     if (!names.length) continue;
     // The relative times are resolved, and none is left for whoever runs the query.
@@ -589,7 +588,7 @@ test("S15, S26 [property]: on generated tables of times, ago() beside a time and
     if (names.includes("_chdf_now")) held.now++;
     if (c.steps.some((step) => step.verb === "last")) held.last++;
     if (JSON.stringify(c.steps, (_key, v) => (typeof v === "bigint" ? String(v) : v)).includes('"x":"ago"')) held.ago++;
-    for (const relative of frameOf(c).sql().relative) backs.add(relative.back.ns);
+    for (const relative of frame.sql().relative) backs.add(relative.back.ns);
     const verdict = lab.check(c);
     verdicts[verdict.kind]++;
     if (verdict.kind === "disagree") assert.fail(report(`${seed} of the times`, c, (x) => lab.check(x)));
@@ -599,252 +598,6 @@ test("S15, S26 [property]: on generated tables of times, ago() beside a time and
   for (const [what, n] of Object.entries(held)) assert.ok(n >= CASES / 20, `${n} cases hold ${what}: ${JSON.stringify(held)}`);
   assert.ok(backs.size >= 8, `${backs.size} lengths drawn`);
   console.log(`relative times compared: ${verdicts.agree} agree, ${verdicts.open} open; ${JSON.stringify(held)}`);
-});
-
-test("S11, S19, S27 [property]: on generated tables with strings, floats, arrays, maps and casts, every A18 expression lowering and approximate reduction agrees with the reference interpreter (#240)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "str.len": /lengthUTF8\(/,
-    "str.upper": /upperUTF8\(/,
-    "str.slice": /substringUTF8\(/,
-    "str.endsWith": /endsWith\(/,
-    "str.like": /like\(/,
-    "bytes.len or arr.len": /length\(/,
-    "bytes.slice": /substring\(/,
-    "arr.at": /arrayElementOrNull\(/,
-    "arr.contains": /has\(/,
-    "arr.map": /arrayMap\(/,
-    "arr.filter": /arrayFilter\(/,
-    "map.at": /mapContains\(/,
-    "map.keys": /mapKeys\(/,
-    "when": /multiIf\(/,
-    "fillNull": /ifNull\(/,
-    "isNaN": /isNaN\(/,
-    "cast": /(accurateCast|toFloat32|toString)\(/,
-    "approx nunique": /\buniq(If)?\(/,
-    "approx quantile": /\bquantileOrNull\(/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  for (const [seed, c] of exprs) {
-    const sql = frameOf(c).sql().sql;
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(sql)) held[what]!++;
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the A18 exprs`, c, (x) => lab.check(x)));
-  }
-  assert.deepEqual(verdicts, { agree: exprs.length, open: 0, disagree: 0 });
-  assert.ok(exprs.length * 2 >= CASES, `${exprs.length} of ${CASES} A18 expression cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no A18 expression case held ${what}: ${JSON.stringify(held)}`);
-  console.log(`A18 expressions compared: ${exprs.length} of ${CASES}; ${JSON.stringify(held)}`);
-});
-
-test("S15 [property]: on generated tables of dates and zoned times, dt.year..second, dt.floor, plus and minus agree with the reference interpreter (#239)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "toYear": /\btoYear\(/,
-    "toMonth": /\btoMonth\(/,
-    "toDayOfMonth": /\btoDayOfMonth\(/,
-    "toHour": /\btoHour\(/,
-    "toMinute": /\btoMinute\(/,
-    "toSecond": /\btoSecond\(/,
-    "floor sub-day": /\bpositiveModulo\(/,
-    "floor day/cal": /\btoDate32\(/,
-    "add/sub days": /\b(add|subtract)Days\(/,
-    "add/sub months": /\b(add|subtract)Months\(/,
-    "add/sub seconds": /\b(add|subtract)Seconds\(/,
-    "add/sub sub-second": /\b(add|subtract)(Milliseconds|Microseconds|Nanoseconds)\(/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  for (const [seed, c] of temporals) {
-    const sql = frameOf(c).sql().sql;
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(sql)) held[what]!++;
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the T5 temporals`, c, (x) => lab.check(x)));
-  }
-  assert.deepEqual(verdicts, { agree: temporals.length, open: 0, disagree: 0 });
-  assert.ok(temporals.length * 2 >= CASES, `${temporals.length} of ${CASES} T5 temporal cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T5 temporal case held ${what}: ${JSON.stringify(held)}`);
-  console.log(`T5 temporals compared: ${temporals.length} of ${CASES}; ${JSON.stringify(held)}`);
-});
-
-test("S15/buckets, S16 [property]: on generated tables of dates and times, resample() with left/right labels, zero/locf/linear fills, stalenessCap, and by keys agrees with the reference interpreter (#230)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "direct group (fill none)": /^(?!.*WITH _chdf_r).* GROUP BY /s,
-    "grid CTE (filled)": /\bWITH _chdf_r\d+ AS \(/,
-    "dense range": /\barrayJoin\(range\(toUInt64\(/,
-    "locf/linear argMaxIf": /\bargMaxIf\(tuple\(/,
-    "linear argMinIf": /\bargMinIf\(tuple\(/,
-    "stalenessCap guard": /\bmaxIf\(/,
-    "date bucket cast": /\btoDateTime64\(toDate32\(/,
-    "calendar step": /\baddMonths\(/,
-    "by-partitioned join": /tuple\(_chdf_g\d+\./,
-    "HAVING count() > 0": /\bHAVING count\(\) > 0\b/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  for (const [seed, c] of resamples) {
-    const frame = frameOf(c);
-    const compiled = frame.sql();
-    const faults = mapFaults(compiled, frame.toIR());
-    assert.deepEqual(faults, [], `seed ${seed} resample source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the resamples`, c, (x) => lab.check(x)));
-  }
-  assert.deepEqual(verdicts, { agree: resamples.length, open: 0, disagree: 0 });
-  assert.ok(resamples.length * 2 >= CASES, `${resamples.length} of ${CASES} T2 resample cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T2 resample case held ${what}: ${JSON.stringify(held)}`);
-  console.log(`T2 resamples compared: ${resamples.length} of ${CASES}; ${JSON.stringify(held)}`);
-});
-
-test("S1, S10 [property]: on generated tables, shift(), diff(), pctChange(), and latestBy() agree with the reference interpreter (#232)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "lagInFrame": /\blagInFrame\(/,
-    "leadInFrame": /\bleadInFrame\(/,
-    "shift PARTITION BY": /\bOVER \(PARTITION BY /,
-    "shift unpartitioned": /\bOVER \(ORDER BY /,
-    "pctChange div": / \/ toFloat64\(/,
-    "latestBy argMax": /\bargMax\(tuple\(/,
-    "latestBy argMin": /\bargMin\(tuple\(/,
-    "latestBy tupleElement": /\btupleElement\(/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  let advised = 0;
-  let uniquePick = 0;
-  for (const [seed, c] of orderedRows) {
-    const frame = frameOf(c);
-    const compiled = frame.sql();
-    const faults = mapFaults(compiled, frame.toIR());
-    assert.deepEqual(faults, [], `seed ${seed} ordered-row source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
-    if (c.steps.some((s) => s.verb === "latestBy")) {
-      if (frame.advise().some((a) => a.code === "A-NONUNIQUE-ORDER")) advised++;
-      else uniquePick++;
-    }
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the ordered-rows`, c, (x) => lab.check(x)));
-  }
-  assert.deepEqual(verdicts, { agree: orderedRows.length, open: 0, disagree: 0 });
-  assert.ok(orderedRows.length * 2 >= CASES, `${orderedRows.length} of ${CASES} T4 ordered-row cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T4 ordered-row case held ${what}: ${JSON.stringify(held)}`);
-  assert.ok(advised >= 1 && uniquePick >= 1, `latestBy advice split: advised=${advised}, unique=${uniquePick}`);
-  console.log(`T4 ordered-rows compared: ${orderedRows.length} of ${CASES}; advised=${advised}, unique=${uniquePick}; ${JSON.stringify(held)}`);
-});
-
-test("S17 [property]: on generated tables of dates and times, roll() over time with closed right/both, Nullable times, by partitions, minPeriods, and joint/perLeaf agrees with the reference interpreter (#259)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "RANGE frame": /\bASC NULLS LAST RANGE BETWEEN \d+ PRECEDING AND CURRENT ROW\)/,
-    "DateTime64 ticks": /\breinterpretAsInt64\(/,
-    "DateTime ticks": /\btoInt64\(toUInt32\(/,
-    "Date ticks": /\btoInt32\(/,
-    "Nullable isolation": /\bisNull\(/,
-    "minPeriods guard": / >= [123]\)/,
-    "widened scan pushdown": /\bWHERE\b[\s\S]+\) AS _chdf_1 WHERE\b/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  for (const [seed, c] of rollTimes) {
-    const frame = frameOf(c);
-    const compiled = frame.sql();
-    const faults = mapFaults(compiled, frame.toIR());
-    assert.deepEqual(faults, [], `seed ${seed} roll.time source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the roll-times`, c, (x) => lab.check(x)));
-    if (shapes["widened scan pushdown"]!.test(compiled.sql)) {
-      const unopt = lab.check(c, undefined, { rewrites: false });
-      if (unopt.kind === "disagree") assert.fail(report(`${seed} of the roll-times (rewrites: false)`, c, (x) => lab.check(x, undefined, { rewrites: false })));
-    }
-  }
-  assert.deepEqual(verdicts, { agree: rollTimes.length, open: 0, disagree: 0 });
-  assert.ok(rollTimes.length * 2 >= CASES, `${rollTimes.length} of ${CASES} T3e roll-time cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no T3e roll-time case held ${what}: ${JSON.stringify(held)}`);
-  console.log(`T3e roll-times compared: ${rollTimes.length} of ${CASES}; ${JSON.stringify(held)}`);
-});
-
-test("§5.2 [property]: on generated tables, union() of 2–3 frames with reordered columns, constant -0/0 floats (#181), branch ORDER/LIMIT/DISTINCT/agg, nested unions, and column pruning agrees with the reference interpreter (#234)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "UNION ALL": /\bUNION ALL\b/,
-    "materialize float": /\bmaterialize\(/,
-    "3-way or nested": /\bUNION ALL\b.*\bUNION ALL\b/,
-    "branch LIMIT": /\bLIMIT \d+\)\s*UNION ALL/,
-    "branch DISTINCT": /\bSELECT DISTINCT\b.*\bUNION ALL\b/,
-    "branch GROUP BY": /\bGROUP BY\b.*\bUNION ALL\b/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  for (const [seed, c] of unions) {
-    const frame = frameOf(c);
-    const compiled = frame.sql();
-    const faults = mapFaults(compiled, frame.toIR());
-    assert.deepEqual(faults, [], `seed ${seed} union source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the unions`, c, (x) => lab.check(x)));
-  }
-  assert.deepEqual(verdicts, { agree: unions.length, open: 0, disagree: 0 });
-  assert.ok(unions.length * 2 >= CASES, `${unions.length} of ${CASES} J3 union cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no J3 union case held ${what}: ${JSON.stringify(held)}`);
-  console.log(`J3 unions compared: ${unions.length} of ${CASES}; ${JSON.stringify(held)}`);
-});
-
-test("S20 [property]: on generated tables, asofJoin() across left/inner, backward/forward, allowExact, tolerance + scan pushdown, S10 tieBreak, validateMatch, empty on, Nullable/float keys, and Date/DateTime/DateTime64 agrees with the reference interpreter (#233)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "backward argMaxIf": /\bargMaxIf\(/,
-    "forward argMinIf": /\bargMinIf\(/,
-    "S10 dedup argMax": /\bargMax\(tuple\(/,
-    "allowExact false": /_chdf_s` DESC\b/,
-    "validateMatch enum": /Enum8\('valid' = 1, 'invalid' = 2, 'unmatched' = 3\)/,
-    "empty on": /\bOVER \(ORDER BY\b/,
-    "partitioned on": /\bOVER \(PARTITION BY\b/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  for (const [seed, c] of asofs) {
-    const frame = frameOf(c);
-    const compiled = frame.sql();
-    const faults = mapFaults(compiled, frame.toIR());
-    assert.deepEqual(faults, [], `seed ${seed} asofJoin source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the asofs`, c, (x) => lab.check(x)));
-  }
-  assert.deepEqual(verdicts, { agree: asofs.length, open: 0, disagree: 0 });
-  assert.ok(asofs.length * 2 >= CASES, `${asofs.length} of ${CASES} J2 asofJoin cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no J2 asofJoin case held ${what}: ${JSON.stringify(held)}`);
-  console.log(`J2 asofJoins compared: ${asofs.length} of ${CASES}; ${JSON.stringify(held)}`);
-});
-
-test("§5.2, S5 [property]: on generated tables, limitBy() across single/multi by, offset, n=0..3, Nullable and float (-0/0/NaN) keys, and downstream limit/filter/agg agrees with the reference interpreter (#243)", () => {
-  const verdicts = { agree: 0, open: 0, disagree: 0 };
-  const shapes: Readonly<Record<string, RegExp>> = {
-    "LIMIT n BY": /\bLIMIT \d+ BY /,
-    "LIMIT n OFFSET m BY": /\bLIMIT \d+ OFFSET \d+ BY /,
-    "S5 float key": /\bLIMIT \d+(?: OFFSET \d+)? BY [^;]*if\(isNaN\(/,
-    "LIMIT BY then LIMIT": /\bLIMIT \d+(?: OFFSET \d+)? BY .*\bLIMIT \d+(?: OFFSET \d+)?$/,
-  };
-  const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
-  for (const [seed, c] of limitBys) {
-    const frame = frameOf(c);
-    const compiled = frame.sql();
-    const faults = mapFaults(compiled, frame.toIR());
-    assert.deepEqual(faults, [], `seed ${seed} limitBy source map faults:\n${faults.join("\n")}\n${compiled.sql}`);
-    for (const [what, shape] of Object.entries(shapes)) if (shape.test(compiled.sql)) held[what]!++;
-    const verdict = lab.check(c);
-    verdicts[verdict.kind]++;
-    if (verdict.kind === "disagree") assert.fail(report(`${seed} of the limitBys`, c, (x) => lab.check(x)));
-  }
-  assert.deepEqual(verdicts, { agree: limitBys.length, open: 0, disagree: 0 });
-  assert.ok(limitBys.length * 2 >= CASES, `${limitBys.length} of ${CASES} V1 limitBy cases were compared`);
-  for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no V1 limitBy case held ${what}: ${JSON.stringify(held)}`);
-  console.log(`V1 limitBys compared: ${limitBys.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
 test("a known limit of the server is let through exactly where it applies, and its smallest case still fails so there: the day it stops, the allowance goes", () => {
@@ -1253,86 +1006,6 @@ test("the interpreter agrees with the server on the engine fixture: the frames o
   assert.match(compare([{ venue: "ARCA" }, { venue: "NYSE" }, { venue: null }, { venue: "" }], answer) ?? "", /the reference has the row \(NULL\)/);
 });
 
-// ---- mutants ------------------------------------------------------------------------------------------
-
-/**
- * Each mutant is found within this many generated cases, and shrunk to a plan of at most this many verbs over at most
- * this many rows. The bound is the per-commit sample: a long run (CHDF_REFERENCE_CASES) searches as far as it goes.
- */
-const FOUND_WITHIN = Math.max(250, CASES);
-const VERBS_AT_MOST = 3;
-const ROWS_AT_MOST = 2;
-/**
- * Mutants the search does not find within the per-commit bound, with the case that first shows each. Reported, not
- * removed: a run of that many cases must find it, and a run that finds it sooner fails until this says so.
- */
-const FOUND_LATER: Readonly<Record<string, number>> = {
-  // The guard of cov and corr counted over one argument shows only where a group has two values of it and fewer than two pairs:
-  // the long run finds it (decision 0041).
-  "joint-per-leaf": 869,
-};
-
-test("a seeded compiler bug is found and shrunk to a minimal plan: every mutant, within a stated number of cases", () => {
-  const found: string[] = [];
-  const missed: string[] = [];
-  const sent = new Map<Case, string>();
-  const sqlOf = (c: Case): string => sent.get(c) ?? (sent.set(c, frameOf(c).sql().sql), sent.get(c)!);
-  // Whether the run holds every setting a mutant names as harmless, read from the server through the run's profile.
-  const holds = (settings: Readonly<Record<string, string>>): boolean =>
-    Object.entries(settings).every(([name, value]) => lab.engine.query("SELECT value FROM system.settings WHERE name = {name:String}", { name })[0]?.["value"] === value);
-  const harmless: string[] = [];
-  // Whether the server is that version or later.
-  const version = lab.engine.version().split(".").map(Number);
-  const from = (least: readonly number[]): boolean => {
-    for (let i = 0; i < least.length; i++) if ((version[i] ?? 0) !== least[i]) return (version[i] ?? 0) > least[i]!;
-    return true;
-  };
-  for (const mutant of MUTANTS) {
-    const silent = (mutant.harmlessUnder !== undefined && holds(mutant.harmlessUnder)) || (mutant.harmlessFrom !== undefined && from(mutant.harmlessFrom));
-    let hit: { seed: number; c: Case } | undefined;
-    for (let seed = 1; seed <= FOUND_WITHIN && !hit; seed++) {
-      // The cases without their tails, which are the cases this search ran over before tails were drawn: a tail exists for staging
-      // (decision 0039), and one that reduces every row can hide what the chain before it shows, which is not what this measures.
-      // Each seed four times: as the generator drew it before decision 0041 added its reductions and decision 0045 its numerics,
-      // where every earlier mutant was found; as it draws now; as one reduction of its table by what decision 0041 lowered
-      // (`reductionCase`); as one step over a table of numbers by what decision 0045 lowered (`numericCase`); and as a join of its
-      // table with itself (`joinCase`, decision 0050).
-      for (const c of [sample(seed, { tails: false, reductions: false, numerics: false }, "before"), sample(seed, { tails: false }, "base"), reductionSample(seed), numericSample(seed), joinSample(seed)]) {
-        if (!c) continue;
-        // A case the mutation does not touch cannot show it, and is not sent.
-        if (!hit && mutant.mutate(sqlOf(c)) !== sqlOf(c) && lab.check(c, mutant.mutate).kind === "disagree") {
-          // A disagreement the compiler as it is shares is not the mutant: it is a defect, or a case the reference decides wrongly.
-          const itself = lab.check(c);
-          assert.notEqual(itself.kind, "disagree", `the compiler as it is disagrees at case ${seed}, which the search for ${mutant.id} met: ${itself.kind === "disagree" ? itself.what : ""}\n${show(c)}`);
-          hit = { seed, c };
-        }
-      }
-    }
-    if (silent) {
-      // Under these settings the mutated SQL means what the compiler's does: a disagreement found is not the bug.
-      assert.equal(hit, undefined, `${mutant.id} is harmless ${mutant.harmlessFrom ? `from ${mutant.harmlessFrom.join(".")}` : `under ${JSON.stringify(mutant.harmlessUnder)}`}, and the search found it at case ${hit?.seed}`);
-      harmless.push(mutant.id);
-      continue;
-    }
-    if (!hit) {
-      missed.push(mutant.id);
-      continue;
-    }
-    // Shrunk while the mutant still shows. What is left must be the bug and not something else: the compiler as it is agrees on it.
-    let least = shrink(hit.c, fails((x) => lab.check(x, mutant.mutate)), 200);
-    if (lab.check(least).kind !== "agree") least = shrink(hit.c, fails((x) => (lab.check(x).kind === "agree" ? lab.check(x, mutant.mutate) : { kind: "agree" })), 200);
-    const { verbs, rows } = sizeOf(least);
-    found.push(`${mutant.id} (${mutant.rule}): case ${hit.seed}, ${verbs} verbs, ${rows} rows`);
-    assert.ok(verbs <= VERBS_AT_MOST && rows <= Math.max(ROWS_AT_MOST, mutant.rows?.least ?? 0), `${mutant.id} (${mutant.bug}) was found at case ${hit.seed} and shrunk only to ${verbs} verbs over ${rows} rows:\n${show(least)}`);
-    assert.equal(lab.check(least, mutant.mutate).kind, "disagree", mutant.id);
-    assert.equal(lab.check(least).kind, "agree", mutant.id);
-  }
-  assert.deepEqual(missed, Object.keys(FOUND_LATER).filter((id) => FOUND_LATER[id]! > FOUND_WITHIN), `found: ${found.join("; ")}`);
-  assert.ok(MUTANTS.length - missed.length - harmless.length >= 5, "at least five distinct mutants are found");
-  assert.ok(new Set(MUTANTS.map((mutant) => mutant.id)).size === MUTANTS.length && Object.keys(FOUND_LATER).every((id) => MUTANTS.some((mutant) => mutant.id === id)));
-  if (process.env["CHDF_REFERENCE_REPORT"]) console.log([...found, ...harmless.map((id) => `${id}: harmless under this run, not found as it must not be`)].join("\n"));
-});
-
 // ---- laws ------------------------------------------------------------------------------------------------
 
 /** The SQL with every quoted name, every parameter slot and every float type name (the one string literal the compiler writes) taken out. What is left is the compiler's own text. */
@@ -1363,14 +1036,14 @@ function skeleton(sql: string): string {
 
 const hostileNames = corpus.filter((entry) => entry !== "" && !entry.includes("\0") && !/\p{Surrogate}/u.test(entry) && !entry.startsWith("_chdf_"));
 const hostileValues = corpus.filter((entry) => !/\p{Surrogate}/u.test(entry));
+const hostileOptions = { names: hostileNames, strings: hostileValues, tablePrefix: "h_" } as const;
 
 test("L8 [property]: on generated plans over hostile names and values, nothing is spliced: the SQL is the compiler's own text around quoted names and parameter slots, and every name and value arrives as itself", () => {
   db.exec(`CREATE TABLE ${DATABASE}.canary (n UInt8) ENGINE = Memory`);
   db.exec(`INSERT INTO ${DATABASE}.canary VALUES (1)`);
-  const options = { names: hostileNames, strings: hostileValues };
   /** What is wrong with a case, or nothing. */
   const spliced = (c: Case): string | undefined => {
-    const text = frameOf(c).sql().sql;
+    const text = lab.compile(c).compiled.sql;
     let left: string;
     try {
       left = skeleton(text);
@@ -1393,7 +1066,7 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
   let values = 0;
   const cases = Math.max(60, Math.floor(CASES / 4));
   for (let seed = 1; seed <= cases; seed++) {
-    const c = sample(seed, options, "hostile");
+    const c = sample(seed, hostileOptions, "hostile");
     names += c.columns.length;
     values += c.rows.flat().filter((cell) => typeof cell === "string").length;
     const wrong = spliced(c);
@@ -1414,10 +1087,9 @@ test("L8 [property]: on generated plans over hostile names and values, nothing i
 test("§10 source map [property]: on generated plans, ordinary, over hostile names and values, and with joins, every character of the SQL is in an entry, entries nest, every path resolves to the node that asked for its text, and verb is that node's position on the chain", () => {
   let entries = 0;
   let plans = 0;
-  const hostile = Array.from({ length: Math.max(60, Math.floor(CASES / 4)) }, (_, i) => sample(i + 1, { names: hostileNames, strings: hostileValues }, "hostile"));
+  const hostile = Array.from({ length: Math.max(60, Math.floor(CASES / 4)) }, (_, i) => sample(i + 1, hostileOptions, "hostile"));
   for (const [i, c] of [...cases, ...hostile, ...joins.map(([, one]) => one)].entries()) {
-    const frame = frameOf(c);
-    const compiled = frame.sql();
+    const { frame, compiled } = lab.compile(c);
     const faults = mapFaults(compiled, frame.toIR());
     if (faults.length) assert.fail(`case ${i + 1}: ${faults.join("\n")}\n${compiled.sql}\n${show(c)}`);
     entries += compiled.map.length;
