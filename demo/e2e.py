@@ -432,13 +432,22 @@ def main() -> None:
 
                 page.get_by_role("tab", name="Results").click()
                 time.sleep(0.2)
+                assert page.locator(".header-sparkline").count() == 1, "Expected 1 chronological sparkline on Lesson 4 annual stars"
                 local_bar = page.locator('[data-testid="local-bar"]')
                 assert local_bar.is_visible(), "Expected local-bar to be visible after table result"
+                assert not local_bar.locator("#local-sort-dir").is_visible(), "Expected local sort dir hidden on Query order"
+                assert not local_bar.locator("#local-reset-btn").is_visible(), "Expected local Reset hidden before local transform"
                 local_bar.locator("select").nth(2).select_option("stars")
                 time.sleep(0.25)
+                assert local_bar.locator("#local-sort-dir").is_visible(), "Expected local sort dir visible after picking sort column"
+                assert local_bar.locator("#local-reset-btn").is_visible(), "Expected local Reset visible after picking sort column"
                 tel_local = page.locator('[data-testid="telemetry-bar"]').inner_text()
                 print(f"[6e] Local Mode telemetry: {tel_local}")
                 assert "local" in tel_local and "0 B network" in tel_local, f"Unexpected local telemetry: {tel_local}"
+                local_bar.locator("#local-reset-btn").click()
+                time.sleep(0.2)
+                tel_restored = page.locator('[data-testid="telemetry-bar"]').inner_text()
+                assert "play.clickhouse.com" in tel_restored, f"Expected Reset to restore query telemetry, got: {tel_restored}"
 
                 # 7. Lesson 5 — Causal Research (ts.rollingStats live + introduce-lookahead shift(-1) violation)
                 page.locator('[data-testid="lesson-step-5"]').click()

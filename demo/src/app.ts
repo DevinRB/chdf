@@ -759,6 +759,7 @@ class PlaygroundApp {
   #streamTimer: number | null = null;
   #telemetryText = "";
   #telemetryClass: "" | "streaming" | "budget-stop" | "error" = "";
+  #lastQueryTelemetry: TelemetryState | null = null;
 
   // DOM refs
   #elTopbar!: HTMLElement;
@@ -1528,19 +1529,57 @@ class PlaygroundApp {
   // ---- Inline Local Mode (`toLocal()`, 0 B network) -------------------------
 
   #resetLocalFilterState(): void {
-    this.#localFilterCol = this.#baseTable?.columns[0]?.name ?? "";
-    this.#localFilterOp = this.#defaultLocalOpForCol(this.#localFilterCol);
+    this.#localFilterCol = "";
+    this.#localFilterOp = "contains";
     this.#localFilterVal = "";
     this.#localSortCol = "";
     this.#localSortDir = "desc";
     this.#localError = "";
   }
 
+  #isLocalTransformActive(): boolean {
+    return this.#localFilterVal.trim().length > 0 || this.#localSortCol.length > 0;
+  }
+
   #defaultLocalOpForCol(colName: string): LocalOp {
+    if (!colName) return "contains";
     const col = this.#baseTable?.columns.find((c) => c.name === colName);
     if (!col) return "contains";
     const base = unwrapDtype(col.dtype);
     return base.kind === "string" || base.kind === "enum" ? "contains" : "gt";
+  }
+
+  #syncLocalBarControls(): void {
+    const active = this.#isLocalTransformActive();
+    const total = this.#baseTable?.numRows ?? 0;
+    const shown = this.#displayTable?.numRows ?? total;
+    const opSel = this.#elPanelResults.querySelector<HTMLSelectElement>("#local-op");
+    if (opSel) {
+      opSel.disabled = !this.#localFilterCol;
+      opSel.value = this.#localFilterCol ? this.#localFilterOp : "contains";
+    }
+    const valInput = this.#elPanelResults.querySelector<HTMLInputElement>("#local-val");
+    if (valInput) {
+      valInput.placeholder = this.#localFilterCol
+        ? `filter ${this.#localFilterCol}…`
+        : `Search ${total} fetched rows…`;
+    }
+    const dirBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-sort-dir");
+    if (dirBtn) {
+      dirBtn.textContent = this.#localSortDir;
+      dirBtn.classList.toggle("hidden", !this.#localSortCol);
+    }
+    const statusEl = this.#elPanelResults.querySelector<HTMLElement>("#local-status");
+    if (statusEl) {
+      statusEl.textContent = active ? `${shown} / ${total} · 0 B` : "";
+      statusEl.classList.toggle("hidden", !active);
+    }
+    const resetSep = this.#elPanelResults.querySelector<HTMLElement>("#local-reset-sep");
+    if (resetSep) resetSep.classList.toggle("hidden", !active);
+    const resetBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-reset-btn");
+    if (resetBtn) resetBtn.classList.toggle("hidden", !active);
+    const errEl = this.#elPanelResults.querySelector<HTMLElement>("#local-err");
+    if (errEl) errEl.textContent = this.#localError;
   }
 
   #applyLocalTransform(): void {
@@ -1548,32 +1587,68 @@ class PlaygroundApp {
     const t0 = performance.now();
     this.#localError = "";
 
+    const valStr = this.#localFilterVal.trim();
+    if (!valStr && !this.#localSortCol) {
+      this.#displayTable = this.#baseTable;
+      if (this.#lastQueryTelemetry) {
+        this.#setTelemetry(this.#lastQueryTelemetry);
+      }
+      this.#syncLocalBarControls();
+      this.#renderResultsTableOnly();
+      return;
+    }
+
     try {
       let lf = toLocal(this.#baseTable);
-      const valStr = this.#localFilterVal.trim();
-      if (valStr && this.#localFilterCol) {
-        const colInfo = this.#baseTable.columns.find((c) => c.name === this.#localFilterCol);
-        if (colInfo) {
-          const base = unwrapDtype(colInfo.dtype);
-          const colName = colInfo.name;
-          if (this.#localFilterOp === "contains") {
-            const needle = valStr.toLowerCase();
-            lf = lf.filter((r) => {
-              const colRef = r[colName] as unknown as {
+      if (valStr) {
+        if (!this.#localFilterCol) {
+          const needle = valStr.toLowerCase();
+          const cols = this.#baseTable.columns;
+          lf = lf.filter((r) => {
+            let combined: unknown = null;
+            for (const colInfo of cols) {
+              const base = unwrapDtype(colInfo.dtype);
+              const colRef = r[colInfo.name] as unknown as {
                 str?: { lower(): { str: { contains(v: string): unknown } } };
-                cast(spec: unknown): { str: { lower(): { str: { contains(v: string): unknown } } } };
+                fillNull?(v: string): { str: { lower(): { str: { contains(v: string): unknown } } } };
+                cast(spec: unknown): {
+                  fillNull(v: string): { str: { lower(): { str: { contains(v: string): unknown } } } };
+                };
               };
-              return (base.kind === "string" && colRef.str
-                ? colRef.str.lower().str.contains(needle)
-                : colRef.cast(t.String).str.lower().str.contains(needle)) as never;
-            });
-          } else {
-            const parsedVal = this.#parseLocalFilterLiteral(valStr, base);
-            const op = this.#localFilterOp;
-            lf = lf.filter((r) => {
-              const colRef = r[colName] as unknown as Record<string, (v: unknown) => unknown>;
-              return colRef[op]!(parsedVal) as never;
-            });
+              const match =
+                base.kind === "string" && colRef.str && colRef.fillNull
+                  ? colRef.fillNull("").str.lower().str.contains(needle)
+                  : colRef.cast(t.String).fillNull("").str.lower().str.contains(needle);
+              combined = combined ? (combined as { or(other: unknown): unknown }).or(match) : match;
+            }
+            return combined as never;
+          });
+        } else {
+          const colInfo = this.#baseTable.columns.find((c) => c.name === this.#localFilterCol);
+          if (colInfo) {
+            const base = unwrapDtype(colInfo.dtype);
+            const colName = colInfo.name;
+            if (this.#localFilterOp === "contains") {
+              const needle = valStr.toLowerCase();
+              lf = lf.filter((r) => {
+                const colRef = r[colName] as unknown as {
+                  str?: { lower(): { str: { contains(v: string): unknown } } };
+                  cast(spec: unknown): {
+                    fillNull(v: string): { str: { lower(): { str: { contains(v: string): unknown } } } };
+                  };
+                };
+                return (base.kind === "string" && colRef.str
+                  ? colRef.str.lower().str.contains(needle)
+                  : colRef.cast(t.String).fillNull("").str.lower().str.contains(needle)) as never;
+              });
+            } else {
+              const parsedVal = this.#parseLocalFilterLiteral(valStr, base);
+              const op = this.#localFilterOp;
+              lf = lf.filter((r) => {
+                const colRef = r[colName] as unknown as Record<string, (v: unknown) => unknown>;
+                return colRef[op]!(parsedVal) as never;
+              });
+            }
           }
         }
       }
@@ -1591,12 +1666,12 @@ class PlaygroundApp {
         resultRows: nextTable.numRows,
         elapsedMs,
       });
+      this.#syncLocalBarControls();
       this.#renderResultsTableOnly();
       this.#checkActiveLessonCompletion();
     } catch (err) {
       this.#localError = err instanceof Error ? err.message : String(err);
-      const errEl = this.#elPanelResults.querySelector("#local-err");
-      if (errEl) errEl.textContent = this.#localError;
+      this.#syncLocalBarControls();
     }
   }
 
@@ -1622,6 +1697,9 @@ class PlaygroundApp {
   // ---- Telemetry Rendering --------------------------------------------------
 
   #setTelemetry(state: TelemetryState, progressPct?: number | null): void {
+    if (state.mode === "live" || state.mode === "cache" || state.mode === "offline") {
+      this.#lastQueryTelemetry = state;
+    }
     const text = formatTelemetryLine(state);
     this.#telemetryText = text;
     this.#elTelemetryBar.title = text;
@@ -1910,6 +1988,7 @@ class PlaygroundApp {
               ${tbl.columns.map((c) => this.#renderSchemaColRow(tbl, c)).join("")}
             </div>
             <div class="schema-starter-row">
+              <span class="schema-col-count">${tbl.columns.length} cols</span>
               <button type="button" class="btn btn-sm" data-table-starter="${escHtml(tbl.table)}">Open starter query</button>
             </div>
           `
@@ -2104,7 +2183,14 @@ class PlaygroundApp {
     }
 
     const fields = outcome?.info?.fields ?? [];
-    const maxCols = 5;
+    const maxCols = 6;
+    const hiddenColsTip =
+      fields.length > maxCols
+        ? fields
+            .slice(maxCols)
+            .map((f) => `${f.name}: ${formatTypeBadge(f.typeText ?? "").short || "Any"}`)
+            .join(", ")
+        : "";
     const colsHtml = fields.length
       ? `<span class="col-sep" aria-hidden="true">·</span>
          <div class="schema-cols-inline">
@@ -2115,7 +2201,7 @@ class PlaygroundApp {
                return `<span class="col-sig" title="${escHtml(`${f.name}: ${b.full || "Any"}`)}">${escHtml(f.name)} <span class="col-type">${escHtml(b.short)}</span></span>`;
              })
              .join(`<span class="col-sep" aria-hidden="true">·</span>`)}
-           ${fields.length > maxCols ? `<span class="col-sep" aria-hidden="true">·</span><span class="col-more">+${fields.length - maxCols} cols</span>` : ""}
+           ${fields.length > maxCols ? `<span class="col-sep" aria-hidden="true">·</span><span class="col-more" title="${escHtml(hiddenColsTip)}">+${fields.length - maxCols} cols</span>` : ""}
          </div>`
       : "";
 
@@ -2231,7 +2317,7 @@ class PlaygroundApp {
       </div>`;
     }
 
-    const showLocalBar = this.#baseTable !== null;
+    const showLocalBar = this.#baseTable !== null && this.#baseTable.numRows > 0;
     const localBarHtml = showLocalBar ? this.#renderLocalBarHtml() : `<div class="local-bar hidden" data-testid="local-bar"></div>`;
 
     this.#elPanelResults.innerHTML = `
@@ -2245,13 +2331,23 @@ class PlaygroundApp {
   }
 
   #renderLocalBarHtml(): string {
+    const total = this.#baseTable?.numRows ?? 0;
+    const shown = this.#displayTable?.numRows ?? total;
+    const active = this.#isLocalTransformActive();
     const cols = this.#baseTable?.columns ?? [];
-    const colOpts = cols
-      .map((c) => `<option value="${escHtml(c.name)}"${c.name === this.#localFilterCol ? " selected" : ""}>${escHtml(c.name)}</option>`)
-      .join("");
+    const colOpts = [
+      `<option value=""${this.#localFilterCol === "" ? " selected" : ""}>Any column</option>`,
+      ...cols.map(
+        (c) =>
+          `<option value="${escHtml(c.name)}"${c.name === this.#localFilterCol ? " selected" : ""}>${escHtml(c.name)}</option>`,
+      ),
+    ].join("");
     const sortOpts = [
-      `<option value="">(server order)</option>`,
-      ...cols.map((c) => `<option value="${escHtml(c.name)}"${c.name === this.#localSortCol ? " selected" : ""}>${escHtml(c.name)}</option>`),
+      `<option value=""${this.#localSortCol === "" ? " selected" : ""}>Query order</option>`,
+      ...cols.map(
+        (c) =>
+          `<option value="${escHtml(c.name)}"${c.name === this.#localSortCol ? " selected" : ""}>${escHtml(c.name)}</option>`,
+      ),
     ].join("");
     const opOpts: readonly (readonly [LocalOp, string])[] = [
       ["contains", "contains"],
@@ -2259,29 +2355,35 @@ class PlaygroundApp {
       ["gt", ">"],
       ["lt", "<"],
     ];
+    const effectiveOp = this.#localFilterCol ? this.#localFilterOp : "contains";
+    const placeholder = this.#localFilterCol
+      ? `filter ${this.#localFilterCol}…`
+      : `Search ${total} fetched rows…`;
 
     return `
       <div class="local-bar" data-testid="local-bar">
-        <span class="local-tag">toLocal()</span>
+        <span class="local-tag" title="Filter and re-sort these fetched rows in your browser via toLocal(table) — 0 B network">toLocal()</span>
+        <span class="local-scope">fetched rows</span>
         <span class="select-wrap">
-          <select class="local-select" id="local-col" aria-label="Filter column">${colOpts}</select>
+          <select class="local-select" id="local-col" aria-label="Filter fetched column">${colOpts}</select>
           <span class="select-caret" aria-hidden="true">▾</span>
         </span>
         <span class="select-wrap">
-          <select class="local-select" id="local-op" aria-label="Filter operator">
-            ${opOpts.map(([k, lbl]) => `<option value="${k}"${k === this.#localFilterOp ? " selected" : ""}>${lbl}</option>`).join("")}
+          <select class="local-select" id="local-op" aria-label="Filter operator"${this.#localFilterCol ? "" : " disabled"}>
+            ${opOpts.map(([k, lbl]) => `<option value="${k}"${k === effectiveOp ? " selected" : ""}>${lbl}</option>`).join("")}
           </select>
           <span class="select-caret" aria-hidden="true">▾</span>
         </span>
-        <input type="text" class="local-input" id="local-val" value="${escHtml(this.#localFilterVal)}" placeholder="filter value…">
-        <span class="local-tag" style="padding-left:6px">sort</span>
+        <input type="text" class="local-input" id="local-val" value="${escHtml(this.#localFilterVal)}" placeholder="${escHtml(placeholder)}">
+        <span class="local-scope" style="padding-left:6px">sort</span>
         <span class="select-wrap">
-          <select class="local-select" id="local-sort-col" aria-label="Sort column">${sortOpts}</select>
+          <select class="local-select" id="local-sort-col" aria-label="Sort fetched rows">${sortOpts}</select>
           <span class="select-caret" aria-hidden="true">▾</span>
         </span>
-        <button type="button" class="link-btn mono" id="local-sort-dir" title="Toggle sort direction">${this.#localSortDir}</button>
-        <span class="topbar-dot" aria-hidden="true">·</span>
-        <button type="button" class="link-btn" id="local-reset-btn">Reset</button>
+        <button type="button" class="link-btn mono${this.#localSortCol ? "" : " hidden"}" id="local-sort-dir" title="Toggle local sort direction">${this.#localSortDir}</button>
+        <span class="local-status${active ? "" : " hidden"}" id="local-status">${active ? `${shown} / ${total} · 0 B` : ""}</span>
+        <span class="topbar-dot${active ? "" : " hidden"}" id="local-reset-sep" aria-hidden="true">·</span>
+        <button type="button" class="link-btn${active ? "" : " hidden"}" id="local-reset-btn">Reset</button>
         <span class="local-err" id="local-err">${escHtml(this.#localError)}</span>
       </div>
     `;
@@ -2298,7 +2400,7 @@ class PlaygroundApp {
     colSel.addEventListener("change", () => {
       this.#localFilterCol = colSel.value;
       this.#localFilterOp = this.#defaultLocalOpForCol(colSel.value);
-      opSel.value = this.#localFilterOp;
+      this.#syncLocalBarControls();
       if (this.#localFilterVal.trim()) this.#applyLocalTransform();
     });
     opSel.addEventListener("change", () => {
@@ -2321,7 +2423,9 @@ class PlaygroundApp {
     resetBtn.addEventListener("click", () => {
       this.#displayTable = this.#baseTable;
       this.#resetLocalFilterState();
-      if (this.#baseTable) {
+      if (this.#lastQueryTelemetry) {
+        this.#setTelemetry(this.#lastQueryTelemetry);
+      } else if (this.#baseTable) {
         this.#setTelemetry({
           mode: "local",
           resultRows: this.#baseTable.numRows,
@@ -2338,6 +2442,7 @@ class PlaygroundApp {
 
     const tbl = this.#displayTable;
     const live = this.#liveOutcome;
+    const isProfile = live?.kind === "profile";
     const columns: readonly ResultColumn[] = tbl ? tbl.columns : live?.columns ?? [];
     let rows: readonly Readonly<Record<string, unknown>>[];
     if (tbl) {
@@ -2357,15 +2462,17 @@ class PlaygroundApp {
       return;
     }
 
-    const colMeta = columns.map((c) => {
+    const rawMeta = columns.map((c) => {
       const badge = formatTypeBadge(c.typeText);
       const colValues = rows.map((r) => r[c.name]);
       const uniformMidnight = badge.family === "date" && detectUniformMidnightUtc(colValues);
       const microEligible = shouldShowMicroBar(c.name, c.typeText);
       const numValues = microEligible ? colValues.map(toFiniteNumericValue) : [];
       let maxAbs = 0;
+      let finiteCount = 0;
       for (const nv of numValues) {
         if (nv !== null) {
+          finiteCount++;
           const a = Math.abs(nv);
           if (a > maxAbs) maxAbs = a;
         }
@@ -2376,37 +2483,54 @@ class PlaygroundApp {
         right: badge.family === "num",
         uniformMidnight,
         microEligible,
-        showBar: microEligible && rows.length >= 2 && maxAbs > 0,
+        canShowBar: microEligible && finiteCount >= 2 && maxAbs > 0,
         numValues,
         maxAbs,
       };
     });
 
-    // Optional Tufte time-series header sparklines when rows >= 4, 1 temporal col, 1-2 numeric metric cols
+    // Only draw inline micro-bars when <= 4 numeric metric columns qualify (keeps wide financial OHLC tables clean)
+    const barColCount = rawMeta.filter((m) => m.canShowBar).length;
+    const allowBars = barColCount >= 1 && barColCount <= 4;
+    const colMeta = rawMeta.map((m) => ({
+      ...m,
+      showBar: allowBars && m.canShowBar,
+    }));
+
+    // Optional Tufte time-series header sparklines ONLY when rows >= 4, 1 temporal col is monotonically ordered,
+    // and 1-2 numeric metric cols exist (never reverse or draw sparklines on non-time-ordered leaderboards).
     const sparklines = new Map<string, string>();
     if (rows.length >= 4) {
       const temporalCols = colMeta.filter((m) => m.badge.family === "date");
       const metricCols = colMeta.filter((m) => m.microEligible);
       if (temporalCols.length === 1 && metricCols.length >= 1 && metricCols.length <= 2) {
         const tCol = temporalCols[0]!.col;
-        let firstT: string | null = null;
-        let lastT: string | null = null;
+        const times: string[] = [];
         for (const r of rows) {
           const v = r[tCol.name];
           if (v === null || v === undefined) continue;
-          const s = formatCellDisplay(v, tCol.typeText, tCol.name).raw;
-          if (firstT === null) firstT = s;
-          lastT = s;
+          times.push(formatCellDisplay(v, tCol.typeText, tCol.name).raw);
         }
-        const descending = firstT !== null && lastT !== null && firstT > lastT;
-        for (const m of metricCols) {
-          const series: number[] = [];
-          for (const nv of m.numValues) {
-            if (nv !== null) series.push(nv);
+        if (times.length >= 4) {
+          let nonDecreasing = true;
+          let nonIncreasing = true;
+          for (let i = 1; i < times.length; i++) {
+            if (times[i]! < times[i - 1]!) nonDecreasing = false;
+            if (times[i]! > times[i - 1]!) nonIncreasing = false;
           }
-          if (descending) series.reverse();
-          const svg = renderHeaderSparklineSvg(series);
-          if (svg) sparklines.set(m.col.name, svg);
+          const hasSpan = times[0] !== times[times.length - 1];
+          if (hasSpan && (nonDecreasing || nonIncreasing)) {
+            const descending = nonIncreasing && !nonDecreasing;
+            for (const m of metricCols) {
+              const series: number[] = [];
+              for (const nv of m.numValues) {
+                if (nv !== null) series.push(nv);
+              }
+              if (descending) series.reverse();
+              const svg = renderHeaderSparklineSvg(series);
+              if (svg) sparklines.set(m.col.name, svg);
+            }
+          }
         }
       }
     }
@@ -2450,7 +2574,10 @@ class PlaygroundApp {
             const disp = formatCellDisplay(row[col.name], col.typeText, col.name);
             const cls = disp.align === "right" ? ' class="align-right"' : "";
             let inner: string;
-            if (disp.kind === "null") {
+            if (isProfile && col.name === "type" && typeof row[col.name] === "string") {
+              const compactType = formatTypeBadge(row[col.name] as string).short;
+              inner = `<span class="cell-enum">${escHtml(compactType)}</span>`;
+            } else if (disp.kind === "null") {
               inner = `<span class="cell-null">null</span>`;
             } else if (disp.kind === "nan") {
               inner = `<span class="cell-nan">NaN</span>`;
@@ -2484,10 +2611,16 @@ class PlaygroundApp {
 
   #renderErrorBox(err: NonNullable<LiveRunOutcome["error"]>, showOfflineSwitch: boolean): string {
     const isBudget = err.code === "E-BUDGET";
+    const codePrefix = `${err.code}: `;
+    let cleanMsg = err.message.startsWith(codePrefix) ? err.message.slice(codePrefix.length) : err.message;
+    const suggestion = err.suggestion?.trim() ?? "";
+    if (suggestion && cleanMsg.includes(suggestion)) {
+      cleanMsg = cleanMsg.replace(suggestion, "").replace(/\s+$/, "");
+    }
     const estHtml = err.estimate
       ? `<div class="error-estimate">EXPLAIN ESTIMATE: ${escHtml(err.estimate.rows.toLocaleString("en-US"))} rows · ${escHtml(err.estimate.marks.toLocaleString("en-US"))} marks · ${err.estimate.parts} parts</div>`
       : "";
-    const sugHtml = err.suggestion ? `<div class="error-suggestion">${escHtml(err.suggestion)}</div>` : "";
+    const sugHtml = suggestion ? `<div class="error-suggestion">${escHtml(suggestion)}</div>` : "";
     const offlineBtnHtml = showOfflineSwitch
       ? `<div class="error-actions"><button type="button" class="btn" data-testid="switch-offline-btn" id="switch-offline-btn">Switch to Offline Snapshot</button></div>`
       : "";
@@ -2496,7 +2629,7 @@ class PlaygroundApp {
         <div class="error-head">
           <span class="error-code">${escHtml(err.code)}</span>
         </div>
-        <div class="error-msg">${escHtml(err.message)}</div>
+        <div class="error-msg">${escHtml(cleanMsg)}</div>
         ${estHtml}
         ${sugHtml}
         ${offlineBtnHtml}
@@ -2867,7 +3000,12 @@ class PlaygroundApp {
     }
 
     if (live) {
-      blocks.push(`// Output (${formatElapsedMs(live.elapsedMs)})\n${live.consoleText}`);
+      const serverMs = live.stats?.elapsedMs;
+      const timing =
+        serverMs !== undefined && Number.isFinite(serverMs)
+          ? `${formatElapsedMs(serverMs)} server · ${formatElapsedMs(live.elapsedMs)} round-trip`
+          : formatElapsedMs(live.elapsedMs);
+      blocks.push(`// Output (${timing})\n${live.consoleText}`);
     }
 
     if (this.#doctorReport) {
