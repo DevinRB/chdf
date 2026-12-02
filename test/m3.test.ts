@@ -740,6 +740,50 @@ test("§4.4, §4.5, §11.1, §11.2, L6/overflow [fixture]: live ClickHouse integ
       assert.equal(second.meta.cache, "memory");
       assert.equal(second.numRows, 8);
 
+      // 5. Live Connection.observe() & connect({ observe: "auto" }) (§4.5, L2, L14/observed).
+      assert.equal(conn.info().tables.find((t) => t.table === "trades")?.observedAt, undefined);
+      const observedConn = await conn.observe([{ database: dbName, table: "trades" }]);
+      assert.notEqual(observedConn, conn);
+      assert.equal(observedConn.catalogVersion, conn.catalogVersion);
+      // Original connection remains unchanged and frozen (L2).
+      assert.equal(conn.info().tables.find((t) => t.table === "trades")?.observedAt, undefined);
+      assert.ok(typeof observedConn.info().tables.find((t) => t.table === "trades")?.observedAt === "string");
+      assert.equal(observedConn.info().tables.find((t) => t.table === "issues")?.observedAt, undefined);
+
+      const obsTrades = (observedConn.db as Record<string, Record<string, any>>)[dbName]!["trades"]!;
+      const venueField = obsTrades.info().fields.find((f: any) => f.name === "venue");
+      assert.equal(venueField.domain.list?.standing, "observed");
+      assert.equal(venueField.domain.list?.observed?.complete, true);
+      assert.deepEqual(
+        venueField.domain.list?.values.map((v: any) => v.value),
+        ["ARCA", "BATS", "NYSE", null],
+      );
+      assert.equal(venueField.domain.range?.standing, "observed");
+      assert.equal(venueField.domain.range?.min, "ARCA");
+      assert.equal(venueField.domain.range?.max, "NYSE");
+      // Closed Enum domain stays closed.
+      const sideField = obsTrades.info().fields.find((f: any) => f.name === "side");
+      assert.equal(sideField.domain.list?.standing, "closed");
+      // Complete observation advises A-VALUE-OUTSIDE for unseen values and compiles to identical SQL.
+      assert.deepEqual(obsTrades.filter((r: any) => r.venue.eq("IEX")).advise().map((a: any) => a.code), ["A-VALUE-OUTSIDE"]);
+      assert.deepEqual(obsTrades.filter((r: any) => r.venue.eq("NYSE")).advise(), []);
+      assert.deepEqual(obsTrades.filter((r: any) => r.venue.eq("IEX")).sql(), trades.filter((r: any) => r.venue.eq("IEX")).sql());
+
+      // Tight discoveryRows bound marks observation incomplete (complete: false) -> NO A-VALUE-OUTSIDE.
+      const boundedConn = await conn.observe([{ database: dbName, table: "trades" }], { budget: { discoveryRows: 3 } });
+      const bTrades = (boundedConn.db as Record<string, Record<string, any>>)[dbName]!["trades"]!;
+      assert.equal(bTrades.info().fields.find((f: any) => f.name === "venue")?.domain.list?.observed?.complete, false);
+      assert.deepEqual(bTrades.filter((r: any) => r.venue.eq("IEX")).advise(), []);
+
+      // connect({ observe: "auto" }) observes up to budget.discoveryTables automatically.
+      const autoConn = await connect({ url: liveUrl, databases: [dbName], observe: "auto", budget: { discoveryTables: 1 } });
+      try {
+        const obsTables = autoConn.info().tables.filter((t) => t.observedAt !== undefined);
+        assert.equal(obsTables.length, 1);
+      } finally {
+        await autoConn.disconnect();
+      }
+
       // Offline dogfood catalog snapshot check (sanity check snapshot loads & exposes sorting keys).
       assert.ok(dogfoodSnapshot.tables.length >= 4);
     } finally {
@@ -748,4 +792,108 @@ test("§4.4, §4.5, §11.1, §11.2, L6/overflow [fixture]: live ClickHouse integ
   } finally {
     await execHttp(`DROP DATABASE IF EXISTS ${dbName}`);
   }
+});
+
+/** Encode one RowBinaryWithNamesAndTypes row for Connection.observe() mock tests. */
+function rbObserveStringCol(rows: bigint, nulls: bigint, dist: bigint, vals: readonly string[], minVal: string | null, maxVal: string | null): Uint8Array {
+  const cols = [
+    ["_chdf_rows", "UInt64"],
+    ["_chdf_null_0", "UInt64"],
+    ["_chdf_dist_0", "UInt64"],
+    ["_chdf_vals_0", "Array(String)"],
+    ["_chdf_min_0", "Nullable(String)"],
+    ["_chdf_max_0", "Nullable(String)"],
+  ] as const;
+  const bytes: number[] = [cols.length];
+  for (const [n] of cols) bytes.push(...strBytes(n));
+  for (const [, ty] of cols) bytes.push(...strBytes(ty));
+  bytes.push(...u64Bytes(rows), ...u64Bytes(nulls), ...u64Bytes(dist));
+  bytes.push(...leb(vals.length));
+  for (const v of vals) bytes.push(...strBytes(v));
+  if (minVal === null) bytes.push(1);
+  else bytes.push(0, ...strBytes(minVal));
+  if (maxVal === null) bytes.push(1);
+  else bytes.push(0, ...strBytes(maxVal));
+  return new Uint8Array(bytes);
+}
+
+test("§4.5, L2, L14/observed [fixture]: Connection.observe() and connect({ observe: 'auto' }) stamp identity/completeness, preserve immutability, enforce bounds, and handle failures safely", async () => {
+  const baseSnap = mockSnapshot("4");
+  const keys = { sorting: false, primary: false, partition: false, sampling: false };
+  const tables = baseSnap.tables.map((tb) => ({
+    ...tb,
+    columns: [
+      ...tb.columns,
+      { name: "venue", position: 5, typeText: "String", dtype: { kind: "string" as const }, keys, domain: {} },
+    ],
+  }));
+  const snap: CatalogSnapshot = { ...baseSnap, catalogVersion: versionOf(tables), tables };
+  const executed: string[] = [];
+  let rowCount = 4n;
+  let shouldFail = false;
+  const makeTransport = (kind: "mock" | "endpoint" = "mock"): Transport => ({
+    kind,
+    probe: async () => ({ capabilities: defaultCapabilities(), catalog: snap }),
+    execute: async (req: TransportRequest) => {
+      executed.push((req.query as CompiledQuery).sql);
+      if (shouldFail) throw new ChdfError("E-SERVER", "permission denied");
+      const bytes = rbObserveStringCol(rowCount, 0n, 2n, ["ARCA", "NYSE"], "ARCA", "NYSE");
+      return {
+        codec: "row_binary",
+        batches: (async function* () { yield bytes; })(),
+      };
+    },
+  });
+
+  const conn = buildConnection(snap, defaultCapabilities(), makeTransport(), {
+    auth: { basic: { user: "alice", password: "secret" } },
+    now: () => "2026-12-01T10:00:00Z",
+  });
+
+  // Explicit observe() returns a new frozen Connection and leaves original untouched (L2).
+  const observedConn = await conn.observe([{ database: "market", table: "trades" }], { columns: ["venue"] });
+  assert.equal(executed.length, 1);
+  assert.ok(executed[0]!.includes("groupUniqArray(1001)"));
+  assert.equal(conn.info().tables[0]!.observedAt, undefined);
+  assert.equal(observedConn.info().tables[0]!.observedAt, "2026-12-01T10:00:00Z");
+  assert.equal(observedConn.catalogVersion, conn.catalogVersion);
+  assert.ok(Object.isFrozen(observedConn) && Object.isFrozen(observedConn.db));
+
+  const venueField = (observedConn.db as Record<string, Record<string, any>>)["market"]!["trades"]!.info().fields.find((f: any) => f.name === "venue");
+  assert.equal(venueField.domain.list.standing, "observed");
+  assert.deepEqual(venueField.domain.list.observed, { at: "2026-12-01T10:00:00Z", identity: "basic:alice", complete: true });
+  assert.deepEqual(
+    (observedConn.db as Record<string, Record<string, any>>)["market"]!["trades"]!.filter((r: any) => r.venue.eq("IEX")).advise().map((a: any) => a.code),
+    ["A-VALUE-OUTSIDE"],
+  );
+  assert.deepEqual(
+    (observedConn.db as Record<string, Record<string, any>>)["market"]!["trades"]!.filter((r: any) => r.venue.eq("NYSE")).advise(),
+    [],
+  );
+
+  // Bounded read reaching discoveryRows marks complete: false and stays silent on advise().
+  rowCount = 2n;
+  const partialConn = await conn.observe([{ database: "market", table: "trades" }], { columns: ["venue"], budget: { discoveryRows: 2 } });
+  const partialField = (partialConn.db as Record<string, Record<string, any>>)["market"]!["trades"]!.info().fields.find((f: any) => f.name === "venue");
+  assert.equal(partialField.domain.list.observed.complete, false);
+  assert.deepEqual((partialConn.db as Record<string, Record<string, any>>)["market"]!["trades"]!.filter((r: any) => r.venue.eq("IEX")).advise(), []);
+
+  // Error checks: unknown table/column -> E-NAME, bad input -> E-TYPE, disconnected -> E-OFFLINE.
+  assert.equal((await refusalAsync(() => conn.observe([{ database: "market", table: "nope" }]))).code, "E-NAME");
+  assert.equal((await refusalAsync(() => conn.observe([{ database: "market", table: "trades" }], { columns: ["nope"] }))).code, "E-NAME");
+  assert.equal((await refusalAsync(() => (conn as any).observe("bad"))).code, "E-TYPE");
+
+  // connect({ observe: "auto" }) skips endpoint transport and never fails connect() on query error.
+  executed.length = 0;
+  const endpointConn = await connect({ url: "https://api.example.invalid", transport: makeTransport("endpoint"), observe: "auto" });
+  assert.equal(executed.length, 0);
+  assert.equal(endpointConn.info().tables[0]!.observedAt, undefined);
+
+  shouldFail = true;
+  const resilientConn = await connect({ url: "http://127.0.0.1:8123", transport: makeTransport("mock"), observe: "auto" });
+  assert.equal(resilientConn.info().tables[0]!.observedAt, undefined);
+
+  // Disconnected connection refuses observe() with E-OFFLINE.
+  await conn.disconnect();
+  assert.equal((await refusalAsync(() => conn.observe([]))).code, "E-OFFLINE");
 });

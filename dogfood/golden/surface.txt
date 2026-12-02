@@ -256,7 +256,7 @@ built     Connection.attach
 built     Connection.view
 built     Connection.query
 built     Connection.inline
-specified Connection.observe           M3 #47
+built     Connection.observe
 built     Connection.doctor
 built     Connection.disconnect
 built     SealedClient.manifest

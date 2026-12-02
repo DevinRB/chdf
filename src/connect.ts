@@ -16,9 +16,11 @@ import type {
   Connection,
   DescribeOptions,
   DoctorReport,
+  DomainValue,
   Estimate,
   ExecOptions,
   Ledger,
+  Observations,
   OverflowMode,
   Profile,
   QueryBudget,
@@ -26,6 +28,7 @@ import type {
   ResultMeta,
   RoleOverlay,
   Table as ResultTable,
+  TableName,
   Transport,
   ValueItem,
   ValueList,
@@ -33,6 +36,7 @@ import type {
 } from "../spec/contracts.ts";
 import {
   DEFAULT_DISCOVERY_ROWS,
+  DEFAULT_DISCOVERY_TABLES,
   MemoryCache,
   identityOfAuth,
   serializeCacheKey,
@@ -431,6 +435,7 @@ export function buildConnection(
     readonly endpoint?: string;
     readonly identity?: string;
     readonly auth?: Auth;
+    readonly observe?: "explicit" | "auto";
   } = {},
 ): Connection {
   const baseBudget: QueryBudget = options.budget ? validateBudget(options.budget) : Object.freeze({});
@@ -444,6 +449,8 @@ export function buildConnection(
   const valuesCache = new MemoryCache<ValueList>(cacheOpts.memoryBytes);
   const describeCache = new MemoryCache<Profile>(cacheOpts.memoryBytes);
   const nowClock = options.now ?? (() => new Date().toISOString());
+  const autoObserve = options.observe === "auto" && transport.kind !== "endpoint";
+  let autoObservedCount = 0;
   let disconnected = false;
   let inlineSeq = 0;
 
@@ -1106,8 +1113,131 @@ export function buildConnection(
     },
   };
 
+  const OBSERVE_LIMIT = 1000;
+
+  async function observeOneTable(
+    tblFrame: Table,
+    tableInfo: CatalogSnapshot["tables"][number],
+    opts?: ExecOptions & { readonly columns?: readonly string[] },
+  ): Promise<readonly Observations[]> {
+    const dimNames = new Set((tblFrame.roles().roles.dimensions ?? []).map(([name]) => name));
+    let targetCols = tableInfo.columns;
+    if (opts?.columns !== undefined) {
+      if (!Array.isArray(opts.columns) || !opts.columns.length) {
+        fail("E-TYPE", "observe({ columns }) must be a non-empty array of column names.");
+      }
+      const byName = new Map(tableInfo.columns.map((c) => [c.name, c]));
+      targetCols = opts.columns.map((name) => {
+        if (typeof name !== "string") fail("E-TYPE", "observe({ columns }) entries must be strings.");
+        return byName.get(name) ?? fail("E-NAME", `Table ${tableInfo.database}.${tableInfo.table} has no column ${JSON.stringify(name)}.`, { suggestion: `Available columns: ${tableInfo.columns.map((c) => c.name).join(", ")}.` });
+      });
+    } else {
+      targetCols = tableInfo.columns.filter((col) => {
+        const core = unwrapDtype(col.dtype);
+        if (/^(enum|bool|array|map|tuple|opaque)$/.test(core.kind)) return false;
+        return dimNames.has(col.name) || col.dtype.kind === "lowCardinality" || core.kind === "string" || (core.kind === "int" && core.bits <= 64);
+      });
+    }
+    if (!targetCols.length) return [];
+
+    const budget = mergeBudget(opts?.budget);
+    const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
+    const base = boundFrame(tblFrame, discoveryRows);
+    const nowIso = nowClock();
+    const compiled = compileForExec(base, "row_binary", nowIso);
+    const settings = buildSettings(compiled, budget, true);
+
+    const exprs: string[] = ["count() AS `_chdf_rows`"];
+    targetCols.forEach((col, i) => {
+      const ref = `_chdf_o.${quoteIdent(col.name)}`;
+      const core = unwrapDtype(col.dtype);
+      exprs.push(`countIf(isNull(${ref})) AS \`_chdf_null_${i}\``);
+      exprs.push(`uniq(${ref}) AS \`_chdf_dist_${i}\``);
+      if (!/^(array|map|tuple|opaque)$/.test(core.kind)) {
+        exprs.push(`groupUniqArray(${OBSERVE_LIMIT + 1})(${ref}) AS \`_chdf_vals_${i}\``);
+      }
+      if (isOrderable(core)) {
+        const vRef = core.kind === "float" ? `if(isNaN(${ref}), NULL, ${ref})` : ref;
+        exprs.push(`minOrNull(${vRef}) AS \`_chdf_min_${i}\``, `maxOrNull(${vRef}) AS \`_chdf_max_${i}\``);
+      }
+    });
+
+    const sqlText = `SELECT ${exprs.join(", ")} FROM (${compiled.sql}) AS _chdf_o`;
+    const execQuery: CompiledQuery = { ...compiled, sql: sqlText, wireSql: `${sqlText} FORMAT RowBinaryWithNamesAndTypes`, codec: "row_binary", settings } as unknown as CompiledQuery;
+
+    const { value } = await scheduler.run(
+      async (signal) => {
+        await runChecks(transport, compiled.checks, signal);
+        const queryId = makeQueryId();
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, tblFrame, signal);
+        const wireInfo = responseMeta.get(response);
+        const raw = decodeRowBinaryRaw(bytes);
+        verifyRowCount(response, raw.rows);
+        const byCol = new Map(raw.columns.map((c) => [c.info.name, c]));
+        const readCell = (name: string): unknown => {
+          const c = byCol.get(name);
+          return !c || raw.rows === 0 || (c.validity && (c.validity[0]! & 1) === 0) ? null : c.readValue(0);
+        };
+        const readCount = (name: string): bigint => BigInt((readCell(name) as bigint | number | null) ?? 0);
+        const rows = readCount("_chdf_rows");
+        const baseMeta = makeMetaShared(queryId, base, compiled, wireInfo);
+        const boundHit = rows >= BigInt(discoveryRows) || (wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows));
+
+        return targetCols.map((col, i): Observations => {
+          const core = unwrapDtype(col.dtype);
+          const nulls = readCount(`_chdf_null_${i}`);
+          const distCount = readCount(`_chdf_dist_${i}`);
+          const minVal = isOrderable(core) ? canonicalTextValue(readCell(`_chdf_min_${i}`)) : null;
+          const maxVal = isOrderable(core) ? canonicalTextValue(readCell(`_chdf_max_${i}`)) : null;
+
+          let values: readonly DomainValue[] | undefined;
+          let listCut = false;
+          if (!/^(array|map|tuple|opaque)$/.test(core.kind)) {
+            const rawVals = readCell(`_chdf_vals_${i}`) as readonly unknown[] | null;
+            const seen = new Set<string>();
+            if (Array.isArray(rawVals)) {
+              if (rawVals.length > OBSERVE_LIMIT) listCut = true;
+              for (const v of rawVals) {
+                const text = canonicalTextValue(v);
+                if (text !== null) seen.add(text);
+              }
+            }
+            const sorted = [...seen].sort().slice(0, OBSERVE_LIMIT);
+            const items: DomainValue[] = sorted.map((v) => F({ value: v as CanonicalText }));
+            if (nulls > 0n) items.push(F({ value: null }));
+            values = F(items);
+          }
+
+          const colComplete = discoveryComplete(baseMeta, true, boundHit || listCut, tblFrame, wireInfo, discoveryRows);
+          const range = minVal !== null || maxVal !== null
+            ? F({ ...(minVal !== null ? { min: minVal } : {}), ...(maxVal !== null ? { max: maxVal } : {}) })
+            : undefined;
+          return F({
+            database: tableInfo.database,
+            table: tableInfo.table,
+            column: col.name,
+            observed: F({ at: nowIso, identity, complete: colComplete }),
+            ...(values !== undefined ? { values } : {}),
+            ...(range ? { range } : {}),
+            distinct: F({ count: String(distCount) as CanonicalText, exact: false }),
+            nulls: String(nulls) as CanonicalText,
+          });
+        });
+      },
+      { slot: opts?.slot, signal: opts?.signal },
+    );
+    return value;
+  }
+
+  const mergeObservations = (prev: readonly Observations[] | undefined, added: readonly Observations[]): readonly Observations[] => {
+    const byKey = new Map<string, Observations>();
+    for (const o of prev ?? []) byKey.set(`${o.database}\0${o.table}\0${o.column}`, o);
+    for (const o of added) byKey.set(`${o.database}\0${o.table}\0${o.column}`, o);
+    return F([...byKey.values()]);
+  };
+
   // Build underlying offline Catalog and attach our executor to every table and derived frame.
-  const wrapCatalog = (cat: Catalog, roles?: readonly RoleOverlay[]): Connection => {
+  const wrapCatalog = (curSnapshot: CatalogSnapshot, cat: Catalog, roles?: readonly RoleOverlay[]): Connection => {
     const db = Object.create(null) as Record<string, Record<string, Table | UnopenedTable>>;
     const baseDb = cat.db as unknown as Record<string, Record<string, Table>>;
     for (const dbName of Object.keys(baseDb)) {
@@ -1120,6 +1250,7 @@ export function buildConnection(
       db[dbName] = Object.freeze(tblMap);
     }
     const frozenDb = Object.freeze(db);
+    const tableInfoByKey = new Map(curSnapshot.tables.map((tb) => [`${tb.database}\0${tb.table}`, tb]));
 
     const conn: Record<string, unknown> = {
       db: frozenDb,
@@ -1137,8 +1268,23 @@ export function buildConnection(
           const pulled = await introspectSnapshot(transport, capabilities, [dbStr]);
           const found = pulled.tables.find((tb) => tb.database === dbStr && tb.table === tblStr);
           if (!found) fail("E-NAME", `Table ${dbStr}.${tblStr} was not found on the server.`);
-          const subCat = buildCatalog(pulled) as Catalog;
-          const opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
+          let subSnap: CatalogSnapshot = pulled;
+          let subCat = buildCatalog(subSnap) as Catalog;
+          let opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
+          const maxTables = baseBudget.discoveryTables ?? DEFAULT_DISCOVERY_TABLES;
+          if (autoObserve && autoObservedCount < maxTables) {
+            autoObservedCount++;
+            try {
+              const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec), found);
+              if (obs.length) {
+                subSnap = { ...pulled, observations: obs };
+                subCat = buildCatalog(subSnap) as Catalog;
+                opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
+              }
+            } catch {
+              // §4.5: automatic observation never fails open(); leave table unobserved on error.
+            }
+          }
           return new Table(opened.database, opened.table, opened.cols, exec);
         });
       }),
@@ -1147,7 +1293,7 @@ export function buildConnection(
 
       annotate: takes("annotate", 1, (overlays: unknown) => {
         const nextCat = (cat.annotate as (o: unknown) => Catalog)(overlays);
-        return wrapCatalog(nextCat, [...(roles ?? []), ...((overlays as readonly RoleOverlay[]) ?? [])]);
+        return wrapCatalog(curSnapshot, nextCat, [...(roles ?? []), ...((overlays as readonly RoleOverlay[]) ?? [])]);
       }),
 
       info: takes("info", 0, () => cat.info()),
@@ -1208,7 +1354,32 @@ export function buildConnection(
         );
       }),
 
-      observe: () => notYet("Connection.observe()"),
+      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress columns", async (rawTables: unknown, rawOptions?: ExecOptions & { readonly columns?: readonly string[] }): Promise<Connection> => {
+        checkConnected();
+        if (!Array.isArray(rawTables)) fail("E-TYPE", "observe() takes an array of { database, table } entries.");
+        const targets: TableName[] = rawTables.map((entry, idx) => {
+          if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+            fail("E-TYPE", `observe() entry ${idx} must be a { database, table } object.`);
+          }
+          const rec = entry as Record<string, unknown>;
+          return { database: userName(rec["database"], "A database"), table: userName(rec["table"], "A table") };
+        });
+        const collected: Observations[] = [];
+        for (const target of targets) {
+          const tblInfo = tableInfoByKey.get(`${target.database}\0${target.table}`);
+          const tblFrame = target.database in frozenDb ? frozenDb[target.database]![target.table] : undefined;
+          if (!tblInfo || !(tblFrame instanceof Table)) {
+            fail("E-NAME", `The catalog has no table ${JSON.stringify(target.table)} in ${JSON.stringify(target.database)} to observe.`, { suggestion: "Observe a table present in the connection's catalog." });
+          }
+          const obs = await observeOneTable(tblFrame, tblInfo, rawOptions);
+          collected.push(...obs);
+        }
+        const nextSnapshot: CatalogSnapshot = collected.length
+          ? { ...curSnapshot, observations: mergeObservations(curSnapshot.observations, collected) }
+          : curSnapshot;
+        const nextCat = buildCatalog(nextSnapshot, roles ? { roles } : undefined) as Catalog;
+        return wrapCatalog(nextSnapshot, nextCat, roles);
+      }),
 
       doctor: takes("doctor", 0, (): DoctorReport => buildDoctorReport(capabilities)),
 
@@ -1226,7 +1397,7 @@ export function buildConnection(
     return Object.freeze(conn) as unknown as Connection;
   };
 
-  return wrapCatalog(baseCat, options.roles);
+  return wrapCatalog(snapshot, baseCat, options.roles);
 }
 
 /** Connect to a ClickHouse server, probe its capabilities, and return a `Connection` (§4.1, §9.1). */
@@ -1235,6 +1406,9 @@ export function connectImpl(options: unknown): Promise<Connection> {
     fail("E-TYPE", "connect() takes an options record with { url }.");
   }
   const opts = options as ConnectOptions;
+  if (opts.observe !== undefined && opts.observe !== "explicit" && opts.observe !== "auto") {
+    fail("E-TYPE", `connect({ observe }) must be "explicit" or "auto", not ${String(opts.observe)}.`);
+  }
   const validatedBudget = opts.budget !== undefined ? validateBudget(opts.budget) : undefined;
   const validatedCache = opts.cache !== undefined ? validateCacheOptions(opts.cache) : undefined;
   const transport =
@@ -1251,7 +1425,7 @@ export function connectImpl(options: unknown): Promise<Connection> {
       opts.snapshot ??
       probed.catalog ??
       (await introspectSnapshot(transport, probed.capabilities, opts.databases));
-    return buildConnection(snapshot, probed.capabilities, transport, {
+    let conn = buildConnection(snapshot, probed.capabilities, transport, {
       ...(opts.roles ? { roles: opts.roles } : {}),
       ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
       ...(opts.databases ? { databases: opts.databases } : {}),
@@ -1259,7 +1433,21 @@ export function connectImpl(options: unknown): Promise<Connection> {
       ...(validatedCache ? { cache: validatedCache } : {}),
       ...(opts.url ? { endpoint: opts.url } : {}),
       ...(opts.auth ? { auth: opts.auth } : {}),
+      ...(opts.observe ? { observe: opts.observe } : {}),
     });
+    if (opts.observe === "auto" && transport.kind !== "endpoint") {
+      const already = new Set((snapshot.observations ?? []).map((o) => `${o.database}\0${o.table}`));
+      const maxTables = validatedBudget?.discoveryTables ?? DEFAULT_DISCOVERY_TABLES;
+      const toObserve = snapshot.tables.filter((tb) => !already.has(`${tb.database}\0${tb.table}`)).slice(0, maxTables);
+      for (const tb of toObserve) {
+        try {
+          conn = await conn.observe([{ database: tb.database, table: tb.table }]);
+        } catch {
+          // §4.5: automatic reads never fail the connection; leave table unobserved on error.
+        }
+      }
+    }
+    return conn;
   })();
 }
 

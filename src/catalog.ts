@@ -17,13 +17,13 @@
 // (pull.ts), which the core does not carry. Here a declared list arrives as the
 // column's `domain`, and becomes the suggestions of its type.
 
-import type { CatalogSnapshot, ChDtype, ColumnInfo, Roles, TableRoles } from "../spec/contracts.ts";
+import type { CatalogSnapshot, ChDtype, ColumnInfo, Observations, Roles, TableRoles } from "../spec/contracts.ts";
 import { fnName, serverFunctions, type Functions } from "./classify.ts";
 import { fail, nearest } from "./errors.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
 import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, walk, type Type } from "./load.ts";
-import { catalogInfo, described } from "./info.ts";
+import { catalogInfo, described, observed } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { registerCatalogSemantics } from "./semantics.ts";
 import { sourceKey, type Col } from "./sql.ts";
@@ -207,6 +207,8 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
   let catalogVersion: string;
   let dictionaries: CatalogSnapshot["dictionaries"];
   let functions: Functions | undefined;
+  const obsByTable = new Map<string, Map<string, Observations>>();
+  const obsAtByTable = new Map<string, string>();
   try {
     const read = walk<CatalogSnapshot>(snapshot, SNAPSHOT, MAX_ENTRIES, MAX_DEPTH, READ);
     const pulled = read.pulledAt.slice(0, 10);
@@ -259,6 +261,14 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
         for (const [, rightKey] of rel.on) if (!target.names.has(rightKey)) refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} on unknown target column ${JSON.stringify(rightKey)}`);
       }
     }
+    for (const obs of read.observations ?? []) {
+      const key = sourceKey(obs.database, obs.table);
+      let perCol = obsByTable.get(key);
+      if (!perCol) obsByTable.set(key, (perCol = new Map()));
+      perCol.set(obs.column, obs);
+      const prevAt = obsAtByTable.get(key);
+      if (!prevAt || obs.observed.at > prevAt) obsAtByTable.set(key, obs.observed.at);
+    }
     catalogVersion = read.catalogVersion;
     dictionaries = read.dictionaries;
     const listed = read.functions;
@@ -269,7 +279,7 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     const size = why.startsWith("more than");
     return fail(size ? "E-CATALOG-SIZE" : "E-IR", `The snapshot was refused: ${why}.`, { suggestion: size ? "Pull fewer databases into the snapshot." : "Write the snapshot again with this version's chdf pull." });
   }
-  return model(tables, catalogVersion, dictionaries, functions, new Map(), options?.roles);
+  return model(tables, catalogVersion, dictionaries, functions, obsByTable, obsAtByTable, new Map(), options?.roles);
 }
 
 /** Explicit-stack check rejecting raw SQL fragment nodes inside snapshot-stored expressions (L8, L11, L13). */
@@ -293,7 +303,16 @@ function hasRaw(root: unknown): boolean {
  * The model of the tables, with `more` roles declared over the ones `declared` before (contracts: `Catalog`). A table
  * with roles of its own declared here is made again, so that the catalog it was taken from keeps the roles it had.
  */
-function model(tables: readonly Described[], catalogVersion: string, dictionaries: CatalogSnapshot["dictionaries"], functions: Functions | undefined, declared: ReadonlyMap<Described, readonly Roles[]>, more: unknown): unknown {
+function model(
+  tables: readonly Described[],
+  catalogVersion: string,
+  dictionaries: CatalogSnapshot["dictionaries"],
+  functions: Functions | undefined,
+  obsByTable: ReadonlyMap<string, ReadonlyMap<string, Observations>>,
+  obsAtByTable: ReadonlyMap<string, string>,
+  declared: ReadonlyMap<Described, readonly Roles[]>,
+  more: unknown,
+): unknown {
   const overlays = new Map(declared);
   if (more !== undefined) for (const [table, roles] of overlaid(more, tables)) overlays.set(table, [...(overlays.get(table) ?? []), ...roles]);
   const db = Object.create(null) as Record<string, Record<string, Table>>;
@@ -306,8 +325,11 @@ function model(tables: readonly Described[], catalogVersion: string, dictionarie
       const why = declareRoles(cols, table.names, table.roles, over);
       if (why) fail(why.startsWith("a role on") ? "E-NAME" : "E-TYPE", `The roles declared for ${table.database}.${table.table} do not fit it: ${why}.`, why.startsWith("a role on") ? { suggestion: "Name a column of the table." } : { suggestion: "Declare eventTime with it." });
     }
-    sources.set(sourceKey(table.database, table.table), cols);
+    const key = sourceKey(table.database, table.table);
+    sources.set(key, cols);
     described.set(cols, table.read);
+    const tableObs = obsByTable.get(key);
+    if (tableObs) observed.set(cols, tableObs);
     if (functions) serverFunctions.set(cols, functions);
     (db[table.database] ??= Object.create(null) as Record<string, Table>)[table.table] = new Table(table.database, table.table, cols);
   }
@@ -330,9 +352,9 @@ function model(tables: readonly Described[], catalogVersion: string, dictionarie
       return new Fr(root, bound.cols, sources, new Map(), undefined, quantize ? { quantize } : undefined, bound.facts, bound.proof);
     }),
     /** This catalog with more roles declared: a new one, and this one as it was (spec §8). */
-    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, dictionaries, functions, overlays, more ?? null)),
+    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, dictionaries, functions, obsByTable, obsAtByTable, overlays, more ?? null)),
     /** Every table and dictionary the snapshot describes (spec §4.4). No request. */
-    info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries)),
+    info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries, obsAtByTable)),
   });
   registerCatalogSemantics(built, Object.freeze(tables.map((table) => table.read)));
   return built;

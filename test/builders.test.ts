@@ -535,6 +535,7 @@ test("issue #154: every member that is built refuses one argument more than its 
     "Connection.view": [() => syncMockConnection(snapshot), "probe.active", { x: 1 }],
     "Connection.query": [() => syncMockConnection(snapshot), sql`SELECT 1`],
     "Connection.inline": [() => syncMockConnection(snapshot), [{ a: 1 }], { a: t.Int32 }],
+    "Connection.observe": [() => syncMockConnection(snapshot), []],
     "Connection.doctor": [() => syncMockConnection(snapshot)],
     "Connection.disconnect": [() => syncMockConnection(snapshot)],
     "Table.col": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), "n"],

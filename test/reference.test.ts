@@ -166,6 +166,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Connection.view": "a parameterized server view, which only a live server defines: test/wire.test.ts pins its SQL",
   "Connection.query": "a raw SQL query source, which only a live server defines: test/wire.test.ts pins its SQL",
   "Connection.inline": "an inline row table source, tested on live ClickHouse in test/wire.test.ts",
+  "Connection.observe": "bounded discovery observation loader returning a new frozen connection (§4.5, L14/observed): test/m3.test.ts and test/catalog.test.ts hold it",
   "Connection.doctor": "a server capability report, not a part of a plan",
   "Connection.disconnect": "closes a connection, not a part of a plan",
   "Table.numRows": "a result table property, not a part of a plan: test/wire.test.ts holds it to L5",

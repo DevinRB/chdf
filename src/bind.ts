@@ -12,14 +12,14 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, Codec, Duration, FixedDuration } from "../spec/contracts.ts";
+import type { Advisory, Codec, ColumnOrigin, Duration, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
-import { described } from "./info.ts";
+import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
@@ -265,6 +265,12 @@ class Binder {
   readonly #advice: Advisory[] | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
   #sides: { readonly left: Fr["c"]; readonly right: Fr["c"] } | undefined;
+  /** Column origins traced per plan node when collecting advisories (L13, L14/observed). */
+  readonly #origins = new WeakMap<PlanNode, ReadonlyMap<string, ColumnOrigin | undefined>>();
+  #curOrigins: ReadonlyMap<string, ColumnOrigin | undefined> | undefined;
+  #sideOrigins: { readonly left: ReadonlyMap<string, ColumnOrigin | undefined>; readonly right: ReadonlyMap<string, ColumnOrigin | undefined> } | undefined;
+  /** Complete observed lists for parameters standing beside observed columns (S25, L14/observed). */
+  readonly paramObs = new Map<string, readonly string[]>();
   /** Bound lambda element variables currently in scope during arr.map/arr.filter binding. */
   readonly #vars = new Map<string, Ex>();
   /** What pass 2 asks of the plan, as this pass bound it: columns, types, roles, and proofs of each plan node. */
@@ -279,17 +285,32 @@ class Binder {
     this.#functions = new Set([...sources.values()].flatMap((cols) => serverFunctions.get(cols) ?? []));
   }
 
+  /** Complete observed value list for a column reference, when collecting advisories; undefined for incomplete/unknown observations (L14/observed). */
+  #obsOf(node: Node): readonly string[] | undefined {
+    if (!this.#advice || node.kind !== "col") return undefined;
+    const map = node.side ? this.#sideOrigins?.[node.side] : this.#curOrigins;
+    const origin = map?.get(node.name);
+    if (!origin) return undefined;
+    const cols = this.#sources.get(sourceKey(origin.database, origin.table));
+    const obs = cols && observed.get(cols)?.get(origin.column);
+    if (!obs?.values || obs.observed.complete !== true) return undefined;
+    return obs.values.map((v) => v.value).filter((v): v is string => v !== null);
+  }
+
   /**
-   * A value beside a column with a declared list (spec §4.2). Outside the list it still compiles, and
-   * `advise()` says so: only a type closes a domain (S25, L14).
+   * A value beside a column with a declared list or a complete observed list (spec §4.2, §4.5). Outside the list
+   * it still compiles, and `advise()` says so: only a type closes a domain (S25, L14).
    */
-  declared(rt: RType | undefined, value: Canonical): void {
-    const list = rt?.hint;
-    if (!list || !this.#advice) return;
+  declared(rt: RType | undefined, value: Canonical, obsList?: readonly string[]): void {
+    if (!this.#advice) return;
+    const isDeclared = Boolean(rt?.hint);
+    const list = rt?.hint ?? (rt && (rt.kind === "enum" || rt.kind === "bool") ? undefined : obsList);
+    if (!list) return;
+    const kind = isDeclared ? "declared" : "observed";
     for (const one of typeof value === "string" ? [value] : (value ?? [])) {
       if (typeof one !== "string" || list.includes(one)) continue;
       const near = nearest(one, list);
-      this.#advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is outside the declared list of the column it stands beside (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
+      this.#advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is outside the ${kind} list of the column it stands beside (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
     }
   }
 
@@ -298,7 +319,7 @@ class Binder {
    * whether this is a place for it. `criterion` is whether a predicate holds it, which is where an optional
    * one may stand; `list` is whether it stands alone in `isIn`, which is where a list may (S26).
    */
-  #use(node: Param, peer: RType | undefined, criterion: boolean, list = false): Placeholder {
+  #use(node: Param, peer: RType | undefined, criterion: boolean, list = false, peerObs?: readonly string[]): Placeholder {
     const what = `The parameter ${JSON.stringify(node.name)}`;
     const rt = nodeType.get(node) ?? peer;
     if (!rt || rt.kind === "any" || rt.text === "") return fail("E-PARAM", `${what} has no type here.`, { suggestion: "Compare it with a typed column, or write param(name, type)." });
@@ -306,6 +327,9 @@ class Binder {
     const many = node.many === true;
     if (many !== list) fail("E-PARAM", `${what} is ${many ? "a list, and a list stands alone in isIn" : "one value, and isIn takes a list"} (S26).`);
     const base = nullable(rt, false);
+    if (peerObs && !base.hint && base.kind !== "enum" && base.kind !== "bool" && !this.paramObs.has(node.name)) {
+      this.paramObs.set(node.name, peerObs);
+    }
     // The type it is sent as: the column's, and for an instant its precision in UTC, whatever zone the column has (S15, S25).
     const next: UserParam = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
     const seen = this.user.get(node.name);
@@ -321,8 +345,8 @@ class Binder {
    * An expression on the frame whose columns are `c`. `peer` is the type beside a literal, for what a declared
    * list says of it; `grain` is the grain of the expression a literal stands beside, which a literal takes.
    */
-  ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row"): Ex {
-    const made = this.#ex(node, c, criterion, peer, grain);
+  ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
+    const made = this.#ex(node, c, criterion, peer, grain, peerObs);
     // A node met twice with two types, which a shared node could be, has none that pass 2 may rely on.
     const { types } = this.seen;
     if (!types.has(node)) types.set(node, made.rt);
@@ -330,8 +354,8 @@ class Binder {
     return made;
   }
 
-  #ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row"): Ex {
-    const ex = (part: Node, beside?: Ex): Ex => this.ex(part, c, criterion, beside?.rt, beside?.grain);
+  #ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
+    const ex = (part: Node, beside?: Ex, obs?: readonly string[]): Ex => this.ex(part, c, criterion, beside?.rt, beside?.grain, obs);
     switch (node.kind) {
       case "col": {
         // A reference taken from one side of a join reads that side, and stands only in that join's condition (spec §5.1).
@@ -351,11 +375,11 @@ class Binder {
       }
       case "lit": {
         const rt = nodeType.get(node) ?? ANY;
-        this.declared(rt.hint ? rt : peer, node.value);
+        this.declared(rt.hint ? rt : peer, node.value, peerObs);
         return new Ex(node, grain, rt, false);
       }
       case "param":
-        this.#use(node, undefined, criterion);
+        this.#use(node, undefined, criterion, false, peerObs);
         return new Ex(node, "row", nodeType.get(node)!, false);
       // A parameter of the printer's own, bound where the plan runs (§11.3): the plan says only how far back it is.
       case "relativeTime":
@@ -512,13 +536,15 @@ class Binder {
         }
         // An untyped parameter takes the type of what it is compared with (S25). Only a plan that arrived as data has one on the left.
         const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
+        const eqOp = node.op === "EQ" || node.op === "NEQ";
         if (compared) for (const side of [node.lhs, node.rhs]) if (side.kind === "param") this.compared.add(side.name);
         if (compared && untyped(node.lhs)) {
           const rhs = ex(node.rhs);
-          return (rhs as unknown as Call)[METHOD[TURNED[node.op] ?? node.op]!]!(this.#use(node.lhs, rhs.rt, criterion));
+          return (rhs as unknown as Call)[METHOD[TURNED[node.op] ?? node.op]!]!(this.#use(node.lhs, rhs.rt, criterion, false, eqOp ? this.#obsOf(node.rhs) : undefined));
         }
         const lhs = ex(node.lhs);
-        const made = (lhs as unknown as Call)[METHOD[node.op]!]!(compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion) : ex(node.rhs, lhs));
+        const lhsObs = eqOp ? this.#obsOf(node.lhs) : undefined;
+        const made = (lhs as unknown as Call)[METHOD[node.op]!]!(compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs));
         // `div` writes a decimal quotient as a node of its own. A plain division that turns out to have a decimal on either side
         // was written where the types were not known, or by hand: the compiler does not guess its scale (spec §6.2).
         if (made.node.kind === "decimalDiv") fail("E-TYPE", "A division with a decimal on either side is a decimal quotient, which states its scale and its rounding (S13): this one was written without the types.", { suggestion: "Write the division on a frame whose columns are typed." });
@@ -529,10 +555,11 @@ class Binder {
       case "in": {
         for (const value of node.values) if (value.kind === "param") this.compared.add(value.name);
         const arg = ex(node.arg);
+        const argObs = this.#obsOf(node.arg);
         const [first] = node.values;
-        if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#use(first, arg.rt, criterion, true));
+        if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#use(first, arg.rt, criterion, true, argObs));
         // Each value is compared with the argument, so it meets what a comparison meets.
-        for (const value of node.values) if (untyped(value)) this.#use(value, arg.rt, criterion); else arg.eq(ex(value, arg));
+        for (const value of node.values) if (untyped(value)) this.#use(value, arg.rt, criterion, false, argObs); else arg.eq(ex(value, arg, argObs));
         return arg.isIn([]);
       }
       case "agg": {
@@ -633,7 +660,22 @@ class Binder {
       this.seen.proofs.set(at, proofOf(fr));
     };
     recordSeen(node, frame);
-    for (let next = chain.pop(); next; next = chain.pop()) recordSeen(next, (frame = this.#step(frame, next)));
+    const savedOrigins = this.#curOrigins;
+    let atOrigins = this.#advice ? scanOrigins(node, this.#sources) : undefined;
+    if (atOrigins) this.#origins.set(node, atOrigins);
+    try {
+      for (let next = chain.pop(); next; next = chain.pop()) {
+        this.#curOrigins = atOrigins;
+        frame = this.#step(frame, next);
+        recordSeen(next, frame);
+        if (atOrigins) {
+          atOrigins = stepOrigins(next, atOrigins, (sub) => this.#origins.get(sub) ?? new Map());
+          this.#origins.set(next, atOrigins);
+        }
+      }
+    } finally {
+      this.#curOrigins = savedOrigins;
+    }
     return frame;
   }
 
@@ -744,10 +786,15 @@ class Binder {
         const right = this.frame(node.right);
         const where = (leftNs: Fr["c"], rightNs: Fr["c"]): Ex[] => {
           this.#sides = { left: leftNs, right: rightNs };
+          const prevSideOrigins = this.#sideOrigins;
+          if (this.#advice && this.#curOrigins) {
+            this.#sideOrigins = { left: this.#curOrigins, right: this.#origins.get(node.right) ?? new Map() };
+          }
           try {
             return node.where.map((one) => this.ex(one, leftNs, true));
           } finally {
             this.#sides = undefined;
+            this.#sideOrigins = prevSideOrigins;
           }
         };
         const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate, ...(node.knownAt ? { knownAt: "later" } : {}) });
@@ -953,7 +1000,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
       params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
       if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);
     }
-    if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value);
+    if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
   }
   if (advice) advisePlan(root, sources, advice);
   return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak };
