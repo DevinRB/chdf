@@ -159,7 +159,7 @@ test("§14: guide() is generated from the data: a change to any data file is a c
       { name: "errors.json", from: "Use one of the values the column's type lists.", to: "Pick a listed value.", gone: "Fix: Use one of the values the column's type lists.", there: "E-VALUE. A literal or a bound parameter outside a closed domain (S25). Fix: Pick a listed value." },
       { name: "rules.json", from: "NULL is a group key and forms a group", to: "NULL is a group key", gone: "S5. NULL is a group key and forms a group", there: "S5. NULL is a group key, unless" },
       { name: "types.json", from: '"uuid": ["as", ', to: '"uuid": ["as", "between", ', gone: "uuid, ip, opaque: nothing more", there: "uuid: between" },
-      { name: "signatures.json", from: '"version": "0.0.0"', to: '"version": "9.9.9"', gone: "chdf v0.0.0", there: "chdf v9.9.9" },
+      { name: "signatures.json", from: `"version": "${(JSON.parse(read("package.json")) as { version: string }).version}"`, to: '"version": "9.9.9"', gone: `chdf v${(JSON.parse(read("package.json")) as { version: string }).version}`, there: "chdf v9.9.9" },
     ];
     for (const edit of edits) {
       const changed = await generated(edit);
@@ -203,8 +203,19 @@ test("§3.2: guide() includes version, built surface, call signatures and a runn
 });
 
 test("§3.2: guide is the one export of chdf/guide, and the core entry point does not have it", () => {
-  const exports = (JSON.parse(read("package.json")) as { exports: Record<string, string> }).exports;
-  assert.deepEqual(exports, { ".": "./src/index.ts", "./guide": "./src/guide.ts", "./source": "./src/source.ts", "./arrow": "./src/arrow.ts", "./model": "./src/model.ts", "./sealed": "./src/sealed.ts", "./seal": "./src/seal.ts", "./packs/ts": "./src/packs/ts.ts", "./packs/exact": "./src/packs/exact.ts", "./local": "./src/local.ts" });
+  const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string }> }).exports;
+  assert.deepEqual(exports, {
+    ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+    "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js" },
+    "./source": { types: "./dist/source.d.ts", import: "./dist/source.js" },
+    "./arrow": { types: "./dist/arrow.d.ts", import: "./dist/arrow.js" },
+    "./model": { types: "./dist/model.d.ts", import: "./dist/model.js" },
+    "./sealed": { types: "./dist/sealed.d.ts", import: "./dist/sealed.js" },
+    "./seal": { types: "./dist/seal.d.ts", import: "./dist/seal.js" },
+    "./packs/ts": { types: "./dist/packs/ts.d.ts", import: "./dist/packs/ts.js" },
+    "./packs/exact": { types: "./dist/packs/exact.d.ts", import: "./dist/packs/exact.js" },
+    "./local": { types: "./dist/local.d.ts", import: "./dist/local.js" },
+  });
   assert.deepEqual(Object.keys(entry), ["guide"]);
   assert.equal(typeof entry.guide, "function");
   assert.ok(!("guide" in core), "guide() is exported from chdf/guide, not from chdf (decision 0022)");

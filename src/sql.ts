@@ -119,7 +119,7 @@ export interface RelativeParam {
 /** The type of the slot of every relative time: nanoseconds in UTC, so that nothing is rounded (decision 0068). */
 const RELATIVE_TYPE = INSTANT.text;
 
-export const COMPILER_VERSION = "0.0.0";
+export const COMPILER_VERSION = "0.1.0-beta.0";
 const RESERVED = "_chdf_";
 /** The column of the right side of a left or an anti join that is 1 in each of its rows (S8). */
 const SEEN = `${RESERVED}seen`;

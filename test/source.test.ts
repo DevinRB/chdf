@@ -249,8 +249,8 @@ test("§5.4 [property]: on texts made by changing texts toSource writes, cutting
 });
 
 test("§3.2: toSource and parseSource are the two exports of chdf/source, and the core entry point carries none of it", async () => {
-  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, string> };
-  assert.equal(pkg.exports["./source"], "./src/source.ts");
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, { types: string; import: string }> };
+  assert.deepEqual(pkg.exports["./source"], { types: "./dist/source.d.ts", import: "./dist/source.js" });
   assert.deepEqual(Object.keys(sourceEntry).sort(), ["parseSource", "toSource"]);
   assert.equal(typeof sourceEntry.toSource, "function");
   assert.equal(typeof sourceEntry.parseSource, "function");

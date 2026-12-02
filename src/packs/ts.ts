@@ -25,7 +25,7 @@ import {
   type SumCol,
   type TemporalKey,
   type TFloat,
-} from "chdf";
+} from "../index.ts";
 
 export type ResampleFill =
   | "none"

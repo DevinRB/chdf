@@ -10,7 +10,7 @@
 // the same instant, `sql({ now })`, the fixture's or the time of a live run.
 
 import { ago, count, desc, expr, law, lit, param, rank, t, where, type AnyFrame } from "../src/index.ts";
-import { ts } from "chdf/packs/ts";
+import { ts } from "../src/packs/ts.ts";
 import { db, sdb } from "./model.ts";
 
 const { issues, members, pulls, runs } = db.chdf;

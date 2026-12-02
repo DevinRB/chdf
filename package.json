@@ -1,29 +1,66 @@
 {
   "name": "chdf",
-  "version": "0.0.0",
+  "version": "0.1.0-beta.0",
   "description": "Typed data models, analytics and checked insight over ClickHouse: one fluent chain compiles to one SELECT.",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=22.18"
   },
   "bin": {
-    "chdf": "./src/cli.ts"
+    "chdf": "./dist/cli.js"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./guide": "./src/guide.ts",
-    "./source": "./src/source.ts",
-    "./arrow": "./src/arrow.ts",
-    "./model": "./src/model.ts",
-    "./sealed": "./src/sealed.ts",
-    "./seal": "./src/seal.ts",
-    "./packs/ts": "./src/packs/ts.ts",
-    "./packs/exact": "./src/packs/exact.ts",
-    "./local": "./src/local.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./guide": {
+      "types": "./dist/guide.d.ts",
+      "import": "./dist/guide.js"
+    },
+    "./source": {
+      "types": "./dist/source.d.ts",
+      "import": "./dist/source.js"
+    },
+    "./arrow": {
+      "types": "./dist/arrow.d.ts",
+      "import": "./dist/arrow.js"
+    },
+    "./model": {
+      "types": "./dist/model.d.ts",
+      "import": "./dist/model.js"
+    },
+    "./sealed": {
+      "types": "./dist/sealed.d.ts",
+      "import": "./dist/sealed.js"
+    },
+    "./seal": {
+      "types": "./dist/seal.d.ts",
+      "import": "./dist/seal.js"
+    },
+    "./packs/ts": {
+      "types": "./dist/packs/ts.d.ts",
+      "import": "./dist/packs/ts.js"
+    },
+    "./packs/exact": {
+      "types": "./dist/packs/exact.d.ts",
+      "import": "./dist/packs/exact.js"
+    },
+    "./local": {
+      "types": "./dist/local.d.ts",
+      "import": "./dist/local.js"
+    }
   },
   "scripts": {
+    "build": "node tools/build.ts",
+    "prepack": "node tools/build.ts",
     "gates": "node tools/gates.ts",
     "test": "node --test \"test/*.test.ts\"",
     "golden": "node tools/gates.ts --golden",
