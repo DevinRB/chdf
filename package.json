@@ -5,10 +5,37 @@
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "./dist/arrow.js",
+    "./src/arrow.ts"
+  ],
   "files": [
     "dist",
+    "!dist/**/*.map",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DevinRB/chdf.git"
+  },
+  "homepage": "https://github.com/DevinRB/chdf#readme",
+  "bugs": {
+    "url": "https://github.com/DevinRB/chdf/issues"
+  },
+  "keywords": [
+    "clickhouse",
+    "dataframe",
+    "analytics",
+    "sql",
+    "typescript",
+    "arrow",
+    "olap",
+    "time-series",
+    "semantic-layer",
+    "query-builder"
   ],
   "engines": {
     "node": ">=22.18"

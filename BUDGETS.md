@@ -6,16 +6,16 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 138 986 B | 10 % | Full `chdf` entry point (all exports), bundled and minified with esbuild, gzipped |
+| `core.gzip` | 140 364 B | 10 % | Full `chdf` entry point (all exports), bundled and minified with esbuild, gzipped |
 | `core.gzip.max` | 256 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB). See "Open" below |
 | `guide.gzip` | 14 938 B | 10 % | Full `chdf/guide` entry point (`guide()` and its five data files), bundled and gzipped; tracked separately from `core.gzip` (decision 0022) |
-| `source.gzip` | 28 701 B | 10 % | Full `chdf/source` entry point (`toSource()` and `parseSource()`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0066, 0076) |
-| `arrow.gzip` | 29 353 B | 10 % | Full `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; tracked separately from `core.gzip` (decisions 0011, 0029, 0078) |
-| `model.gzip` | 31 075 B | 10 % | Full `chdf/model` entry point (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), bundled and gzipped; tracked separately from `core.gzip` (decision 0082) |
-| `sealed.gzip` | 17 829 B | 10 % | Full `chdf/sealed` compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped; contains zero compiler code and is tracked separately from `core.gzip.max` (decision 0083) |
+| `source.gzip` | 29 556 B | 10 % | Full `chdf/source` entry point (`toSource()` and `parseSource()`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0066, 0076) |
+| `arrow.gzip` | 29 814 B | 10 % | Full `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; tracked separately from `core.gzip` (decisions 0011, 0029, 0078) |
+| `model.gzip` | 31 689 B | 10 % | Full `chdf/model` entry point (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), bundled and gzipped; tracked separately from `core.gzip` (decision 0082) |
+| `sealed.gzip` | 18 269 B | 10 % | Full `chdf/sealed` compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped; contains zero compiler code and is tracked separately from `core.gzip.max` (decision 0083) |
 | `packs.ts.gzip` | 1 196 B | 10 % | `chdf/packs/ts` time-series pack (`ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`), bundled with `chdf` external and gzipped (spec §3.2, §5.6; P2 #237) |
 | `packs.exact.gzip` | 930 B | 10 % | `chdf/packs/exact` exact integer statistics pack (`wavg`, `var`, `std`, `cov` in `Int256` for ≤64-bit integers), bundled with `chdf` external and gzipped (spec §3.2, §17; decision 0043, P1 #176) |
-| `local.gzip` | 34 669 B | 10 % | Full `chdf/local` entry point (`toLocal`, `LocalFrame`), bundled and gzipped; tracked separately from `core.gzip` (spec §3.2, §5.7; M5 #49) |
+| `local.gzip` | 30 972 B | 10 % | Full `chdf/local` entry point (`toLocal`, `LocalFrame`), bundled and gzipped; tracked separately from `core.gzip` (spec §3.2, §5.7; M5 #49) |
 | `types.current.instantiations` | 298 901 | 5 % | TypeScript 7.0 type instantiations (single-threaded checker) for the wide-catalog program against the contracts |
 | `types.current.seconds.max` | 60 s | ceiling | Maximum check time for the wide-catalog program on TypeScript 7.0 (~0.6 s idle, up to 12.1 s under heavy machine load) |
 
@@ -26,7 +26,7 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 - Rows with a percentage margin track measurements. The gate fails if a value exceeds `pinned × (1 + margin)` (a regression) or drops below `pinned × (1 - margin)` (a stale pin that could mask a future regression). Update pins intentionally with `npm run budgets -- --pin` and explain the change in the PR description.
 - Rows marked `ceiling` are hard upper limits. `--pin` never modifies them; changing a ceiling requires a decision record.
 - Byte sizes and type-instantiation counts are deterministic across runs and across Node 22 and 24; their margins simply avoid re-pinning on minor edits. Wall-clock check times vary substantially on shared machines (1.3–2.3 s across seven runs on the same VM, and up to 12.1 s at load average 20 on four cores where an earlier 8 s limit flaked), so seconds are bounded only by a high ceiling (100× the idle time) to catch non-terminating checks while instantiation count guards type-check cost.
-- All 295 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
+- All 294 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
 - Two pull requests that each grow a bundle within the margin can pass independently and exceed it once both merge. Resolve that with a follow-up PR that re-pins (decision 0010).
 
 ## Measured, for reference
@@ -45,7 +45,7 @@ Informational measurements not enforced by a gate. Times show the range of four 
 | Five columns with 3 200 suggested values each | 107 k / 81 k | 0.27–0.40 s | 1.49–1.83 s | 82 / 150 MB |
 | The wide-catalog program of the gate | 378 k / 307 k | 0.39–0.63 s | 1.41–2.14 s | 129 / 176 MB |
 
-The 7.0 column reflects default multi-threaded checking. The gate passes `--singleThreaded` to avoid thread-scheduling variance, reporting fewer instantiations for the same program (267,752 vs. 377,820).
+The 7.0 column reflects default multi-threaded checking from the E11 baseline. The gate passes `--singleThreaded` to avoid thread-scheduling variance, reporting fewer instantiations for the same program (267,752 vs. 377,820 in the baseline; currently pinned at 298,901).
 
 Early core bundle progression across three commits on one day:
 
@@ -94,7 +94,7 @@ Budgets specified in spec §3.2 that are not yet finalized or whose entry points
 
 | Entry point | Spec §3.2 | Standing |
 | :-- | :-- | :-- |
-| `chdf`, complete | 256 KB ceiling **[HYP]** | **Open.** Raised from 30 KB with owner approval across decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB) as the full 295-member surface was implemented, while `chdf/guide`, `chdf/source`, `chdf/arrow`, `chdf/model`, `chdf/sealed`, `chdf/local`, and the packs were split into separate entry points. Currently 133.3 KB gzipped (52% of ceiling). |
+| `chdf`, complete | 256 KB ceiling **[HYP]** | **Open.** Raised from 30 KB with owner approval across decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB) as the full 294-member surface was implemented, while `chdf/guide`, `chdf/source`, `chdf/arrow`, `chdf/model`, `chdf/sealed`, `chdf/local`, and the packs were split into separate entry points. Currently 140.4 KB gzipped (54.8% of ceiling). |
 | `chdf/advise` | **[HYP M3]** | Open: not built |
 | `chdf/console` | **[HYP M4]** | Open: not built |
 
@@ -102,15 +102,15 @@ Once an entry point is built, it moves to the first table with a measurement in 
 
 ## Measured, not enforced on every commit: the floor compiler
 
-On TypeScript 5.0, the wide-catalog program takes **306,622 instantiations**, 1.4–2.1 s, and 176 MB. `npm run budgets` measures it alongside the enforced rows and prints it as "measured, not held".
+On TypeScript 5.0, the wide-catalog program currently takes **341,068 instantiations** (1.4–5.0 s depending on machine load). `npm run budgets` measures it alongside the enforced rows and prints it as "measured, not gated".
 
 It is omitted from the first table to keep commit gates fast: on a four-core shared machine, `type cost` adds a median of 0.3 s for TypeScript 7.0 alone versus 1.7 s (and several seconds under load) when also running TypeScript 5.0.
 
 The gate automatically runs every compiler that has rows in the first table. To enforce the floor compiler as well, add these two rows to the first table:
 
 ```
-| `types.floor.instantiations` | 306 622 | 5 % | The same program on TypeScript 5.0, the oldest compiler the contracts support |
-| `types.floor.seconds.max` | 180 s | ceiling | Check time for that program on TypeScript 5.0. Measured: 1.4 to 2.1 s |
+| `types.floor.instantiations` | 341 068 | 5 % | The same program on TypeScript 5.0, the oldest compiler the contracts support |
+| `types.floor.seconds.max` | 180 s | ceiling | Check time for that program on TypeScript 5.0. Measured: 1.4 to 5.0 s |
 ```
 
 Until then, floor-only regressions show up indirectly if `contracts (floor)` slows down.

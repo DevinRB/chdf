@@ -245,7 +245,7 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     "| --- | --- | --- |",
     ...parseBudgets(readFileSync(new URL("../BUDGETS.md", import.meta.url), "utf8")).map((b) => `| \`${b.id}\` | ${b.pinned.toLocaleString("en-US")} | ${b.margin === "ceiling" ? "ceiling" : `±${b.margin * 100}%`} |`),
     "",
-    "Tracked performance and bundle work: `#268` (PERF1 Pass 2 projection pushdown), `#269` (PERF2 `arrayMap` benchmark), `#270` (PERF3 CTE/ewm advisories), `#170` (L13 wide-chain SQL).",
+    "Open performance and bundle work: `#269` (PERF2 `arrayMap` benchmark), `#170` (L13 wide-chain SQL). Completed: `#268` (PERF1 Pass 2 projection pushdown), `#270` (PERF3 CTE/ewm advisories).",
     "",
     `**${answering} of ${answers.length}** questions answer.`,
     "",

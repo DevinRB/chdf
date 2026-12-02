@@ -12,8 +12,8 @@
 //   npm run build                  build dist/
 //   node tools/build.ts --verify   build dist/ and verify sealed isolation + all exports
 
-import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { build, type Plugin } from "esbuild";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -108,16 +108,17 @@ export declare const toLocal: typeof C.toLocal;
     `import type { ResultColumn, ResultMeta, Table } from "./contracts.js";
 
 export interface ArrowMessageSpan {
-  readonly offset: number;
-  readonly length: number;
-  readonly headerType: number;
+  readonly at: number;
+  readonly kind: string;
+  readonly metaLength: number;
   readonly bodyLength: number;
+  readonly next: number;
 }
 
 export interface ArrowWalkResult {
-  readonly ok: boolean;
   readonly messages: readonly ArrowMessageSpan[];
-  readonly error?: string;
+  readonly end: "eos" | "boundary" | "partial" | "invalid";
+  readonly at: number;
 }
 
 export interface ArrowBatchDecoder {
@@ -134,8 +135,10 @@ export interface ArrowCodec {
 }
 
 export declare function walkArrowStream(bytes: Uint8Array): ArrowWalkResult;
+export declare function checkArrowFraming(bytes: Uint8Array): string | null;
 export declare function decodeArrowStream(bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]): Table;
 export declare function encodeArrowStream(table: Table): Uint8Array;
+export declare function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly ResultColumn[]): ArrowBatchDecoder;
 export declare const arrowCodec: ArrowCodec;
 `,
   );
@@ -615,8 +618,6 @@ export async function buildDist(): Promise<{ readonly files: readonly string[]; 
     throw new Error("dist/sealed.js pulled in compiler modules (src/sql.ts, src/bind.ts, or src/frame.ts)!");
   }
 
-  void cpSync;
-  void dirname;
   return { files: Object.keys(outputs), sealedCompilerFree };
 }
 
