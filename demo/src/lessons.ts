@@ -1,0 +1,568 @@
+// 7 progressive hands-on lessons and 6 scratchpad starter recipes for the chdf interactive playground.
+// Every snippet is verified against the real ClickHouse Playground catalog schemas:
+// default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
+
+import type { CompileOutcome, LiveRunOutcome } from "./sandbox.ts";
+
+export interface LessonQuickAction {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly code?: string;
+  readonly params?: Readonly<Record<string, string>>;
+}
+
+export interface LessonCheckContext {
+  readonly code: string;
+  readonly compile?: CompileOutcome;
+  readonly liveRun?: LiveRunOutcome;
+  readonly hadBudgetBlock?: boolean;
+  readonly usedLocalMode?: boolean;
+  readonly openedSealTab?: boolean;
+}
+
+export interface Lesson {
+  readonly id: string;
+  readonly step: number;
+  readonly title: string;
+  readonly shortTitle: string;
+  readonly table: string;
+  readonly tableLabel: string;
+  readonly laws: readonly string[];
+  readonly summary: string;
+  readonly prompt: string;
+  readonly hint: string;
+  readonly starterCode: string;
+  readonly solutionCode: string;
+  readonly defaultParams?: Readonly<Record<string, string>>;
+  readonly paramPlaceholders?: Readonly<Record<string, string>>;
+  readonly quickActions?: readonly LessonQuickAction[];
+  readonly defaultInspectorTab?: "sql" | "provenance" | "seal" | "console";
+  readonly checkComplete: (ctx: LessonCheckContext) => boolean;
+}
+
+export interface Recipe {
+  readonly id: string;
+  readonly title: string;
+  readonly table: string;
+  readonly badge: string;
+  readonly description: string;
+  readonly code: string;
+  readonly defaultParams?: Readonly<Record<string, string>>;
+}
+
+/** Check whether any `.filter(...)` step in canonical source filters on `column`. */
+function filtersOnColumn(rawCanonicalSource: string | undefined, column: string): boolean {
+  if (!rawCanonicalSource) return false;
+  const colRe = new RegExp(`(?:^|[^A-Za-z0-9_\`])${column}\\.(?:eq|ne|isIn|lt|le|gt|ge|notNull|isNull)\\b`);
+  return rawCanonicalSource
+    .split("\n")
+    .some((line) => line.trimStart().startsWith(".filter(") && colRe.test(line));
+}
+
+export const LESSONS: readonly Lesson[] = [
+  {
+    id: "autocomplete-domains",
+    step: 1,
+    title: "Autocomplete & Closed Domains",
+    shortTitle: "Domains",
+    table: "default.uk_price_paid",
+    tableLabel: "uk_price_paid · 30.2M rows",
+    laws: ["S25"],
+    summary:
+      "Catalog snapshots carry ClickHouse types and closed Enum domains directly into TypeScript and the plan compiler.",
+    prompt:
+      'Add a filter on `r.type` (press Ctrl+Space after `r.` and inside `.eq("")`). Try `"condo"` first to watch TypeScript and chdf refuse it with `E-VALUE`, then switch to `"detached"`.',
+    hint: 'Add `.filter((r) => r.type.eq("detached"))` after the date filter (or pass both predicates into one `.filter(...)`).',
+    starterCode: `// Step 1 — Autocomplete & Closed Domains (30.2M UK property sales)
+// Press Ctrl+Space after \`r.\` and inside \`.eq("")\` to see closed Enum8 labels.
+// Try "condo" first to watch TypeScript + chdf catch it before any query runs!
+db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  // Add: .filter((r) => r.type.eq("detached"))
+  .select("date", "price", "type", "town", "postcode1")
+  .sortBy(desc("price"))
+  .limit(10)`,
+    solutionCode: `db.default.uk_price_paid
+  .filter(
+    (r) => r.date.ge("2024-01-01"),
+    (r) => r.type.eq("detached"),
+  )
+  .select("date", "price", "type", "town", "postcode1")
+  .sortBy(desc("price"))
+  .limit(10)`,
+    quickActions: [
+      {
+        id: "try-invalid-enum",
+        label: 'Try invalid "condo"',
+        description: "See TypeScript red squiggle + E-VALUE refusal (S25)",
+        code: `db.default.uk_price_paid
+  .filter(
+    (r) => r.date.ge("2024-01-01"),
+    (r) => r.type.eq("condo"),
+  )
+  .select("date", "price", "type", "town", "postcode1")
+  .sortBy(desc("price"))
+  .limit(10)`,
+      },
+      {
+        id: "use-detached",
+        label: 'Filter "detached"',
+        description: "Valid closed Enum8 label",
+        code: `db.default.uk_price_paid
+  .filter(
+    (r) => r.date.ge("2024-01-01"),
+    (r) => r.type.eq("detached"),
+  )
+  .select("date", "price", "type", "town", "postcode1")
+  .sortBy(desc("price"))
+  .limit(10)`,
+      },
+    ],
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) => {
+      if (!ctx.compile?.ok) return false;
+      if (ctx.compile.primaryTable?.table !== "uk_price_paid") return false;
+      return filtersOnColumn(ctx.compile.rawCanonicalSource, "type");
+    },
+  },
+  {
+    id: "schema-aggregation",
+    step: 2,
+    title: "Schema Evolution & Aggregation",
+    shortTitle: "Aggregation",
+    table: "default.uk_price_paid",
+    tableLabel: "uk_price_paid · 30.2M rows",
+    laws: ["S2", "S4", "S11"],
+    summary:
+      "Every verb evolves the static schema. After `groupBy().agg()`, only grouped keys and declared measures exist — stale columns fail immediately.",
+    prompt:
+      'Add `.sortBy(desc("meanPrice"))` after `.agg(...)` and press Cmd/Ctrl+Enter to run live. Notice autocomplete after `.agg()` offers only `"type"`, `"n"`, `"meanPrice"`, and `"p50"`.',
+    hint: 'Append `.sortBy(desc("meanPrice"))` and click Run Live (Cmd/Ctrl+Enter).',
+    starterCode: `// Step 2 — Schema Evolution & Aggregation (30.2M rows)
+// After .agg(), autocomplete narrows strictly to ["type", "n", "meanPrice", "p50"].
+db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  .groupBy("type")
+  .agg((r) => ({
+    n: count(),
+    meanPrice: r.price.mean(),
+    p50: r.price.quantile(0.5),
+  }))
+  // Add: .sortBy(desc("meanPrice"))`,
+    solutionCode: `db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  .groupBy("type")
+  .agg((r) => ({
+    n: count(),
+    meanPrice: r.price.mean(),
+    p50: r.price.quantile(0.5),
+  }))
+  .sortBy(desc("meanPrice"))`,
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) => {
+      if (!ctx.liveRun?.ok || ctx.liveRun.kind !== "table") return false;
+      const names = new Set(ctx.liveRun.columns.map((c) => c.name));
+      return names.has("type") && names.has("meanPrice");
+    },
+  },
+  {
+    id: "safe-discovery",
+    step: 3,
+    title: "Safe Data Discovery",
+    shortTitle: "Discovery",
+    table: "default.uk_price_paid",
+    tableLabel: "uk_price_paid · 30.2M rows",
+    laws: ["L6", "L14"],
+    summary:
+      "`values()` and `describe()` inspect high-cardinality columns in one bounded server pass — reporting completeness honestly instead of silently truncating.",
+    prompt:
+      'Run `values("town", { limit: 10 })` live, or switch to `describe({ columns: ["price", "type", "town"], top: 3 })` to profile nulls, distinct counts, ranges, and top values in one query.',
+    hint: "Press Cmd/Ctrl+Enter to run the bounded discovery query live, and inspect the generated single-pass SQL.",
+    starterCode: `// Step 3 — Safe Data Discovery: values() & describe()
+// Bounded to budget.discoveryRows by default so exploration never blows up a cluster.
+db.default.uk_price_paid
+  .values("town", { limit: 10 })`,
+    solutionCode: `db.default.uk_price_paid
+  .describe({ columns: ["price", "type", "town"], top: 3 })`,
+    quickActions: [
+      {
+        id: "use-values",
+        label: 'values("town")',
+        description: "Top 10 towns with counts in one bounded scan",
+        code: `db.default.uk_price_paid
+  .values("town", { limit: 10 })`,
+      },
+      {
+        id: "use-describe",
+        label: "describe(price, type, town)",
+        description: "Single-pass column profile: nulls, distinct, min/max, mean, top-3",
+        code: `db.default.uk_price_paid
+  .describe({ columns: ["price", "type", "town"], top: 3 })`,
+      },
+    ],
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) =>
+      ctx.liveRun?.ok === true && (ctx.liveRun.kind === "values" || ctx.liveRun.kind === "profile"),
+  },
+  {
+    id: "budget-guard",
+    step: 4,
+    title: "Budget Guard on 11.2B Rows",
+    shortTitle: "Budget Guard",
+    table: "default.github_events",
+    tableLabel: "github_events · 11.2B rows",
+    laws: ["A-KEY-FILTER", "E-BUDGET"],
+    summary:
+      "Before running an unindexed scan, chdf runs `EXPLAIN ESTIMATE` and refuses queries exceeding the scan budget — naming the leading sorting keys to prune granules.",
+    prompt:
+      'Click Run Live first to watch `E-BUDGET` stop an 11.2B-row scan in ~20 ms. Then filter on `event_type.eq("WatchEvent")` and `repo_name.eq("ClickHouse/ClickHouse")` and resample `"1y"` with `{ on: "created_at", tz: "UTC" }`.',
+    hint: 'Filter on the leading sorting keys `event_type` and `repo_name`, then `.resample("1y", { on: "created_at", tz: "UTC" }).agg(() => ({ stars: count() })).sortBy("created_at")`.',
+    starterCode: `// Step 4 — Budget Guard on 11.2 BILLION GitHub events
+// Sorting key: (event_type, repo_name, created_at)
+// 1) Click Run Live first — E-BUDGET stops this full scan before ClickHouse reads data.
+// 2) Then filter on leading keys event_type + repo_name to prune 11.2B -> ~165K rows!
+db.default.github_events
+  .filter((r) => r.actor_login.eq("torvalds"))
+  .agg(() => ({ events: count() }))`,
+    solutionCode: `db.default.github_events
+  .filter(
+    (r) => r.event_type.eq("WatchEvent"),
+    (r) => r.repo_name.eq("ClickHouse/ClickHouse"),
+  )
+  .resample("1y", { on: "created_at", tz: "UTC" })
+  .agg(() => ({ stars: count() }))
+  .sortBy("created_at")`,
+    quickActions: [
+      {
+        id: "unindexed-scan",
+        label: "Run unindexed (11.2B)",
+        description: "Trigger E-BUDGET preflight guard",
+        code: `db.default.github_events
+  .filter((r) => r.actor_login.eq("torvalds"))
+  .agg(() => ({ events: count() }))`,
+      },
+      {
+        id: "leading-key-prune",
+        label: "Apply leading keys",
+        description: "Prune 11.2B -> ~165K rows in ~15 ms",
+        code: `db.default.github_events
+  .filter(
+    (r) => r.event_type.eq("WatchEvent"),
+    (r) => r.repo_name.eq("ClickHouse/ClickHouse"),
+  )
+  .resample("1y", { on: "created_at", tz: "UTC" })
+  .agg(() => ({ stars: count() }))
+  .sortBy("created_at")`,
+      },
+    ],
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) => {
+      if (!ctx.liveRun?.ok) return false;
+      if (ctx.compile?.primaryTable?.table !== "github_events") return false;
+      return filtersOnColumn(ctx.compile.rawCanonicalSource, "event_type");
+    },
+  },
+  {
+    id: "typed-params",
+    step: 5,
+    title: "Typed Parameters & Injection Immunity",
+    shortTitle: "Parameters",
+    table: "default.github_events",
+    tableLabel: "github_events · 11.2B rows",
+    laws: ["L8", "S15", "S26"],
+    summary:
+      "Every user value binds as a typed ClickHouse parameter (`{repo:String}`), never spliced into SQL (L8). Blank optional parameters omit their predicate completely (S26).",
+    prompt:
+      'Run the parameterized query live, try the 1-click SQL injection payload (`\'; DROP TABLE uk_price_paid; --`) to verify SQL stays unchanged, and toggle `minDate` to watch S26 add/remove the `created_at` filter.',
+    hint: 'Click "Test SQL injection" or enter `2023-01-01T00:00:00Z` for `minDate`, then press Cmd/Ctrl+Enter.',
+    defaultParams: {
+      repo: "ClickHouse/ClickHouse",
+      minDate: "",
+    },
+    paramPlaceholders: {
+      repo: "ClickHouse/ClickHouse",
+      minDate: "2023-01-01T00:00:00Z (leave blank to omit)",
+    },
+    starterCode: `// Step 5 — Typed Parameters & Injection Immunity (L8, S26)
+// Every user string binds out-of-band as {repo:String} — never spliced into SQL.
+// Leave \`minDate\` empty and watch S26 omit the optional filter from the generated SQL.
+const repo = param("repo", t.String);
+const minDate = param.optional("minDate", t.DateTime("UTC"));
+
+db.default.github_events
+  .filter(
+    (r) => r.event_type.eq("WatchEvent"),
+    (r) => r.repo_name.eq(repo),
+    (r) => r.created_at.ge(minDate),
+  )
+  .resample("1y", { on: "created_at", tz: "UTC" })
+  .agg(() => ({ stars: count() }))
+  .sortBy("created_at")`,
+    solutionCode: `const repo = param("repo", t.String);
+const minDate = param.optional("minDate", t.DateTime("UTC"));
+
+db.default.github_events
+  .filter(
+    (r) => r.event_type.eq("WatchEvent"),
+    (r) => r.repo_name.eq(repo),
+    (r) => r.created_at.ge(minDate),
+  )
+  .resample("1y", { on: "created_at", tz: "UTC" })
+  .agg(() => ({ stars: count() }))
+  .sortBy("created_at")`,
+    quickActions: [
+      {
+        id: "sqli-test",
+        label: "Test SQL injection",
+        description: "Bind '; DROP TABLE uk_price_paid; -- safely as {repo:String}",
+        params: {
+          repo: "'; DROP TABLE uk_price_paid; --",
+          minDate: "",
+        },
+      },
+      {
+        id: "filter-2023",
+        label: "Since 2023-01-01",
+        description: "Bind optional minDate parameter (S26)",
+        params: {
+          repo: "ClickHouse/ClickHouse",
+          minDate: "2023-01-01T00:00:00Z",
+        },
+      },
+      {
+        id: "reset-params",
+        label: "Reset params",
+        description: "Restore ClickHouse/ClickHouse with omitted optional minDate",
+        params: {
+          repo: "ClickHouse/ClickHouse",
+          minDate: "",
+        },
+      },
+    ],
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) =>
+      ctx.compile?.ok === true && (ctx.compile.params?.length ?? 0) > 0 && ctx.liveRun?.ok === true,
+  },
+  {
+    id: "causality-exact-math",
+    step: 6,
+    title: "Time-Series Causality & Exact Math",
+    shortTitle: "Causality",
+    table: "default.stock",
+    tableLabel: "stock · 14.9M rows",
+    laws: ["L5", "S13", "S17"],
+    summary:
+      "Packs expand to pure core IR: `ts.rollingStats` lowers a 30-day lookback over exact `Decimal(9, 3)` prices while `checkCausal()` certifies zero look-ahead leakage.",
+    prompt:
+      "Run the 30-day rolling stats query on AAPL (`2006-01-01` onward) and inspect the Provenance tab to confirm `checkCausal().ok === true`. Also try `exact.std(r.price)` on `uk_price_paid` for Int256 variance.",
+    hint: "Press Cmd/Ctrl+Enter to execute the causal rolling window live and check the Provenance tab.",
+    starterCode: `// Step 6 — Time-Series Causality & Exact Decimal Math (14.9M stock rows)
+// \`ts.rollingStats\` expands to core window IR with exact Decimal(9, 3) precision (S13, S17).
+// Open the Provenance tab to inspect \`checkCausal()\`.
+db.default.stock
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
+  .sortBy(desc("date"))
+  .limit(10)`,
+    solutionCode: `db.default.stock
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
+  .sortBy(desc("date"))
+  .limit(10)`,
+    quickActions: [
+      {
+        id: "stock-rolling",
+        label: "AAPL 30d rolling",
+        description: "Causal rolling mean/std/min/max over Decimal(9,3)",
+        code: `db.default.stock
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
+  .sortBy(desc("date"))
+  .limit(10)`,
+      },
+      {
+        id: "exact-std",
+        label: "Try exact.std() (Int256)",
+        description: "Overflow-free Int256 standard deviation on uk_price_paid",
+        code: `// Exact Int256 statistics via chdf/packs/exact (E19, decision 0043)
+db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  .groupBy("type")
+  .agg((r) => ({
+    n: count(),
+    floatStd: r.price.std(),
+    exactStd: exact.std(r.price),
+  }))
+  .sortBy(desc("n"))`,
+      },
+    ],
+    defaultInspectorTab: "provenance",
+    checkComplete: (ctx) => {
+      if (!ctx.compile?.ok || !ctx.compile.causal?.ok || !ctx.liveRun?.ok) return false;
+      const src = ctx.compile.rawCanonicalSource ?? "";
+      return src.includes(".window(");
+    },
+  },
+  {
+    id: "local-and-sealing",
+    step: 7,
+    title: "Local Exploration & Query Sealing",
+    shortTitle: "Local & Seal",
+    table: "default.uk_price_paid",
+    tableLabel: "uk_price_paid · 30.2M rows",
+    laws: ["L10", "L11"],
+    summary:
+      "Once a `Table` lands in memory, `chdf/local` filters and sorts client-side in <1 ms with 0 B network. For production, `chdf/seal` locks queries to SHA-256 routes for the 16.2 kB compiler-free `chdf/sealed` client.",
+    prompt:
+      "Run the county summary live, then filter or re-sort in the Local Mode bar (`chdf/local`, 0 B network) — or open the Seal tab to inspect the SHA-256 manifest and server artifact.",
+    hint: "Press Cmd/Ctrl+Enter to fetch the county table, then use the Local Mode filter/sort bar or click the Seal inspector tab.",
+    starterCode: `// Step 7 — Zero-Network Local Mode (\`chdf/local\`) & Sealing (\`chdf/seal\`)
+// 1) Click Run Live to fetch UK counties into an immutable columnar Table.
+// 2) Filter & sort instantaneously in Local Mode (0 B network, parity-tested against ClickHouse).
+// 3) Inspect the Seal tab for the SHA-256 route manifest used by \`chdf/sealed\` (16.2 kB).
+db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  .groupBy("county")
+  .agg((r) => ({
+    sales: count(),
+    meanPrice: r.price.mean(),
+    maxPrice: r.price.max(),
+  }))
+  .sortBy(desc("sales"))
+  .limit(30)`,
+    solutionCode: `db.default.uk_price_paid
+  .filter((r) => r.date.ge("2024-01-01"))
+  .groupBy("county")
+  .agg((r) => ({
+    sales: count(),
+    meanPrice: r.price.mean(),
+    maxPrice: r.price.max(),
+  }))
+  .sortBy(desc("sales"))
+  .limit(30)`,
+    defaultInspectorTab: "seal",
+    checkComplete: (ctx) =>
+      ctx.liveRun?.ok === true && (ctx.usedLocalMode === true || ctx.openedSealTab === true),
+  },
+];
+
+export const RECIPES: readonly Recipe[] = [
+  {
+    id: "uk-london-postcodes",
+    title: "London Postcode Districts",
+    table: "default.uk_price_paid",
+    badge: "exact.std",
+    description: "Leading sorting-key filter on postcode1 with exact Int256 standard deviation.",
+    code: `db.default.uk_price_paid
+  .filter(
+    (r) => r.postcode1.isIn(["SW1A", "W1K", "EC2A", "E14", "NW3", "SE1"]),
+    (r) => r.date.ge("2020-01-01"),
+  )
+  .groupBy("postcode1")
+  .agg((r) => ({
+    sales: count(),
+    medianPrice: r.price.quantile(0.5),
+    exactStd: exact.std(r.price),
+  }))
+  .sortBy(desc("medianPrice"))`,
+  },
+  {
+    id: "github-stars-compare",
+    title: "GitHub Stars by Year",
+    table: "default.github_events",
+    badge: "11.2B pruned",
+    description: "Compare annual star growth across three repositories by pruning on (event_type, repo_name).",
+    code: `db.default.github_events
+  .filter(
+    (r) => r.event_type.eq("WatchEvent"),
+    (r) => r.repo_name.isIn(["ClickHouse/ClickHouse", "duckdb/duckdb", "apache/arrow"]),
+  )
+  .resample("1y", { on: "created_at", tz: "UTC", by: ["repo_name"] })
+  .agg(() => ({ stars: count() }))
+  .sortBy("created_at", desc("stars"))`,
+  },
+  {
+    id: "stock-aapl-rolling",
+    title: "AAPL 30-Day Rolling Stats",
+    table: "default.stock",
+    badge: "ts pack",
+    description: "Causal 30-day rolling mean, std, min, and max over exact Decimal(9, 3) prices.",
+    code: `db.default.stock
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
+  .select("date", "price", "volume", "price_mean", "price_std", "price_min", "price_max")
+  .sortBy(desc("date"))
+  .limit(20)`,
+  },
+  {
+    id: "stock-aapl-monthly-ohlcv",
+    title: "AAPL Monthly OHLCV Bars",
+    table: "default.stock",
+    badge: "ts.ohlcv",
+    description: "Monthly Open/High/Low/Close/Volume/VWAP bars with exact Decimal VWAP.",
+    code: `db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(
+    ts.ohlcv({
+      on: "date",
+      every: "1mo",
+      price: "price",
+      size: "volume",
+      by: "symbol",
+      orderBy: "date",
+      tz: "UTC",
+    }),
+  )
+  .sortBy("date")`,
+  },
+  {
+    id: "hackernews-top-stories",
+    title: "Hacker News High-Score Stories",
+    table: "default.hackernews",
+    badge: "37.2M rows",
+    description: "Prune Hacker News on primary key `id` to surface top-scoring recent stories.",
+    code: `db.default.hackernews
+  .filter(
+    (r) => r.id.ge(38_000_000),
+    (r) => r.type.eq("story"),
+    (r) => r.score.ge(500),
+  )
+  .select("id", "time", "by", "score", "descendants", "title")
+  .sortBy(desc("score"), "id")
+  .limit(20)`,
+  },
+  {
+    id: "hackernews-history-latest",
+    title: "Hacker News History Latest Snapshot",
+    table: "default.hackernews_history",
+    badge: "latestBy",
+    description: "Deduplicate ReplacingMergeTree revisions per story id deterministically via `latestBy`.",
+    code: `db.default.hackernews_history
+  .filter(
+    (r) => r.id.ge(38_000_000),
+    (r) => r.id.lt(38_050_000),
+    (r) => r.type.eq("story"),
+  )
+  .latestBy({ key: "id", orderBy: "update_time" })
+  .select("id", "update_time", "by", "score", "descendants", "title")
+  .sortBy(desc("score"), "id")
+  .limit(15)`,
+  },
+];

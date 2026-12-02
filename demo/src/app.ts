@@ -1,0 +1,2682 @@
+// chdf — ClickHouse Playground SPA
+// Understated paper/ink interactive workbench:
+// - 0 ms offline boot from committed catalog snapshot (zero Playground requests on page load)
+// - Full Monaco TypeScript IntelliSense with clean ClickHouse hover types
+// - Lazy live ClickHouse connection (Playground, Local ClickHouse w/ optional /ch-proxy, or Offline Snapshot)
+// - Inline chdf/local zero-network filter & sort, SQL source-map verb highlighting, Provenance, Console, and Seal
+
+import "../../src/arrow.ts";
+// @ts-expect-error CSS side-effect bundled by esbuild
+import "./styles.css";
+
+import type {
+  Advisory,
+  AnyFrame,
+  Auth,
+  Catalog,
+  CatalogSnapshot,
+  ChDtype,
+  ColumnInfo,
+  Connection,
+  DateTimePrecision,
+  DoctorReport,
+  PlanNode,
+  QueryBudget,
+  QueryProgress,
+  ResultColumn,
+  ResultMeta,
+  SealTarget,
+  Table,
+  TableInfo,
+} from "../../spec/contracts.ts";
+import { daysFromCivil, parseDtype } from "../../src/dtype.ts";
+import { asc, catalog, connect, desc, t, wireParams } from "../../src/index.ts";
+import { toLocal } from "../../src/local.ts";
+import {
+  DateValueImpl,
+  DecimalValueImpl,
+  InstantValueImpl,
+  TableImpl,
+  unwrapDtype,
+  type ColumnInit,
+} from "../../src/result.ts";
+import { createDirectTransport } from "../../src/transport.ts";
+import { paramText } from "../../src/wire.ts";
+
+import playgroundSnapshotRaw from "../catalog/playground.catalog.json" with { type: "json" };
+import samplesRaw from "../catalog/samples.json" with { type: "json" };
+
+import { createEditor, type EditorDiagnostic, type PlaygroundEditor } from "./editor.ts";
+import {
+  formatCellDisplay,
+  formatCodecLabel,
+  formatElapsedMs,
+  formatHumanCount,
+  formatTablePreview,
+  formatTelemetryLine,
+  formatTypeBadge,
+  type TelemetryState,
+} from "./format.ts";
+import { LESSONS, RECIPES, type Lesson, type Recipe } from "./lessons.ts";
+import {
+  evaluateOffline,
+  executeLiveCode,
+  sealFramePreview,
+  type CompileOutcome,
+  type FormattedSqlSpan,
+  type LiveRunOutcome,
+} from "./sandbox.ts";
+
+// ---- Constants & Static Data ------------------------------------------------
+
+const PLAYGROUND_URL = "https://play.clickhouse.com";
+const PLAYGROUND_HOST = "play.clickhouse.com";
+const PLAYGROUND_AUTH: Auth = { basic: { user: "play", password: "" } };
+const DEFAULT_MAX_SCAN_ROWS = 50_000_000;
+const CHDF_VERSION = "v0.1.0-beta.0";
+
+const STORAGE_THEME_KEY = "chdf.playground.theme";
+const STORAGE_DONE_KEY = "chdf.playground.completedLessons";
+
+const playgroundSnapshot = playgroundSnapshotRaw as unknown as CatalogSnapshot;
+const offlineCatalog: Catalog = catalog(playgroundSnapshot);
+
+interface SampleEntry {
+  readonly columns: readonly { readonly name: string; readonly typeText: string }[];
+  readonly rows: readonly Record<string, string | number | null>[];
+  readonly stats: { readonly elapsedMs: number; readonly rowsRead: number; readonly bytesRead: number };
+  readonly tableRows: number | null;
+  readonly sql: string;
+}
+
+const SAMPLES = samplesRaw as unknown as Readonly<Record<string, SampleEntry>>;
+
+type AppMode = "walkthrough" | "scratchpad";
+type RailSubTab = "guide" | "schema";
+type TargetKind = "playground" | "local" | "offline";
+type OutputTab = "results" | "sql" | "provenance" | "console" | "seal";
+type LocalOp = "contains" | "eq" | "gt" | "lt";
+
+// ---- Small Pure Helpers -----------------------------------------------------
+
+function escHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderInlineCode(text: string): string {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts
+    .map((part) => (part.startsWith("`") && part.endsWith("`") ? `<code>${escHtml(part.slice(1, -1))}</code>` : escHtml(part)))
+    .join("");
+}
+
+function readStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
+
+function isLocalHttpOrigin(): boolean {
+  if (typeof window === "undefined") return false;
+  const proto = window.location.protocol;
+  if (proto !== "http:" && proto !== "https:") return false;
+  const h = window.location.hostname;
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function hostOfUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return rawUrl;
+  }
+}
+
+async function copyText(text: string, btn?: HTMLButtonElement | null): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = "Copied";
+      window.setTimeout(() => {
+        if (btn.textContent === "Copied") btn.textContent = orig;
+      }, 1200);
+    }
+  } catch {
+    // Clipboard unavailable
+  }
+}
+
+function formatTableRowCount(rowsText: string | undefined): string {
+  if (!rowsText) return "";
+  try {
+    return formatHumanCount(BigInt(rowsText));
+  } catch {
+    return rowsText;
+  }
+}
+
+function isTransientOrRateLimitError(code: string, message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    code === "E-STREAM-TRUNCATED" ||
+    code === "E-SERVER" && (lower.includes("429") || lower.includes("rate") || lower.includes("too many") || lower.includes("quota") || lower.includes("503") || lower.includes("502")) ||
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("cors") ||
+    lower.includes("load failed") ||
+    lower.includes("econnrefused")
+  );
+}
+
+// ---- Offline Sample -> Immutable chdf TableImpl (for chdf/local parity) -----
+
+function parseSampleDecimal(raw: string, scale: number): DecimalValueImpl {
+  const s = raw.trim();
+  const neg = s.startsWith("-");
+  const body = neg || s.startsWith("+") ? s.slice(1) : s;
+  const dot = body.indexOf(".");
+  const intPart = dot >= 0 ? body.slice(0, dot) : body;
+  const fracPart = dot >= 0 ? body.slice(dot + 1) : "";
+  const padded = fracPart.length >= scale ? fracPart.slice(0, scale) : fracPart.padEnd(scale, "0");
+  const unscaled = BigInt(`${neg ? "-" : ""}${intPart || "0"}${padded}`);
+  return new DecimalValueImpl(unscaled, scale);
+}
+
+function parseSampleDate(raw: string): DateValueImpl {
+  const m = /^(-?\d+)-(\d{2})-(\d{2})/.exec(raw.trim());
+  if (!m) return new DateValueImpl(0);
+  const days = Number(daysFromCivil(BigInt(m[1]!), BigInt(m[2]!), BigInt(m[3]!)));
+  return new DateValueImpl(days);
+}
+
+function parseSampleInstant(raw: string, precision: DateTimePrecision): InstantValueImpl {
+  const ms = Date.parse(raw);
+  const safeMs = Number.isNaN(ms) ? 0 : ms;
+  const sec = BigInt(Math.trunc(safeMs / 1000));
+  const remMs = BigInt(safeMs - Math.trunc(safeMs / 1000) * 1000);
+  const factor = 10n ** BigInt(precision);
+  const ticks = precision >= 3
+    ? sec * factor + remMs * 10n ** BigInt(precision - 3)
+    : sec * factor + (remMs * factor) / 1000n;
+  return new InstantValueImpl(ticks, precision, "UTC");
+}
+
+function coerceSampleCell(raw: string | number | null | undefined, base: ChDtype): unknown {
+  if (raw === null || raw === undefined) return null;
+  switch (base.kind) {
+    case "int":
+      if (base.bits >= 64) return BigInt(String(raw));
+      return Number(raw);
+    case "float":
+      return Number(raw);
+    case "decimal":
+      return parseSampleDecimal(String(raw), base.scale);
+    case "date":
+      return parseSampleDate(String(raw));
+    case "datetime":
+      return parseSampleInstant(String(raw), 0);
+    case "datetime64":
+      return parseSampleInstant(String(raw), base.precision);
+    case "bool":
+      return raw === "true" || raw === 1;
+    default:
+      return String(raw);
+  }
+}
+
+function buildSampleTable(sample: SampleEntry, sampleKey: string): Table {
+  const numRows = sample.rows.length;
+  const colInits: ColumnInit[] = sample.columns.map((c) => {
+    const dtype = parseDtype(c.typeText);
+    const base = unwrapDtype(dtype);
+    const values: unknown[] = new Array(numRows);
+    let nullCount = 0;
+    const validity = new Uint8Array((numRows + 7) >> 3);
+    for (let i = 0; i < numRows; i++) {
+      const coerced = coerceSampleCell(sample.rows[i]?.[c.name], base);
+      values[i] = coerced;
+      if (coerced === null) {
+        nullCount++;
+      } else {
+        validity[i >> 3]! |= 1 << (i & 7);
+      }
+    }
+    const info: ResultColumn = Object.freeze({ name: c.name, typeText: c.typeText, dtype });
+    return {
+      info,
+      length: numRows,
+      nullCount,
+      storage: { kind: "nested" as const },
+      ...(nullCount > 0 ? { validity } : {}),
+      readValue: (r: number) => values[r],
+    };
+  });
+
+  const meta: ResultMeta = {
+    queryId: `offline-${sampleKey}`,
+    planHash: "offline-snapshot",
+    complete: true,
+    order: "total",
+    approximate: [],
+    cache: "none",
+    advice: [],
+    stats: {
+      source: "server",
+      elapsedMs: sample.stats.elapsedMs,
+      rowsRead: BigInt(sample.stats.rowsRead),
+      bytesRead: BigInt(sample.stats.bytesRead),
+    },
+    ledger: { laws: [], entries: [] },
+  };
+  return new TableImpl(numRows, colInits, meta) as unknown as Table;
+}
+
+function pickSampleForOutcome(outcome: CompileOutcome | undefined): { readonly key: string; readonly entry: SampleEntry } {
+  const tbl = outcome?.primaryTable?.table;
+  const method = outcome?.action?.kind === "terminal" ? outcome.action.method : undefined;
+  if (tbl === "uk_price_paid" && method === "values") {
+    return { key: "uk_price_paid_towns", entry: SAMPLES["uk_price_paid_towns"]! };
+  }
+  if (tbl === "github_events") {
+    return { key: "github_clickhouse_stars", entry: SAMPLES["github_clickhouse_stars"]! };
+  }
+  if (tbl === "stock") {
+    return { key: "stock_aapl_rolling", entry: SAMPLES["stock_aapl_rolling"]! };
+  }
+  if (tbl === "hackernews" || tbl === "hackernews_history") {
+    return { key: "hackernews_stories", entry: SAMPLES["hackernews_stories"]! };
+  }
+  return { key: "uk_price_paid_by_type", entry: SAMPLES["uk_price_paid_by_type"]! };
+}
+
+// ---- SQL Verb Extraction & Highlighted Syntax Renderer ----------------------
+
+interface VerbChipInfo {
+  readonly verb: number;
+  readonly label: string;
+}
+
+function labelForPlanNode(node: PlanNode): string {
+  switch (node.kind) {
+    case "scan":
+      return `scan(${node.table})`;
+    case "filter":
+      return "filter";
+    case "project":
+      return node.mode === "select" ? "select" : "assign";
+    case "aggregate":
+      if (node.bucket) return "resample + agg";
+      if (node.keys.length > 0) return "groupBy + agg";
+      return "agg";
+    case "sort":
+      return "sortBy";
+    case "limit":
+      return "limit";
+    case "limitBy":
+      return "limitBy";
+    case "latestBy":
+      return "latestBy";
+    case "distinct":
+      return "distinct";
+    case "drop":
+      return "drop";
+    case "rename":
+      return "rename";
+    case "join":
+      return `${node.how}Join`;
+    case "asofJoin":
+      return "asofJoin";
+    case "union":
+      return "union";
+    case "annotate":
+      return "withRoles";
+    case "expect":
+      return "expect";
+    default:
+      return node.kind;
+  }
+}
+
+function extractVerbChips(outcome: CompileOutcome): readonly VerbChipInfo[] {
+  const map = outcome.map;
+  if (!map || map.length === 0) return [];
+
+  // Derive chain spine labels matching src/sql.ts verb numbering (0 = leaf scan, N-1 = root)
+  const verbLabels = new Map<number, string>();
+  const actionFrame =
+    outcome.action?.kind === "frame"
+      ? outcome.action.frame
+      : outcome.action?.kind === "terminal"
+        ? outcome.action.frame
+        : undefined;
+  if (actionFrame) {
+    try {
+      const chain: PlanNode[] = [];
+      let cur: PlanNode | undefined = actionFrame.toIR().root;
+      while (cur) {
+        chain.push(cur);
+        if ("source" in cur) cur = cur.source;
+        else if ("left" in cur) cur = cur.left;
+        else if ("inputs" in cur) cur = cur.inputs[0];
+        else cur = undefined;
+      }
+      chain.reverse();
+      chain.forEach((node, idx) => verbLabels.set(idx, labelForPlanNode(node)));
+    } catch {
+      // Fallback to generic step labels
+    }
+  }
+
+  const seen = new Set<number>();
+  const chips: VerbChipInfo[] = [];
+  for (const span of map) {
+    if (seen.has(span.verb)) continue;
+    seen.add(span.verb);
+    chips.push({ verb: span.verb, label: verbLabels.get(span.verb) ?? `verb #${span.verb}` });
+  }
+  chips.sort((a, b) => a.verb - b.verb);
+  return chips;
+}
+
+const SQL_KEYWORDS = new Set([
+  "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "OFFSET",
+  "AS", "AND", "OR", "NOT", "IN", "IS", "NULL", "ASC", "DESC", "NULLS", "FIRST", "LAST",
+  "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "OUTER", "SEMI", "ANTI", "ASOF", "ON", "USING",
+  "OVER", "PARTITION", "RANGE", "ROWS", "BETWEEN", "PRECEDING", "FOLLOWING", "CURRENT", "ROW",
+  "UNBOUNDED", "CASE", "WHEN", "THEN", "ELSE", "END", "DISTINCT", "UNION", "ALL", "CAST",
+  "WITH", "EXPLAIN", "ESTIMATE", "DESCRIBE", "FORMAT", "SETTINGS", "FINAL",
+]);
+
+function tintSqlChunk(chunk: string): string {
+  if (!chunk) return "";
+  let out = "";
+  let i = 0;
+  const n = chunk.length;
+  while (i < n) {
+    const ch = chunk[i]!;
+    // ClickHouse typed parameter slot `{name:Type}`
+    if (ch === "{") {
+      let depth = 1;
+      let j = i + 1;
+      let quote: string | null = null;
+      while (j < n && depth > 0) {
+        const c = chunk[j]!;
+        if (quote !== null) {
+          if (c === "\\") j++;
+          else if (c === quote) quote = null;
+        } else if (c === "'") {
+          quote = "'";
+        } else if (c === "{") {
+          depth++;
+        } else if (c === "}") {
+          depth--;
+        }
+        j++;
+      }
+      const raw = chunk.slice(i, j);
+      if (depth === 0 && raw.includes(":")) {
+        out += `<span class="sql-param">${escHtml(raw)}</span>`;
+      } else {
+        out += escHtml(raw);
+      }
+      i = j;
+      continue;
+    }
+    // Single-quoted string literal
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < n) {
+        if (chunk[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (chunk[j] === "'") {
+          j++;
+          if (chunk[j] === "'") {
+            j++;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      out += `<span class="sql-str">${escHtml(chunk.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    // Backtick-quoted identifier
+    if (ch === "`") {
+      let j = i + 1;
+      while (j < n) {
+        if (chunk[j] === "`") {
+          j++;
+          if (chunk[j] === "`") {
+            j++;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      out += `<span class="sql-ident">${escHtml(chunk.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    // Word / SQL keyword
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(chunk[j]!)) j++;
+      const word = chunk.slice(i, j);
+      if (SQL_KEYWORDS.has(word)) {
+        out += `<span class="sql-kw">${escHtml(word)}</span>`;
+      } else {
+        out += escHtml(word);
+      }
+      i = j;
+      continue;
+    }
+    // Numeric literal
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9.]/.test(chunk[j]!)) j++;
+      out += `<span class="sql-num">${escHtml(chunk.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    out += escHtml(ch);
+    i++;
+  }
+  return out;
+}
+
+function renderHighlightedSql(sql: string, spans: readonly FormattedSqlSpan[], activeVerb: number | null): string {
+  if (activeVerb === null || spans.length === 0) {
+    return tintSqlChunk(sql);
+  }
+  const rawRanges = spans
+    .filter((s) => s.verb === activeVerb && s.end > s.start)
+    .map((s) => [Math.max(0, Math.min(sql.length, s.start)), Math.max(0, Math.min(sql.length, s.end))] as const)
+    .sort((a, b) => a[0] - b[0]);
+
+  if (rawRanges.length === 0) return tintSqlChunk(sql);
+
+  // Merge overlapping or adjacent spans
+  const merged: [number, number][] = [];
+  for (const [start, end] of rawRanges) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) {
+      if (end > last[1]) last[1] = end;
+    } else {
+      merged.push([start, end]);
+    }
+  }
+
+  let out = "";
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    if (start > cursor) out += tintSqlChunk(sql.slice(cursor, start));
+    out += `<mark class="sql-hl">${tintSqlChunk(sql.slice(start, end))}</mark>`;
+    cursor = end;
+  }
+  if (cursor < sql.length) out += tintSqlChunk(sql.slice(cursor));
+  return out;
+}
+
+// ---- Sealed Client Code Snippet Builder -------------------------------------
+
+function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames: readonly string[]): string {
+  const endpoint = target === "direct" ? "https://your-clickhouse.example.com" : "https://api.example.com";
+  const paramsObj =
+    paramNames.length > 0
+      ? `, {\n  ${paramNames.map((p) => `${p}: /* bound value */`).join(",\n  ")}\n}`
+      : "";
+  return [
+    `// Compiler-free browser client (16.2 kB gzipped, zero SQL in browser bundle)`,
+    `import { createSealedClient } from "chdf/sealed";`,
+    `import manifest from "./manifest.json" with { type: "json" };`,
+    ``,
+    `const client = createSealedClient(manifest, {`,
+    `  url: ${JSON.stringify(endpoint)},`,
+    `});`,
+    ``,
+    `const table = await client.run(${JSON.stringify(alias)}${paramsObj});`,
+    `for (const row of table.rows()) console.log(row);`,
+  ].join("\n");
+}
+
+// ---- Main Application State & Controller ------------------------------------
+
+class PlaygroundApp {
+  readonly #root: HTMLElement;
+  #editor!: PlaygroundEditor;
+
+  // UI state
+  #theme: "light" | "dark" = readStorage(STORAGE_THEME_KEY) === "dark" ? "dark" : "light";
+  #mode: AppMode = "walkthrough";
+  #railSubTab: RailSubTab = "guide";
+  #railCollapsed = false;
+  #target: TargetKind = "playground";
+  #budgetEnabled = true;
+  #cacheEnabled = true;
+  #activeTab: OutputTab = "sql";
+
+  // Local ClickHouse settings
+  #localUrl = "http://localhost:8123";
+  #localUser = "default";
+  #localPassword = "";
+  #localUseProxy = isLocalHttpOrigin();
+
+  // Lazy connection cache
+  #liveConn: Connection | null = null;
+  #liveConnKey = "";
+  #doctorReport: DoctorReport | null = null;
+
+  // Lessons & progress
+  #activeLessonIdx = 0;
+  #completedLessons: Set<string>;
+  #hadBudgetBlock = false;
+  #usedLocalMode = false;
+  #openedSealTab = false;
+  #expandedTables = new Set<string>(["default.uk_price_paid"]);
+
+  // Query state
+  #paramValues: Record<string, string> = {};
+  #diagnostics: readonly EditorDiagnostic[] = [];
+  #compileOutcome: CompileOutcome | undefined;
+  #liveOutcome: LiveRunOutcome | undefined;
+  #baseTable: Table | null = null;
+  #displayTable: Table | null = null;
+  #localFilterCol = "";
+  #localFilterOp: LocalOp = "contains";
+  #localFilterVal = "";
+  #localSortCol = "";
+  #localSortDir: "asc" | "desc" = "desc";
+  #localError = "";
+
+  // SQL & Seal UI state
+  #pinnedVerb: number | null = null;
+  #hoverVerb: number | null = null;
+  #sealTarget: SealTarget = "endpoints";
+
+  // Execution & telemetry state
+  #running = false;
+  #abortCtrl: AbortController | null = null;
+  #streamTimer: number | null = null;
+  #telemetryText = "";
+  #telemetryClass: "" | "streaming" | "budget-stop" | "error" = "";
+
+  // DOM refs
+  #elTopbar!: HTMLElement;
+  #elLocalConnBar!: HTMLElement;
+  #elRail!: HTMLElement;
+  #elRailHeader!: HTMLElement;
+  #elRailBody!: HTMLElement;
+  #elDatasetLabel!: HTMLElement;
+  #elRunBtn!: HTMLButtonElement;
+  #elCancelBtn!: HTMLButtonElement;
+  #elParamBar!: HTMLElement;
+  #elEditorWrap!: HTMLElement;
+  #elEditorMount!: HTMLElement;
+  #elSchemaStrip!: HTMLElement;
+  #elTelemetryBar!: HTMLElement;
+  #elTelemetryText!: HTMLElement;
+  #elTelemetryProgress!: HTMLElement;
+  #elOutputTabs!: HTMLElement;
+  #elPanelResults!: HTMLElement;
+  #elPanelSql!: HTMLElement;
+  #elPanelProvenance!: HTMLElement;
+  #elPanelConsole!: HTMLElement;
+  #elPanelSeal!: HTMLElement;
+  #elDoctorModal!: HTMLElement;
+  #elDoctorBody!: HTMLElement;
+
+  #compileDebounce: number | null = null;
+
+  constructor(root: HTMLElement) {
+    this.#root = root;
+    this.#completedLessons = this.#loadCompletedLessons();
+    this.#applyTheme();
+    this.#buildShell();
+    this.#initEditor();
+    this.#loadLesson(0, false);
+    this.#exposeDebugHook();
+  }
+
+  #loadCompletedLessons(): Set<string> {
+    const raw = readStorage(STORAGE_DONE_KEY);
+    if (!raw) return new Set();
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.filter((x): x is string => typeof x === "string")) : new Set();
+    } catch {
+      return new Set();
+    }
+  }
+
+  #saveCompletedLessons(): void {
+    writeStorage(STORAGE_DONE_KEY, JSON.stringify([...this.#completedLessons]));
+  }
+
+  #applyTheme(): void {
+    document.documentElement.dataset["theme"] = this.#theme;
+    this.#editor?.setTheme(this.#theme);
+  }
+
+  #activeLesson(): Lesson {
+    return LESSONS[this.#activeLessonIdx] ?? LESSONS[0]!;
+  }
+
+  // ---- Shell DOM Construction -----------------------------------------------
+
+  #buildShell(): void {
+    const canProxy = isLocalHttpOrigin();
+    this.#root.innerHTML = `
+      <header class="topbar" id="topbar">
+        <button class="btn btn-ghost icon-btn" id="rail-toggle-btn" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+        <div class="brand">
+          <span class="brand-name">chdf</span>
+          <span class="brand-version">${CHDF_VERSION}</span>
+        </div>
+        <span class="topbar-sep"></span>
+        <div class="segmented" role="group" aria-label="Workspace mode">
+          <button type="button" data-testid="mode-walkthrough" id="mode-walkthrough" aria-pressed="true">Walkthrough</button>
+          <button type="button" data-testid="mode-scratchpad" id="mode-scratchpad" aria-pressed="false">Scratchpad</button>
+        </div>
+        <span class="topbar-sep"></span>
+        <select class="control-select" data-testid="target-select" id="target-select" aria-label="Execution target">
+          <option value="playground">ClickHouse Playground</option>
+          <option value="local">Local ClickHouse</option>
+          <option value="offline">Offline Snapshot</option>
+        </select>
+        <label class="check-toggle" title="Enforce 50M row EXPLAIN ESTIMATE preflight budget guard">
+          <input type="checkbox" data-testid="budget-toggle" id="budget-toggle" checked>
+          <span>Budget 50M</span>
+        </label>
+        <label class="check-toggle" title="Cache identical results in client memory for 5 minutes">
+          <input type="checkbox" data-testid="cache-toggle" id="cache-toggle" checked>
+          <span>Cache 5m</span>
+        </label>
+        <div class="topbar-spacer"></div>
+        <button type="button" class="btn btn-ghost" data-testid="doctor-btn" id="doctor-btn">Doctor</button>
+        <button type="button" class="btn btn-ghost" data-testid="theme-toggle" id="theme-toggle">${this.#theme === "dark" ? "Light" : "Dark"}</button>
+      </header>
+
+      <div class="local-conn-bar hidden" id="local-conn-bar">
+        <label class="inline-field">
+          <span>URL</span>
+          <input type="text" id="local-url-input" value="${escHtml(this.#localUrl)}" style="width: 190px">
+        </label>
+        <label class="inline-field">
+          <span>User</span>
+          <input type="text" id="local-user-input" value="${escHtml(this.#localUser)}" style="width: 96px">
+        </label>
+        <label class="inline-field">
+          <span>Password</span>
+          <input type="password" id="local-pass-input" value="" placeholder="(empty)" style="width: 104px">
+        </label>
+        <label class="check-toggle" title="${canProxy ? "Route requests through local demo/server.ts /ch-proxy to avoid CORS headers" : "/ch-proxy is only available when running via local npm run demo server"}">
+          <input type="checkbox" id="local-proxy-toggle" ${this.#localUseProxy ? "checked" : ""} ${canProxy ? "" : "disabled"}>
+          <span>Use /ch-proxy</span>
+        </label>
+        <span class="conn-status-note" id="local-conn-note">Connects lazily on Run Live or Doctor</span>
+      </div>
+
+      <div class="shell">
+        <aside class="rail" id="rail" data-testid="walkthrough-rail">
+          <div class="rail-header" id="rail-header"></div>
+          <div class="rail-body" id="rail-body"></div>
+        </aside>
+
+        <main class="workspace">
+          <div class="editor-toolbar">
+            <span class="dataset-label" id="dataset-label">default.uk_price_paid · 30.2M rows</span>
+            <div class="toolbar-spacer"></div>
+            <button type="button" class="btn btn-ghost btn-sm" id="autocomplete-btn" title="Trigger TypeScript completion (Ctrl+Space)">Autocomplete <span class="kbd-hint">⌃Space</span></button>
+            <button type="button" class="btn btn-danger btn-sm hidden" data-testid="cancel-btn" id="cancel-btn" style="display:none">Cancel</button>
+            <button type="button" class="btn btn-primary" data-testid="run-btn" id="run-btn">Run Live <span class="kbd-hint">⌘↵</span></button>
+          </div>
+
+          <div class="param-bar hidden" id="param-bar"></div>
+
+          <div class="editor-wrap" id="editor-wrap">
+            <div class="editor-container" data-testid="editor-container" id="editor-container"></div>
+          </div>
+          <div class="editor-resizer" id="editor-resizer" title="Drag to resize editor"></div>
+
+          <div class="schema-strip" data-testid="schema-strip" id="schema-strip"></div>
+
+          <div class="telemetry-bar" data-testid="telemetry-bar" id="telemetry-bar">
+            <span id="telemetry-text"></span>
+            <div class="telemetry-progress" id="telemetry-progress"></div>
+          </div>
+
+          <div class="output-tabs" id="output-tabs" role="tablist">
+            <button type="button" class="output-tab" role="tab" data-tab="results" data-testid="tab-results" aria-selected="false">Results</button>
+            <button type="button" class="output-tab" role="tab" data-tab="sql" data-testid="tab-sql" aria-selected="true">SQL</button>
+            <button type="button" class="output-tab" role="tab" data-tab="provenance" data-testid="tab-provenance" aria-selected="false">Provenance</button>
+            <button type="button" class="output-tab" role="tab" data-tab="console" data-testid="tab-console" aria-selected="false">Console</button>
+            <button type="button" class="output-tab" role="tab" data-tab="seal" data-testid="tab-seal" aria-selected="false">Seal</button>
+          </div>
+
+          <div class="output-body">
+            <section class="panel" data-testid="panel-results" id="panel-results"></section>
+            <section class="panel active" data-testid="panel-sql" id="panel-sql"></section>
+            <section class="panel" data-testid="panel-provenance" id="panel-provenance"></section>
+            <section class="panel" data-testid="panel-console" id="panel-console"></section>
+            <section class="panel" data-testid="panel-seal" id="panel-seal"></section>
+          </div>
+        </main>
+      </div>
+
+      <div class="modal-backdrop hidden" id="doctor-modal" role="dialog" aria-modal="true" aria-labelledby="doctor-modal-title">
+        <div class="modal">
+          <div class="modal-header">
+            <h2 class="modal-title" id="doctor-modal-title">Connection Doctor</h2>
+            <button type="button" class="btn btn-sm" id="doctor-close-btn">Close</button>
+          </div>
+          <div class="modal-body" id="doctor-body"></div>
+        </div>
+      </div>
+    `;
+
+    this.#elTopbar = this.#root.querySelector("#topbar")!;
+    this.#elLocalConnBar = this.#root.querySelector("#local-conn-bar")!;
+    this.#elRail = this.#root.querySelector("#rail")!;
+    this.#elRailHeader = this.#root.querySelector("#rail-header")!;
+    this.#elRailBody = this.#root.querySelector("#rail-body")!;
+    this.#elDatasetLabel = this.#root.querySelector("#dataset-label")!;
+    this.#elRunBtn = this.#root.querySelector("#run-btn")!;
+    this.#elCancelBtn = this.#root.querySelector("#cancel-btn")!;
+    this.#elParamBar = this.#root.querySelector("#param-bar")!;
+    this.#elEditorWrap = this.#root.querySelector("#editor-wrap")!;
+    this.#elEditorMount = this.#root.querySelector("#editor-container")!;
+    this.#elSchemaStrip = this.#root.querySelector("#schema-strip")!;
+    this.#elTelemetryBar = this.#root.querySelector("#telemetry-bar")!;
+    this.#elTelemetryText = this.#root.querySelector("#telemetry-text")!;
+    this.#elTelemetryProgress = this.#root.querySelector("#telemetry-progress")!;
+    this.#elOutputTabs = this.#root.querySelector("#output-tabs")!;
+    this.#elPanelResults = this.#root.querySelector("#panel-results")!;
+    this.#elPanelSql = this.#root.querySelector("#panel-sql")!;
+    this.#elPanelProvenance = this.#root.querySelector("#panel-provenance")!;
+    this.#elPanelConsole = this.#root.querySelector("#panel-console")!;
+    this.#elPanelSeal = this.#root.querySelector("#panel-seal")!;
+    this.#elDoctorModal = this.#root.querySelector("#doctor-modal")!;
+    this.#elDoctorBody = this.#root.querySelector("#doctor-body")!;
+
+    this.#wireTopbarEvents();
+    this.#wireResizer();
+    this.#wireTabEvents();
+    this.#wireModalEvents();
+  }
+
+  #wireTopbarEvents(): void {
+    this.#elTopbar.querySelector("#rail-toggle-btn")!.addEventListener("click", () => {
+      this.#railCollapsed = !this.#railCollapsed;
+      this.#elRail.classList.toggle("collapsed", this.#railCollapsed);
+      window.setTimeout(() => this.#editor.layout(), 20);
+    });
+
+    const btnWalk = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-walkthrough")!;
+    const btnScratch = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-scratchpad")!;
+    const setMode = (next: AppMode): void => {
+      this.#mode = next;
+      btnWalk.setAttribute("aria-pressed", String(next === "walkthrough"));
+      btnScratch.setAttribute("aria-pressed", String(next === "scratchpad"));
+      if (next === "scratchpad") {
+        this.#railSubTab = "schema";
+      } else {
+        this.#railSubTab = "guide";
+      }
+      this.#renderRail();
+    };
+    btnWalk.addEventListener("click", () => setMode("walkthrough"));
+    btnScratch.addEventListener("click", () => setMode("scratchpad"));
+
+    const targetSelect = this.#elTopbar.querySelector<HTMLSelectElement>("#target-select")!;
+    targetSelect.addEventListener("change", () => {
+      this.#setTarget(targetSelect.value as TargetKind);
+    });
+
+    const budgetToggle = this.#elTopbar.querySelector<HTMLInputElement>("#budget-toggle")!;
+    budgetToggle.addEventListener("change", () => {
+      this.#budgetEnabled = budgetToggle.checked;
+    });
+
+    const cacheToggle = this.#elTopbar.querySelector<HTMLInputElement>("#cache-toggle")!;
+    cacheToggle.addEventListener("change", () => {
+      this.#cacheEnabled = cacheToggle.checked;
+    });
+
+    const themeBtn = this.#elTopbar.querySelector<HTMLButtonElement>("#theme-toggle")!;
+    themeBtn.addEventListener("click", () => {
+      this.#theme = this.#theme === "light" ? "dark" : "light";
+      writeStorage(STORAGE_THEME_KEY, this.#theme);
+      themeBtn.textContent = this.#theme === "dark" ? "Light" : "Dark";
+      this.#applyTheme();
+    });
+
+    this.#elTopbar.querySelector("#doctor-btn")!.addEventListener("click", () => {
+      void this.#openDoctorModal();
+    });
+
+    // Local ClickHouse connection controls
+    const urlInput = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-url-input")!;
+    const userInput = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-user-input")!;
+    const passInput = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-pass-input")!;
+    const proxyToggle = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-proxy-toggle")!;
+    const resetLocalConn = (): void => {
+      this.#localUrl = urlInput.value.trim() || "http://localhost:8123";
+      this.#localUser = userInput.value.trim() || "default";
+      this.#localPassword = passInput.value;
+      this.#localUseProxy = proxyToggle.checked;
+      if (this.#liveConnKey.startsWith("local:")) {
+        void this.#liveConn?.disconnect().catch(() => {});
+        this.#liveConn = null;
+        this.#liveConnKey = "";
+        this.#doctorReport = null;
+      }
+    };
+    urlInput.addEventListener("change", resetLocalConn);
+    userInput.addEventListener("change", resetLocalConn);
+    passInput.addEventListener("change", resetLocalConn);
+    proxyToggle.addEventListener("change", resetLocalConn);
+
+    // Editor toolbar
+    this.#root.querySelector("#autocomplete-btn")!.addEventListener("click", () => {
+      this.#editor.triggerSuggest();
+    });
+    this.#elRunBtn.addEventListener("click", () => {
+      void this.#runCurrent();
+    });
+    this.#elCancelBtn.addEventListener("click", () => {
+      this.#abortCtrl?.abort();
+    });
+  }
+
+  #wireResizer(): void {
+    const resizer = this.#root.querySelector<HTMLElement>("#editor-resizer")!;
+    resizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = this.#elEditorWrap.getBoundingClientRect().height;
+      resizer.classList.add("dragging");
+
+      const onMove = (ev: MouseEvent): void => {
+        const nextH = Math.max(120, Math.min(window.innerHeight * 0.62, startH + (ev.clientY - startY)));
+        this.#elEditorWrap.style.height = `${Math.round(nextH)}px`;
+        this.#editor.layout();
+      };
+      const onUp = (): void => {
+        resizer.classList.remove("dragging");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
+
+  #wireTabEvents(): void {
+    const buttons = this.#elOutputTabs.querySelectorAll<HTMLButtonElement>(".output-tab");
+    buttons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset["tab"] as OutputTab | undefined;
+        if (tab) this.#setActiveTab(tab);
+      });
+    });
+  }
+
+  #wireModalEvents(): void {
+    this.#root.querySelector("#doctor-close-btn")!.addEventListener("click", () => {
+      this.#elDoctorModal.classList.add("hidden");
+    });
+    this.#elDoctorModal.addEventListener("click", (e) => {
+      if (e.target === this.#elDoctorModal) this.#elDoctorModal.classList.add("hidden");
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !this.#elDoctorModal.classList.contains("hidden")) {
+        this.#elDoctorModal.classList.add("hidden");
+      }
+    });
+  }
+
+  #initEditor(): void {
+    this.#editor = createEditor(this.#elEditorMount, {
+      initialValue: LESSONS[0]!.starterCode,
+      theme: this.#theme,
+      onChange: () => {
+        if (this.#compileDebounce !== null) window.clearTimeout(this.#compileDebounce);
+        this.#compileDebounce = window.setTimeout(() => {
+          this.#compileDebounce = null;
+          this.#compileOffline();
+        }, 70);
+      },
+      onRun: () => {
+        void this.#runCurrent();
+      },
+      onDiagnostics: (diags) => {
+        this.#diagnostics = diags;
+        this.#renderSchemaStrip();
+      },
+    });
+  }
+
+  // ---- Target & Lazy Connection Management ----------------------------------
+
+  #setTarget(next: TargetKind): void {
+    this.#target = next;
+    const select = this.#elTopbar.querySelector<HTMLSelectElement>("#target-select")!;
+    if (select.value !== next) select.value = next;
+    this.#elLocalConnBar.classList.toggle("hidden", next !== "local");
+    this.#elRunBtn.innerHTML =
+      next === "offline"
+        ? `Run Snapshot <span class="kbd-hint">⌘↵</span>`
+        : `Run Live <span class="kbd-hint">⌘↵</span>`;
+  }
+
+  async #getLiveConnection(): Promise<Connection> {
+    if (this.#target === "playground") {
+      const key = `playground:${PLAYGROUND_URL}`;
+      if (this.#liveConn && this.#liveConnKey === key) return this.#liveConn;
+      if (this.#liveConn) {
+        await this.#liveConn.disconnect().catch(() => {});
+        this.#liveConn = null;
+      }
+      const conn = await connect({
+        url: PLAYGROUND_URL,
+        auth: PLAYGROUND_AUTH,
+        snapshot: playgroundSnapshot,
+        cache: { memoryBytes: 32 * 1024 * 1024 },
+        idleTimeout: "25s",
+      });
+      this.#liveConn = conn;
+      this.#liveConnKey = key;
+      this.#doctorReport = conn.doctor();
+      return conn;
+    }
+
+    // Local ClickHouse target
+    const key = `local:${this.#localUrl}:${this.#localUser}:${this.#localPassword}:${this.#localUseProxy}`;
+    if (this.#liveConn && this.#liveConnKey === key) return this.#liveConn;
+    if (this.#liveConn) {
+      await this.#liveConn.disconnect().catch(() => {});
+      this.#liveConn = null;
+    }
+
+    const auth: Auth | undefined = this.#localUser
+      ? { basic: { user: this.#localUser, password: this.#localPassword } }
+      : undefined;
+
+    const useProxy = this.#localUseProxy && isLocalHttpOrigin();
+    const proxyFetch: typeof globalThis.fetch | undefined = useProxy
+      ? (input, init) => {
+          const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const proxyUrl = new URL("./ch-proxy", window.location.href);
+          proxyUrl.searchParams.set("target", raw);
+          return globalThis.fetch(proxyUrl.href, init);
+        }
+      : undefined;
+
+    const transport = createDirectTransport({
+      url: this.#localUrl,
+      ...(auth ? { auth } : {}),
+      idleTimeout: "25s",
+      ...(proxyFetch ? { fetch: proxyFetch } : {}),
+    });
+
+    const conn = await connect({
+      url: this.#localUrl,
+      ...(auth ? { auth } : {}),
+      transport,
+      cache: { memoryBytes: 32 * 1024 * 1024 },
+      idleTimeout: "25s",
+    });
+    this.#liveConn = conn;
+    this.#liveConnKey = key;
+    this.#doctorReport = conn.doctor();
+
+    const note = this.#elLocalConnBar.querySelector("#local-conn-note");
+    if (note) note.textContent = `Connected · ClickHouse ${conn.capabilities.serverVersion}`;
+    return conn;
+  }
+
+  #activeBudget(): QueryBudget {
+    return this.#budgetEnabled
+      ? { maxScanRows: DEFAULT_MAX_SCAN_ROWS, maxSeconds: 15, maxResultRows: 50_000 }
+      : { maxSeconds: 20, maxResultRows: 50_000 };
+  }
+
+  // ---- Lesson & Recipe Loading ----------------------------------------------
+
+  #loadLesson(idx: number, focusEditor = true): void {
+    this.#activeLessonIdx = Math.max(0, Math.min(idx, LESSONS.length - 1));
+    const lesson = this.#activeLesson();
+    this.#paramValues = { ...(lesson.defaultParams ?? {}) };
+    this.#liveOutcome = undefined;
+    this.#baseTable = null;
+    this.#displayTable = null;
+    this.#resetLocalFilterState();
+    this.#pinnedVerb = null;
+    this.#hoverVerb = null;
+    this.#hadBudgetBlock = false;
+    this.#usedLocalMode = false;
+    this.#openedSealTab = false;
+
+    this.#editor.setValue(lesson.starterCode);
+    if (focusEditor) this.#editor.focus();
+
+    this.#compileOffline();
+    this.#setActiveTab(lesson.defaultInspectorTab ?? "sql", false);
+    this.#renderRail();
+    this.#renderResultsPanel();
+    this.#renderConsolePanel();
+  }
+
+  #loadRecipe(recipe: Recipe): void {
+    this.#paramValues = { ...(recipe.defaultParams ?? {}) };
+    this.#liveOutcome = undefined;
+    this.#baseTable = null;
+    this.#displayTable = null;
+    this.#resetLocalFilterState();
+    this.#pinnedVerb = null;
+    this.#hoverVerb = null;
+
+    this.#editor.setValue(recipe.code);
+    this.#editor.focus();
+    this.#compileOffline();
+    this.#setActiveTab("sql", false);
+    this.#renderResultsPanel();
+    this.#renderConsolePanel();
+  }
+
+  #checkActiveLessonCompletion(): void {
+    const lesson = this.#activeLesson();
+    if (this.#completedLessons.has(lesson.id)) return;
+    const ok = lesson.checkComplete({
+      code: this.#editor.getValue(),
+      ...(this.#compileOutcome ? { compile: this.#compileOutcome } : {}),
+      ...(this.#liveOutcome ? { liveRun: this.#liveOutcome } : {}),
+      hadBudgetBlock: this.#hadBudgetBlock,
+      usedLocalMode: this.#usedLocalMode,
+      openedSealTab: this.#openedSealTab,
+    });
+    if (ok) {
+      this.#completedLessons.add(lesson.id);
+      this.#saveCompletedLessons();
+      this.#renderRail();
+    }
+  }
+
+  // ---- Offline Compilation (0 ms, Zero Network) -----------------------------
+
+  #compileOffline(): void {
+    const code = this.#editor.getValue();
+    const outcome = evaluateOffline(
+      code,
+      (tsCode) => this.#editor.transpileSync(tsCode),
+      offlineCatalog,
+      this.#paramValues,
+    );
+    this.#compileOutcome = outcome;
+
+    // Update dataset label in editor toolbar
+    if (outcome.primaryTable) {
+      const rowStr = outcome.primaryTable.rows !== undefined ? ` · ${formatHumanCount(outcome.primaryTable.rows)} rows` : "";
+      this.#elDatasetLabel.textContent = `${outcome.primaryTable.database}.${outcome.primaryTable.table}${rowStr}`;
+    } else if (this.#mode === "walkthrough") {
+      const l = this.#activeLesson();
+      this.#elDatasetLabel.textContent = `${l.table} · ${l.tableLabel.split("·")[1]?.trim() ?? ""}`;
+    } else {
+      this.#elDatasetLabel.textContent = "scratchpad";
+    }
+
+    // Update telemetry to quiet typing state unless actively streaming
+    if (!this.#running) {
+      if (outcome.ok) {
+        this.#setTelemetry({
+          mode: "typing",
+          ...(outcome.primaryTable ? { tableName: outcome.primaryTable.table } : {}),
+          ...(outcome.primaryTable?.rows !== undefined ? { tableRows: outcome.primaryTable.rows } : {}),
+          compileMs: outcome.compileMs,
+          advisoryCount: outcome.advisories?.length ?? 0,
+        });
+      } else if (outcome.error) {
+        this.#setTelemetryRaw(`${outcome.error.code} · ${outcome.error.message}`, "error");
+      }
+    }
+
+    this.#renderParamBar();
+    this.#renderSchemaStrip();
+    this.#renderSqlPanel();
+    this.#renderProvenancePanel();
+    this.#renderConsolePanel();
+    this.#renderSealPanel();
+
+    // If offline compile produced an E-VALUE / E-TYPE / E-NAME error, reflect it cleanly in Results when no live run is active
+    if (!outcome.ok && !this.#liveOutcome) {
+      this.#renderResultsPanel();
+    }
+
+    this.#checkActiveLessonCompletion();
+  }
+
+  // ---- Live / Offline Snapshot Execution ------------------------------------
+
+  async #runCurrent(): Promise<void> {
+    if (this.#running) return;
+    const code = this.#editor.getValue();
+
+    // Ensure offline metadata is fresh first
+    this.#compileOffline();
+
+    if (this.#target === "offline") {
+      this.#runOfflineSnapshot();
+      return;
+    }
+
+    this.#running = true;
+    this.#abortCtrl = new AbortController();
+    this.#elRunBtn.disabled = true;
+    this.#elCancelBtn.style.display = "inline-flex";
+    this.#setActiveTab("results", false);
+
+    const startMs = performance.now();
+    let lastProgress: QueryProgress | undefined;
+    const updateStreamingBar = (): void => {
+      const elapsed = performance.now() - startMs;
+      this.#setTelemetry(
+        {
+          mode: "streaming",
+          ...(lastProgress?.rowsRead !== undefined ? { rowsRead: lastProgress.rowsRead } : {}),
+          ...(lastProgress?.totalRowsToRead !== undefined ? { totalRows: lastProgress.totalRowsToRead } : {}),
+          ...(lastProgress?.bytesRead !== undefined ? { bytesRead: lastProgress.bytesRead } : {}),
+          elapsedMs: elapsed,
+        },
+        lastProgress?.rowsRead !== undefined && lastProgress?.totalRowsToRead && lastProgress.totalRowsToRead > 0n
+          ? Math.min(100, Number((lastProgress.rowsRead * 100n) / lastProgress.totalRowsToRead))
+          : null,
+      );
+    };
+
+    updateStreamingBar();
+    this.#streamTimer = window.setInterval(updateStreamingBar, 100);
+
+    try {
+      const jsCode = await this.#editor.transpileCurrent();
+      const conn = await this.#getLiveConnection();
+      const budget = this.#activeBudget();
+
+      const live = await executeLiveCode(code, () => jsCode, conn, {
+        boundParams: this.#paramValues,
+        budget,
+        useCache: this.#cacheEnabled,
+        signal: this.#abortCtrl.signal,
+        onProgress: (p) => {
+          lastProgress = p;
+          updateStreamingBar();
+        },
+      });
+
+      this.#liveOutcome = live;
+      this.#baseTable = live.table ?? null;
+      this.#displayTable = live.table ?? null;
+      this.#resetLocalFilterState();
+
+      if (live.ok) {
+        const host = this.#target === "playground" ? PLAYGROUND_HOST : hostOfUrl(this.#localUrl);
+        if (live.meta?.cache === "memory" || live.meta?.cache === "inflight" || live.meta?.cache === "persistent") {
+          this.#setTelemetry({
+            mode: "cache",
+            resultRows: live.rows.length,
+            tier: live.meta.cache,
+            elapsedMs: live.elapsedMs,
+          });
+        } else {
+          this.#setTelemetry({
+            mode: "live",
+            resultRows: live.rows.length,
+            ...(live.primaryTable?.rows !== undefined ? { tableRows: live.primaryTable.rows } : {}),
+            ...(live.stats?.rowsRead !== undefined ? { rowsRead: live.stats.rowsRead } : {}),
+            ...(live.stats?.bytesRead !== undefined ? { bytesRead: live.stats.bytesRead } : {}),
+            elapsedMs: live.stats?.elapsedMs ?? live.elapsedMs,
+            ...(live.codec ? { codecLabel: formatCodecLabel(live.codec) } : {}),
+            complete: live.meta?.complete ?? true,
+            host,
+          });
+        }
+      } else if (live.error?.code === "E-BUDGET" && live.error.estimate) {
+        this.#hadBudgetBlock = true;
+        this.#setTelemetry({
+          mode: "budget-stop",
+          estimatedRows: live.error.estimate.rows,
+          ...(budget.maxScanRows !== undefined ? { budgetRows: budget.maxScanRows } : {}),
+          elapsedMs: live.elapsedMs,
+        });
+      } else if (live.error) {
+        this.#setTelemetryRaw(`${live.error.code} · ${live.error.message}`, "error");
+      }
+
+      this.#renderResultsPanel();
+      this.#renderConsolePanel();
+      this.#checkActiveLessonCompletion();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAbort = this.#abortCtrl?.signal.aborted === true;
+      const codeStr = isAbort ? "CANCELLED" : "E-NETWORK";
+      const elapsedMs = performance.now() - startMs;
+      this.#liveOutcome = {
+        ok: false,
+        kind: "error",
+        elapsedMs,
+        rows: [],
+        columns: [],
+        consoleText: `${codeStr}: ${msg}`,
+        error: {
+          code: codeStr,
+          message: isAbort ? "Query cancelled by user." : msg,
+          ...(!isAbort
+            ? { suggestion: "Check network connectivity or switch to Offline Snapshot mode to continue exploring without a live server." }
+            : {}),
+          kind: "runtime",
+        },
+      };
+      this.#baseTable = null;
+      this.#displayTable = null;
+      this.#setTelemetryRaw(`${codeStr} · ${isAbort ? "query cancelled" : msg}`, "error");
+      this.#renderResultsPanel();
+      this.#renderConsolePanel();
+    } finally {
+      this.#running = false;
+      this.#abortCtrl = null;
+      if (this.#streamTimer !== null) {
+        window.clearInterval(this.#streamTimer);
+        this.#streamTimer = null;
+      }
+      this.#elRunBtn.disabled = false;
+      this.#elCancelBtn.style.display = "none";
+      this.#elTelemetryBar.classList.remove("streaming", "indeterminate");
+    }
+  }
+
+  #runOfflineSnapshot(): void {
+    this.#setActiveTab("results", false);
+    const compile = this.#compileOutcome;
+    if (compile && !compile.ok && compile.error) {
+      this.#liveOutcome = {
+        ok: false,
+        kind: "error",
+        elapsedMs: compile.compileMs,
+        rows: [],
+        columns: [],
+        consoleText: `${compile.error.code}: ${compile.error.message}`,
+        error: compile.error,
+      };
+      this.#baseTable = null;
+      this.#displayTable = null;
+      this.#setTelemetryRaw(`${compile.error.code} · ${compile.error.message}`, "error");
+      this.#renderResultsPanel();
+      this.#renderConsolePanel();
+      return;
+    }
+
+    const { key, entry } = pickSampleForOutcome(compile);
+    const sampleTable = buildSampleTable(entry, key);
+    const rows: Record<string, unknown>[] = [];
+    for (const r of sampleTable.rows()) rows.push(r);
+
+    this.#baseTable = sampleTable;
+    this.#displayTable = sampleTable;
+    this.#resetLocalFilterState();
+    this.#liveOutcome = {
+      ok: true,
+      kind: "table",
+      elapsedMs: compile?.compileMs ?? 0,
+      table: sampleTable,
+      rows,
+      columns: sampleTable.columns,
+      meta: sampleTable.meta,
+      stats: sampleTable.meta.stats,
+      ...(compile?.primaryTable ? { primaryTable: compile.primaryTable } : {}),
+      consoleText: formatTablePreview(sampleTable, { maxRows: Math.min(sampleTable.numRows, 25) }),
+    };
+
+    this.#setTelemetry({
+      mode: "offline",
+      sampleRows: sampleTable.numRows,
+      compileMs: compile?.compileMs ?? 0,
+    });
+    this.#renderResultsPanel();
+    this.#renderConsolePanel();
+    this.#checkActiveLessonCompletion();
+  }
+
+  // ---- Inline Local Mode (`chdf/local`, 0 B network) ------------------------
+
+  #resetLocalFilterState(): void {
+    this.#localFilterCol = this.#baseTable?.columns[0]?.name ?? "";
+    this.#localFilterOp = this.#defaultLocalOpForCol(this.#localFilterCol);
+    this.#localFilterVal = "";
+    this.#localSortCol = "";
+    this.#localSortDir = "desc";
+    this.#localError = "";
+  }
+
+  #defaultLocalOpForCol(colName: string): LocalOp {
+    const col = this.#baseTable?.columns.find((c) => c.name === colName);
+    if (!col) return "contains";
+    const base = unwrapDtype(col.dtype);
+    return base.kind === "string" || base.kind === "enum" ? "contains" : "gt";
+  }
+
+  #applyLocalTransform(): void {
+    if (!this.#baseTable) return;
+    const t0 = performance.now();
+    this.#localError = "";
+
+    try {
+      let lf = toLocal(this.#baseTable);
+      const valStr = this.#localFilterVal.trim();
+      if (valStr && this.#localFilterCol) {
+        const colInfo = this.#baseTable.columns.find((c) => c.name === this.#localFilterCol);
+        if (colInfo) {
+          const base = unwrapDtype(colInfo.dtype);
+          const colName = colInfo.name;
+          if (this.#localFilterOp === "contains") {
+            const needle = valStr.toLowerCase();
+            lf = lf.filter((r) => {
+              const colRef = r[colName] as unknown as {
+                str?: { lower(): { str: { contains(v: string): unknown } } };
+                cast(spec: unknown): { str: { lower(): { str: { contains(v: string): unknown } } } };
+              };
+              return (base.kind === "string" && colRef.str
+                ? colRef.str.lower().str.contains(needle)
+                : colRef.cast(t.String).str.lower().str.contains(needle)) as never;
+            });
+          } else {
+            const parsedVal = this.#parseLocalFilterLiteral(valStr, base);
+            const op = this.#localFilterOp;
+            lf = lf.filter((r) => {
+              const colRef = r[colName] as unknown as Record<string, (v: unknown) => unknown>;
+              return colRef[op]!(parsedVal) as never;
+            });
+          }
+        }
+      }
+
+      if (this.#localSortCol) {
+        lf = lf.sortBy(this.#localSortDir === "desc" ? desc(this.#localSortCol) : asc(this.#localSortCol));
+      }
+
+      const nextTable = lf.collect();
+      const elapsedMs = performance.now() - t0;
+      this.#displayTable = nextTable;
+      this.#usedLocalMode = true;
+      this.#setTelemetry({
+        mode: "local",
+        resultRows: nextTable.numRows,
+        elapsedMs,
+      });
+      this.#renderResultsTableOnly();
+      this.#checkActiveLessonCompletion();
+    } catch (err) {
+      this.#localError = err instanceof Error ? err.message : String(err);
+      const errEl = this.#elPanelResults.querySelector("#local-err");
+      if (errEl) errEl.textContent = this.#localError;
+    }
+  }
+
+  #parseLocalFilterLiteral(raw: string, base: ChDtype): unknown {
+    if (base.kind === "int") {
+      if (!/^-?\d+$/.test(raw)) throw new Error(`Expected integer value for ${base.signed ? "" : "U"}Int${base.bits}.`);
+      return base.bits >= 64 ? BigInt(raw) : Number(raw);
+    }
+    if (base.kind === "float") {
+      const n = Number(raw);
+      if (Number.isNaN(n)) throw new Error("Expected numeric value.");
+      return n;
+    }
+    if (base.kind === "bool") {
+      const lower = raw.toLowerCase();
+      if (lower === "true" || lower === "1") return true;
+      if (lower === "false" || lower === "0") return false;
+      throw new Error("Expected true or false.");
+    }
+    return raw;
+  }
+
+  // ---- Telemetry Rendering --------------------------------------------------
+
+  #setTelemetry(state: TelemetryState, progressPct?: number | null): void {
+    const text = formatTelemetryLine(state);
+    this.#telemetryText = text;
+    this.#elTelemetryText.textContent = text;
+    this.#elTelemetryBar.title = text;
+
+    const nextClass =
+      state.mode === "streaming" ? "streaming" : state.mode === "budget-stop" ? "budget-stop" : "";
+    this.#telemetryClass = nextClass;
+    this.#elTelemetryBar.classList.remove("streaming", "indeterminate", "budget-stop", "error");
+    if (nextClass) this.#elTelemetryBar.classList.add(nextClass);
+
+    if (state.mode === "streaming") {
+      if (progressPct !== null && progressPct !== undefined && progressPct > 0) {
+        this.#elTelemetryBar.classList.remove("indeterminate");
+        this.#elTelemetryProgress.style.width = `${progressPct}%`;
+      } else {
+        this.#elTelemetryBar.classList.add("indeterminate");
+        this.#elTelemetryProgress.style.width = "28%";
+      }
+    } else {
+      this.#elTelemetryProgress.style.width = "0%";
+    }
+  }
+
+  #setTelemetryRaw(text: string, variant: "" | "error" = ""): void {
+    this.#telemetryText = text;
+    this.#telemetryClass = variant;
+    this.#elTelemetryText.textContent = text;
+    this.#elTelemetryBar.title = text;
+    this.#elTelemetryBar.classList.remove("streaming", "indeterminate", "budget-stop", "error");
+    if (variant) this.#elTelemetryBar.classList.add(variant);
+    this.#elTelemetryProgress.style.width = "0%";
+  }
+
+  // ---- Tab Switching --------------------------------------------------------
+
+  #setActiveTab(tab: OutputTab, triggerLessonCheck = true): void {
+    this.#activeTab = tab;
+    if (tab === "seal") this.#openedSealTab = true;
+
+    this.#elOutputTabs.querySelectorAll<HTMLButtonElement>(".output-tab").forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset["tab"] === tab));
+    });
+    const panels: Record<OutputTab, HTMLElement> = {
+      results: this.#elPanelResults,
+      sql: this.#elPanelSql,
+      provenance: this.#elPanelProvenance,
+      console: this.#elPanelConsole,
+      seal: this.#elPanelSeal,
+    };
+    for (const [k, el] of Object.entries(panels)) {
+      el.classList.toggle("active", k === tab);
+    }
+    if (triggerLessonCheck) this.#checkActiveLessonCompletion();
+  }
+
+  // ---- Left Rail Rendering (Walkthrough + Schema & Recipes) -----------------
+
+  #renderRail(): void {
+    const doneCount = LESSONS.filter((l) => this.#completedLessons.has(l.id)).length;
+
+    if (this.#mode === "walkthrough") {
+      this.#elRailHeader.innerHTML = `
+        <div class="rail-subtabs" role="tablist">
+          <button type="button" class="rail-subtab" data-subtab="guide" aria-selected="${this.#railSubTab === "guide"}">Guide</button>
+          <button type="button" class="rail-subtab" data-subtab="schema" aria-selected="${this.#railSubTab === "schema"}">Schema</button>
+        </div>
+        <span class="rail-progress">${doneCount} / ${LESSONS.length}</span>
+      `;
+      this.#elRailHeader.querySelectorAll<HTMLButtonElement>(".rail-subtab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.#railSubTab = btn.dataset["subtab"] as RailSubTab;
+          this.#renderRail();
+        });
+      });
+    } else {
+      this.#elRailHeader.innerHTML = `
+        <span style="font-size:12px;font-weight:500;color:var(--ink-primary)">Catalog &amp; Recipes</span>
+        <span class="rail-progress">${playgroundSnapshot.tables.length} tables</span>
+      `;
+    }
+
+    if (this.#mode === "walkthrough" && this.#railSubTab === "guide") {
+      this.#renderWalkthroughBody();
+    } else {
+      this.#renderSchemaAndRecipesBody();
+    }
+  }
+
+  #renderWalkthroughBody(): void {
+    const lesson = this.#activeLesson();
+    const isLast = this.#activeLessonIdx >= LESSONS.length - 1;
+
+    const stepsHtml = LESSONS.map((l, idx) => {
+      const done = this.#completedLessons.has(l.id);
+      const active = idx === this.#activeLessonIdx;
+      return `
+        <button type="button" class="lesson-step-btn${active ? " active" : ""}${done ? " done" : ""}" data-testid="lesson-step-${l.step}" data-step-idx="${idx}">
+          <span class="step-badge">${done ? "✓" : l.step}</span>
+          <span class="step-title">${escHtml(l.shortTitle)}</span>
+        </button>
+      `;
+    }).join("");
+
+    const quickHtml = lesson.quickActions?.length
+      ? `<div class="quick-actions">
+          ${lesson.quickActions
+            .map(
+              (qa) =>
+                `<button type="button" class="btn btn-sm" data-testid="quick-action-${escHtml(qa.id)}" data-qa-id="${escHtml(qa.id)}" title="${escHtml(qa.description ?? qa.label)}">${escHtml(qa.label)}</button>`,
+            )
+            .join("")}
+        </div>`
+      : "";
+
+    this.#elRailBody.innerHTML = `
+      <nav class="lesson-steps" aria-label="Walkthrough steps">${stepsHtml}</nav>
+      <article class="lesson-card">
+        <div class="lesson-meta">
+          <span class="lesson-table-label">${escHtml(lesson.tableLabel)}</span>
+          <span class="lesson-laws">${lesson.laws.map((lw) => `<span class="pill">${escHtml(lw)}</span>`).join("")}</span>
+        </div>
+        <h3 class="lesson-heading">${lesson.step}. ${escHtml(lesson.title)}</h3>
+        <p class="lesson-summary">${renderInlineCode(lesson.summary)}</p>
+        <p class="lesson-prompt">${renderInlineCode(lesson.prompt)}</p>
+        ${quickHtml}
+        <details class="lesson-hint">
+          <summary>Hint</summary>
+          <p>${renderInlineCode(lesson.hint)}</p>
+        </details>
+        <div class="lesson-footer">
+          <button type="button" class="btn btn-sm" data-testid="fill-solution-btn" id="fill-solution-btn">Fill solution</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-testid="reset-lesson-btn" id="reset-lesson-btn">Reset</button>
+          <span class="spacer"></span>
+          ${isLast ? "" : `<button type="button" class="btn btn-sm" data-testid="next-lesson-btn" id="next-lesson-btn">Next →</button>`}
+        </div>
+      </article>
+    `;
+
+    this.#elRailBody.querySelectorAll<HTMLButtonElement>(".lesson-step-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset["stepIdx"]);
+        this.#loadLesson(idx);
+      });
+    });
+
+    this.#elRailBody.querySelectorAll<HTMLButtonElement>("[data-qa-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const qa = lesson.quickActions?.find((a) => a.id === btn.dataset["qaId"]);
+        if (!qa) return;
+        if (qa.params) {
+          this.#paramValues = { ...this.#paramValues, ...qa.params };
+        }
+        if (qa.code) {
+          this.#editor.setValue(qa.code);
+        }
+        this.#compileOffline();
+      });
+    });
+
+    this.#elRailBody.querySelector("#fill-solution-btn")?.addEventListener("click", () => {
+      this.#editor.setValue(lesson.solutionCode);
+      this.#compileOffline();
+    });
+
+    this.#elRailBody.querySelector("#reset-lesson-btn")?.addEventListener("click", () => {
+      this.#loadLesson(this.#activeLessonIdx);
+    });
+
+    this.#elRailBody.querySelector("#next-lesson-btn")?.addEventListener("click", () => {
+      this.#loadLesson(this.#activeLessonIdx + 1);
+    });
+  }
+
+  #renderSchemaAndRecipesBody(): void {
+    const tables: readonly TableInfo[] = [...playgroundSnapshot.tables].sort((a, b) => {
+      const ra = a.rows ? BigInt(a.rows) : 0n;
+      const rb = b.rows ? BigInt(b.rows) : 0n;
+      return rb > ra ? 1 : rb < ra ? -1 : a.table.localeCompare(b.table);
+    });
+
+    const tablesHtml = tables
+      .map((tbl) => {
+        const key = `${tbl.database}.${tbl.table}`;
+        const open = this.#expandedTables.has(key);
+        const rowsLabel = formatTableRowCount(tbl.rows);
+        const sk = tbl.sortingKey.length ? `ORDER BY (${tbl.sortingKey.join(", ")})` : tbl.engine;
+        const colsHtml = open
+          ? `
+            <div class="schema-cols">
+              ${tbl.columns.map((c) => this.#renderSchemaColRow(tbl, c)).join("")}
+            </div>
+            <div class="schema-starter-row">
+              <button type="button" class="btn btn-sm" data-table-starter="${escHtml(tbl.table)}">Open starter query</button>
+            </div>
+          `
+          : "";
+
+        return `
+          <div class="schema-table-item">
+            <button type="button" class="schema-table-head" data-toggle-table="${escHtml(key)}" aria-expanded="${open}">
+              <span class="schema-table-top">
+                <span class="schema-table-name">${escHtml(tbl.table)}</span>
+                <span class="schema-table-rows">${escHtml(rowsLabel)}</span>
+              </span>
+              <span class="schema-table-key" title="${escHtml(sk)}">${escHtml(sk)}</span>
+            </button>
+            ${colsHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    const recipesHtml = RECIPES.map(
+      (r) => `
+        <button type="button" class="recipe-btn" data-testid="recipe-${escHtml(r.id)}" data-recipe-id="${escHtml(r.id)}">
+          <span class="recipe-head">
+            <span class="recipe-title">${escHtml(r.title)}</span>
+            <span class="pill">${escHtml(r.badge)}</span>
+          </span>
+          <span class="recipe-desc">${escHtml(r.description)}</span>
+        </button>
+      `,
+    ).join("");
+
+    this.#elRailBody.innerHTML = `
+      <div class="rail-section-title">Playground Tables</div>
+      ${tablesHtml}
+      <div class="rail-section-title" style="margin-top:8px">Starter Recipes</div>
+      <div class="recipe-list">${recipesHtml}</div>
+    `;
+
+    this.#elRailBody.querySelectorAll<HTMLButtonElement>("[data-toggle-table]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.dataset["toggleTable"]!;
+        if (this.#expandedTables.has(k)) this.#expandedTables.delete(k);
+        else this.#expandedTables.add(k);
+        this.#renderSchemaAndRecipesBody();
+      });
+    });
+
+    this.#elRailBody.querySelectorAll<HTMLElement>("[data-insert-col]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const col = el.dataset["insertCol"]!;
+        const tbl = el.dataset["insertTable"]!;
+        if (!this.#editor.getValue().trim()) {
+          this.#editor.setValue(`db.default.${tbl}\n  .select(${JSON.stringify(col)})\n  .limit(10)`);
+          this.#compileOffline();
+        } else {
+          this.#editor.insertText(col);
+        }
+      });
+    });
+
+    this.#elRailBody.querySelectorAll<HTMLButtonElement>("[data-table-starter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tblName = btn.dataset["tableStarter"]!;
+        const tblInfo = playgroundSnapshot.tables.find((tb) => tb.table === tblName);
+        const firstCols = (tblInfo?.columns.slice(0, 5).map((c) => JSON.stringify(c.name)) ?? []).join(", ");
+        this.#editor.setValue(`db.default.${tblName}\n  .select(${firstCols})\n  .limit(10)`);
+        this.#compileOffline();
+      });
+    });
+
+    this.#elRailBody.querySelectorAll<HTMLButtonElement>("[data-recipe-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const recipe = RECIPES.find((r) => r.id === btn.dataset["recipeId"]);
+        if (recipe) this.#loadRecipe(recipe);
+      });
+    });
+  }
+
+  #renderSchemaColRow(tbl: TableInfo, col: ColumnInfo): string {
+    const badge = formatTypeBadge(col.typeText);
+    const keyTag = col.keys.sorting ? `<span class="key-dot" title="Sorting key column">key</span>` : "";
+    const closedVals = col.domain.list?.standing === "closed" ? col.domain.list.values : [];
+    const enumHtml = closedVals.length
+      ? `<div class="enum-pills">${closedVals
+          .slice(0, 5)
+          .map((v) => `<span class="enum-pill">${escHtml(v.value ?? "NULL")}</span>`)
+          .join("")}${closedVals.length > 5 ? `<span class="enum-pill">+${closedVals.length - 5}</span>` : ""}</div>`
+      : "";
+    return `
+      <div class="schema-col-row" data-insert-col="${escHtml(col.name)}" data-insert-table="${escHtml(tbl.table)}" title="${escHtml(`${col.name}: ${col.typeText}`)} — click to insert">
+        <div class="schema-col-line">
+          <span class="schema-col-name">${escHtml(col.name)}${keyTag}</span>
+          <span class="schema-col-type">${escHtml(badge.short)}</span>
+        </div>
+        ${enumHtml}
+      </div>
+    `;
+  }
+
+  // ---- Parameter Bar Rendering ----------------------------------------------
+
+  #renderParamBar(): void {
+    const params = this.#compileOutcome?.params ?? [];
+    if (params.length === 0) {
+      this.#elParamBar.classList.add("hidden");
+      this.#elParamBar.innerHTML = "";
+      return;
+    }
+
+    this.#elParamBar.classList.remove("hidden");
+    const lesson = this.#mode === "walkthrough" ? this.#activeLesson() : undefined;
+
+    // Preserve focus if re-rendering while user types in an input
+    const activeEl = document.activeElement as HTMLInputElement | HTMLSelectElement | null;
+    const focusedParam = activeEl?.dataset?.["paramName"];
+    const selStart = activeEl && "selectionStart" in activeEl ? activeEl.selectionStart : null;
+    const selEnd = activeEl && "selectionEnd" in activeEl ? activeEl.selectionEnd : null;
+
+    this.#elParamBar.innerHTML = params
+      .map((p) => {
+        const badge = formatTypeBadge(p.type);
+        const curVal = this.#paramValues[p.name] ?? "";
+        const placeholder = lesson?.paramPlaceholders?.[p.name] ?? (p.required ? p.type : `optional (${p.type})`);
+        const closedVals = p.domain?.list?.standing === "closed" ? p.domain.list.values : [];
+
+        const controlHtml =
+          closedVals.length > 0 && !p.many
+            ? `<select class="param-input" data-testid="param-input-${escHtml(p.name)}" data-param-name="${escHtml(p.name)}">
+                ${!p.required ? `<option value="">(omit filter)</option>` : ""}
+                ${closedVals
+                  .map((v) => {
+                    const val = v.value ?? "";
+                    return `<option value="${escHtml(val)}"${val === curVal ? " selected" : ""}>${escHtml(val)}</option>`;
+                  })
+                  .join("")}
+              </select>`
+            : `<input type="text" class="param-input" data-testid="param-input-${escHtml(p.name)}" data-param-name="${escHtml(p.name)}" value="${escHtml(curVal)}" placeholder="${escHtml(placeholder)}">`;
+
+        return `
+          <label class="param-item">
+            <span class="param-label">${escHtml(p.name)}</span>
+            <span class="param-type" title="${escHtml(p.type)}">${escHtml(badge.short)}</span>
+            ${!p.required ? `<span class="pill">optional</span>` : ""}
+            ${controlHtml}
+          </label>
+        `;
+      })
+      .join("");
+
+    this.#elParamBar.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-param-name]").forEach((ctrl) => {
+      const name = ctrl.dataset["paramName"]!;
+      const evName = ctrl.tagName === "SELECT" ? "change" : "input";
+      ctrl.addEventListener(evName, () => {
+        this.#paramValues[name] = ctrl.value;
+        this.#compileOffline();
+      });
+    });
+
+    if (focusedParam) {
+      const restored = this.#elParamBar.querySelector<HTMLInputElement | HTMLSelectElement>(
+        `[data-param-name="${CSS.escape(focusedParam)}"]`,
+      );
+      if (restored) {
+        restored.focus();
+        if (restored instanceof HTMLInputElement && selStart !== null && selEnd !== null) {
+          restored.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+  }
+
+  // ---- Schema & Guardrails Strip --------------------------------------------
+
+  #renderSchemaStrip(): void {
+    const tsErrors = this.#diagnostics.filter((d) => d.severity === "error");
+    const outcome = this.#compileOutcome;
+
+    let statusHtml: string;
+    if (tsErrors.length > 0) {
+      const first = tsErrors[0]!;
+      const lines = first.message.split("\n").map((l) => l.trim()).filter(Boolean);
+      const bestLine =
+        lines.find((l) => /^(?:Argument of type|Property |Type )/.test(l)) ?? lines[0] ?? first.message;
+      const shortMsg = bestLine.length > 84 ? `${bestLine.slice(0, 83)}…` : bestLine;
+      statusHtml = `<span class="status-dot err" id="ts-diag-jump" title="${escHtml(`Line ${first.startLineNumber}:${first.startColumn} — ${first.message}`)}">TS (${tsErrors.length}): ${escHtml(shortMsg)}</span>`;
+    } else if (outcome && !outcome.ok && outcome.error) {
+      const shortMsg = outcome.error.message.length > 72 ? `${outcome.error.message.slice(0, 71)}…` : outcome.error.message;
+      statusHtml = `<span class="status-dot err" title="${escHtml(outcome.error.message)}">${escHtml(outcome.error.code)}: ${escHtml(shortMsg)}</span>`;
+    } else {
+      statusHtml = `<span class="status-dot">types ok</span>`;
+    }
+
+    const fields = outcome?.info?.fields ?? [];
+    const maxCols = 7;
+    const colsHtml = fields.length
+      ? `<div class="schema-cols-inline">
+          ${fields
+            .slice(0, maxCols)
+            .map((f) => {
+              const b = formatTypeBadge(f.typeText ?? "");
+              return `<span class="col-chip" title="${escHtml(`${f.name}: ${b.full || "Any"}`)}">${escHtml(f.name)}<span class="col-chip-type">: ${escHtml(b.short)}</span></span>`;
+            })
+            .join("")}
+          ${fields.length > maxCols ? `<span class="pill">+${fields.length - maxCols} cols</span>` : ""}
+        </div>`
+      : "";
+
+    const causal = outcome?.causal;
+    const causalHtml = causal
+      ? `<button type="button" class="pill pill-btn ${causal.ok ? "pill-ok" : "pill-warn"}" data-open-provenance="1" title="${escHtml(
+          causal.ok
+            ? `checkCausal() passed (${causal.granularity}, ${causal.assumptions.length} assumptions)`
+            : `checkCausal() found ${causal.violations.length} violation(s) / ${causal.opaque.length} opaque node(s)`,
+        )}">causal ${causal.ok ? "✓" : "✗"}</button>`
+      : "";
+
+    const advs: readonly Advisory[] = outcome?.advisories ?? [];
+    const advHtml = advs
+      .map(
+        (a) =>
+          `<button type="button" class="pill pill-btn pill-warn" data-open-provenance="1" title="${escHtml(
+            a.suggestion ? `${a.message} — ${a.suggestion}` : a.message,
+          )}">${escHtml(a.code)}</button>`,
+      )
+      .join("");
+
+    this.#elSchemaStrip.innerHTML = `
+      ${statusHtml}
+      ${colsHtml}
+      <div class="strip-right">
+        ${causalHtml}
+        ${advHtml}
+      </div>
+    `;
+
+    this.#elSchemaStrip.querySelector("#ts-diag-jump")?.addEventListener("click", () => {
+      const first = tsErrors[0];
+      if (first) this.#editor.revealPosition(first.startLineNumber, first.startColumn);
+    });
+    this.#elSchemaStrip.querySelectorAll("[data-open-provenance]").forEach((el) => {
+      el.addEventListener("click", () => this.#setActiveTab("provenance"));
+    });
+  }
+
+  // ---- Results Panel --------------------------------------------------------
+
+  #renderResultsPanel(): void {
+    const live = this.#liveOutcome;
+    const compile = this.#compileOutcome;
+
+    if (!live) {
+      if (compile && !compile.ok && compile.error) {
+        this.#elPanelResults.innerHTML = this.#renderErrorBox(compile.error, false);
+        return;
+      }
+      const modeAction = this.#target === "offline" ? "Run Snapshot" : "Run Live (⌘↵)";
+      this.#elPanelResults.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-title">Compiled offline with zero network traffic.</div>
+          <div class="empty-sub">Inspect the generated ClickHouse SQL, schema strip, and guardrails right away — or press <strong>${escHtml(modeAction)}</strong> when you are ready to execute against ${this.#target === "playground" ? "play.clickhouse.com" : this.#target === "local" ? escHtml(this.#localUrl) : "the offline snapshot"}.</div>
+          <button type="button" class="btn btn-primary" id="empty-run-btn">${escHtml(modeAction)}</button>
+        </div>
+      `;
+      this.#elPanelResults.querySelector("#empty-run-btn")?.addEventListener("click", () => void this.#runCurrent());
+      return;
+    }
+
+    if (!live.ok && live.error) {
+      const showOfflineSwitch =
+        this.#target !== "offline" && isTransientOrRateLimitError(live.error.code, live.error.message);
+      this.#elPanelResults.innerHTML = this.#renderErrorBox(live.error, showOfflineSwitch);
+      this.#elPanelResults.querySelector("#switch-offline-btn")?.addEventListener("click", () => {
+        this.#setTarget("offline");
+        this.#runOfflineSnapshot();
+      });
+      return;
+    }
+
+    if (live.kind === "explain" && live.text !== undefined) {
+      this.#elPanelResults.innerHTML = `<pre class="console-pre">${escHtml(live.text)}</pre>`;
+      return;
+    }
+
+    // Optional discovery completeness banner for values() and describe()
+    let bannerHtml = "";
+    if (live.kind === "values" && live.valueList) {
+      const vl = live.valueList;
+      bannerHtml = `<div class="discovery-banner">
+        <span>values(${escHtml(JSON.stringify(vl.column))})</span>
+        <span>·</span>
+        <span>${vl.values.length} distinct items</span>
+        <span>·</span>
+        <span class="pill ${vl.complete === true ? "pill-ok" : "pill-warn"}">${vl.complete === true ? "complete" : vl.complete === false ? "bounded / truncated" : "completeness unknown"}</span>
+      </div>`;
+    } else if (live.kind === "profile" && live.profile) {
+      const pf = live.profile;
+      bannerHtml = `<div class="discovery-banner">
+        <span>describe()</span>
+        <span>·</span>
+        <span>${formatHumanCount(pf.rows)} rows scanned</span>
+        <span>·</span>
+        <span>${pf.columns.length} columns</span>
+        <span>·</span>
+        <span class="pill ${pf.complete === true ? "pill-ok" : "pill-warn"}">${pf.complete === true ? "complete" : "bounded"}</span>
+      </div>`;
+    }
+
+    const showLocalBar = this.#baseTable !== null;
+    const localBarHtml = showLocalBar ? this.#renderLocalBarHtml() : `<div class="local-bar hidden" data-testid="local-bar"></div>`;
+
+    this.#elPanelResults.innerHTML = `
+      ${bannerHtml}
+      ${localBarHtml}
+      <div class="table-scroll" id="results-table-scroll"></div>
+    `;
+
+    if (showLocalBar) this.#wireLocalBar();
+    this.#renderResultsTableOnly();
+  }
+
+  #renderLocalBarHtml(): string {
+    const cols = this.#baseTable?.columns ?? [];
+    const colOpts = cols
+      .map((c) => `<option value="${escHtml(c.name)}"${c.name === this.#localFilterCol ? " selected" : ""}>${escHtml(c.name)}</option>`)
+      .join("");
+    const sortOpts = [
+      `<option value="">(server order)</option>`,
+      ...cols.map((c) => `<option value="${escHtml(c.name)}"${c.name === this.#localSortCol ? " selected" : ""}>${escHtml(c.name)}</option>`),
+    ].join("");
+    const opOpts: readonly (readonly [LocalOp, string])[] = [
+      ["contains", "contains"],
+      ["eq", "="],
+      ["gt", ">"],
+      ["lt", "<"],
+    ];
+
+    return `
+      <div class="local-bar" data-testid="local-bar">
+        <span class="local-tag">chdf/local</span>
+        <select class="local-select" id="local-col" aria-label="Filter column">${colOpts}</select>
+        <select class="local-select" id="local-op" aria-label="Filter operator">
+          ${opOpts.map(([k, lbl]) => `<option value="${k}"${k === this.#localFilterOp ? " selected" : ""}>${lbl}</option>`).join("")}
+        </select>
+        <input type="text" class="local-input" id="local-val" value="${escHtml(this.#localFilterVal)}" placeholder="filter value…">
+        <span class="local-tag" style="padding-left:6px">sort</span>
+        <select class="local-select" id="local-sort-col" aria-label="Sort column">${sortOpts}</select>
+        <button type="button" class="btn btn-sm" id="local-sort-dir" title="Toggle sort direction">${this.#localSortDir}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="local-reset-btn">Reset</button>
+        <span class="local-err" id="local-err">${escHtml(this.#localError)}</span>
+      </div>
+    `;
+  }
+
+  #wireLocalBar(): void {
+    const colSel = this.#elPanelResults.querySelector<HTMLSelectElement>("#local-col")!;
+    const opSel = this.#elPanelResults.querySelector<HTMLSelectElement>("#local-op")!;
+    const valInput = this.#elPanelResults.querySelector<HTMLInputElement>("#local-val")!;
+    const sortSel = this.#elPanelResults.querySelector<HTMLSelectElement>("#local-sort-col")!;
+    const dirBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-sort-dir")!;
+    const resetBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-reset-btn")!;
+
+    colSel.addEventListener("change", () => {
+      this.#localFilterCol = colSel.value;
+      this.#localFilterOp = this.#defaultLocalOpForCol(colSel.value);
+      opSel.value = this.#localFilterOp;
+      if (this.#localFilterVal.trim()) this.#applyLocalTransform();
+    });
+    opSel.addEventListener("change", () => {
+      this.#localFilterOp = opSel.value as LocalOp;
+      if (this.#localFilterVal.trim()) this.#applyLocalTransform();
+    });
+    valInput.addEventListener("input", () => {
+      this.#localFilterVal = valInput.value;
+      this.#applyLocalTransform();
+    });
+    sortSel.addEventListener("change", () => {
+      this.#localSortCol = sortSel.value;
+      this.#applyLocalTransform();
+    });
+    dirBtn.addEventListener("click", () => {
+      this.#localSortDir = this.#localSortDir === "desc" ? "asc" : "desc";
+      dirBtn.textContent = this.#localSortDir;
+      if (this.#localSortCol) this.#applyLocalTransform();
+    });
+    resetBtn.addEventListener("click", () => {
+      this.#displayTable = this.#baseTable;
+      this.#resetLocalFilterState();
+      if (this.#baseTable) {
+        this.#setTelemetry({
+          mode: "local",
+          resultRows: this.#baseTable.numRows,
+          elapsedMs: 0,
+        });
+      }
+      this.#renderResultsPanel();
+    });
+  }
+
+  #renderResultsTableOnly(): void {
+    const host = this.#elPanelResults.querySelector("#results-table-scroll");
+    if (!host) return;
+
+    const tbl = this.#displayTable;
+    const live = this.#liveOutcome;
+    const columns: readonly ResultColumn[] = tbl ? tbl.columns : live?.columns ?? [];
+    let rows: readonly Readonly<Record<string, unknown>>[];
+    if (tbl) {
+      const mat: Record<string, unknown>[] = [];
+      let n = 0;
+      for (const r of tbl.rows()) {
+        mat.push(r);
+        if (++n >= 2000) break;
+      }
+      rows = mat;
+    } else {
+      rows = live?.rows ?? [];
+    }
+
+    if (columns.length === 0) {
+      host.innerHTML = `<div class="empty-state"><div class="empty-title">No columns returned.</div></div>`;
+      return;
+    }
+
+    const colMeta = columns.map((c) => {
+      const badge = formatTypeBadge(c.typeText);
+      return { col: c, badge, right: badge.family === "num" };
+    });
+
+    const thead = `<thead><tr>${colMeta
+      .map(
+        ({ col, badge, right }) =>
+          `<th class="${right ? "align-right" : ""}" title="${escHtml(`${col.name}: ${badge.full}`)}"><span class="th-name">${escHtml(col.name)}</span><span class="th-type">${escHtml(badge.short)}</span></th>`,
+      )
+      .join("")}</tr></thead>`;
+
+    if (rows.length === 0) {
+      host.innerHTML = `<table class="data-table">${thead}</table><div class="empty-state"><div class="empty-sub">0 rows matched.</div></div>`;
+      return;
+    }
+
+    const tbody = `<tbody>${rows
+      .map((row) => {
+        const cells = colMeta
+          .map(({ col }) => {
+            const disp = formatCellDisplay(row[col.name], col.typeText);
+            const cls = disp.align === "right" ? ' class="align-right"' : "";
+            let inner: string;
+            if (disp.kind === "null") inner = `<span class="cell-null">NULL</span>`;
+            else if (disp.kind === "nan") inner = `<span class="cell-nan">NaN</span>`;
+            else if (disp.kind === "enum") inner = `<span class="cell-enum">${escHtml(disp.text)}</span>`;
+            else if (disp.kind === "date") inner = `<span class="cell-date">${escHtml(disp.text)}</span>`;
+            else inner = escHtml(disp.text);
+            return `<td${cls} title="${escHtml(disp.raw)}">${inner}</td>`;
+          })
+          .join("");
+        return `<tr>${cells}</tr>`;
+      })
+      .join("")}</tbody>`;
+
+    host.innerHTML = `<table class="data-table">${thead}${tbody}</table>`;
+  }
+
+  #renderErrorBox(err: NonNullable<LiveRunOutcome["error"]>, showOfflineSwitch: boolean): string {
+    const isBudget = err.code === "E-BUDGET";
+    const estHtml = err.estimate
+      ? `<div class="error-estimate">EXPLAIN ESTIMATE: ${escHtml(err.estimate.rows.toLocaleString("en-US"))} rows · ${escHtml(err.estimate.marks.toLocaleString("en-US"))} marks · ${err.estimate.parts} parts</div>`
+      : "";
+    const sugHtml = err.suggestion ? `<div class="error-suggestion">${escHtml(err.suggestion)}</div>` : "";
+    const offlineBtnHtml = showOfflineSwitch
+      ? `<div class="error-actions"><button type="button" class="btn" data-testid="switch-offline-btn" id="switch-offline-btn">Switch to Offline Snapshot</button></div>`
+      : "";
+    return `
+      <div class="error-box${isBudget ? " budget" : ""}">
+        <div class="error-head">
+          <span class="error-code">${escHtml(err.code)}</span>
+        </div>
+        <div class="error-msg">${escHtml(err.message)}</div>
+        ${estHtml}
+        ${sugHtml}
+        ${offlineBtnHtml}
+      </div>
+    `;
+  }
+
+  // ---- SQL Panel (Indented SQL + Source-Map Verbs + Wire Params + Source) ---
+
+  #renderSqlPanel(): void {
+    const outcome = this.#compileOutcome;
+    if (!outcome || !outcome.ok || !outcome.sql) {
+      const msg = outcome?.error ? `${outcome.error.code}: ${outcome.error.message}` : "Write a chdf expression to inspect compiled ClickHouse SQL.";
+      this.#elPanelSql.innerHTML = `<div class="panel-pad"><div class="prov-empty">${escHtml(msg)}</div></div>`;
+      return;
+    }
+
+    const chips = extractVerbChips(outcome);
+    const activeVerb = this.#hoverVerb ?? this.#pinnedVerb;
+    const sqlHtml = renderHighlightedSql(outcome.sql, outcome.map ?? [], activeVerb);
+
+    const chipsHtml = chips.length
+      ? `<div class="verb-chips" aria-label="Plan stages">
+          ${chips
+            .map(
+              (c) =>
+                `<button type="button" class="verb-chip${activeVerb === c.verb ? " active" : ""}" data-verb-idx="${c.verb}" title="Highlight SQL emitted by ${escHtml(c.label)}">${escHtml(c.label)}</button>`,
+            )
+            .join("")}
+        </div>`
+      : `<span class="prov-empty">Single-pass SQL</span>`;
+
+    // Wire parameters table (L8 zero interpolation proof)
+    const bound = outcome.boundParams ?? [];
+    const wireMap = outcome.compiled ? wireParams(outcome.compiled) : {};
+    const paramsSectionHtml = bound.length
+      ? `<div class="sub-section">
+          <div class="sub-title">
+            <span>Bound Wire Parameters (L8 — out-of-band, never interpolated)</span>
+            <span class="pill">${bound.length} ${bound.length === 1 ? "param" : "params"}</span>
+          </div>
+          <table class="kv-table">
+            <thead>
+              <tr><th>Parameter</th><th>ClickHouse Type</th><th>Wire Field</th><th>Escaped Wire Text</th></tr>
+            </thead>
+            <tbody>
+              ${bound
+                .map((bp) => {
+                  const wireVal = Object.prototype.hasOwnProperty.call(wireMap, bp.name)
+                    ? paramText(wireMap[bp.name])
+                    : String(bp.value);
+                  return `<tr>
+                    <td>${escHtml(bp.name)}</td>
+                    <td title="${escHtml(bp.type)}">${escHtml(formatTypeBadge(bp.type).short)}</td>
+                    <td>param_${escHtml(bp.name)}</td>
+                    <td>${escHtml(wireVal)}</td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+
+    const sourceHtml = outcome.canonicalSource
+      ? `<details class="quiet-details">
+          <summary>Canonical Source (toSource · planHash ${escHtml((outcome.planHash ?? "").slice(0, 12))})</summary>
+          <pre class="code-block">${escHtml(outcome.canonicalSource)}</pre>
+        </details>`
+      : "";
+
+    this.#elPanelSql.innerHTML = `
+      <div class="panel-pad">
+        <div class="sql-toolbar">
+          ${chipsHtml}
+          <button type="button" class="btn btn-sm" id="copy-sql-btn">Copy SQL</button>
+        </div>
+        <pre class="code-block" data-testid="sql-code" id="sql-code">${sqlHtml}</pre>
+        ${paramsSectionHtml}
+        ${sourceHtml}
+      </div>
+    `;
+
+    this.#elPanelSql.querySelector<HTMLButtonElement>("#copy-sql-btn")?.addEventListener("click", (e) => {
+      void copyText(outcome.sql ?? "", e.currentTarget as HTMLButtonElement);
+    });
+
+    const sqlCodeEl = this.#elPanelSql.querySelector("#sql-code")!;
+    const refreshSqlHighlight = (): void => {
+      const v = this.#hoverVerb ?? this.#pinnedVerb;
+      sqlCodeEl.innerHTML = renderHighlightedSql(outcome.sql!, outcome.map ?? [], v);
+      this.#elPanelSql.querySelectorAll<HTMLButtonElement>("[data-verb-idx]").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset["verbIdx"]) === v);
+      });
+    };
+
+    this.#elPanelSql.querySelectorAll<HTMLButtonElement>("[data-verb-idx]").forEach((btn) => {
+      const v = Number(btn.dataset["verbIdx"]);
+      btn.addEventListener("mouseenter", () => {
+        this.#hoverVerb = v;
+        refreshSqlHighlight();
+      });
+      btn.addEventListener("mouseleave", () => {
+        this.#hoverVerb = null;
+        refreshSqlHighlight();
+      });
+      btn.addEventListener("click", () => {
+        this.#pinnedVerb = this.#pinnedVerb === v ? null : v;
+        refreshSqlHighlight();
+      });
+    });
+  }
+
+  // ---- Provenance Panel (Causality, Roles, Ledger, Advisories) --------------
+
+  #renderProvenancePanel(): void {
+    const outcome = this.#compileOutcome;
+    if (!outcome || !outcome.ok) {
+      this.#elPanelProvenance.innerHTML = `<div class="panel-pad"><div class="prov-empty">Compile a valid frame to inspect causality, roles, and advisories.</div></div>`;
+      return;
+    }
+
+    const causal = outcome.causal;
+    const roles = outcome.roles;
+    const advs = outcome.advisories ?? [];
+    const ledger = outcome.compiled?.ledger;
+
+    const causalCard = causal
+      ? `<div class="prov-card">
+          <div class="prov-card-head">
+            <span>checkCausal()</span>
+            <span class="pill ${causal.ok ? "pill-ok" : "pill-warn"}">${causal.ok ? "ok · zero look-ahead" : "not certified"}</span>
+          </div>
+          <div class="prov-empty">Granularity: <code>${escHtml(causal.granularity)}</code></div>
+          ${
+            causal.violations.length
+              ? `<ul class="prov-list">${causal.violations.map((v) => `<li><strong>Violation (verb #${v.verb}):</strong> ${escHtml(v.reason)}</li>`).join("")}</ul>`
+              : ""
+          }
+          ${
+            causal.opaque.length
+              ? `<div class="prov-empty">Opaque nodes: ${causal.opaque.map((p) => `<code>${escHtml(p.join("."))}</code>`).join(", ")}</div>`
+              : ""
+          }
+          ${
+            causal.assumptions.length
+              ? `<ul class="prov-list">${causal.assumptions.map((a) => `<li>${escHtml(a)}</li>`).join("")}</ul>`
+              : `<div class="prov-empty">No extra assumptions required.</div>`
+          }
+        </div>`
+      : "";
+
+    const roleEntries: string[] = [];
+    if (roles) {
+      const r = roles.roles;
+      if (r.eventTime) roleEntries.push(`eventTime: <code>${escHtml(r.eventTime)}</code>`);
+      if (r.entityKeys?.length) roleEntries.push(`entityKeys: <code>[${r.entityKeys.map(escHtml).join(", ")}]</code>`);
+      if (r.uniqueOrder) roleEntries.push(`uniqueOrder: <code>true</code>`);
+      if (r.knownAt) roleEntries.push(`knownAt: <code>${escHtml(r.knownAt.column)}</code>`);
+      if (r.validInterval) roleEntries.push(`validInterval: <code>${escHtml(JSON.stringify(r.validInterval))}</code>`);
+    }
+
+    const rolesCard = roles
+      ? `<div class="prov-card">
+          <div class="prov-card-head">
+            <span>Derived Roles (roles())</span>
+            <span class="pill">${roles.inferred.length} inferred · ${roles.dropped.length} dropped</span>
+          </div>
+          ${
+            roleEntries.length
+              ? `<ul class="prov-list">${roleEntries.map((x) => `<li>${x}</li>`).join("")}</ul>`
+              : `<div class="prov-empty">No active time/entity roles on output frame.</div>`
+          }
+          ${
+            roles.dropped.length
+              ? `<ul class="prov-list">${roles.dropped.map((d) => `<li>Dropped <code>${escHtml(String(d.role))}</code>: ${escHtml(d.reason)}</li>`).join("")}</ul>`
+              : ""
+          }
+        </div>`
+      : "";
+
+    const advisoriesCard = `<div class="prov-card">
+      <div class="prov-card-head">
+        <span>Advisories (advise())</span>
+        <span class="pill ${advs.length ? "pill-warn" : "pill-ok"}">${advs.length}</span>
+      </div>
+      ${
+        advs.length
+          ? `<ul class="prov-list">${advs
+              .map(
+                (a) =>
+                  `<li><code>${escHtml(a.code)}</code> — ${escHtml(a.message)}${a.suggestion ? ` <em>(${escHtml(a.suggestion)})</em>` : ""}</li>`,
+              )
+              .join("")}</ul>`
+          : `<div class="prov-empty">No performance or semantic advisories.</div>`
+      }
+    </div>`;
+
+    const ledgerCard = ledger
+      ? `<div class="prov-card">
+          <div class="prov-card-head">
+            <span>Ledger</span>
+            <span class="pill">${ledger.laws.length} laws · ${ledger.entries.length} entries</span>
+          </div>
+          ${
+            ledger.entries.length
+              ? `<ul class="prov-list">${ledger.entries
+                  .map((e) => `<li><code>${escHtml(e.verdict)}</code> (${escHtml(e.source)}): ${escHtml(e.what)}</li>`)
+                  .join("")}</ul>`
+              : `<div class="prov-empty">Zero unchecked assumptions or opaque nodes in ledger.</div>`
+          }
+        </div>`
+      : "";
+
+    const fields = outcome.info?.fields ?? [];
+    const fieldsTable = fields.length
+      ? `<div class="sub-section">
+          <div class="sub-title"><span>Output Columns &amp; Domains (frame.info())</span></div>
+          <table class="kv-table">
+            <thead><tr><th>Column</th><th>ClickHouse Type</th><th>Origin</th><th>Domain</th></tr></thead>
+            <tbody>
+              ${fields
+                .map((f) => {
+                  const origin = f.origin ? `${f.origin.database}.${f.origin.table}.${f.origin.column}` : "computed";
+                  const dom =
+                    f.domain.list?.values.length
+                      ? `${f.domain.list.standing}: ${f.domain.list.values
+                          .slice(0, 6)
+                          .map((v) => v.value ?? "NULL")
+                          .join(", ")}${f.domain.list.values.length > 6 ? ` (+${f.domain.list.values.length - 6})` : ""}`
+                      : "open";
+                  const typeStr = f.typeText ?? "";
+                  const badge = formatTypeBadge(typeStr);
+                  return `<tr>
+                    <td>${escHtml(f.name)}</td>
+                    <td title="${escHtml(badge.full || "Any")}">${escHtml(badge.short)}</td>
+                    <td>${escHtml(origin)}</td>
+                    <td>${escHtml(dom)}</td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+
+    this.#elPanelProvenance.innerHTML = `
+      <div class="panel-pad">
+        <div class="prov-grid">
+          ${causalCard}
+          ${rolesCard}
+          ${advisoriesCard}
+          ${ledgerCard}
+        </div>
+        ${fieldsTable}
+      </div>
+    `;
+  }
+
+  // ---- Console Panel (Mirrors Node / Terminal Printers) ---------------------
+
+  #renderConsolePanel(): void {
+    const blocks: string[] = [];
+    const compile = this.#compileOutcome;
+    const live = this.#liveOutcome;
+
+    if (compile?.ok) {
+      if (compile.frameSummary) {
+        blocks.push(`// console.log(frame)\n${compile.frameSummary}`);
+      }
+      if (compile.compiledSummary) {
+        blocks.push(`// console.log(frame.sql())\n${compile.compiledSummary}`);
+      }
+      if (!compile.frameSummary && compile.consoleText) {
+        blocks.push(compile.consoleText);
+      }
+    } else if (compile?.error) {
+      const errLines = [`${compile.error.code}: ${compile.error.message}`];
+      if (compile.error.suggestion) errLines.push(`  Fix: ${compile.error.suggestion}`);
+      blocks.push(`// Compile error\n${errLines.join("\n")}`);
+    }
+
+    if (live) {
+      blocks.push(`// Output (${formatElapsedMs(live.elapsedMs)})\n${live.consoleText}`);
+    }
+
+    if (this.#doctorReport) {
+      blocks.push(`// conn.doctor().text\n${this.#doctorReport.text}`);
+    }
+
+    this.#elPanelConsole.innerHTML = `<pre class="console-pre">${escHtml(blocks.join("\n\n") || "// Ready.")}</pre>`;
+  }
+
+  // ---- Seal Panel (`chdf/seal` + `chdf/sealed` 16.2 kB Client) --------------
+
+  #renderSealPanel(): void {
+    const outcome = this.#compileOutcome;
+    const frame: AnyFrame | undefined =
+      outcome?.action?.kind === "frame"
+        ? outcome.action.frame
+        : outcome?.action?.kind === "terminal"
+          ? outcome.action.frame
+          : undefined;
+
+    const alias =
+      outcome?.primaryTable?.table
+        ? `${outcome.primaryTable.table}_query`
+        : "query";
+
+    const targets: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
+    const targetSwitchHtml = `
+      <div class="segmented" role="group" aria-label="Seal target">
+        ${targets
+          .map(
+            (tg) =>
+              `<button type="button" data-seal-target="${tg}" aria-pressed="${this.#sealTarget === tg}">${tg}</button>`,
+          )
+          .join("")}
+      </div>
+    `;
+
+    let bodyHtml = "";
+    let manifestJson = "";
+    let serverArtifact = "";
+    let clientSnippet = "";
+
+    if (outcome?.action?.kind === "seal") {
+      const out = outcome.action.output;
+      manifestJson = JSON.stringify(out.manifest, null, 2);
+      serverArtifact = out.serverArtifact;
+      const firstQ = out.manifest.queries[0];
+      clientSnippet = buildSealedClientSnippet(
+        firstQ?.alias ?? alias,
+        out.manifest.target,
+        firstQ?.parameters.map((p) => p.name) ?? [],
+      );
+      bodyHtml = this.#renderSealBody(
+        firstQ?.hash ?? "",
+        firstQ?.planHash ?? "",
+        out.warnings,
+        manifestJson,
+        serverArtifact,
+        clientSnippet,
+        out.manifest.target,
+      );
+    } else if (frame) {
+      const res = sealFramePreview(frame, { alias, target: this.#sealTarget });
+      if (res.output) {
+        const out = res.output;
+        manifestJson = JSON.stringify(out.manifest, null, 2);
+        serverArtifact = out.serverArtifact;
+        const firstQ = out.manifest.queries[0];
+        clientSnippet = buildSealedClientSnippet(
+          firstQ?.alias ?? alias,
+          this.#sealTarget,
+          firstQ?.parameters.map((p) => p.name) ?? [],
+        );
+        bodyHtml = this.#renderSealBody(
+          firstQ?.hash ?? "",
+          firstQ?.planHash ?? "",
+          out.warnings,
+          manifestJson,
+          serverArtifact,
+          clientSnippet,
+          this.#sealTarget,
+        );
+      } else {
+        bodyHtml = `<div class="error-box"><div class="error-head"><span class="error-code">SEAL</span></div><div class="error-msg">${escHtml(res.error ?? "Unable to seal frame.")}</div></div>`;
+      }
+    } else {
+      bodyHtml = `<div class="prov-empty">Build a Frame to preview its SHA-256 sealed manifest and server deployment artifact.</div>`;
+    }
+
+    this.#elPanelSeal.innerHTML = `
+      <div class="panel-pad">
+        <div class="seal-header">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span style="font-weight:600;font-size:12px">Seal Target</span>
+            ${targetSwitchHtml}
+          </div>
+          <span class="prov-empty"><code>npx chdf seal queries.ts --target ${escHtml(this.#sealTarget)}</code></span>
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
+
+    this.#elPanelSeal.querySelectorAll<HTMLButtonElement>("[data-seal-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.#sealTarget = btn.dataset["sealTarget"] as SealTarget;
+        this.#renderSealPanel();
+      });
+    });
+
+    this.#elPanelSeal.querySelector<HTMLButtonElement>("#copy-manifest-btn")?.addEventListener("click", (e) => {
+      void copyText(manifestJson, e.currentTarget as HTMLButtonElement);
+    });
+    this.#elPanelSeal.querySelector<HTMLButtonElement>("#copy-artifact-btn")?.addEventListener("click", (e) => {
+      void copyText(serverArtifact, e.currentTarget as HTMLButtonElement);
+    });
+    this.#elPanelSeal.querySelector<HTMLButtonElement>("#copy-sealed-client-btn")?.addEventListener("click", (e) => {
+      void copyText(clientSnippet, e.currentTarget as HTMLButtonElement);
+    });
+  }
+
+  #renderSealBody(
+    hash: string,
+    pHash: string,
+    warnings: readonly string[],
+    manifestJson: string,
+    serverArtifact: string,
+    clientSnippet: string,
+    target: SealTarget,
+  ): string {
+    const warnHtml = warnings.length
+      ? `<div class="error-box budget" style="margin:0"><div class="error-msg">${warnings.map(escHtml).join("\n")}</div></div>`
+      : "";
+    return `
+      <div class="seal-hashes">
+        <span>sha256: <code>${escHtml(hash.slice(0, 16))}…</code></span>
+        <span>planHash: <code>${escHtml(pHash.slice(0, 16))}…</code></span>
+        <span>runtime bundle: <code>chdf/sealed</code> (16.2 kB)</span>
+      </div>
+      ${warnHtml}
+      <div class="sub-section">
+        <div class="sub-title">
+          <span>Browser Client (chdf/sealed)</span>
+          <button type="button" class="btn btn-sm" id="copy-sealed-client-btn">Copy snippet</button>
+        </div>
+        <pre class="code-block">${escHtml(clientSnippet)}</pre>
+      </div>
+      <div class="sub-section">
+        <div class="sub-title">
+          <span>Manifest JSON (sealVersion 0.5)</span>
+          <button type="button" class="btn btn-sm" id="copy-manifest-btn">Copy manifest</button>
+        </div>
+        <pre class="code-block">${escHtml(manifestJson)}</pre>
+      </div>
+      <details class="quiet-details">
+        <summary>Server Artifact (--target ${escHtml(target)})</summary>
+        <div style="display:flex;justify-content:flex-end;padding:6px 10px 0">
+          <button type="button" class="btn btn-sm" id="copy-artifact-btn">Copy artifact</button>
+        </div>
+        <pre class="code-block">${escHtml(serverArtifact)}</pre>
+      </details>
+    `;
+  }
+
+  // ---- Doctor Modal ---------------------------------------------------------
+
+  async #openDoctorModal(): Promise<void> {
+    this.#elDoctorModal.classList.remove("hidden");
+
+    if (this.#target === "offline") {
+      this.#elDoctorBody.innerHTML = `
+        <div class="prov-empty">Currently in <strong>Offline Snapshot</strong> mode (zero network). Switch to ClickHouse Playground or Local ClickHouse to probe live server capabilities via <code>conn.doctor()</code>.</div>
+        <div><button type="button" class="btn btn-primary" id="doctor-connect-play">Connect &amp; probe play.clickhouse.com</button></div>
+      `;
+      this.#elDoctorBody.querySelector("#doctor-connect-play")?.addEventListener("click", () => {
+        this.#setTarget("playground");
+        void this.#openDoctorModal();
+      });
+      return;
+    }
+
+    if (!this.#doctorReport) {
+      const host = this.#target === "playground" ? PLAYGROUND_HOST : hostOfUrl(this.#localUrl);
+      this.#elDoctorBody.innerHTML = `<div class="prov-empty">Probing ${escHtml(host)}…</div>`;
+      try {
+        await this.#getLiveConnection();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.#elDoctorBody.innerHTML = `<div class="error-box" style="margin:0"><div class="error-head"><span class="error-code">E-CONNECT</span></div><div class="error-msg">${escHtml(msg)}</div></div>`;
+        return;
+      }
+    }
+
+    const report = this.#doctorReport;
+    if (!report) return;
+    const cap = report.capabilities;
+
+    this.#elDoctorBody.innerHTML = `
+      <table class="kv-table">
+        <tbody>
+          <tr><th>Server Version</th><td>${escHtml(cap.serverVersion)}</td><th>Time Zone</th><td>${escHtml(cap.serverTimeZone)}</td></tr>
+          <tr><th>Active Codec</th><td>${escHtml(formatCodecLabel(cap.codec))} (${escHtml(cap.codec)})</td><th>HTTP Compression</th><td>${cap.httpCompression ? "yes" : "no"}</td></tr>
+          <tr><th>Framed Responses</th><td>${cap.framedResponses ? "yes" : "no"}</td><th>Exception Tag</th><td>${cap.exceptionTag ? "yes" : "no"}</td></tr>
+          <tr><th>Server Query Cache</th><td>${cap.serverQueryCache ? "yes" : "no"}</td><th>Cancellation</th><td>${escHtml(cap.cancel)}</td></tr>
+        </tbody>
+      </table>
+      <div class="sub-section">
+        <div class="sub-title">
+          <span>conn.doctor().text</span>
+          <button type="button" class="btn btn-sm" id="copy-doctor-btn">Copy report</button>
+        </div>
+        <pre class="code-block">${escHtml(report.text)}</pre>
+      </div>
+    `;
+    this.#elDoctorBody.querySelector<HTMLButtonElement>("#copy-doctor-btn")?.addEventListener("click", (e) => {
+      void copyText(report.text, e.currentTarget as HTMLButtonElement);
+    });
+    this.#renderConsolePanel();
+  }
+
+  // ---- Debug Hook (Read-Only Getters for E2E Verification) ------------------
+
+  #exposeDebugHook(): void {
+    const app = this;
+    const hook = Object.freeze({
+      get diagnostics() {
+        return app.#editor.getDiagnostics();
+      },
+      get telemetryText() {
+        return app.#telemetryText;
+      },
+      get telemetryClass() {
+        return app.#telemetryClass;
+      },
+      get editor() {
+        return app.#editor;
+      },
+      get activeLesson() {
+        return app.#activeLesson();
+      },
+      get compileOutcome() {
+        return app.#compileOutcome;
+      },
+      get liveOutcome() {
+        return app.#liveOutcome;
+      },
+      get activeTab() {
+        return app.#activeTab;
+      },
+      get target() {
+        return app.#target;
+      },
+    });
+    (window as unknown as { __chdfDemo?: unknown }).__chdfDemo = hook;
+  }
+}
+
+// ---- Boot -------------------------------------------------------------------
+
+const mount = document.getElementById("app");
+if (mount) {
+  new PlaygroundApp(mount);
+}

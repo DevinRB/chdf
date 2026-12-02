@@ -1,0 +1,54 @@
+# Build and deploy the interactive chdf playground SPA to GitHub Pages.
+# Uses relative `./` asset URLs so the same bundle runs at `/` locally and `/chdf/` on Pages.
+name: pages
+
+on:
+  workflow_dispatch:
+  # Uncomment after enabling Settings -> Pages -> Source: GitHub Actions:
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - "demo/**"
+  #     - "src/**"
+  #     - "spec/contracts.ts"
+  #     - "package.json"
+  #     - ".github/workflows/pages.yml"
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm --prefix demo ci
+      - run: npm run demo:build
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: demo/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
