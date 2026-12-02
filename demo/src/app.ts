@@ -20,6 +20,8 @@ import type {
   Connection,
   DateTimePrecision,
   DoctorReport,
+  Law,
+  LawResult,
   PlanNode,
   QueryBudget,
   QueryProgress,
@@ -57,7 +59,7 @@ import {
   formatTypeBadge,
   type TelemetryState,
 } from "./format.ts";
-import { LESSONS, RECIPES, type Lesson, type Recipe } from "./lessons.ts";
+import { LESSON_PHASES, LESSONS, RECIPES, type Lesson, type Recipe } from "./lessons.ts";
 import {
   evaluateOffline,
   executeLiveCode,
@@ -560,6 +562,12 @@ function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames:
   ].join("\n");
 }
 
+function formatLawText(lawSpec: Law): string {
+  if (lawSpec.kind === "unique") return `law.unique(${lawSpec.keys.map((k) => JSON.stringify(k)).join(", ")})`;
+  if (lawSpec.kind === "notNull") return `law.notNull(${lawSpec.columns.map((c) => JSON.stringify(c)).join(", ")})`;
+  return `law.causal(${JSON.stringify(lawSpec.granularity)})`;
+}
+
 // ---- Main Application State & Controller ------------------------------------
 
 class PlaygroundApp {
@@ -593,6 +601,7 @@ class PlaygroundApp {
   #hadBudgetBlock = false;
   #usedLocalMode = false;
   #openedSealTab = false;
+  #openedProvenanceTab = false;
   #expandedTables = new Set<string>(["default.uk_price_paid"]);
 
   // Query state
@@ -1077,6 +1086,7 @@ class PlaygroundApp {
     this.#hadBudgetBlock = false;
     this.#usedLocalMode = false;
     this.#openedSealTab = false;
+    this.#openedProvenanceTab = false;
 
     this.#editor.setValue(lesson.starterCode);
     if (focusEditor) this.#editor.focus();
@@ -1084,6 +1094,7 @@ class PlaygroundApp {
     this.#compileOffline();
     this.#setActiveTab(lesson.defaultInspectorTab ?? "sql", false);
     this.#renderRail();
+    this.#elRailBody.scrollTop = 0;
     this.#renderResultsPanel();
     this.#renderConsolePanel();
   }
@@ -1115,6 +1126,7 @@ class PlaygroundApp {
       hadBudgetBlock: this.#hadBudgetBlock,
       usedLocalMode: this.#usedLocalMode,
       openedSealTab: this.#openedSealTab,
+      openedProvenanceTab: this.#openedProvenanceTab,
     });
     if (ok) {
       this.#completedLessons.add(lesson.id);
@@ -1502,6 +1514,7 @@ class PlaygroundApp {
   #setActiveTab(tab: OutputTab, triggerLessonCheck = true): void {
     this.#activeTab = tab;
     if (tab === "seal") this.#openedSealTab = true;
+    if (tab === "provenance") this.#openedProvenanceTab = true;
 
     this.#elOutputTabs.querySelectorAll<HTMLButtonElement>(".output-tab").forEach((btn) => {
       btn.setAttribute("aria-selected", String(btn.dataset["tab"] === tab));
@@ -1556,14 +1569,25 @@ class PlaygroundApp {
     const lesson = this.#activeLesson();
     const isLast = this.#activeLessonIdx >= LESSONS.length - 1;
 
-    const stepsHtml = LESSONS.map((l, idx) => {
-      const done = this.#completedLessons.has(l.id);
-      const active = idx === this.#activeLessonIdx;
+    const stepsHtml = LESSON_PHASES.map((phase, phaseIdx) => {
+      const phaseLessons = LESSONS.map((l, idx) => ({ l, idx })).filter(({ l }) => l.phase === phase.id);
+      const itemsHtml = phaseLessons
+        .map(({ l, idx }) => {
+          const done = this.#completedLessons.has(l.id);
+          const active = idx === this.#activeLessonIdx;
+          return `
+            <button type="button" class="lesson-step-btn${active ? " active" : ""}${done ? " done" : ""}" data-testid="lesson-step-${l.step}" data-step-idx="${idx}">
+              <span class="step-badge">${done ? "✓" : l.step}</span>
+              <span class="step-title">${escHtml(l.shortTitle)}</span>
+            </button>
+          `;
+        })
+        .join("");
       return `
-        <button type="button" class="lesson-step-btn${active ? " active" : ""}${done ? " done" : ""}" data-testid="lesson-step-${l.step}" data-step-idx="${idx}">
-          <span class="step-badge">${done ? "✓" : l.step}</span>
-          <span class="step-title">${escHtml(l.shortTitle)}</span>
-        </button>
+        <div class="lesson-phase${phaseIdx > 0 ? " has-sep" : ""}">
+          <div class="lesson-phase-label" data-testid="phase-${phase.id}">${escHtml(phase.label)}</div>
+          ${itemsHtml}
+        </div>
       `;
     }).join("");
 
@@ -1873,6 +1897,17 @@ class PlaygroundApp {
         )}">causal ${causal.ok ? "✓" : "✗"}</button>`
       : "";
 
+    const ledgerLaws = outcome?.compiled?.ledger?.laws ?? [];
+    const lawsHtml = ledgerLaws.length
+      ? (() => {
+          const proved = ledgerLaws.filter((lw) => lw.verdict === "proved").length;
+          const allProved = proved === ledgerLaws.length;
+          return `<button type="button" class="pill pill-btn ${allProved ? "pill-ok" : "pill-warn"}" data-open-provenance="1" title="${escHtml(
+            `${proved}/${ledgerLaws.length} declared law(s) proved at compile time`,
+          )}">${proved} ${proved === 1 ? "law" : "laws"} ${allProved ? "✓" : "⚠"}</button>`;
+        })()
+      : "";
+
     const advs: readonly Advisory[] = outcome?.advisories ?? [];
     const advHtml = advs
       .map(
@@ -1887,6 +1922,7 @@ class PlaygroundApp {
       ${statusHtml}
       ${colsHtml}
       <div class="strip-right">
+        ${lawsHtml}
         ${causalHtml}
         ${advHtml}
       </div>
@@ -2101,7 +2137,7 @@ class PlaygroundApp {
       .map((row) => {
         const cells = colMeta
           .map(({ col }) => {
-            const disp = formatCellDisplay(row[col.name], col.typeText);
+            const disp = formatCellDisplay(row[col.name], col.typeText, col.name);
             const cls = disp.align === "right" ? ' class="align-right"' : "";
             let inner: string;
             if (disp.kind === "null") inner = `<span class="cell-null">NULL</span>`;
@@ -2247,6 +2283,56 @@ class PlaygroundApp {
     });
   }
 
+  // ---- Artifact Stamp Strip (Provenance & Seal) -----------------------------
+
+  #renderArtifactStamp(opts: {
+    readonly testId: string;
+    readonly planHash?: string;
+    readonly catalogVersion?: string;
+    readonly irVersion?: string;
+    readonly laws?: readonly LawResult[];
+    readonly sealHash?: string;
+    readonly hasIrPermalink?: boolean;
+  }): string {
+    const items: string[] = [];
+    if (opts.planHash) {
+      items.push(
+        `<span class="artifact-stamp-item" title="${escHtml(opts.planHash)}">planHash <code>${escHtml(opts.planHash.slice(0, 12))}…</code></span>`,
+      );
+    }
+    if (opts.catalogVersion) {
+      items.push(
+        `<span class="artifact-stamp-item" title="${escHtml(opts.catalogVersion)}">catalogVersion <code>${escHtml(opts.catalogVersion.slice(0, 12))}…</code></span>`,
+      );
+    }
+    if (opts.irVersion) {
+      items.push(`<span class="artifact-stamp-item">irVersion <code>${escHtml(opts.irVersion)}</code></span>`);
+    }
+    if (opts.laws && opts.laws.length > 0) {
+      const provedCount = opts.laws.filter((lw) => lw.verdict === "proved").length;
+      const allProved = provedCount === opts.laws.length;
+      const label = allProved
+        ? `${provedCount} ${provedCount === 1 ? "law" : "laws"} proved`
+        : `${provedCount}/${opts.laws.length} laws proved`;
+      items.push(`<span class="pill ${allProved ? "pill-ok" : "pill-warn"}">${escHtml(label)}</span>`);
+    }
+    if (opts.sealHash) {
+      items.push(
+        `<span class="artifact-stamp-item" title="sha256: ${escHtml(opts.sealHash)}">route <code>/q/${escHtml(opts.sealHash.slice(0, 12))}…</code></span>`,
+      );
+    }
+    if (items.length === 0) return "";
+    const copyBtn = opts.hasIrPermalink
+      ? `<button type="button" class="btn btn-sm" data-copy-ir-permalink="1" title="Copy canonical toIR() JSON permalink">Copy IR Permalink</button>`
+      : "";
+    return `
+      <div class="artifact-stamp" data-testid="${escHtml(opts.testId)}">
+        <div class="artifact-stamp-items">${items.join("")}</div>
+        ${copyBtn}
+      </div>
+    `;
+  }
+
   // ---- Provenance Panel (Causality, Roles, Ledger, Advisories) --------------
 
   #renderProvenancePanel(): void {
@@ -2260,6 +2346,17 @@ class PlaygroundApp {
     const roles = outcome.roles;
     const advs = outcome.advisories ?? [];
     const ledger = outcome.compiled?.ledger;
+    const sealHash = outcome.sealPreview?.manifest.queries[0]?.hash;
+
+    const stampHtml = this.#renderArtifactStamp({
+      testId: "artifact-stamp-provenance",
+      ...(outcome.planHash ? { planHash: outcome.planHash } : {}),
+      catalogVersion: outcome.catalogVersion,
+      ...(outcome.irVersion ? { irVersion: outcome.irVersion } : {}),
+      ...(ledger?.laws ? { laws: ledger.laws } : {}),
+      ...(sealHash ? { sealHash } : {}),
+      hasIrPermalink: Boolean(outcome.canonicalPlanJson),
+    });
 
     const causalCard = causal
       ? `<div class="prov-card">
@@ -2333,19 +2430,31 @@ class PlaygroundApp {
     </div>`;
 
     const ledgerCard = ledger
-      ? `<div class="prov-card">
-          <div class="prov-card-head">
-            <span>Ledger</span>
-            <span class="pill">${ledger.laws.length} laws · ${ledger.entries.length} entries</span>
-          </div>
-          ${
-            ledger.entries.length
-              ? `<ul class="prov-list">${ledger.entries
-                  .map((e) => `<li><code>${escHtml(e.verdict)}</code> (${escHtml(e.source)}): ${escHtml(e.what)}</li>`)
-                  .join("")}</ul>`
-              : `<div class="prov-empty">Zero unchecked assumptions or opaque nodes in ledger.</div>`
-          }
-        </div>`
+      ? (() => {
+          const provedCount = ledger.laws.filter((lw) => lw.verdict === "proved").length;
+          const allLawsProved = ledger.laws.length > 0 && provedCount === ledger.laws.length && ledger.entries.length === 0;
+          const lawsListHtml = ledger.laws.length
+            ? `<ul class="prov-law-list">${ledger.laws
+                .map(
+                  (lw) =>
+                    `<li><span class="pill ${lw.verdict === "proved" ? "pill-ok" : "pill-warn"}">${escHtml(lw.verdict)}</span> <code>${escHtml(formatLawText(lw.law))}</code></li>`,
+                )
+                .join("")}</ul>`
+            : "";
+          const entriesHtml = ledger.entries.length
+            ? `<ul class="prov-list">${ledger.entries
+                .map((e) => `<li><code>${escHtml(e.verdict)}</code> (${escHtml(e.source)}): ${escHtml(e.what)}</li>`)
+                .join("")}</ul>`
+            : `<div class="prov-empty">Zero unchecked assumptions or opaque nodes in ledger.</div>`;
+          return `<div class="prov-card">
+            <div class="prov-card-head">
+              <span>Ledger</span>
+              <span class="pill ${allLawsProved ? "pill-ok" : ""}">${ledger.laws.length} ${ledger.laws.length === 1 ? "law" : "laws"} · ${ledger.entries.length} ${ledger.entries.length === 1 ? "entry" : "entries"}</span>
+            </div>
+            ${lawsListHtml}
+            ${entriesHtml}
+          </div>`;
+        })()
       : "";
 
     const fields = outcome.info?.fields ?? [];
@@ -2382,6 +2491,7 @@ class PlaygroundApp {
 
     this.#elPanelProvenance.innerHTML = `
       <div class="panel-pad">
+        ${stampHtml}
         <div class="prov-grid">
           ${causalCard}
           ${rolesCard}
@@ -2391,6 +2501,14 @@ class PlaygroundApp {
         ${fieldsTable}
       </div>
     `;
+
+    this.#elPanelProvenance
+      .querySelector<HTMLButtonElement>("[data-copy-ir-permalink]")
+      ?.addEventListener("click", (e) => {
+        if (outcome.canonicalPlanJson) {
+          void copyText(outcome.canonicalPlanJson, e.currentTarget as HTMLButtonElement);
+        }
+      });
   }
 
   // ---- Console Panel (Mirrors Node / Terminal Printers) ---------------------
@@ -2456,9 +2574,12 @@ class PlaygroundApp {
     `;
 
     let bodyHtml = "";
+    let stampHtml = "";
     let manifestJson = "";
     let serverArtifact = "";
     let clientSnippet = "";
+
+    const ledgerLaws = outcome?.compiled?.ledger?.laws;
 
     if (outcome?.action?.kind === "seal") {
       const out = outcome.action.output;
@@ -2470,6 +2591,15 @@ class PlaygroundApp {
         out.manifest.target,
         firstQ?.parameters.map((p) => p.name) ?? [],
       );
+      stampHtml = this.#renderArtifactStamp({
+        testId: "artifact-stamp-seal",
+        ...(firstQ?.planHash ? { planHash: firstQ.planHash } : {}),
+        catalogVersion: outcome.catalogVersion,
+        irVersion: outcome.irVersion ?? "0.5.0",
+        ...(ledgerLaws ? { laws: ledgerLaws } : {}),
+        ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
+        hasIrPermalink: Boolean(outcome.canonicalPlanJson),
+      });
       bodyHtml = this.#renderSealBody(
         firstQ?.hash ?? "",
         firstQ?.planHash ?? "",
@@ -2491,6 +2621,15 @@ class PlaygroundApp {
           this.#sealTarget,
           firstQ?.parameters.map((p) => p.name) ?? [],
         );
+        stampHtml = this.#renderArtifactStamp({
+          testId: "artifact-stamp-seal",
+          ...(firstQ?.planHash ?? outcome?.planHash ? { planHash: firstQ?.planHash ?? outcome?.planHash } : {}),
+          ...(outcome?.catalogVersion ? { catalogVersion: outcome.catalogVersion } : {}),
+          irVersion: outcome?.irVersion ?? "0.5.0",
+          ...(ledgerLaws ? { laws: ledgerLaws } : {}),
+          ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
+          hasIrPermalink: Boolean(outcome?.canonicalPlanJson),
+        });
         bodyHtml = this.#renderSealBody(
           firstQ?.hash ?? "",
           firstQ?.planHash ?? "",
@@ -2516,6 +2655,7 @@ class PlaygroundApp {
           </div>
           <span class="prov-empty"><code>npx chdf seal queries.ts --target ${escHtml(this.#sealTarget)}</code></span>
         </div>
+        ${stampHtml}
         ${bodyHtml}
       </div>
     `;
@@ -2526,6 +2666,14 @@ class PlaygroundApp {
         this.#renderSealPanel();
       });
     });
+
+    this.#elPanelSeal
+      .querySelector<HTMLButtonElement>("[data-copy-ir-permalink]")
+      ?.addEventListener("click", (e) => {
+        if (outcome?.canonicalPlanJson) {
+          void copyText(outcome.canonicalPlanJson, e.currentTarget as HTMLButtonElement);
+        }
+      });
 
     this.#elPanelSeal.querySelector<HTMLButtonElement>("#copy-manifest-btn")?.addEventListener("click", (e) => {
       void copyText(manifestJson, e.currentTarget as HTMLButtonElement);
@@ -2656,6 +2804,12 @@ class PlaygroundApp {
       },
       get activeLesson() {
         return app.#activeLesson();
+      },
+      get lessons() {
+        return LESSONS;
+      },
+      get recipes() {
+        return RECIPES;
       },
       get compileOutcome() {
         return app.#compileOutcome;

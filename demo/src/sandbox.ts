@@ -79,7 +79,7 @@ import {
   where,
 } from "../../src/index.ts";
 import { toLocal } from "../../src/local.ts";
-import { createModel, rollup, summarize } from "../../src/model.ts";
+import { createModel, fromRequest, rollup, summarize, validateRequest } from "../../src/model.ts";
 import { exact } from "../../src/packs/exact.ts";
 import { ts } from "../../src/packs/ts.ts";
 import type { PlanNode } from "../../src/plan.ts";
@@ -153,6 +153,9 @@ export interface SandboxError {
 export interface CompileOutcome {
   readonly ok: boolean;
   readonly compileMs: number;
+  readonly catalogVersion: string;
+  readonly irVersion?: string;
+  readonly canonicalPlanJson?: string;
   readonly action?: SandboxAction;
   readonly primaryTable?: PrimaryTableInfo;
   readonly sql?: string;
@@ -1216,6 +1219,8 @@ function buildSandboxBindings(db: unknown, conn: unknown): { readonly names: rea
     ["defineModel", createModel],
     ["summarize", summarize],
     ["rollup", rollup],
+    ["validateRequest", validateRequest],
+    ["fromRequest", fromRequest],
     ["seal", seal],
     ["ago", ago],
     ["rowNumber", rowNumber],
@@ -1274,6 +1279,7 @@ const CAPTURE_EXEC: FrameExecutor = {
 function compileFrameDetails(
   frame: Fr,
   catalogInfo: ReturnType<Catalog["info"]>,
+  catalogVersion: string,
   action: SandboxAction,
   startMs: number,
   boundParams?: Readonly<Record<string, unknown>>,
@@ -1300,7 +1306,10 @@ function compileFrameDetails(
   const causal = boundFr.checkCausal();
   const roles = boundFr.roles();
   const info = boundFr.info();
-  const rawCanonicalSource = toSource(boundFr.toIR() as unknown as Parameters<typeof toSource>[0]);
+  const planIr = boundFr.toIR();
+  const irVersion = planIr.irVersion;
+  const canonicalPlanJson = canonicalize(planIr as unknown as Parameters<typeof canonicalize>[0]);
+  const rawCanonicalSource = toSource(planIr as unknown as Parameters<typeof toSource>[0]);
   const canonicalSource = annotateCanonicalSource(rawCanonicalSource);
   const frameSummary = formatFrameSummary(boundFr);
   const compiledSummary = formatCompiledSummary({
@@ -1314,6 +1323,9 @@ function compileFrameDetails(
   return {
     ok: true,
     compileMs: nowMs() - startMs,
+    catalogVersion,
+    irVersion,
+    canonicalPlanJson,
     action,
     ...(primaryTable ? { primaryTable } : {}),
     sql: formatted.sql,
@@ -1349,13 +1361,14 @@ export function evaluateOffline(
   boundParams?: Readonly<Record<string, unknown>>,
 ): CompileOutcome {
   const startMs = nowMs();
+  const catalogVersion = offlineCatalog.catalogVersion;
   try {
     const js = transpile(code);
     const body = prepareExecutableJs(js, { stripAwait: true });
     const wrappedDb = wrapDbWithExecutor(offlineCatalog.db, CAPTURE_EXEC);
     const offlineConnProxy = Object.freeze({
       db: wrappedDb,
-      catalogVersion: offlineCatalog.catalogVersion,
+      catalogVersion,
       info: () => offlineCatalog.info(),
       table: (database: string, tableName: string) => offlineCatalog.table(database, tableName),
       frame: (plan: Parameters<Catalog["frame"]>[0]) => attachFrame(offlineCatalog.frame(plan) as unknown as Fr, CAPTURE_EXEC),
@@ -1375,6 +1388,7 @@ export function evaluateOffline(
       return compileFrameDetails(
         result,
         catalogInfo,
+        catalogVersion,
         { kind: "frame", frame: result as unknown as AnyFrame },
         startMs,
         boundParams,
@@ -1395,7 +1409,7 @@ export function evaluateOffline(
       switch (method) {
         case "values": {
           const previewFrame = buildValuesPreviewFrame(baseFr, args[0], args[1] as ValuesOptions | undefined);
-          return compileFrameDetails(previewFrame, catalogInfo, action, startMs, boundParams);
+          return compileFrameDetails(previewFrame, catalogInfo, catalogVersion, action, startMs, boundParams);
         }
         case "describe": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
@@ -1403,7 +1417,7 @@ export function evaluateOffline(
             boundBase,
             args[0] as DescribeOptions<Record<string, never>> | undefined,
           );
-          return compileFrameDetails(boundBase, catalogInfo, action, startMs, undefined, {
+          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
             rawSql: descSql,
             compiled: descCompiled,
             noMap: true,
@@ -1413,7 +1427,7 @@ export function evaluateOffline(
         case "show": {
           const n = args[0] === undefined ? 10 : Number(args[0]);
           const limited = Number.isSafeInteger(n) && n >= 0 ? baseFr.limit(n + 1) : baseFr;
-          return compileFrameDetails(limited, catalogInfo, action, startMs, boundParams);
+          return compileFrameDetails(limited, catalogInfo, catalogVersion, action, startMs, boundParams);
         }
         case "collect": {
           const opts = args[0] as { readonly maxRows?: number } | undefined;
@@ -1421,15 +1435,15 @@ export function evaluateOffline(
             opts?.maxRows !== undefined && Number.isSafeInteger(opts.maxRows) && opts.maxRows >= 0
               ? baseFr.limit(opts.maxRows + 1)
               : baseFr;
-          return compileFrameDetails(target, catalogInfo, action, startMs, boundParams);
+          return compileFrameDetails(target, catalogInfo, catalogVersion, action, startMs, boundParams);
         }
         case "scalar": {
-          return compileFrameDetails(baseFr.limit(1), catalogInfo, action, startMs, boundParams);
+          return compileFrameDetails(baseFr.limit(1), catalogInfo, catalogVersion, action, startMs, boundParams);
         }
         case "estimate": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
           const compiled = boundBase.sql();
-          return compileFrameDetails(boundBase, catalogInfo, action, startMs, undefined, {
+          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
             rawSql: `EXPLAIN ESTIMATE ${compiled.sql}`,
             compiled,
             noMap: true,
@@ -1439,7 +1453,7 @@ export function evaluateOffline(
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
           const compiled = boundBase.sql();
           const indexes = (args[0] as { readonly indexes?: boolean } | undefined)?.indexes === true;
-          return compileFrameDetails(boundBase, catalogInfo, action, startMs, undefined, {
+          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
             rawSql: `${indexes ? "EXPLAIN indexes = 1" : "EXPLAIN"} ${compiled.sql}`,
             compiled,
             noMap: true,
@@ -1448,21 +1462,25 @@ export function evaluateOffline(
         case "schema": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
           const compiled = boundBase.sql();
-          return compileFrameDetails(boundBase, catalogInfo, action, startMs, undefined, {
+          return compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
             rawSql: `DESCRIBE (${compiled.sql})`,
             compiled,
             noMap: true,
           });
         }
         default:
-          return compileFrameDetails(baseFr, catalogInfo, action, startMs, boundParams);
+          return compileFrameDetails(baseFr, catalogInfo, catalogVersion, action, startMs, boundParams);
       }
     }
 
     if (isSealOutputLike(result)) {
+      const firstQ = result.manifest.queries[0];
       return {
         ok: true,
         compileMs: nowMs() - startMs,
+        catalogVersion,
+        irVersion: "0.5.0",
+        ...(firstQ?.planHash ? { planHash: firstQ.planHash } : {}),
         action: { kind: "seal", output: result },
         sealPreview: result,
         consoleText: JSON.stringify(result.manifest, null, 2),
@@ -1473,6 +1491,7 @@ export function evaluateOffline(
       return {
         ok: true,
         compileMs: nowMs() - startMs,
+        catalogVersion,
         action: { kind: "local", table: result },
         consoleText: formatTablePreview(result, { maxRows: Math.min(result.numRows, 25) }),
       };
@@ -1481,6 +1500,7 @@ export function evaluateOffline(
     return {
       ok: true,
       compileMs: nowMs() - startMs,
+      catalogVersion,
       action: { kind: "value", value: result },
       consoleText:
         result === undefined
@@ -1493,6 +1513,7 @@ export function evaluateOffline(
     return {
       ok: false,
       compileMs: nowMs() - startMs,
+      catalogVersion,
       error: extractSandboxError(err),
     };
   }
@@ -1807,6 +1828,30 @@ export async function executeLiveCode(
         ...(primaryTable ? { primaryTable } : {}),
         consoleText: cols.map((c) => `${c.name}: ${c.typeText}`).join("\n"),
         ...(lastSql ? { sql: lastSql } : {}),
+      };
+    }
+
+    if (isSealOutputLike(result)) {
+      const columns: ResultColumn[] = [
+        { name: "alias", typeText: "String", dtype: { kind: "string" } },
+        { name: "hash", typeText: "String", dtype: { kind: "string" } },
+        { name: "planHash", typeText: "String", dtype: { kind: "string" } },
+        { name: "target", typeText: "String", dtype: { kind: "string" } },
+      ];
+      const rows = result.manifest.queries.map((q) => ({
+        alias: q.alias,
+        hash: q.hash,
+        planHash: q.planHash,
+        target: result.manifest.target,
+      }));
+      return {
+        ok: true,
+        kind: "value",
+        elapsedMs,
+        rows,
+        columns,
+        consoleText: JSON.stringify(result.manifest, null, 2),
+        sealManifest: result,
       };
     }
 
