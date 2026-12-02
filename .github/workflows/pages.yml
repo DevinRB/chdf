@@ -4,15 +4,14 @@ name: pages
 
 on:
   workflow_dispatch:
-  # Uncomment after enabling Settings -> Pages -> Source: GitHub Actions:
-  # push:
-  #   branches: [main]
-  #   paths:
-  #     - "demo/**"
-  #     - "src/**"
-  #     - "spec/contracts.ts"
-  #     - "package.json"
-  #     - ".github/workflows/pages.yml"
+  push:
+    branches: [main]
+    paths:
+      - "demo/**"
+      - "src/**"
+      - "spec/contracts.ts"
+      - "package.json"
+      - ".github/workflows/pages.yml"
 
 concurrency:
   group: pages

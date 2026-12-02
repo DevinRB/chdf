@@ -2,23 +2,23 @@
 
 All notable changes to `chdf` are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). No package has been published to npm yet.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0-beta.0] — Pre-release (unreleased)
+## [0.1.0-beta.0] — 2026-12-02
 
 ### Added
 
 - **Core compiler and typed query DSL (`chdf`)**
-  - All 304 / 304 contract members from [`spec/contracts.ts`](spec/contracts.ts) implemented with zero runtime dependencies across 5 consolidated entry points ([`decisions/0097-consolidate-entry-points.md`](decisions/0097-consolidate-entry-points.md)): `189.1 kB` gzipped full (`132.6 kB` minimal tree-shaken) against the `256 kB` ceiling in [`BUDGETS.md`](BUDGETS.md).
+  - All 304 / 304 contract members from [`spec/contracts.ts`](spec/contracts.ts) implemented with zero runtime dependencies across 5 consolidated entry points ([`decisions/0097-consolidate-entry-points.md`](decisions/0097-consolidate-entry-points.md)): `192.0 kB` gzipped full (tree-shakeable for minimal consumers) against the `256 kB` ceiling in [`BUDGETS.md`](BUDGETS.md).
   - Fluent immutable `Frame` chains compiling to a single ClickHouse `SELECT`: `filter`, `select`, `assign`, `drop`, `rename`, `sort`, `limit`, `distinct`, `groupBy`/`agg`, `resample`, `latestBy`, `limitBy`, `union`, `join` (`inner`, `left`, `full`, `semi`, `anti`), `asofJoin`, window functions (`over`, `shift`, `diff`, `cum`, `roll`, `rowNumber`, `rank`, `denseRank`), `when`, `ago`, typed `param()` / `param.optional()`, `fn.*` / `aggFn.*`, `expr` / `where` formulas, and `build.*` pack constructors.
   - Pure compilation (`sql()`, `toIR()`, `canonicalize()`, `planHash()`, `loadPlan()`, `rolesOf()`, `advise()`, `info()`, `ledger()`, `checkCausal()`) with deterministic single-line SQL output (L15) and human-readable Node console formatters for compiled queries, frames, and tables.
-  - Folded everyday toolkit exported directly from `chdf` (pure and tree-shakeable when unused): declarative semantic models (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`) with ratio-safe roll-ups and role provenance; in-memory `LocalFrame` (`toLocal`) for client-side filtering, sorting, and aggregation; canonical source text serializer and parser (`toSource`, `parseSource`); time-series helpers (`ts`: `ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`); and exact `Int256` statistics (`exact`: `wavg`, `var`, `std`, `cov`) for integer columns up to 64 bits.
-  - Live execution client (`connect()`) with automatic `ArrowStream` + LZ4 codec registration out of the box, bounded in-memory result caching, request concurrency controls, and lossless decoding for integers, decimals, dates, and sub-millisecond timestamps (L5).
+  - Folded everyday toolkit exported directly from `chdf` (pure and tree-shakeable when unused): declarative semantic models (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`) with `NoInfer` overlay typing, ratio-safe roll-ups, and role provenance; in-memory `LocalFrame` (`toLocal`) for client-side filtering, sorting, and aggregation; canonical source text serializer and parser (`toSource`, `parseSource`); time-series helpers (`ts`: `ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`); and exact `Int256` statistics (`exact`: `wavg`, `var`, `std`, `cov`) for integer columns up to 64 bits.
+  - Live execution client (`connect()`) with automatic `ArrowStream` + LZ4 codec registration out of the box, bounded in-memory result caching, request concurrency controls, and lossless decoding for integers, decimals, `Date32`, and sub-millisecond timestamps (L5).
 - **Dedicated subpath entry points**
-  - `chdf/sealed` (`19.6 kB` gzipped): compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`) with zero SQL, compiler, or Arrow/Flechette code in browser bundles.
+  - `chdf/sealed` (`19.6 kB` gzipped): compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`) with pure-TS FIPS 180-4 SHA-256 `direct` manifest verification and zero SQL, compiler, or Arrow/Flechette code in browser bundles.
   - `chdf/arrow` (`29.9 kB` gzipped): standalone `ArrowStream` codec via `@uwdata/flechette` with framing validation, batched UTF-8 decoding, and pure-JS bounds-checked LZ4 Frame decompression (auto-registered by `chdf`; retained standalone so `chdf/sealed` apps can opt into Arrow without pulling the compiler).
   - `chdf/seal` (Node build-time): `seal()` and `pruneHashes()` generating SHA-256 content-addressed manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`).
-  - `chdf/guide` (`15.0 kB` gzipped): programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables.
+  - `chdf/guide` (`15.1 kB` gzipped): programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables.
 - **Command-line interface (`chdf`)**
   - `chdf pull`: reads ClickHouse system catalogs into a deterministic `catalog.json` snapshot and JSDoc-annotated `.d.ts` declarations, with optional `--overlay <overlay.json>` role/semantic enrichment.
   - `chdf check`: compiles every exported query offline against a catalog snapshot, reporting plan hashes, unbound parameters, and advisories.
@@ -26,12 +26,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `chdf doctor`: probes server version, settings, and codecs and prints a capability report.
 - **Discovery, scan budgets, causal checks, and semantic guarantees**
   - Closed `Enum` and declared-constraint domains, `values()` / `describe()` / `observe()` bounded discovery, and `connect({ observe: "auto" })`.
-  - Pre-flight scan budgets via `EXPLAIN ESTIMATE` (`E-BUDGET`) before touching MergeTree data parts.
-  - Static advisor rules (`A-FANOUT`, `A-NONUNIQUE-ORDER`, `A-CTE-RESCAN`, `A-EWM-LARGE`, `A-LC-REDUNDANT-KEY`, `A-ASSUMED-LAG`), role propagation (`L12`), `expect(law.*)` proof ledgers, and `checkCausal()` / `law.causal()` look-ahead leakage checks.
+  - Pre-flight scan budgets via `EXPLAIN ESTIMATE` (`E-BUDGET`) before touching MergeTree data parts, with per-query overrides via `budget` or `skipEstimate`.
+  - Static advisor rules (`A-FANOUT`, `A-NONUNIQUE-ORDER`, `A-CTE-RESCAN`, `A-EWM-LARGE`, `A-LC-REDUNDANT-KEY`, `A-ASSUMED-LAG`), role propagation (`L12`), CORE 0015 `nonAdditive` and companion-column (`currencyColumn`, `unitColumn`, `qualifiedBy`, `unitMultiplier`) measure guards with explicit `{ kind: "none" }` retraction in `withRoles()`, `expect(law.*)` proof ledgers, and `checkCausal()` / `law.causal()` look-ahead leakage checks with column-scoped `allowLookahead` overrides and forward taint propagation ([`decisions/0099-causal-allow-lookahead-and-measure-override.md`](decisions/0099-causal-allow-lookahead-and-measure-override.md)).
 - **Verification and interactive Playground SPA**
   - 47 of 48 laws and semantic rules pinned in [`tools/laws-checked.txt`](tools/laws-checked.txt), with setting independence (`L9`) verified nightly across a 22-cell conformance matrix covering ClickHouse 26.8 LTS and 26.11 under 11 settings profiles ([`nightly.yml`](.github/workflows/nightly.yml)).
   - Plain-English error, advisory, ledger, and role-drop diagnostics.
-  - Static interactive ClickHouse Playground SPA ([`demo/README.md`](demo/README.md)) with Monaco TypeScript autocomplete, an 8-step lifecycle walkthrough, live ClickHouse Playground execution, offline snapshot mode, and local ClickHouse `/ch-proxy` support.
+  - Static interactive ClickHouse Playground SPA ([`demo/README.md`](demo/README.md), live at `https://devinrb.github.io/chdf/`) with Monaco TypeScript autocomplete, an 8-step lifecycle walkthrough, live ClickHouse Playground execution, offline snapshot mode, and local ClickHouse `/ch-proxy` support.
 
 ### Known boundaries
 

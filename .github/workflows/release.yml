@@ -1,0 +1,76 @@
+# Publish chdf to npm via Trusted Publishing (OIDC provenance) and create a GitHub Release (issue #9).
+# Idempotent: if the tagged version is already on npm (for example after the initial manual 2FA publish),
+# the publish step skips cleanly and still ensures the GitHub Release exists.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    name: verify & publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+
+      - name: Check version matches tag
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version v${VERSION}." >&2
+            exit 1
+          fi
+          if [[ "${VERSION}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - run: npm ci
+      - run: npm run gates
+      - run: node tools/build.ts --verify
+      - run: npm pack --dry-run
+
+      - name: Publish to npm with OIDC provenance
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if npm view "chdf@${VERSION}" version >/dev/null 2>&1; then
+            echo "chdf@${VERSION} is already published on npm; skipping npm publish."
+          elif [[ "${{ steps.version.outputs.prerelease }}" == "true" ]] && npm view chdf version >/dev/null 2>&1; then
+            npm publish --provenance --access public --tag beta
+          else
+            npm publish --provenance --access public
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists."
+          else
+            ARGS=(--title "chdf ${TAG}" --notes-file CHANGELOG.md)
+            if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${ARGS[@]}"
+          fi
