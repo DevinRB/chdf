@@ -33,6 +33,7 @@ import type {
   TableInfo,
 } from "../../spec/contracts.ts";
 import { daysFromCivil, parseDtype } from "../../src/dtype.ts";
+import { functionDocs, searchDocs } from "../../src/guide.ts";
 import { asc, catalog, connect, desc, t, toLocal, wireParams } from "../../src/index.ts";
 import {
   DateValueImpl,
@@ -3481,69 +3482,86 @@ class PlaygroundApp {
       `);
     }
 
-    // 4. Plain-English Verbs & Helpers Reference
-    const helperGroups: readonly {
-      readonly group: string;
-      readonly items: readonly { readonly label: string; readonly insert: string; readonly desc: string }[];
-    }[] = [
-      {
-        group: "Filter & Shape",
-        items: [
-          { label: ".filter((r) => ...)", insert: '.filter((r) => r.)', desc: "Keep rows matching typed predicates (eq, ge, isIn, contains)" },
-          { label: ".select(...cols)", insert: '.select("")', desc: "Pick output columns or rename via { alias: 'col' }" },
-          { label: ".assign((r) => ({ ... }))", insert: ".assign((r) => ({  }))", desc: "Add computed columns while keeping existing ones" },
-          { label: ".sortBy(desc(...))", insert: '.sortBy(desc(""))', desc: "Order rows explicitly with deterministic nulls" },
-          { label: ".limit(n)", insert: ".limit(20)", desc: "Cap returned rows" },
-        ],
-      },
-      {
-        group: "Aggregate & Semantic Models",
-        items: [
-          { label: ".groupBy(...).agg(...)", insert: '.groupBy("")\n  .agg((r) => ({ n: count() }))', desc: "Group rows and compute aggregates (narrows schema)" },
-          { label: "createModel(conn, { ... })", insert: "createModel(conn, {\n  default: {\n    \n  },\n})", desc: "Define reusable measures, derived dimensions, and relations" },
-          { label: "summarize(table, { by, measures })", insert: 'summarize(, { by: [""], measures: [""] })', desc: "Query a model table by named dimensions and measures" },
-          { label: "rollup(frame, { by })", insert: 'rollup(, { by: [""] })', desc: "Safely re-aggregate additive and ratio measures (Σnum / Σden)" },
-          { label: "fromRequest(model, req, policy)", insert: "fromRequest(, , )", desc: "Validate and compile a governed JSON analytical request" },
-        ],
-      },
-      {
-        group: "Time Series, Discovery & Safety",
-        items: [
-          { label: ".resample('1y', { on, tz })", insert: '.resample("1y", { on: "", tz: "UTC" })', desc: "Bucket timestamps into calendar or fixed windows" },
-          { label: "ts.rollingStats({ on, by, value, window })", insert: '.pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))', desc: "Causal rolling mean, std, min, and max" },
-          { label: ".values('col', { limit: 10 })", insert: '.values("", { limit: 10 })', desc: "Bounded distinct value counts with completeness metadata" },
-          { label: ".describe({ columns, top: 3 })", insert: '.describe({ columns: [""], top: 3 })', desc: "Bounded column profile (nulls, distinct, min, max, top)" },
-          { label: ".expect(law.unique(...))", insert: '.expect(law.unique(""))', desc: "Prove or check uniqueness, non-null, and causal laws" },
-          { label: "param('name', t.String)", insert: 'param("name", t.String)', desc: "Typed out-of-band query parameter (SQL-injection proof)" },
-        ],
-      },
-    ];
+    // 4. Plain-English Function Reference (powered by optional `chdf/guide`)
+    if (!q) {
+      const totalFuncs = functionDocs().length;
+      const helperGroups: readonly {
+        readonly group: string;
+        readonly items: readonly { readonly label: string; readonly insert: string; readonly desc: string }[];
+      }[] = [
+        {
+          group: "Filter & Shape",
+          items: [
+            { label: ".filter((r) => ...)", insert: ".filter((r) => r.)", desc: "Keep rows matching typed predicates (eq, ge, isIn, contains)" },
+            { label: ".select(...cols)", insert: '.select("")', desc: "Pick output columns or rename via { alias: 'col' }" },
+            { label: ".assign((r) => ({ ... }))", insert: ".assign((r) => ({  }))", desc: "Add computed columns while keeping existing ones" },
+            { label: ".sortBy(desc(...))", insert: '.sortBy(desc(""))', desc: "Order rows explicitly with deterministic nulls" },
+            { label: ".limit(n)", insert: ".limit(20)", desc: "Cap returned rows" },
+          ],
+        },
+        {
+          group: "Aggregate & Semantic Models",
+          items: [
+            { label: ".groupBy(...).agg(...)", insert: '.groupBy("")\n  .agg((r) => ({ n: count() }))', desc: "Group rows and compute aggregates (narrows schema)" },
+            { label: "createModel(conn, { ... })", insert: "createModel(conn, {\n  default: {\n    \n  },\n})", desc: "Define reusable measures, derived dimensions, and relations" },
+            { label: "summarize(table, { by, measures })", insert: 'summarize(, { by: [""], measures: [""] })', desc: "Query a model table by named dimensions and measures" },
+            { label: "rollup(frame, { by })", insert: 'rollup(, { by: [""] })', desc: "Safely re-aggregate additive and ratio measures (Σnum / Σden)" },
+            { label: "fromRequest(model, req, policy)", insert: "fromRequest(, , )", desc: "Validate and compile a governed JSON analytical request" },
+          ],
+        },
+        {
+          group: "Time Series, Discovery & Safety",
+          items: [
+            { label: ".resample('1y', { on, tz })", insert: '.resample("1y", { on: "", tz: "UTC" })', desc: "Bucket timestamps into calendar or fixed windows" },
+            { label: "ts.rollingStats({ on, by, value, window })", insert: '.pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))', desc: "Causal rolling mean, std, min, and max" },
+            { label: ".values('col', { limit: 10 })", insert: '.values("", { limit: 10 })', desc: "Bounded distinct value counts with completeness metadata" },
+            { label: ".describe({ columns, top: 3 })", insert: '.describe({ columns: [""], top: 3 })', desc: "Bounded column profile (nulls, distinct, min, max, top)" },
+            { label: ".expect(law.unique(...))", insert: '.expect(law.unique(""))', desc: "Prove or check uniqueness, non-null, and causal laws" },
+            { label: 'help("wavg")', insert: 'help("")', desc: "Print a plain-English explanation and example for any chdf function" },
+          ],
+        },
+      ];
 
-    const matchedHelpers: string[] = [];
-    for (const grp of helperGroups) {
-      const items = grp.items.filter((it) => matches(grp.group, it.label, it.desc, "verb", "helper"));
-      if (items.length === 0) continue;
-      matchedHelpers.push(`
-        <div class="avail-card">
-          <div class="avail-card-head"><span class="avail-card-title">${escHtml(grp.group)}</span></div>
-          <div class="avail-verb-list">
-            ${items
-              .map(
-                (it) =>
-                  `<button type="button" class="avail-verb-row" data-insert="${escHtml(it.insert)}"><code class="avail-verb-code">${escHtml(it.label)}</code><span class="avail-verb-desc">${escHtml(it.desc)}</span></button>`,
-              )
-              .join("")}
-          </div>
-        </div>
-      `);
-    }
-    if (matchedHelpers.length > 0) {
       sections.push(`
         <section class="avail-section">
-          <div class="avail-section-title">Common Verbs &amp; Helpers</div>
-          ${matchedHelpers.join("")}
+          <div class="avail-section-title">Common Verbs &amp; Helpers · search above for all ${totalFuncs} functions</div>
+          ${helperGroups
+            .map(
+              (grp) => `
+            <div class="avail-card">
+              <div class="avail-card-head"><span class="avail-card-title">${escHtml(grp.group)}</span></div>
+              <div class="avail-verb-list">
+                ${grp.items
+                  .map(
+                    (it) =>
+                      `<button type="button" class="avail-verb-row" data-insert="${escHtml(it.insert)}"><code class="avail-verb-code">${escHtml(it.label)}</code><span class="avail-verb-desc">${escHtml(it.desc)}</span></button>`,
+                  )
+                  .join("")}
+              </div>
+            </div>`,
+            )
+            .join("")}
         </section>
       `);
+    } else {
+      const guideHits = searchDocs(rawFilter).slice(0, 28);
+      if (guideHits.length > 0) {
+        sections.push(`
+          <section class="avail-section">
+            <div class="avail-section-title">Functions &amp; Operators (${guideHits.length}${guideHits.length === 28 ? "+" : ""})</div>
+            <div class="avail-card">
+              <div class="avail-verb-list">
+                ${guideHits
+                  .map((doc) => {
+                    const snippet = doc.example ?? doc.name;
+                    return `<button type="button" class="avail-verb-row" data-insert="${escHtml(snippet)}" title="${escHtml(doc.signature)}"><code class="avail-verb-code">${escHtml(doc.name)} <span class="avail-chip-meta">${escHtml(doc.category)}</span></code><span class="avail-verb-desc">${escHtml(doc.summary)}</span></button>`;
+                  })
+                  .join("")}
+              </div>
+            </div>
+          </section>
+        `);
+      }
     }
 
     this.#elAvailableBody.innerHTML =

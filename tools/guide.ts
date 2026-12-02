@@ -6,7 +6,7 @@
 
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
-import { guide } from "../src/guide.ts";
+import { guide, help, searchDocs } from "../src/guide.ts";
 import { ENTRY_POINTS, bundleEntry, gzipBytes } from "./budgets.ts";
 
 export interface GuideSize {
@@ -35,7 +35,7 @@ const data = (inputs: Readonly<Record<string, { readonly bytesInOutput: number }
 export async function guideSize(): Promise<GuideSize> {
   const text = guide();
   const [core, entry] = await Promise.all([bundleEntry("core"), bundleEntry("guide")]);
-  const both = await build({ stdin: { contents: `export * from "./${ENTRY_POINTS.core}";\nexport { guide } from "./${ENTRY_POINTS.guide}";`, resolveDir: root, loader: "ts" }, bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", mainFields: ["module", "main"], write: false, logLevel: "silent" });
+  const both = await build({ stdin: { contents: `export * from "./${ENTRY_POINTS.core}";\nexport * from "./${ENTRY_POINTS.guide}";`, resolveDir: root, loader: "ts" }, bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", mainFields: ["module", "main"], write: false, logLevel: "silent" });
   return {
     chars: text.length,
     tokens: Math.round(text.length / 4),
@@ -49,13 +49,23 @@ export async function guideSize(): Promise<GuideSize> {
 }
 
 if (import.meta.main) {
-  if (process.argv.includes("--size")) {
+  const args = process.argv.slice(2);
+  if (args.includes("--size")) {
     const size = await guideSize();
     console.log(`guide text: ${size.chars} chars (~${size.tokens} tokens at 4 chars/token), ${size.gzip} B gzip`);
     console.log(`chdf/guide: ${size.entry} B gzip (bundles: ${size.entryData.join(", ")})`);
     console.log(`chdf core:  ${size.core} B gzip (bundles: ${size.coreData.join(", ")}; 0 B guide overhead)`);
     console.log(`combined:   ${size.both} B gzip (+${size.both - size.core} B when importing chdf/guide alongside chdf)`);
   } else {
-    process.stdout.write(guide());
+    const searchIdx = args.indexOf("--search");
+    if (searchIdx >= 0) {
+      const q = args[searchIdx + 1] ?? "";
+      const hits = searchDocs(q);
+      console.log(hits.length ? hits.map((h) => `${h.name} (${h.category}) — ${h.summary}`).join("\n") : `No chdf functions matched "${q}".`);
+    } else if (args[0]) {
+      console.log(help(args[0]));
+    } else {
+      process.stdout.write(guide());
+    }
   }
 }

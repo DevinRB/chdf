@@ -1,0 +1,737 @@
+{
+  "source": "Plain-English explanations for every chdf function, verb, terminal, operator, built-in, and helper (decision 0100), checked by tools/data.ts",
+  "constructors": {
+    "tableRef": {
+      "summary": "Create a typed table frame reference without connecting to a server.",
+      "example": "tableRef(\"default\", \"orders\", { ts: t.DateTime(\"UTC\"), price: t.Float64 })"
+    },
+    "catalog": {
+      "summary": "Build an offline typed catalog and `db` namespace from a pulled `CatalogSnapshot`.",
+      "example": "const cat = catalog(snapshot)"
+    },
+    "connect": {
+      "summary": "Open a ClickHouse connection with typed `db` tables, capability probing, and scan budgets.",
+      "example": "const conn = await connect({ url: \"http://localhost:8123\", snapshot })"
+    },
+    "lit": {
+      "summary": "Create a typed literal expression bound as a safe query parameter.",
+      "example": "lit(0, t.Float64)"
+    },
+    "ago": {
+      "summary": "Represent a relative point in time back from query execution (`now - back`).",
+      "example": "r.ts.ge(ago(\"7d\"))"
+    },
+    "count": {
+      "summary": "Count all rows in the frame or current group (including rows with NULLs).",
+      "example": ".agg(() => ({ rows: count() }))"
+    },
+    "rowNumber": {
+      "summary": "Assign a 1-based sequential row number within each window partition.",
+      "example": "rowNumber({ orderBy: desc(\"price\") })"
+    },
+    "rank": {
+      "summary": "Assign a 1-based competition rank with gaps after ties (1, 1, 3).",
+      "example": "rank({ orderBy: desc(\"score\") })"
+    },
+    "denseRank": {
+      "summary": "Assign a 1-based rank without gaps after ties (1, 1, 2).",
+      "example": "denseRank({ orderBy: desc(\"score\") })"
+    },
+    "asc": {
+      "summary": "Build an ascending sort specification (defaulting to NULLs last).",
+      "example": ".sortBy(asc(\"date\"))"
+    },
+    "desc": {
+      "summary": "Build a descending sort specification (defaulting to NULLs last).",
+      "example": ".sortBy(desc(\"price\"))"
+    },
+    "when": {
+      "summary": "Build a typed conditional `CASE WHEN ... ELSE ... END` expression.",
+      "example": "when([[r.price.ge(1000000), \"luxury\"]], \"standard\")"
+    },
+    "expr": {
+      "summary": "Parse a typed arithmetic or aggregate formula template into a safe expression AST.",
+      "example": "expr`sum(price) / count()`"
+    },
+    "where": {
+      "summary": "Parse a boolean filter predicate template into a safe row filter.",
+      "example": ".filter(where`price > ${100000} and type = 'detached'`)"
+    },
+    "sql": {
+      "summary": "Embed an explicitly marked raw ClickHouse SQL snippet with bound parameter interpolations.",
+      "example": "sql`cityHash64(${r.id})`"
+    },
+    "loadPlan": {
+      "summary": "Validate untrusted JSON into a branded chdf Plan without executing it.",
+      "example": "loadPlan(json, { mode: \"safe\" })"
+    },
+    "canonicalize": {
+      "summary": "Serialize a chdf Plan into deterministic canonical UTF-8 JSON for hashing and storage.",
+      "example": "canonicalize(frame.toIR())"
+    },
+    "planHash": {
+      "summary": "Compute the deterministic 128-bit Merkle fingerprint of a canonical chdf Plan.",
+      "example": "planHash(frame.toIR())"
+    },
+    "rolesOf": {
+      "summary": "Inspect propagated clock, dimension, and measure roles of a standalone Plan against a catalog.",
+      "example": "rolesOf(frame.toIR(), snapshot)"
+    },
+    "param": {
+      "summary": "Declare a typed out-of-band query parameter (or `param.optional` for skippable filters).",
+      "example": "param(\"town\", t.String)"
+    },
+    "t.*": {
+      "summary": "Namespace of ClickHouse type constructors (`t.String`, `t.DateTime(\"UTC\")`, `t.Decimal(9, 2)`, `t.Enum(...)`).",
+      "example": "t.DateTime64(3, \"UTC\")"
+    },
+    "law.*": {
+      "summary": "Declarative frame laws (`law.unique`, `law.notNull`, `law.causal`) proved or checked via `.expect()`.",
+      "example": ".expect(law.unique(\"id\"))"
+    },
+    "build.*": {
+      "summary": "Low-level plan and expression AST constructors for custom packs and compiler extensions.",
+      "example": "build.planOf(frame)"
+    },
+    "fn.* / aggFn.*": {
+      "summary": "Explicit escape hatches for calling unlisted ClickHouse scalar (`fn.*`) or aggregate (`aggFn.*`) functions.",
+      "example": "fn.cityHash64(r.id)"
+    }
+  },
+  "verbs": {
+    "filter": {
+      "summary": "Keep only rows matching one or more typed boolean predicates (combined with AND).",
+      "example": ".filter((r) => r.price.ge(500000))"
+    },
+    "select": {
+      "summary": "Choose output columns, compute projected expressions, or rename columns via `{ alias: \"col\" }`.",
+      "example": ".select(\"date\", \"town\", \"price\")"
+    },
+    "drop": {
+      "summary": "Remove one or more columns while keeping all remaining columns.",
+      "example": ".drop(\"addr1\", \"addr2\")"
+    },
+    "rename": {
+      "summary": "Rename one or more columns in place without changing their values or order.",
+      "example": ".rename({ price: \"salePrice\" })"
+    },
+    "assign": {
+      "summary": "Add new computed columns or replace existing columns while keeping all other columns.",
+      "example": ".assign((r) => ({ year: r.date.dt.year() }))"
+    },
+    "sortBy": {
+      "summary": "Order rows explicitly by one or more columns or sort specs (`asc`/`desc`) with deterministic NULL placement.",
+      "example": ".sortBy(desc(\"price\"), asc(\"date\"))"
+    },
+    "limit": {
+      "summary": "Return at most `n` rows (with an optional row `offset`).",
+      "example": ".limit(20)"
+    },
+    "limitBy": {
+      "summary": "Keep the first `n` rows per group key in the frame's current order (`LIMIT n BY`).",
+      "example": ".limitBy(3, { by: \"town\" })"
+    },
+    "last": {
+      "summary": "Filter the event-time column to the most recent time window (`now - back <= t < now`).",
+      "example": ".last(\"30d\", { on: \"created_at\" })"
+    },
+    "distinct": {
+      "summary": "Deduplicate rows across all columns in the current frame.",
+      "example": ".select(\"town\").distinct()"
+    },
+    "distinctValues": {
+      "summary": "List distinct values of a single column in sorted order, with optional search filtering.",
+      "example": ".distinctValues(\"town\", { search: \"LON\" })"
+    },
+    "valueCounts": {
+      "summary": "Count rows per distinct value of a column (pandas `value_counts` equivalent).",
+      "example": ".valueCounts(\"type\")"
+    },
+    "nanToNull": {
+      "summary": "Convert IEEE `NaN` values to SQL `NULL` across every float column in the frame.",
+      "example": ".nanToNull()"
+    },
+    "groupBy().agg()": {
+      "summary": "Group rows by key columns or expressions and compute aggregate summaries per group.",
+      "example": ".groupBy(\"type\").agg((r) => ({ n: count(), avg: r.price.mean() }))"
+    },
+    "agg": {
+      "summary": "Aggregate the entire frame into a single summary row (no group keys).",
+      "example": ".agg((r) => ({ total: count(), sum: r.price.sum() }))"
+    },
+    "resample().agg()": {
+      "summary": "Bucket timestamps into fixed or calendar intervals and aggregate each bucket (with optional gap fill).",
+      "example": ".resample(\"1y\", { on: \"created_at\", tz: \"UTC\" }).agg(() => ({ n: count() }))"
+    },
+    "join": {
+      "summary": "Combine two frames on matching keys with cardinality validation and optional point-in-time `knownAt` rules.",
+      "example": ".join(right, { on: \"id\", expect: \"m:1\" })"
+    },
+    "leftJoin": {
+      "summary": "Left outer join keeping every left row and attaching matching right columns (NULL when unmatched).",
+      "example": ".leftJoin(dim, { on: \"symbol\", expect: \"m:1\" })"
+    },
+    "semiJoin": {
+      "summary": "Keep left rows that have at least one matching row in the right frame without adding right columns.",
+      "example": ".semiJoin(activeUsers, { on: \"user_id\" })"
+    },
+    "antiJoin": {
+      "summary": "Keep left rows that have no matching row in the right frame (find unmatched or missing records).",
+      "example": ".antiJoin(exclusions, { on: \"symbol\" })"
+    },
+    "asofJoin": {
+      "summary": "Join each left row to the nearest right row in time (backward by default to prevent look-ahead).",
+      "example": ".asofJoin(quotes, { on: \"symbol\", time: \"ts\", direction: \"backward\" })"
+    },
+    "union": {
+      "summary": "Vertically concatenate two or more frames that share matching column names and types (`UNION ALL`).",
+      "example": "frameA.union(frameB)"
+    },
+    "latestBy": {
+      "summary": "Keep the single latest row per entity key according to an explicit total `orderBy`.",
+      "example": ".latestBy({ key: \"symbol\", orderBy: asc(\"ts\") })"
+    },
+    "pipe(fn)": {
+      "summary": "Pass the frame through a reusable transform function (`frame => nextFrame`), such as `ts.*` helpers.",
+      "example": ".pipe(ts.rollingStats({ on: \"date\", by: \"symbol\", value: \"close\", window: \"30d\" }))"
+    },
+    "untyped": {
+      "summary": "Switch static schema checking to dynamic mode for generic helper code (no runtime effect).",
+      "example": "frame.untyped()"
+    },
+    "typed": {
+      "summary": "Re-declare a static TypeScript schema on a dynamic frame (compile-time only; verified at runtime).",
+      "example": "frame.typed<MySchema>()"
+    },
+    "bind": {
+      "summary": "Bind concrete values to named `param()` placeholders before compiling or executing.",
+      "example": ".bind({ repo: \"ClickHouse/ClickHouse\" })"
+    },
+    "cached": {
+      "summary": "Enable ClickHouse query caching for `ttl` with optional relative-time quantization.",
+      "example": ".cached(\"5m\")"
+    },
+    "expect": {
+      "summary": "Assert or prove a structural law (`law.unique`, `law.notNull`, `law.causal`) and record it in the ledger.",
+      "example": ".expect(law.causal())"
+    },
+    "withRoles": {
+      "summary": "Declare or retract semantic clock, dimension, and measure roles (`additive`, `ratio`, `snapshot`, `none`).",
+      "example": ".withRoles({ measures: { avgPrice: { kind: \"ratio\", num: \"volume\", den: \"sales\" } } })"
+    }
+  },
+  "terminals": {
+    "sql": {
+      "summary": "Compile the frame into pure parameterized ClickHouse SQL, wire bindings, and compiler advisories (no I/O).",
+      "example": "frame.sql()"
+    },
+    "toIR": {
+      "summary": "Return the frozen canonical chdf Plan IR object for hashing, serialization, or inspection (no I/O).",
+      "example": "frame.toIR()"
+    },
+    "advise": {
+      "summary": "Run static plan advisories (sorting-key pruning, int wrap, non-unique order) without touching the server.",
+      "example": "frame.advise()"
+    },
+    "checkCausal": {
+      "summary": "Audit the plan for look-ahead leakage and return a causal certificate with any violations (supports `allowLookahead`).",
+      "example": "frame.checkCausal({ allowLookahead: [\"nextClose\"] })"
+    },
+    "roles": {
+      "summary": "Inspect active clock, dimension, and measure roles on the frame along with any dropped roles (no I/O).",
+      "example": "frame.roles()"
+    },
+    "ledger": {
+      "summary": "Return the provenance ledger of proved, checked, and assumed laws and role annotations (no I/O).",
+      "example": "frame.ledger()"
+    },
+    "info": {
+      "summary": "Inspect static output columns, ClickHouse types, domains, sorting keys, and row order (no I/O).",
+      "example": "frame.info()"
+    },
+    "schema": {
+      "summary": "Ask ClickHouse for the authoritative output column names and types without transferring data rows.",
+      "example": "await frame.schema()"
+    },
+    "estimate": {
+      "summary": "Run `EXPLAIN ESTIMATE` to predict scanned parts, marks, and rows before executing the query.",
+      "example": "await frame.estimate()"
+    },
+    "explain": {
+      "summary": "Fetch the ClickHouse execution plan (`EXPLAIN PLAN`, optionally with primary-index granule pruning).",
+      "example": "await frame.explain({ indexes: true })"
+    },
+    "values": {
+      "summary": "Fetch bounded distinct values (with optional counts and search) plus completeness metadata.",
+      "example": "await frame.values(\"town\", { limit: 10 })"
+    },
+    "describe": {
+      "summary": "Profile columns in one bounded scan (null counts, distinct counts, min, max, and top values).",
+      "example": "await frame.describe({ columns: [\"price\", \"type\"], top: 3 })"
+    },
+    "collect": {
+      "summary": "Execute the query against ClickHouse and materialize all rows into an exact typed `Table`.",
+      "example": "await frame.collect()"
+    },
+    "head": {
+      "summary": "Fetch the first `n` rows (default 5) with a truncation probe so `meta.complete` stays truthful.",
+      "example": "await frame.head(10)"
+    },
+    "show": {
+      "summary": "Fetch up to `n` rows and format them as an aligned plain-text table preview string.",
+      "example": "await frame.show(10)"
+    },
+    "scalar": {
+      "summary": "Execute a single-row, single-column query and return its typed scalar value directly.",
+      "example": "await frame.agg(() => ({ n: count() })).scalar()"
+    },
+    "stream": {
+      "summary": "Execute the query and yield columnar `Table` batches as an async iterable for large results.",
+      "example": "for await (const batch of frame.stream()) { ... }"
+    },
+    "toArrow": {
+      "summary": "Execute the query and return raw ClickHouse `ArrowStream` bytes for zero-copy Arrow interoperability.",
+      "example": "await frame.toArrow()"
+    }
+  },
+  "operators": {
+    "eq": {
+      "summary": "Test equality against a literal, parameter, or peer column (closed Enum domains checked at compile time).",
+      "example": "r.type.eq(\"detached\")"
+    },
+    "ne": {
+      "summary": "Test inequality against a literal, parameter, or peer column.",
+      "example": "r.type.ne(\"other\")"
+    },
+    "isIn": {
+      "summary": "Test membership in a list of allowed values or a list parameter.",
+      "example": "r.type.isIn([\"detached\", \"flat\"])"
+    },
+    "isNull": {
+      "summary": "Return true when the value is SQL `NULL` (does not match `NaN`; use `.isNaN()` for floats).",
+      "example": "r.district.isNull()"
+    },
+    "notNull": {
+      "summary": "Return true when the value is not SQL `NULL`.",
+      "example": "r.town.notNull()"
+    },
+    "fillNull": {
+      "summary": "Replace `NULL` values with a fallback literal or expression of matching type.",
+      "example": "r.town.fillNull(\"UNKNOWN\")"
+    },
+    "cast": {
+      "summary": "Explicitly convert the expression to another ClickHouse type on the server.",
+      "example": "r.price.cast(t.Float64)"
+    },
+    "as": {
+      "summary": "Assert the static ClickHouse type without emitting a conversion (checked against server schema).",
+      "example": "fn.custom(r.x).as(t.Float64)"
+    },
+    "lt": {
+      "summary": "Test strictly less than (`<`) against a literal, parameter, or peer column.",
+      "example": "r.price.lt(250000)"
+    },
+    "le": {
+      "summary": "Test less than or equal (`<=`) against a literal, parameter, or peer column.",
+      "example": "r.date.le(\"2025-12-31\")"
+    },
+    "gt": {
+      "summary": "Test strictly greater than (`>`) against a literal, parameter, or peer column.",
+      "example": "r.score.gt(100)"
+    },
+    "ge": {
+      "summary": "Test greater than or equal (`>=`) against a literal, parameter, or peer column.",
+      "example": "r.date.ge(\"2020-01-01\")"
+    },
+    "between": {
+      "summary": "Test inclusive range membership (`low <= x <= high`).",
+      "example": "r.price.between(100000, 500000)"
+    },
+    "asc": {
+      "summary": "Turn this expression into an ascending sort key (NULLs last by default).",
+      "example": "r.date.asc()"
+    },
+    "desc": {
+      "summary": "Turn this expression into a descending sort key (NULLs last by default).",
+      "example": "r.price.desc()"
+    },
+    "add": {
+      "summary": "Add two numeric expressions (`+`).",
+      "example": "r.a.add(r.b)"
+    },
+    "sub": {
+      "summary": "Subtract a numeric expression (`-`).",
+      "example": "r.high.sub(r.low)"
+    },
+    "mul": {
+      "summary": "Multiply two numeric expressions (`*`).",
+      "example": "r.price.mul(r.qty)"
+    },
+    "div": {
+      "summary": "True division (`/`) returning `Float64` (or exact `Decimal` with NULL on zero divisor).",
+      "example": "r.volume.div(r.sales)"
+    },
+    "floordiv": {
+      "summary": "Floor integer/numeric division rounding toward negative infinity (NULL on zero divisor).",
+      "example": "r.price.floordiv(1000)"
+    },
+    "mod": {
+      "summary": "Remainder matching floor division (`a - b * floordiv(a, b)`), carrying the divisor's sign.",
+      "example": "r.id.mod(10)"
+    },
+    "pow": {
+      "summary": "Raise a numeric expression to an exponent (`Float64`).",
+      "example": "r.x.pow(2)"
+    },
+    "neg": {
+      "summary": "Arithmetic negation (`-x`).",
+      "example": "r.delta.neg()"
+    },
+    "abs": {
+      "summary": "Absolute value (`|x|`).",
+      "example": "r.change.abs()"
+    },
+    "widen": {
+      "summary": "Promote an integer or decimal to the next wider type to prevent overflow (`A-INT-WRAP`).",
+      "example": "r.price.widen().mul(r.qty.widen())"
+    },
+    "isNaN": {
+      "summary": "Return true when a floating-point value is IEEE `NaN`.",
+      "example": "r.ratio.isNaN()"
+    },
+    "nanToNull": {
+      "summary": "Convert IEEE `NaN` in this float expression to SQL `NULL`.",
+      "example": "r.ratio.nanToNull()"
+    },
+    "and": {
+      "summary": "Logical conjunction (`AND`) of two boolean expressions.",
+      "example": "r.a.gt(0).and(r.b.gt(0))"
+    },
+    "or": {
+      "summary": "Logical disjunction (`OR`) of two boolean expressions.",
+      "example": "r.type.eq(\"flat\").or(r.type.eq(\"detached\"))"
+    },
+    "not": {
+      "summary": "Logical negation (`NOT`).",
+      "example": "r.deleted.not()"
+    },
+    "count": {
+      "summary": "Count non-NULL values of this expression (use free `count()` to count all rows).",
+      "example": "r.town.count()"
+    },
+    "nunique": {
+      "summary": "Count distinct non-NULL values (exact by default, or HyperLogLog with `{ approx: true }`).",
+      "example": "r.actor_login.nunique()"
+    },
+    "first": {
+      "summary": "Return the first non-NULL value in the group or window according to an explicit total `orderBy`.",
+      "example": "r.open.first({ orderBy: asc(\"ts\") })"
+    },
+    "last": {
+      "summary": "Return the last non-NULL value in the group or window according to an explicit total `orderBy`.",
+      "example": "r.close.last({ orderBy: asc(\"ts\") })"
+    },
+    "shift": {
+      "summary": "Read the value `n` rows earlier in the partition (`shift(1)` is previous row; `shift(-1)` looks ahead).",
+      "example": "r.close.shift(1, { by: \"symbol\", orderBy: asc(\"date\") })"
+    },
+    "min": {
+      "summary": "Minimum non-NULL, non-NaN value across the group or window.",
+      "example": "r.price.min()"
+    },
+    "max": {
+      "summary": "Maximum non-NULL, non-NaN value across the group or window.",
+      "example": "r.price.max()"
+    },
+    "sum": {
+      "summary": "Sum non-NULL values (returns 0 on zero rows, or NULL below `minCount`).",
+      "example": "r.price.sum()"
+    },
+    "sumOrNull": {
+      "summary": "Sum non-NULL values, returning `NULL` instead of 0 when there are no non-NULL inputs.",
+      "example": "r.price.sumOrNull()"
+    },
+    "mean": {
+      "summary": "Arithmetic mean of non-NULL values (returns `NULL` on empty input).",
+      "example": "r.price.mean()"
+    },
+    "median": {
+      "summary": "50th percentile (exact by default, or fast approximate with `{ approx: true }`).",
+      "example": "r.price.median()"
+    },
+    "quantile": {
+      "summary": "R-7 quantile at probability `p` in `[0, 1]` (exact by default, or `{ approx: true }`).",
+      "example": "r.price.quantile(0.95)"
+    },
+    "std": {
+      "summary": "Standard deviation (`ddof: 1` sample by default; `ddof: 0` for population).",
+      "example": "r.close.std()"
+    },
+    "var": {
+      "summary": "Variance (`ddof: 1` sample by default; `ddof: 0` for population).",
+      "example": "r.close.var()"
+    },
+    "cov": {
+      "summary": "Covariance between this numeric expression and `other` (`ddof: 1` sample by default).",
+      "example": "r.x.cov(r.y)"
+    },
+    "corr": {
+      "summary": "Pearson correlation coefficient between this numeric expression and `other`.",
+      "example": "r.x.corr(r.y)"
+    },
+    "wavg": {
+      "summary": "Weighted average `sum(x * w) / sum(w)` over rows where both value and weight are non-NULL.",
+      "example": "r.px.wavg(r.qty)"
+    },
+    "ewm": {
+      "summary": "Exponentially weighted moving average parameterized by a time or row `halflife`.",
+      "example": "r.close.ewm({ halflife: \"10d\", orderBy: asc(\"date\") })"
+    },
+    "diff": {
+      "summary": "Difference from the value `n` rows earlier (`x - x.shift(n)`).",
+      "example": "r.close.diff(1, { by: \"symbol\", orderBy: asc(\"date\") })"
+    },
+    "pctChange": {
+      "summary": "Fractional change from `n` rows earlier (`(x - prev) / prev`) as `Float64`.",
+      "example": "r.close.pctChange(1, { by: \"symbol\", orderBy: asc(\"date\") })"
+    },
+    "where": {
+      "summary": "Restrict an aggregate reduction to rows matching a boolean predicate (filtered aggregate).",
+      "example": "r.price.mean().where(r.is_new.eq(1))"
+    },
+    "distinct": {
+      "summary": "Apply an aggregate reduction only across distinct values of its input.",
+      "example": "r.price.sum().distinct()"
+    },
+    "roll": {
+      "summary": "Evaluate an aggregate over a trailing row-count or time-range rolling/sliding window.",
+      "example": "r.close.mean().roll({ window: \"30d\", on: \"date\", by: \"symbol\" })"
+    },
+    "cum": {
+      "summary": "Evaluate a running cumulative aggregate from the start of each partition up to the current row.",
+      "example": "r.volume.sum().cum({ by: \"symbol\", orderBy: asc(\"date\") })"
+    },
+    "over": {
+      "summary": "Broadcast an aggregate across every row of a partition without collapsing rows (window function).",
+      "example": "r.price.sum().over({ by: \"town\" })"
+    },
+    "inRange": {
+      "summary": "Test whether a date or timestamp falls within a half-open interval `[from, to)`.",
+      "example": "r.date.inRange(\"2024-01-01\", \"2025-01-01\")"
+    }
+  },
+  "builtins": {
+    "str.len": {
+      "summary": "Return the UTF-8 character count of a string.",
+      "example": "r.title.str.len()"
+    },
+    "str.lower": {
+      "summary": "Convert a UTF-8 string to lowercase.",
+      "example": "r.town.str.lower()"
+    },
+    "str.upper": {
+      "summary": "Convert a UTF-8 string to uppercase.",
+      "example": "r.town.str.upper()"
+    },
+    "str.slice": {
+      "summary": "Extract a 1-based UTF-8 substring starting at `start` (with optional character `length`).",
+      "example": "r.postcode1.str.slice(1, 2)"
+    },
+    "str.contains": {
+      "summary": "Return true when the string contains `needle` as a substring.",
+      "example": "r.title.str.contains(\"ClickHouse\")"
+    },
+    "str.startsWith": {
+      "summary": "Return true when the string begins with `prefix`.",
+      "example": "r.postcode1.str.startsWith(\"SW\")"
+    },
+    "str.endsWith": {
+      "summary": "Return true when the string ends with `suffix`.",
+      "example": "r.repo_name.str.endsWith(\"/chdf\")"
+    },
+    "str.like": {
+      "summary": "Match the string against a SQL `LIKE` pattern (`%` and `_` wildcards).",
+      "example": "r.town.str.like(\"LON%\")"
+    },
+    "bytes.len": {
+      "summary": "Return the raw byte length of a string (faster than UTF-8 character length).",
+      "example": "r.body.bytes.len()"
+    },
+    "bytes.slice": {
+      "summary": "Extract a 1-based raw byte slice starting at `start` (with optional byte `length`).",
+      "example": "r.body.bytes.slice(1, 16)"
+    },
+    "dt.floor": {
+      "summary": "Truncate a date or timestamp down to the start of a fixed or calendar bucket.",
+      "example": "r.created_at.dt.floor(\"1mo\", { tz: \"UTC\" })"
+    },
+    "dt.year": {
+      "summary": "Extract the calendar year (`UInt16`, e.g. 2025) from a date or timestamp.",
+      "example": "r.date.dt.year()"
+    },
+    "dt.month": {
+      "summary": "Extract the calendar month (`1–12`) from a date or timestamp.",
+      "example": "r.date.dt.month()"
+    },
+    "dt.day": {
+      "summary": "Extract the day of the month (`1–31`) from a date or timestamp.",
+      "example": "r.date.dt.day()"
+    },
+    "dt.hour": {
+      "summary": "Extract the hour of the day (`0–23`) from a timestamp (with optional IANA `tz`).",
+      "example": "r.created_at.dt.hour({ tz: \"UTC\" })"
+    },
+    "dt.minute": {
+      "summary": "Extract the minute of the hour (`0–59`) from a timestamp.",
+      "example": "r.created_at.dt.minute()"
+    },
+    "dt.second": {
+      "summary": "Extract the second of the minute (`0–59`) from a timestamp.",
+      "example": "r.created_at.dt.second()"
+    },
+    "arr.len": {
+      "summary": "Return the number of elements in an array.",
+      "example": "r.tags.arr.len()"
+    },
+    "arr.at": {
+      "summary": "Read the 1-based element at `index` from an array (returns `NULL` if out of bounds).",
+      "example": "r.tags.arr.at(1)"
+    },
+    "arr.contains": {
+      "summary": "Return true when the array contains `value`.",
+      "example": "r.tags.arr.contains(\"sql\")"
+    },
+    "arr.map": {
+      "summary": "Transform every element of an array using a typed row callback.",
+      "example": "r.tags.arr.map((tag) => tag.str.lower())"
+    },
+    "arr.filter": {
+      "summary": "Keep only elements of an array matching a typed boolean callback.",
+      "example": "r.scores.arr.filter((s) => s.gt(0))"
+    },
+    "keys": {
+      "summary": "Return an array of all keys present in a `Map` column.",
+      "example": "r.labels.keys()"
+    },
+    "plus": {
+      "summary": "Shift a date or timestamp forward by a fixed or calendar duration.",
+      "example": "r.date.plus(\"7d\")"
+    },
+    "minus": {
+      "summary": "Shift a date or timestamp backward by a fixed or calendar duration.",
+      "example": "r.date.minus(\"30d\")"
+    }
+  },
+  "helpers": {
+    "createModel": {
+      "summary": "Define a declarative semantic model with reusable measures, derived dimensions, and m:1 relations.",
+      "signature": "createModel(source, overlay?)",
+      "example": "createModel(conn, { default: { uk_price_paid: { measures: { sales: count() } } } })"
+    },
+    "defineModel": {
+      "summary": "Alias for `createModel`: define a reusable semantic model over a catalog or frame map.",
+      "signature": "defineModel(source, overlay?)",
+      "example": "defineModel(conn, overlay)"
+    },
+    "summarize": {
+      "summary": "Query a semantic table or frame by named dimensions and measures, automatically stamping measure roles.",
+      "signature": "summarize(tableOrFrame, { by?, where?, measures, orderBy?, limit? })",
+      "example": "summarize(housing.default.uk_price_paid, { by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
+    },
+    "rollup": {
+      "summary": "Re-aggregate a summarized frame safely by roles, recomputing ratios as Σnum / Σden instead of averaging averages.",
+      "signature": "rollup(frame, { by?, orderBy?, limit? })",
+      "example": "rollup(byYearAndType, { by: [\"type\"] })"
+    },
+    "validateRequest": {
+      "summary": "Validate an untrusted JSON analytical request against a semantic model and closed allow-list policy.",
+      "signature": "validateRequest(model, request, policy?)",
+      "example": "validateRequest(housing, req, policy)"
+    },
+    "fromRequest": {
+      "summary": "Validate and compile a governed JSON analytical request into a safe core chdf Frame.",
+      "signature": "fromRequest(model, request, policy?)",
+      "example": "fromRequest(housing, { table: \"default.uk_price_paid\", by: [\"type\"], measures: [\"sales\"] }, policy)"
+    },
+    "semanticOverlay": {
+      "summary": "Export TypeScript semantic model definitions as a portable `core-chdf-overlay/v1` JSON payload for `chdf pull --overlay`.",
+      "signature": "semanticOverlay(source, overlay)",
+      "example": "semanticOverlay(conn, overlay)"
+    },
+    "toLocal": {
+      "summary": "Wrap a materialized `Table` for zero-network client-side filtering, sorting, and grouping.",
+      "signature": "toLocal(table)",
+      "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).collect()"
+    },
+    "toSource": {
+      "summary": "Format a chdf Plan as canonical readable TypeScript chain source code.",
+      "signature": "toSource(plan)",
+      "example": "toSource(frame.toIR())"
+    },
+    "parseSource": {
+      "summary": "Safely parse canonical chdf chain source back into a validated Plan (no `eval`).",
+      "signature": "parseSource(source, options)",
+      "example": "parseSource(src, { mode: \"safe\" })"
+    },
+    "seal": {
+      "summary": "Freeze named frames into a SHA-256 manifest and server deployment artifact (`chdf/seal`).",
+      "signature": "seal(queries, { target, snapshot?, parameterOptions? })",
+      "example": "seal({ topSales: frame }, { target: \"handlers\" })"
+    },
+    "pruneHashes": {
+      "summary": "Identify retired sealed query hashes safe to drop after a deployment (`chdf/seal`).",
+      "signature": "pruneHashes(currentManifest, deployedHashes)",
+      "example": "pruneHashes(manifest, deployed)"
+    },
+    "ts.rollingStats": {
+      "summary": "Add causal trailing rolling mean, standard deviation, min, and max columns over a time or row window.",
+      "signature": "ts.rollingStats({ on, by?, value, window, prefix?, minPeriods? })",
+      "example": ".pipe(ts.rollingStats({ on: \"date\", by: \"symbol\", value: \"close\", window: \"30d\" }))"
+    },
+    "ts.ohlcv": {
+      "summary": "Resample tick or trade rows into OHLCV bars (open, high, low, close, volume) per interval.",
+      "signature": "ts.ohlcv({ every, on, by?, price, volume?, tz?, fill? })",
+      "example": ".pipe(ts.ohlcv({ every: \"1d\", on: \"ts\", by: \"symbol\", price: \"px\", volume: \"qty\" }))"
+    },
+    "ts.returns": {
+      "summary": "Compute simple or log period-over-period returns using strictly backward lags.",
+      "signature": "ts.returns({ on, by?, value, periods?, kind?, as? })",
+      "example": ".pipe(ts.returns({ on: \"date\", by: \"symbol\", value: \"close\" }))"
+    },
+    "ts.zscore": {
+      "summary": "Standardize a series against its causal trailing rolling mean and standard deviation.",
+      "signature": "ts.zscore({ on, by?, value, window, as?, minPeriods? })",
+      "example": ".pipe(ts.zscore({ on: \"date\", by: \"symbol\", value: \"close\", window: \"30d\" }))"
+    },
+    "ts.vwap": {
+      "summary": "Compute volume-weighted average price over resampled intervals or a trailing rolling window.",
+      "signature": "ts.vwap({ on, by?, price, volume, every?, window?, tz?, as? })",
+      "example": ".pipe(ts.vwap({ on: \"ts\", by: \"symbol\", price: \"px\", volume: \"qty\", every: \"1h\" }))"
+    },
+    "ts.lagFeatures": {
+      "summary": "Append multiple lagged copies (`lag_1`, `lag_5`, ...) of a column for causal feature engineering.",
+      "signature": "ts.lagFeatures({ on, by?, value, lags, prefix? })",
+      "example": ".pipe(ts.lagFeatures({ on: \"date\", by: \"symbol\", value: \"close\", lags: [1, 5, 20] }))"
+    },
+    "exact.std": {
+      "summary": "Overflow-free standard deviation over integer columns using exact Int256 intermediate sums.",
+      "signature": "exact.std(expr, options?)",
+      "example": "exact.std(r.price)"
+    },
+    "exact.var": {
+      "summary": "Overflow-free variance over integer columns using exact Int256 intermediate sums.",
+      "signature": "exact.var(expr, options?)",
+      "example": "exact.var(r.price)"
+    },
+    "exact.cov": {
+      "summary": "Overflow-free covariance between two integer columns using exact Int256 intermediate sums.",
+      "signature": "exact.cov(x, y, options?)",
+      "example": "exact.cov(r.price, r.qty)"
+    },
+    "exact.wavg": {
+      "summary": "Overflow-free weighted average over integer values and weights using exact Int256 intermediate sums.",
+      "signature": "exact.wavg(value, weight)",
+      "example": "exact.wavg(r.price, r.qty)"
+    }
+  }
+}

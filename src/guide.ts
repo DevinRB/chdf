@@ -1,20 +1,43 @@
-// chdf/guide: standalone entry point for the DSL reference (spec §3.2, decision 0022).
+// chdf/guide: standalone optional entry point for the DSL reference and plain-English
+// function explanations (spec §3.2, §14; decisions 0022, 0100).
 //
-// Renders the entire DSL in one document for human readers and AI agents (spec §3.2, §14).
 // Every content line is generated directly from spec/data/ JSON files (verbs.json,
-// types.json, functions.json, rules.json, signatures.json, and errors.json) so the guide
-// cannot drift from the normative data.
+// types.json, functions.json, rules.json, signatures.json, errors.json, and docs.json)
+// so the guide and structured lookup helpers cannot drift from the normative data.
 //
 // These data files are bundled only in chdf/guide, never in core `chdf`. Core entry points
 // must not import this file, and this file imports no runtime code.
 
 import type * as C from "../spec/contracts.ts";
+import docs from "../spec/data/docs.json" with { type: "json" };
 import errors from "../spec/data/errors.json" with { type: "json" };
 import functions from "../spec/data/functions.json" with { type: "json" };
 import rules from "../spec/data/rules.json" with { type: "json" };
 import signatures from "../spec/data/signatures.json" with { type: "json" };
 import types from "../spec/data/types.json" with { type: "json" };
 import verbs from "../spec/data/verbs.json" with { type: "json" };
+
+export type FunctionCategory = C.FunctionCategory;
+export type FunctionDoc = C.FunctionDoc;
+export type CustomFunctionDoc = C.CustomFunctionDoc;
+export type CustomDocs = C.CustomDocs;
+export type GuideOptions = C.GuideOptions;
+
+interface DocItem {
+  readonly summary: string;
+  readonly example?: string;
+}
+
+interface HelperDocItem extends DocItem {
+  readonly signature: string;
+}
+
+const docConstructors = docs.constructors as Readonly<Record<string, DocItem>>;
+const docVerbs = docs.verbs as Readonly<Record<string, DocItem>>;
+const docTerminals = docs.terminals as Readonly<Record<string, DocItem>>;
+const docOperators = docs.operators as Readonly<Record<string, DocItem>>;
+const docBuiltins = docs.builtins as Readonly<Record<string, DocItem>>;
+const docHelpers = docs.helpers as Readonly<Record<string, HelperDocItem>>;
 
 /** Collapses rows with identical descriptions into one line: `a, b: text`. */
 function grouped(rows: readonly (readonly [name: string, text: string])[]): string[] {
@@ -36,19 +59,190 @@ const sentence = (text: string): string => (/[.?!]$/.test(text) ? text : `${text
 type Param = { readonly name: string; readonly type: string; readonly optional?: boolean };
 const param = (p: Param): string => `${p.name}${p.optional ? "?" : ""}: ${p.type}`;
 
-/** Formats each built-in signature with its receiver types: duration options are passed directly, and other options in a record. */
-const builtins = (): string[] =>
-  Object.entries(functions.functions).flatMap(([name, rows]) =>
-    rows.map((row) => {
-      const options = row.options as readonly Param[];
-      const record = options.filter((p) => !p.type.endsWith("DurationInput")).map(param);
-      const given = [...(row.args as readonly Param[]), ...options.filter((p) => p.type.endsWith("DurationInput"))].map(param);
-      if (record.length) given.push(`{ ${record.join(", ")} }`);
-      return `${name}(${given.join(", ")}) on ${row.receivers.join(" ")}: ${row.result}${row.nullable === "always" ? ", or NULL" : ""}`;
-    }),
-  );
+function builtinSig(name: string, row: (typeof functions.functions)[keyof typeof functions.functions][number]): string {
+  const options = row.options as readonly Param[];
+  const record = options.filter((p) => !p.type.endsWith("DurationInput")).map(param);
+  const given = [...(row.args as readonly Param[]), ...options.filter((p) => p.type.endsWith("DurationInput"))].map(param);
+  if (record.length) given.push(`{ ${record.join(", ")} }`);
+  return `${name}(${given.join(", ")}) on ${row.receivers.join(" ")}: ${row.result}${row.nullable === "always" ? ", or NULL" : ""}`;
+}
 
-function render(): string {
+/** Formats each built-in signature with its receiver types and plain-English explanation. */
+const builtins = (): string[] =>
+  Object.entries(functions.functions).flatMap(([name, rows]) => {
+    const summary = docBuiltins[name]?.summary;
+    return rows.map((row) => {
+      const base = builtinSig(name, row);
+      return summary ? `${base} — ${sentence(summary)}` : base;
+    });
+  });
+
+function normalizeCustom(extra?: CustomDocs): readonly FunctionDoc[] {
+  if (!extra) return [];
+  const out: FunctionDoc[] = [];
+  for (const [name, raw] of Object.entries(extra)) {
+    if (typeof raw === "string") {
+      const summary = raw.trim();
+      if (!summary) continue;
+      out.push(Object.freeze({ name, category: "custom", summary: sentence(summary), signature: name }));
+    } else if (raw && typeof raw.summary === "string" && raw.summary.trim()) {
+      out.push(
+        Object.freeze({
+          name,
+          category: raw.category ?? "custom",
+          summary: sentence(raw.summary.trim()),
+          signature: raw.signature?.trim() || name,
+          ...(raw.example?.trim() ? { example: raw.example.trim() } : {}),
+        }),
+      );
+    }
+  }
+  return out;
+}
+
+function buildCatalog(extra?: CustomDocs): readonly FunctionDoc[] {
+  const entries: FunctionDoc[] = [];
+  const verbSigs = signatures.verbs as Readonly<Record<string, string>>;
+  const ctorSigs = signatures.constructors as Readonly<Record<string, string>>;
+  const termSigs = signatures.terminals as Readonly<Record<string, string>>;
+  const opSigs = signatures.operators as Readonly<Record<string, string>>;
+
+  for (const [name, sig] of Object.entries(ctorSigs)) {
+    const info = docConstructors[name];
+    entries.push(
+      Object.freeze({
+        name,
+        category: "constructor",
+        summary: info?.summary ?? "",
+        signature: sig,
+        ...(info?.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+
+  for (const [name, info] of Object.entries(docHelpers)) {
+    entries.push(
+      Object.freeze({
+        name,
+        category: "helper",
+        summary: info.summary,
+        signature: info.signature,
+        ...(info.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+
+  const seenVerbs = new Set<string>();
+  for (const verb of verbs.verbs) {
+    seenVerbs.add(verb.name);
+    const info = docVerbs[verb.name];
+    entries.push(
+      Object.freeze({
+        name: verb.name,
+        category: "verb",
+        summary: info?.summary ?? (verb.notes ? sentence(verb.notes) : `${verb.schema}; order ${verb.order}.`),
+        signature: verbSigs[verb.name] ?? verb.name,
+        ...(info?.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+  for (const [name, sig] of Object.entries(verbSigs)) {
+    if (seenVerbs.has(name)) continue;
+    const info = docVerbs[name];
+    entries.push(
+      Object.freeze({
+        name,
+        category: "verb",
+        summary: info?.summary ?? "",
+        signature: sig,
+        ...(info?.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+
+  for (const [name, sig] of Object.entries(termSigs)) {
+    const info = docTerminals[name];
+    entries.push(
+      Object.freeze({
+        name,
+        category: "terminal",
+        summary: info?.summary ?? "",
+        signature: sig,
+        ...(info?.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+
+  for (const [name, sig] of Object.entries(opSigs)) {
+    const info = docOperators[name];
+    entries.push(
+      Object.freeze({
+        name,
+        category: "operator",
+        summary: info?.summary ?? "",
+        signature: sig,
+        ...(info?.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+
+  for (const [name, rows] of Object.entries(functions.functions)) {
+    const info = docBuiltins[name];
+    entries.push(
+      Object.freeze({
+        name,
+        category: "builtin",
+        summary: info?.summary ?? "",
+        signature: rows.map((row) => builtinSig(name, row)).join(" | "),
+        ...(info?.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+
+  const customs = normalizeCustom(extra);
+  if (!customs.length) return Object.freeze(entries);
+
+  // Custom entries override same-name/category entries or append new workspace functions.
+  const customNames = new Set(customs.map((c) => `${c.category}:${c.name}`));
+  const merged = entries.filter((e) => !customNames.has(`${e.category}:${e.name}`));
+  merged.push(...customs);
+  return Object.freeze(merged);
+}
+
+const VERB_ALIASES: Readonly<Record<string, string>> = {
+  groupBy: "groupBy().agg()",
+  resample: "resample().agg()",
+  pipe: "pipe(fn)",
+  "param.optional": "param",
+  "law.unique": "law.*",
+  "law.notNull": "law.*",
+  "law.causal": "law.*",
+};
+
+function candidateNames(raw: string): readonly string[] {
+  const cleaned = raw.trim().replace(/^\./, "").replace(/\(\)$/, "");
+  if (!cleaned) return [];
+  const out = new Set<string>([cleaned]);
+  const aliased = VERB_ALIASES[cleaned];
+  if (aliased) out.add(aliased);
+
+  // Strip common receiver prefixes like `Frame.filter`, `r.wavg`, `frame.select`, `Expr.ewm`
+  const parts = cleaned.split(".");
+  if (parts.length >= 2) {
+    const last = parts[parts.length - 1]!;
+    const lastTwo = parts.slice(-2).join(".");
+    out.add(lastTwo);
+    out.add(last);
+    if (VERB_ALIASES[last]) out.add(VERB_ALIASES[last]!);
+    // Namespace wildcards like `t.String` -> `t.*`, `law.unique` -> `law.*`, `build.planOf` -> `build.*`
+    const head = parts[0]!;
+    if (head === "t" || head === "law" || head === "build") out.add(`${head}.*`);
+    if (head === "fn" || head === "aggFn") out.add("fn.* / aggFn.*");
+  }
+  return [...out];
+}
+
+function render(options?: GuideOptions): string {
   const codes = Object.entries(errors.codes);
   const verbSigs = signatures.verbs as Readonly<Record<string, string>>;
   const verbNames = new Set(verbs.verbs.map((v) => v.name));
@@ -56,7 +250,8 @@ function render(): string {
   const surfaceLine = signatures.unbuilt.length
     ? `Built surface: all verbs and operators implemented; unimplemented (E-CAPABILITY): ${signatures.unbuilt.join(", ")}.`
     : "Built surface: all specified members implemented.";
-  return [
+  const customEntries = normalizeCustom(options?.extra);
+  const lines = [
     "# chdf guide",
     `chdf v${signatures.version} — ${verbs.verbs.length} verbs, ${types.types.length} types, ${rules.laws.length} laws, ${rules.rules.length} rules, ${codes.length} codes. Generated from spec/data/; §n refers to a section of spec/spec.md.`,
     surfaceLine,
@@ -68,14 +263,29 @@ function render(): string {
     "",
     "## Constructors & Terminals",
     "Top-level constructors and namespaces:",
-    ...Object.entries(signatures.constructors).map(([name, sig]) => `${name}: ${sig}`),
+    ...Object.entries(signatures.constructors).map(([name, sig]) => {
+      const summary = docConstructors[name]?.summary;
+      return `${name}: ${summary ? `${sentence(summary)} ` : ""}${sig}`;
+    }),
+    "Semantic models, local execution, canonical source, packs & sealing:",
+    ...Object.entries(docHelpers).map(([name, info]) => `${name}: ${sentence(info.summary)} Call: ${info.signature}`),
     "Frame inspection, discovery, and terminals:",
-    ...Object.values(signatures.terminals),
+    ...Object.entries(signatures.terminals).map(([name, sig]) => {
+      const summary = docTerminals[name]?.summary;
+      return summary ? `${sig} — ${sentence(summary)}` : sig;
+    }),
     "",
     "## Verbs",
-    "Format: verb: output schema; output order. Notes. Call: signature.",
-    ...verbs.verbs.map((verb) => `${verb.name}: ${verb.schema}; order ${verb.order}.${verb.notes && ` ${sentence(verb.notes)}`}${verbSigs[verb.name] ? ` Call: ${verbSigs[verb.name]}` : ""}`),
-    ...extraFrameMethods.map(([name, sig]) => `${name}: same; order kept. Call: ${sig}`),
+    "Format: verb: output schema; output order. Summary & notes. Call: signature.",
+    ...verbs.verbs.map((verb) => {
+      const summary = docVerbs[verb.name]?.summary;
+      const detail = [summary ? sentence(summary) : "", verb.notes ? sentence(verb.notes) : ""].filter(Boolean).join(" ");
+      return `${verb.name}: ${verb.schema}; order ${verb.order}.${detail ? ` ${detail}` : ""}${verbSigs[verb.name] ? ` Call: ${verbSigs[verb.name]}` : ""}`;
+    }),
+    ...extraFrameMethods.map(([name, sig]) => {
+      const summary = docVerbs[name]?.summary;
+      return `${name}: same; order kept.${summary ? ` ${sentence(summary)}` : ""} Call: ${sig}`;
+    }),
     "",
     "## Roles",
     "How each verb and operation below propagates input roles (L12).",
@@ -90,10 +300,13 @@ function render(): string {
     "",
     "## Operators & Reductions",
     "Method signatures on row expressions and reductions (built-in accessors follow under Built-ins):",
-    ...Object.values(signatures.operators),
+    ...Object.entries(signatures.operators).map(([name, sig]) => {
+      const summary = docOperators[name]?.summary;
+      return summary ? `${sig} — ${sentence(summary)}` : sig;
+    }),
     "",
     "## Built-ins",
-    "name(arguments) on receivers: result. Plans reference each built-in by this name in a builtin node (§5.1).",
+    "name(arguments) on receivers: result — explanation. Plans reference each built-in by this name in a builtin node (§5.1).",
     ...builtins(),
     "",
     "## Laws",
@@ -105,9 +318,74 @@ function render(): string {
     "## Codes",
     "code. Trigger condition. Fix: recommended action. E- stops compilation or execution; A- is a non-fatal advisory.",
     ...codes.map(([code, entry]) => `${code}. ${sentence(entry.when)} Fix: ${entry.fix}`),
-    "",
-  ].join("\n");
+  ];
+
+  if (customEntries.length) {
+    lines.push(
+      "",
+      "## Custom Functions",
+      ...customEntries.map((c) => `${c.name}: ${c.summary}${c.signature !== c.name ? ` Call: ${c.signature}` : ""}`),
+    );
+  }
+
+  lines.push("");
+  return lines.join("\n");
 }
 
 /** Returns the complete DSL reference for this version, matching `chdf guide`, rendered from spec/data/ on each call (spec §14). */
 export const guide: typeof C.guide = render;
+
+/** Structured, frozen catalog of plain-English explanations for every chdf function, optionally merged with custom `extra` docs. */
+export const functionDocs: typeof C.functionDocs = (extra) => buildCatalog(extra);
+
+/** Look up plain-English explanation(s) by bare or qualified name (e.g. `"wavg"`, `"Frame.filter"`, `"dt.floor"`, `"ts.rollingStats"`). */
+export const lookupDoc: typeof C.lookupDoc = (name, extra) => {
+  const candidates = candidateNames(name);
+  if (!candidates.length) return Object.freeze([]);
+  const catalog = buildCatalog(extra);
+  const lowerCandidates = new Set(candidates.map((c) => c.toLowerCase()));
+  const exact = catalog.filter((entry) => candidates.includes(entry.name));
+  if (exact.length) return Object.freeze(exact);
+  const ci = catalog.filter((entry) => lowerCandidates.has(entry.name.toLowerCase()));
+  return Object.freeze(ci);
+};
+
+/** Case-insensitive search across function names, categories, summaries, and signatures. */
+export const searchDocs: typeof C.searchDocs = (query, extra) => {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const catalog = buildCatalog(extra);
+  if (!tokens.length) return catalog;
+  return Object.freeze(
+    catalog.filter((entry) => {
+      const hay = `${entry.name} ${entry.category} ${entry.summary} ${entry.signature} ${entry.example ?? ""}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    }),
+  );
+};
+
+/** Formatted plain-English explanation for a named function (or the full guide when called without arguments). */
+export const help: typeof C.help = (name, extra) => {
+  if (!name || !name.trim()) return render(extra ? { extra } : undefined);
+  const hits = lookupDoc(name, extra);
+  if (hits.length) {
+    return hits
+      .map((h) => {
+        const block = [`${h.name} (${h.category})`, `  ${h.summary}`, `  Signature: ${h.signature}`];
+        if (h.example) block.push(`  Example:   ${h.example}`);
+        return block.join("\n");
+      })
+      .join("\n\n");
+  }
+  const near = searchDocs(name, extra).slice(0, 5);
+  if (near.length) {
+    return [
+      `No exact match for "${name}". Did you mean:`,
+      ...near.map((h) => `  - ${h.name} (${h.category}): ${h.summary}`),
+    ].join("\n");
+  }
+  return `No chdf function found for "${name}". Call help() with no arguments for the full guide.`;
+};

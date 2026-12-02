@@ -6,6 +6,7 @@
 // - Understated paper/ink light & dark themes
 
 import * as monaco from "monaco-editor";
+import { lookupDoc, type FunctionDoc } from "../../src/guide.ts";
 import { cleanTsHoverText } from "./format.ts";
 import { EXTRA_LIBS } from "./generated-libs.ts";
 
@@ -88,6 +89,7 @@ export const SANDBOX_ENV_DTS = `import type {
   parseSource as _parseSource,
 } from "chdf";
 import type { seal as _seal } from "chdf/seal";
+import type { guide as _guide, help as _help } from "chdf/guide";
 import type { Playground } from "./playground.catalog";
 
 declare global {
@@ -162,6 +164,10 @@ declare global {
   const seal: typeof _seal;
   const toSource: typeof _toSource;
   const parseSource: typeof _parseSource;
+  /** Plain-English explanation for any chdf function (e.g. \`help("wavg")\`, \`help("asofJoin")\`), or the full guide when called with no arguments. */
+  const help: typeof _help;
+  /** Full chdf DSL guide with plain-English explanations for every verb, operator, built-in, law, rule, and error code. */
+  const guide: typeof _guide;
 }
 
 export {};
@@ -413,6 +419,37 @@ function simplifyTypeSignature(cleanedDisplay: string): string {
   return s;
 }
 
+function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | null {
+  if (!symbolName) return null;
+  // Never attach function docs onto catalog tables or plain table columns (`RowExpr<...>`)
+  if (rawDisplay.includes("CatalogTable<") || rawDisplay.includes("SemanticModel<") || rawDisplay.includes("SemanticTable<")) {
+    return null;
+  }
+  const looksCallable =
+    rawDisplay.includes("(") ||
+    rawDisplay.includes("=>") ||
+    rawDisplay.startsWith("(method)") ||
+    rawDisplay.startsWith("function ") ||
+    /\b(ts|exact|law|build|fn|aggFn|t|param)\b/.test(symbolName);
+  if (!looksCallable) return null;
+
+  const hits = lookupDoc(symbolName);
+  if (!hits.length) return null;
+  if (hits.length === 1) return hits[0]!;
+
+  // Disambiguate overloaded names (e.g. `count`, `last`, `distinct`, `where`, `sql`) by receiver context
+  if (/\bFrame</.test(rawDisplay) || /\(method\)\s+Frame\b/.test(rawDisplay)) {
+    return hits.find((h) => h.category === "verb" || h.category === "terminal") ?? hits[0]!;
+  }
+  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
+    return hits.find((h) => h.category === "operator") ?? hits[0]!;
+  }
+  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
+    return hits.find((h) => h.category === "builtin" || h.category === "helper") ?? hits[0]!;
+  }
+  return hits.find((h) => h.category === "constructor" || h.category === "helper") ?? hits[0]!;
+}
+
 function registerCleanHoverProvider(): void {
   monaco.languages.registerHoverProvider("typescript", {
     async provideHover(model, position): Promise<monaco.languages.Hover | null> {
@@ -426,17 +463,38 @@ function registerCleanHoverProvider(): void {
 
         const rawDisplay = partsToString(info.displayParts);
         const cleanedDisplay = cleanTsHoverText(rawDisplay).trim();
-        const docText = partsToString(info.documentation).trim();
+        let docText = partsToString(info.documentation).trim();
         const tagsText = info.tags?.length ? info.tags.map(formatTagInfo).join("\n\n") : "";
         const modelSummary = summarizeSemanticModelHover(cleanedDisplay);
         const quietSig = simplifyTypeSignature(cleanedDisplay);
+
+        // Enrich with plain-English chdf/guide explanation when TS QuickInfo has no JSDoc.
+        let exampleLine = "";
+        if (!docText && !modelSummary) {
+          const startPosForWord = model.getPositionAt(info.textSpan.start);
+          const endPosForWord = model.getPositionAt(info.textSpan.start + info.textSpan.length);
+          const hoveredText = model.getValueInRange(
+            new monaco.Range(startPosForWord.lineNumber, startPosForWord.column, endPosForWord.lineNumber, endPosForWord.column),
+          );
+          const linePrefix = model.getLineContent(startPosForWord.lineNumber).slice(0, startPosForWord.column - 1);
+          const dottedPrefix = /([A-Za-z_]\w*)\.$/.exec(linePrefix)?.[1];
+          const lookupKey =
+            dottedPrefix && ["str", "bytes", "dt", "arr", "ts", "exact", "law", "build", "param"].includes(dottedPrefix)
+              ? `${dottedPrefix}.${hoveredText}`
+              : hoveredText;
+          const fallback = pickGuideDoc(lookupKey, rawDisplay);
+          if (fallback) {
+            docText = fallback.summary;
+            if (fallback.example) exampleLine = `Example: \`${fallback.example}\``;
+          }
+        }
 
         // Human-first layout: plain-English summary & catalog docs on top, concise type quietly below.
         const contents: monaco.IMarkdownString[] = [];
         if (modelSummary) {
           contents.push({ value: modelSummary });
         }
-        const docParts = [docText, tagsText].filter(Boolean).join("\n\n");
+        const docParts = [docText, exampleLine, tagsText].filter(Boolean).join("\n\n");
         if (docParts) {
           contents.push({ value: docParts });
         }
@@ -525,6 +583,8 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "seal",
   "toSource",
   "parseSource",
+  "help",
+  "guide",
 ]);
 
 const NOISY_ES_GLOBALS = new Set<string>([
@@ -812,7 +872,11 @@ function registerCleanCompletionProvider(): void {
 
         const rawDisplay = partsToString(details.displayParts);
         const cleanedFull = cleanTsHoverText(rawDisplay).trim();
-        const docText = partsToString(details.documentation).trim();
+        let docText = partsToString(details.documentation).trim();
+        if (!docText) {
+          const fallback = pickGuideDoc(details.name, rawDisplay);
+          if (fallback) docText = fallback.summary;
+        }
         const detail = cleanCompletionDetail(rawDisplay, details.name, docText);
         const tagsText = details.tags?.length ? details.tags.map(formatTagInfo).join("\n\n") : "";
         const modelSummary = summarizeSemanticModelHover(cleanedFull);

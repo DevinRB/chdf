@@ -101,7 +101,12 @@ export declare function wireParams(compiled: C.CompiledQuery): Readonly<Record<s
   writeFileSync(
     resolve(DIST, "guide.d.ts"),
     `import type * as C from "./contracts.js";
+export type { FunctionCategory, FunctionDoc, CustomFunctionDoc, CustomDocs, GuideOptions } from "./contracts.js";
 export declare const guide: typeof C.guide;
+export declare const functionDocs: typeof C.functionDocs;
+export declare const lookupDoc: typeof C.lookupDoc;
+export declare const searchDocs: typeof C.searchDocs;
+export declare const help: typeof C.help;
 `,
   );
 

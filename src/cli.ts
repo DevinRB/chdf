@@ -9,6 +9,7 @@ import type { Auth, Catalog, CatalogSnapshot, CompiledQuery, ParameterOptions, S
 import { catalog } from "./catalog.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { Fr } from "./frame.ts";
+import { guide, help, searchDocs } from "./guide.ts";
 import { buildDoctorReport } from "./probe.ts";
 import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
@@ -129,6 +130,7 @@ const USAGE = [
   "  seal   <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
   "  check  <module> [--snapshot <catalog.json>] [--now <iso>]",
   "  doctor --url <url>",
+  "  guide  [name] [--search <query>]",
   "",
   "Auth flags (or CHDF_USER / CHDF_PASSWORD / CHDF_KEY / CHDF_TOKEN env):",
   "  --user <u> --password <p> | --user <u> --key <k> | --token <t>",
@@ -144,6 +146,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
   const { positional, flags } = parseFlags(rest);
   try {
+    if (cmd === "guide") {
+      const searchQ = strFlag(flags, "search");
+      if (searchQ !== undefined) {
+        const hits = searchDocs(searchQ);
+        io.stdout(
+          hits.length
+            ? hits.map((h) => `${h.name} (${h.category}) — ${h.summary}`).join("\n")
+            : `No chdf functions matched "${searchQ}".`,
+        );
+        return 0;
+      }
+      const topic = positional[0];
+      io.stdout(topic ? help(topic) : guide().trimEnd());
+      return 0;
+    }
+
     if (cmd === "doctor") {
       const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
       if (!url) fail("E-TYPE", "chdf doctor requires --url <url> (or CHDF_URL).");

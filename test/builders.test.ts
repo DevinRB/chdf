@@ -567,8 +567,14 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalFrame.groupBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n"],
     "LocalFrame.collect": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
   };
-  // guide() lives in the separate chdf/guide entry point (decision 0022) and takes no arguments.
-  const apart = new Set(["guide (chdf/guide)"]);
+  // chdf/guide lives in its own zero-runtime-dependency entry point (decisions 0022, 0100).
+  const apart = new Set([
+    "guide (chdf/guide)",
+    "functionDocs (chdf/guide)",
+    "lookupDoc (chdf/guide)",
+    "searchDocs (chdf/guide)",
+    "help (chdf/guide)",
+  ]);
   const bareName = (name: string): string => name.replace(/ \([^)]+\)$/, "");
   const contracts = takesOf();
   const walked = coverage().members.filter((m) => m.status === "built" && !apart.has(m.name) && contracts.has(bareName(m.name)));
