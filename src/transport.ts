@@ -410,6 +410,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   const idleTimeoutMs = parseIdleTimeoutMs(options.idleTimeout);
   const doFetch = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
   let probedCaps: Capabilities | undefined;
+  let probeSeq = 0;
 
   const linkAbort = (outer?: AbortSignal): { controller: AbortController; cleanup: () => void } => {
     const controller = new AbortController();
@@ -429,9 +430,14 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
     async probe(signal?: AbortSignal): Promise<{ readonly capabilities: Capabilities; readonly catalog?: CatalogSnapshot }> {
       const { controller, cleanup } = linkAbort(signal);
       try {
+        // Keep query_id on the probe URL (an HTTP protocol parameter allowed under readonly=1, never a
+        // ClickHouse setting) so endpoints redirecting bare `/` to `/play` (e.g. play.clickhouse.com)
+        // never return 302 on CORS preflights or POSTs with redirect: "error".
+        const queryId = `chdf-probe-${Date.now().toString(36)}-${(probeSeq++).toString(36)}`;
         const req = await encodeHttpRequest({
           baseUrl,
           sql: PROBE_SQL,
+          queryId,
           auth: options.auth,
         });
         const res = await doFetch(req.url, {
@@ -442,7 +448,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           signal: controller.signal,
         });
         const headersInfo = inspectProbeHeaders(res.headers);
-        const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, "probe", res.headers.get("x-clickhouse-exception-tag"), controller);
+        const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, queryId, res.headers.get("x-clickhouse-exception-tag"), controller);
         const verified = verifyResponsePayload({
           status: res.status,
           exceptionCodeHeader: res.headers.get("x-clickhouse-exception-code"),
@@ -451,7 +457,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           body,
           codec: "row_binary",
           framed: false,
-          queryId: res.headers.get("x-clickhouse-query-id") ?? "probe",
+          queryId: res.headers.get("x-clickhouse-query-id") ?? queryId,
         });
         probedCaps = buildCapabilities(verified.payload, headersInfo);
         return { capabilities: probedCaps };

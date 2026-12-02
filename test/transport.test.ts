@@ -175,6 +175,7 @@ test("§9.2 (L9): ClickHouse Cloud stream_reader (readonly = 1, wait_end_of_quer
   assert.equal(probed.capabilities.settings.find((s) => s.name === "wait_end_of_query")?.changeable, false);
   assert.equal(requests.length, 1);
   assert.equal(requests[0]!.params.has("wait_end_of_query"), false, "probe() must not send wait_end_of_query");
+  assert.match(requests[0]!.params.get("query_id") ?? "", /^chdf-probe-/, "probe() sends query_id so servers do not 302 bare POST / to /play");
 
   // Direct execute() with small: true (buffered tier) must omit wait_end_of_query when changeable=false.
   const tbl = tableRef("default", "nums", { n: t.UInt32 });
@@ -212,6 +213,7 @@ test("§9.2 (L9): readonly = 0 profile sends wait_end_of_query=1 on buffered exe
   const transport = createDirectTransport({ url: "https://local.clickhouse.invalid:8123", fetch: mockFetch });
   await transport.probe();
   assert.equal(requests[0]!.params.has("wait_end_of_query"), false, "probe() omits wait_end_of_query");
+  assert.match(requests[0]!.params.get("query_id") ?? "", /^chdf-probe-/, "probe() sends query_id");
 
   const tbl = tableRef("default", "nums", { n: t.UInt32 });
   const compiled = tbl.select("n").sql();
@@ -219,4 +221,25 @@ test("§9.2 (L9): readonly = 0 profile sends wait_end_of_query=1 on buffered exe
   assert.equal(requests[1]!.params.get("wait_end_of_query"), "1", "buffered execute() sets wait_end_of_query=1 when changeable");
   assert.equal(requests[1]!.params.get("enable_http_compression"), "1");
   assert.match(requests[1]!.params.get("log_comment") ?? "", /^chdf:/);
+});
+
+test("§9.2 (L9): probe() includes query_id with zero settings so endpoints redirecting bare / to /play succeed", async () => {
+  const { mockFetch, requests } = createMockClickHouseFetch([
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 1],
+    ["wait_end_of_query", "0", 1],
+    ["log_comment", "", 1],
+  ]);
+  const redirectAwareFetch: typeof globalThis.fetch = async (input, init) => {
+    const parsed = new URL(String(input));
+    if (parsed.pathname === "/" && parsed.search === "") {
+      throw new TypeError("Failed to fetch (simulated 302 -> /play on bare /)");
+    }
+    return mockFetch(input, init);
+  };
+  const transport = createDirectTransport({ url: "https://play.clickhouse.com", fetch: redirectAwareFetch });
+  const probed = await transport.probe();
+  assert.equal(probed.capabilities.framedResponses, false);
+  assert.equal(requests.length, 1);
+  assert.deepEqual([...requests[0]!.params.keys()], ["query_id"], "probe() must send only query_id (no settings)");
 });
