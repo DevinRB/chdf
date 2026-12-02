@@ -86,7 +86,10 @@ const CHDF_VERSION = "v0.1.0-beta.0";
 const IS_MAC =
   typeof navigator !== "undefined" &&
   /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
-const SHORTCUT_SUGGEST = IS_MAC ? "⌃Space" : "Ctrl+Space";
+const SHORTCUT_SUGGEST = IS_MAC ? "⌥Esc" : "Ctrl+Space";
+const SHORTCUT_SUGGEST_TITLE = IS_MAC
+  ? "Trigger TypeScript autocomplete (⌥Esc or ⌘I)"
+  : "Trigger TypeScript autocomplete (Ctrl+Space, Alt+Esc, or Ctrl+I)";
 const SHORTCUT_RUN = IS_MAC ? "⌘↵" : "Ctrl+↵";
 
 const STORAGE_THEME_KEY = "chdf.playground.theme";
@@ -887,7 +890,7 @@ class PlaygroundApp {
           <div class="editor-toolbar">
             <span class="dataset-label" id="dataset-label">default.uk_price_paid</span>
             <div class="toolbar-spacer"></div>
-            <button type="button" class="link-btn" id="autocomplete-btn" title="Trigger TypeScript completion (${SHORTCUT_SUGGEST})">Autocomplete <span class="kbd-hint">${SHORTCUT_SUGGEST}</span></button>
+            <button type="button" class="link-btn" id="autocomplete-btn" title="${SHORTCUT_SUGGEST_TITLE}">Autocomplete <span class="kbd-hint">${SHORTCUT_SUGGEST}</span></button>
             <button type="button" class="btn btn-danger btn-sm" data-testid="cancel-btn" id="cancel-btn" style="display:none">Cancel</button>
             <button type="button" class="btn btn-primary" data-testid="run-btn" id="run-btn">Run Live <span class="kbd-hint">${SHORTCUT_RUN}</span></button>
           </div>
@@ -1038,7 +1041,11 @@ class PlaygroundApp {
     proxyToggle.addEventListener("change", resetLocalConn);
 
     // Editor toolbar
-    this.#root.querySelector("#autocomplete-btn")!.addEventListener("click", () => {
+    const autocompleteBtn = this.#root.querySelector("#autocomplete-btn")!;
+    autocompleteBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+    autocompleteBtn.addEventListener("click", () => {
       this.#editor.triggerSuggest();
     });
     this.#elRunBtn.addEventListener("click", () => {
