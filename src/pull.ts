@@ -903,6 +903,94 @@ function staticType(dtype: ChDtype, domain: Domain | undefined, used: Set<string
 
 const property = (name: string): string => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name));
 
+const MAX_DOC_VALUES = 8;
+
+const escapeJsDoc = (text: string): string => text.replace(/\*\//g, "*\\/");
+const escapeJsDocInline = (text: string): string => escapeJsDoc(text).replace(/[\r\n\u2028\u2029]+/g, " ");
+
+function formatRowCount(raw: string | undefined): string | undefined {
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const n = BigInt(raw);
+  if (n <= 0n) return undefined;
+  if (n === 1n) return "1 row";
+  if (n < 1000n) return `${n} rows`;
+  const units = [
+    { scale: 1_000n, suffix: "K" },
+    { scale: 1_000_000n, suffix: "M" },
+    { scale: 1_000_000_000n, suffix: "B" },
+    { scale: 1_000_000_000_000n, suffix: "T" },
+  ] as const;
+  for (let i = 0; i < units.length; i++) {
+    const { scale, suffix } = units[i]!;
+    const tenths = (n * 10n + scale / 2n) / scale;
+    if (tenths < 10000n || i === units.length - 1) {
+      const whole = tenths / 10n;
+      const frac = tenths % 10n;
+      return `${frac === 0n ? whole : `${whole}.${frac}`}${suffix} rows`;
+    }
+  }
+  return `${n} rows`;
+}
+
+function formatJsDocBlock(lines: readonly string[], indent: string): string {
+  if (lines.length === 1) return `${indent}/** ${lines[0]} */`;
+  return `${indent}/**\n${lines.map((line) => (line ? `${indent} * ${line}` : `${indent} *`)).join("\n")}\n${indent} */`;
+}
+
+function splitCommentLines(comment: string | undefined): string[] {
+  if (!comment || !comment.trim()) return [];
+  return comment.trim().split(/\r\n|\r|\n|\u2028|\u2029/).map((line) => escapeJsDoc(line.trimEnd()));
+}
+
+function tableJsDoc(table: TableInfo): string {
+  const header = [`\`${escapeJsDocInline(`${table.database}.${table.table}`)}\``];
+  if (table.engine) header.push(escapeJsDocInline(table.engine));
+  const rows = formatRowCount(table.rows);
+  if (rows) header.push(rows);
+  const lines = [header.join(" · ")];
+  if (table.sortingKey.length) lines.push(`Sorting key: (${table.sortingKey.map(escapeJsDocInline).join(", ")})`);
+  if (table.partitionKey) lines.push(`Partition key: ${escapeJsDocInline(table.partitionKey)}`);
+  lines.push(...splitCommentLines(table.comment));
+  return formatJsDocBlock(lines, "    ");
+}
+
+function domainPreview(column: ColumnInfo): string | undefined {
+  const base = bare(column.dtype);
+  if (base.kind === "bool") return undefined;
+  const list = column.domain.list;
+  let label: "closed" | "suggested" | undefined;
+  let rawValues: readonly (string | null)[] | undefined;
+  if (list?.values.length && (list.standing === "closed" || list.standing === "declared")) {
+    label = list.standing === "closed" ? "closed" : "suggested";
+    rawValues = list.values.map((v) => v.value);
+  } else if (base.kind === "enum" && base.members.length) {
+    label = "closed";
+    rawValues = base.members.map(([member]) => member);
+  }
+  if (!label || !rawValues?.length) return undefined;
+  const shown = rawValues
+    .slice(0, MAX_DOC_VALUES)
+    .map((v) => (v === null ? "NULL" : `'${escapeJsDocInline(v).replace(/'/g, "\\'")}'`))
+    .join(" | ");
+  const extra = rawValues.length - MAX_DOC_VALUES;
+  return extra > 0 ? `${label}: ${shown} | ... (+${extra} more)` : `${label}: ${shown}`;
+}
+
+function columnJsDoc(column: ColumnInfo): string {
+  const parts = [`\`${escapeJsDocInline(column.typeText)}\``];
+  const keyTags: string[] = [];
+  if (column.keys.sorting) keyTags.push("sorting key");
+  if (column.keys.primary) keyTags.push("primary key");
+  if (column.keys.partition) keyTags.push("partition key");
+  if (column.keys.sampling) keyTags.push("sampling key");
+  if (keyTags.length) parts.push(keyTags.join(", "));
+  if (column.defaultKind) parts.push(column.defaultKind);
+  const preview = domainPreview(column);
+  if (preview) parts.push(preview);
+  const lines = [parts.join(" · "), ...splitCommentLines(column.comment)];
+  return formatJsDocBlock(lines, "      ");
+}
+
 /**
  * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
  * the type `name`: what `catalog<name>(snapshot)` is given. `contracts` is where the contracts'
@@ -910,16 +998,26 @@ const property = (name: string): string => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(na
  * union that suggests (spec §4.4). When any table carries named measures, derived dimensions, or
  * declared relations, also emits `<name>Semantics` for `createModel<name, nameSemantics>` (decision 0082).
  */
-export function typesOf(snapshot: CatalogSnapshot, name: string, contracts: string): string {
+export function typesOf(
+  snapshot: CatalogSnapshot,
+  name: string,
+  contracts: string,
+  options?: { readonly docs?: boolean },
+): string {
+  const docs = options?.docs === true;
   const used = new Set<string>();
   const databases = new Map<string, string[]>();
   const semDatabases = new Map<string, string[]>();
   let hasSemantics = false;
   for (const table of snapshot.tables) {
-    const columns = table.columns.map((column) => `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used)};`);
+    const columns = table.columns.map((column) => {
+      const line = `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used)};`;
+      return docs ? `${columnJsDoc(column)}\n${line}` : line;
+    });
     const lines = databases.get(table.database) ?? [];
     databases.set(table.database, lines);
-    lines.push(`    ${property(table.table)}: {\n${columns.join("\n")}\n    };`);
+    const tableBlock = `    ${property(table.table)}: {\n${columns.join("\n")}\n    };`;
+    lines.push(docs ? `${tableJsDoc(table)}\n${tableBlock}` : tableBlock);
     if (table.measures?.length || table.dimensions?.length || table.relations?.length) {
       hasSemantics = true;
       const entries: string[] = [];

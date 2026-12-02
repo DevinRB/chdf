@@ -1,0 +1,847 @@
+// Human-legible console printers, table preview, and offset-preserving ClickHouse SQL pretty-printer.
+// Pure TypeScript with zero runtime or `node:*` imports (browser-safe, L10).
+
+import type { ChDtype, Duration, ResultColumn, ResultMeta } from "../spec/contracts.ts";
+import { civilDate, instantISO } from "./dtype.ts";
+import type { Grain, Node } from "./expr.ts";
+import type { PlanNode } from "./plan.ts";
+import type { Col } from "./sql.ts";
+import type { RType } from "./types.ts";
+
+/** Node `util.inspect.custom` symbol without importing `node:util` (L10). */
+export const INSPECT = Symbol.for("nodejs.util.inspect.custom");
+
+/** @internal Symbol hook on `Fr.prototype` so `formatFrameSummary` reads proof/order without circular imports. */
+export const FRAME_META = Symbol("chdf.frameMeta");
+
+// ---- Human-readable counts & byte sizes -------------------------------------
+
+const COUNT_UNITS = ["", "K", "M", "B", "T", "P"] as const;
+const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const;
+
+const trimZero = (s: string): string => (s.endsWith(".0") ? s.slice(0, -2) : s);
+
+/** Format a row/item count compactly (`30.2M`, `11.2B`, `164.8K`, `5`). */
+export function formatHumanCount(n: number | bigint): string {
+  if (typeof n === "number" && !Number.isFinite(n)) return String(n);
+  const neg = typeof n === "bigint" ? n < 0n : n < 0;
+  const abs = typeof n === "bigint" ? (neg ? -n : n) : Math.abs(n);
+  const sign = neg ? "-" : "";
+  if (typeof abs === "bigint" ? abs < 1000n : abs < 1000) return `${sign}${abs}`;
+  let val = Number(abs);
+  let idx = 0;
+  while (val >= 1000 && idx < COUNT_UNITS.length - 1) {
+    val /= 1000;
+    idx++;
+  }
+  if (val >= 999.95 && idx < COUNT_UNITS.length - 1) {
+    val /= 1000;
+    idx++;
+  }
+  return `${sign}${trimZero(val.toFixed(1))}${COUNT_UNITS[idx]!}`;
+}
+
+/** Format a byte count compactly (`211 MB`, `1.8 KB`, `0 B`). */
+export function formatHumanBytes(b: number | bigint): string {
+  if (typeof b === "number" && !Number.isFinite(b)) return String(b);
+  const neg = typeof b === "bigint" ? b < 0n : b < 0;
+  const abs = typeof b === "bigint" ? (neg ? -b : b) : Math.abs(b);
+  const sign = neg ? "-" : "";
+  if (typeof abs === "bigint" ? abs < 1024n : abs < 1024) {
+    return `${sign}${typeof abs === "bigint" ? abs.toString() : Math.round(abs)} B`;
+  }
+  let val = Number(abs);
+  let idx = 0;
+  while (val >= 1024 && idx < BYTE_UNITS.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  if (val >= 100) {
+    const rounded = Math.round(val);
+    if (rounded >= 1024 && idx < BYTE_UNITS.length - 1) {
+      return `${sign}${trimZero((val / 1024).toFixed(1))} ${BYTE_UNITS[idx + 1]!}`;
+    }
+    return `${sign}${rounded} ${BYTE_UNITS[idx]!}`;
+  }
+  return `${sign}${trimZero(val.toFixed(1))} ${BYTE_UNITS[idx]!}`;
+}
+
+// ---- Lexer-aware ClickHouse SQL pretty-printer with offset mapping ----------
+
+type TokKind = "word" | "string" | "ident" | "param" | "comment" | "lineComment" | "lparen" | "rparen" | "lbracket" | "rbracket" | "comma" | "punct";
+
+interface Tok {
+  readonly kind: TokKind;
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+  readonly upper: string;
+}
+
+const isIdentStart = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isIdentCont = (c: number): boolean => isIdentStart(c) || (c >= 48 && c <= 57) || c === 36;
+const isDigit = (c: number): boolean => c >= 48 && c <= 57;
+const isWs = (c: number): boolean => c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+
+function scanQuoted(sql: string, start: number, quote: string): number {
+  let i = start + 1;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      i++;
+      if (sql[i] === quote) {
+        i++;
+        continue;
+      }
+      return i;
+    }
+    i++;
+  }
+  return sql.length;
+}
+
+/** Scan a ClickHouse `{name:Type}` parameter placeholder, respecting quotes and nested braces/parens. */
+function scanParam(sql: string, start: number): number {
+  let i = start + 1;
+  if (i >= sql.length || !isIdentStart(sql.charCodeAt(i))) return -1;
+  while (i < sql.length && isIdentCont(sql.charCodeAt(i))) i++;
+  if (sql[i] !== ":") return -1;
+  i++;
+  let depth = 1;
+  while (i < sql.length && depth > 0) {
+    const ch = sql[i]!;
+    if (ch === "'" || ch === "`" || ch === '"') {
+      i = scanQuoted(sql, i, ch);
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    i++;
+  }
+  return i;
+}
+
+function tokenizeSql(sql: string): Tok[] {
+  const out: Tok[] = [];
+  const n = sql.length;
+  let i = 0;
+  while (i < n) {
+    const c = sql.charCodeAt(i);
+    if (isWs(c)) {
+      i++;
+      while (i < n && isWs(sql.charCodeAt(i))) i++;
+      continue;
+    }
+    const ch = sql[i]!;
+    if (ch === "-" && sql[i + 1] === "-") {
+      let j = i + 2;
+      while (j < n && sql[j] !== "\n" && sql[j] !== "\r") j++;
+      out.push({ kind: "lineComment", start: i, end: j, text: sql.slice(i, j), upper: "" });
+      i = j;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      let j = i + 2;
+      let depth = 1;
+      while (j < n && depth > 0) {
+        if (sql[j] === "/" && sql[j + 1] === "*") { depth++; j += 2; }
+        else if (sql[j] === "*" && sql[j + 1] === "/") { depth--; j += 2; }
+        else j++;
+      }
+      out.push({ kind: "comment", start: i, end: j, text: sql.slice(i, j), upper: "" });
+      i = j;
+      continue;
+    }
+    if (ch === "'") {
+      const end = scanQuoted(sql, i, "'");
+      out.push({ kind: "string", start: i, end, text: sql.slice(i, end), upper: "" });
+      i = end;
+      continue;
+    }
+    if (ch === "`" || ch === '"') {
+      const end = scanQuoted(sql, i, ch);
+      out.push({ kind: "ident", start: i, end, text: sql.slice(i, end), upper: "" });
+      i = end;
+      continue;
+    }
+    if (ch === "{") {
+      const end = scanParam(sql, i);
+      if (end > i) {
+        out.push({ kind: "param", start: i, end, text: sql.slice(i, end), upper: "" });
+        i = end;
+        continue;
+      }
+    }
+    if (isIdentStart(c)) {
+      let j = i + 1;
+      while (j < n && isIdentCont(sql.charCodeAt(j))) j++;
+      const text = sql.slice(i, j);
+      out.push({ kind: "word", start: i, end: j, text, upper: text.toUpperCase() });
+      i = j;
+      continue;
+    }
+    if (isDigit(c)) {
+      let j = i + 1;
+      while (j < n && (isDigit(sql.charCodeAt(j)) || sql[j] === "_" || (sql[j] === "." && isDigit(sql.charCodeAt(j + 1) || 0)))) j++;
+      if ((sql[j] === "e" || sql[j] === "E") && (isDigit(sql.charCodeAt(j + 1) || 0) || ((sql[j + 1] === "+" || sql[j + 1] === "-") && isDigit(sql.charCodeAt(j + 2) || 0)))) {
+        j += sql[j + 1] === "+" || sql[j + 1] === "-" ? 2 : 1;
+        while (j < n && isDigit(sql.charCodeAt(j))) j++;
+      } else if ((sql[i + 1] === "x" || sql[i + 1] === "X") && ch === "0") {
+        j = i + 2;
+        while (j < n && /[0-9a-fA-F_]/.test(sql[j]!)) j++;
+      }
+      const text = sql.slice(i, j);
+      out.push({ kind: "word", start: i, end: j, text, upper: text });
+      i = j;
+      continue;
+    }
+    if (ch === "(") { out.push({ kind: "lparen", start: i, end: i + 1, text: "(", upper: "" }); i++; continue; }
+    if (ch === ")") { out.push({ kind: "rparen", start: i, end: i + 1, text: ")", upper: "" }); i++; continue; }
+    if (ch === "[") { out.push({ kind: "lbracket", start: i, end: i + 1, text: "[", upper: "" }); i++; continue; }
+    if (ch === "]") { out.push({ kind: "rbracket", start: i, end: i + 1, text: "]", upper: "" }); i++; continue; }
+    if (ch === ",") { out.push({ kind: "comma", start: i, end: i + 1, text: ",", upper: "" }); i++; continue; }
+    const two = sql.slice(i, i + 2);
+    if (two === "->" || two === "!=" || two === "<>" || two === "<=" || two === ">=" || two === "||" || two === "::" || two === "==") {
+      out.push({ kind: "punct", start: i, end: i + 2, text: two, upper: "" });
+      i += 2;
+      continue;
+    }
+    out.push({ kind: "punct", start: i, end: i + 1, text: ch, upper: "" });
+    i++;
+  }
+  return out;
+}
+
+const JOIN_MOD_RE = /^(?:GLOBAL|LOCAL|ALL|ANY|ASOF|LEFT|RIGHT|INNER|FULL|OUTER|CROSS|SEMI|ANTI|PASTE|ARRAY)$/;
+const SPACE_BEFORE_PAREN_RE = /^(?:IN|NOT|AND|OR|XOR|WHERE|PREWHERE|HAVING|ON|AS|FROM|JOIN|USING|OVER|CASE|WHEN|THEN|ELSE|VALUES|SELECT|DISTINCT|UNION|ALL|ANY|SOME|EXISTS|BETWEEN|IS|LIKE|ILIKE|BY|WITH|SET|QUALIFY)$/;
+const SELECT_STOP_RE = /^(?:FROM|PREWHERE|WHERE|HAVING|LIMIT|OFFSET|SETTINGS|UNION|EXCEPT|INTERSECT|FORMAT|INTO|QUALIFY)$/;
+
+/** If `tokens[i]` begins a `[MOD ...] JOIN` sequence, return the index of `JOIN`, else -1. */
+function joinEndIndex(tokens: readonly Tok[], i: number): number {
+  let k = i;
+  while (k < tokens.length && tokens[k]!.kind === "word" && JOIN_MOD_RE.test(tokens[k]!.upper)) k++;
+  return k < tokens.length && tokens[k]!.kind === "word" && tokens[k]!.upper === "JOIN" ? k : -1;
+}
+
+function isClauseStop(tokens: readonly Tok[], k: number): boolean {
+  const t = tokens[k];
+  if (!t || t.kind === "rparen" || t.text === ";") return true;
+  if (t.kind !== "word") return false;
+  if (SELECT_STOP_RE.test(t.upper)) return true;
+  if ((t.upper === "GROUP" || t.upper === "ORDER") && tokens[k + 1]?.upper === "BY") return true;
+  return joinEndIndex(tokens, k) >= 0;
+}
+
+/** True if `(` at `i` opens a subquery (`(SELECT ...`, `(WITH ...`, or `((SELECT ...`). */
+function isSubqueryOpen(tokens: readonly Tok[], i: number): boolean {
+  let k = i + 1;
+  while (k < tokens.length && tokens[k]!.kind === "lparen") k++;
+  const next = tokens[k];
+  return next?.kind === "word" && (next.upper === "SELECT" || next.upper === "WITH");
+}
+
+/** Decide whether a `SELECT` list should split its items onto 2-space indented lines (>2 items, >88 chars, or subquery). */
+function shouldBreakSelect(tokens: readonly Tok[], selectIdx: number): boolean {
+  let k = selectIdx + 1;
+  if (tokens[k]?.upper === "DISTINCT" || tokens[k]?.upper === "ALL") k++;
+  let depth = 0;
+  let items = 1;
+  let len = 7;
+  while (k < tokens.length) {
+    const t = tokens[k]!;
+    if (depth === 0 && isClauseStop(tokens, k)) break;
+    if (t.kind === "lparen") {
+      if (isSubqueryOpen(tokens, k)) return true;
+      depth++;
+    } else if (t.kind === "lbracket") {
+      depth++;
+    } else if (t.kind === "rparen" || t.kind === "rbracket") {
+      depth--;
+    } else if (depth === 0 && t.kind === "comma") {
+      items++;
+      if (items > 2) return true;
+    }
+    len += t.text.length + 1;
+    if (len > 88) return true;
+    k++;
+  }
+  return items > 2 || len > 88;
+}
+
+function needsSpace(prev: Tok, curr: Tok): boolean {
+  if (curr.kind === "comma" || curr.kind === "rparen" || curr.kind === "rbracket" || curr.text === ";" || curr.text === "." || curr.text === "::") {
+    return false;
+  }
+  if (prev.kind === "lparen" || prev.kind === "lbracket" || prev.text === "." || prev.text === "::") {
+    return false;
+  }
+  if (curr.kind === "lparen") {
+    if (prev.kind === "rparen") return false; // parametric aggregates like quantile(0.5)(x)
+    if (prev.kind === "word") return SPACE_BEFORE_PAREN_RE.test(prev.upper);
+    return prev.kind !== "ident";
+  }
+  if (curr.kind === "lbracket") {
+    if (prev.kind === "rparen") return false; // arrayMap(...)[1]
+    if ((prev.kind === "word" || prev.kind === "ident") && prev.end === curr.start) return false;
+    return true;
+  }
+  if ((prev.text === "-" || prev.text === "+") && prev.end === curr.start) {
+    return false; // unary sign (-1, -x) preserved when originally adjacent
+  }
+  return true;
+}
+
+interface SqlScope {
+  readonly indent: number;
+  readonly isSubquery: boolean;
+  parenDepth: number;
+  clause: string;
+  breakSelect: boolean;
+  inBetween: boolean;
+  hasContent: boolean;
+}
+
+/**
+ * Pretty-print ClickHouse SQL while remapping every `{ start, end }` offset span
+ * from original SQL indices into formatted SQL indices (`0 <= start <= end <= formatted.length`).
+ */
+export function formatSqlWithMap<M extends { readonly start: number; readonly end: number }>(
+  sql: string,
+  map?: readonly M[],
+): { readonly sql: string; readonly map: readonly M[] } {
+  const tokens = tokenizeSql(sql);
+  const parts: string[] = [];
+  let outLen = 0;
+  const outStarts = new Int32Array(tokens.length);
+  const outEnds = new Int32Array(tokens.length);
+
+  const push = (text: string): void => {
+    if (text.length) {
+      parts.push(text);
+      outLen += text.length;
+    }
+  };
+  const nl = (indent: number): void => push(`\n${" ".repeat(indent)}`);
+
+  const scopes: SqlScope[] = [{
+    indent: 0,
+    isSubquery: false,
+    parenDepth: 0,
+    clause: "INIT",
+    breakSelect: false,
+    inBetween: false,
+    hasContent: false,
+  }];
+
+  let prevTok: Tok | undefined;
+  let pendingIndent = -1;
+
+  const emitTok = (idx: number, mode: "normal" | "newline" | "space" | "tight", indent = 0): void => {
+    const tok = tokens[idx]!;
+    if (mode === "newline") {
+      if (outLen > 0) nl(indent);
+    } else if (pendingIndent >= 0) {
+      if (outLen > 0) nl(pendingIndent);
+    } else if (mode === "space") {
+      if (outLen > 0) push(" ");
+    } else if (mode === "normal" && prevTok && needsSpace(prevTok, tok)) {
+      push(" ");
+    }
+    pendingIndent = -1;
+    outStarts[idx] = outLen;
+    push(tok.text);
+    outEnds[idx] = outLen;
+    prevTok = tok;
+    scopes[scopes.length - 1]!.hasContent = true;
+    if (tok.kind === "lineComment") pendingIndent = scopes[scopes.length - 1]!.indent;
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const scope = scopes[scopes.length - 1]!;
+
+    // Parentheses & subquery scopes
+    if (tok.kind === "lparen") {
+      if (isSubqueryOpen(tokens, i)) {
+        emitTok(i, "normal");
+        const childIndent = scope.indent + 2;
+        scopes.push({
+          indent: childIndent,
+          isSubquery: true,
+          parenDepth: 0,
+          clause: "INIT",
+          breakSelect: false,
+          inBetween: false,
+          hasContent: false,
+        });
+        pendingIndent = childIndent;
+        continue;
+      }
+      scope.parenDepth++;
+      emitTok(i, "normal");
+      continue;
+    }
+
+    if (tok.kind === "rparen") {
+      if (scope.parenDepth > 0) {
+        scope.parenDepth--;
+        emitTok(i, "tight");
+      } else if (scope.isSubquery && scopes.length > 1) {
+        scopes.pop();
+        const parent = scopes[scopes.length - 1]!;
+        pendingIndent = -1;
+        emitTok(i, "newline", parent.indent);
+      } else {
+        emitTok(i, "tight");
+      }
+      continue;
+    }
+
+    if (tok.kind === "lbracket") {
+      scope.parenDepth++;
+      emitTok(i, "normal");
+      continue;
+    }
+
+    if (tok.kind === "rbracket") {
+      if (scope.parenDepth > 0) scope.parenDepth--;
+      emitTok(i, "tight");
+      continue;
+    }
+
+    // Top-level structure within current scope (parenDepth === 0)
+    if (scope.parenDepth === 0) {
+      if (tok.kind === "comma") {
+        emitTok(i, "tight");
+        if (scope.clause === "SELECT" && scope.breakSelect) {
+          pendingIndent = scope.indent + 2;
+        } else if (scope.clause === "WITH") {
+          pendingIndent = scope.indent;
+        }
+        continue;
+      }
+
+      if (tok.kind === "word") {
+        const u = tok.upper;
+
+        if (u === "WITH") {
+          scope.clause = "WITH";
+          scope.inBetween = false;
+          emitTok(i, scope.hasContent ? "newline" : "normal", scope.indent);
+          continue;
+        }
+
+        if (u === "SELECT") {
+          scope.clause = "SELECT";
+          scope.inBetween = false;
+          scope.breakSelect = shouldBreakSelect(tokens, i);
+          emitTok(i, scope.hasContent ? "newline" : "normal", scope.indent);
+          if (tokens[i + 1]?.kind === "word" && (tokens[i + 1]!.upper === "DISTINCT" || tokens[i + 1]!.upper === "ALL")) {
+            i++;
+            emitTok(i, "space");
+          }
+          if (scope.breakSelect && i + 1 < tokens.length && !isClauseStop(tokens, i + 1)) {
+            pendingIndent = scope.indent + 2;
+          }
+          continue;
+        }
+
+        if (u === "UNION" || u === "INTERSECT" || u === "EXCEPT") {
+          scope.clause = "OTHER";
+          scope.inBetween = false;
+          emitTok(i, "newline", scope.indent);
+          if (tokens[i + 1]?.kind === "word" && (tokens[i + 1]!.upper === "ALL" || tokens[i + 1]!.upper === "DISTINCT")) {
+            i++;
+            emitTok(i, "space");
+          }
+          pendingIndent = scope.indent;
+          continue;
+        }
+
+        if (u === "FROM" || u === "PREWHERE" || u === "WHERE" || u === "HAVING" || u === "LIMIT" || u === "OFFSET" || u === "SETTINGS" || u === "QUALIFY") {
+          scope.clause = u === "PREWHERE" ? "WHERE" : u;
+          scope.inBetween = false;
+          emitTok(i, "newline", scope.indent);
+          continue;
+        }
+
+        if (u === "FORMAT" && scope.clause !== "INIT" && scope.clause !== "SELECT") {
+          scope.clause = "FORMAT";
+          scope.inBetween = false;
+          emitTok(i, "newline", scope.indent);
+          continue;
+        }
+
+        if ((u === "GROUP" || u === "ORDER") && tokens[i + 1]?.kind === "word" && tokens[i + 1]!.upper === "BY") {
+          scope.clause = u;
+          scope.inBetween = false;
+          emitTok(i, "newline", scope.indent);
+          i++;
+          emitTok(i, "space");
+          continue;
+        }
+
+        const jEnd = joinEndIndex(tokens, i);
+        if (jEnd >= 0) {
+          scope.clause = "JOIN";
+          scope.inBetween = false;
+          emitTok(i, "newline", scope.indent);
+          while (i < jEnd) {
+            i++;
+            emitTok(i, "space");
+          }
+          continue;
+        }
+
+        if (scope.clause === "WHERE" || scope.clause === "HAVING") {
+          if (u === "BETWEEN") {
+            scope.inBetween = true;
+          } else if (u === "AND") {
+            if (scope.inBetween) {
+              scope.inBetween = false;
+            } else {
+              emitTok(i, "newline", scope.indent + 2);
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    emitTok(i, "normal");
+  }
+
+  const formatted = parts.join("");
+  if (!map || map.length === 0) return { sql: formatted, map: [] };
+
+  if (tokens.length === 0) {
+    return { sql: formatted, map: map.map((m) => ({ ...m, start: 0, end: 0 })) };
+  }
+
+  const startMap = new Int32Array(sql.length + 1);
+  const endMap = new Int32Array(sql.length + 1);
+  const firstStart = tokens[0]!.start;
+  for (let p = 0; p < firstStart; p++) {
+    startMap[p] = outStarts[0]!;
+    endMap[p] = 0;
+  }
+  endMap[firstStart] = 0;
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tok = tokens[k]!;
+    const os = outStarts[k]!;
+    const oe = outEnds[k]!;
+    for (let p = tok.start; p < tok.end; p++) {
+      startMap[p] = os + (p - tok.start);
+      endMap[p + 1] = os + (p - tok.start) + 1;
+    }
+    const nextStart = k + 1 < tokens.length ? tokens[k + 1]!.start : sql.length;
+    const nextOutStart = k + 1 < tokens.length ? outStarts[k + 1]! : outLen;
+    for (let p = tok.end; p < nextStart; p++) {
+      startMap[p] = nextOutStart;
+      endMap[p + 1] = oe;
+    }
+  }
+  startMap[sql.length] = outLen;
+  endMap[sql.length] = outLen;
+
+  const clampOrig = (v: number): number => (Number.isFinite(v) ? Math.max(0, Math.min(sql.length, Math.trunc(v))) : 0);
+  const remapped = map.map((m) => {
+    const rawStart = clampOrig(m.start);
+    const rawEnd = Math.max(rawStart, clampOrig(m.end));
+    const s = startMap[rawStart]!;
+    const e = rawStart === rawEnd ? s : Math.min(outLen, Math.max(s, endMap[rawEnd]!));
+    return { ...m, start: s, end: e };
+  });
+
+  return { sql: formatted, map: remapped };
+}
+
+/** Pretty-print ClickHouse SQL onto clean, indented lines. */
+export function formatSql(sql: string): string {
+  return formatSqlWithMap(sql).sql;
+}
+
+// ---- Cell & Table formatting ------------------------------------------------
+
+const sanitizeInline = (s: string): string => s.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+
+function formatBytesCell(bytes: Uint8Array): string {
+  const shown = Math.min(bytes.length, 16);
+  let hex = "0x";
+  for (let i = 0; i < shown; i++) hex += bytes[i]!.toString(16).padStart(2, "0");
+  return bytes.length > 16 ? `${hex}… (${bytes.length} B)` : hex;
+}
+
+function formatNestedCell(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  return formatCell(value);
+}
+
+/** Format any ClickHouse cell value cleanly for human display. */
+export function formatCell(value: unknown): string {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "string") return sanitizeInline(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return "NaN";
+    if (Object.is(value, -0)) return "-0";
+    return String(value);
+  }
+  if (value instanceof Uint8Array) return formatBytesCell(value);
+  if (Array.isArray(value)) return `[${value.map(formatNestedCell).join(", ")}]`;
+  if (value instanceof Map) {
+    return `{${[...value.entries()].map(([k, v]) => `${formatNestedCell(k)}: ${formatNestedCell(v)}`).join(", ")}}`;
+  }
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if ("toISOString" in obj && typeof obj["toISOString"] === "function") {
+      return sanitizeInline((obj as { toISOString(): string }).toISOString());
+    }
+    if (obj.toString !== Object.prototype.toString && typeof obj.toString === "function") {
+      return sanitizeInline(String(obj));
+    }
+    return `{${Object.entries(obj).map(([k, v]) => `${k}: ${formatNestedCell(v)}`).join(", ")}}`;
+  }
+  return sanitizeInline(String(value));
+}
+
+export interface TablePreviewOptions {
+  readonly maxRows?: number;
+  readonly showTypes?: boolean;
+  readonly maxColWidth?: number;
+}
+
+export interface PreviewableTable {
+  readonly numRows: number;
+  readonly columns: readonly ResultColumn[];
+  readonly meta: ResultMeta;
+  col(name: never): { get(row: number): unknown };
+}
+
+function isRightAligned(dtype: ChDtype): boolean {
+  let cur = dtype;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality") cur = cur.inner;
+  return cur.kind === "int" || cur.kind === "float" || cur.kind === "decimal";
+}
+
+const truncateCell = (s: string, max: number): string => (s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`);
+
+function formatElapsed(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2).replace(/\.?0+$/, "")} s`;
+  return `${ms >= 100 ? Math.round(ms) : trimZero(ms.toFixed(1))} ms`;
+}
+
+/** Render a human-readable columnar table preview with warning banner, ClickHouse types, aligned columns, and summary footer. */
+export function formatTablePreview(table: PreviewableTable, options?: TablePreviewOptions): string {
+  const maxRows = Math.max(0, options?.maxRows ?? 10);
+  const showTypes = options?.showTypes !== false;
+  const maxColWidth = Math.max(4, options?.maxColWidth ?? 48);
+  const lines: string[] = [];
+
+  if (table.meta.complete === false) {
+    lines.push(`WARNING: INCOMPLETE RESULT — truncated at ${table.numRows} row${table.numRows === 1 ? "" : "s"} (more rows exist; reason: limit).`);
+  } else if (table.meta.complete === "unknown") {
+    const modes = table.meta.incomplete?.reason === "overflow" ? table.meta.incomplete.modes.join(", ") : "unknown";
+    lines.push(`WARNING: COMPLETENESS UNKNOWN — server overflow mode(s) [${modes}] may have truncated this result.`);
+  }
+
+  const colCount = table.columns.length;
+  const shown = Math.min(table.numRows, maxRows);
+
+  if (colCount > 0) {
+    const headers = table.columns.map((c) => truncateCell(c.name, maxColWidth));
+    const types = showTypes ? table.columns.map((c) => truncateCell(c.typeText, maxColWidth)) : [];
+    const right = table.columns.map((c) => isRightAligned(c.dtype));
+    const cols = table.columns.map((c) => table.col(c.name as never));
+    const body: string[][] = Array.from({ length: shown }, (_, r) =>
+      cols.map((c) => truncateCell(formatCell(c.get(r)), maxColWidth)),
+    );
+    const widths = headers.map((h, ci) => {
+      let w = Math.max(1, h.length, showTypes ? types[ci]!.length : 0);
+      for (let r = 0; r < shown; r++) w = Math.max(w, body[r]![ci]!.length);
+      return w;
+    });
+    const renderRow = (cells: readonly string[]): string =>
+      cells.map((cell, ci) => (right[ci] ? cell.padStart(widths[ci]!) : cell.padEnd(widths[ci]!))).join(" │ ");
+
+    lines.push(renderRow(headers));
+    if (showTypes) lines.push(renderRow(types));
+    lines.push(widths.map((w) => "─".repeat(w)).join("─┼─"));
+    for (const row of body) lines.push(renderRow(row));
+  }
+
+  if (table.numRows === 0) {
+    lines.push("(0 rows)");
+  } else if (table.numRows > shown) {
+    const more = table.numRows - shown;
+    lines.push(`… +${more} more row${more === 1 ? "" : "s"}`);
+  }
+
+  const footer: string[] = [
+    `${table.numRows} row${table.numRows === 1 ? "" : "s"} × ${colCount} col${colCount === 1 ? "" : "s"}`,
+    table.meta.complete === true ? "complete" : table.meta.complete === false ? "incomplete (limit)" : "completeness unknown",
+  ];
+  if (table.meta.cache && table.meta.cache !== "none") footer.push(`cache: ${table.meta.cache}`);
+  const stats = table.meta.stats;
+  if (stats?.elapsedMs !== undefined) footer.push(formatElapsed(stats.elapsedMs));
+  if (stats?.rowsRead !== undefined && stats?.bytesRead !== undefined) {
+    footer.push(`${formatHumanCount(stats.rowsRead)} rows read (${formatHumanBytes(stats.bytesRead)})`);
+  } else if (stats?.rowsRead !== undefined) {
+    footer.push(`${formatHumanCount(stats.rowsRead)} rows read`);
+  } else if (stats?.bytesRead !== undefined) {
+    footer.push(`${formatHumanBytes(stats.bytesRead)} read`);
+  }
+  lines.push(footer.join(" · "));
+
+  return lines.join("\n");
+}
+
+// ---- Frame, Expr & Compiled summaries ---------------------------------------
+
+function formatRType(rt: RType): string {
+  if (!rt.text) return rt.kind === "any" ? "Any" : rt.kind === "opaque" ? "Opaque" : rt.kind;
+  return rt.nullable && !rt.text.startsWith("Nullable(") ? `Nullable(${rt.text})` : rt.text;
+}
+
+function formatDurationShort(d: Duration): string {
+  if (d.kind === "calendar") return d.months % 12 === 0 ? `${d.months / 12}y` : d.months % 3 === 0 ? `${d.months / 3}q` : `${d.months}mo`;
+  const ns = BigInt(d.ns);
+  const units: readonly [bigint, string][] = [
+    [604_800_000_000_000n, "w"], [86_400_000_000_000n, "d"], [3_600_000_000_000n, "h"],
+    [60_000_000_000n, "m"], [1_000_000_000n, "s"], [1_000_000n, "ms"], [1_000n, "us"],
+  ];
+  for (const [unit, suffix] of units) if (ns % unit === 0n) return `${ns / unit}${suffix}`;
+  return `${ns}ns`;
+}
+
+function planSteps(root: PlanNode): string[] {
+  const steps: string[] = [];
+  let cur: PlanNode | undefined = root;
+  while (cur) {
+    switch (cur.kind) {
+      case "scan": steps.push(`${cur.database}.${cur.table}`); cur = undefined; break;
+      case "view": steps.push(`view(${cur.database}.${cur.name})`); cur = undefined; break;
+      case "inline": steps.push(`inline(${cur.columns.length} cols)`); cur = undefined; break;
+      case "rawQuery": steps.push("query(...)"); cur = undefined; break;
+      case "filter": steps.push("filter"); cur = cur.source; break;
+      case "project": {
+        const names = cur.exprs.map(([n]) => n);
+        const label = names.length <= 3 ? names.join(", ") : `${names.length} cols`;
+        steps.push(`${cur.mode}(${label})`);
+        cur = cur.source;
+        break;
+      }
+      case "drop": steps.push(`drop(${cur.names.length <= 3 ? cur.names.join(", ") : `${cur.names.length} cols`})`); cur = cur.source; break;
+      case "rename": steps.push(`rename(${cur.pairs.length})`); cur = cur.source; break;
+      case "aggregate":
+        steps.push("agg");
+        if (cur.bucket) steps.push(`resample(${formatDurationShort(cur.bucket.every)})`);
+        else if (cur.keys.length > 0) steps.push(`groupBy(${cur.keys.map(([n]) => n).join(", ")})`);
+        cur = cur.source;
+        break;
+      case "distinct": steps.push("distinct"); cur = cur.source; break;
+      case "sort": steps.push("sortBy"); cur = cur.source; break;
+      case "limit": steps.push(`limit(${cur.n}${cur.offset ? `, offset: ${cur.offset}` : ""})`); cur = cur.source; break;
+      case "limitBy": steps.push(`limitBy(${cur.n}, by: ${cur.by.join(", ")})`); cur = cur.source; break;
+      case "join":
+        steps.push(cur.how === "left" || cur.how === "semi" || cur.how === "anti" ? `${cur.how}Join(${cur.on.join(", ")})` : `join(${cur.how}${cur.on.length ? `, ${cur.on.join(", ")}` : ""})`);
+        cur = cur.left;
+        break;
+      case "asofJoin": steps.push(`asofJoin(${cur.time[0]})`); cur = cur.left; break;
+      case "union": steps.push(`union(${cur.inputs.length})`); cur = cur.inputs[0]; break;
+      case "latestBy": steps.push("latestBy"); cur = cur.source; break;
+      case "annotate": steps.push("withRoles"); cur = cur.source; break;
+      case "expect": steps.push(`expect(${cur.laws.length})`); cur = cur.source; break;
+    }
+  }
+  steps.reverse();
+  if (steps.length > 10) {
+    return [...steps.slice(0, 2), `… (+${steps.length - 8} steps)`, ...steps.slice(-6)];
+  }
+  return steps;
+}
+
+export interface FrameLike {
+  readonly node: PlanNode;
+  readonly cols: readonly Col[];
+  readonly [FRAME_META]?: () => { readonly totalOrder: boolean; readonly attached: boolean };
+}
+
+/** Render a compact human summary of a lazy `Frame` (schema count, order, pipeline chain, and ClickHouse column types). */
+export function formatFrameSummary(frame: FrameLike): string {
+  const meta = frame[FRAME_META]?.();
+  const tags: string[] = [
+    frame.cols.length ? `${frame.cols.length} col${frame.cols.length === 1 ? "" : "s"}` : "dynamic schema",
+  ];
+  if (meta !== undefined) tags.push(meta.totalOrder ? "total order" : "arbitrary order");
+  if (meta?.attached) tags.push("attached");
+
+  const lines: string[] = [
+    `Frame (${tags.join(" · ")})`,
+    `  ${planSteps(frame.node).join(" -> ")}`,
+  ];
+
+  if (frame.cols.length > 0) {
+    const shown = frame.cols.slice(0, 8).map((c) => `${c.name}: ${formatRType(c.rt)}`);
+    if (frame.cols.length > 8) shown.push(`… (+${frame.cols.length - 8} more)`);
+    lines.push(`  cols: ${shown.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+export interface ExprLike {
+  readonly node: Node;
+  readonly grain: Grain;
+  readonly rt: RType;
+}
+
+/** Render a compact human summary of an `Expr` / `Agg` (`Expr<UInt32 | row>`, `Expr<Nullable(Float64) | agg>`). */
+export function formatExprSummary(expr: ExprLike): string {
+  return `Expr<${formatRType(expr.rt)} | ${expr.grain}>`;
+}
+
+export interface CompiledLike {
+  readonly sql: string;
+  readonly params: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
+  readonly unbound?: readonly { readonly name: string; readonly type: string; readonly required: boolean }[];
+}
+
+function formatParamVal(type: string, value: unknown): string {
+  if (typeof value === "string" && /^-?\d+$/.test(value)) {
+    const inner = type.replace(/^Nullable\((.*)\)$/, "$1");
+    try {
+      if (inner === "Date" || inner === "Date32") return JSON.stringify(civilDate(BigInt(value)).text);
+      const dt64 = /^DateTime64\((\d)/.exec(inner);
+      if (dt64) return JSON.stringify(instantISO(BigInt(value), Number(dt64[1])));
+      if (inner.startsWith("DateTime")) return JSON.stringify(instantISO(BigInt(value), 0));
+    } catch { /* fall back to raw canonical value */ }
+  }
+  const text = typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null
+    ? JSON.stringify(value)
+    : Array.isArray(value)
+      ? JSON.stringify(value)
+      : formatCell(value);
+  return truncateCell(text, 120);
+}
+
+/** Render a compiled query with pretty-printed SQL and a compact `Params:` section when bound parameters exist. */
+export function formatCompiledSummary(compiled: CompiledLike): string {
+  const lines: string[] = [formatSql(compiled.sql)];
+  if (compiled.params.length > 0) {
+    lines.push("Params:");
+    for (const p of compiled.params) {
+      lines.push(`  ${p.name} (${p.type}) = ${formatParamVal(p.type, p.value)}`);
+    }
+  }
+  if (compiled.unbound && compiled.unbound.length > 0) {
+    lines.push(`Unbound: ${compiled.unbound.map((u) => `${u.name} (${u.type}${u.required ? "" : ", optional"})`).join(", ")}`);
+  }
+  return lines.join("\n");
+}

@@ -5,6 +5,7 @@
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { fnName, ident, illFormed, paramName } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
+import { INSPECT, formatExprSummary } from "./format.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
@@ -1278,6 +1279,10 @@ export class Ex {
   /** Descending sort key for `sortBy` and `orderBy` (§5.2, decision 0080). */
   desc(options?: unknown) {
     return makeSortSpec(this, "desc", options);
+  }
+
+  [INSPECT](): string {
+    return formatExprSummary(this);
   }
 }
 

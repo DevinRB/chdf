@@ -50,6 +50,7 @@ import { inferRoles } from "./infer.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
 import { Ex, Placeholder, lit, row, type Node } from "./expr.ts";
+import { formatTablePreview } from "./format.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities } from "./probe.ts";
@@ -236,20 +237,7 @@ const isoOf = (v: object): string | undefined =>
 
 /** Render a human-readable table for `show()`, highlighting any non-complete result prominently (§9.5). */
 function formatTableForShow(table: ResultTable): string {
-  const lines: string[] = [];
-  if (table.meta.complete === false) lines.push(`WARNING: INCOMPLETE RESULT — truncated at ${table.numRows} row${table.numRows === 1 ? "" : "s"} (more rows exist; reason: limit).`);
-  else if (table.meta.complete === "unknown") lines.push(`WARNING: COMPLETENESS UNKNOWN — server overflow mode(s) [${table.meta.incomplete?.reason === "overflow" ? table.meta.incomplete.modes.join(", ") : "unknown"}] may have truncated this result.`);
-  const headers = table.columns.map((c) => c.name), cols = table.columns.map((c) => table.col(c.name as never));
-  const fmt = (v: unknown): string =>
-    v === null ? "NULL"
-    : typeof v === "object" && v !== null ? isoOf(v) ?? (v.toString !== Object.prototype.toString ? String(v) : JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x)))
-    : String(v);
-  const grid: string[][] = [headers, ...Array.from({ length: table.numRows }, (_, r) => cols.map((c) => fmt(c.get(r))))];
-  const widths = headers.map((_, ci) => Math.max(...grid.map((row) => row[ci]!.length)));
-  const render = (row: readonly string[]) => row.map((cell, ci) => cell.padEnd(widths[ci]!)).join(" | ");
-  lines.push(render(headers), widths.map((w) => "-".repeat(w)).join("-+-"), ...grid.slice(1).map(render));
-  if (table.numRows === 0) lines.push("(0 rows)");
-  return lines.join("\n");
+  return formatTablePreview(table, { maxRows: table.numRows });
 }
 
 /** Pull a lightweight CatalogSnapshot from ClickHouse system.tables + system.columns for the given databases. */

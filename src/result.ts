@@ -17,6 +17,7 @@ import { getArrowCodec } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
 import { civilDate, instantISO } from "./dtype.ts";
+import { INSPECT, formatTablePreview } from "./format.ts";
 
 const MAX_SAFE = 9_007_199_254_740_991n;
 const MIN_SAFE = -9_007_199_254_740_991n;
@@ -88,6 +89,10 @@ export class DecimalValueImpl implements DecimalValue {
     const split = digits.length - this.scale;
     return `${neg ? "-" : ""}${digits.slice(0, split)}.${digits.slice(split)}`;
   }
+
+  [INSPECT](): string {
+    return `Decimal(${this.toString()})`;
+  }
 }
 
 export class InstantValueImpl implements InstantValue {
@@ -105,6 +110,14 @@ export class InstantValueImpl implements InstantValue {
   toISOString(): string {
     return instantISO(this.ticks, this.precision);
   }
+
+  toString(): string {
+    return this.toISOString();
+  }
+
+  [INSPECT](): string {
+    return `Instant(${this.toISOString()})`;
+  }
 }
 
 export class DateValueImpl implements DateValue {
@@ -118,11 +131,19 @@ export class DateValueImpl implements DateValue {
   toISOString(): string {
     return civilDate(BigInt(this.days)).text;
   }
+
+  toString(): string {
+    return this.toISOString();
+  }
+
+  [INSPECT](): string {
+    return `Date(${this.toISOString()})`;
+  }
 }
 
 strict(DecimalValueImpl.prototype, { toString: 0 });
-strict(InstantValueImpl.prototype, { toISOString: 0 });
-strict(DateValueImpl.prototype, { toISOString: 0 });
+strict(InstantValueImpl.prototype, { toISOString: 0, toString: 0 });
+strict(DateValueImpl.prototype, { toISOString: 0, toString: 0 });
 
 /** Read a 128- or 256-bit integer from little-endian 64-bit limbs. */
 export function readWide(limbs: BigUint64Array, row: number, limbsPerValue: 2 | 4, signed: boolean): bigint {
@@ -423,9 +444,17 @@ export class TableImpl {
     this.#state.detached = true;
     return Object.freeze([...buffers]);
   }
+
+  toString(): string {
+    return this.#state.detached ? "Table (detached)" : formatTablePreview(this as never, { maxRows: 10 });
+  }
+
+  [INSPECT](): string {
+    return this.#state.detached ? "Table (detached)" : formatTablePreview(this as never, { maxRows: 10 });
+  }
 }
 
-strict(TableImpl.prototype, { col: 1, rows: 0, toArrow: 0, detach: 0 });
+strict(TableImpl.prototype, { col: 1, rows: 0, toArrow: 0, detach: 0, toString: 0 });
 
 /** Strip `LowCardinality(...)` recursively so schema drift ignores encoding wrappers (§6.2). */
 export function stripLowCardinality(typeText: string): string {
