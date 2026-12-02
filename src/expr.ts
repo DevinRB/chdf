@@ -1468,8 +1468,22 @@ const named = (kind: "unique" | "notNull", field: "keys" | "columns") => (...col
 export const law = freeze({
   unique: named("unique", "keys"),
   notNull: named("notNull", "columns"),
-  /** At the granularity of time unless `"sequence"` is asked for, which is the stricter of the two (spec §8.2). */
-  causal: takes("law.causal", "1 granularity", (options?: { granularity?: unknown }) => freeze({ law: freeze({ kind: "causal", granularity: choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES) }) })),
+  /** At the granularity of time unless `"sequence"` is asked for, which is the stricter of the two (spec §8.2; decision 0099). */
+  causal: takes("law.causal", "1 granularity allowLookahead", (options?: { granularity?: unknown; allowLookahead?: unknown }) => {
+    const granularity = choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES);
+    let allowLookahead: readonly string[] | undefined;
+    if (options?.allowLookahead !== undefined) {
+      if (!Array.isArray(options.allowLookahead)) fail("E-TYPE", "law.causal allowLookahead must be an array of column names.");
+      const cols = options.allowLookahead.map(ident);
+      const seen = new Set<string>();
+      for (const col of cols) {
+        if (seen.has(col)) fail("E-DUPCOL", `law.causal allowLookahead specifies duplicate column ${JSON.stringify(col)}.`);
+        seen.add(col);
+      }
+      if (cols.length) allowLookahead = freeze([...cols].sort());
+    }
+    return freeze({ law: freeze({ kind: "causal", granularity, ...(allowLookahead ? { allowLookahead } : {}) }) });
+  }),
 });
 
 /** The number of rows, as a reduction (S3). */

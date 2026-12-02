@@ -1,0 +1,24 @@
+-- ci-hindsight: For each workflow run, how did its trailing 3-run mean compare to the next run's duration in hindsight?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .assign(prev3_mean_s: duration_s.mean().window({ by: [workflow], frame: { kind: 'rows', n: 3, orderBy: [created_at.asc(), id.asc()] }, kind: 'roll', minPeriods: 0, support: 'joint' }), next_duration_s: duration_s.shift(-1, by: [workflow], orderBy: [created_at.asc(), id.asc()]))
+--     .assign(hindsight_delta_s: next_duration_s.sub(duration_s))
+--     .select(id: id, workflow: workflow, created_at: created_at, duration_s: duration_s, prev3_mean_s: prev3_mean_s, next_duration_s: next_duration_s, hindsight_delta_s: hindsight_delta_s)
+--     .sortBy(workflow.asc(), created_at.asc(), id.asc())
+--     .expect([{ atLeast: 'proved', law: { allowLookahead: ['hindsight_delta_s', 'next_duration_s'], granularity: 'time', kind: 'causal' } }])
+-- plan 89b83efdc3a9fc4bddf715462548a40b
+SELECT _chdf_1.`_chdf_a0` AS `id`, _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a2` AS `created_at`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `prev3_mean_s`, _chdf_1.`_chdf_a5` AS `next_duration_s`, (_chdf_1.`_chdf_a5` - _chdf_1.`_chdf_a3`) AS `hindsight_delta_s` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`created_at` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS `_chdf_a4`, leadInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `_chdf_a5` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST
+-- on the fixture:
+--   id	workflow	created_at	duration_s	prev3_mean_s	next_duration_s	hindsight_delta_s
+--   101	ci	2026-11-21 09:00:00	48	48	52	4
+--   102	ci	2026-11-21 11:00:00	52	50	70	18
+--   103	ci	2026-11-22 08:00:00	70	56.666666666666664	50	-20
+--   104	ci	2026-11-22 13:00:00	50	57.333333333333336	62	12
+--   110	ci	2026-11-23 10:00:00	62	60.666666666666664	49	-13
+--   111	ci	2026-11-25 08:00:00	49	53.666666666666664	\N	\N
+--   108	dependabot-updates	2026-11-24 07:00:00	55	55	53	-2
+--   109	dependabot-updates	2026-11-24 07:00:00	53	54	\N	\N
+--   105	dogfood	2026-11-23 06:00:00	30	30	34	4
+--   106	dogfood	2026-11-24 06:00:00	34	32	\N	\N

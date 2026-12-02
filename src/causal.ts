@@ -99,6 +99,58 @@ function provesJoinBound(
   return false;
 }
 
+interface TaintVia {
+  readonly from: string;
+  readonly path: NodePath;
+  readonly verb: number;
+  readonly origins: readonly CausalFinding[];
+}
+
+interface ColTaint {
+  readonly direct: readonly CausalFinding[];
+  readonly via: readonly TaintVia[];
+}
+
+const findingKey = (f: CausalFinding): string => `${f.verb}\0${f.path.join(".")}\0${f.reason}`;
+
+function dedupFindings(list: readonly CausalFinding[]): readonly CausalFinding[] {
+  if (list.length <= 1) return list;
+  const seen = new Set<string>();
+  const out: CausalFinding[] = [];
+  for (const f of list) {
+    const k = findingKey(f);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(f);
+  }
+  return out;
+}
+
+function originsOf(taint: ColTaint): readonly CausalFinding[] {
+  const all: CausalFinding[] = [...taint.direct];
+  for (const v of taint.via) all.push(...v.origins);
+  return dedupFindings(all);
+}
+
+function mergeTaint(a: ColTaint | undefined, b: ColTaint | undefined): ColTaint | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const direct = dedupFindings([...a.direct, ...b.direct]);
+  const viaSeen = new Set<string>();
+  const via: TaintVia[] = [];
+  for (const v of [...a.via, ...b.via]) {
+    const k = `${v.from}\0${v.verb}\0${v.path.join(".")}`;
+    if (viaSeen.has(k)) continue;
+    viaSeen.add(k);
+    via.push(v);
+  }
+  return { direct, via };
+}
+
+function addDirect(existing: ColTaint | undefined, findings: readonly CausalFinding[]): ColTaint {
+  return mergeTaint(existing, { direct: dedupFindings(findings), via: [] })!;
+}
+
 interface NodeState {
   readonly facts: Facts;
   readonly proof: Proof;
@@ -107,6 +159,10 @@ interface NodeState {
   readonly boundedCols: ReadonlySet<string>;
   /** True when this node is a time-collapsed un-bucketed aggregate (for Check 5). */
   readonly wholeSample: boolean;
+  /** Forward look-ahead taint attached to each column on this node (decision 0099). */
+  readonly colTaint: ReadonlyMap<string, ColTaint>;
+  /** Taint from active sortBy keys; enforced if a downstream limit/limitBy selects rows by it. */
+  readonly sortTaint: readonly TaintVia[];
 }
 
 export interface CausalResult {
@@ -117,10 +173,12 @@ export interface CausalResult {
 export interface CausalOptions {
   readonly asOf?: string;
   readonly granularity?: "time" | "sequence";
+  readonly allowLookahead?: readonly string[];
 }
 
 /**
- * Run all six causal checks of spec §8.2 over `root`.
+ * Run all six causal checks of spec §8.2 over `root`, with optional column-scoped
+ * `allowLookahead` overrides and forward taint propagation (decision 0099).
  * `scanInfo(database, table)` supplies the initial columns and declared roles of each scan leaf.
  */
 export function checkCausalPlan(
@@ -130,6 +188,8 @@ export function checkCausalPlan(
 ): CausalResult {
   const granularity: "time" | "sequence" = options?.granularity ?? "time";
   const explicitAsOf = options?.asOf;
+  const allowedList = options?.allowLookahead?.length ? [...new Set(options.allowLookahead)].sort() : [];
+  const allowed = new Set<string>(allowedList);
 
   const assumptionSet = new Set<string>();
   const assume = (text: string): void => {
@@ -146,8 +206,17 @@ export function checkCausalPlan(
   };
 
   const violations: CausalFinding[] = [];
+  const seenViolation = new Set<string>();
+  const pushFinding = (finding: CausalFinding): void => {
+    const k = findingKey(finding);
+    if (seenViolation.has(k)) return;
+    seenViolation.add(k);
+    violations.push(finding);
+  };
+  const makeFinding = (path: NodePath, verb: number, reason: string): CausalFinding =>
+    Object.freeze({ path: Object.freeze([...path]), verb, reason });
   const violate = (path: NodePath, verb: number, reason: string): void => {
-    violations.push(Object.freeze({ path: Object.freeze([...path]), verb, reason }));
+    pushFinding(makeFinding(path, verb, reason));
   };
 
   const opaque: NodePath[] = [];
@@ -156,6 +225,7 @@ export function checkCausalPlan(
   };
 
   if (explicitAsOf !== undefined) assume(`asOf: ${quote(explicitAsOf)}`);
+  if (allowedList.length > 0) assume(`allowLookahead: [${allowedList.map(quote).join(", ")}]`);
 
   /** Timeline columns on a frame (explicit asOf if present, plus annotated eventTime & knownAt). */
   const timelineOf = (state: NodeState): ReadonlySet<string> => {
@@ -214,8 +284,52 @@ export function checkCausalPlan(
     }
   };
 
+  /** Collect every column name referenced inside `expr` (matching `side` when specified). Iterative for L13. */
+  const exprRefs = (expr: Node, side?: "left" | "right" | "rightOrBare"): Set<string> => {
+    const out = new Set<string>();
+    const stack: Node[] = [expr];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      if (n.kind === "col") {
+        const match =
+          side === undefined
+            ? n.side === undefined
+            : side === "rightOrBare"
+              ? n.side === "right" || n.side === undefined
+              : n.side === side;
+        if (match) out.add(n.name);
+        continue;
+      }
+      if (n.kind === "shift") {
+        stack.push(n.arg);
+        for (const b of n.by) stack.push(b);
+        for (const k of n.orderBy) stack.push(k.expr);
+        continue;
+      }
+      if (n.kind === "window") {
+        stack.push(n.body);
+        for (const b of n.scope.by) stack.push(b);
+        if (n.scope.kind === "cum") {
+          for (const k of n.scope.orderBy) stack.push(k.expr);
+        } else if (n.scope.kind === "roll") {
+          if (n.scope.frame.kind === "rows") for (const k of n.scope.frame.orderBy) stack.push(k.expr);
+          else stack.push(n.scope.frame.on);
+        }
+        continue;
+      }
+      walkChildren(n, [], (child) => { stack.push(child); });
+    }
+    return out;
+  };
+
   /** Walk an expression tree for opaque nodes, forward reads (Check 1), whole-sample over() (Check 5), and sequence range frames (Check 6). */
-  const walkExpr = (expr: Node, path: NodePath, verb: number, inputState: NodeState): void => {
+  const walkExpr = (
+    expr: Node,
+    path: NodePath,
+    verb: number,
+    inputState: NodeState,
+    report: (p: NodePath, v: number, r: string) => void = violate,
+  ): void => {
     const timeline = timelineOf(inputState);
     const checkOrder = (
       first: { readonly expr: Node; readonly dir: "asc" | "desc" } | undefined,
@@ -226,9 +340,9 @@ export function checkCausalPlan(
       recordEventTime: boolean,
     ): boolean => {
       const firstCol = colOf(first?.expr)?.name;
-      if (first?.dir === "desc") { violate(at, verb, descMsg); return false; }
+      if (first?.dir === "desc") { report(at, verb, descMsg); return false; }
       if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
-        violate(at, verb, `${label} ordered by ${quote(firstCol)} rather than the frame's time column ${nonTimeVerb} future rows.`);
+        report(at, verb, `${label} ordered by ${quote(firstCol)} rather than the frame's time column ${nonTimeVerb} future rows.`);
         return false;
       }
       if (recordEventTime && firstCol !== undefined && timeline.has(firstCol)) {
@@ -244,7 +358,7 @@ export function checkCausalPlan(
         return;
       }
       if (node.kind === "shift") {
-        if (node.n < 0) violate(at, verb, `shift(${node.n}) reads ${-node.n} row(s) forward.`);
+        if (node.n < 0) report(at, verb, `shift(${node.n}) reads ${-node.n} row(s) forward.`);
         else if (node.n > 0) checkOrder(node.orderBy[0], at, `shift(${node.n})`, `shift(${node.n}) over a descending order reads forward in time.`, "can read", true);
         visit(node.arg, [...at, "arg"]);
         node.by.forEach((b, i) => visit(b, [...at, "by", i]));
@@ -257,13 +371,13 @@ export function checkCausalPlan(
           const collectLeaves = (n: Node, p: NodePath): void => {
             if (n.kind !== "agg") { walkChildren(n, p, collectLeaves); return; }
             if (!RANKED.test(n.kernel)) {
-              violate(at, verb, `over() feeds a whole-partition aggregate (${n.kernel}) into a row-level output, reading future rows.`);
+              report(at, verb, `over() feeds a whole-partition aggregate (${n.kernel}) into a row-level output, reading future rows.`);
             } else if (
               checkOrder(n.options.orderBy?.[0], p, `${n.kernel}()`, `${n.kernel}() over a descending order reads future rows.`, "reads", false) &&
               granularity === "sequence" &&
               (n.kernel === "rank" || n.kernel === "denseRank")
             ) {
-              violate(p, verb, `${n.kernel}() groups same-timestamp peers together; with granularity "sequence", use rowNumber() on a total order.`);
+              report(p, verb, `${n.kernel}() groups same-timestamp peers together; with granularity "sequence", use rowNumber() on a total order.`);
             }
           };
           collectLeaves(node.body, [...at, "body"]);
@@ -272,9 +386,9 @@ export function checkCausalPlan(
         } else if (scope.frame.kind === "time") {
           const onCol = colOf(scope.frame.on)?.name;
           if (granularity === "sequence") {
-            violate(at, verb, 'roll({ window }) is a time-range frame that includes same-timestamp peers (S17); with granularity "sequence", use a row frame roll({ rows }) on a total order.');
+            report(at, verb, 'roll({ window }) is a time-range frame that includes same-timestamp peers (S17); with granularity "sequence", use a row frame roll({ rows }) on a total order.');
           } else if (timeline.size > 0 && onCol !== undefined && !timeline.has(onCol)) {
-            violate(at, verb, `roll({ window }) on ${quote(onCol)} does not align with the frame's time column.`);
+            report(at, verb, `roll({ window }) on ${quote(onCol)} does not align with the frame's time column.`);
           } else if (onCol !== undefined && timeline.has(onCol)) {
             const et = annotated(inputState.facts, "eventTime");
             if (et === onCol) assume(`eventTime: ${quote(et)}`);
@@ -296,6 +410,43 @@ export function checkCausalPlan(
     visit(expr, path);
   };
 
+  /** Emit a global violation when a row-selecting/partitioning operator reads a tainted column. */
+  const violateTaintedOp = (
+    path: NodePath,
+    verb: number,
+    taint: ColTaint,
+    scopedReason: string,
+  ): void => {
+    if (allowed.size > 0) {
+      violate(path, verb, scopedReason);
+    } else {
+      for (const f of originsOf(taint)) pushFinding(f);
+    }
+  };
+
+  /** Evaluate an output column expression (in project or aggregate measures) and return any resulting ColTaint. */
+  const evalColumnTaint = (
+    outName: string,
+    expr: Node,
+    path: NodePath,
+    verb: number,
+    src: NodeState,
+    preserveIdentity: boolean,
+  ): ColTaint | undefined => {
+    const direct: CausalFinding[] = [];
+    walkExpr(expr, path, verb, src, (p, v, r) => direct.push(makeFinding(p, v, r)));
+    if (preserveIdentity && direct.length === 0 && colOf(expr)?.name === outName) {
+      return src.colTaint.get(outName);
+    }
+    const via: TaintVia[] = [];
+    for (const ref of exprRefs(expr)) {
+      const t = src.colTaint.get(ref);
+      if (t) via.push({ from: ref, path, verb, origins: originsOf(t) });
+    }
+    if (direct.length === 0 && via.length === 0) return undefined;
+    return { direct: dedupFindings(direct), via };
+  };
+
   /** Check 4: a bucket used as a join or as-of key must be keyed on its end or its knownAt, not its start label. */
   const checkBucketKey = (
     verbKind: "join" | "asofJoin",
@@ -304,13 +455,14 @@ export function checkCausalPlan(
     keyCol: string,
     path: NodePath,
     verb: number,
+    report: (p: NodePath, v: number, r: string) => void,
   ): void => {
     const vi = annotated(facts, "validInterval");
     if (!vi) return;
     if ("column" in vi) {
       assume(`validInterval: ${quote(vi.column)} (${vi.label}, ${durationText(vi.step)})`);
       if (keyCol === vi.column && vi.label === "left") {
-        violate(
+        report(
           path,
           verb,
           `${verbKind}() keys ${side} side on left-labelled bucket ${quote(keyCol)} (bucket start); key on bucket end (label: "right") or knownAt instead.`,
@@ -319,7 +471,7 @@ export function checkCausalPlan(
     } else {
       assume(`validInterval: [${quote(vi[0])}, ${quote(vi[1])}]`);
       if (keyCol === vi[0]) {
-        violate(
+        report(
           path,
           verb,
           `${verbKind}() keys ${side} side on validInterval start ${quote(keyCol)}; key on interval end ${quote(vi[1])} or knownAt instead.`,
@@ -327,6 +479,9 @@ export function checkCausalPlan(
       }
     }
   };
+
+  const EMPTY_TAINT: ReadonlyMap<string, ColTaint> = new Map();
+  const NO_SORT_TAINT: readonly TaintVia[] = [];
 
   /** Bottom-up traversal computing exact per-node Facts and running all checks at each node. */
   const analyze = (node: PlanNode, path: NodePath): NodeState => {
@@ -339,21 +494,21 @@ export function checkCausalPlan(
         }
         const lag = annotated(info.facts, "assumedLag");
         if (lag) recordLag(lag);
-        return { facts: info.facts, proof: NO_PROOF, cols: info.cols, boundedCols: new Set(), wholeSample: false };
+        return { facts: info.facts, proof: NO_PROOF, cols: info.cols, boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
       }
       case "inline": {
         const cols: Col[] = node.columns.map(([name]) => ({ name, rt: { kind: "any", text: "", nullable: false } }));
-        return { facts: NONE, proof: NO_PROOF, cols, boundedCols: new Set(), wholeSample: false };
+        return { facts: NONE, proof: NO_PROOF, cols, boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
       }
       case "view": {
         markOpaque(path);
-        const empty: NodeState = { facts: NONE, proof: NO_PROOF, cols: [], boundedCols: new Set(), wholeSample: false };
+        const empty: NodeState = { facts: NONE, proof: NO_PROOF, cols: [], boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
         node.args.forEach(([, e], i) => walkExpr(e, [...path, "args", i, 1], 0, empty));
         return empty;
       }
       case "rawQuery": {
         markOpaque(path);
-        const empty: NodeState = { facts: NONE, proof: NO_PROOF, cols: [], boundedCols: new Set(), wholeSample: false };
+        const empty: NodeState = { facts: NONE, proof: NO_PROOF, cols: [], boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
         node.parts.forEach((p, i) => { if (typeof p !== "string") walkExpr(p, [...path, "parts", i], 0, empty); });
         return empty;
       }
@@ -361,12 +516,26 @@ export function checkCausalPlan(
         const src = analyze(node.source, [...path, "source"]);
         const facts = step(node, [src.facts]);
         const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
-        node.predicates.forEach((p, i) => walkExpr(p, [...path, "predicates", i], facts.verb, src));
+        node.predicates.forEach((p, i) => {
+          const predPath = [...path, "predicates", i];
+          walkExpr(p, predPath, facts.verb, src);
+          for (const ref of exprRefs(p)) {
+            const t = src.colTaint.get(ref);
+            if (t) {
+              violateTaintedOp(
+                predPath,
+                facts.verb,
+                t,
+                `filter() depends on look-ahead column ${quote(ref)}; row filtering affects all columns and cannot be exempted with column-level allowLookahead (use expect(law.causal(), { assume: true }) for whole-frame hindsight analysis).`,
+              );
+            }
+          }
+        });
         const boundedCols = new Set(src.boundedCols);
         for (const col of src.cols) {
           if (node.predicates.some((p) => bounds(p, col.name))) boundedCols.add(col.name);
         }
-        return { facts, proof, cols: src.cols, boundedCols, wholeSample: src.wholeSample };
+        return { facts, proof, cols: src.cols, boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: src.sortTaint };
       }
       case "project": {
         const src = analyze(node.source, [...path, "source"]);
@@ -379,7 +548,12 @@ export function checkCausalPlan(
               ]
             : node.exprs.map(([name]) => ({ name, rt: { kind: "any" as const, text: "", nullable: false } }));
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
-        node.exprs.forEach(([, e], i) => walkExpr(e, [...path, "exprs", i, 1], facts.verb, src));
+        const colTaint = new Map<string, ColTaint>(node.mode === "assign" ? src.colTaint : []);
+        node.exprs.forEach(([outName, e], i) => {
+          const next = evalColumnTaint(outName, e, [...path, "exprs", i, 1], facts.verb, src, true);
+          if (next) colTaint.set(outName, next);
+          else colTaint.delete(outName);
+        });
         const boundedCols = new Set<string>();
         if (node.mode === "assign") {
           for (const c of src.boundedCols) boundedCols.add(c);
@@ -394,7 +568,7 @@ export function checkCausalPlan(
             if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
           }
         }
-        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample };
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample, colTaint, sortTaint: src.sortTaint };
       }
       case "drop": {
         const src = analyze(node.source, [...path, "source"]);
@@ -403,7 +577,9 @@ export function checkCausalPlan(
         const facts = step(node, [src.facts]);
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
         const boundedCols = new Set([...src.boundedCols].filter((c) => !gone.has(c)));
-        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample };
+        const colTaint = new Map<string, ColTaint>();
+        for (const [col, taint] of src.colTaint) if (!gone.has(col)) colTaint.set(col, taint);
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample, colTaint, sortTaint: src.sortTaint };
       }
       case "rename": {
         const src = analyze(node.source, [...path, "source"]);
@@ -412,7 +588,10 @@ export function checkCausalPlan(
         const facts = step(node, [src.facts]);
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
         const boundedCols = new Set([...src.boundedCols].map((c) => to.get(c) ?? c));
-        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample };
+        const colTaint = new Map<string, ColTaint>();
+        for (const [col, taint] of src.colTaint) colTaint.set(to.get(col) ?? col, taint);
+        const sortTaint = src.sortTaint.map((s) => ({ ...s, from: to.get(s.from) ?? s.from }));
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample, colTaint, sortTaint };
       }
       case "aggregate": {
         const src = analyze(node.source, [...path, "source"]);
@@ -423,9 +602,41 @@ export function checkCausalPlan(
           ...node.measures.map(([name]) => ({ name, rt: { kind: "any" as const, text: "", nullable: false } })),
         ];
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
-        if (node.bucket) walkExpr(node.bucket.on, [...path, "bucket", "on"], facts.verb, src);
-        node.keys.forEach(([, e], i) => walkExpr(e, [...path, "keys", i, 1], facts.verb, src));
-        node.measures.forEach(([, e], i) => walkExpr(e, [...path, "measures", i, 1], facts.verb, src));
+        if (node.bucket) {
+          const bPath = [...path, "bucket", "on"];
+          walkExpr(node.bucket.on, bPath, facts.verb, src);
+          for (const ref of exprRefs(node.bucket.on)) {
+            const t = src.colTaint.get(ref);
+            if (t) {
+              violateTaintedOp(
+                bPath,
+                facts.verb,
+                t,
+                `resample() bucket depends on look-ahead column ${quote(ref)}; time bucketing affects all groups and cannot be exempted with column-level allowLookahead.`,
+              );
+            }
+          }
+        }
+        node.keys.forEach(([keyName, e], i) => {
+          const kPath = [...path, "keys", i, 1];
+          walkExpr(e, kPath, facts.verb, src);
+          for (const ref of exprRefs(e)) {
+            const t = src.colTaint.get(ref);
+            if (t) {
+              violateTaintedOp(
+                kPath,
+                facts.verb,
+                t,
+                `groupBy() key ${quote(keyName)} depends on look-ahead column ${quote(ref)}; grouping partitions all measures and cannot be exempted with column-level allowLookahead (use expect(law.causal(), { assume: true }) for whole-frame hindsight grouping).`,
+              );
+            }
+          }
+        });
+        const colTaint = new Map<string, ColTaint>();
+        node.measures.forEach(([measName, e], i) => {
+          const next = evalColumnTaint(measName, e, [...path, "measures", i, 1], facts.verb, src, false);
+          if (next) colTaint.set(measName, next);
+        });
         // An un-bucketed aggregate that drops eventTime/knownAt from its group keys collapses the whole sample across time (Check 5).
         const keyCols = new Set(node.keys.map(([, e]) => colOf(e)?.name).filter((n): n is string => n !== undefined));
         const srcEt = annotated(src.facts, "eventTime");
@@ -441,14 +652,42 @@ export function checkCausalPlan(
           const inner = colOf(e)?.name;
           if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
         }
-        return { facts, proof, cols: outCols, boundedCols, wholeSample };
+        return { facts, proof, cols: outCols, boundedCols, wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "latestBy": {
         const src = analyze(node.source, [...path, "source"]);
         const facts = step(node, [src.facts]);
         const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
-        node.key.forEach((k, i) => walkExpr(k, [...path, "key", i], facts.verb, src));
-        node.orderBy.forEach((k, i) => walkExpr(k.expr, [...path, "orderBy", i, "expr"], facts.verb, src));
+        node.key.forEach((k, i) => {
+          const kPath = [...path, "key", i];
+          walkExpr(k, kPath, facts.verb, src);
+          for (const ref of exprRefs(k)) {
+            const t = src.colTaint.get(ref);
+            if (t) {
+              violateTaintedOp(
+                kPath,
+                facts.verb,
+                t,
+                `latestBy() key depends on look-ahead column ${quote(ref)}; row deduplication affects all columns and cannot be exempted with column-level allowLookahead.`,
+              );
+            }
+          }
+        });
+        node.orderBy.forEach((k, i) => {
+          const oPath = [...path, "orderBy", i, "expr"];
+          walkExpr(k.expr, oPath, facts.verb, src);
+          for (const ref of exprRefs(k.expr)) {
+            const t = src.colTaint.get(ref);
+            if (t) {
+              violateTaintedOp(
+                oPath,
+                facts.verb,
+                t,
+                `latestBy() orderBy depends on look-ahead column ${quote(ref)}; row deduplication affects all columns and cannot be exempted with column-level allowLookahead.`,
+              );
+            }
+          }
+        });
         // Check 3: every de-duplication must be bounded by asOf / knownAt.
         const ka = annotated(src.facts, "knownAt");
         const et = annotated(src.facts, "eventTime");
@@ -470,7 +709,7 @@ export function checkCausalPlan(
             "latestBy() deduplicates rows without an asOf or knownAt upper bound; future revisions can fold into earlier rows.",
           );
         }
-        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample };
+        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "join":
       case "asofJoin": {
@@ -481,12 +720,13 @@ export function checkCausalPlan(
         const once = node.kind === "join" && (node.validate || meets(node, right.proof, right.facts) !== undefined);
         const facts = step(node, [left.facts, right.facts], taken, once);
         const onSet = new Set(node.on);
-        const added =
+        const addedPairs: (readonly [string, Col])[] =
           node.kind === "join" && (node.how === "semi" || node.how === "anti")
             ? []
             : right.cols
                 .filter((c) => !onSet.has(c.name))
-                .map((c) => ({ ...c, name: taken(c.name) ? c.name + node.rightSuffix : c.name }));
+                .map((c) => [c.name, { ...c, name: taken(c.name) ? c.name + node.rightSuffix : c.name }] as const);
+        const added = addedPairs.map(([, c]) => c);
         const extra =
           node.kind === "asofJoin" && node.validate
             ? [{ name: node.validate.statusAs, rt: { kind: "enum" as const, text: "Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)", nullable: false } }]
@@ -494,34 +734,109 @@ export function checkCausalPlan(
         const outCols: Col[] = [...left.cols, ...added, ...extra];
         const proof = prove(node, [left.proof, right.proof], [left.facts, right.facts], outCols, facts.verb);
 
-        // Walk join expressions for opaque nodes.
-        if (node.kind === "join") {
-          node.where.forEach((w, i) => walkExpr(w, [...path, "where", i], facts.verb, left));
-        } else {
-          if (node.tieBreak !== "unique") {
-            node.tieBreak.forEach((k, i) => walkExpr(k.expr, [...path, "tieBreak", i, "expr"], facts.verb, right));
+        // A left join whose right side matches at most once (asofJoin or unique/validated join) preserves left rows
+        // untouched: look-ahead from the right side only taints the added right-side columns (decision 0099).
+        const isLeftPreserving = node.how === "left" && (node.kind === "asofJoin" || once);
+        const rightAddedNames = [...added.map((c) => c.name), ...extra.map((c) => c.name)];
+        const colTaint = new Map<string, ColTaint>(left.colTaint);
+        for (const [srcRightName, outRightCol] of addedPairs) {
+          const rt = right.colTaint.get(srcRightName);
+          if (rt) colTaint.set(outRightCol.name, rt);
+        }
+
+        const joinReport = (p: NodePath, v: number, reason: string, scopeToRight = true): void => {
+          if (scopeToRight && isLeftPreserving && rightAddedNames.length > 0) {
+            const finding = makeFinding(p, v, reason);
+            for (const colName of rightAddedNames) {
+              colTaint.set(colName, addDirect(colTaint.get(colName), [finding]));
+            }
+          } else {
+            violate(p, v, reason);
           }
-          if (node.validate) walkExpr(node.validate.valid, [...path, "validate", "valid"], facts.verb, right);
+        };
+
+        const reportTaintedJoinKey = (p: NodePath, ref: string, taint: ColTaint, what: string): void => {
+          if (isLeftPreserving && rightAddedNames.length > 0) {
+            const via: TaintVia = { from: ref, path: p, verb: facts.verb, origins: originsOf(taint) };
+            for (const colName of rightAddedNames) {
+              colTaint.set(colName, mergeTaint(colTaint.get(colName), { direct: [], via: [via] })!);
+            }
+          } else {
+            violateTaintedOp(
+              p,
+              facts.verb,
+              taint,
+              `${node.kind}() ${what} depends on look-ahead column ${quote(ref)}; row-filtering or duplicating joins cannot be exempted with column-level allowLookahead.`,
+            );
+          }
+        };
+
+        // Walk join expressions for opaque nodes and tainted column references.
+        for (const k of node.on) {
+          const lt = left.colTaint.get(k);
+          if (lt) reportTaintedJoinKey(path, k, lt, `join key ${quote(k)}`);
+          const rt = right.colTaint.get(k);
+          if (rt) reportTaintedJoinKey(path, k, rt, `right join key ${quote(k)}`);
+        }
+        if (node.kind === "join") {
+          node.where.forEach((w, i) => {
+            const wPath = [...path, "where", i];
+            walkExpr(w, wPath, facts.verb, left);
+            for (const ref of exprRefs(w, "left")) {
+              const t = left.colTaint.get(ref);
+              if (t) reportTaintedJoinKey(wPath, ref, t, "where predicate");
+            }
+            for (const ref of exprRefs(w, "right")) {
+              const t = right.colTaint.get(ref);
+              if (t) reportTaintedJoinKey(wPath, ref, t, "where predicate");
+            }
+          });
+        } else {
+          const lt = left.colTaint.get(node.time[0]);
+          if (lt) reportTaintedJoinKey(path, node.time[0], lt, `left time column ${quote(node.time[0])}`);
+          const rt = right.colTaint.get(node.time[1]);
+          if (rt) reportTaintedJoinKey(path, node.time[1], rt, `right time column ${quote(node.time[1])}`);
+          if (node.tieBreak !== "unique") {
+            node.tieBreak.forEach((k, i) => {
+              const tPath = [...path, "tieBreak", i, "expr"];
+              walkExpr(k.expr, tPath, facts.verb, right);
+              for (const ref of exprRefs(k.expr, "rightOrBare")) {
+                const t = right.colTaint.get(ref);
+                if (t) reportTaintedJoinKey(tPath, ref, t, "tieBreak");
+              }
+            });
+          }
+          if (node.validate) {
+            const vPath = [...path, "validate", "valid"];
+            walkExpr(node.validate.valid, vPath, facts.verb, right);
+            for (const ref of exprRefs(node.validate.valid, "rightOrBare")) {
+              const t = right.colTaint.get(ref);
+              if (t) {
+                const via: TaintVia = { from: ref, path: vPath, verb: facts.verb, origins: originsOf(t) };
+                colTaint.set(node.validate.statusAs, mergeTaint(colTaint.get(node.validate.statusAs), { direct: [], via: [via] })!);
+              }
+            }
+          }
         }
 
         // Check 1: forward asofJoin looks ahead in time.
         if (node.kind === "asofJoin" && node.direction === "forward") {
-          violate(path, facts.verb, 'asofJoin({ direction: "forward" }) reads future right-side rows.');
+          joinReport(path, facts.verb, 'asofJoin({ direction: "forward" }) reads future right-side rows.', true);
         }
 
         // Check 4: bucket keys must use bucket end or knownAt, not start label.
         for (const k of node.on) {
-          checkBucketKey(node.kind, "left", left.facts, k, path, facts.verb);
-          checkBucketKey(node.kind, "right", right.facts, k, path, facts.verb);
+          checkBucketKey(node.kind, "left", left.facts, k, path, facts.verb, (p, v, r) => joinReport(p, v, r, true));
+          checkBucketKey(node.kind, "right", right.facts, k, path, facts.verb, (p, v, r) => joinReport(p, v, r, true));
         }
         if (node.kind === "asofJoin") {
-          checkBucketKey("asofJoin", "left", left.facts, node.time[0], path, facts.verb);
-          checkBucketKey("asofJoin", "right", right.facts, node.time[1], path, facts.verb);
+          checkBucketKey("asofJoin", "left", left.facts, node.time[0], path, facts.verb, (p, v, r) => joinReport(p, v, r, true));
+          checkBucketKey("asofJoin", "right", right.facts, node.time[1], path, facts.verb, (p, v, r) => joinReport(p, v, r, true));
         }
 
         // Check 5: whole-sample aggregate feeding a row-level output.
         if (!left.wholeSample && right.wholeSample) {
-          violate(path, facts.verb, `${node.kind}() joins a whole-sample aggregate onto a row-level frame, leaking future rows.`);
+          joinReport(path, facts.verb, `${node.kind}() joins a whole-sample aggregate onto a row-level frame, leaking future rows.`, true);
         } else if (left.wholeSample && !right.wholeSample) {
           violate(path, facts.verb, `${node.kind}() joins a row-level frame onto a whole-sample aggregate, leaking future rows.`);
         }
@@ -536,13 +851,14 @@ export function checkCausalPlan(
         if (rKnownAt) {
           assume(`knownAt: ${quote(rKnownAt.column)}${rKnownAt.offset ? ` (+${durationText(rKnownAt.offset)})` : ""}`);
           if (rKnownAt.collapsed) {
-            violate(path, facts.verb, `Joined right input's knownAt ${quote(rKnownAt.column)} has collapsed revisions (unbounded deduplication).`);
+            joinReport(path, facts.verb, `Joined right input's knownAt ${quote(rKnownAt.column)} has collapsed revisions (unbounded deduplication).`, true);
           }
           if (!lAsOf) {
-            violate(
+            joinReport(
               path,
               facts.verb,
               `Joined right input declares knownAt ${quote(rKnownAt.column)}, but left input has no annotated eventTime/knownAt or asOf column to bound it against.`,
+              true,
             );
           } else if (node.kind === "asofJoin") {
             const ok =
@@ -551,19 +867,21 @@ export function checkCausalPlan(
               node.time[1] === rKnownAt.column &&
               rKnownAt.offset === undefined;
             if (!ok && node.direction !== "forward") {
-              violate(
+              joinReport(
                 path,
                 facts.verb,
                 `asofJoin() matches [${quote(node.time[0])}, ${quote(node.time[1])}], which does not enforce right.knownAt (${quote(rKnownAt.column)}${rKnownAt.offset ? ` + ${durationText(rKnownAt.offset)}` : ""}) <= left.asOf (${quote(lAsOf)}).`,
+                true,
               );
             }
           } else {
             const offsetNs = rKnownAt.offset === undefined ? 0n : fixedNs(rKnownAt.offset);
             if (!provesJoinBound(node, rKnownAt.column, offsetNs, lAsOf)) {
-              violate(
+              joinReport(
                 path,
                 facts.verb,
                 `join() with right input carrying knownAt ${quote(rKnownAt.column)} does not enforce right.knownAt <= left.asOf (${quote(lAsOf)}).`,
+                true,
               );
             }
           }
@@ -571,33 +889,36 @@ export function checkCausalPlan(
           recordLag(rLag);
           const lagNs = BigInt(rLag.ns);
           if (!lAsOf) {
-            violate(
+            joinReport(
               path,
               facts.verb,
               `Joined right input declares assumedLag ${durationText(rLag)}, but left input has no annotated eventTime/knownAt or asOf column to bound it against.`,
+              true,
             );
           } else if (!rEventTime) {
-            violate(path, facts.verb, `Joined right input declares assumedLag ${durationText(rLag)} without an annotated eventTime.`);
+            joinReport(path, facts.verb, `Joined right input declares assumedLag ${durationText(rLag)} without an annotated eventTime.`, true);
           } else if (node.kind === "asofJoin") {
             const ok = node.direction === "backward" && lagNs === 0n && node.time[0] === lAsOf && node.time[1] === rEventTime;
             if (!ok && node.direction !== "forward") {
-              violate(
+              joinReport(
                 path,
                 facts.verb,
                 `asofJoin() matches [${quote(node.time[0])}, ${quote(node.time[1])}], which does not enforce right.eventTime + assumedLag (${durationText(rLag)}) <= left.asOf (${quote(lAsOf)}).`,
+                true,
               );
             }
           } else if (!provesJoinBound(node, rEventTime, lagNs, lAsOf)) {
-            violate(
+            joinReport(
               path,
               facts.verb,
               `join() with right input carrying assumedLag ${durationText(rLag)} does not enforce right.eventTime + ${durationText(rLag)} <= left.asOf (${quote(lAsOf)}).`,
+              true,
             );
           }
         }
 
         const boundedCols = new Set(left.boundedCols);
-        return { facts, proof, cols: outCols, boundedCols, wholeSample: left.wholeSample && right.wholeSample };
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: left.wholeSample && right.wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "union": {
         const inputs = node.inputs.map((inp, i) => analyze(inp, [...path, "inputs", i]));
@@ -605,14 +926,28 @@ export function checkCausalPlan(
         const outCols = inputs[0]!.cols;
         const proof = prove(node, inputs.map((s) => s.proof), inputs.map((s) => s.facts), outCols, facts.verb);
         const boundedCols = new Set([...inputs[0]!.boundedCols].filter((c) => inputs.every((s) => s.boundedCols.has(c))));
-        return { facts, proof, cols: outCols, boundedCols, wholeSample: inputs.every((s) => s.wholeSample) };
+        const colTaint = new Map<string, ColTaint>();
+        for (const inp of inputs) {
+          for (const [col, taint] of inp.colTaint) {
+            colTaint.set(col, mergeTaint(colTaint.get(col), taint)!);
+          }
+        }
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: inputs.every((s) => s.wholeSample), colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "sort": {
         const src = analyze(node.source, [...path, "source"]);
         const facts = step(node, [src.facts]);
         const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
-        node.keys.forEach((k, i) => walkExpr(k.expr, [...path, "keys", i, "expr"], facts.verb, src));
-        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample };
+        const sortTaint: TaintVia[] = [];
+        node.keys.forEach((k, i) => {
+          const kPath = [...path, "keys", i, "expr"];
+          walkExpr(k.expr, kPath, facts.verb, src);
+          for (const ref of exprRefs(k.expr)) {
+            const t = src.colTaint.get(ref);
+            if (t) sortTaint.push({ from: ref, path: kPath, verb: facts.verb, origins: originsOf(t) });
+          }
+        });
+        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint };
       }
       case "annotate": {
         const src = analyze(node.source, [...path, "source"]);
@@ -624,21 +959,95 @@ export function checkCausalPlan(
         }
         const lag = annotated(facts, "assumedLag");
         if (lag) recordLag(lag);
-        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample };
+        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: src.sortTaint };
       }
-      case "distinct":
+      case "distinct": {
+        const src = analyze(node.source, [...path, "source"]);
+        const facts = step(node, [src.facts]);
+        const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
+        if (src.colTaint.size > 0) {
+          if (allowed.size > 0) {
+            const names = [...src.colTaint.keys()].sort().map(quote).join(", ");
+            violate(
+              path,
+              facts.verb,
+              `distinct() deduplicates across look-ahead column(s) ${names}; row deduplication affects all columns and cannot be exempted with column-level allowLookahead (use expect(law.causal(), { assume: true }) for whole-frame hindsight analysis).`,
+            );
+          } else {
+            for (const taint of src.colTaint.values()) {
+              for (const f of originsOf(taint)) pushFinding(f);
+            }
+          }
+        }
+        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: NO_SORT_TAINT };
+      }
       case "limit":
-      case "limitBy":
+      case "limitBy": {
+        const src = analyze(node.source, [...path, "source"]);
+        const facts = step(node, [src.facts]);
+        const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
+        for (const s of src.sortTaint) {
+          if (allowed.size > 0) {
+            violate(
+              path,
+              facts.verb,
+              `${node.kind}() after sorting by look-ahead column ${quote(s.from)} selects rows using future information; row selection cannot be exempted with column-level allowLookahead (use expect(law.causal(), { assume: true }) for whole-frame hindsight analysis).`,
+            );
+          } else {
+            for (const f of s.origins) pushFinding(f);
+          }
+        }
+        if (node.kind === "limitBy") {
+          for (const b of node.by) {
+            const t = src.colTaint.get(b);
+            if (t) {
+              violateTaintedOp(
+                path,
+                facts.verb,
+                t,
+                `limitBy() partitions by look-ahead column ${quote(b)}; row selection affects all columns and cannot be exempted with column-level allowLookahead.`,
+              );
+            }
+          }
+        }
+        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: src.sortTaint };
+      }
       case "expect": {
         const src = analyze(node.source, [...path, "source"]);
         const facts = step(node, [src.facts]);
         const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
-        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample };
+        return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: src.sortTaint };
       }
     }
   };
 
-  analyze(root, []);
+  const rootState = analyze(root, []);
+
+  // Resolve column-level look-ahead taint at the root against `allowLookahead` (decision 0099).
+  for (const col of rootState.cols) {
+    const taint = rootState.colTaint.get(col.name);
+    if (!taint || allowed.has(col.name)) continue;
+    for (const f of taint.direct) pushFinding(f);
+    if (taint.via.length > 0) {
+      if (allowed.size > 0) {
+        for (const v of taint.via) {
+          violate(v.path, v.verb, `Column ${quote(col.name)} (not in allowLookahead) depends on look-ahead column ${quote(v.from)}.`);
+        }
+      } else {
+        for (const v of taint.via) {
+          for (const f of v.origins) pushFinding(f);
+        }
+      }
+    }
+  }
+  for (const s of rootState.sortTaint) {
+    if (allowed.has(s.from) || rootState.colTaint.has(s.from)) continue;
+    if (allowed.size > 0) {
+      violate(s.path, s.verb, `sortBy() orders by look-ahead column ${quote(s.from)}, which is not listed in allowLookahead.`);
+    } else {
+      for (const f of s.origins) pushFinding(f);
+    }
+  }
 
   const certificate: CausalCertificate = Object.freeze({
     ok: violations.length === 0 && opaque.length === 0,

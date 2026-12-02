@@ -466,6 +466,10 @@ export type Measure =
       readonly unitColumn?: string;
       readonly qualifiedBy?: readonly string[];
       readonly unitMultiplier?: number;
+    }
+  | {
+      /** Retracts an earlier measure role in `withRoles` (mirroring `{ enabled: false }` on `Dimension`), leaving the column unroled (§8.1, decision 0099). */
+      readonly kind: "none";
     };
 
 /**
@@ -547,11 +551,18 @@ export interface FrameRoles {
   readonly dropped: readonly RoleDrop[];
 }
 
-export interface CausalCheckOptions {
+export interface CausalCheckOptions<Col extends string = string> {
   /** The decision time each row is checked against. Defaults to the frame's event time. */
-  readonly asOf?: string;
+  readonly asOf?: Col;
   /** "sequence" rejects time-range frames, which include same-timestamp peers (S17). */
   readonly granularity?: "time" | "sequence";
+  /**
+   * Output columns explicitly permitted to read future rows (for example, hindsight targets,
+   * oracle benchmarks, or counterfactual regret). Non-exempt columns, filters, group keys,
+   * and row-filtering joins that depend on look-ahead remain violations. Recorded in `assumptions`
+   * (decision 0099).
+   */
+  readonly allowLookahead?: readonly Col[];
 }
 
 export interface CausalFinding {
@@ -569,7 +580,7 @@ export interface CausalFinding {
 export interface CausalCertificate {
   readonly ok: boolean;
   readonly granularity: "time" | "sequence";
-  /** Every declared or inferred role, and every `assumedLag`, the result relies on. */
+  /** Every declared or inferred role, `assumedLag`, and `allowLookahead` exemption the result relies on. */
   readonly assumptions: readonly string[];
   readonly violations: readonly CausalFinding[];
   /** Nodes the check could not see into: `fn.*`, `aggFn.*`, `sql`. */
@@ -582,7 +593,12 @@ export interface CausalCertificate {
 export type Law =
   | { readonly kind: "unique"; readonly keys: readonly Ident[] }
   | { readonly kind: "notNull"; readonly columns: readonly Ident[] }
-  | { readonly kind: "causal"; readonly granularity: "time" | "sequence" };
+  | {
+      readonly kind: "causal";
+      readonly granularity: "time" | "sequence";
+      /** Output columns explicitly permitted to read future rows; canonically sorted without duplicates, omitted when empty (decision 0099). */
+      readonly allowLookahead?: readonly Ident[];
+    };
 
 /**
  * How strongly a claim holds.
@@ -1782,8 +1798,11 @@ export declare const law: {
   unique<const K extends string>(...keys: readonly [K, ...K[]]): LawSpec<K>;
   /** These columns hold no NULL. At least one column. */
   notNull<const K extends string>(...columns: readonly [K, ...K[]]): LawSpec<K>;
-  /** `checkCausal` passes (§8.2). */
-  causal(options?: { readonly granularity?: "time" | "sequence" }): LawSpec;
+  /** `checkCausal` passes (§8.2). Optional `allowLookahead` lists output columns permitted to read future rows (decision 0099). */
+  causal<const K extends string = never>(options?: {
+    readonly granularity?: "time" | "sequence";
+    readonly allowLookahead?: readonly K[];
+  }): LawSpec<K>;
 };
 
 /**
@@ -2614,7 +2633,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
   sql(options?: { readonly codec?: Codec; readonly now?: string; readonly rewrites?: boolean }): CompiledQuery;
   toIR(): Plan;
   advise(): readonly Advisory[];
-  checkCausal(options?: CausalCheckOptions): CausalCertificate;
+  checkCausal(options?: CausalCheckOptions<keyof S & string>): CausalCertificate;
   roles(): FrameRoles;
   /** Everything this plan relies on without proof (§8.3). */
   ledger(): Ledger;

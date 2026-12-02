@@ -1308,9 +1308,24 @@ function compileFrameDetails(
   }));
 
   const advisories = boundFr.advise();
-  const causal = boundFr.checkCausal();
-  const roles = boundFr.roles();
   const info = boundFr.info();
+  const outColNames = new Set(info.fields.map((f) => f.name));
+  const declaredCausal = [...compiled.ledger.laws]
+    .reverse()
+    .map((entry) => entry.law)
+    .find(
+      (l): l is Extract<typeof l, { readonly kind: "causal" }> =>
+        l.kind === "causal" && (!l.allowLookahead || l.allowLookahead.every((c) => outColNames.has(c))),
+    );
+  const causal = boundFr.checkCausal(
+    declaredCausal
+      ? {
+          granularity: declaredCausal.granularity,
+          ...(declaredCausal.allowLookahead ? { allowLookahead: declaredCausal.allowLookahead } : {}),
+        }
+      : undefined,
+  );
+  const roles = boundFr.roles();
   const planIr = boundFr.toIR();
   const irVersion = planIr.irVersion;
   const canonicalPlanJson = canonicalize(planIr as unknown as Parameters<typeof canonicalize>[0]);

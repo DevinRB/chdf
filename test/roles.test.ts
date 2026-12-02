@@ -741,3 +741,89 @@ test("CORE 0015 (§8, §8.1): companion columns (currencyColumn, unitColumn, qua
   assert.doesNotThrow(() => base.groupBy("entity").agg((r) => ({ n: r.amt.count(), u: r.amt.nunique() })));
   assert.doesNotThrow(() => base.select((r) => ({ w: r.amt.sum().over({ by: ["entity", "ccy", "uom", "basis"] }) })));
 });
+
+test("§8.1, §8.3 [fixture]: withRoles({ measures: [[col, { kind: 'none' }]] }) retracts measure guards for exploratory overrides and records an assumed ledger entry (decision 0099)", () => {
+  const guarded = tableRef("m", "portfolio", {
+    entity: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ccy: t.String,
+    bal: t.Float64,
+    spread: t.Float64,
+    px: t.Float64,
+    fee: t.Float64,
+    qty: t.Float64,
+    amt: t.Float64,
+  }).withRoles({
+    entityKeys: ["entity"],
+    eventTime: "ts",
+    measures: [
+      ["bal", { kind: "snapshot", entityKey: ["entity"] }],
+      ["spread", { kind: "nonAdditive", reason: "credit spread" }],
+      ["px", { kind: "ratio", numerator: "fee", denominator: "qty" }],
+      ["amt", { kind: "additive", currencyColumn: "ccy" }],
+    ],
+  });
+
+  // Before retraction, all four throw E-ROLE on invalid aggregations.
+  assert.equal(refusal(() => guarded.agg((r) => ({ s: r.bal.sum() })))?.code, "E-ROLE");
+  assert.equal(refusal(() => guarded.agg((r) => ({ m: r.spread.mean() })))?.code, "E-ROLE");
+  assert.equal(refusal(() => guarded.agg((r) => ({ m: r.px.mean() })))?.code, "E-ROLE");
+  assert.equal(refusal(() => guarded.agg((r) => ({ s: r.amt.sum() })))?.code, "E-ROLE");
+
+  // Retracting via { kind: "none" } clears those measure roles without recording drops, unlocks diagnostic aggs,
+  // and records an explicit `assumed` ledger entry for each cleared measure.
+  const cleared = guarded.withRoles({
+    measures: [
+      ["bal", { kind: "none" }],
+      ["spread", { kind: "none" }],
+      ["px", { kind: "none" }],
+      ["amt", { kind: "none" }],
+    ],
+  });
+  assert.equal(cleared.roles().roles.measures, undefined);
+  assert.equal(cleared.roles().dropped.length, 0);
+  const agg = cleared.agg((r) => ({
+    rawBal: r.bal.sum(),
+    rawSpread: r.spread.mean(),
+    rawPx: r.px.mean(),
+    rawAmt: r.amt.sum(),
+  }));
+  assert.doesNotThrow(() => agg.sql());
+  const entries = agg.ledger().entries;
+  for (const col of ["bal", "spread", "px", "amt"]) {
+    assert.ok(
+      entries.some((e) => e.verdict === "assumed" && e.source === "role" && e.what.includes(`cleared measure role on ${JSON.stringify(col)} (kind: "none")`)),
+      `ledger records retraction on ${col}`,
+    );
+  }
+
+  // Round-trips identically through serialized IR and catalog.frame().
+  const snap = snapshot(NONE, NONE);
+  const plain = tableRef("m", "trades", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    t2: t.DateTime64(3, "UTC"),
+    t3: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    qty: t.Float64,
+    fee: t.Float64,
+    px: t.Float64,
+    bal: t.Float64,
+    acct: t.String,
+    venue: t.String,
+  })
+    .withRoles({ measures: [["bal", { kind: "snapshot", entityKey: ["acct"] }]] })
+    .withRoles({ measures: [["bal", { kind: "none" }]] })
+    .agg((r) => ({ total: r.bal.sum() }));
+  const reloaded = (catalog(snap) as unknown as { frame(plan: unknown): { ledger(): unknown; sql(): { sql: string } } }).frame(
+    loadPlan(JSON.parse(JSON.stringify(plain.toIR())), { mode: "safe" }),
+  );
+  assert.deepEqual(reloaded.ledger(), plain.ledger());
+  assert.equal(reloaded.sql().sql, plain.sql().sql);
+
+  // { kind: "none" } is never allowed as an inferred role in a catalog snapshot.
+  assert.match(
+    refusal(() => catalog(snapshot({ inferred: { measures: [["bal", { kind: "none" }]] }, annotated: {} }, NONE)))!.message,
+    /has inferred role cleared measure, which cannot be inferred/,
+  );
+});

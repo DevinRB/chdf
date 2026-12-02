@@ -91,11 +91,12 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
   const ch = await connect({ url, snapshot, budget: { maxScanRows: 50_000_000 } });
   ```
 
-- **Compile-time causality, uniqueness, and role-safe roll-ups.** Provenance and static proofs propagate across joins, windows, and aggregations (L12), recording every proved law and unproved assumption in `ledger()`:
+- **Compile-time causality, uniqueness, and role-safe roll-ups.** Provenance and static proofs propagate across joins, windows, and aggregations (L12), with explicit overrides (such as `allowLookahead` for hindsight analysis) recorded in `ledger()`:
 
   ```ts
   import { law, rollup } from "chdf";
   const checked = frame.expect(law.unique("id")).expect(law.causal());
+  const hindsight = frame.expect(law.causal({ allowLookahead: ["nextPrice", "regret"] }));
   const byType = byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(num) / sum(den), not avg(avg)
   ```
 

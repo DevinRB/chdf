@@ -417,6 +417,31 @@ db.default.stock
   .limit(10)`,
       },
       {
+        id: "hindsight-override",
+        label: "Hindsight override",
+        description: "Exempt intentional oracle columns with allowLookahead while proving features causal",
+        code: `// Counterfactual ("if I had known tomorrow's price..."):
+// \`ma5\` is proved causal; \`nextPrice\` and \`regret\` are explicitly exempted via allowLookahead
+// and recorded in Provenance -> Ledger. Leaking \`nextPrice\` into \`ma5\` would still fail E-LAW.
+db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.eq("AAPL"),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .assign((r) => ({
+    ma5: r.price.mean().roll({ rows: 5, by: "symbol", orderBy: "date" }),
+    nextPrice: r.price.shift(-1, { by: "symbol", orderBy: "date" }),
+  }))
+  .assign((r) => ({
+    regret: r.nextPrice.sub(r.price),
+  }))
+  .select("date", "price", "ma5", "nextPrice", "regret")
+  .sortBy(desc("date"))
+  .limit(10)
+  .expect(law.causal({ allowLookahead: ["nextPrice", "regret"] }))`,
+      },
+      {
         id: "exact-std",
         label: "Try exact.std() (Int256)",
         description: "Overflow-free Int256 standard deviation on uk_price_paid",

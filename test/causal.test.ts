@@ -10,17 +10,20 @@ import {
   aggFn,
   catalog,
   ChdfError,
+  count,
   desc,
   expr,
   fn,
   law,
   loadPlan,
   param,
+  parseSource,
   rank,
   rowNumber,
   sql,
   t,
   tableRef,
+  toSource,
   type CatalogSnapshot,
   type Roles,
 } from "../src/index.ts";
@@ -148,7 +151,7 @@ test("§8.2 check 2 [fixture]: joined input's knownAt <= left.asOf, including ac
   // Explicit asOf names the left decision time column since goodAsof dropped knownAt (eventTime is still "ts").
   assert.equal(chainedGood.checkCausal({ asOf: "known_at" }).ok, true);
   // Unknown asOf column raises E-NAME.
-  assert.equal(code(() => goodAsof.checkCausal({ asOf: "no_such_col" })), "E-NAME");
+  assert.equal(code(() => goodAsof.checkCausal({ asOf: "no_such_col" as never })), "E-NAME");
 });
 
 test("§8.2 check 3 [fixture]: every de-duplication (latestBy) is bounded by asOf / knownAt", () => {
@@ -347,4 +350,230 @@ test("§8.2 [fixture]: dogfood report checks causality on its own time-dependent
   assert.equal(byId.get("ci-latest")?.cert.ok, false);
   assert.equal(byId.get("opened-weeks")?.cert.ok, false);
   assert.ok((byId.get("opened-weeks")?.cert.opaque.length ?? 0) > 0);
+});
+
+test("§8.2, §8.3, L15 [fixture]: allowLookahead exempts intentional hindsight columns while catching leakage into non-exempt columns via taint propagation (decision 0099)", () => {
+  // Counterfactual analysis: causal features (ma5, signal) alongside intentional oracle/regret columns.
+  const counterfactual = trades
+    .assign((r) => ({
+      ma5: r.px.mean().roll({ rows: 5, by: "sym", orderBy: ["ts", "seq"] }),
+      nextPx: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }),
+      bestFuturePx: r.px.max().over({ by: "sym" }),
+    }))
+    .assign((r) => ({
+      signal: r.px.gt(r.ma5),
+      optimalAction: r.nextPx.gt(r.px),
+      regret: r.nextPx.sub(r.px),
+    }));
+
+  // Without allowLookahead, checkCausal fails and law.causal refuses E-LAW with allowLookahead suggestion.
+  assert.equal(counterfactual.checkCausal().ok, false);
+  assert.throws(
+    () => counterfactual.expect(law.causal()).sql(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-LAW" && /allowLookahead/.test(err.suggestion ?? ""),
+  );
+
+  // Listing all hindsight columns passes checkCausal and records canonically sorted allowLookahead in assumptions.
+  const cert = counterfactual.checkCausal({ allowLookahead: ["regret", "nextPx", "bestFuturePx", "optimalAction"] });
+  assert.equal(cert.ok, true);
+  assert.equal(cert.violations.length, 0);
+  assert.ok(cert.assumptions.includes('allowLookahead: ["bestFuturePx", "nextPx", "optimalAction", "regret"]'));
+
+  // Missing any derived hindsight column fails with an explicit taint violation naming the leaking column.
+  const missingDerived = counterfactual.checkCausal({ allowLookahead: ["nextPx", "bestFuturePx", "optimalAction"] });
+  assert.equal(missingDerived.ok, false);
+  assert.ok(missingDerived.violations.some((v) => /Column "regret" \(not in allowLookahead\) depends on look-ahead column "nextPx"/.test(v.reason)));
+
+  // Accidental leakage from nextPx into a non-exempt decision column (`signal`) is caught immediately.
+  const leakySignal = trades
+    .assign((r) => ({
+      ma5: r.px.mean().roll({ rows: 5, by: "sym", orderBy: ["ts", "seq"] }),
+      nextPx: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }),
+    }))
+    .assign((r) => ({
+      signal: r.nextPx.gt(r.ma5),
+      regret: r.nextPx.sub(r.px),
+    }));
+  const leakyCert = leakySignal.checkCausal({ allowLookahead: ["nextPx", "regret"] });
+  assert.equal(leakyCert.ok, false);
+  assert.ok(leakyCert.violations.some((v) => /Column "signal" \(not in allowLookahead\) depends on look-ahead column "nextPx"/.test(v.reason)));
+  assert.equal(code(() => leakySignal.expect(law.causal({ allowLookahead: ["nextPx", "regret"] })).sql()), "E-LAW");
+
+  // Multi-hop taint chain still catches leakage even when intermediate columns are dropped.
+  const multiHop = trades
+    .assign((r) => ({ nextPx: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }) }))
+    .assign((r) => ({ mid: r.nextPx.add(1) }))
+    .assign((r) => ({ signal: r.mid.mul(2), regret: r.nextPx.sub(r.px) }))
+    .select("sym", "ts", "px", "signal", "regret");
+  const multiCert = multiHop.checkCausal({ allowLookahead: ["regret"] });
+  assert.equal(multiCert.ok, false);
+  assert.ok(multiCert.violations.some((v) => /Column "signal" \(not in allowLookahead\) depends on look-ahead column "mid"/.test(v.reason)));
+
+  // Dropping intermediate look-ahead column (`nextPx`) when only exempt `regret` depends on it passes cleanly.
+  const droppedIntermediate = counterfactual.select("sym", "ts", "px", "ma5", "signal", "regret");
+  assert.equal(droppedIntermediate.checkCausal({ allowLookahead: ["regret"] }).ok, true);
+
+  // Overwriting a tainted column cleanly clears its taint; rename preserves taint under the new name.
+  const overwritten = trades
+    .assign((r) => ({ x: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }) }))
+    .assign((r) => ({ x: r.px.add(1) }));
+  assert.equal(overwritten.checkCausal().ok, true);
+
+  const renamed = trades
+    .assign((r) => ({ nextPx: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }) }))
+    .rename({ nextPx: "futurePx" });
+  assert.equal(renamed.checkCausal({ allowLookahead: ["futurePx"] }).ok, true);
+  assert.equal(renamed.checkCausal().ok, false);
+
+  // law.causal({ allowLookahead }) proves, sorts canonically for L15 planHash equality, audits in ledger(), and round-trips IR/source.
+  const lawA = counterfactual.expect(law.causal({ allowLookahead: ["regret", "nextPx", "bestFuturePx", "optimalAction"] }));
+  const lawB = counterfactual.expect(law.causal({ allowLookahead: ["bestFuturePx", "nextPx", "optimalAction", "regret"] }));
+  assert.equal(lawA.sql().planHash, lawB.sql().planHash);
+  const led = lawA.ledger();
+  assert.deepEqual(led.laws, [
+    {
+      law: { kind: "causal", granularity: "time", allowLookahead: ["bestFuturePx", "nextPx", "optimalAction", "regret"] },
+      verdict: "proved",
+    },
+  ]);
+  assert.ok(
+    led.entries.some((e) => e.verdict === "assumed" && e.source === "law" && e.what.includes('allowLookahead: ["bestFuturePx", "nextPx", "optimalAction", "regret"]')),
+    "ledger records allowLookahead exemption as an assumed entry",
+  );
+
+  // Canonical IR + canonical source round-trip preserves proof and ledger on catalog.frame().
+  const irJson = JSON.stringify(lawA.toIR());
+  const srcText = toSource(lawA.toIR());
+  assert.deepEqual(parseSource(srcText, { mode: "safe" }), loadPlan(irJson, { mode: "safe" }));
+  const snap: CatalogSnapshot = snapshotOf([
+    table("market", "trades", [
+      ["sym", "String"],
+      ["ts", "DateTime64(3, 'UTC')"],
+      ["known_at", "DateTime64(3, 'UTC')"],
+      ["seq", "UInt64"],
+      ["px", "Float64"],
+      ["qty", "UInt32"],
+    ]),
+  ]);
+  const fromPlan = catalog(snap).frame(loadPlan(irJson, { mode: "safe" }));
+  assert.deepEqual(fromPlan.ledger(), led);
+});
+
+test("§8.2 [fixture]: allowLookahead works across causal aggregations and left-preserving joins, and refuses row-selecting/partitioning leakage (decision 0099)", () => {
+  // Aggregated backtest: causal group keys + exempt hindsight summary measures (including tainted agg.where).
+  const backtest = trades
+    .assign((r) => ({
+      signal: r.px.gt(r.px.mean().roll({ rows: 5, by: "sym", orderBy: ["ts", "seq"] })),
+      nextPx: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }),
+    }))
+    .groupBy(["sym", "signal"])
+    .agg((r) => ({
+      n: count(),
+      avgNextPx: r.nextPx.mean(),
+      avgRegret: r.nextPx.sub(r.px).mean(),
+      winningEntryPx: r.px.mean().where(r.nextPx.gt(r.px)),
+    }));
+  assert.equal(backtest.checkCausal({ allowLookahead: ["avgNextPx", "avgRegret", "winningEntryPx"] }).ok, true);
+  assert.equal(backtest.checkCausal({ allowLookahead: ["avgNextPx", "avgRegret"] }).ok, false);
+  assert.equal(backtest.expect(law.causal({ allowLookahead: ["avgNextPx", "avgRegret", "winningEntryPx"] })).ledger().laws[0]!.verdict, "proved");
+
+  // Grouping by a tainted column affects every group & measure -> refused even with allowLookahead (needs whole-frame { assume: true }).
+  const badGroup = trades
+    .assign((r) => ({ futureUp: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }).gt(r.px) }))
+    .groupBy(["sym", "futureUp"])
+    .agg((r) => ({ avgPx: r.px.mean() }));
+  const cBadGroup = badGroup.checkCausal({ allowLookahead: ["futureUp", "avgPx"] });
+  assert.equal(cBadGroup.ok, false);
+  assert.ok(cBadGroup.violations.some((v) => /groupBy\(\) key "futureUp" depends on look-ahead/.test(v.reason)));
+  assert.equal(badGroup.expect(law.causal(), { assume: true }).ledger().laws[0]!.verdict, "assumed");
+
+  // Filtering, distinct, limit after sorting by tainted column, and limitBy on tainted column cannot be column-exempted.
+  const withNext = trades
+    .assign((r) => ({ nextPx: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }) }))
+    .assign((r) => ({ regret: r.nextPx.sub(r.px) }));
+
+  const filtered = withNext.filter((r) => r.regret.gt(0));
+  const cFilt = filtered.checkCausal({ allowLookahead: ["nextPx", "regret"] });
+  assert.equal(cFilt.ok, false);
+  assert.ok(cFilt.violations.some((v) => /filter\(\) depends on look-ahead column "regret"/.test(v.reason)));
+
+  const deduped = withNext.distinct();
+  assert.equal(deduped.checkCausal({ allowLookahead: ["nextPx", "regret"] }).ok, false);
+
+  // Pure display sortBy(desc("regret")) without limit passes when regret is allowed; adding limit() selects rows by future value -> rejected!
+  assert.equal(withNext.sortBy(desc("regret")).checkCausal({ allowLookahead: ["nextPx", "regret"] }).ok, true);
+  assert.equal(withNext.sortBy(desc("ts")).limit(10).checkCausal({ allowLookahead: ["nextPx", "regret"] }).ok, true);
+  const topRegret = withNext.sortBy(desc("regret")).limit(10);
+  const cTop = topRegret.checkCausal({ allowLookahead: ["nextPx", "regret"] });
+  assert.equal(cTop.ok, false);
+  assert.ok(cTop.violations.some((v) => /limit\(\) after sorting by look-ahead column "regret"/.test(v.reason)));
+
+  // Left forward asofJoin (markout analysis) taints only added right columns; inner forward asofJoin drops rows -> rejected!
+  const markout = trades
+    .assign((r) => ({ ma5: r.px.mean().roll({ rows: 5, by: "sym", orderBy: ["ts", "seq"] }) }))
+    .asofJoin(quotes, {
+      how: "left",
+      on: "sym",
+      time: ["ts", "ts"],
+      direction: "forward",
+      tolerance: "5m",
+      tieBreak: "seq",
+      suffix: "_fwd",
+    })
+    .assign((r) => ({ markout: r.bid.sub(r.px) }))
+    .select("sym", "ts", "px", "ma5", "markout");
+  assert.equal(markout.checkCausal({ allowLookahead: ["markout"] }).ok, true);
+  assert.equal(markout.checkCausal().ok, false);
+
+  const innerFwd = trades
+    .asofJoin(quotes, { how: "inner", on: "sym", time: ["ts", "ts"], direction: "forward", tieBreak: "seq", suffix: "_fwd" })
+    .select("sym", "ts", "px", "bid");
+  assert.equal(innerFwd.checkCausal({ allowLookahead: ["bid"] }).ok, false);
+
+  // Left unique whole-sample benchmark join taints only added right columns; inner join is rejected!
+  const bench = trades.groupBy("sym").agg((r) => ({ periodHigh: r.px.max() }));
+  const leftBench = trades
+    .join(bench, { how: "left", on: "sym" })
+    .assign((r) => ({ missedUpside: r.periodHigh.sub(r.px) }));
+  assert.equal(leftBench.checkCausal({ allowLookahead: ["periodHigh", "missedUpside"] }).ok, true);
+  assert.equal(leftBench.checkCausal({ allowLookahead: ["periodHigh"] }).ok, false);
+
+  const innerBench = trades.join(bench, { how: "inner", on: "sym" });
+  assert.equal(innerBench.checkCausal({ allowLookahead: ["periodHigh"] }).ok, false);
+
+  // Left asofJoin ignoring right.knownAt (restated vs as-reported) taints only right columns.
+  const restated = trades
+    .asofJoin(quotes, { how: "left", on: "sym", time: ["ts", "ts"], tieBreak: "seq", suffix: "_q" })
+    .select("sym", "ts", "px", "bid");
+  assert.equal(restated.checkCausal({ allowLookahead: ["bid"] }).ok, true);
+  assert.equal(restated.checkCausal().ok, false);
+
+  // Opaque nodes (fn.*, sql) inside an allowLookahead column still report opaque[] and set ok: false.
+  const opaqueInAllowed = trades.assign((r) => ({ nextDay: fn.toMonday!(r.ts).as(t.Date) }));
+  const cOpaque = opaqueInAllowed.checkCausal({ allowLookahead: ["nextDay"] });
+  assert.equal(cOpaque.ok, false);
+  assert.equal(cOpaque.opaque.length, 1);
+});
+
+test("§8.2, §8.3 [fixture]: allowLookahead validates column names, rejects duplicates/non-arrays, normalizes empty list, and enforces canonical IR in loadPlan", () => {
+  assert.equal(code(() => trades.checkCausal({ allowLookahead: ["no_such_col" as never] })), "E-NAME");
+  assert.equal(code(() => trades.expect(law.causal({ allowLookahead: ["no_such_col" as never] }))), "E-NAME");
+  assert.equal(code(() => trades.checkCausal({ allowLookahead: ["px", "px"] })), "E-DUPCOL");
+  assert.equal(code(() => law.causal({ allowLookahead: ["px", "px"] })), "E-DUPCOL");
+  assert.equal(code(() => trades.checkCausal({ allowLookahead: "px" as never })), "E-TYPE");
+  assert.equal(code(() => law.causal({ allowLookahead: "px" as never })), "E-TYPE");
+
+  // Empty allowLookahead normalizes to omitted (single canonical IR spelling, L15).
+  assert.equal(trades.expect(law.causal({ allowLookahead: [] })).sql().planHash, trades.expect(law.causal()).sql().planHash);
+
+  // loadPlan rejects empty, unsorted, or duplicate allowLookahead arrays in serialized IR.
+  const baseIr = JSON.parse(JSON.stringify(trades.expect(law.causal({ allowLookahead: ["px", "qty"] })).toIR())) as {
+    irVersion: string;
+    root: { laws: { law: { allowLookahead?: string[] } }[] };
+  };
+  for (const bad of [[], ["qty", "px"], ["px", "px"]]) {
+    const mutated = JSON.parse(JSON.stringify(baseIr));
+    mutated.root.laws[0].law.allowLookahead = bad;
+    assert.equal(code(() => loadPlan(mutated, { mode: "safe" })), "E-IR");
+  }
 });

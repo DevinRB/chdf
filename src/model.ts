@@ -718,6 +718,7 @@ function summarizeImpl(
   if (rollupTargets?.length) {
     const allowedCols = new Set<string>([...byNames, ...framePinned(current)]);
     for (const [colName, role] of rollupTargets) {
+      if (role.kind === "none") continue;
       for (const companion of [...(role.currencyColumn !== undefined ? [role.currencyColumn] : []), ...(role.unitColumn !== undefined ? [role.unitColumn] : []), ...(role.qualifiedBy ?? [])]) {
         if (!allowedCols.has(companion)) {
           fail("E-ROLE", `Measure ${JSON.stringify(colName)} aggregates ${JSON.stringify(colName)}, whose companion column ${JSON.stringify(companion)} is neither a group key nor pinned to a single value.`);
