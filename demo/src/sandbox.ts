@@ -54,7 +54,7 @@ import {
   cacheOf,
   type FrameExecutor,
 } from "../../src/frame.ts";
-import { guide, help } from "../../src/guide.ts";
+import { functionDocs, guide, help, lookupDoc, searchDocs } from "../../src/guide.ts";
 import {
   aggFn,
   ago,
@@ -79,6 +79,7 @@ import {
   rolesOf,
   rollup,
   rowNumber,
+  semanticOverlay,
   sql,
   summarize,
   t,
@@ -1947,4 +1948,132 @@ export async function executeLiveCode(
       error,
     };
   }
+}
+
+// ---- Browser DevTools Console REPL (lazy live connection, 0 B boot I/O) -----
+
+export interface DevToolsContext {
+  readonly getLiveConnection: () => Promise<Connection>;
+  readonly getLastTable: () => Table | null;
+  readonly getLastSql: () => string | null;
+  readonly getLastPlan: () => unknown;
+  readonly getCode: () => string;
+}
+
+/**
+ * Build an interactive `chdf` namespace + top-level globals for the browser DevTools Console.
+ * Offline methods (`sql()`, `toIR()`, `advise()`, `checkCausal()`, `createModel()`, `help()`)
+ * run synchronously with zero network I/O; live terminals (`head()`, `collect()`, `show()`,
+ * `values()`, `describe()`, `estimate()`, `conn.doctor()`) connect lazily on demand.
+ */
+export function createDevToolsRepl(
+  offlineCatalog: Catalog,
+  ctx: DevToolsContext,
+): Readonly<Record<string, unknown>> {
+  const lazyExec: FrameExecutor = {
+    collect(frame, options) {
+      return ctx
+        .getLiveConnection()
+        .then((live) =>
+          (live.attach(frame as never) as unknown as { collect(o?: unknown): Promise<Table> }).collect(
+            options,
+          ),
+        );
+    },
+    terminal(name, frame, args) {
+      if (name === "stream") {
+        return {
+          async *[Symbol.asyncIterator]() {
+            const live = await ctx.getLiveConnection();
+            const attached = live.attach(frame as never) as unknown as {
+              stream(...a: unknown[]): AsyncIterable<Table>;
+            };
+            for await (const batch of attached.stream(...args)) {
+              yield batch;
+            }
+          },
+        };
+      }
+      return ctx.getLiveConnection().then((live) => {
+        const attached = live.attach(frame as never) as unknown as Record<
+          string,
+          (...a: unknown[]) => unknown
+        >;
+        return attached[name]!(...args);
+      });
+    },
+  };
+
+  const lazyDb = wrapDbWithExecutor(offlineCatalog.db, lazyExec);
+  const lazyConn = Object.freeze({
+    db: lazyDb,
+    catalogVersion: offlineCatalog.catalogVersion,
+    info: () => offlineCatalog.info(),
+    table: (database: string, table: string) => offlineCatalog.table(database, table),
+    frame: (plan: Parameters<Catalog["frame"]>[0]) =>
+      attachFrame(offlineCatalog.frame(plan) as unknown as Fr, lazyExec) as unknown as AnyFrame,
+    annotate: (roles: Parameters<Catalog["annotate"]>[0]) => offlineCatalog.annotate(roles),
+    attach: (frame: AnyFrame) => attachFrame(frame as unknown as Fr, lazyExec) as unknown as AnyFrame,
+    doctor: () => ctx.getLiveConnection().then((live) => live.doctor()),
+    query: (q: Parameters<Connection["query"]>[0]) => ctx.getLiveConnection().then((live) => live.query(q)),
+    inline: (rows: Parameters<Connection["inline"]>[0], schema: Parameters<Connection["inline"]>[1]) =>
+      ctx.getLiveConnection().then((live) => live.inline(rows, schema)),
+    view: (name: string, params?: Record<string, unknown>) =>
+      ctx.getLiveConnection().then((live) => live.view(name, params as never)),
+  });
+
+  const api: Record<string, unknown> = {
+    db: lazyDb,
+    conn: lazyConn,
+    t,
+    param,
+    count,
+    desc,
+    asc,
+    lit,
+    ago,
+    when,
+    law,
+    expr,
+    where,
+    rowNumber,
+    rank,
+    denseRank,
+    fn,
+    aggFn,
+    sql,
+    tableRef,
+    catalog: buildCatalog,
+    canonicalize,
+    planHash,
+    loadPlan,
+    rolesOf,
+    ts,
+    exact,
+    toLocal,
+    createModel,
+    defineModel: createModel,
+    summarize,
+    rollup,
+    validateRequest,
+    fromRequest,
+    semanticOverlay,
+    toSource,
+    parseSource,
+    seal,
+    help,
+    guide,
+    functionDocs,
+    lookupDoc,
+    searchDocs,
+  };
+
+  Object.defineProperties(api, {
+    lastTable: { enumerable: true, get: () => ctx.getLastTable() },
+    lastSql: { enumerable: true, get: () => ctx.getLastSql() },
+    lastPlan: { enumerable: true, get: () => ctx.getLastPlan() },
+    code: { enumerable: true, get: () => ctx.getCode() },
+  });
+
+  return Object.freeze(api);
 }

@@ -68,6 +68,7 @@ import {
 } from "./format.ts";
 import { LESSON_PHASES, LESSONS, RECIPES, type Lesson, type Recipe } from "./lessons.ts";
 import {
+  createDevToolsRepl,
   evaluateOffline,
   executeLiveCode,
   sealFramePreview,
@@ -801,6 +802,7 @@ class PlaygroundApp {
     this.#initEditor();
     this.#loadLesson(0, false);
     this.#exposeDebugHook();
+    this.#exposeDevToolsConsole();
   }
 
   #loadCompletedLessons(): Set<string> {
@@ -3620,6 +3622,62 @@ class PlaygroundApp {
       },
     });
     (window as unknown as { __chdfDemo?: unknown }).__chdfDemo = hook;
+  }
+
+  // ---- Browser DevTools Console REPL (`window.chdf` + top-level globals) ----
+
+  #exposeDevToolsConsole(): void {
+    const repl = createDevToolsRepl(offlineCatalog, {
+      getLiveConnection: async () => {
+        if (this.#target === "offline") {
+          throw new Error(
+            "Playground is in Offline Snapshot mode. Switch the target dropdown to ClickHouse Playground or Local ClickHouse to run live queries from DevTools Console.",
+          );
+        }
+        return this.#getLiveConnection();
+      },
+      getLastTable: () => this.#displayTable ?? this.#baseTable,
+      getLastSql: () => this.#compileOutcome?.rawSql ?? null,
+      getLastPlan: () => {
+        const raw = this.#compileOutcome?.canonicalPlanJson;
+        if (!raw) return null;
+        try {
+          return JSON.parse(raw);
+        } catch {
+          return null;
+        }
+      },
+      getCode: () => this.#editor.getValue(),
+    });
+
+    const win = window as unknown as Record<string, unknown>;
+    win["chdf"] = repl;
+
+    // Attach convenient top-level globals without overwriting any existing browser Window properties.
+    const skipTopLevel = new Set(["lastTable", "lastSql", "lastPlan", "code"]);
+    for (const [key, value] of Object.entries(repl)) {
+      if (skipTopLevel.has(key)) continue;
+      if (!(key in win)) {
+        try {
+          win[key] = value;
+        } catch {
+          // Ignore non-configurable browser host properties
+        }
+      }
+    }
+
+    if (typeof console !== "undefined" && typeof console.info === "function") {
+      console.info(
+        [
+          `chdf ${CHDF_VERSION} DevTools Console ready — try:`,
+          '  help("wavg")',
+          '  searchDocs("rolling")',
+          '  db.default.uk_price_paid.filter(r => r.type.eq("detached")).limit(5).sql()',
+          '  await db.default.uk_price_paid.filter(r => r.type.eq("detached")).head(5)',
+          "All DSL helpers, `db`, `conn`, and `chdf.lastTable` are available on `window` and `window.chdf`.",
+        ].join("\n"),
+      );
+    }
   }
 }
 

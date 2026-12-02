@@ -345,6 +345,29 @@ def main() -> None:
             time.sleep(0.15)
             assert page.locator('[data-testid="available-modal"]').is_hidden(), "Available modal did not close on Escape"
             print("[3b] What's Available popup (Active Semantic Model, chdf/guide search, Escape) OK")
+
+            # 3c. DevTools Console REPL (`window.chdf`, `db`, `conn`, `help`, `searchDocs`, zero network on offline compile)
+            devtools_ok = page.evaluate("""() => {
+              const compiled = window.db.default.uk_price_paid
+                .filter((r) => r.type.eq("detached"))
+                .limit(5)
+                .sql();
+              const helpTxt = window.help("wavg");
+              const hits = window.searchDocs("rolling");
+              const model = window.createModel(window.conn, {
+                default: { uk_price_paid: { measures: { n: window.count() } } },
+              });
+              const modSql = window.summarize(model.db.default.uk_price_paid, { by: ["type"], measures: ["n"] }).sql().sql;
+              return {
+                hasChdf: Boolean(window.chdf && window.chdf.db && window.chdf.conn),
+                sqlOk: compiled.sql.includes("uk_price_paid") && compiled.sql.includes("LIMIT 5"),
+                helpOk: helpTxt.includes("Weighted average"),
+                searchOk: hits.some((h) => h.name === "roll") && hits.some((h) => h.name === "ts.rollingStats"),
+                modelOk: modSql.includes("GROUP BY") && modSql.includes("count()"),
+              };
+            }""")
+            assert all(devtools_ok.values()), f"DevTools Console REPL check failed: {devtools_ok}"
+            print(f"[3c] DevTools Console REPL (window.chdf, db, conn, help, searchDocs, createModel) OK")
             page.locator('[data-testid="lesson-step-1"]').click()
             time.sleep(0.25)
 
@@ -599,6 +622,21 @@ def main() -> None:
                     f"raw-sealed-manifest preview missing uk_county_report: {seal8_raw[:240]}"
                 )
                 print("[10d] Lesson 8 raw-sealed-manifest preview OK")
+
+                # 10e. DevTools Console live query execution (`await db...collect()` & `toLocal(chdf.lastTable)`)
+                devtools_live = page.evaluate("""async () => {
+                  const tbl = await window.db.default.uk_price_paid
+                    .filter((r) => r.type.eq("detached"))
+                    .select("date", "town", "price")
+                    .limit(3)
+                    .collect();
+                  const localCount = window.toLocal(window.chdf.lastTable).collect().numRows;
+                  return { liveRows: tbl.numRows, localCount };
+                }""")
+                assert devtools_live["liveRows"] == 3 and devtools_live["localCount"] > 0, (
+                    f"DevTools Console live execution failed: {devtools_live}"
+                )
+                print(f"[10e] DevTools Console live query & chdf.lastTable OK ({devtools_live})")
 
             assert len(console_errors) == 0, f"Console errors on root: {console_errors}"
             assert len(page_errors) == 0, f"Page errors on root: {page_errors}"

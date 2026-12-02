@@ -328,7 +328,12 @@ function render(options?: GuideOptions): string {
     );
   }
 
-  lines.push("");
+  lines.push(
+    "",
+    "## Interactive Console",
+    "Tip: Open your browser's DevTools Console on the live Playground (https://devinrb.github.io/chdf/) to run chdf directly — `db`, `conn`, `help(\"wavg\")`, `searchDocs(\"rolling\")`, `createModel`, `toLocal(chdf.lastTable)`, and every DSL helper are pre-wired on `window` and `window.chdf`.",
+    "",
+  );
   return lines.join("\n");
 }
 
