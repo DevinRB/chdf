@@ -1084,6 +1084,8 @@ Advisories use `A-` codes and never throw.
 | `A-NONUNIQUE-ORDER` | A row pick made deterministic by a fallback tie-break (S10), or a `limit` or `limitBy` without a total order (S1, §8.4) | Declare a tieBreakSeq or uniqueOrder role, or end the order in a unique column. |
 | `A-ASSUMED-LAG` | A causal result that rests on an assumed publication lag (§8.2) | Annotate a knownAt column in place of the assumed lag, or accept the assumption as listed. |
 | `A-VALUE-OUTSIDE` | A literal outside a declared list, or outside an observed list that was complete (S25) | Check the value against the column's list, or refresh the list if the data has changed. |
+| `A-CTE-RESCAN` | A repeated subplan or self-join that ClickHouse executes more than once without CTE materialization (E9, §3.1) | Filter before the join or union, or materialize an expensive shared subplan on the server; ClickHouse evaluates each CTE reference separately. |
+| `A-EWM-LARGE` | `ewm` over an unpartitioned or large group where memory scales linearly with group size (§17) | Partition `ewm` by an entity key or filter to a smaller window; `ewm` buffers and sorts every row of its group. |
 
 **`Table.meta`:** `queryId`, `planHash`, `complete`, `incomplete`, `order`, `approximate`, `asOf`, `cache` (which tier answered), `schemaDrift`, `ledger`, `advice`, `cancelled`, and `stats` when the server provided them. Rows and bytes read are optional because a browser cannot always obtain them.
 

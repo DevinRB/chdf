@@ -103,7 +103,7 @@ test("§3.2: guide() names every law and rule of LAWS.md, as LAWS.md states it",
 
 test("§3.2: guide() names every code of errors.json, with when it is raised and its fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 33);
+  assert.equal(Object.keys(codes).length, 35);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
