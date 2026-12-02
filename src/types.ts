@@ -201,7 +201,8 @@ export type KeyForm =
   | { readonly as: "decimal"; readonly scale: number }
   | { readonly as: "date32" }
   | { readonly as: "instant"; readonly precision: number; readonly seconds: boolean }
-  | { readonly as: "label" };
+  | { readonly as: "label" }
+  | { readonly as: "trim"; readonly label?: true };
 
 /** Whether a key in this form can be a value that is not NULL and meets nothing: NaN, or a fraction beside an integer. */
 export const meetsNothing = (form: KeyForm): boolean => form.as === "float" || form.as === "whole" || form.as === "units";
@@ -217,40 +218,41 @@ const fixed = (rt: RType): boolean => rt.text.startsWith("FixedString");
  */
 export function joinKeys(a: RType, b: RType): readonly [KeyForm, KeyForm] | string {
   const ONE_TYPE = "Join on keys of one type: bring one side to the other's type before the join.";
-  const FIXED = `Whether a FixedString meets the text it pads is the owner's to rule (https://github.com/DevinRB/chdf/issues/221). ${ONE_TYPE}`;
-  // A server joins an array, a map or a tuple by its bits, where eq compares what it holds: 0 and -0, NaN (S27).
+  // A server joins an array, a map or a tuple by its bits, where eq compares what it holds: 0 and -0, NaN (S27, decision 0094).
   if (!KEY_KINDS.test(a.kind) || !KEY_KINDS.test(b.kind)) return a.text === b.text ? "A server joins an array, a map or a tuple by its bits, where eq compares what it holds (S27): join on scalar keys." : ONE_TYPE;
   if (a.kind === "float" && b.kind === "float") return [{ as: "float" }, { as: "float" }];
   if (a.text === b.text) return [IT, IT];
   const flip = (made: readonly [KeyForm, KeyForm] | string): readonly [KeyForm, KeyForm] | string => (typeof made === "string" ? made : [made[1], made[0]]);
   const kinds = `${a.kind} ${b.kind}`;
   switch (kinds) {
-    case "string string": return FIXED;
+    // Decision 0063 / 0094: FixedString beside String or another FixedString compares with trailing zero bytes stripped.
+    case "string string": return [fixed(a) ? { as: "label" } : { as: "trim" }, fixed(b) ? { as: "label" } : { as: "trim" }];
     case "int int": {
       const to = intCast(a, b);
       return to === undefined ? ONE_TYPE : [a.text === to ? IT : { as: "cast", to }, b.text === to ? IT : { as: "cast", to }];
     }
-    // ClickHouse 26.8 brings a float to an integer of more than 64 bits inexactly, and to one of 64 or fewer exactly.
-    case "int float": return a.bits! > 64 ? ONE_TYPE : [IT, { as: "whole", to: a.text }];
+    // Exact for every integer width (<=64 via accurateCastOrNull, >64 via exact IEEE-754 bit extraction, decision 0094).
+    case "int float": return [IT, { as: "whole", to: a.text }];
     case "float int": return flip(joinKeys(b, a));
     case "decimal int": {
       const to = intCast(wholeOf(a), b);
       return to === undefined ? ONE_TYPE : [{ as: "units", to }, b.text === to ? IT : { as: "cast", to }];
     }
     case "int decimal": return flip(joinKeys(b, a));
-    // Decimals of other places are compared as decimals of 76 digits, each of at most 38; a wider one as the server compares it, which
-    // is not exact on every server (§17).
+    // Decimals of other places are compared as decimals of 76 digits, each of at most 38; wider mixed-scale decimals stay refused (decision 0094).
     case "decimal decimal": return a.bits! > 38 || b.bits! > 38 ? ONE_TYPE : [{ as: "decimal", scale: Math.max(a.scale!, b.scale!) }, { as: "decimal", scale: Math.max(a.scale!, b.scale!) }];
-    case "enum string": return fixed(b) ? FIXED : [{ as: "label" }, IT];
+    case "enum string": return fixed(b) ? [{ as: "trim", label: true }, { as: "label" }] : [{ as: "label" }, IT];
     case "string enum": return flip(joinKeys(b, a));
+    // Two Enums with different labels compare by label text (#222, decision 0094).
+    case "enum enum": return [{ as: "label" }, { as: "label" }];
+    // IPv4 beside IPv6 maps IPv4 to RFC 4291 IPv4-mapped IPv6 (#222, decision 0094).
+    case "ip ip": return [a.text === "IPv4" ? { as: "cast", to: "IPv6" } : IT, b.text === "IPv4" ? { as: "cast", to: "IPv6" } : IT];
     case "date date": return [a.text === "Date" ? { as: "date32" } : IT, b.text === "Date" ? { as: "date32" } : IT];
     case "time time": {
       const precision = Math.max(a.precision!, b.precision!);
       const seconds = (rt: RType): boolean => !rt.text.startsWith("DateTime64");
       return [{ as: "instant", precision, seconds: seconds(a) }, { as: "instant", precision, seconds: seconds(b) }];
     }
-    // What eq means of a String beside a FixedString waits for the owner (#221), and of two Enums of other labels and of an IPv4
-    // beside an IPv6 for its lowering (#222).
     default: return ONE_TYPE;
   }
 }
@@ -269,7 +271,7 @@ export function castOneSide(a: RType, b: RType): string | undefined {
 const tzOf = (rt: RType): string | undefined => /'([^']*)'/.exec(rt.text)?.[1];
 const intDigits = (rt: RType): number => (rt.bits! <= 8 ? 3 : rt.bits! <= 16 ? 5 : rt.bits! <= 32 ? 10 : rt.bits! <= 64 ? 20 : rt.bits! <= 128 ? 39 : 78);
 
-/** Lossless common ClickHouse type holding both keys of a full outer join (S9, decision 0093), or refusal guidance. */
+/** Lossless common ClickHouse type holding both keys of a full outer join (S9, decisions 0093, 0094), or refusal guidance. */
 export function fullKeyType(a: RType, b: RType): RType | string {
   const nulls = a.nullable || b.nullable;
   if (a.text === b.text) return nullable(a, nulls);
@@ -293,7 +295,8 @@ export function fullKeyType(a: RType, b: RType): RType | string {
       return p <= 76 ? nullable(dec(p, a.scale!), nulls) : "Cast one side to a common Decimal type before the full join.";
     }
     case "int decimal": return fullKeyType(b, a);
-    case "enum string": case "string enum": return fixed(a) || fixed(b) ? "Cast both keys to String before the full join." : nullable(t.String.rt, nulls);
+    case "string string": case "enum string": case "string enum": case "enum enum": return nullable(t.String.rt, nulls);
+    case "ip ip": return nullable(t.IPv6.rt, nulls);
     case "date date": return nullable(t.Date32.rt, nulls);
     case "time time": {
       const p = Math.max(a.precision!, b.precision!);

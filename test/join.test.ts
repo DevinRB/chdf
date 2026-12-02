@@ -115,21 +115,23 @@ test("S9 [fixture]: the keys are one column, the left side's; another name both 
   assert.match(l.join(r, { on: "k", how: "left", suffix: "_r" }).sql().sql, /^SELECT _chdf_\d+\.`_chdf_l0` AS `k`, _chdf_\d+\.`_chdf_l1` AS `a`, _chdf_\d+\.`_chdf_l2` AS `b`, if\(_chdf_\d+\.`_chdf_seen` = 1, _chdf_\d+\.`_chdf_r1`, NULL\) AS `a_r`, if\(_chdf_\d+\.`_chdf_seen` = 1, _chdf_\d+\.`_chdf_r2`, NULL\) AS `c` FROM /);
 });
 
-test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in pass 1, and no SQL is written", () => {
+test("S6, S27 [fixture]: permanently refused join key pairs and unsupported right-side composites refuse by name in pass 1, and no SQL is written", () => {
   const l = tableRef("db", "l", { k: t.UInt32, s: t.Int128, d: t.Decimal(76, 2), x: t.UInt8, fx: t.String, e: t.Enum("open", "paid"), ip: t.IPv4 });
   const r = tableRef("db", "r", { k: t.UInt64, s: t.Float64, d: t.Decimal(9, 4), y: t.UInt8, fx: t.FixedString(3), e: t.Enum("paid", "open"), ip: t.IPv6 });
   const message = (run: () => unknown): string | undefined => refusal(run)?.message;
-  // A condition on both sides of a join that keeps the rows of its left side.
-  assert.match(message(() => l.join(r, { on: "k", how: "left", where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql())!, /^E-CAPABILITY: Compiling a condition on both sides of a left join/);
-  assert.match(message(() => l.join(r, { on: "k", how: "semi", where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql())!, /^E-CAPABILITY: Compiling a condition on both sides of a semi join/);
-  // Keys of two types with no lowering: an integer of more than 64 bits beside a float, which 26.8 brings to it inexactly; a decimal
-  // of more than 38 digits beside one of other places (§17); a String beside a FixedString (#221); two Enums of other labels and an
-  // IPv4 beside an IPv6 (#222).
-  assert.match(message(() => l.join(r, { on: "s" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "s", which is Int128 on the left and Float64 on the right/);
+  // Two-sided where on left, semi, anti, and full joins now lowers via single-pass windows (decision 0094).
+  for (const how of ["left", "semi", "anti", "full"] as const) {
+    const sql = l.join(r, { on: "k", how, where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql().sql;
+    assert.match(sql, /row_number\(\) OVER \(\)/, how);
+    assert.doesNotMatch(sql, /\bFULL\b|\bANY\b/, how);
+    if (how !== "semi") assert.match(sql, /max\([^)]+\) OVER \(PARTITION BY /, how);
+  }
+  // A11c / #222 join key pairs now compile cleanly: Int128/Float64, String/FixedString, Enum/Enum, IPv4/IPv6.
+  for (const key of ["s", "fx", "e", "ip"] as const) {
+    assert.match(l.join(r, { on: key }).sql().sql, / ALL INNER JOIN /, key);
+  }
+  // Permanently refused key pairs (decision 0094): Decimal256 mixed scale, Array/Map/Tuple keys, UInt256 beside signed int.
   assert.match(message(() => l.join(r, { on: "d" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "d", which is Decimal\(76, 2\) on the left and Decimal\(9, 4\) on the right/);
-  assert.match(message(() => l.join(r, { on: "fx" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "fx", which is String on the left and FixedString\(3\) on the right is specified but not implemented yet\. Whether a FixedString meets the text it pads is the owner's to rule/);
-  for (const key of ["e", "ip"] as const) assert.match(message(() => l.join(r, { on: key }).sql())!, new RegExp(`^E-CAPABILITY: Compiling a join on the key "${key}", which is `));
-  // An array, a map or a tuple as a key, which a server joins by its bits where eq compares what it holds: [0] is [-0] (S27).
   const listed = tableRef("db", "a", { k: t.Array(t.Float64) });
   assert.match(message(() => listed.join(listed, { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is Array\(Float64\) is specified but not implemented yet\. A server joins an array/);
   // An array, a map or a tuple from the right side of a left join, which the server cannot make NULL (#194).
@@ -144,11 +146,10 @@ test("S6, S27 [fixture]: what a join has no lowering for yet refuses by name in 
   assert.match(validatedSql.checks[0]!.sql, /GROUP BY _chdf_chk\.`k` HAVING count\(\) > 1 LIMIT 1/);
   // An unsigned integer of 256 bits has no type with a signed one.
   assert.match(message(() => tableRef("db", "a", { k: t.UInt256 }).join(tableRef("db", "b", { k: t.Int8 }), { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is UInt256 on the left and Int8 on the right/);
-  // J4 full join refusals: left-side Array/Map, Int64+Float64 key, two-sided where, knownAt: "later".
+  // J4 full join refusals: left-side Array/Map, Int64+Float64 key, knownAt: "later".
   assert.match(message(() => arrays.join(l, { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: Compiling a full join that carries Array\(String\) from its left side/);
   assert.match(message(() => l.join(arrays, { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: Compiling a full join that carries Array\(String\) from its right side/);
   assert.match(message(() => tableRef("db", "a", { k: t.Int64 }).join(tableRef("db", "b", { k: t.Float64 }), { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: .*full join/);
-  assert.match(message(() => l.join(r, { on: "k", how: "full", where: (ll: any, rr: any) => ll.x.lt(rr.y) }).sql())!, /^E-CAPABILITY: Compiling a condition on both sides of a full join/);
   assert.match(message(() => l.join(r, { on: "k", how: "full", knownAt: "later" }).sql())!, /^E-ROLE: /);
 });
 
@@ -213,8 +214,14 @@ test("S6, S27 [fixture]: keys of two types are each written as a key both share,
   assert.equal(on(t.UInt64, t.Decimal(18, 4)), "(toInt128(l) = if(trunc(r) = r, toInt128(r), NULL))");
   // Decimals of other places, each of at most 38 digits, as decimals of 76 at the more places of the two.
   assert.equal(on(t.Decimal(9, 2), t.Decimal(38, 10)), "(toDecimal256(l, toUInt8(10)) = toDecimal256(r, toUInt8(10)))");
-  // An Enum by its label, a Date as a Date32, and a time as its seconds since the epoch at the finer precision of the two.
+  // An Enum by its label, two Enums by label, String/FixedString & Enum/FixedString with trailing NUL trimmed, IPv4 as IPv6, a Date as a Date32, and a time at the finer precision.
   assert.equal(on(t.Enum("open", "paid"), t.String), "(toString(l) = r)");
+  assert.equal(on(t.Enum("open", "paid"), t.Enum("paid", "open")), "(toString(l) = toString(r))");
+  assert.equal(on(t.Enum("open", "paid"), t.FixedString(4)), "(trimRight(toString(l), char(0)) = toString(r))");
+  assert.equal(on(t.String, t.FixedString(3)), "(trimRight(l, char(0)) = toString(r))");
+  assert.equal(on(t.FixedString(3), t.FixedString(5)), "(toString(l) = toString(r))");
+  assert.equal(on(t.IPv4, t.IPv6), "(toIPv6(l) = r)");
+  assert.match(on(t.Int128, t.Float64), /^\(l = arrayMap\(_chdf_x -> arrayMap\(_chdf_u -> .*, \[toFloat64\(r\)\]\)\[1\]\)$/);
   assert.equal(on(t.Date32, t.Date), "(l = toDate32(r))");
   assert.equal(on(t.DateTime("UTC"), t.DateTime64(6, "Asia/Tokyo")), "(toDecimal128(toUInt32(l), toUInt8(6)) = toDecimal128(r, toUInt8(6)))");
   assert.equal(on(t.DateTime64(0, "UTC"), t.DateTime("Asia/Tokyo")), "(toDecimal128(l, toUInt8(0)) = toDecimal128(toUInt32(r), toUInt8(0)))");

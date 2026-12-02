@@ -268,7 +268,7 @@ test("L14, S25 [fixture]: beside a closed domain a value outside does not compil
   const before = asked.sql();
   asked.advise();
   assert.deepEqual(asked.sql(), before);
-  assert.equal(refusal(() => built((frame as unknown as typeof orders).join(frame as unknown as typeof orders, { on: "id", how: "left", where: (l, r) => l.id.gt(r.id) })).advise())?.code, "E-CAPABILITY");
+  assert.equal(refusal(() => built((frame as unknown as typeof orders).select((r) => ({ x: r.tier.cast(t.Date) }))).advise())?.code, "E-CAPABILITY");
   assert.equal(built((frame.filter(tier!.eq("tin")) as unknown as typeof orders).union(frame.filter(tier!.eq("lead")) as unknown as typeof orders)).advise().length, 2);
 });
 

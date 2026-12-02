@@ -186,171 +186,114 @@ export function checkCausalPlan(
     return undefined;
   };
 
+  /** Visit every direct child expression of `n` with its NodePath. */
+  const walkChildren = (n: Node, p: NodePath, fn: (child: Node, cp: NodePath) => void): void => {
+    switch (n.kind) {
+      case "raw": n.parts.forEach((part, i) => { if (typeof part !== "string") fn(part, [...p, "parts", i]); }); return;
+      case "call": case "aggCall":
+        n.params.forEach((a, i) => fn(a, [...p, "params", i]));
+        n.args.forEach((a, i) => fn(a, [...p, "args", i]));
+        return;
+      case "unary": case "cast": case "as": fn(n.arg, [...p, "arg"]); return;
+      case "bin": fn(n.lhs, [...p, "lhs"]); fn(n.rhs, [...p, "rhs"]); return;
+      case "decimalDiv": fn(n.num, [...p, "num"]); fn(n.den, [...p, "den"]); return;
+      case "in": fn(n.arg, [...p, "arg"]); n.values.forEach((v, i) => fn(v, [...p, "values", i])); return;
+      case "case":
+        n.branches.forEach(([c, v], i) => { fn(c, [...p, "branches", i, 0]); fn(v, [...p, "branches", i, 1]); });
+        if (n.otherwise) fn(n.otherwise, [...p, "otherwise"]);
+        return;
+      case "at": fn(n.base, [...p, "base"]); fn(n.key, [...p, "key"]); return;
+      case "builtin": n.args.forEach((a, i) => fn(a, [...p, "args", i])); return;
+      case "lambda": fn(n.body, [...p, "body"]); return;
+      case "agg":
+        n.args.forEach((a, i) => fn(a, [...p, "args", i]));
+        if (n.where) fn(n.where, [...p, "where"]);
+        n.options.orderBy?.forEach((k, i) => fn(k.expr, [...p, "options", "orderBy", i, "expr"]));
+        return;
+      default: return;
+    }
+  };
+
   /** Walk an expression tree for opaque nodes, forward reads (Check 1), whole-sample over() (Check 5), and sequence range frames (Check 6). */
   const walkExpr = (expr: Node, path: NodePath, verb: number, inputState: NodeState): void => {
     const timeline = timelineOf(inputState);
-    const visit = (node: Node, at: NodePath, inWindow: boolean): void => {
-      switch (node.kind) {
-        case "call":
-        case "aggCall":
-        case "raw":
-          markOpaque(at);
-          if (node.kind === "raw") {
-            node.parts.forEach((part, i) => {
-              if (typeof part !== "string") visit(part, [...at, "parts", i], inWindow);
-            });
-          } else {
-            node.params.forEach((p, i) => visit(p, [...at, "params", i], inWindow));
-            node.args.forEach((arg, i) => visit(arg, [...at, "args", i], inWindow));
-          }
-          return;
-        case "shift": {
-          // Check 1: negative shift looks forward; positive shift on descending or non-timeline order looks forward.
-          const first = node.orderBy[0];
-          const firstCol = colOf(first?.expr)?.name;
-          if (node.n < 0) {
-            violate(at, verb, `shift(${node.n}) reads ${-node.n} row(s) forward.`);
-          } else if (node.n > 0) {
-            if (first?.dir === "desc") {
-              violate(at, verb, `shift(${node.n}) over a descending order reads forward in time.`);
-            } else if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
-              violate(at, verb, `shift(${node.n}) ordered by ${quote(firstCol)} rather than the frame's time column can read future rows.`);
-            } else if (firstCol !== undefined && timeline.has(firstCol)) {
-              const et = annotated(inputState.facts, "eventTime");
-              if (et === firstCol) assume(`eventTime: ${quote(et)}`);
-            }
-          }
-          visit(node.arg, [...at, "arg"], inWindow);
-          node.by.forEach((b, i) => visit(b, [...at, "by", i], inWindow));
-          node.orderBy.forEach((k, i) => visit(k.expr, [...at, "orderBy", i, "expr"], inWindow));
-          return;
-        }
-        case "window": {
-          const { scope } = node;
-          if (scope.kind === "over") {
-            // Check 5 & Check 1: over() computes over the whole partition (future rows included) unless it is a causal ascending rank.
-            const leaves: { readonly leaf: Extract<Node, { kind: "agg" }>; readonly leafAt: NodePath }[] = [];
-            const collectLeaves = (n: Node, p: NodePath): void => {
-              if (n.kind === "agg") { leaves.push({ leaf: n, leafAt: p }); return; }
-              if (n.kind === "unary") collectLeaves(n.arg, [...p, "arg"]);
-              else if (n.kind === "bin") { collectLeaves(n.lhs, [...p, "lhs"]); collectLeaves(n.rhs, [...p, "rhs"]); }
-              else if (n.kind === "decimalDiv") { collectLeaves(n.num, [...p, "num"]); collectLeaves(n.den, [...p, "den"]); }
-              else if (n.kind === "cast" || n.kind === "as") collectLeaves(n.arg, [...p, "arg"]);
-              else if (n.kind === "in") { collectLeaves(n.arg, [...p, "arg"]); n.values.forEach((v, i) => collectLeaves(v, [...p, "values", i])); }
-              else if (n.kind === "case") {
-                n.branches.forEach(([c, v], i) => { collectLeaves(c, [...p, "branches", i, 0]); collectLeaves(v, [...p, "branches", i, 1]); });
-                if (n.otherwise) collectLeaves(n.otherwise, [...p, "otherwise"]);
-              } else if (n.kind === "builtin") n.args.forEach((a, i) => collectLeaves(a, [...p, "args", i]));
-              else if (n.kind === "at") { collectLeaves(n.base, [...p, "base"]); collectLeaves(n.key, [...p, "key"]); }
-            };
-            collectLeaves(node.body, [...at, "body"]);
-            for (const { leaf, leafAt } of leaves) {
-              if (!RANKED.test(leaf.kernel)) {
-                violate(at, verb, `over() feeds a whole-partition aggregate (${leaf.kernel}) into a row-level output, reading future rows.`);
-              } else {
-                const first = leaf.options.orderBy?.[0];
-                const firstCol = colOf(first?.expr)?.name;
-                if (first?.dir === "desc") {
-                  violate(leafAt, verb, `${leaf.kernel}() over a descending order reads future rows.`);
-                } else if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
-                  violate(leafAt, verb, `${leaf.kernel}() ordered by ${quote(firstCol)} rather than the frame's time column reads future rows.`);
-                } else if (granularity === "sequence" && (leaf.kernel === "rank" || leaf.kernel === "denseRank")) {
-                  violate(leafAt, verb, `${leaf.kernel}() groups same-timestamp peers together; with granularity "sequence", use rowNumber() on a total order.`);
-                }
-              }
-            }
-          } else if (scope.kind === "cum") {
-            const first = scope.orderBy[0];
-            const firstCol = colOf(first?.expr)?.name;
-            if (first?.dir === "desc") {
-              violate(at, verb, "cum() over a descending order extends into future rows.");
-            } else if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
-              violate(at, verb, `cum() ordered by ${quote(firstCol)} rather than the frame's time column can read future rows.`);
-            } else if (firstCol !== undefined && timeline.has(firstCol)) {
-              const et = annotated(inputState.facts, "eventTime");
-              if (et === firstCol) assume(`eventTime: ${quote(et)}`);
-            }
-          } else if (scope.kind === "roll") {
-            if (scope.frame.kind === "time") {
-              const onCol = colOf(scope.frame.on)?.name;
-              if (granularity === "sequence") {
-                violate(at, verb, 'roll({ window }) is a time-range frame that includes same-timestamp peers (S17); with granularity "sequence", use a row frame roll({ rows }) on a total order.');
-              } else if (timeline.size > 0 && onCol !== undefined && !timeline.has(onCol)) {
-                violate(at, verb, `roll({ window }) on ${quote(onCol)} does not align with the frame's time column.`);
-              } else if (onCol !== undefined && timeline.has(onCol)) {
-                const et = annotated(inputState.facts, "eventTime");
-                if (et === onCol) assume(`eventTime: ${quote(et)}`);
-              }
-            } else {
-              const first = scope.frame.orderBy[0];
-              const firstCol = colOf(first?.expr)?.name;
-              if (first?.dir === "desc") {
-                violate(at, verb, "roll({ rows }) over a descending order extends into future rows.");
-              } else if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
-                violate(at, verb, `roll({ rows }) ordered by ${quote(firstCol)} rather than the frame's time column can read future rows.`);
-              } else if (firstCol !== undefined && timeline.has(firstCol)) {
-                const et = annotated(inputState.facts, "eventTime");
-                if (et === firstCol) assume(`eventTime: ${quote(et)}`);
-              }
-            }
-          }
-          visit(node.body, [...at, "body"], true);
-          scope.by.forEach((b, i) => visit(b, [...at, "scope", "by", i], true));
-          if (scope.kind === "cum") scope.orderBy.forEach((k, i) => visit(k.expr, [...at, "scope", "orderBy", i, "expr"], true));
-          else if (scope.kind === "roll") {
-            if (scope.frame.kind === "rows") scope.frame.orderBy.forEach((k, i) => visit(k.expr, [...at, "scope", "frame", "orderBy", i, "expr"], true));
-            else visit(scope.frame.on, [...at, "scope", "frame", "on"], true);
-          }
-          return;
-        }
-        case "unary":
-        case "cast":
-        case "as":
-          visit(node.arg, [...at, "arg"], inWindow);
-          return;
-        case "bin":
-          visit(node.lhs, [...at, "lhs"], inWindow);
-          visit(node.rhs, [...at, "rhs"], inWindow);
-          return;
-        case "decimalDiv":
-          visit(node.num, [...at, "num"], inWindow);
-          visit(node.den, [...at, "den"], inWindow);
-          return;
-        case "in":
-          visit(node.arg, [...at, "arg"], inWindow);
-          node.values.forEach((v, i) => visit(v, [...at, "values", i], inWindow));
-          return;
-        case "case":
-          node.branches.forEach(([c, v], i) => {
-            visit(c, [...at, "branches", i, 0], inWindow);
-            visit(v, [...at, "branches", i, 1], inWindow);
-          });
-          if (node.otherwise) visit(node.otherwise, [...at, "otherwise"], inWindow);
-          return;
-        case "at":
-          visit(node.base, [...at, "base"], inWindow);
-          visit(node.key, [...at, "key"], inWindow);
-          return;
-        case "builtin":
-          node.args.forEach((a, i) => visit(a, [...at, "args", i], inWindow));
-          return;
-        case "lambda":
-          visit(node.body, [...at, "body"], inWindow);
-          return;
-        case "agg":
-          node.args.forEach((a, i) => visit(a, [...at, "args", i], inWindow));
-          if (node.where) visit(node.where, [...at, "where"], inWindow);
-          node.options.orderBy?.forEach((k, i) => visit(k.expr, [...at, "options", "orderBy", i, "expr"], inWindow));
-          return;
-        case "col":
-        case "lit":
-        case "param":
-        case "relativeTime":
-        case "var":
-          return;
+    const checkOrder = (
+      first: { readonly expr: Node; readonly dir: "asc" | "desc" } | undefined,
+      at: NodePath,
+      label: string,
+      descMsg: string,
+      nonTimeVerb: string,
+      recordEventTime: boolean,
+    ): boolean => {
+      const firstCol = colOf(first?.expr)?.name;
+      if (first?.dir === "desc") { violate(at, verb, descMsg); return false; }
+      if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
+        violate(at, verb, `${label} ordered by ${quote(firstCol)} rather than the frame's time column ${nonTimeVerb} future rows.`);
+        return false;
       }
+      if (recordEventTime && firstCol !== undefined && timeline.has(firstCol)) {
+        const et = annotated(inputState.facts, "eventTime");
+        if (et === firstCol) assume(`eventTime: ${quote(et)}`);
+      }
+      return true;
     };
-    visit(expr, path, false);
+    const visit = (node: Node, at: NodePath): void => {
+      if (node.kind === "call" || node.kind === "aggCall" || node.kind === "raw") {
+        markOpaque(at);
+        walkChildren(node, at, visit);
+        return;
+      }
+      if (node.kind === "shift") {
+        if (node.n < 0) violate(at, verb, `shift(${node.n}) reads ${-node.n} row(s) forward.`);
+        else if (node.n > 0) checkOrder(node.orderBy[0], at, `shift(${node.n})`, `shift(${node.n}) over a descending order reads forward in time.`, "can read", true);
+        visit(node.arg, [...at, "arg"]);
+        node.by.forEach((b, i) => visit(b, [...at, "by", i]));
+        node.orderBy.forEach((k, i) => visit(k.expr, [...at, "orderBy", i, "expr"]));
+        return;
+      }
+      if (node.kind === "window") {
+        const { scope } = node;
+        if (scope.kind === "over") {
+          const collectLeaves = (n: Node, p: NodePath): void => {
+            if (n.kind !== "agg") { walkChildren(n, p, collectLeaves); return; }
+            if (!RANKED.test(n.kernel)) {
+              violate(at, verb, `over() feeds a whole-partition aggregate (${n.kernel}) into a row-level output, reading future rows.`);
+            } else if (
+              checkOrder(n.options.orderBy?.[0], p, `${n.kernel}()`, `${n.kernel}() over a descending order reads future rows.`, "reads", false) &&
+              granularity === "sequence" &&
+              (n.kernel === "rank" || n.kernel === "denseRank")
+            ) {
+              violate(p, verb, `${n.kernel}() groups same-timestamp peers together; with granularity "sequence", use rowNumber() on a total order.`);
+            }
+          };
+          collectLeaves(node.body, [...at, "body"]);
+        } else if (scope.kind === "cum") {
+          checkOrder(scope.orderBy[0], at, "cum()", "cum() over a descending order extends into future rows.", "can read", true);
+        } else if (scope.frame.kind === "time") {
+          const onCol = colOf(scope.frame.on)?.name;
+          if (granularity === "sequence") {
+            violate(at, verb, 'roll({ window }) is a time-range frame that includes same-timestamp peers (S17); with granularity "sequence", use a row frame roll({ rows }) on a total order.');
+          } else if (timeline.size > 0 && onCol !== undefined && !timeline.has(onCol)) {
+            violate(at, verb, `roll({ window }) on ${quote(onCol)} does not align with the frame's time column.`);
+          } else if (onCol !== undefined && timeline.has(onCol)) {
+            const et = annotated(inputState.facts, "eventTime");
+            if (et === onCol) assume(`eventTime: ${quote(et)}`);
+          }
+        } else {
+          checkOrder(scope.frame.orderBy[0], at, "roll({ rows })", "roll({ rows }) over a descending order extends into future rows.", "can read", true);
+        }
+        visit(node.body, [...at, "body"]);
+        scope.by.forEach((b, i) => visit(b, [...at, "scope", "by", i]));
+        if (scope.kind === "cum") scope.orderBy.forEach((k, i) => visit(k.expr, [...at, "scope", "orderBy", i, "expr"]));
+        else if (scope.kind === "roll") {
+          if (scope.frame.kind === "rows") scope.frame.orderBy.forEach((k, i) => visit(k.expr, [...at, "scope", "frame", "orderBy", i, "expr"]));
+          else visit(scope.frame.on, [...at, "scope", "frame", "on"]);
+        }
+        return;
+      }
+      walkChildren(node, at, visit);
+    };
+    visit(expr, path);
   };
 
   /** Check 4: a bucket used as a join or as-of key must be keyed on its end or its knownAt, not its start label. */

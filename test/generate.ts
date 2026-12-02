@@ -213,6 +213,13 @@ for (const made of [
   t.DateTime64(3, "Asia/Kolkata"),
   t.DateTime64(9, "UTC"),
   t.Nullable(t.DateTime64(9, "UTC")),
+  // Additional partner types for A11c/#222 join pairs without altering `TYPES` for existing seeds.
+  t.FixedString(4),
+  t.Nullable(t.FixedString(4)),
+  t.FixedString(5),
+  t.Nullable(t.FixedString(5)),
+  t.Enum("paid", "open", "other"),
+  t.Nullable(t.Enum("paid", "open", "other")),
 ]) REGISTRY.set(made.text, made);
 /** Drawn more often than the rest: most of what is built is arithmetic and reductions. */
 const FAVOURED = ["Int32", "Nullable(Int32)", "UInt8", "Int64", "UInt32", "Float64", "Nullable(Float64)", "String", "Nullable(String)", "Int8", "UInt64", "Bool"];
@@ -2361,22 +2368,25 @@ function onTheLeft(x: X): X {
 }
 
 /**
- * The types a column of each type is drawn beside, as the other key of a join of two types (S27, #196): each a pair that compares and
- * that `joinKeys` lowers. An integer of more than 64 bits has no float beside it, which waits, and a String no FixedString (#221).
+ * Types that `joinKeys` lowers beside each other (S27, A11b/A11c/#222).
  */
 const PARTNERS: ReadonlyMap<string, readonly TypeSpecImpl[]> = (() => {
   const enumType = BASE.find((one) => one.rt.kind === "enum")!;
+  const enum2 = t.Enum("paid", "open", "other");
   const [dt, dt3, dt6] = [t.DateTime("UTC"), t.DateTime64(3, "UTC"), t.DateTime64(6, "UTC")];
   const [d9, d18, d38] = [t.Decimal(9, 2), t.Decimal(18, 4), t.Decimal(38, 10)];
   const made = new Map<string, readonly TypeSpecImpl[]>();
   for (const one of BASE) {
     const rt = one.rt;
     const of: TypeSpecImpl[] =
-      rt.kind === "int" ? (rt.bits! > 64 ? [d38, d9] : [t.Float64, t.Float32, d9, d18])
-      : rt.kind === "float" ? [t.Int32, t.Int64, t.UInt64, t.UInt8]
+      rt.kind === "int" ? (rt.bits! > 64 ? [d38, d9, t.Float64, t.Float32] : [t.Float64, t.Float32, d9, d18])
+      : rt.kind === "float" ? [t.Int32, t.Int64, t.UInt64, t.UInt8, t.Int128, t.UInt128, t.Int256, t.UInt256]
       : rt.kind === "decimal" ? [...[d9, d18, d38].filter((d) => d.text !== one.text), rt.bits! > 18 ? t.Int128 : t.Int64]
-      : rt.kind === "enum" ? [t.String]
-      : one.text === "String" ? [enumType]
+      : rt.kind === "enum" ? [t.String, t.FixedString(4), enum2]
+      : one.text === "String" ? [enumType, t.FixedString(3)]
+      : one.text === "FixedString(3)" ? [t.String, t.FixedString(5), enumType]
+      : one.text === "IPv4" ? [t.IPv6]
+      : one.text === "IPv6" ? [t.IPv4]
       : rt.kind === "date" ? [one.text === "Date" ? t.Date32 : t.Date]
       : rt.kind === "time" ? [dt, dt3, dt6].filter((time) => time.text !== one.text)
       : [];
@@ -2403,15 +2413,39 @@ function partnerValue(v: V, from: RType, to: RType, near = false): V | undefined
       return n < min || n > max ? undefined : Number.isSafeInteger(Number(n)) ? Number(n) : n;
     }
     // A float rounds an integer past its mantissa: the value it is drawn as is the one eq meets, or none.
-    case "float": return from.kind === "int" ? Number(v) + (near ? 0.5 : 0) : undefined;
+    case "float": {
+      if (from.kind !== "int") return undefined;
+      const f = Number(v) + (near ? 0.5 : 0);
+      if (!Number.isFinite(f)) return undefined;
+      return to.bits === 32 ? (Number.isFinite(Math.fround(f)) ? Math.fround(f) : undefined) : f;
+    }
     case "decimal": {
       const text = from.kind === "int" ? `${String(v)}${near ? ".5" : ""}` : from.kind === "decimal" ? (v as string) : undefined;
       if (text === undefined) return undefined;
       const [int, frac = ""] = text.replace(/^-/, "").split(".");
       return int!.replace(/^0+(?=\d)/, "").length <= to.bits! - to.scale! && frac.replace(/0+$/, "").length <= to.scale! ? text : undefined;
     }
-    case "string": return v as string;
-    case "enum": return to.labels!.includes(v as string) ? v : undefined;
+    case "string": {
+      const s = v as string;
+      const m = /^FixedString\((\d+)\)$/.exec(to.text);
+      if (!m) return s;
+      const width = Number(m[1]);
+      if (new TextEncoder().encode(s).length <= width) return s;
+      const trimmed = s.replace(/\0+$/, "");
+      return new TextEncoder().encode(trimmed).length <= width ? trimmed : undefined;
+    }
+    case "enum": {
+      const label = from.text.startsWith("FixedString") ? (v as string).replace(/\0+$/, "") : (v as string);
+      return to.labels!.includes(label) ? label : undefined;
+    }
+    case "ip": {
+      if (from.text === "IPv4" && to.text === "IPv6") return `::ffff:${v as string}`;
+      if (from.text === "IPv6" && to.text === "IPv4") {
+        const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(v as string);
+        return m ? m[1] : undefined;
+      }
+      return undefined;
+    }
     case "date": return to.text === "Date" && ((v as string) < "1970-01-01" || (v as string) > "2149-06-06") ? undefined : v;
     case "time": {
       const text = v as string;
@@ -2465,6 +2499,8 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
     const clocks = rng(seed ^ 0x4a7484aa);
     // And one for full outer joins (J4, decision 0093).
     const fullStream = rng(seed ^ 0x5c4b3a29);
+    // And one for two-sided `where` on left, semi, anti, and full joins (A11c, decision 0094).
+    const twoSided = rng(seed ^ 0x3b8a2f71);
 
     const generated = generateData(seed, `t${seed}`, options);
     // A table in four with no time gets one, so that when its rows are known has a column to say it by.
@@ -2558,6 +2594,15 @@ export function joinCase(seed: number, options: Omit<Options, "accept"> = {}): C
         if (pairs.length) {
           const [l, r] = pick(pairs);
           where.push(call(pick(["lt", "le", "eq", "ne", "gt", "ge"]), { x: "col", name: l, left: true }, { x: "col", name: r }));
+        }
+      }
+      // A condition on both sides of a left, semi, anti, or full join (A11c, decision 0094). From a stream of its own.
+      if (how !== "inner" && twoSided() < 0.35) {
+        const cand = leftFrame.cols.flatMap((l) => rightFrame.cols.filter((r) => comparable(l.rt, r.rt) && ranked(l.rt) && ranked(r.rt)).map((r) => [l.name, r.name] as const));
+        if (cand.length) {
+          const [l, r] = cand[Math.floor(twoSided() * cand.length)]!;
+          const ops = ["lt", "le", "eq", "ne", "gt", "ge"] as const;
+          where.push(call(ops[Math.floor(twoSided() * ops.length)]!, { x: "col", name: l, left: true }, { x: "col", name: r }));
         }
       }
       // A condition on the left side of a left, semi or anti join: one more key, 1 where it holds (S6). From a stream of its own.

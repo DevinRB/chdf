@@ -190,26 +190,26 @@ function readChunkWithIdleTimeout(
   });
 }
 
+const throwServer = (text: string, queryId: string, headerCode?: string | null, fallback?: string): never => {
+  const exc = parseServerException(text, headerCode);
+  const message = exc.message || fallback || text;
+  fail("E-SERVER", message, { server: { code: exc.code, message, queryId } });
+};
+
+const summaryFromProgress = (p: QueryProgress) =>
+  Object.freeze({ elapsedMs: p.elapsedMs, ...(p.rowsRead !== undefined ? { rowsRead: p.rowsRead } : {}), ...(p.bytesRead !== undefined ? { bytesRead: p.bytesRead } : {}) });
+
 /** §9.4 Rule 1 error classification: server exception in partial bytes -> E-SERVER, else E-STREAM-TRUNCATED. */
 function throwReadFailure(err: unknown, partial: Uint8Array, queryId: string, tag: string | null, framed: boolean): never {
   if (err instanceof ChdfError) throw err;
   if (framed) {
     const u = unframeJsonPackets(partial);
-    if (u.exception !== null) {
-      const exc = parseServerException(u.exception);
-      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
-    }
+    if (u.exception !== null) throwServer(u.exception, queryId);
   }
   const block = findExceptionBlock(partial, tag);
-  if (block) {
-    const exc = parseServerException(block.message);
-    fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
-  }
+  if (block) throwServer(block.message, queryId);
   const text = decodeUtf8(partial);
-  if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) {
-    const exc = parseServerException(text);
-    fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId } });
-  }
+  if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) throwServer(text, queryId);
   fail("E-STREAM-TRUNCATED", `Response body read failed: ${err instanceof Error ? err.message : String(err)}`);
 }
 
@@ -285,11 +285,7 @@ export function verifyResponsePayload(input: {
 } {
   // Rule 3: status >= 400 or X-ClickHouse-Exception-Code header on any status (including HTTP 200).
   if (input.status >= 400 || input.exceptionCodeHeader !== null) {
-    const text = decodeUtf8(input.body);
-    const exc = parseServerException(text, input.exceptionCodeHeader);
-    fail("E-SERVER", exc.message || `HTTP ${input.status}`, {
-      server: { code: exc.code, message: exc.message || `HTTP ${input.status}`, queryId: input.queryId },
-    });
+    throwServer(decodeUtf8(input.body), input.queryId, input.exceptionCodeHeader, `HTTP ${input.status}`);
   }
 
   let payload = input.body;
@@ -299,35 +295,22 @@ export function verifyResponsePayload(input: {
   if (input.framed) {
     // Rule 4: Framed tier (JSONEachPacketBase64).
     const unframed = unframeJsonPackets(input.body);
-    if (unframed.exception !== null) {
-      const exc = parseServerException(unframed.exception);
-      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: input.queryId } });
-    }
-    if (unframed.bad !== null) {
-      fail("E-STREAM-TRUNCATED", `Framed response failed verification: ${unframed.bad}.`);
-    }
-    if (unframed.lastPacket !== "progress" || unframed.finalResultRows === null) {
-      fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).");
-    }
+    if (unframed.exception !== null) throwServer(unframed.exception, input.queryId);
+    if (unframed.bad !== null) fail("E-STREAM-TRUNCATED", `Framed response failed verification: ${unframed.bad}.`);
+    if (unframed.lastPacket !== "progress" || unframed.finalResultRows === null) fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).");
     payload = unframed.payload;
     expectedRows = unframed.finalResultRows;
     progress = unframed.progress;
   } else {
     // Rule 5: Tag block scan (by header tag or structural fallback).
     const block = findExceptionBlock(input.body, input.exceptionTagHeader);
-    if (block) {
-      const exc = parseServerException(block.message);
-      fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: input.queryId } });
-    }
+    if (block) throwServer(block.message, input.queryId);
   }
 
   // Rule 6: Format structural check for ArrowStream.
   if (input.codec !== "row_binary" && input.codec !== "json_compact") {
-    const arrow = getArrowCodec();
-    if (arrow) {
-      const bad = arrow.checkFraming(payload);
-      if (bad) fail("E-STREAM-TRUNCATED", bad);
-    }
+    const bad = getArrowCodec()?.checkFraming(payload);
+    if (bad) fail("E-STREAM-TRUNCATED", bad);
   }
 
   // Rule 7: Summary header row count (valid only under wait_end_of_query=1 buffering) & stats.
@@ -335,19 +318,10 @@ export function verifyResponsePayload(input: {
   const isBuffered = input.buffered ?? (!input.framed && (input.codec === "row_binary" || input.codec === "json_compact"));
   const hdr = parseSummaryHeader(input.summaryHeader);
   if (hdr) {
-    if (!input.framed && isBuffered && hdr.resultRows !== undefined) {
-      expectedRows = hdr.resultRows;
-    }
+    if (!input.framed && isBuffered && hdr.resultRows !== undefined) expectedRows = hdr.resultRows;
     summary = hdr.summary;
   }
-  if (!summary && progress.length) {
-    const last = progress[progress.length - 1]!;
-    summary = Object.freeze({
-      elapsedMs: last.elapsedMs,
-      ...(last.rowsRead !== undefined ? { rowsRead: last.rowsRead } : {}),
-      ...(last.bytesRead !== undefined ? { bytesRead: last.bytesRead } : {}),
-    });
-  }
+  if (!summary && progress.length) summary = summaryFromProgress(progress[progress.length - 1]!);
 
   return { payload, expectedRows, progress, ...(summary ? { summary } : {}) };
 }
@@ -587,18 +561,11 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
                   const parsed = parseFramedLine(line);
                   if (parsed.kind === "bad") fail("E-STREAM-TRUNCATED", `Framed response failed verification: ${parsed.reason}.`);
                   lastPacket = parsed.kind === "other" ? parsed.packet : parsed.kind;
-                  if (parsed.kind === "exception") {
-                    const exc = parseServerException(parsed.message);
-                    fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
-                  }
+                  if (parsed.kind === "exception") throwServer(parsed.message, request.queryId);
                   if (parsed.kind === "progress" && parsed.progress) {
                     finalResultRows = parsed.resultRows!;
                     pQueue!.push(parsed.progress);
-                    metaBox.summary = Object.freeze({
-                      elapsedMs: parsed.progress.elapsedMs,
-                      ...(parsed.progress.rowsRead !== undefined ? { rowsRead: parsed.progress.rowsRead } : {}),
-                      ...(parsed.progress.bytesRead !== undefined ? { bytesRead: parsed.progress.bytesRead } : {}),
-                    });
+                    metaBox.summary = summaryFromProgress(parsed.progress);
                   } else if (parsed.kind === "data" && parsed.bytes.length) {
                     yield parsed.bytes;
                   }
@@ -611,10 +578,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
               metaBox.expectedRows = finalResultRows;
             } else {
               const block = findExceptionBlock(tail, tag);
-              if (block) {
-                const exc = parseServerException(block.message);
-                fail("E-SERVER", exc.message, { server: { code: exc.code, message: exc.message, queryId: request.queryId } });
-              }
+              if (block) throwServer(block.message, request.queryId);
             }
           } finally {
             pQueue?.end();

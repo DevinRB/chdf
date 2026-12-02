@@ -20,13 +20,13 @@ test("README: the example compiles to the SQL shown", async () => {
 });
 
 test("README: the errors shown are the errors raised", () => {
-  const trades = tableRef("market", "trades", { side: t.Enum("BUY", "SELL"), price: t.Float64, ts: t.DateTime64(3, "UTC") });
+  const trades = tableRef("market", "trades", { side: t.Enum("BUY", "SELL"), price: t.Float64, ts: t.DateTime64(3, "UTC"), tags: t.Array(t.String) });
   const shown = /```\n\s*(E-VALUE[\s\S]*?)```/.exec(readme)?.[1]?.trim().split("\n").map((line) => line.trim()) ?? [];
   const raised = [
     () => trades.filter((r) => r.side.eq("HOLD" as never)),
     () => trades.select("prise" as never),
-    // A left join with a condition on both sides is built: it has a plan, a schema and a hash. Its lowering is what is missing.
-    () => trades.join(trades, { on: "side", how: "left", where: (l, r) => l.price.gt(r.price) }).sql(),
+    // Joining on an array key is permanently refused at compile time (S27, decision 0094): the server compares arrays by raw bits.
+    () => trades.join(trades, { on: "tags" }).sql(),
   ].map((attempt) => {
     try {
       attempt();

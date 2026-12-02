@@ -296,10 +296,13 @@ test("what is specified and not built says so, and a terminal with no connection
   // Built pack constructors and causal checker succeed cleanly.
   assert.equal(build.planOf(trades).kind, "scan");
   assert.equal(trades.checkCausal().ok, true);
-  // One that is built and has no lowering yet builds its plan, and refuses where it would have to become SQL.
+  // Two-sided where on a left join now compiles (A11c, decision 0094); a cast with no safe lowering builds its plan and refuses E-CAPABILITY.
   const leftTwoSided = trades.join(trades, { on: "symbol", how: "left", where: (l, r) => l.price.gt(r.price) });
   assert.equal(leftTwoSided.toIR().root.kind, "join");
-  assert.equal(code(() => leftTwoSided.sql()), "E-CAPABILITY");
+  assert.equal(code(() => leftTwoSided.sql()), "no error");
+  const unlowered = trades.select((r) => ({ x: r.symbol.cast(t.Date) }));
+  assert.equal(unlowered.toIR().root.kind, "project");
+  assert.equal(code(() => unlowered.sql()), "E-CAPABILITY");
   assert.equal(code(() => trades.asofJoin(trades, { on: "symbol", time: ["ts", "ts"], tieBreak: "unique" }).sql()), "no error");
   // What depends on the order of rows, in an order that is total (S1): what refuses it is the lowering. first has one (decision
   // 0058), and so has a window of rows (decision 0072); a window of time has none yet.

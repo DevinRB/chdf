@@ -664,8 +664,138 @@ test("S6, S8 [fixture]: a condition on the left side of a left, semi or anti joi
     // Beside a condition on the right side, each in its place.
     assert.deepEqual(db.run(l.join(r.select("v", "e"), { on: "e", how: "left", where: (ll, rr) => [ll.id.gt(1), rr.v.ne("e")] }).select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}`), ["1-", "2d", "3a", "4d"], said);
   }
-  // One that reads both sides waits.
-  assert.throws(() => l.join(r, { on: "e", how: "left", where: (ll, rr) => ll.d.lt(rr.d) }).sql(), /E-CAPABILITY: Compiling a condition on both sides of a left join/);
+  // Two-sided where on left, semi, anti, and full joins now lowers via single-pass windows (decision 0094).
+  for (const settings of JOIN_SETTINGS) {
+    const said = JSON.stringify(settings);
+    const leftTwo = db.run(l.join(r.select("v", "e", "d"), { on: "e", how: "left", where: (ll, rr) => ll.d.lt(rr.d) }).select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}`);
+    // l: 1(open,d=3.00), 2(paid,d=3.50), 3(open,d=-12.00), 4(paid,d=0.01); r: a(open,d=3), d(paid,d=0), e(open,d=4).
+    // Matches ll.d < rr.d: 1e (3<4), 3a (-12<3), 3e (-12<4); rows 2 and 4 unmatched -> 2-, 4-.
+    assert.deepEqual(leftTwo, ["1e", "2-", "3a", "3e", "4-"], said);
+  }
+});
+
+test("S6, S27 [fixture]: #222 and A11c equality and join key pairs (Enum/Enum, Enum/FixedString, String/FixedString, FixedString widths, IPv4/IPv6, wide Int128/UInt128/Int256/UInt256 beside Float32/Float64) under every join algorithm and join_use_nulls", () => {
+  db.exec(`CREATE TABLE market.a11cl (
+    id UInt8,
+    e Enum8('open' = 1, 'paid' = 2),
+    ef Enum8('ab' = 1, 'xy' = 2),
+    s String,
+    f3 FixedString(3),
+    ip Nullable(IPv4),
+    i128 Nullable(Int128),
+    u128 UInt128,
+    i256 Int256,
+    u256 UInt256
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.a11cl VALUES
+    (1, 'open', 'ab', 'ab\\0\\0', 'ab',  '1.2.3.4',         0,                                                                             0,                                                                              0,                                                                              0),
+    (2, 'paid', 'xy', 'a\\0b\\0', 'a\\0b', '0.0.0.0',         1267650600228229401496703205376,                                               1267650600228229401496703205376,                                                -57896044618658097711785492504343953926634992332820282019728792003956564819968, 1267650600228229401496703205376),
+    (3, 'open', 'ab', 'ab',     'abc', '255.255.255.255', 1267650600228229401496703205377,                                               170141183460469231731687303715884105728,                                        57896044618658097711785492504343953926634992332820282019728792003956564819967,  115792089237316195423570985008687907853269984665640564039457584007913129639935),
+    (4, 'paid', 'xy', 'zz',     'zz',  NULL,              -170141183460469231731687303715884105728,                                      1,                                                                              -1,                                                                             1),
+    (5, 'open', 'ab', '',       '',    '10.0.0.1',        NULL,                                                                          2,                                                                              2,                                                                              2)`);
+  db.exec(`CREATE TABLE market.a11cr (
+    v String,
+    e Enum8('paid' = 1, 'open' = 2, 'other' = 3),
+    ef FixedString(4),
+    s FixedString(4),
+    f3 FixedString(5),
+    ip Nullable(IPv6),
+    i128 Nullable(Float64),
+    u128 Float32,
+    i256 Float64,
+    u256 Float64
+  ) ENGINE = Memory`);
+  // Store large finite float under NULL in i128 to exercise underNull safety (decision 0045).
+  db.exec(`INSERT INTO market.a11cr VALUES
+    ('a', 'open',  'ab',    'ab',    'ab',    '::ffff:1.2.3.4',         -0.,                        -0.,                      0.,                         -0.),
+    ('b', 'paid',  'xy',    'a\\0b', 'a\\0b', '::ffff:0.0.0.0',         1267650600228229401496703205376., 1267650600228229401496703205376., -57896044618658097711785492504343953926634992332820282019728792003956564819968., 1267650600228229401496703205376.),
+    ('c', 'other', 'zz',    'abc',   'abc',   '::ffff:255.255.255.255', -170141183460469231731687303715884105728., 170141183460469231731687303715884105728., 57896044618658097711785492504343953926634992332820282019728792003956564819968., 115792089237316195423570985008687907853269984665640564039457584007913129639936.),
+    ('d', 'open',  'ab\\0', '',      '',      '::',                     nan,                        inf,                      -1.5,                       -1.),
+    ('e', 'paid',  'xy\\0', 'ab\\0', 'zz',    NULL,                     if(1, NULL, 1e308),         1.5,                      nan,                        inf)`);
+  const l = tableRef("market", "a11cl", {
+    id: t.UInt8, e: t.Enum("open", "paid"), ef: t.Enum("ab", "xy"), s: t.String, f3: t.FixedString(3),
+    ip: t.Nullable(t.IPv4), i128: t.Nullable(t.Int128), u128: t.UInt128, i256: t.Int256, u256: t.UInt256,
+  });
+  const r = tableRef("market", "a11cr", {
+    v: t.String, e: t.Enum("paid", "open", "other"), ef: t.FixedString(4), s: t.FixedString(4), f3: t.FixedString(5),
+    ip: t.Nullable(t.IPv6), i128: t.Nullable(t.Float64), u128: t.Float32, i256: t.Float64, u256: t.Float64,
+  });
+  // Direct eq/ne between different Enums, Enum/FixedString, and IPv4/IPv6 (#222): row 1 matches a, row 2 matches b.
+  assert.deepEqual(
+    db.run(l.join(r.select("v", "e", "ef", "ip"), { on: "e", suffix: "_r", where: (ll, rr) => [ll.ef.eq(rr.ef), ll.ip.eq(rr.ip)] }).select("id", "v").sortBy("id", "v")),
+    [{ id: "1", v: "a" }, { id: "2", v: "b" }],
+  );
+  const pairs = (frame: any, settings: Record<string, string | number>): string[] =>
+    db.run(frame.select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"] ?? "-"}${row["v"] ?? "-"}`);
+  for (const settings of JOIN_SETTINGS) {
+    const said = JSON.stringify(settings);
+    // Enum8('open'=1,'paid'=2) beside Enum8('paid'=1,'open'=2,'other'=3) matches by label, not numeric code!
+    assert.deepEqual(pairs(l.join(r.select("v", "e"), { on: "e" }), settings), ["1a", "1d", "2b", "2e", "3a", "3d", "4b", "4e", "5a", "5d"], said);
+    // Enum beside FixedString(4) strips trailing NULs.
+    assert.deepEqual(pairs(l.join(r.select("v", "ef"), { on: "ef" }), settings), ["1a", "1d", "2b", "2e", "3a", "3d", "4b", "4e", "5a", "5d"], said);
+    // String beside FixedString(4): 'ab\0\0' matches 'ab' and 'ab\0', 'a\0b\0' matches 'a\0b' (interior NUL kept!), '' matches ''.
+    assert.deepEqual(pairs(l.join(r.select("v", "s"), { on: "s" }), settings), ["1a", "1e", "2b", "3a", "3e", "5d"], said);
+    // FixedString(3) beside FixedString(5).
+    assert.deepEqual(pairs(l.join(r.select("v", "f3"), { on: "f3" }), settings), ["1a", "2b", "3c", "4e", "5d"], said);
+    // IPv4 beside IPv6 (RFC 4291): 0.0.0.0 meets ::ffff:0.0.0.0 and NOT ::; nullsEqual matches NULL with NULL.
+    assert.deepEqual(pairs(l.join(r.select("v", "ip"), { on: "ip" }), settings), ["1a", "2b", "3c"], said);
+    assert.deepEqual(pairs(l.join(r.select("v", "ip"), { on: "ip", nullsEqual: true }), settings), ["1a", "2b", "3c", "4e"], said);
+    // Int128 beside Nullable(Float64) with underNull: 0==-0, 2^100==2^100, 2^100+1 != 2^100, -2^127==-2^127, NaN meets nothing; nullsEqual matches 5 with e (NOT d!).
+    assert.deepEqual(pairs(l.join(r.select("v", "i128"), { on: "i128" }), settings), ["1a", "2b", "4c"], said);
+    assert.deepEqual(pairs(l.join(r.select("v", "i128"), { on: "i128", nullsEqual: true }), settings), ["1a", "2b", "4c", "5e"], said);
+    // UInt128 beside Float32: 0==-0, 2^100==2^100, 2^127==2^127; inf and 1.5 meet nothing.
+    assert.deepEqual(pairs(l.join(r.select("v", "u128"), { on: "u128" }), settings), ["1a", "2b", "3c"], said);
+    // Int256 beside Float64: 0==0, -2^255==-2^255; +2^255 (row c, past Int256 max 2^255-1), -1.5, NaN meet nothing.
+    assert.deepEqual(pairs(l.join(r.select("v", "i256"), { on: "i256" }), settings), ["1a", "2b"], said);
+    // UInt256 beside Float64: 0==-0, 2^100==2^100; 2^256 (row c, past UInt256 max 2^256-1), -1, inf meet nothing.
+    assert.deepEqual(pairs(l.join(r.select("v", "u256"), { on: "u256" }), settings), ["1a", "2b"], said);
+    // Full outer join on IPv4/IPv6 widens merged key cleanly (NULLS LAST puts unmatched right rows after left rows).
+    assert.deepEqual(pairs(l.join(r.select("v", "ip"), { on: "ip", how: "full" }), settings), ["1a", "2b", "3c", "4-", "5-", "-d", "-e"], said);
+  }
+});
+
+test("S6, S8, L12 [fixture]: A11c two-sided where on left, semi, anti, and full joins (duplicates, NULLs in where, nullsEqual, knownAt: later) under every join algorithm and join_use_nulls", () => {
+  db.exec("CREATE TABLE market.twol (id UInt8, k Nullable(Int32), x Nullable(Int32), at Nullable(DateTime('UTC'))) ENGINE = Memory");
+  // Duplicate left rows (ids 1 & 2 share k=1, x=10), row 3 has x=NULL (where evaluates NULL -> false!), row 4 has k=2 (no match passes where), row 5 has k=NULL.
+  db.exec(`INSERT INTO market.twol VALUES
+    (1, 1, 10, '2026-01-01 10:00:00'),
+    (2, 1, 10, '2026-01-01 10:00:00'),
+    (3, 1, NULL, '2026-01-01 10:00:00'),
+    (4, 2, 5, '2026-01-01 10:00:00'),
+    (5, NULL, 10, '2026-01-01 10:00:00')`);
+  db.exec("CREATE TABLE market.twor (v String, k Nullable(Int32), y Nullable(Int32), at Nullable(DateTime('UTC'))) ENGINE = Memory");
+  db.exec(`INSERT INTO market.twor VALUES
+    ('a', 1, 5, '2026-01-01 12:00:00'),
+    ('b', 1, 8, '2026-01-01 09:00:00'),
+    ('c', 1, 20, '2026-01-01 13:00:00'),
+    ('d', 2, 10, '2026-01-01 11:00:00'),
+    ('e', 3, 1, '2026-01-01 11:00:00'),
+    ('f', NULL, 5, '2026-01-01 14:00:00')`);
+  const l = tableRef("market", "twol", { id: t.UInt8, k: t.Nullable(t.Int32), x: t.Nullable(t.Int32), at: t.Nullable(t.DateTime("UTC")) }).withRoles({ knownAt: { column: "at" } });
+  const r = tableRef("market", "twor", { v: t.String, k: t.Nullable(t.Int32), y: t.Nullable(t.Int32), at: t.Nullable(t.DateTime("UTC")) }).withRoles({ knownAt: { column: "at" } });
+  for (const settings of JOIN_SETTINGS) {
+    const said = JSON.stringify(settings);
+    const fmt = (frame: any): string[] => db.run(frame.select("id", "v").sortBy("id", "v"), settings).map((row) => `${row["id"] ?? "-"}${row["v"] ?? "-"}`);
+    const ids = (frame: any): string[] => db.run(frame.select("id").sortBy("id"), settings).map((row) => String(row["id"]));
+    // where: l.x > r.y
+    // left: ids 1 & 2 match a(5) and b(8) (not c(20)); id 3 (x=NULL -> NULL -> false) emits 3-; id 4 (5 > 10 false) emits 4-; id 5 (k=NULL) emits 5-.
+    assert.deepEqual(fmt(l.join(r.select("v", "k", "y"), { on: "k", how: "left", where: (ll, rr) => ll.x.gt(rr.y) })), ["1a", "1b", "2a", "2b", "3-", "4-", "5-"], said);
+    // semi: ids 1 and 2, each ONCE despite two matching right rows!
+    assert.deepEqual(ids(l.join(r.select("k", "y"), { on: "k", how: "semi", where: (ll, rr) => ll.x.gt(rr.y) })), ["1", "2"], said);
+    // anti: ids 3, 4, 5, each ONCE despite three right rows for k=1!
+    assert.deepEqual(ids(l.join(r.select("k", "y"), { on: "k", how: "anti", where: (ll, rr) => ll.x.gt(rr.y) })), ["3", "4", "5"], said);
+    // full: left rows + unmatched right rows c (k=1, failed where), d (k=2, failed where), e (k=3), f (k=NULL), sorted NULLS LAST.
+    assert.deepEqual(fmt(l.join(r.select("v", "k", "y"), { on: "k", how: "full", where: (ll, rr) => ll.x.gt(rr.y) })), ["1a", "1b", "2a", "2b", "3-", "4-", "5-", "-c", "-d", "-e", "-f"], said);
+    // nullsEqual: true with two-sided where -> id 5 (k=NULL, x=10) matches f (k=NULL, y=5)!
+    assert.deepEqual(fmt(l.join(r.select("v", "k", "y"), { on: "k", how: "left", nullsEqual: true, where: (ll, rr) => ll.x.gt(rr.y) })), ["1a", "1b", "2a", "2b", "3-", "4-", "5f"], said);
+    assert.deepEqual(fmt(l.join(r.select("v", "k", "y"), { on: "k", how: "full", nullsEqual: true, where: (ll, rr) => ll.x.gt(rr.y) })), ["1a", "1b", "2a", "2b", "3-", "4-", "5f", "-c", "-d", "-e"], said);
+    // left join with two-sided where AND knownAt: "later": matched rows take later at (1a -> 12:00, 1b -> 10:00), unmatched rows keep left at (3- -> 10:00, 4- -> 10:00).
+    assert.deepEqual(
+      db.run(l.join(r, { on: "k", how: "left", knownAt: "later", where: (ll, rr) => ll.x.gt(rr.y) }).select("id", "v", "at").sortBy("id", "v"), settings).map((row) => `${row["id"]}${row["v"] ?? "-"}@${String(row["at"]).slice(11, 16)}`),
+      ["1a@12:00", "1b@10:00", "2a@12:00", "2b@10:00", "3-@10:00", "4-@10:00", "5-@10:00"],
+      said,
+    );
+  }
 });
 
 test("L12, S8 [fixture]: join({ knownAt: \"later\" }) writes the later of the two sides' knownAt into the left side's column, NULL where either is and the left side's own where the row met nothing, and keeps the role, under both values of join_use_nulls and of the server's NULL in greatest", () => {
