@@ -88,7 +88,7 @@ test("L12, L12/time [property]: generated role propagations match spec/data/verb
       if (!after) {
         // Which refusal: the sum of a level, each roll-up of a ratio, a join that keeps the later knownAt of sides that cannot, a
         // declaration with no event time, a default with none.
-        const kind = /join\(\{ knownAt: "later" \}\)/.exec(refused!.message)?.[0] ?? /sums /.exec(refused!.message)?.[0] ?? /takes the (\w+) of/.exec(refused!.message)?.[1] ?? /do not hold together|no event time/.exec(refused!.message)![0];
+        const kind = /join\(\{ knownAt: "later" \}\)/.exec(refused!.message)?.[0] ?? /sums /.exec(refused!.message)?.[0] ?? /cannot apply (\w+)\(\)/.exec(refused!.message)?.[1] ?? /Inconsistent roles|no eventTime role/.exec(refused!.message)![0];
         return void (refusals[kind] = (refusals[kind] ?? 0) + 1);
       }
       const lost = after.dropped.slice(before.dropped.length);
@@ -138,7 +138,7 @@ test("L12, L12/time [property]: generated role propagations match spec/data/verb
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
   const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];
   assert.deepEqual([[...lostRoles].sort(), [...keptRoles].sort()], [ROLES, ROLES]);
-  assert.deepEqual(Object.keys(refusals).sort(), ["do not hold together", "ewm", "join({ knownAt: \"later\" })", "mean", "no event time", "sum", "sums ", "wavg"]);
+  assert.deepEqual(Object.keys(refusals).sort(), ["Inconsistent roles", "ewm", "join({ knownAt: \"later\" })", "mean", "no eventTime role", "sum", "sums ", "wavg"]);
   for (const [kind, n] of Object.entries(refusals)) assert.ok(n >= CASES / 1000, `refused for ${kind}: ${n}`);
 
   // The shrinker finds the part that matters: a property that fails on any union shrinks to a union alone, over tables with no role.
@@ -214,7 +214,7 @@ test("§8.1: assign preserves roles on pass-through/nanToNull columns, drops rol
 test("§8.1: distinct drops additive measures while preserving snapshot and ratio measures", () => {
   const frame = trades(DECLARED);
   const once = frame.distinct().roles();
-  assert.deepEqual(once.dropped, ["qty", "fee"].map((column) => ({ role: "measures", column, verb: 1, reason: "A row of the result stands for every row equal to it, so the column no longer adds up." })));
+  assert.deepEqual(once.dropped, ["qty", "fee"].map((column) => ({ role: "measures", column, verb: 1, reason: "distinct() collapses duplicate rows, invalidating additive aggregation." })));
   // The columns are there still, and the ratio of one to the other is true of each row: it stays, and so does a level.
   assert.deepEqual(once.roles, { ...frame.roles().roles, measures: [["bal", { kind: "snapshot", entityKey: ["acct"] }], ["px", { kind: "ratio", numerator: "fee", denominator: "qty" }]] });
   // The verbs that are a distinct of one column: its values do not add up to the column either.
@@ -252,14 +252,14 @@ test("§8.1: aggregations preserve group-key clocks/dimensions, max-derived even
 test("§8.1: invalid measure aggregations (snapshot sum across time, ratio sum/mean/ewm/mismatched wavg) fail with E-ROLE in agg and windows", () => {
   const frame = trades(DECLARED);
   const refused = (measure: (r: any) => unknown): string | undefined => refusal(() => frame.groupBy("acct").agg((r: any) => ({ m: measure(r) })))?.message;
-  assert.equal(refused((r) => r.bal.sum()), 'E-ROLE: The measure "m" sums "bal", which is a snapshot: a level is added up only at one instant, with the event time a group key. Aggregate the column according to its measure role: sum additive measures, take first, last, or mean of snapshots, and aggregate a ratio\'s numerator and denominator separately.');
+  assert.equal(refused((r) => r.bal.sum()), 'E-ROLE: Measure "m" sums snapshot column "bal": snapshots can only be summed at a single instant (with eventTime in the group keys). Aggregate the column according to its measure role: sum additive measures, take first, last, or mean of snapshots, and aggregate a ratio\'s numerator and denominator separately.');
   // At one instant, the event time a group key, a level summed across its entities is a total, and carries no role (decision 0057).
   const total = frame.groupBy(["ts"]).agg((r: any) => ({ total: r.bal.sum() }));
   assert.equal(total.roles().roles.measures, undefined);
   assert.ok(total.roles().dropped.some((drop: { role: string; column?: string }) => drop.role === "measures" && drop.column === "bal"));
   assert.match(refusal(() => frame.groupBy(["acct"]).agg((r: any) => ({ total: r.bal.sum() })))!.message, /^E-ROLE/);
   assert.match(refused((r) => r.bal.sum().where(r.qty.gt(1)))!, /^E-ROLE/);
-  for (const kernel of ["sum", "mean"]) assert.match(refused((r) => r.px[kernel]())!, new RegExp(`^E-ROLE: The measure "m" takes the ${kernel} of "px", which is the ratio of "fee" to "qty"\\.`));
+  for (const kernel of ["sum", "mean"]) assert.match(refused((r) => r.px[kernel]())!, new RegExp(`^E-ROLE: Measure "m" cannot apply ${kernel}\\(\\) to ratio column "px" \\("fee" / "qty"\\)\\.`));
   assert.match(refused((r) => r.px.ewm({ halflife: "1h" }))!, /^E-ROLE/);
   assert.match(refused((r) => r.px.wavg(r.fee))!, /^E-ROLE/);
   // Weighted by its denominator the average of a ratio is its numerator's sum over its denominator's.
@@ -267,9 +267,9 @@ test("§8.1: invalid measure aggregations (snapshot sum across time, ratio sum/m
     assert.equal(refused(allowed), undefined);
   }
   // With NaN made NULL the column is the column still: what is refused of it is refused, and what it carries it carries.
-  assert.match(refused((r) => r.px.nanToNull().sum())!, /^E-ROLE: The measure "m" takes the sum of "px", which is the ratio of "fee" to "qty"\./);
-  assert.match(refused((r) => r.bal.nanToNull().sum())!, /^E-ROLE: The measure "m" sums "bal", which is a snapshot/);
-  assert.match(refused((r) => r.px.wavg(r.bal.nanToNull()))!, /^E-ROLE: The measure "m" takes the wavg of "px"/);
+  assert.match(refused((r) => r.px.nanToNull().sum())!, /^E-ROLE: Measure "m" cannot apply sum\(\) to ratio column "px" \("fee" \/ "qty"\)\./);
+  assert.match(refused((r) => r.bal.nanToNull().sum())!, /^E-ROLE: Measure "m" sums snapshot column "bal"/);
+  assert.match(refused((r) => r.px.wavg(r.bal.nanToNull()))!, /^E-ROLE: Measure "m" cannot apply wavg\(\) to ratio column "px"/);
   assert.equal(refused((r) => r.px.nanToNull().wavg(r.qty)), undefined);
   assert.deepEqual(frame.groupBy("acct").agg((r: any) => ({ level: r.bal.nanToNull().mean() })).roles().roles.measures, [["level", { kind: "snapshot", entityKey: ["acct"] }]]);
   // A value computed from one is a new value, with no role to misuse; and so is the column once it is assigned one.
@@ -282,24 +282,24 @@ test("§8.1: invalid measure aggregations (snapshot sum across time, ratio sum/m
   assert.equal(refusal(() => model.frame(read(bytes(plain))))?.code, "E-ROLE");
 
   // E-ROLE inside composite measures and inside every window scope (over, cum, roll; T3 #231, decision 0090).
-  assert.match(refused((r) => r.bal.sum().add(1))!, /^E-ROLE: The measure "m" sums "bal"/);
-  assert.match(refused((r) => r.px.mean().mul(2))!, /^E-ROLE: The measure "m" takes the mean of "px"/);
+  assert.match(refused((r) => r.bal.sum().add(1))!, /^E-ROLE: Measure "m" sums snapshot column "bal"/);
+  assert.match(refused((r) => r.px.mean().mul(2))!, /^E-ROLE: Measure "m" cannot apply mean\(\) to ratio column "px"/);
   const winRefused = (build: (r: any) => unknown): string | undefined => refusal(() => frame.assign((r: any) => ({ m: build(r) })))?.message;
   // Snapshot sum is refused under cum(), roll({ rows }), roll({ window }), over(), and over({ by: "sym" })...
-  assert.match(winRefused((r) => r.bal.sum().over())!, /^E-ROLE: The measure "m" sums "bal"/);
-  assert.match(winRefused((r) => r.bal.sum().over({ by: "sym" }))!, /^E-ROLE: The measure "m" sums "bal"/);
-  assert.match(winRefused((r) => r.bal.sum().cum())!, /^E-ROLE: The measure "m" sums "bal"/);
-  assert.match(winRefused((r) => r.bal.sum().roll({ rows: 3 }))!, /^E-ROLE: The measure "m" sums "bal"/);
-  assert.match(winRefused((r) => r.bal.sum().roll({ window: "1h", on: "ts" }))!, /^E-ROLE: The measure "m" sums "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().over())!, /^E-ROLE: Measure "m" sums snapshot column "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().over({ by: "sym" }))!, /^E-ROLE: Measure "m" sums snapshot column "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().cum())!, /^E-ROLE: Measure "m" sums snapshot column "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().roll({ rows: 3 }))!, /^E-ROLE: Measure "m" sums snapshot column "bal"/);
+  assert.match(winRefused((r) => r.bal.sum().roll({ window: "1h", on: "ts" }))!, /^E-ROLE: Measure "m" sums snapshot column "bal"/);
   // ...but admitted at one instant under over({ by: "ts" }) where ts is eventTime, and mean/first/last are admitted everywhere.
   assert.equal(winRefused((r) => r.bal.sum().over({ by: "ts" })), undefined);
   assert.equal(winRefused((r) => r.bal.mean().roll({ window: "1h", on: "ts" })), undefined);
   // Ratio sum, mean, ewm, and mis-weighted wavg are refused under every window scope; denominator-weighted wavg and min/max are admitted.
-  assert.match(winRefused((r) => r.px.sum().over({ by: "sym" }))!, /^E-ROLE: The measure "m" takes the sum of "px"/);
-  assert.match(winRefused((r) => r.px.mean().cum())!, /^E-ROLE: The measure "m" takes the mean of "px"/);
-  assert.match(winRefused((r) => r.px.mean().roll({ rows: 3 }))!, /^E-ROLE: The measure "m" takes the mean of "px"/);
-  assert.match(winRefused((r) => r.px.ewm({ halflife: "1h" }).roll({ window: "1h", on: "ts" }))!, /^E-ROLE: The measure "m" takes the ewm of "px"/);
-  assert.match(winRefused((r) => r.px.wavg(r.bal).over({ by: "sym" }))!, /^E-ROLE: The measure "m" takes the wavg of "px"/);
+  assert.match(winRefused((r) => r.px.sum().over({ by: "sym" }))!, /^E-ROLE: Measure "m" cannot apply sum\(\) to ratio column "px"/);
+  assert.match(winRefused((r) => r.px.mean().cum())!, /^E-ROLE: Measure "m" cannot apply mean\(\) to ratio column "px"/);
+  assert.match(winRefused((r) => r.px.mean().roll({ rows: 3 }))!, /^E-ROLE: Measure "m" cannot apply mean\(\) to ratio column "px"/);
+  assert.match(winRefused((r) => r.px.ewm({ halflife: "1h" }).roll({ window: "1h", on: "ts" }))!, /^E-ROLE: Measure "m" cannot apply ewm\(\) to ratio column "px"/);
+  assert.match(winRefused((r) => r.px.wavg(r.bal).over({ by: "sym" }))!, /^E-ROLE: Measure "m" cannot apply wavg\(\) to ratio column "px"/);
   assert.equal(winRefused((r) => r.px.wavg(r.qty).over({ by: "sym" })), undefined);
   assert.equal(winRefused((r) => r.px.min().roll({ rows: 3 })), undefined);
   // Loaded plan with a windowed snapshot sum meets the same E-ROLE refusal against the catalog.
@@ -322,19 +322,19 @@ test("§8.1: join, union, limit, and latestBy propagate clocks, measures, dimens
   // The side that cannot repeat keeps its own: both in a 1:1 join, where the right side's `px` is `px_q` (S9).
   assert.deepEqual([counted("1:1"), counted("m:1"), counted("1:m"), counted("m:m")], [[qty, fee, size, quoted], [qty, fee], [size, quoted], []]);
   assert.deepEqual(joined.dropped.filter((drop: { role: string }) => drop.role === "measures").map((drop: { column: string; reason: string }) => [drop.column, drop.reason]), [
-    ...["qty", "fee"].map((column) => [column, "The join can repeat a row of its left side, so the column no longer adds up."]),
-    ...["size", "px"].map((column) => [column, "The join can repeat a row of its right side, so the column no longer adds up."]),
+    ...["qty", "fee"].map((column) => [column, "Join may duplicate left-side rows, invalidating additive aggregation."]),
+    ...["size", "px"].map((column) => [column, "Join may duplicate right-side rows, invalidating additive aggregation."]),
   ]);
   // A left row can be there twice, so nothing tells its copies apart: neither `uniqueOrder` nor the tie-break (§8.4).
   assert.deepEqual([joined.roles.eventTime, joined.roles.entityKeys, joined.roles.knownAt, joined.roles.tieBreakSeq, joined.roles.uniqueOrder, joined.roles.appendOnly], ["ts", ["sym"], undefined, undefined, undefined, undefined]);
   // The left side's first, then the right side's, each named as its own side names it: both have a `knownAt` on a column called t2.
   assert.deepEqual(dropped(joined).filter((line) => !line.startsWith("measures")), ["knownAt t2 @1", "lateness @1", "tieBreakSeq seq @1", "uniqueOrder @1", "appendOnly @1", "entityKeys sym @1", "eventTime ts @1", "knownAt t2 @1", "dimensions sym @1"]);
   assert.deepEqual(joined.dropped.filter((drop: { role: string }) => drop.role === "knownAt").map((drop: { reason: string }) => drop.reason), [
-    "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.",
-    "It is the right side's, and a join keeps the clocks of its left side.",
+    "Both sides declare row availability; the joined row is available at the later of the two timestamps, which neither single column represents.",
+    "Right-side clock roles are not carried across a join (only left-side clocks are kept).",
   ]);
   // A key is the left side's column: the right side's dimension of it, with a list the left's values were never held to, is not the result's.
-  assert.equal(joined.dropped.at(-1).reason, 'It is the right side\'s, and "sym" is a key of the join: the left side\'s column.');
+  assert.equal(joined.dropped.at(-1).reason, 'Right-side join key "sym" is replaced by the left-side column.');
   const bare = tables({ eventTime: "ts" }, QUOTED).trades.join(quotes, { on: "sym", how: "left", suffix: "_q" }).roles().roles;
   assert.deepEqual(bare.dimensions, [["src", {}]]);
   // A join that cannot repeat a left row keeps what tells rows apart, and an inner join of two append-only sides is append-only.
@@ -389,7 +389,7 @@ test("§8.1: join, union, limit, and latestBy propagate clocks, measures, dimens
   // The latest row of a key is replaced whenever a later one arrives, and a limit lets a row go: neither result is
   // append-only, and the rows of an event time do not stop changing a while after it.
   assert.deepEqual([dropped(left.latestBy({ key: "sym", orderBy: "ts" }).roles()), dropped(left.limit(3).roles())], [["lateness @1", "appendOnly @1"], ["lateness @1", "appendOnly @1"]]);
-  assert.equal(left.limit(3).roles().dropped[0].reason, "A limit lets a row go as rows arrive.");
+  assert.equal(left.limit(3).roles().dropped[0].reason, "limit()/limitBy() can evict existing rows as new rows arrive.");
 
   // `latestBy`, and the filter that holds what it folds to an instant.
   const pick = (frame: any): unknown => frame.latestBy({ key: "sym", orderBy: ["ts", "seq"] }).roles().roles.knownAt;
@@ -429,7 +429,7 @@ test("§8.1: withRoles replaces specified roles per column and clears dependent 
   assert.deepEqual(frame.withRoles({ entityKeys: ["sym", "venue"], tieBreakSeq: "seq", uniqueOrder: true }).roles().dropped, []);
   // What is about the event time needs one.
   const bare = tableRef("m", "t", { ts: t.DateTime64(3, "UTC"), seq: t.UInt64 });
-  assert.match(refusal(() => bare.withRoles({ tieBreakSeq: "seq" }))!.message, /^E-TYPE: These roles do not hold together: tieBreakSeq is about the event time, and no eventTime is declared\. Declare eventTime with it\./);
+  assert.match(refusal(() => bare.withRoles({ tieBreakSeq: "seq" }))!.message, /^E-TYPE: Inconsistent roles: tieBreakSeq requires eventTime, but no eventTime role is declared\. Declare an eventTime role alongside it\./);
   assert.equal(refusal(() => bare.withRoles({ eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true })), undefined);
 });
 
@@ -439,7 +439,7 @@ test("§8.1, §8.5: last() defaults to the frame's eventTime role and fails with
   // The role as the frame has it where the verb is called: under its new name after a rename, and gone after a drop.
   assert.equal(bytes(frame.rename({ ts: "at" }).last("1h")), bytes(frame.rename({ ts: "at" }).last("1h", { on: "at" })));
   for (const none of [frame.drop("ts"), trades({}), tableRef("m", "t", { ts: t.DateTime64(3, "UTC") })]) {
-    assert.equal(refusal(() => none.last("1h"))?.message, "E-TYPE: last needs a time column, and this frame has no event time. Pass { on }, or declare the eventTime role.");
+    assert.equal(refusal(() => none.last("1h"))?.message, "E-TYPE: last() requires a time column, but no { on } option was passed and the frame has no eventTime role. Pass { on }, or declare the eventTime role.");
   }
 });
 
@@ -557,12 +557,12 @@ test("§8: catalog({ roles }) and catalog.annotate() layer validated role overla
 
   // Validated against table schemas: table/column existence and role consistency.
   const refused = (overlays: unknown): string => refusal(() => plain.annotate(overlays))!.message.split(". ")[0]!;
-  assert.equal(refused([{ database: "m", table: "fills", roles: { appendOnly: true } }]), 'E-NAME: The catalog has no table "fills" in "m" to declare roles for');
-  assert.equal(refused([{ database: "m", table: "trades", roles: { eventTime: "when" } }]), 'E-NAME: The roles declared for m.trades do not fit it: a role on the column "when", which the table does not have');
-  assert.equal(refused([{ database: "m", table: "quotes", roles: { uniqueOrder: true } }]), "E-TYPE: The roles declared for m.quotes do not fit it: uniqueOrder is about the event time, and no eventTime is declared");
-  assert.match(refused([{ database: "m", table: "trades", roles: { eventTime: 7 } }]), /^E-TYPE: These are not roles/);
-  assert.match(refused([{ database: "m", table: "trades", roles: {} }]), /^E-TYPE: These are not roles/);
-  for (const notAList of [undefined, null, {}, "roles", 7]) assert.match(refused(notAList), /^E-TYPE: These are not roles for the tables of a catalog: .* where a list belongs$/);
+  assert.equal(refused([{ database: "m", table: "fills", roles: { appendOnly: true } }]), 'E-NAME: Cannot apply role overlay: table "fills" not found in database "m"');
+  assert.equal(refused([{ database: "m", table: "trades", roles: { eventTime: "when" } }]), 'E-NAME: Invalid roles for m.trades: role references missing column "when"');
+  assert.equal(refused([{ database: "m", table: "quotes", roles: { uniqueOrder: true } }]), "E-TYPE: Invalid roles for m.quotes: uniqueOrder requires eventTime, but no eventTime role is declared");
+  assert.match(refused([{ database: "m", table: "trades", roles: { eventTime: 7 } }]), /^E-TYPE: Invalid catalog role overlays/);
+  assert.match(refused([{ database: "m", table: "trades", roles: {} }]), /^E-TYPE: Invalid catalog role overlays/);
+  for (const notAList of [undefined, null, {}, "roles", 7]) assert.match(refused(notAList), /^E-TYPE: Invalid catalog role overlays: expected an array, got /);
   // An overlay is read as data from outside is: a field too many, one too few, or one that is not plain data, and it is refused whole.
   let ran = 0;
   const hostile = [
@@ -572,7 +572,7 @@ test("§8: catalog({ roles }) and catalog.annotate() layer validated role overla
     [{ table: "trades", roles: { appendOnly: true }, get database() { ran++; return "m"; } }],
     [{ database: "m", table: "trades", roles: { ["__proto__"]: { eventTime: "ts" } } }],
   ];
-  for (const overlays of hostile) assert.match(refused(overlays), /^E-TYPE: These are not roles for the tables of a catalog: /);
+  for (const overlays of hostile) assert.match(refused(overlays), /^E-TYPE: Invalid catalog role overlays: /);
   assert.equal(ran, 0);
   assert.equal(refusal(() => load({ roles: {} }))?.code, "E-TYPE");
   assert.equal(refusal(() => (plain.annotate as any)([], 1))?.code, "E-TYPE");
@@ -582,20 +582,20 @@ test("§8: catalog({ roles }) and catalog.annotate() layer validated role overla
 
 test("§8: catalog() rejects snapshots with invalid, inconsistent, duplicate, or disallowed inferred roles", () => {
   const load = (roles: TableRoles): unknown => catalog(snapshot(roles, NONE));
-  assert.match(refusal(() => load({ inferred: { eventTime: "when" }, annotated: {} }))!.message, /^E-IR: The snapshot was refused: the table "trades" with a role on the column "when", which the table does not have\./);
-  assert.match(refusal(() => load({ inferred: {}, annotated: { measures: [["px", { kind: "ratio", numerator: "fee", denominator: "gone" }]] } }))!.message, /a role on the column "gone"/);
-  assert.match(refusal(() => load({ inferred: {}, annotated: { lateness: hour } }))!.message, /^E-IR: The snapshot was refused: the table "trades" with lateness is about the event time, and no eventTime is declared\./);
+  assert.match(refusal(() => load({ inferred: { eventTime: "when" }, annotated: {} }))!.message, /^E-IR: Invalid catalog snapshot: table "trades": role references missing column "when"\./);
+  assert.match(refusal(() => load({ inferred: {}, annotated: { measures: [["px", { kind: "ratio", numerator: "fee", denominator: "gone" }]] } }))!.message, /role references missing column "gone"/);
+  assert.match(refusal(() => load({ inferred: {}, annotated: { lateness: hour } }))!.message, /^E-IR: Invalid catalog snapshot: table "trades": lateness requires eventTime, but no eventTime role is declared\./);
   assert.equal(refusal(() => load({ inferred: { eventTime: "ts" }, annotated: { lateness: hour } })), undefined);
   // What only a person can say of the data is not inferred (§8.5), whoever wrote the snapshot.
   for (const [inferred, what] of [[{ knownAt: { column: "t2" } }, "knownAt"], [{ eventTime: "ts", uniqueOrder: true }, "uniqueOrder"], [{ measures: [["bal", { kind: "snapshot", entityKey: ["acct"] }]] }, "ratio or snapshot measure"]] as const) {
-    assert.equal(refusal(() => load({ inferred: inferred as Roles, annotated: {} }))!.message.startsWith(`E-IR: The snapshot was refused: the table "trades" with an inferred ${what}, which is never inferred.`), true);
+    assert.equal(refusal(() => load({ inferred: inferred as Roles, annotated: {} }))!.message.startsWith(`E-IR: Invalid catalog snapshot: table "trades" has inferred role ${what}, which cannot be inferred.`), true);
   }
   assert.equal(refusal(() => load({ inferred: { eventTime: "ts", entityKeys: ["sym"], measures: [["qty", { kind: "additive" }]], dimensions: [["sym", {}]] }, annotated: {} })), undefined);
   // A column has one measure and one dimension: of two, neither is the one meant. In a snapshot, an overlay and a declaration alike.
   const two: Roles = { measures: [["qty", { kind: "additive" }], ["qty", { kind: "additive", unit: "lots" }]] };
-  assert.match(refusal(() => load({ inferred: {}, annotated: two }))!.message, /^E-IR: The snapshot was refused: measures that name the column "qty" twice\./);
-  assert.match(refusal(() => (catalog(snapshot(NONE, NONE)) as any).annotate([{ database: "m", table: "trades", roles: two }]))!.message, /^E-TYPE: These are not roles for the tables of a catalog: measures that name the column "qty" twice\./);
-  assert.equal(refusal(() => trades({}).withRoles({ dimensions: [["sym", {}], ["sym", { values: ["a"] }]] }))!.message, 'E-TYPE: These are not roles: dimensions that name the column "sym" twice. Pass Roles: each role once, over columns the frame has.');
+  assert.match(refusal(() => load({ inferred: {}, annotated: two }))!.message, /^E-IR: Invalid catalog snapshot: duplicate column "qty" in measures\./);
+  assert.match(refusal(() => (catalog(snapshot(NONE, NONE)) as any).annotate([{ database: "m", table: "trades", roles: two }]))!.message, /^E-TYPE: Invalid catalog role overlays: duplicate column "qty" in measures\./);
+  assert.equal(refusal(() => trades({}).withRoles({ dimensions: [["sym", {}], ["sym", { values: ["a"] }]] }))!.message, 'E-TYPE: Invalid roles declaration: duplicate column "sym" in dimensions. Pass a valid Roles object referencing columns present in the frame.');
 });
 
 // ---- a declaration writes no SQL -------------------------------------------------------------------------

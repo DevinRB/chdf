@@ -106,7 +106,7 @@ const SNAPSHOT = shape(
     snapshotVersion: among("0.5"),
     serverVersion: text,
     // An instant, in UTC: `E-VALUE` names its day (spec §4.5).
-    pulledAt: (value) => (typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(value) ? value : refuse("pulledAt is not an instant in UTC")),
+    pulledAt: (value) => (typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(value) ? value : refuse("pulledAt must be a UTC ISO-8601 timestamp ending in Z")),
     catalogVersion: text,
     tables: many(TABLE),
     dictionaries: many(shape({ database: text, name: text, keys: PAIRS, attributes: PAIRS }, { elements: text, comment: text })),
@@ -161,7 +161,7 @@ export const versionOf = (tables: CatalogSnapshot["tables"]): string => hashOf(t
 function column(c: ColumnInfo, pulled: string): Col {
   const spec = specOf(c.dtype);
   const said = spec ? spec.text : c.dtype.kind === "opaque" ? c.dtype.text : c.typeText;
-  if (said !== c.typeText) refuse(`the column ${JSON.stringify(c.name)} is ${JSON.stringify(c.typeText)} by its text and ${JSON.stringify(said)} by its dtype`);
+  if (said !== c.typeText) refuse(`column ${JSON.stringify(c.name)} typeText ${JSON.stringify(c.typeText)} does not match its dtype ${JSON.stringify(said)}`);
   // A server prints types the type grammar does not know, such as a tuple with a quoted name. Such a column is
   // selectable and has no operator. Its text is data here: what reaches SQL goes through the grammar there (L8).
   const rt: RType = spec ? spec.rt : Object.freeze({ kind: "opaque", nullable: false, text: c.typeText });
@@ -170,7 +170,7 @@ function column(c: ColumnInfo, pulled: string): Col {
   // Only a type closes a domain (spec §4.2): an Enum or a Bool has its labels as a closed list, and nothing else has one.
   const closed = rt.kind === "enum" || rt.kind === "bool";
   if (closed !== (list?.standing === "closed") || closed !== (list?.sources.includes("type") ?? false) || (closed && !(values.length === rt.labels!.length && values.every((value, i) => value === rt.labels![i])))) {
-    refuse(`the column ${JSON.stringify(c.name)} has a closed list that is not the labels of its type`);
+    refuse(`column ${JSON.stringify(c.name)} closed domain list does not match the labels of its type`);
   }
   if (closed) return { name: c.name, rt: rt.kind === "enum" ? Object.freeze({ ...rt, pulled }) : rt };
   // A declared list suggests and advises, and never restricts (S25).
@@ -195,7 +195,7 @@ function overlaid(overlays: unknown, tables: readonly Described[]): ReadonlyMap<
   const by = new Map<Described, Roles[]>();
   for (const overlay of readOverlays(overlays)) {
     const table = tables.find((one) => one.database === overlay.database && one.table === overlay.table);
-    if (!table) return fail("E-NAME", `The catalog has no table ${shown(overlay.table)} in ${shown(overlay.database)} to declare roles for.`, { suggestion: "Use a table the snapshot describes, or pull again." });
+    if (!table) return fail("E-NAME", `Cannot apply role overlay: table ${shown(overlay.table)} not found in database ${shown(overlay.database)}.`, { suggestion: "Target a table present in the catalog snapshot, or re-run chdf pull." });
     by.set(table, [...(by.get(table) ?? []), overlay.roles]);
   }
   return by;
@@ -216,37 +216,37 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     const byKey = new Map<string, Described>();
     for (const table of read.tables) {
       const key = sourceKey(table.database, table.table);
-      if (seen.has(key)) refuse(`the table ${JSON.stringify(table.table)} twice in one database`);
+      if (seen.has(key)) refuse(`duplicate table ${JSON.stringify(table.table)} in database ${JSON.stringify(table.database)}`);
       seen.add(key);
-      if (!table.columns.length) refuse(`the table ${JSON.stringify(table.table)} with no column`);
+      if (!table.columns.length) refuse(`table ${JSON.stringify(table.table)} has no columns`);
       const cols = Object.freeze(table.columns.map((c) => Object.freeze(column(c, pulled))));
       const names = new Set<string>();
       for (const col of cols) {
-        if (names.has(col.name)) refuse(`the table ${JSON.stringify(table.table)} with the column ${JSON.stringify(col.name)} twice`);
+        if (names.has(col.name)) refuse(`table ${JSON.stringify(table.table)} has duplicate column ${JSON.stringify(col.name)}`);
         names.add(col.name);
       }
       // Its roles are read here too: one that names a column the table does not have describes another table, and one
       // that only a person can say was not inferred (spec §8.5).
       const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|measures|dimensions)$/.test(key)) ?? (table.roles.inferred.measures?.some(([, measure]) => measure.kind !== "additive") ? "ratio or snapshot measure" : undefined);
-      if (said) refuse(`the table ${JSON.stringify(table.table)} with an inferred ${said}, which is never inferred`);
+      if (said) refuse(`table ${JSON.stringify(table.table)} has inferred role ${said}, which cannot be inferred`);
       const why = declareRoles(cols, names, table.roles);
-      if (why) refuse(`the table ${JSON.stringify(table.table)} with ${why}`);
+      if (why) refuse(`table ${JSON.stringify(table.table)}: ${why}`);
       for (const [kind, entries] of [["measure", table.measures], ["dimension", table.dimensions]] as const) {
         if (!entries) continue;
         const used = new Set<string>();
         for (const entry of entries) {
-          if (used.has(entry.name)) refuse(`the table ${JSON.stringify(table.table)} with the ${kind} ${JSON.stringify(entry.name)} twice`);
+          if (used.has(entry.name)) refuse(`table ${JSON.stringify(table.table)} has duplicate ${kind} ${JSON.stringify(entry.name)}`);
           used.add(entry.name);
-          if (hasRaw(entry.expr)) refuse(`the table ${JSON.stringify(table.table)} with a raw SQL fragment in ${kind} ${JSON.stringify(entry.name)}`);
+          if (hasRaw(entry.expr)) refuse(`table ${JSON.stringify(table.table)} has a raw SQL fragment in ${kind} ${JSON.stringify(entry.name)}`);
         }
       }
       if (table.relations) {
         const used = new Set<string>();
         for (const rel of table.relations) {
-          if (used.has(rel.name)) refuse(`the table ${JSON.stringify(table.table)} with the relation ${JSON.stringify(rel.name)} twice`);
+          if (used.has(rel.name)) refuse(`table ${JSON.stringify(table.table)} has duplicate relation ${JSON.stringify(rel.name)}`);
           used.add(rel.name);
-          if (!rel.on.length) refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} naming no join key`);
-          for (const [leftKey] of rel.on) if (!names.has(leftKey)) refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} on unknown column ${JSON.stringify(leftKey)}`);
+          if (!rel.on.length) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} has no join keys`);
+          for (const [leftKey] of rel.on) if (!names.has(leftKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown column ${JSON.stringify(leftKey)}`);
         }
       }
       const desc: Described = { database: table.database, table: table.table, cols, names, roles: table.roles, read: table };
@@ -257,8 +257,8 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       for (const rel of table.read.relations ?? []) {
         const targetDb = rel.to.database ?? table.database;
         const target = byKey.get(sourceKey(targetDb, rel.to.table));
-        if (!target) return refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} to unknown table ${JSON.stringify(`${targetDb}.${rel.to.table}`)}`);
-        for (const [, rightKey] of rel.on) if (!target.names.has(rightKey)) refuse(`the table ${JSON.stringify(table.table)} with relation ${JSON.stringify(rel.name)} on unknown target column ${JSON.stringify(rightKey)}`);
+        if (!target) return refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} targets unknown table ${JSON.stringify(`${targetDb}.${rel.to.table}`)}`);
+        for (const [, rightKey] of rel.on) if (!target.names.has(rightKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown target column ${JSON.stringify(rightKey)}`);
       }
     }
     for (const obs of read.observations ?? []) {
@@ -273,11 +273,11 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     dictionaries = read.dictionaries;
     const listed = read.functions;
     functions = listed && Object.freeze({ scalar: new Set<string>(listed.scalar), aggregate: new Set<string>(listed.aggregate), combinators: Object.freeze([...listed.combinators]) });
-    if (catalogVersion !== versionOf(read.tables)) refuse("a catalogVersion that is not the hash of its tables");
+    if (catalogVersion !== versionOf(read.tables)) refuse("catalogVersion does not match the computed hash of its tables");
   } catch (error) {
     const why = reason(error);
     const size = why.startsWith("more than");
-    return fail(size ? "E-CATALOG-SIZE" : "E-IR", `The snapshot was refused: ${why}.`, { suggestion: size ? "Pull fewer databases into the snapshot." : "Write the snapshot again with this version's chdf pull." });
+    return fail(size ? "E-CATALOG-SIZE" : "E-IR", `Invalid catalog snapshot: ${why}.`, { suggestion: size ? "Pull fewer databases into the snapshot." : "Regenerate the snapshot with this version of chdf pull." });
   }
   return model(tables, catalogVersion, dictionaries, functions, obsByTable, obsAtByTable, new Map(), options?.roles);
 }
@@ -323,7 +323,8 @@ function model(
     const cols = over ? Object.freeze([...table.cols]) : table.cols;
     if (over) {
       const why = declareRoles(cols, table.names, table.roles, over);
-      if (why) fail(why.startsWith("a role on") ? "E-NAME" : "E-TYPE", `The roles declared for ${table.database}.${table.table} do not fit it: ${why}.`, why.startsWith("a role on") ? { suggestion: "Name a column of the table." } : { suggestion: "Declare eventTime with it." });
+      const missingCol = why?.startsWith("role references");
+      if (why) fail(missingCol ? "E-NAME" : "E-TYPE", `Invalid roles for ${table.database}.${table.table}: ${why}.`, missingCol ? { suggestion: "Reference a column that exists in the table." } : { suggestion: "Declare an eventTime role alongside it." });
     }
     const key = sourceKey(table.database, table.table);
     sources.set(key, cols);
@@ -342,7 +343,7 @@ function model(
       const tables = typeof database === "string" && database in db ? db[database]! : undefined;
       if (tables && typeof table === "string" && table in tables) return tables[table]!;
       const near = typeof (tables ? table : database) === "string" ? nearest((tables ? table : database) as string, Object.keys(tables ?? db)) : undefined;
-      return fail("E-NAME", `The catalog has no ${tables ? `table ${shown(table)} in ${shown(database)}` : `database ${shown(database)}`}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : { suggestion: "Use a table the snapshot describes, or pull again." });
+      return fail("E-NAME", `${tables ? `Table ${shown(table)} not found in database ${shown(database)}` : `Database ${shown(database)} not found in catalog`}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : { suggestion: "Use a table present in the catalog snapshot, or re-run chdf pull." });
     }),
     /** A frame over a plan: pass 1 binds every table it names to this catalog, and types it (spec §10, §12.3). Nothing runs (L11). */
     frame: takes("frame", 1, (plan: Plan): Fr => {

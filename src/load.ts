@@ -37,8 +37,8 @@ const refuse = (why: string): never => {
   throw why;
 };
 /** For a message. Never converts a value that is not a string: that would run its code. */
-const show = (value: unknown): string => (typeof value === "string" ? JSON.stringify(value.slice(0, 40)) : Array.isArray(value) ? "a list" : value === null ? "null" : `a value of type ${typeof value}`);
-const wrong = (value: unknown, wanted: string): never => refuse(`${show(value)} where ${wanted} belongs`);
+const show = (value: unknown): string => (typeof value === "string" ? JSON.stringify(value.slice(0, 40)) : Array.isArray(value) ? "an array" : value === null ? "null" : `a value of type ${typeof value}`);
+const wrong = (value: unknown, wanted: string): never => refuse(`expected ${wanted}, got ${show(value)}`);
 
 // ---- types and values ----------------------------------------------------------
 
@@ -51,7 +51,7 @@ const MEMBER = /'((?:[^'\\]|\\[^])*)' = (-?\d+)(?:, |$)/y;
  * grammar and is spelt otherwise, or is not modelled, is an opaque type, which takes no literal.
  */
 export function typeOf(text: unknown): RType {
-  if (typeof text !== "string" || illFormed(text)) return refuse("a type with no UTF-8 encoding");
+  if (typeof text !== "string" || illFormed(text)) return refuse("type string is not valid UTF-8");
   const made = specOfText(text);
   return made?.text === text ? made.rt : t.opaque(text).rt;
 }
@@ -147,20 +147,20 @@ export const nodes = (table: Record<string, Shape>): Record<string, Shape> => {
   return table;
 };
 export const among = (...allowed: readonly unknown[]): Leaf => (value) => (allowed.includes(value) ? value : wrong(value, allowed.join(" or ")));
-const string: Leaf = (value) => (typeof value === "string" ? value : wrong(value, "text"));
+const string: Leaf = (value) => (typeof value === "string" ? value : wrong(value, "a string"));
 /** Text that is kept as it is written: a unit, a suffix, a declared value. It has to have a UTF-8 encoding to arrive as itself. */
-export const text: Leaf = (value) => (illFormed(string(value) as string) ? refuse("text with no UTF-8 encoding") : value);
+export const text: Leaf = (value) => (illFormed(string(value) as string) ? refuse("string contains invalid UTF-8 (lone surrogate)") : value);
 // A grammar is asked only about text: what it says of anything else would mean converting it, which runs its code.
 const id: Leaf = (value) => ident(string(value));
 export const name: Leaf = (value) => userName(id(value), "A name");
-export const integer: Leaf = (value) => (Number.isSafeInteger(value) ? (value as number) + 0 : wrong(value, "a whole number"));
-export const natural: Leaf = (value) => ((integer(value) as number) >= 0 ? integer(value) : wrong(value, "a count"));
-const positive: Leaf = (value) => (natural(value) ? value : wrong(value, "a count of at least one"));
-const number: Leaf = (value) => (Number.isFinite(value) ? value : wrong(value, "a number"));
+export const integer: Leaf = (value) => (Number.isSafeInteger(value) ? (value as number) + 0 : wrong(value, "an integer"));
+export const natural: Leaf = (value) => ((integer(value) as number) >= 0 ? integer(value) : wrong(value, "a non-negative integer"));
+const positive: Leaf = (value) => (natural(value) ? value : wrong(value, "a positive integer"));
+const number: Leaf = (value) => (Number.isFinite(value) ? value : wrong(value, "a finite number"));
 export const flag = among(...FLAGS);
 const named: Tuple = { p: [name, 1] };
 export const orNull = (t: Type): Or => ({ q: null, t });
-const some = <T extends { length: number }>(made: T, what: string): T => (made.length ? made : refuse(`${what} with nothing in it`));
+const some = <T extends { length: number }>(made: T, what: string): T => (made.length ? made : refuse(`${what} must not be empty`));
 
 /**
  * A length of time in its one form: whole nanoseconds, whole months, or a count of rows, whichever of them may stand
@@ -169,7 +169,7 @@ const some = <T extends { length: number }>(made: T, what: string): T => (made.l
 const length = (...forms: readonly string[]): Shape =>
   shape({}, { kind: among("fixed", "calendar"), ns: (value) => (/^[1-9]\d*$/.test(string(value) as string) || (forms[0] === "now" && value === "0") ? value : wrong(value, "whole nanoseconds")), months: positive, rows: positive }, (made: Record<string, unknown>) => {
     const form = Object.keys(made).sort().join();
-    if (!forms.includes(form) || (made["kind"] ?? "fixed") !== (form === "kind,months" ? "calendar" : "fixed")) refuse("a length of time that is not written the one way");
+    if (!forms.includes(form) || (made["kind"] ?? "fixed") !== (form === "kind,months" ? "calendar" : "fixed")) refuse("duration is not in canonical form");
   });
 const FIXED = length("kind,ns");
 const DURATION = length("kind,ns", "kind,months");
@@ -177,7 +177,7 @@ const SORT_KEY = shape({ expr: 1, dir: among(...DIRS), nulls: among(...NULLS) })
 const order: List = { l: SORT_KEY };
 const SUPPORT = among(...SUPPORTS);
 const BUCKET = shape(
-  { on: 1, every: length("kind,ns", "kind,months"), label: among(...LABELS), fill: shape({ policy: among(...FILLS) }, { stalenessCap: FIXED }, (made: { policy: string; stalenessCap?: unknown }) => void (made.policy === "none" && made.stalenessCap && refuse("a staleness cap with nothing to fill"))) },
+  { on: 1, every: length("kind,ns", "kind,months"), label: among(...LABELS), fill: shape({ policy: among(...FILLS) }, { stalenessCap: FIXED }, (made: { policy: string; stalenessCap?: unknown }) => void (made.policy === "none" && made.stalenessCap && refuse("stalenessCap requires a fill policy other than 'none'"))) },
   { tz: (value) => tzName(string(value)) },
 );
 /** Roles as `withRoles` takes them and as an `annotate` node holds them (contracts: `Roles`). Every column name is a name (L8). */
@@ -199,7 +199,7 @@ const apart = (made: Roles): void => {
   for (const key of ["measures", "dimensions"] as const) {
     const seen = new Set<string>();
     for (const [column] of made[key] ?? []) {
-      if (seen.has(column)) refuse(`${key} that name the column ${JSON.stringify(column)} twice`);
+      if (seen.has(column)) refuse(`duplicate column ${JSON.stringify(column)} in ${key}`);
       seen.add(column);
     }
   }
@@ -209,14 +209,14 @@ const ROLES = shape({}, ROLE, (made: Roles) => (some(Object.keys(made), "roles")
 export const ANY_ROLES = shape({}, ROLE, apart);
 
 /** The closed set: plan nodes, expressions, measures, laws and scopes, each with the fields it must and may have. */
-const CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefined, (made: { params: unknown[] }) => void (made.params.length && refuse("a call with parameters, which no builder writes")));
+const CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefined, (made: { params: unknown[] }) => void (made.params.length && refuse("parametric function calls (non-empty params) are not supported")));
 
 export const TABLES: readonly Record<string, Shape>[] = [
   nodes({
     scan: shape({ database: name, table: name, final: among(false) }),
     view: shape({ database: name, name: name, args: { l: { p: [(value) => checkParamName(string(value)), 1] } } }),
-    inline: shape({ param: (value) => checkParamName(string(value)), columns: { l: { p: [name, (value) => (typeOf(string(value) as string), value)] }, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "an inline table")),
-    rawQuery: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "a raw query")),
+    inline: shape({ param: (value) => checkParamName(string(value)), columns: { l: { p: [name, (value) => (typeOf(string(value) as string), value)] }, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "inline table columns")),
+    rawQuery: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "rawQuery parts")),
     filter: shape({ source: 0, predicates: { l: 1 } }),
     project: shape({ source: 0, mode: among("select", "assign"), exprs: { l: named } }),
     drop: shape({ source: 0, names: { l: id, c: true } }),
@@ -225,8 +225,8 @@ export const TABLES: readonly Record<string, Shape>[] = [
     distinct: shape({ source: 0 }),
     sort: shape({ source: 0, keys: order }),
     limit: shape({ source: 0, n: natural, offset: natural }),
-    limitBy: shape({ source: 0, n: natural, offset: natural, by: { l: id, c: true } }, undefined, (made: { by: string[] }) => void some(made.by, "a limitBy by")),
-    join: shape({ how: among(...JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text }, { knownAt: { p: [id, id] } }, (made: { on: string[] }) => void some(made.on, "a join on")),
+    limitBy: shape({ source: 0, n: natural, offset: natural, by: { l: id, c: true } }, undefined, (made: { by: string[] }) => void some(made.by, "limitBy 'by' list")),
+    join: shape({ how: among(...JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text }, { knownAt: { p: [id, id] } }, (made: { on: string[] }) => void some(made.on, "join 'on' keys")),
     asofJoin: shape({
       how: among(...ASOF_JOINS),
       left: 0,
@@ -239,14 +239,14 @@ export const TABLES: readonly Record<string, Shape>[] = [
       tieBreak: { q: "unique", t: order },
       validate: orNull(shape({ valid: 1, statusAs: name })),
       rightSuffix: text,
-    }, undefined, (made: { tieBreak: string | unknown[] }) => void some(made.tieBreak, "a tie-break")),
-    union: shape({ inputs: { l: 0 } }, undefined, (made: { inputs: unknown[] }) => void (made.inputs.length < 2 && refuse("a union of fewer than two frames"))),
-    latestBy: shape({ source: 0, key: { l: 1 }, orderBy: order }, undefined, (made: { key: unknown[]; orderBy: unknown[] }) => void (some(made.key, "a key"), some(made.orderBy, "an order"))),
+    }, undefined, (made: { tieBreak: string | unknown[] }) => void some(made.tieBreak, "asofJoin tieBreak")),
+    union: shape({ inputs: { l: 0 } }, undefined, (made: { inputs: unknown[] }) => void (made.inputs.length < 2 && refuse("union requires at least two inputs"))),
+    latestBy: shape({ source: 0, key: { l: 1 }, orderBy: order }, undefined, (made: { key: unknown[]; orderBy: unknown[] }) => void (some(made.key, "latestBy key"), some(made.orderBy, "latestBy orderBy"))),
     annotate: shape({ source: 0, roles: ROLES }),
     // The laws are in their one order, and two `expect` nodes in a row are one (contracts: `PlanNode`).
     expect: shape({ source: 0, laws: { l: shape({ law: 3, atLeast: among("proved", "checked", "assumed") }) } }, undefined, (made: { source: { kind: string }; laws: unknown[] }) => {
-      const texts = some(made.laws, "an expect").map(canonicalText);
-      if (made.source.kind === "expect" || texts.some((text, i) => i > 0 && !(texts[i - 1]! < text))) refuse("laws that are not in their one order, or two expect nodes in a row");
+      const texts = some(made.laws, "expect laws").map(canonicalText);
+      if (made.source.kind === "expect" || texts.some((text, i) => i > 0 && !(texts[i - 1]! < text))) refuse("expect laws must be in canonical sorted order, and consecutive expect nodes must be merged");
     }),
   }),
   nodes({
@@ -257,19 +257,19 @@ export const TABLES: readonly Record<string, Shape>[] = [
     }),
     lit: shape({ type: string, value: string }, undefined, (made: { type: string; value: string }) => {
       // A literal is of a type with no wrapper: what is NULL is a type, and `LowCardinality` is an encoding (S23).
-      if (/^(Nullable|LowCardinality)\(/.test(made.type)) refuse(`a literal of ${made.type}`);
+      if (/^(Nullable|LowCardinality)\(/.test(made.type)) refuse(`literal cannot have wrapper type ${made.type}`);
       const rt = nullable(typeOf(made.type), false);
-      if (canonical(read(made.value, rt), rt) !== made.value) refuse(`${show(made.value)} is not how a ${made.type} is written`);
+      if (canonical(read(made.value, rt), rt) !== made.value) refuse(`${show(made.value)} is not a valid canonical ${made.type} literal`);
       nodeType.set(made as never, rt);
     }),
     unary: shape({ op: among(...UNARY), arg: 1 }),
     bin: shape({ op: among(...BINARY), lhs: 1, rhs: 1 }),
     // A decimal quotient (S13): its scale is one a decimal can have, and what its operands make of it is settled where they are typed.
-    decimalDiv: shape({ num: 1, den: 1, scale: (value) => ((natural(value) as number) <= 76 ? value : wrong(value, "a scale of at most 76")), rounding: among(...ROUNDINGS) }),
+    decimalDiv: shape({ num: 1, den: 1, scale: (value) => ((natural(value) as number) <= 76 ? value : wrong(value, "a scale between 0 and 76")), rounding: among(...ROUNDINGS) }),
     // What `cast()` and `widen()` write: a type, which is read as every other type text is. `as` states one.
     cast: shape({ arg: 1, to: string }, undefined, (made: { to: string }) => void typeOf(made.to)),
     as: shape({ arg: 1, type: string }, undefined, (made: { type: string }) => void nodeType.set(made as never, typeOf(made.type))),
-    case: shape({ branches: { l: { p: [1, 1] } }, otherwise: orNull(1) }, undefined, (made: { branches: unknown[] }) => void some(made.branches, "a case")),
+    case: shape({ branches: { l: { p: [1, 1] } }, otherwise: orNull(1) }, undefined, (made: { branches: unknown[] }) => void some(made.branches, "case branches")),
     in: shape({ arg: 1, values: { l: 1 } }),
     at: shape({ base: 1, key: 1 }),
     // chdf's own functions, from a closed list, in safe mode too (L11): what the builder's table says of each (expr.ts).
@@ -295,7 +295,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
         Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
         options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1)))
       ) {
-        refuse(`a ${made.name} with those arguments or options`);
+        refuse(`invalid arguments or options for built-in ${made.name}`);
       }
     }),
     // A server function (§5.5): its name by the grammar here, by the allow-list in safe mode, by the server's list at plan compile.
@@ -303,9 +303,9 @@ export const TABLES: readonly Record<string, Shape>[] = [
     call: CALL,
     aggCall: CALL,
     // The `sql` template: the program's text, and expressions. Safe mode refuses it whole (L11).
-    raw: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "a sql fragment")),
+    raw: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "raw SQL fragment")),
     // Where each stands, and what each is named, is read once the plan is made: `misplaced` (expr.ts).
-    lambda: shape({ params: { l: (value) => checkParamName(string(value)) }, body: 1 }, undefined, (made: { params: unknown[] }) => void (some(made.params, "a lambda"), (scoped = true))),
+    lambda: shape({ params: { l: (value) => checkParamName(string(value)) }, body: 1 }, undefined, (made: { params: unknown[] }) => void (some(made.params, "lambda params"), (scoped = true))),
     var: shape({ name: (value) => checkParamName(string(value)) }, undefined, () => void (scoped = true)),
     agg: shape(
       { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
@@ -322,7 +322,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
           options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1))) ||
           (p !== undefined && !(String(level) === p && level >= 0 && level <= 1))
         ) {
-          refuse(`a ${made.kernel} with those arguments or options`);
+          refuse(`invalid arguments or options for aggregate ${made.kernel}`);
         }
       },
     ),
@@ -335,8 +335,8 @@ export const TABLES: readonly Record<string, Shape>[] = [
     snapshot: shape({ entityKey: { l: id, c: true } }, { unit: text }),
   }),
   nodes({
-    unique: shape({ keys: { l: id, c: true } }, undefined, (made: { keys: unknown[] }) => void some(made.keys, "a law")),
-    notNull: shape({ columns: { l: id, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "a law")),
+    unique: shape({ keys: { l: id, c: true } }, undefined, (made: { keys: unknown[] }) => void some(made.keys, "unique law keys")),
+    notNull: shape({ columns: { l: id, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "notNull law columns")),
     causal: shape({ granularity: among(...GRANULARITIES) }),
   }),
   nodes({
@@ -344,7 +344,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     roll: shape({
       by: { l: 1 },
       frame: shape({ kind: among("time", "rows") }, { on: 1, length: FIXED, closed: among("right", "both"), orderBy: order, n: positive }, (made: Record<string, unknown>) => {
-        if (Object.keys(made).sort().join() !== (made["kind"] === "time" ? "closed,kind,length,on" : "kind,n,orderBy")) refuse("a window that is neither of time nor of rows");
+        if (Object.keys(made).sort().join() !== (made["kind"] === "time" ? "closed,kind,length,on" : "kind,n,orderBy")) refuse("roll frame fields must match either a time window or a row window");
       }),
       minPeriods: natural,
       support: SUPPORT,
@@ -357,7 +357,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
 const PLAN = shape(
   {
     // A newer major version may mean something else by the same node (spec §3.1).
-    irVersion: (value) => (typeof value === "string" && parseInt(/^\d+\.\d+\.\d+$/.exec(value)?.[0] ?? "x") <= parseInt(IR_VERSION) ? value : wrong(value, "an IR version this build reads")),
+    irVersion: (value) => (typeof value === "string" && parseInt(/^\d+\.\d+\.\d+$/.exec(value)?.[0] ?? "x") <= parseInt(IR_VERSION) ? value : wrong(value, "a supported IR version")),
     root: 0,
   },
   // The grid a cached frame's plan was finished with (spec §11.3).
@@ -370,7 +370,7 @@ let scoped = false;
 /** An own data property and nothing else: no getter runs, and nothing inherited is seen. */
 function own(from: object, key: string | number): unknown {
   const property = Object.getOwnPropertyDescriptor(from, key);
-  return property && "value" in property ? property.value : refuse(`${show(String(key))} is missing or is not plain data`);
+  return property && "value" in property ? property.value : refuse(`property ${show(String(key))} is missing or is not an own data property`);
 }
 
 const COUNTABLE = new WeakMap<Shape, readonly (readonly [string, Type])[]>();
@@ -433,12 +433,12 @@ function checkSize(json: unknown, root: Type, maxNodes: number, maxDepth: number
       type = (Array.isArray(value) ? type.arr : type.obj) as Exclude<Type, Or | Choice>;
     }
     if (typeof type === "function") continue;
-    if (value === null || typeof value !== "object") return wrong(value, typeof type === "number" ? "a node" : "f" in type ? "an object" : "a list");
+    if (value === null || typeof value !== "object") return wrong(value, typeof type === "number" ? "a node" : "f" in type ? "an object" : "an array");
     if (typeof type === "number") {
       const kind = own(value, "kind");
       const table = tables[type]!;
-      if (typeof kind !== "string" || !Object.hasOwn(table, kind)) return wrong(kind, "the kind of a node");
-      if (!(++count <= maxNodes && ++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes, or more than ${maxDepth} deep`);
+      if (typeof kind !== "string" || !Object.hasOwn(table, kind)) return wrong(kind, "a valid node kind");
+      if (!(++count <= maxNodes && ++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes or depth exceeds ${maxDepth}`);
       type = table[kind]!;
     }
     const isList = Array.isArray(value);
@@ -448,11 +448,11 @@ function checkSize(json: unknown, root: Type, maxNodes: number, maxDepth: number
       for (const [field, of] of countableFields(type)) {
         const prop = Object.getOwnPropertyDescriptor(value, field);
         if (!prop || !prop.enumerable) continue;
-        if (!("value" in prop)) return refuse(`${show(field)} is missing or is not plain data`);
+        if (!("value" in prop)) return refuse(`property ${show(field)} is not an own data property`);
         nodes.push(prop.value, of, depth);
       }
     } else {
-      const length = isList ? (own(value, "length") as number) : wrong(value, "a list");
+      const length = isList ? (own(value, "length") as number) : wrong(value, "an array");
       if ("l" in type) {
         if (!(length <= (type.c ? maxNodes - count : maxNodes))) return refuse(`more than ${maxNodes} nodes`);
         if (type.c) count += length;
@@ -492,13 +492,13 @@ export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: n
       into[key] = type(value);
       continue;
     }
-    if (value === null || typeof value !== "object") return wrong(value, typeof type === "number" ? "a node" : "f" in type ? "an object" : "a list");
+    if (value === null || typeof value !== "object") return wrong(value, typeof type === "number" ? "a node" : "f" in type ? "an object" : "an array");
     if (typeof type === "number") {
       const kind = own(value, "kind");
       const table = tables[type]!;
-      if (typeof kind !== "string" || !Object.hasOwn(table, kind)) return wrong(kind, "the kind of a node");
+      if (typeof kind !== "string" || !Object.hasOwn(table, kind)) return wrong(kind, "a valid node kind");
       // Written so that a limit that is not a number refuses everything.
-      if (!(++count <= maxNodes && ++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes, or more than ${maxDepth} deep`);
+      if (!(++count <= maxNodes && ++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes or depth exceeds ${maxDepth}`);
       type = table[kind]!;
     }
     const isList = Array.isArray(value);
@@ -512,12 +512,12 @@ export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: n
       if (type.z) todo.push(made, type.z, sink, "", 0);
       let found = 0;
       for (const field of Object.keys(value)) {
-        const of = Object.hasOwn(type.f, field) ? (found++, type.f[field]) : type.o && Object.hasOwn(type.o, field) ? type.o[field] : refuse(`a field named ${show(field)}`);
+        const of = Object.hasOwn(type.f, field) ? (found++, type.f[field]) : type.o && Object.hasOwn(type.o, field) ? type.o[field] : refuse(`unexpected field ${show(field)}`);
         todo.push(own(value, field), of, made, field, depth);
       }
-      if (found !== type.n) return refuse(`a field is missing among ${Object.keys(type.f).join(", ")}`);
+      if (found !== type.n) return refuse(`missing required field (required: ${Object.keys(type.f).join(", ")})`);
     } else {
-      const length = isList ? (own(value, "length") as number) : wrong(value, "a list");
+      const length = isList ? (own(value, "length") as number) : wrong(value, "an array");
       if ("l" in type) {
         if (!(length <= maxNodes - count)) return refuse(`more than ${maxNodes} nodes`);
         if (type.c) count += length;
@@ -542,8 +542,8 @@ export function walk<T>(json: unknown, root: Type, maxNodes: number, maxDepth: n
  */
 export function loadPlan(json: unknown, options: LoadOptions): Plan {
   const { mode, allowFunctions = [], maxNodes = MAX_NODES, maxDepth = MAX_DEPTH } = options ?? {};
-  if (mode !== "trusted" && mode !== "safe") fail("E-TYPE", "loadPlan needs a mode.", { suggestion: 'Use { mode: "safe" } for a plan from outside the program (L11).' });
-  if (!Array.isArray(allowFunctions)) fail("E-TYPE", "allowFunctions is a list of function names.");
+  if (mode !== "trusted" && mode !== "safe") fail("E-TYPE", 'loadPlan() requires a mode ("safe" or "trusted").', { suggestion: 'Use { mode: "safe" } for untrusted plans (L11).' });
+  if (!Array.isArray(allowFunctions)) fail("E-TYPE", "allowFunctions must be an array of function names.");
   const allowed = new Set<string>(allowFunctions.map((name) => fnName(name)));
   try {
     scoped = false;
@@ -553,7 +553,7 @@ export function loadPlan(json: unknown, options: LoadOptions): Plan {
     if (mode === "safe") held(plan, allowed);
     return known(plan);
   } catch (error) {
-    return fail("E-IR", `The plan was refused: ${reason(error)}.`);
+    return fail("E-IR", `Invalid plan: ${reason(error)}.`);
   }
 }
 
@@ -562,7 +562,7 @@ export function loadExpr(node: unknown): Node {
   try {
     return walk<Node>(node, 1, MAX_NODES, MAX_DEPTH);
   } catch (error) {
-    return fail("E-IR", `The expression node was refused: ${reason(error)}.`);
+    return fail("E-IR", `Invalid expression node: ${reason(error)}.`);
   }
 }
 
@@ -573,9 +573,9 @@ function held(plan: Plan, allowed: ReadonlySet<string>): void {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const node = value as { kind?: unknown; fn?: string };
-    if (node.kind === "raw" || node.kind === "rawQuery") refuse("a raw sql fragment, which safe mode refuses");
+    if (node.kind === "raw" || node.kind === "rawQuery") refuse("raw SQL fragments are forbidden in safe mode");
     if (node.kind === "call" || node.kind === "aggCall") {
-      if (!allowed.has(node.fn!)) refuse(`a call of ${node.fn}, which is not in allowFunctions`);
+      if (!allowed.has(node.fn!)) refuse(`function ${node.fn} is not in allowFunctions`);
       allowedCalls.add(value);
     }
     for (const part of Object.values(value)) todo.push(part);
@@ -593,11 +593,11 @@ export const known = (plan: Plan, ask?: true): Plan => (ask ? (KNOWN.has(plan) ?
 export function reason(error: unknown): string {
   let why: unknown;
   try {
-    why = error instanceof ChdfError ? error.message.slice(0, -error.suggestion.length - 2) : error instanceof SyntaxError ? "it is not JSON" : error;
+    why = error instanceof ChdfError ? error.message.slice(0, -error.suggestion.length - 2) : error instanceof SyntaxError ? "invalid JSON" : error;
   } catch {
     // Nothing to add.
   }
-  return typeof why === "string" ? why.slice(0, 200) : "it could not be read";
+  return typeof why === "string" ? why.slice(0, 200) : "unreadable input";
 }
 
 /** Roles declared for tables of a catalog (contracts: `RoleOverlay`), each read as `withRoles` reads its own. */
@@ -606,7 +606,7 @@ export function readOverlays(overlays: unknown): readonly RoleOverlay[] {
   try {
     return walk(overlays, OVERLAYS, MAX_NODES, MAX_DEPTH);
   } catch (error) {
-    return fail("E-TYPE", `These are not roles for the tables of a catalog: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass a list of { database, table, roles }." });
+    return fail("E-TYPE", `Invalid catalog role overlays: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass an array of { database, table, roles } objects." });
   }
 }
 
@@ -618,6 +618,6 @@ export function readRoles(roles: unknown): Roles {
   try {
     return walk(roles, ROLES, MAX_NODES, MAX_DEPTH);
   } catch (error) {
-    return fail("E-TYPE", `These are not roles: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass Roles: each role once, over columns the frame has." });
+    return fail("E-TYPE", `Invalid roles declaration: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass a valid Roles object referencing columns present in the frame." });
   }
 }

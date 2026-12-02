@@ -81,7 +81,7 @@ export function named(roles: Roles): string[] {
 /** Why roles do not hold together, or nothing: a role about the event time where there is none. */
 export function incoherent(roles: Roles): string | undefined {
   const about = roles.eventTime === undefined ? TIMED.find((key) => roles[key] !== undefined) : undefined;
-  return about && `${about} is about the event time, and no eventTime is declared`;
+  return about && `${about} requires eventTime, but no eventTime role is declared`;
 }
 
 /** The roles in force, in their one order, `knownAt` marked as the frame is folded or not, and the one empty value where there are none. */
@@ -132,11 +132,11 @@ function declare(base: Facts, roles: Roles, verb: number): Facts {
   }
   const again = (key: Key, what: string): void => {
     if (roles[key] !== undefined || out[key] === undefined) return;
-    drops.push(lost(key, verb, `It was declared of the earlier ${what}, and another is declared now.`, key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
+    drops.push(lost(key, verb, `Declared for the previous ${what}, which was replaced.`, key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
     delete out[key];
   };
-  if (roles.eventTime !== undefined && before.eventTime !== undefined && roles.eventTime !== before.eventTime) for (const key of TIMED) again(key, "event time");
-  if (roles.entityKeys && before.entityKeys && canonicalText(roles.entityKeys) !== canonicalText(before.entityKeys)) for (const key of IDENTIFY) again(key, "entity keys");
+  if (roles.eventTime !== undefined && before.eventTime !== undefined && roles.eventTime !== before.eventTime) for (const key of TIMED) again(key, "eventTime");
+  if (roles.entityKeys && before.entityKeys && canonicalText(roles.entityKeys) !== canonicalText(before.entityKeys)) for (const key of IDENTIFY) again(key, "entityKeys");
   return after(base, verb, out, inferred, drops, base.bounded && out.knownAt?.column === before.knownAt?.column && !out.knownAt?.offset, base.folded || roles.knownAt?.collapsed === true);
 }
 
@@ -201,9 +201,9 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
   }
   for (const key of TIMED) {
     if (out[key] === undefined) continue;
-    const without = out.eventTime === undefined ? "event time" : IDENTIFY.includes(key) && roles.entityKeys && !out.entityKeys ? "entity keys" : undefined;
+    const without = out.eventTime === undefined ? "eventTime" : IDENTIFY.includes(key) && roles.entityKeys && !out.entityKeys ? "entityKeys" : undefined;
     if (!without) continue;
-    drops.push(lost(key, verb, `It is about the ${without}, and the result has none.`, key === "tieBreakSeq" ? roles.tieBreakSeq : undefined));
+    drops.push(lost(key, verb, `Requires ${without}, which is not present in the result.`, key === "tieBreakSeq" ? roles.tieBreakSeq : undefined));
     delete out[key];
   }
   return { out, inferred, drops };
@@ -267,11 +267,11 @@ const latest = (measures: readonly Named[], column: string): string | undefined 
 /** A measure aggregated against its kind does not compile (§8.1, `E-ROLE`). */
 function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure, instant: boolean): void {
   // A level summed at one instant, the event time a group key, is a total across entities, and carries no role (decision 0057).
-  if (measure.kind === "snapshot" && kernel === "sum" && !instant) fail("E-ROLE", `The measure ${quote(name)} sums ${quote(column)}, which is a snapshot: a level is added up only at one instant, with the event time a group key.`);
+  if (measure.kind === "snapshot" && kernel === "sum" && !instant) fail("E-ROLE", `Measure ${quote(name)} sums snapshot column ${quote(column)}: snapshots can only be summed at a single instant (with eventTime in the group keys).`);
   if (measure.kind !== "ratio" || !/^(sum|mean|ewm|wavg)$/.test(kernel)) return;
   // Weighted by its denominator, the average of a ratio is the sum of its numerator over the sum of its denominator.
   if (kernel === "wavg" && columnOf(weight) === measure.denominator) return;
-  fail("E-ROLE", `The measure ${quote(name)} takes the ${kernel} of ${quote(column)}, which is the ratio of ${quote(measure.numerator)} to ${quote(measure.denominator)}.`);
+  fail("E-ROLE", `Measure ${quote(name)} cannot apply ${kernel}() to ratio column ${quote(column)} (${quote(measure.numerator)} / ${quote(measure.denominator)}).`);
 }
 
 /** Check every `agg` leaf inside `root` against `measures` for `E-ROLE` (§8.1, decision 0090). */
@@ -330,7 +330,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     from,
     verb,
     (column, role) => (role === "eventTime" && bucket !== undefined ? bucket : kept.get(column) ?? (role === "eventTime" || role === "knownAt" ? latest(node.measures, column) : undefined)),
-    (column, role) => (role === "eventTime" || role === "knownAt" ? `${quote(column)} is not a group key, and no output is its max.` : `${quote(column)} is not a group key.`),
+    (column, role) => (role === "eventTime" || role === "knownAt" ? `${quote(column)} is neither a group key nor aggregated with max().` : `${quote(column)} is not a group key.`),
     bucket !== undefined ? ["measures", "validInterval"] : ["measures"],
   );
   // A resample makes its bucket the event time and validInterval, and the bucket end its knownAt where the input had none (decision 0085, §8.1).
@@ -353,12 +353,12 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   const asKey = bucket === undefined && roles.eventTime !== undefined && kept.has(roles.eventTime);
   for (const key of TIMED) {
     if (out[key] === undefined || asKey) continue;
-    drops.push(lost(key, verb, "It is about the event time, which is not a group key.", key === "tieBreakSeq" ? roles.tieBreakSeq : undefined));
+    drops.push(lost(key, verb, "Requires eventTime to be a group key.", key === "tieBreakSeq" ? roles.tieBreakSeq : undefined));
     delete out[key];
   }
   if (out.appendOnly) {
     delete out.appendOnly;
-    drops.push(lost("appendOnly", verb, "A group changes as rows arrive."));
+    drops.push(lost("appendOnly", verb, "Aggregated groups can change as new rows arrive."));
   }
   const before = new Map(roles.measures ?? []);
   const carried = new Set<string>();
@@ -379,7 +379,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     for (const leaf of leaves) carried.add(leaf);
   }
-  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "No output carries it: a sum carries an additive measure, and a mean, first or last a snapshot whose entity key is among the keys.", column));
+  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "Not preserved by any output measure (additive measures require sum(); snapshots require mean(), first(), or last() grouped by their entityKey).", column));
   out.measures = Object.freeze(measures);
   return after(from, verb, out, inferred, drops);
 }
@@ -466,7 +466,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
         (fOut as Record<string, unknown>)[k] = lv;
         if (left.inferred.has(k) && right.inferred.has(k)) fInf.add(k);
       } else {
-        fDrops.push(lost(k, verb, "A full join keeps a clock only when both sides agree on join keys, and drops tieBreakSeq, uniqueOrder, appendOnly and lateness.", clockCol(k, left.roles) ?? clockCol(k, right.roles)));
+        fDrops.push(lost(k, verb, "Full join keeps clock roles only when both sides declare the same role on join keys, and drops tieBreakSeq, uniqueOrder, appendOnly, and lateness.", clockCol(k, left.roles) ?? clockCol(k, right.roles)));
       }
     }
     for (const kind of ["measures", "dimensions"] as const) {
@@ -476,7 +476,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
         for (const [col, val] of src) {
           if (onSet.has(col)) continue;
           if (kind === "measures" && again[side] && (val as Measure).kind === "additive") {
-            fDrops.push(lost("measures", verb, `The join can repeat a row of its ${side} side, so the column no longer adds up.`, col));
+            fDrops.push(lost("measures", verb, `Join may duplicate ${side}-side rows, invalidating additive aggregation.`, col));
             continue;
           }
           const name = side === "left" ? col : rTo(col);
@@ -500,36 +500,36 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
           kept.set(key, lv);
           if (left.inferred.has(mark(kind, key)) && right.inferred.has(mark(kind, key))) fInf.add(mark(kind, key));
         } else {
-          fDrops.push(lost(kind, verb, addDrop ? "The join can repeat a row, so the column no longer adds up." : "A full join keeps a role on a key column only when both sides agree.", key));
+          fDrops.push(lost(kind, verb, addDrop ? "Join may duplicate rows, invalidating additive aggregation." : "Full join keeps a role on a join key only when both sides agree.", key));
         }
       }
       (fOut as Record<string, unknown>)[kind] = listOf(kept);
     }
     return after(left, verb, fOut, fInf, fDrops, left.bounded && right.bounded, left.folded || right.folded);
   }
-  if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) if (!(later && key === "knownAt")) go(key, "Both sides say when a row is known, and the joined row is known at the later of the two, which is a column of neither.");
-  go("lateness", "A row of the right side that arrives adds to the rows of any event time, or changes them.");
-  if (again.left) for (const key of IDENTIFY) go(key, "The join can repeat a row of its left side.");
+  if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) if (!(later && key === "knownAt")) go(key, "Both sides declare row availability; the joined row is available at the later of the two timestamps, which neither single column represents.");
+  go("lateness", "New rows arriving on the right side can add or modify joined rows for any eventTime.");
+  if (again.left) for (const key of IDENTIFY) go(key, "Join may duplicate left-side rows.");
   const counted = (side: "left" | "right", list: Roles["measures"]): readonly (readonly [string, Measure])[] | undefined =>
     list?.filter(([column, measure]) => {
       if (!again[side] || measure.kind !== "additive") return true;
-      drops.push(lost("measures", verb, `The join can repeat a row of its ${side} side, so the column no longer adds up.`, column));
+      drops.push(lost("measures", verb, `Join may duplicate ${side}-side rows, invalidating additive aggregation.`, column));
       return false;
     });
   out.measures = counted("left", out.measures);
   const append = !asof && (node.how === "inner" || node.how === "semi") && left.roles.appendOnly === true && right.roles.appendOnly === true;
   if (!append && (left.roles.appendOnly || right.roles.appendOnly)) {
     delete out.appendOnly;
-    const why = asof ? "A row of the right side that arrives late can change which one matches." : node.how === "left" || node.how === "anti" ? `A row of the right side that arrives later changes a row of ${node.how === "anti" ? "an anti" : "a left"} join, or takes it away.` : "Both sides must be append-only, and one is not.";
+    const why = asof ? "Late-arriving right-side rows can change which row matches in an asofJoin." : node.how === "left" || node.how === "anti" ? `Late-arriving right-side rows can modify or remove rows in ${node.how === "anti" ? "an anti" : "a left"} join.` : "Both sides of the join must be append-only.";
     drops.push(lost("appendOnly", verb, why));
   }
   const there = (column: string): string | undefined => (none || node.on.includes(column) ? undefined : taken(column) ? column + node.rightSuffix : column);
-  const clocks = "It is the right side's, and a join keeps the clocks of its left side.";
+  const clocks = "Right-side clock roles are not carried across a join (only left-side clocks are kept).";
   const mine = carry(
     none ? right : { ...right, roles: { ...right.roles, measures: counted("right", right.roles.measures) } },
     verb,
     (column, role) => (role === "measures" || role === "dimensions" ? there(column) : undefined),
-    (column, role) => (role !== "measures" && role !== "dimensions" ? clocks : none ? `It is the right side's, and ${node.how === "anti" ? "an anti" : "a semi"} join has no column of its right side.` : `It is the right side's, and ${quote(column)} is a key of the join: the left side's column.`),
+    (column, role) => (role !== "measures" && role !== "dimensions" ? clocks : none ? `Right-side columns are not included in ${node.how === "anti" ? "an anti" : "a semi"} join.` : `Right-side join key ${quote(column)} is replaced by the left-side column.`),
   );
   for (const drop of mine.drops) drops.push(TIMED.includes(drop.role) ? lost(drop.role, verb, clocks, drop.column) : drop);
   for (const key of ["measures", "dimensions"] as const) {
@@ -549,7 +549,7 @@ function union(inputs: readonly Facts[], verb: number): Facts {
   const out: Out = {};
   const inferred = new Set<string>();
   const drops: RoleDrop[] = [];
-  const differ = "The inputs of the union do not agree on it.";
+  const differ = "Union inputs do not declare the same role.";
   for (const key of ORDER) {
     if (key === "measures" || key === "dimensions") {
       const lists = inputs.map((input) => new Map<string, Measure | Dimension>(input.roles[key] ?? []));
@@ -569,7 +569,7 @@ function union(inputs: readonly Facts[], verb: number): Facts {
     const twice = IDENTIFY.includes(key);
     if (twice || !rest.every((input) => sameVal(key === "knownAt" ? knownKey(input.roles.knownAt) : input.roles[key], value))) {
       const held = inputs.find((input) => input.roles[key] !== undefined)!.roles;
-      drops.push(lost(key, verb, twice ? "Two inputs of a union can each hold a row." : differ, clockCol(key, held)));
+      drops.push(lost(key, verb, twice ? "Union inputs may contain duplicate rows across branches." : differ, clockCol(key, held)));
     } else {
       (out as Record<string, unknown>)[key] = first.roles[key];
       if (inputs.every((input) => input.inferred.has(key))) inferred.add(key);
@@ -577,7 +577,7 @@ function union(inputs: readonly Facts[], verb: number): Facts {
   }
   for (const key of TIMED) {
     if (out[key] === undefined || out.eventTime !== undefined) continue;
-    drops.push(lost(key, verb, "It is about the event time, and the result has none.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
+    drops.push(lost(key, verb, "Requires eventTime, which is not present in the union result.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
     delete out[key];
   }
   return after(first, verb, out, inferred, drops, inputs.every((input) => input.bounded), inputs.some((input) => input.folded));
@@ -625,10 +625,10 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
       return aggregate(node, from, verb);
     case "limit":
     case "limitBy":
-      return without("A limit lets a row go as rows arrive.");
+      return without("limit()/limitBy() can evict existing rows as new rows arrive.");
     case "latestBy":
       // The latest row of each key, and so of every revision of it, unless a filter beneath held them to an instant (§8.1).
-      return without("The latest row of a key is replaced as rows arrive.", from.folded || !(from.roles.knownAt && from.bounded));
+      return without("latestBy() replaces the selected row for a key as newer rows arrive.", from.folded || !(from.roles.knownAt && from.bounded));
     case "distinct": {
       // A row of the result stands for every row equal to it, so a column that added up no longer does. A level and a ratio are what they were.
       const measures = from.roles.measures ?? [];
@@ -636,7 +636,7 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
       if (!sums.length) return { ...from, verb };
       const inferred = new Set(from.inferred);
       for (const [column] of sums) inferred.delete(mark("measures", column));
-      const drops = sums.map(([column]) => lost("measures", verb, "A row of the result stands for every row equal to it, so the column no longer adds up.", column));
+      const drops = sums.map(([column]) => lost("measures", verb, "distinct() collapses duplicate rows, invalidating additive aggregation.", column));
       return after(from, verb, { ...from.roles, measures: Object.freeze(measures.filter(([, measure]) => measure.kind !== "additive")) }, inferred, drops);
     }
     case "join":

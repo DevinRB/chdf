@@ -57,7 +57,7 @@ export const BUILTINS = {
 
 /** The literal a built-in holds as its argument `index` (from 1), of the type its shape fixes, or of `element`'s for `lit`. */
 export function argument(name: keyof typeof BUILTINS, index: number, value: unknown, element: RType = ANY): Node {
-  if (value instanceof Ex) return fail("E-TYPE", `${name} takes a value here, not an expression.`, { suggestion: "Pass a JavaScript value; the plan holds it as a literal (spec §5.1)." });
+  if (value instanceof Ex) return fail("E-TYPE", `${name} requires a literal JavaScript value here, not an expression.`, { suggestion: "Pass a plain JavaScript value; it is stored as a literal in the plan (spec §5.1)." });
   const token = BUILTINS[name].args[index - 1]!.replace("?", "");
   return lit(value, token === "lit" ? element : t[token as "Int64" | "String"].rt);
 }
@@ -168,12 +168,12 @@ const freeze = <T extends object>(value: T): T => Object.freeze(value);
 
 /** One of a closed set of words, or `E-TYPE`. */
 export function choice<T>(value: unknown, what: string, ...allowed: readonly T[]): T {
-  return allowed.includes(value as T) ? (value as T) : fail("E-TYPE", `${what} is ${allowed.map((a) => JSON.stringify(a)).join(" or ")}.`);
+  return allowed.includes(value as T) ? (value as T) : fail("E-TYPE", `${what} must be ${allowed.map((a) => JSON.stringify(a)).join(" or ")}.`);
 }
 
 /** A count: a safe integer of at least `min`. */
 export function natural(value: unknown, what: string, min = 0): number {
-  return Number.isSafeInteger(value) && (value as number) >= min ? (value as number) : fail("E-TYPE", `${what} is a whole number of at least ${min}, not ${String(value)}.`);
+  return Number.isSafeInteger(value) && (value as number) >= min ? (value as number) : fail("E-TYPE", `${what} must be an integer >= ${min}, got ${String(value)}.`);
 }
 
 /** One thing, or a list of them. */
@@ -181,7 +181,7 @@ export const list = (value: unknown): readonly unknown[] => (value === undefined
 
 /** A type from `t`. */
 export function typeSpec(type: unknown, what: string): TypeSpecImpl {
-  return type !== null && typeof type === "object" && "rt" in type ? (type as TypeSpecImpl) : fail("E-TYPE", `${what} takes a type from t.`);
+  return type !== null && typeof type === "object" && "rt" in type ? (type as TypeSpecImpl) : fail("E-TYPE", `${what} expects a type spec from t.`);
 }
 
 /** Scope passed to deferred formula binders: a frame's columns, a join sentinel, or undefined (schemaless). */
@@ -218,7 +218,7 @@ export function resolveDeferred<T>(value: T, scope: FormulaScope): T {
 /** Refuse a sentinel deferred expression that has not been bound to a frame (S23). */
 export function checkBound(ex: Ex): Ex {
   if (UNBOUND.has(ex)) {
-    fail("E-TYPE", "This formula uses a literal beside a column of type unknown outside a frame (spec §5.4, S23).", {
+    fail("E-TYPE", "Cannot use a literal with a column of type unknown outside a frame (spec §5.4, S23).", {
       suggestion: "Pass it directly to a frame verb, or write it inside a callback (r) => ... so the column's type is known.",
     });
   }
@@ -229,7 +229,7 @@ export function checkBound(ex: Ex): Ex {
 export function row(value: unknown, what: string): Ex {
   if (!(value instanceof Ex)) return fail("E-TYPE", `${what} must be an expression.`);
   checkBound(value);
-  if (value.grain !== "row") fail("E-COMBO", `${what} is a reduction; in a row expression a reduction needs a scope.`);
+  if (value.grain !== "row") fail("E-COMBO", `${what} is an aggregate reduction; attach a window scope (.over(), .cum(), or .roll()) to use it in a row expression.`);
   return value;
 }
 
@@ -241,8 +241,8 @@ export function row(value: unknown, what: string): Ex {
 function timeColumn(on: unknown): Node {
   if (typeof on === "string") return freeze({ kind: "col", name: ident(on) });
   const column = row(on, "The column of a window");
-  if (column.node.kind !== "col") fail("E-TYPE", "A window runs over one time column, not an expression.");
-  if (column.rt.kind !== "time" && column.rt.kind !== "date" && column.rt.kind !== "any") fail("E-TYPE", `A window runs over a date or time column, not ${column.rt.text || column.rt.kind}.`);
+  if (column.node.kind !== "col") fail("E-TYPE", "Time-based roll() requires a single date or time column for 'on', not an arbitrary expression.");
+  if (column.rt.kind !== "time" && column.rt.kind !== "date" && column.rt.kind !== "any") fail("E-TYPE", `Time-based roll() requires a date or time column for 'on', not ${column.rt.text || column.rt.kind}.`);
   return column.node;
 }
 
@@ -273,7 +273,7 @@ const ordered = (options: { orderBy?: unknown } | undefined, kernel: string): Op
   keys.forEach((key, i) => {
     const by = given[i] instanceof Ex ? given[i] : given[i] !== null && typeof given[i] === "object" ? (given[i] as { by?: unknown }).by : undefined;
     if (key.dir === keys[0]!.dir || !(by instanceof Ex) || TURNS.test(by.rt.kind) || by.rt.text === "IPv4") return;
-    notYet(`Compiling ${kernel}() over an order whose keys go in both directions, with ${by.rt.text || "a value of no known type"} against the first key's direction`, "Give that key the first key's direction, or reverse every key: first in one order is last in the other.");
+    notYet(`Compiling ${kernel}() with mixed sort directions (column of type ${by.rt.text || "unknown"} opposes the first key's direction)`, "Use the same sort direction for that key as the first key, or reverse all keys (first in ascending order equals last in descending order).");
   });
   return keys.length ? { orderBy: keys } : {};
 };
@@ -325,7 +325,7 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
         if (scope.frame.kind === "rows" && keys.length > 0 && scope.frame.orderBy.length === 0) {
           nextFrame = freeze({ ...scope.frame, orderBy: keys });
         } else if (scope.frame.kind === "time" && OMITTED_ON.has(scope.frame)) {
-          if (eventTime === undefined) fail("E-TYPE", "roll over time needs a time column, and this frame has no event time.", { suggestion: "Pass { on }, or declare the eventTime role." });
+          if (eventTime === undefined) fail("E-TYPE", "Time-based roll() requires a time column, but no { on } option was passed and the frame has no eventTime role.", { suggestion: "Pass { on }, or declare the eventTime role." });
           nextFrame = freeze({ ...scope.frame, on: eventTime });
         }
         if (needBy || nextFrame !== scope.frame) nextScope = freeze({ ...scope, ...(needBy ? { by: defaultBy } : {}), frame: nextFrame });
@@ -387,7 +387,7 @@ const next = (bits: number): number => Math.min(bits * 2, 256);
 
 /** Whether every operand has a known type. An operand that is not a number is `E-TYPE`. */
 function numbers(what: string, ...operands: readonly RType[]): boolean {
-  for (const rt of operands) if (!isNumeric(rt)) fail("E-TYPE", `${what} needs numbers, not ${name(rt)}.`);
+  for (const rt of operands) if (!isNumeric(rt)) fail("E-TYPE", `${what} requires numeric operands, not ${name(rt)}.`);
   return operands.every((rt) => rt.kind !== "any");
 }
 
@@ -405,7 +405,7 @@ const past128 = (...operands: readonly RType[]): boolean => operands.some((rt) =
 function decimalResult(scale: number, what: string, ...operands: readonly RType[]): RType {
   const digits = past128(...operands) ? 76 : 38;
   if (scale > digits) {
-    fail("E-TYPE", `${what} would have ${scale} places, and its ${digits} digits have no room for them (S13).`, { suggestion: digits === 38 ? "Call widen() on an operand: the result then has 76 digits." : "Cast an operand to a decimal of fewer places." });
+    fail("E-TYPE", `${what} requires scale ${scale}, which exceeds its ${digits}-digit decimal precision (S13).`, { suggestion: digits === 38 ? "Call widen() on an operand to promote the result to 76 digits (Decimal256)." : "Cast an operand to a decimal with smaller scale." });
   }
   return t.Decimal(digits, scale).rt;
 }
@@ -423,7 +423,7 @@ export function arithmeticType(op: Arith, a: RType, b: RType): RType {
   }
   const [x, y] = [a.bits ?? 64, b.bits ?? 64];
   if (a.signed !== b.signed && (a.signed === false ? x : y) >= 64) {
-    fail("E-TYPE", `${name(a)} beside ${name(b)}: an unsigned operand of 64 bits or more beside a signed one has no result type (S14).`);
+    fail("E-TYPE", `Cannot combine ${name(a)} with ${name(b)}: mixing a signed integer with an unsigned integer of 64 bits or more has no valid result type (S14).`);
   }
   const bits = Math.max(x, y);
   return nullable(int(bits >= 64 ? bits : bits * 2, op === "SUB" || a.signed !== false || b.signed !== false), isNull);
@@ -509,10 +509,10 @@ export const arrayOf = (item: RType): RType =>
 /** The start and the length of a slice: positions count from 1, and a length is 0 or more (spec §5.1). Each is an `Int64` literal. */
 function slice(name: "str.slice" | "bytes.slice", start: unknown, length: unknown): Node[] {
   const at = argument(name, 1, start);
-  if (BigInt(canonicalOf(at)) < 1n) fail("E-TYPE", `A slice starts at 1 or later: positions count from 1, as arr.at does, not ${String(start)}.`);
+  if (BigInt(canonicalOf(at)) < 1n) fail("E-TYPE", `Slice start index must be >= 1 (1-based indexing, matching arr.at), got ${String(start)}.`);
   if (length === undefined) return [at];
   const n = argument(name, 2, length);
-  if (BigInt(canonicalOf(n)) < 0n) fail("E-TYPE", `A slice is 0 or more long, not ${String(length)}.`);
+  if (BigInt(canonicalOf(n)) < 0n) fail("E-TYPE", `Slice length must be >= 0, got ${String(length)}.`);
   return [at, n];
 }
 const canonicalOf = (node: Node): string => (node as { value: string }).value;
@@ -589,7 +589,7 @@ function overRows(value: unknown): boolean {
   return false;
 }
 
-const outside = "a variable of a function handed to arr.map or arr.filter, outside that function";
+const outside = "a lambda variable from arr.map/arr.filter used outside its callback";
 
 /**
  * An expression as a verb puts it into a plan: each lambda's variables named by where the lambda stands, `v` and the
@@ -625,7 +625,7 @@ function rename(root: unknown, level: number, names: ReadonlyMap<object, Node>, 
   const enter = (value: unknown, at: number, scope: ReadonlyMap<object, Node>, set: (made: unknown) => void): void => {
     if (value === null || typeof value !== "object" || CLOSED.has(value)) return set(value);
     const node = value as Record<string, unknown>;
-    if (node["kind"] === "var") return set(scope.get(value) ?? fail("E-TYPE", `${what} holds ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." }));
+    if (node["kind"] === "var") return set(scope.get(value) ?? fail("E-TYPE", `${what} references ${outside}.`, { suggestion: "Use the element parameter only inside the callback that defines it." }));
     if (node["kind"] === "lambda") {
       const vars = BINDS.get(value) ?? [];
       const inner = new Map(scope);
@@ -695,17 +695,17 @@ export function misplaced(root: unknown, level = 0): string | undefined {
     if (value === null || typeof value !== "object") continue;
     if (value["kind"] === "lambda") {
       const params = value["params"] as readonly string[];
-      if (!fn) return "a lambda outside arr.map and arr.filter";
-      if (params.some((param, i) => param !== variable(at + i))) return `a lambda whose variables are not named by their level, from ${variable(at)}`;
+      if (!fn) return "lambda used outside arr.map or arr.filter";
+      if (params.some((param, i) => param !== variable(at + i))) return `lambda parameter names must follow nesting depth starting at ${variable(at)}`;
       todo.push(value["body"], at + params.length, false);
       continue;
     }
     if (value["kind"] === "var") {
       const index = /^v(0|[1-9]\d{0,8})$/.exec(value["name"] as string)?.[1];
-      if (index === undefined || Number(index) >= at) return "a variable outside the lambda that binds it";
+      if (index === undefined || Number(index) >= at) return "lambda variable referenced outside its binding lambda";
       continue;
     }
-    if (at > level && OVER_ROWS.includes(value["kind"] as string)) return "a reduction, a scope or a shift inside the function of arr.map or arr.filter";
+    if (at > level && OVER_ROWS.includes(value["kind"] as string)) return "reduction, window scope, or shift cannot appear inside an arr.map or arr.filter callback";
     // The function of `arr.map` and `arr.filter` is the second of its `args`, and the one place a lambda stands.
     const takes = value["kind"] === "builtin" && LAMBDAS.includes(value["name"] as string);
     const entries = takes ? (value["args"] as unknown[]) : Array.isArray(value) ? value : Object.values(value);
@@ -766,7 +766,7 @@ export class Ex {
 
   /** Half-open: from <= t < to. Two criteria joined by `and` (S15, S26). */
   inRange(from: unknown, to: unknown): Ex {
-    if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") fail("E-TYPE", `inRange needs a date or a time, not ${this.rt.text}.`);
+    if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") fail("E-TYPE", `inRange() requires a date or time column, not ${this.rt.text}.`);
     const bound = (v: unknown): unknown =>
       this.rt.kind === "any" && (typeof v === "string" || v instanceof Date) ? new Ex(lit(v, INSTANT), "row", INSTANT) : v;
     return this.ge(bound(from)).and(this.lt(bound(to)));
@@ -778,7 +778,7 @@ export class Ex {
       const node: Node = freeze({ kind: "param", name: values.name, many: true, ...(values.required ? {} : { optional: true }) });
       return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze([node]) }), nullable(BOOL, this.rt.nullable));
     }
-    if (!Array.isArray(values)) fail("E-TYPE", "isIn takes a list of values or a placeholder.");
+    if (!Array.isArray(values)) fail("E-TYPE", "isIn() expects an array of values or a param() placeholder.");
     const list = (values as unknown[]).map((value) => compared(lit(value, this.rt), this.rt));
     return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable));
   }
@@ -790,7 +790,7 @@ export class Ex {
   /** The value where this is NULL: a `case` on `IS_NULL`, since a plan holds core nodes only (spec §3.1 rule 7). */
   fillNull(value: unknown): Ex {
     const rhs = this.#operand(value);
-    if (rhs.rt.text !== this.rt.text) fail("E-TYPE", `fillNull takes a value of the expression's own type, ${name(this.rt)}, not ${name(rhs.rt)}.`);
+    if (rhs.rt.text !== this.rt.text) fail("E-TYPE", `fillNull() requires a replacement of type ${name(this.rt)}, not ${name(rhs.rt)}.`);
     const isNull: Node = freeze({ kind: "unary", op: "IS_NULL", arg: this.node });
     return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, rhs.node] as const)]), otherwise: this.node }), nullable(this.rt, rhs.rt.nullable));
   }
@@ -844,7 +844,7 @@ export class Ex {
 
   /** `Float64`. A JavaScript number is a `Float64` exponent. */
   pow(exponent: unknown): Ex {
-    if (exponent === undefined) fail("E-TYPE", "pow takes an exponent: a number or an expression.");
+    if (exponent === undefined) fail("E-TYPE", "pow() requires an exponent (a number or expression).");
     const rhs = typeof exponent === "number" ? new Ex(lit(exponent, FLOAT), this.grain, FLOAT, false) : this.#operand(exponent);
     return this.#derive(freeze({ kind: "bin", op: "POW", lhs: this.node, rhs: rhs.node }), powerType(this.rt, rhs.rt));
   }
@@ -864,7 +864,7 @@ export class Ex {
   /** The next wider type, for arithmetic that could wrap (S14). A conversion, so it needs to know the type (§6.2). */
   widen(): Ex {
     const rt = widenedType(this.rt);
-    if (rt.kind === "any") fail("E-TYPE", "widen needs a column whose type is known.");
+    if (rt.kind === "any") fail("E-TYPE", "widen() requires a known numeric type.");
     return this.#derive(freeze({ kind: "cast", arg: this.node, to: rt.text }), rt);
   }
 
@@ -874,7 +874,7 @@ export class Ex {
 
   /** NULL when the key is absent. */
   at(key: unknown): Ex {
-    if (key instanceof Ex) fail("E-TYPE", "at takes a key, a value, and not an expression.", { suggestion: "Pass a JavaScript value of the map's key type." });
+    if (key instanceof Ex) fail("E-TYPE", "at() requires a literal key value, not an expression.", { suggestion: "Pass a JavaScript value of the map's key type." });
     if (this.rt.kind === "any") {
       if (typeof key !== "string" && typeof key !== "number") fail("E-TYPE", `at on a dynamic column takes a string or number key, not ${typeof key}.`);
       const keyRt = typeof key === "number" ? t.Int64.rt : t.String.rt;
@@ -918,12 +918,12 @@ export class Ex {
   get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned && this.rt.kind !== "date" ? 1 : 0, (options?: unknown): Ex => {
       if (this.rt.kind === "date") {
-        if (!zoned || name === "dt.hour") fail("E-TYPE", `${name} of a Date: a date has no time of day.`);
+        if (!zoned || name === "dt.hour") fail("E-TYPE", `${name}() cannot be called on a Date: Date values have no time-of-day component.`);
         return this.#builtin(name, "time", "a date or a time", rt);
       }
       const { tz } = given(options, name, ...(zoned ? ["tz"] : []));
       if (zoned && tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
-        fail("E-TYPE", `${name} needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+        fail("E-TYPE", `${name}() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
       }
       return this.#builtin(name, "time", "a date or a time", rt, [], tz !== undefined ? { tz: tzName(tz) } : {});
     });
@@ -933,7 +933,7 @@ export class Ex {
         const { tz } = given(options, "dt.floor", "tz");
         const zone = tz === undefined ? undefined : tzName(tz);
         if (zone === undefined && this.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && zoneOf(this.rt) === undefined) {
-          fail("E-TYPE", `A step of a day or more needs a time zone, and ${this.rt.text} has none (S15).`, { suggestion: 'Pass one, such as { tz: "UTC" }.' });
+          fail("E-TYPE", `dt.floor() with a step of 1 day or longer requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
         }
         return this.#builtin("dt.floor", "time", "a date or a time", bucketRt(this.rt, step, zone, true), [], { every: step, ...(zone === undefined ? {} : { tz: zone }) });
       }),
@@ -959,7 +959,7 @@ export class Ex {
       }),
       filter: takes("arr.filter", 1, (fn: unknown) => {
         const { lambda, body } = this.#lambda("arr.filter", fn);
-        if (!isBool(body.rt)) fail("E-TYPE", `arr.filter takes a function that returns a boolean, not ${name(body.rt)}.`);
+        if (!isBool(body.rt)) fail("E-TYPE", `arr.filter() callback must return a boolean expression, not ${name(body.rt)}.`);
         return this.#builtin("arr.filter", "array", "an array", this.rt, [lambda]);
       }),
     });
@@ -991,7 +991,7 @@ export class Ex {
   }
   /** NULL for no values. */
   sumOrNull(): Ex {
-    if (this.rt.kind === "bool") fail("E-TYPE", "sumOrNull applies to a number, not Bool.");
+    if (this.rt.kind === "bool") fail("E-TYPE", "sumOrNull() requires a numeric column, not Bool.");
     return this.sum({ minCount: 1 });
   }
   /** The first and the last value in the order given, or in the frame's own (S1). */
@@ -999,8 +999,8 @@ export class Ex {
   last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", nullable(this.rt), ordered(options, "last")); }
   /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. */
   shift(n: unknown = 1, options?: { by?: unknown; orderBy?: unknown }): Ex {
-    if (this.grain !== "row") fail("E-COMBO", "shift applies to a row expression.");
-    if (!Number.isSafeInteger(n)) fail("E-TYPE", `shift takes a whole number of rows, not ${String(n)}.`);
+    if (this.grain !== "row") fail("E-COMBO", "shift() can only be called on a row expression.");
+    if (!Number.isSafeInteger(n)) fail("E-TYPE", `shift() requires an integer row offset, got ${String(n)}.`);
     const node: Node = freeze({ kind: "shift", arg: this.node, n: (n as number) + 0, by: keys(options?.by), orderBy: order(options?.orderBy) });
     if (options?.by === undefined) OMITTED_BY.add(node);
     return this.#derive(node, nullable(this.rt));
@@ -1013,14 +1013,14 @@ export class Ex {
    * side of the division is a `Float64` first.
    */
   pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
-    if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange needs a number, not ${name(this.rt)}.`);
+    if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange() requires a numeric expression, not ${name(this.rt)}.`);
     const prev = this.shift(n, options);
     const change = this.sub(prev);
     return this.rt.kind === "decimal" ? change.cast(t.Float64).div(prev.cast(t.Float64)) : change.div(prev);
   }
   /** NULL for no rows (S4). The mean of a decimal is a decimal, at the widest precision of its size, with the places of its input (S13). */
   mean(): Ex {
-    if (!isNumeric(this.rt) && this.rt.kind !== "bool") fail("E-TYPE", `mean needs a number, not ${this.rt.text}.`);
+    if (!isNumeric(this.rt) && this.rt.kind !== "bool") fail("E-TYPE", `mean() requires a numeric or Bool expression, not ${this.rt.text}.`);
     return this.#reduce("mean", nullable(this.rt.kind === "decimal" ? sumType(this.rt) : FLOAT));
   }
   /** Over the values that are not NaN, and NaN when there is nothing else (S3). A type with no order has neither (contracts: types.json). */
@@ -1030,8 +1030,8 @@ export class Ex {
   quantile(p: number, options?: { approx?: unknown }): Ex {
     const opt = approx(options);
     if (this.rt.kind === "decimal" && !opt.approx) notYet("Exact quantiles of a Decimal (O-5)");
-    if (!isNumeric(this.rt)) fail("E-TYPE", `quantile needs a number, not ${this.rt.text}.`);
-    if (typeof p !== "number" || !(p >= 0 && p <= 1)) fail("E-TYPE", `A quantile level is from 0 to 1, not ${String(p)}.`);
+    if (!isNumeric(this.rt)) fail("E-TYPE", `quantile() requires a numeric expression, not ${this.rt.text}.`);
+    if (typeof p !== "number" || !(p >= 0 && p <= 1)) fail("E-TYPE", `Quantile level p must be between 0 and 1, got ${String(p)}.`);
     return this.#reduce("quantile", nullable(FLOAT), { p: String(p), ...opt });
   }
   median(options?: { approx?: unknown }): Ex { return this.quantile(0.5, options); }
@@ -1049,7 +1049,7 @@ export class Ex {
   wavg(weight: unknown): Ex {
     const by = row(weight, "The second argument of wavg");
     if (this.rt.kind !== "decimal" || !numbers("wavg", this.rt, by.rt)) return this.#stat("wavg", {}, by);
-    if (by.rt.kind === "float") fail("E-TYPE", `wavg of ${name(this.rt)} by ${name(by.rt)}: a decimal is weighted by a decimal or an integer (S13).`, { suggestion: castOneSide(this.rt, by.rt)! });
+    if (by.rt.kind === "float") fail("E-TYPE", `wavg() on Decimal (${name(this.rt)}) requires a Decimal or integer weight, not ${name(by.rt)} (S13).`, { suggestion: castOneSide(this.rt, by.rt)! });
     // The products are exact, so their places have to fit the digits there are.
     arithmeticType("MUL", this.rt, by.rt);
     return this.#reduce("wavg", nullable(decimalResult(this.rt.scale ?? 0, "wavg", this.rt, by.rt)), {}, by.node);
@@ -1063,7 +1063,7 @@ export class Ex {
     const by = key instanceof Ex ? key : key !== null && typeof key === "object" && (key as { by?: unknown }).by instanceof Ex ? ((key as { by: Ex }).by) : undefined;
     if (!("rows" in halflife) && by) {
       if (by.rt.kind === "date") notYet("ewm() with a halflife in time over a Date");
-      if (by.rt.kind !== "time" && by.rt.kind !== "any") fail("E-TYPE", `ewm with a halflife in time measures it on the first key of its order, and that key is ${name(by.rt)}, not a time.`, { suggestion: "Order by a time column first, or give the halflife in rows: { rows: n }." });
+      if (by.rt.kind !== "time" && by.rt.kind !== "any") fail("E-TYPE", `ewm() with a time-based halflife requires the first orderBy key to be a timestamp, not ${name(by.rt)}.`, { suggestion: "Order by a timestamp column first, or specify a row-based halflife: { rows: n }." });
     }
     return this.#stat("ewm", { halflife, ...ordered(options, "ewm") });
   }
@@ -1074,21 +1074,21 @@ export class Ex {
     if (isDeferred(this) || isDeferred(predicate)) {
       return defer((scope) => resolveDeferred(this, scope).where(resolveDeferred(predicate, scope)), "agg", this.rt);
     }
-    if (this.node.kind !== "agg") return fail("E-COMBO", "where applies to a single reduction.");
-    if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} is a row's place among the rows of its partition, and takes no condition (spec §5.3).`, { suggestion: "Filter the rows before the projection that ranks them." });
+    if (this.node.kind !== "agg") return fail("E-COMBO", "where() can only be applied to a single aggregate reduction.");
+    if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() is a ranking function and does not support where() (spec §5.3).`, { suggestion: "Filter rows with frame.filter() before computing ranks." });
     const { node, rt } = row(predicate, "The predicate of where");
-    if (!isBool(rt)) fail("E-TYPE", "where takes a row predicate.");
+    if (!isBool(rt)) fail("E-TYPE", "where() requires a boolean row predicate.");
     const condition: Node = this.node.where ? freeze({ kind: "bin", op: "AND", lhs: this.node.where, rhs: node }) : node;
     return this.#derive(freeze({ ...this.node, where: condition }), this.rt);
   }
   distinct(): Ex {
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).distinct(), "agg", this.rt);
-    if (this.node.kind !== "agg") return fail("E-COMBO", "distinct applies to a single reduction.");
-    if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} is a row's place in an order, and has no values to take once (spec §5.3).`, { suggestion: "denseRank() counts the distinct places before a row." });
+    if (this.node.kind !== "agg") return fail("E-COMBO", "distinct() can only be applied to a single aggregate reduction.");
+    if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() is a ranking function and does not support distinct() (spec §5.3).`, { suggestion: "Use denseRank() to assign consecutive ranks across distinct values." });
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
-    if (this.node.args.length === 0) return fail("E-COMBO", "count() has no argument, so it has no distinct values.", { suggestion: "Count the distinct values of a column: r.x.count().distinct(), which is r.x.nunique()." });
+    if (this.node.args.length === 0) return fail("E-COMBO", "count() with no argument counts rows and cannot use distinct().", { suggestion: "Count distinct values of a column with r.x.nunique() or r.x.count().distinct()." });
     // A distinct value stands in many rows, so it has no one place in an order (decision 0058).
-    if (ORDERED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel} depends on where each value stands in the order of rows, and a distinct value stands in many rows (spec §5.3).`, { suggestion: `Take ${this.node.kernel} without distinct, or of the distinct rows: frame.distinct() before the aggregation.` });
+    if (ORDERED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() depends on row order and cannot be combined with distinct() (spec §5.3).`, { suggestion: `Call ${this.node.kernel}() without distinct(), or deduplicate rows with frame.distinct() before aggregating.` });
     // Over distinct pairs the exact sums have no lowering yet: the server's sums take distinct values, not distinct pairs.
     if (this.node.kernel === "wavg" && this.rt.kind === "decimal") notYet("wavg of a Decimal under distinct (S13)");
     return this.#derive(freeze({ ...this.node, distinct: true }), this.rt);
@@ -1103,7 +1103,7 @@ export class Ex {
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).roll(options), "row", nullable(this.rt));
     const all = given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
     const timed = all["window"] !== undefined;
-    if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll takes a window of time or a number of rows, and one of them.");
+    if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll() requires exactly one of { window } (time-based) or { rows } (row-based).");
     // What one form takes and the other does not is refused, never dropped: `closed` with rows, `orderBy` with a window.
     given(all, timed ? "roll over a window of time" : "roll over rows", ...(timed ? ["window", "on", "closed"] : ["rows", "orderBy"]), "by", "minPeriods", "support");
     // A time window's default column is the event-time role, written into the plan at the verb (spec §8.5, decision 0087).
@@ -1134,19 +1134,19 @@ export class Ex {
   }
 
   #needBool(what: string): void {
-    if (!isBool(this.rt)) fail("E-TYPE", `${what} needs a boolean, not ${this.rt.text || this.rt.kind}.`);
+    if (!isBool(this.rt)) fail("E-TYPE", `${what}() requires a boolean expression, not ${this.rt.text || this.rt.kind}.`);
   }
 
   /** An expression of the same grain, or a literal of this expression's type. */
   #operand(other: unknown): Ex {
     checkBound(this);
-    if (this.rt === UNKNOWN) fail("E-TYPE", "What a server function or a sql fragment gives has no type until it is stated (§5.5, §6.2).", { suggestion: "State it with .as(type)." });
+    if (this.rt === UNKNOWN) fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", { suggestion: "Declare its return type with .as(type)." });
     if (other instanceof Ex) {
       checkBound(other);
-      if (other.grain !== this.grain) fail("E-COMBO", "A reduction and a row expression do not mix; give the reduction a scope first.");
+      if (other.grain !== this.grain) fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression; attach a window scope (.over(), .cum(), or .roll()) to the reduction first.");
       return other;
     }
-    if (other instanceof Placeholder) fail("E-PARAM", `Outside a comparison the parameter ${JSON.stringify(other.name)} needs a type: param(name, type).`);
+    if (other instanceof Placeholder) fail("E-PARAM", `Parameter ${JSON.stringify(other.name)} requires an explicit type outside comparisons: param(name, type).`);
     if (other === null || other === undefined) fail("E-TYPE", "NULL is tested with isNull(), never compared.");
     return new Ex(lit(other, this.rt), this.grain, nullable(this.rt, false), false);
   }
@@ -1172,16 +1172,16 @@ export class Ex {
   #ordered(op: BinOp, other: unknown): Ex {
     // An Enum has no order to compare by, on either side: beside a string the server would compare text with a column
     // and the Enum's numbers with a parameter (decision 0036). It still equals a string by its label.
-    if (this.rt.kind === "enum" || (other instanceof Ex && other.rt.kind === "enum" && comparable(this.rt, other.rt))) fail("E-TYPE", "An Enum has no order; compare with eq, ne or isIn.");
+    if (this.rt.kind === "enum" || (other instanceof Ex && other.rt.kind === "enum" && comparable(this.rt, other.rt))) fail("E-TYPE", "Enum values are not ordered; compare with eq(), ne(), or isIn().");
     // A UUID and an address sort as the server sorts them (S2), and have no order to compare by (contracts: types.json).
-    if (/^(bool|array|map|opaque|uuid|ip)$/.test(this.rt.kind)) fail("E-TYPE", `${this.rt.text} has no order; compare with eq, ne or isIn.`);
+    if (/^(bool|array|map|opaque|uuid|ip)$/.test(this.rt.kind)) fail("E-TYPE", `${this.rt.text} values are not ordered; compare with eq(), ne(), or isIn().`);
     return this.#compare(op, other);
   }
 
   #logic(op: "AND" | "OR", other: unknown): Ex {
     this.#needBool(op.toLowerCase());
-    if (!(other instanceof Ex) || !isBool(other.rt)) return fail("E-TYPE", `${op.toLowerCase()} takes a boolean expression.`);
-    if (other.grain !== this.grain) fail("E-COMBO", "A reduction and a row expression do not mix.");
+    if (!(other instanceof Ex) || !isBool(other.rt)) return fail("E-TYPE", `${op.toLowerCase()}() requires a boolean expression.`);
+    if (other.grain !== this.grain) fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression.");
     return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: other.node }), nullable(BOOL, this.rt.nullable || other.rt.nullable));
   }
 
@@ -1191,7 +1191,7 @@ export class Ex {
   }
 
   #reduce(kernel: Kernel, rt: RType, options: Options = {}, ...more: readonly Node[]): Ex {
-    if (this.grain !== "row") fail("E-COMBO", `${kernel} of a reduction: a reduction has no reduction of its own.`);
+    if (this.grain !== "row") fail("E-COMBO", `Cannot call ${kernel}() on an aggregate reduction (nested aggregations are not allowed).`);
     return this.#derive(freeze({ kind: "agg", kernel, args: freeze([this.node, ...more]), options: freeze(options), where: null, distinct: false }), rt, "agg");
   }
 
@@ -1207,10 +1207,10 @@ export class Ex {
   }
 
   #scope(scope: Scope, rt: RType = this.rt): Ex {
-    if (this.grain !== "agg") fail("E-COMBO", `${scope.kind} applies to a reduction: there is nothing here to give a scope.`);
+    if (this.grain !== "agg") fail("E-COMBO", `${scope.kind}() can only be applied to an aggregate reduction.`);
     // A rank is a place among every row of a partition: under over, and alone, since a joint sample would rank fewer rows (S21).
     const rank = rankIn(this.node);
-    if (rank && (scope.kind !== "over" || this.node.kind !== "agg")) fail("E-COMBO", `${rank} is a row's place among the rows of its partition: it stands alone under over (spec §5.3, decision 0073).`, { suggestion: `${rank}({ orderBy }).over({ by }), and arithmetic on it after over.` });
+    if (rank && (scope.kind !== "over" || this.node.kind !== "agg")) fail("E-COMBO", `${rank}() is a ranking function and must be used directly inside over() (spec §5.3).`, { suggestion: `Call ${rank}({ orderBy }).over({ by }), then apply any arithmetic afterward.` });
     return this.#derive(freeze({ kind: "window", body: this.node, scope: freeze(scope) }), rt, "row");
   }
 
@@ -1219,7 +1219,7 @@ export class Ex {
     const rhs = this.#operand(other);
     const known = numbers(what, this.rt, rhs.rt);
     if (known && this.rt.kind === "int" && rhs.rt.text !== this.rt.text) {
-      fail("E-TYPE", `${what} of ${name(this.rt)} takes a divisor of that type, not ${name(rhs.rt)} (S14).`, { suggestion: "Convert one side with cast() or widen() first." });
+      fail("E-TYPE", `${what}() on ${name(this.rt)} requires a divisor of the same type (${name(this.rt)}), not ${name(rhs.rt)} (S14).`, { suggestion: "Convert one side with cast() or widen() first." });
     }
     return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), known ? nullable(this.rt) : ANY);
   }
@@ -1238,16 +1238,16 @@ export class Ex {
    * inside it bind; any other is a variable used outside the function that binds it, `E-TYPE`.
    */
   #lambda(what: string, fn: unknown): { lambda: Node; body: Ex } {
-    if (typeof fn !== "function") fail("E-TYPE", `${what} takes a function of the element.`);
-    if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `${what} needs an array, not ${this.rt.text || this.rt.kind}.`);
+    if (typeof fn !== "function") fail("E-TYPE", `${what}() expects a callback function (item) => ...`);
+    if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `${what}() requires an Array expression, not ${this.rt.text || this.rt.kind}.`);
     const v: Node = freeze({ kind: "var", name: variable(ACTIVE.length) });
     ACTIVE.push(v);
     try {
       const body = row((fn as (item: Ex) => unknown)(new Ex(v, "row", this.rt.item ?? ANY)), `What the function of ${what} returns`);
-      for (const free of unbound(body.node)) if (!ACTIVE.includes(free)) fail("E-TYPE", `The function of ${what} returns ${outside}.`, { suggestion: "Use the element only inside the function it is handed to." });
+      for (const free of unbound(body.node)) if (!ACTIVE.includes(free)) fail("E-TYPE", `Callback for ${what}() references ${outside}.`, { suggestion: "Use the element parameter only inside the callback that defines it." });
       // A lambda maps the elements of one row; a reduction, a scope over one and a shift range over the rows of a frame
       // (S21), and nothing gives one inside the other a meaning. `row()` refuses an unscoped reduction with the same code.
-      if (overRows(body.node)) fail("E-COMBO", `The function of ${what} returns a reduction, a scope or a shift: it maps the elements of one row, and those range over the rows of a frame (S21).`);
+      if (overRows(body.node)) fail("E-COMBO", `Callback for ${what}() cannot contain a reduction, window scope, or shift (array callbacks operate within a single row; S21).`);
       const lambda: Node = freeze({ kind: "lambda", params: freeze([v.name]), body: body.node });
       BINDS.set(lambda, [v]);
       return { lambda, body };
@@ -1261,10 +1261,10 @@ export class Ex {
     const by = duration(length);
     let rt = this.rt;
     if (rt.kind === "date") {
-      if (by.kind === "fixed" && BigInt(by.ns) % DAY !== 0n) fail("E-TYPE", `${name} of a Date takes whole days or a calendar length, not ${by.ns} ns.`, { suggestion: "Convert the date to a time first." });
+      if (by.kind === "fixed" && BigInt(by.ns) % DAY !== 0n) fail("E-TYPE", `${name}() on a Date requires whole days or a calendar duration, not ${by.ns} ns.`, { suggestion: "Cast the Date to a DateTime or DateTime64 first." });
     } else if (rt.kind === "time") {
       const zone = zoneOf(rt);
-      if (by.kind === "calendar" && zone === undefined) fail("E-TYPE", `A calendar length is counted in a time zone, and ${rt.text} has none (S15).`);
+      if (by.kind === "calendar" && zone === undefined) fail("E-TYPE", `Calendar durations require a time zone, but ${rt.text} has none (S15).`);
       const digits = by.kind === "fixed" ? 9 - /0*$/.exec(by.ns.slice(-9).padStart(9, "0"))![0].length : 0;
       if (digits > (rt.precision ?? 0)) rt = nullable(t.DateTime64(digits, zone).rt, rt.nullable);
     }
@@ -1317,7 +1317,7 @@ function rankedType(rt: RType, what: string): RType {
  * Only a float can be one: the text "NaN" beside a string or as an Enum's label is a value like any other.
  */
 export function noNaN(value: unknown, rt: RType, what: string): void {
-  if (rt.kind === "float" && value === "NaN") fail("E-TYPE", `${what} is NaN, and a comparison with NaN is false for every row, or true for every row under ne (S27).`, { suggestion: "Test NaN with isNaN()." });
+  if (rt.kind === "float" && value === "NaN") fail("E-TYPE", `${what} is NaN; comparisons with NaN are always false (or always true for ne) (S27).`, { suggestion: "Test NaN with isNaN()." });
 }
 
 /** A literal of type `rt` that a comparison or a list holds. */
@@ -1344,7 +1344,7 @@ export const UNKNOWN: RType = freeze({ kind: "opaque", nullable: true, text: "" 
  */
 export function interpolated(value: unknown, what: string): Ex {
   if (value instanceof Ex) return value;
-  if (value instanceof Placeholder) return fail("E-PARAM", `The parameter ${JSON.stringify(value.name)} in ${what} needs a type: nothing beside it gives one.`, { suggestion: "Write param(name, type)." });
+  if (value instanceof Placeholder) return fail("E-PARAM", `Parameter ${JSON.stringify(value.name)} in ${what} requires an explicit type.`, { suggestion: "Write param(name, type)." });
   if (value === null) return notYet("lit(null, type)");
   const n = typeof value === "bigint" ? value : 0n;
   const type =
@@ -1354,14 +1354,14 @@ export function interpolated(value: unknown, what: string): Ex {
     : typeof value === "boolean" ? t.Bool
     : value instanceof Date ? t.DateTime64(3, "UTC")
     : undefined;
-  if (!type) return fail("E-TYPE", `${what} takes expressions and plain values, not ${typeof value}.`);
+  if (!type) return fail("E-TYPE", `${what} expects expressions or plain JavaScript values, not ${typeof value}.`);
   return new Ex(lit(value, type.rt), "row", nullable(type.rt, false), false);
 }
 
 /** The grain of what holds these, given that a literal takes the grain beside it: one grain, or `E-COMBO`. */
 function grainOf(parts: readonly Ex[], what: string): Grain {
   const grains = new Set(parts.filter((part) => part.node.kind !== "lit").map((part) => part.grain));
-  if (grains.size > 1) fail("E-COMBO", `${what} holds a reduction beside a row expression; give the reduction a scope first.`);
+  if (grains.size > 1) fail("E-COMBO", `${what} mixes an aggregate reduction with a row expression; attach a window scope to the reduction first.`);
   return [...grains][0] ?? "row";
 }
 
@@ -1374,7 +1374,7 @@ export function serverCall(name: string, values: readonly unknown[], aggregate: 
   const what = `${aggregate ? "aggFn" : "fn"}.${name}`;
   const args = values.map((value) => interpolated(value, what));
   const grain = grainOf(args, what);
-  if (aggregate && grain !== "row") fail("E-COMBO", `${what} reduces row expressions: a reduction inside it is not one.`);
+  if (aggregate && grain !== "row") fail("E-COMBO", `${what} expects row expressions as arguments, not an aggregate reduction.`);
   return new Ex(freeze({ kind: aggregate ? "aggCall" : "call", fn: fnName(name), params: freeze([]), args: freeze(args.map((arg) => arg.node)) }), aggregate ? "agg" : grain, UNKNOWN, false);
 }
 
@@ -1387,14 +1387,14 @@ export class Raw extends Ex {
 export function rawSql(strings: unknown, values: readonly unknown[]): Ex {
   const texts = strings as readonly unknown[];
   if (!Array.isArray(texts) || !Array.isArray((texts as unknown as { raw?: unknown }).raw) || texts.length !== values.length + 1 || texts.some((text) => typeof text !== "string" || illFormed(text))) {
-    return fail("E-TYPE", "sql is a tagged template: sql`...`, with its text written in the program.");
+    return fail("E-TYPE", "sql must be called as a tagged template literal (sql`...`).");
   }
   return rawFrom(texts.flatMap((text, i) => [text as string, ...(i < values.length ? [interpolated(values[i], "sql")] : [])]));
 }
 /** A raw fragment of its parts: text, and expressions where it interpolated them. Empty text is left out. */
 export function rawFrom(written: readonly (string | Ex)[]): Ex {
   const parts = written.filter((part) => part !== "");
-  if (!parts.length) fail("E-TYPE", "An empty sql fragment is no expression.");
+  if (!parts.length) fail("E-TYPE", "Raw SQL fragment cannot be empty.");
   const args = parts.filter((part): part is Ex => part instanceof Ex);
   return new Raw(freeze({ kind: "raw", parts: freeze(parts.map((part) => (part instanceof Ex ? part.node : part))) }), grainOf(args, "A sql fragment"), UNKNOWN, false);
 }
@@ -1433,7 +1433,7 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
   const pairs = list(Array.isArray(branches) ? branches : null);
   for (const pair of pairs) {
     // A pair, and not a longer list whose rest would be dropped.
-    if (Array.isArray(pair) && pair.length > 2) fail("E-TYPE", `A branch of when is a [condition, value] pair, and was given ${pair.length} entries.`);
+    if (Array.isArray(pair) && pair.length > 2) fail("E-TYPE", `Each when() branch must be a [condition, value] pair, got ${pair.length} elements.`);
   }
   if (pairs.length > 0 && (isDeferred(otherwise) || pairs.some((pair) => {
     const [condition, value] = list(pair);
@@ -1446,17 +1446,17 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
   let nulls = otherwise === undefined || otherwise === null;
   const same = (value: Ex): Ex => {
     rt ??= value.rt;
-    if (value.rt.text !== rt.text) fail("E-TYPE", `The branches of when have one type: ${name(rt)}, not ${name(value.rt)}.`);
+    if (value.rt.text !== rt.text) fail("E-TYPE", `All when() branches must have the same type: expected ${name(rt)}, got ${name(value.rt)}.`);
     nulls ||= value.rt.nullable;
     return value;
   };
   const made = pairs.map((pair) => {
     const [condition, value] = list(pair);
     const test = row(condition, "A condition of when");
-    if (!isBool(test.rt)) fail("E-TYPE", `A condition of when is a boolean, not ${name(test.rt)}.`);
+    if (!isBool(test.rt)) fail("E-TYPE", `when() condition must be a boolean expression, not ${name(test.rt)}.`);
     return freeze([test.node, same(row(value, "A branch of when")).node] as const);
   });
-  if (!rt) return fail("E-TYPE", "when takes at least one [condition, value] pair.");
+  if (!rt) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
   const last = otherwise === undefined || otherwise === null ? null : same(otherwise instanceof Ex ? row(otherwise, "The otherwise of when") : new Ex(lit(otherwise, rt), "row", nullable(rt, false), false)).node;
   return new Ex(freeze({ kind: "case", branches: freeze(made), otherwise: last }), "row", nullable(rt, nulls), false);
 }
@@ -1503,7 +1503,7 @@ export function rankIn(root: Node): string | undefined {
 
 export function checkParamName(name: unknown): string {
   const checked = paramName(name);
-  if (checked.startsWith("_chdf_")) fail("E-NAME", `Names that begin with _chdf_ are reserved (§10): ${checked}.`);
+  if (checked.startsWith("_chdf_")) fail("E-NAME", `Parameter names starting with _chdf_ are reserved (§10): ${checked}.`);
   return checked;
 }
 
@@ -1525,7 +1525,7 @@ function makeParam(required: boolean) {
 export function stringTest(name: "str.startsWith" | "str.contains", hay: Ex, needle: Ex): Ex {
   if (hay.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
   if (hay.rt.kind !== "string") fail("E-TYPE", `${name} needs a string, not ${hay.rt.text || hay.rt.kind}.`);
-  if (needle.rt.kind !== "string") fail("E-TYPE", `The text ${name} looks for is a string, not ${needle.rt.text || needle.rt.kind}.`);
+  if (needle.rt.kind !== "string") fail("E-TYPE", `Search argument for ${name}() must be a String, not ${needle.rt.text || needle.rt.kind}.`);
   return new Ex(freeze({ kind: "builtin", name, args: freeze([hay.node, needle.node]), options: freeze({}) }), "row", nullable(BOOL, hay.rt.nullable), false);
 }
 

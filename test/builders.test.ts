@@ -137,10 +137,10 @@ test("L11 [fixture]: every built plan round-trips through loadPlan frozen with i
     everyNode(plan, (node) => ((node["kind"] === "call" || node["kind"] === "aggCall") && named.push(node["fn"] as string), (raw ||= node["kind"] === "raw" || node["kind"] === "rawQuery")));
     for (const mode of ["safe", "trusted"] as const) {
       if (mode === "safe" && raw) {
-        assert.throws(() => loadPlan(text, { mode, allowFunctions: named }), /^ChdfError: E-IR: The plan was refused: a raw sql fragment, which safe mode refuses/, name);
+        assert.throws(() => loadPlan(text, { mode, allowFunctions: named }), /^ChdfError: E-IR: Invalid plan: raw SQL fragments are forbidden in safe mode/, name);
         continue;
       }
-      if (mode === "safe" && named.length) assert.throws(() => loadPlan(text, { mode, allowFunctions: named.slice(1) }), /which is not in allowFunctions/, name);
+      if (mode === "safe" && named.length) assert.throws(() => loadPlan(text, { mode, allowFunctions: named.slice(1) }), /is not in allowFunctions/, name);
       const back = loadPlan(text, { mode, allowFunctions: named });
       assert.equal(canonicalize(back), text, name);
       assert.equal(planHash(back), planHash(plan), name);
@@ -739,8 +739,8 @@ test("issue #114: floordiv arity, unknown array element types, and receiver-spec
     }
     return "no error";
   };
-  assert.match(message(() => r.a.arr.contains(r.n as never)), /^E-TYPE: arr\.contains takes a value here, not an expression\./);
-  assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at takes a key, a value, and not an expression\./);
+  assert.match(message(() => r.a.arr.contains(r.n as never)), /^E-TYPE: arr\.contains requires a literal JavaScript value here, not an expression\./);
+  assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at\(\) requires a literal key value, not an expression\./);
   assert.match(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /^E-TYPE: dt\.year takes no argument, and was given 1\./);
   assert.doesNotMatch(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /it takes tz/);
   assert.match(message(() => (r.d.dt as unknown as { year(options?: unknown): unknown }).year(undefined)), /^E-TYPE: dt\.year takes no argument, and was given 1\./);
@@ -750,7 +750,7 @@ test("issue #114: floordiv arity, unknown array element types, and receiver-spec
   // #158: BoolKernels.sum takes no options and Bool has no sumOrNull; match/ignoreCase require search; dropNull/order validate.
   assert.match(message(() => (r.b as unknown as { sum(o: unknown): unknown }).sum({ minCount: 1 })), /^E-TYPE: sum takes no argument, and was given 1\./);
   assert.match(message(() => (r.b as unknown as { sum(o?: unknown): unknown }).sum(undefined)), /^E-TYPE: sum takes no argument, and was given 1\./);
-  assert.match(message(() => (r.b as unknown as { sumOrNull(): unknown }).sumOrNull()), /^E-TYPE: sumOrNull applies to a number, not Bool\./);
+  assert.match(message(() => (r.b as unknown as { sumOrNull(): unknown }).sumOrNull()), /^E-TYPE: sumOrNull\(\) requires a numeric column, not Bool\./);
   assert.match(message(() => probe.distinctValues("s", { match: "contains" } as never)), /^E-TYPE: distinctValues\(\{ match \}\) only applies alongside search\./);
   assert.match(message(() => probe.valueCounts("s", { ignoreCase: false } as never)), /^E-TYPE: valueCounts\(\{ ignoreCase \}\) only applies alongside search\./);
   assert.match(message(() => probe.distinctValues("s", { dropNull: "yes" as never })), /^E-TYPE: distinctValues\(\{ dropNull \}\) takes true or false\./);
@@ -1562,7 +1562,7 @@ test("issue #51: plain __proto__ object literal keys throw E-NAME instead of sil
   assert.equal(code(() => probe.select((r) => ({ __proto__: r.n, m: r.n }) as never)), "E-NAME");
   assert.equal(code(() => probe.agg((r) => ({ __proto__: r.n.sum() }) as never)), "E-NAME");
   assert.equal(code(() => probe.filter((r) => r.n.isIn(param("p"))).bind({ __proto__: [1, 2] } as never)), "E-NAME");
-  assert.match(String((() => { try { probe.assign((r) => ({ __proto__: r.n }) as never); } catch (error) { return error; } return ""; })()), /E-NAME: assign takes a plain record.*__proto__.*Write the key as \["__proto__"\]\./);
+  assert.match(String((() => { try { probe.assign((r) => ({ __proto__: r.n }) as never); } catch (error) { return error; } return ""; })()), /E-NAME: assign requires a plain object without a custom prototype.*__proto__.*\{ \["__proto__"\]: \.\.\. \}\./);
   // Computed `["__proto__"]` keys and null-prototype records work as normal column names.
   assert.deepEqual(cols(tableRef("x", "y", { ["__proto__"]: t.String, n: t.UInt8 })).map((col) => col.name), ["__proto__", "n"]);
   const added = probe.select("n").assign((r) => ({ ["__proto__"]: r.n.add(1) }));
@@ -1594,9 +1594,9 @@ test("sql() rejects every unlowered plan node with E-CAPABILITY instead of emitt
     "Compiling floordiv() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).floordiv(r.n) })),
     "Compiling mod() of a Decimal": probe.select((r) => ({ v: lit("1.5", t.Decimal(9, 2)).mod(2) })),
     // Mixed-direction orderBy cannot invert String keys (#210, #232).
-    "Compiling first() over an order whose keys go in both directions, with String against the first key's direction": ordered.agg((r) => ({ v: r.s.first({ orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }) })),
-    "Compiling ewm() over an order whose keys go in both directions, with String against the first key's direction": ordered.agg((r) => ({ v: r.x.ewm({ halflife: "1h", orderBy: [{ by: "ts", dir: "desc" }, "s"] }) })),
-    "Compiling latestBy() over an order whose keys go in both directions, with String against the first key's direction": probe.latestBy({ key: "n", orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }),
+    "Compiling first() with mixed sort directions (column of type String opposes the first key's direction)": ordered.agg((r) => ({ v: r.s.first({ orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }) })),
+    "Compiling ewm() with mixed sort directions (column of type String opposes the first key's direction)": ordered.agg((r) => ({ v: r.x.ewm({ halflife: "1h", orderBy: [{ by: "ts", dir: "desc" }, "s"] }) })),
+    "Compiling latestBy() with mixed sort directions in orderBy (column of type String opposes the first key's direction)": probe.latestBy({ key: "n", orderBy: [{ by: "ts" }, { by: "s", dir: "desc" }] }),
     // Casts to non-scalar, FixedString, or LowCardinality targets remain rejected (A18).
     "Compiling a cast to FixedString(4) from String": probe.select((r) => ({ v: r.s.cast(t.FixedString(4)) })),
     "Compiling a cast to Array(UInt8) from UInt32": probe.select((r) => ({ v: r.n.cast(t.Array(t.UInt8)) })),
@@ -1618,7 +1618,7 @@ test("sql() rejects every unlowered plan node with E-CAPABILITY instead of emitt
   // Join-side column references fail with E-NAME if leaked outside the join condition.
   let side: unknown;
   probe.join(other, { on: "n", where: (l, r) => ((side = l.b), l.x.lt(r.x)) });
-  assert.match(sqlOf(probe.filter(side as never)), /^E-NAME: The reference to "b" was taken from one side of a join/);
+  assert.match(sqlOf(probe.filter(side as never)), /^E-NAME: Join-sided column reference "b" can only be used inside that join's where predicate/);
 });
 
 test("widen() and matching cast() produce identical IR and emit ClickHouse type conversion calls", () => {

@@ -78,14 +78,14 @@ function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean;
     const keys = node.options!.orderBy;
     // A builder writes the order into the plan, the frame's event time and tie-break where none is given (spec §8.5). A plan that
     // arrived as data with none says nothing of its order, and a role writes no SQL, so the frame's roles do not supply one.
-    if (!keys?.length) fail("E-ORDER", `${node.kernel}() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).`, { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
+    if (!keys?.length) fail("E-ORDER", `${node.kernel}() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5).`, { suggestion: "Pass orderBy explicitly, or rebuild the plan using frame builders." });
   }
   const combinators = [...(node.where ? ["where"] : []), ...(node.distinct ? ["distinct"] : [])];
   const result = establishing ? "ok" : CELLS.get(`${node.kernel} [${combinators.join(", ")}]`);
-  if (result === undefined) return `${node.kernel}()${combinators.length ? ` with ${combinators.join(" and ")}` : ""}, whose cell of reductions.json is not established`;
+  if (result === undefined) return `${node.kernel}()${combinators.length ? ` with ${combinators.join(" and ")}` : ""} (unverified cell in reductions.json)`;
   if (result !== "ok") {
     const code = (result as { error?: string }).error;
-    return code ? fail(code as "E-COMBO", `${node.kernel}() with ${combinators.join(" and ")} is not a combination that means something (spec §5.3, reductions.json).`) : `${node.kernel}()`;
+    return code ? fail(code as "E-COMBO", `${node.kernel}() cannot be combined with ${combinators.join(" and ")} (spec §5.3).`) : `${node.kernel}()`;
   }
   const option = Object.keys(node.options!).find((name) => !OPTIONS.test(name));
   return option && `${node.kernel}({ ${option} })`;
@@ -113,14 +113,14 @@ function compiles(root: PlanNode, first = false): void {
       seen.add(value);
     }
     if (at.kind === "agg" && RANKED.test(at.kernel!)) {
-      if (!ranks.has(value) || at.where || at.distinct) fail("E-COMBO", `${at.kernel}() is a row's place among the rows of its partition: it stands alone under over, with no combinator (spec §5.3, decision 0073).`);
-      if (!first && !at.options?.orderBy?.length) fail("E-ORDER", `${at.kernel}() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).`, { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
+      if (!ranks.has(value) || at.where || at.distinct) fail("E-COMBO", `${at.kernel}() is a ranking function and must be used directly inside over() without where() or distinct() (spec §5.3).`);
+      if (!first && !at.options?.orderBy?.length) fail("E-ORDER", `${at.kernel}() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5).`, { suggestion: "Pass orderBy explicitly, or rebuild the plan using frame builders." });
       todo.push(...expressionsOf(value as Node));
       continue;
     }
     if (at.kind === "shift") {
       if (!first && !(value as Extract<Node, { kind: "shift" }>).orderBy.length) {
-        fail("E-ORDER", "shift() in this plan names no order: a builder writes the frame's event time and tie-break into the plan, and this plan was not written that way (S1, spec §8.5).", { suggestion: "Give it orderBy, or build the chain again: the builder writes the order in." });
+        fail("E-ORDER", "shift() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5).", { suggestion: "Pass orderBy explicitly, or rebuild the plan using frame builders." });
       }
       todo.push(...expressionsOf(value as Node));
       continue;
@@ -186,7 +186,7 @@ function placesWindows(root: PlanNode): void {
     if (node.kind === "window") {
       if (where !== "a projection") notYet(`Compiling a window in ${where}`);
       const made = leavesOf(node.body!);
-      if (node.scope!.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) notYet("Compiling a server aggregate beside another reduction under one window");
+      if (node.scope!.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) notYet("Compiling a server aggregate alongside another reduction in the same window");
     }
     if (node.kind === "shift" && where !== "a projection") notYet(`Compiling a shift in ${where}`);
     for (const [key, part] of Object.entries(value)) {
@@ -310,7 +310,7 @@ class Binder {
     for (const one of typeof value === "string" ? [value] : (value ?? [])) {
       if (typeof one !== "string" || list.includes(one)) continue;
       const near = nearest(one, list);
-      this.#advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is outside the ${kind} list of the column it stands beside (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
+      this.#advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is not in the column's ${kind} value list (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
     }
   }
 
@@ -320,12 +320,12 @@ class Binder {
    * one may stand; `list` is whether it stands alone in `isIn`, which is where a list may (S26).
    */
   #use(node: Param, peer: RType | undefined, criterion: boolean, list = false, peerObs?: readonly string[]): Placeholder {
-    const what = `The parameter ${JSON.stringify(node.name)}`;
+    const what = `Parameter ${JSON.stringify(node.name)}`;
     const rt = nodeType.get(node) ?? peer;
-    if (!rt || rt.kind === "any" || rt.text === "") return fail("E-PARAM", `${what} has no type here.`, { suggestion: "Compare it with a typed column, or write param(name, type)." });
-    if (node.optional && !criterion) fail("E-PARAM", `${what} is optional, and it stands where there is no criterion to remove (S26).`);
+    if (!rt || rt.kind === "any" || rt.text === "") return fail("E-PARAM", `${what} has no inferred or declared type.`, { suggestion: "Compare it against a typed column, or pass an explicit type: param(name, type)." });
+    if (node.optional && !criterion) fail("E-PARAM", `Optional parameter ${JSON.stringify(node.name)} can only be used inside a filter predicate that can be omitted (S26).`);
     const many = node.many === true;
-    if (many !== list) fail("E-PARAM", `${what} is ${many ? "a list, and a list stands alone in isIn" : "one value, and isIn takes a list"} (S26).`);
+    if (many !== list) fail("E-PARAM", `${what} is ${many ? "a list parameter and can only be used in isIn()" : "a scalar parameter, but isIn() requires a list parameter"} (S26).`);
     const base = nullable(rt, false);
     if (peerObs && !base.hint && base.kind !== "enum" && base.kind !== "bool" && !this.paramObs.has(node.name)) {
       this.paramObs.set(node.name, peerObs);
@@ -334,10 +334,10 @@ class Binder {
     const next: UserParam = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
     const seen = this.user.get(node.name);
     if (!seen) this.user.set(node.name, next);
-    else if (seen.many !== many) fail("E-PARAM", `${what} is both a value and a list (S26).`);
-    else if (seen.optional !== next.optional) fail("E-PARAM", `${what} is both required and optional (S26).`);
+    else if (seen.many !== many) fail("E-PARAM", `${what} is used as both a single value and a list (S26).`);
+    else if (seen.optional !== next.optional) fail("E-PARAM", `${what} is used as both required and optional (S26).`);
     // Two instants of one precision are one type to send, whatever zones their columns have: the types named are the columns'.
-    else if (seen.type !== next.type) fail("E-TYPE", `${what} stands beside both ${seen.rt.text} and ${base.text} (S25).`);
+    else if (seen.type !== next.type) fail("E-TYPE", `${what} is used with conflicting types: ${seen.rt.text} and ${base.text} (S25).`);
     return new Placeholder(node.name, !node.optional);
   }
 
@@ -359,15 +359,15 @@ class Binder {
     switch (node.kind) {
       case "col": {
         // A reference taken from one side of a join reads that side, and stands only in that join's condition (spec §5.1).
-        if (node.side && !this.#sides) fail("E-NAME", `The reference to ${JSON.stringify(node.name)} was taken from one side of a join, and stands only in that join's where (spec §5.1).`);
+        if (node.side && !this.#sides) fail("E-NAME", `Join-sided column reference ${JSON.stringify(node.name)} can only be used inside that join's where predicate (spec §5.1).`);
         // In a join's condition a column says which side it reads, as the callback's rows give it (spec §5.1).
-        if (!node.side && this.#sides) fail("E-NAME", `The column ${JSON.stringify(node.name)} in a join's where names neither side: it was not taken from the rows the condition is given (spec §5.1).`, { suggestion: "Write where: (l, r) => ..., and take each column from l or r." });
+        if (!node.side && this.#sides) fail("E-NAME", `Column ${JSON.stringify(node.name)} in a join where predicate does not specify left or right side (spec §5.1).`, { suggestion: "Write where: (l, r) => ... and reference columns through l or r." });
         const named = node.side ? this.#sides![node.side] : c;
         const col = node.name in named ? named[node.name] : undefined;
         if (col) return col;
         if (Object.keys(named).length === 0) return new Ex(node, "row", ANY);
         const near = nearest(node.name, Object.keys(named));
-        return fail("E-NAME", `There is no column ${JSON.stringify(node.name)} here.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        return fail("E-NAME", `Column ${JSON.stringify(node.name)} does not exist in this frame.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
       }
       case "var": {
         const bound = this.#vars.get(node.name);
@@ -515,8 +515,8 @@ class Binder {
         // of no decimal at all, is not one this version compiles. Either rounding is: the contracts name two (S13).
         const num = ex(node.num);
         const made = num.div(ex(node.den, num));
-        if (made.node.kind !== "decimalDiv") return fail("E-TYPE", `A decimal quotient of ${num.rt.text || num.rt.kind} and its divisor: neither is a decimal, or one is a float, and that quotient is a Float64 (S13, S14).`);
-        if (made.node.scale !== node.scale) return notYet(`Compiling a decimal quotient at ${node.scale} places, where its operands give ${made.node.scale}`);
+        if (made.node.kind !== "decimalDiv") return fail("E-TYPE", `decimalDiv requires at least one Decimal operand and no Float operands (got ${num.rt.text || num.rt.kind}, whose quotient is Float64; S13, S14).`);
+        if (made.node.scale !== node.scale) return notYet(`Compiling decimalDiv with scale ${node.scale} (operands imply scale ${made.node.scale})`);
         return made;
       }
       case "bin": {
@@ -547,7 +547,7 @@ class Binder {
         const made = (lhs as unknown as Call)[METHOD[node.op]!]!(compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs));
         // `div` writes a decimal quotient as a node of its own. A plain division that turns out to have a decimal on either side
         // was written where the types were not known, or by hand: the compiler does not guess its scale (spec §6.2).
-        if (made.node.kind === "decimalDiv") fail("E-TYPE", "A division with a decimal on either side is a decimal quotient, which states its scale and its rounding (S13): this one was written without the types.", { suggestion: "Write the division on a frame whose columns are typed." });
+        if (made.node.kind === "decimalDiv") fail("E-TYPE", "Division involving a Decimal requires a decimalDiv node with explicit scale and rounding (S13), but this plan used plain DIV without known types.", { suggestion: "Build the division on a typed frame so the compiler can record scale and rounding." });
         // The whole part of a decimal's quotient and what it leaves are specified (S14) and have no lowering.
         if ((node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") && lhs.rt.kind === "decimal") notYet(`Compiling ${METHOD[node.op]}() of a Decimal`);
         return made;
@@ -603,7 +603,7 @@ class Binder {
         if (frame.kind === "time") {
           const on = ex(frame.on);
           if (on.rt.kind !== "time" && on.rt.kind !== "date" && on.rt.kind !== "any") {
-            fail("E-TYPE", `A window runs over a date or time column, not ${on.rt.text || on.rt.kind}.`);
+            fail("E-TYPE", `Time-based roll() requires a date or time column for 'on', not ${on.rt.text || on.rt.kind}.`);
           }
           if (on.rt.kind === "time" || on.rt.kind === "date") {
             const tickNs = on.rt.kind === "date" ? DAY : 10n ** BigInt(9 - (on.rt.precision ?? 0));
@@ -638,7 +638,7 @@ class Binder {
     const emptyNs = Object.freeze(Object.create(null)) as Fr["c"];
     if (node.kind === "scan") {
       const found = this.#sources.get(sourceKey(node.database, node.table));
-      if (!found) return fail("E-NAME", `No schema is known for ${node.database}.${node.table}.`);
+      if (!found) return fail("E-NAME", `No schema found for table ${node.database}.${node.table}.`);
       cols = found;
     } else if (node.kind === "view") {
       for (const [, expr] of node.args) this.ex(expr, emptyNs, false);
@@ -742,7 +742,7 @@ class Binder {
         if (this.#advice && !proofOf(frame).totalOrder) {
           this.#advice.push(Object.freeze({
             code: "A-NONUNIQUE-ORDER",
-            message: "Nothing says the order before limit() is total, so ties or unordered rows can be cut arbitrarily (S1, §8.4).",
+            message: "Order before limit() is not proved total; tied or unordered rows may be truncated non-deterministically (S1, §8.4).",
             suggestion: fixFor("A-NONUNIQUE-ORDER"),
           }));
         }
@@ -752,7 +752,7 @@ class Binder {
         if (this.#advice && !limitByTotal(node, proofOf(frame), factsOf(frame))) {
           this.#advice.push(Object.freeze({
             code: "A-NONUNIQUE-ORDER",
-            message: `Nothing says the order before limitBy() is total within ${listed(node.by)}, so ties can be cut arbitrarily (S1, §8.4).`,
+            message: `Order before limitBy() is not proved total within ${listed(node.by)}; tied rows may be truncated non-deterministically (S1, §8.4).`,
             suggestion: fixFor("A-NONUNIQUE-ORDER"),
           }));
         }
@@ -773,7 +773,7 @@ class Binder {
               this.#advice.push(
                 Object.freeze({
                   code: "A-ASSUMED-LAG",
-                  message: `Causal check (${law.granularity}) rests on assumedLag (${durationText(lag)}) rather than an explicit knownAt column (§8.2).`,
+                  message: `Causal check (${law.granularity}) relies on assumedLag (${durationText(lag)}) rather than an explicit knownAt column (§8.2).`,
                   suggestion: fixFor("A-ASSUMED-LAG"),
                 }),
               );
@@ -800,7 +800,7 @@ class Binder {
         const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate, ...(node.knownAt ? { knownAt: "later" } : {}) });
         // The columns a plan that arrived as data names are the ones the two sides' roles say (decision 0062).
         const said = (joined.node as { knownAt?: readonly string[] }).knownAt;
-        if (node.knownAt && (said?.[0] !== node.knownAt[0] || said?.[1] !== node.knownAt[1])) fail("E-ROLE", `The join says it takes the later of ${JSON.stringify(node.knownAt[0])} and ${JSON.stringify(node.knownAt[1])}, and the sides' knownAt columns are ${JSON.stringify(said?.[0])} and ${JSON.stringify(said?.[1])}.`, { suggestion: 'Name the two sides\' knownAt columns, as join({ knownAt: "later" }) writes them.' });
+        if (node.knownAt && (said?.[0] !== node.knownAt[0] || said?.[1] !== node.knownAt[1])) fail("E-ROLE", `Join knownAt specifies [${JSON.stringify(node.knownAt[0])}, ${JSON.stringify(node.knownAt[1])}], which does not match the input roles [${JSON.stringify(said?.[0])}, ${JSON.stringify(said?.[1])}].`, { suggestion: 'Match the left and right knownAt columns declared on the input frames (as written by join({ knownAt: "later" })).' });
         // Keys of two types are compared once each is written as a key both share, which compares as eq does (S27).
         for (const key of node.on) {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
@@ -813,13 +813,13 @@ class Binder {
         }
         // The server makes no array, map or tuple NULL where no row met it: what S8 gives one waits for the owner (#194).
         const heldRight = (node.how === "left" || node.how === "full") && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
-        if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select the columns of the right side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
+        if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, or Tuple columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
         const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
-        if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select the columns of the left side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
+        if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select only the left-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, or Tuple columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
         // An inner, left or full join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
         // a validation, or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
         if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
-          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Nothing says the keys ${listed(node.on)} tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7).`, suggestion: fixFor("A-FANOUT") }));
+          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
         }
         if (node.validate) {
           this.pendingChecks.push({
@@ -855,8 +855,8 @@ class Binder {
             const k = boundKeys[i]!;
             if (k.dir !== boundKeys[0]!.dir && !(/^(int|float|decimal|bool|date|time|enum)$/.test(k.by.rt.kind) || k.by.rt.text === "IPv4")) {
               notYet(
-                `Compiling asofJoin() over a tieBreak whose keys go in both directions, with ${k.by.rt.text || "a value of no known type"} against the first key's direction`,
-                "Give that key the first key's direction, or reverse every key.",
+                `Compiling asofJoin() with mixed sort directions in tieBreak (column of type ${k.by.rt.text || "unknown"} opposes the first key's direction)`,
+                "Use the same sort direction for that key as the first key, or reverse all keys.",
               );
             }
           }
@@ -892,14 +892,14 @@ class Binder {
           if (typeof meanwhile === "string") notYet(`Compiling an as-of join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
         }
         const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
-        if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select the columns of the right side the join needs, or join inner: the server cannot make an array, a map or a tuple NULL where no row matched (S8, https://github.com/DevinRB/chdf/issues/194).");
+        if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, or Tuple columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
         if (node.tieBreak !== "unique" && !asofPicksUnique(node, proofOf(right), factsOf(right))) {
           this.fallbackTieBreak.add(node);
           if (this.#advice) {
             this.#advice.push(
               Object.freeze({
                 code: "A-NONUNIQUE-ORDER",
-                message: `Nothing says the keys ${listed([...node.on, node.time[1]])} and tieBreak of asofJoin() tell right rows apart; all right columns are appended as a deterministic tie-break (S10, S20).`,
+                message: `asofJoin() keys ${listed([...node.on, node.time[1]])} and tieBreak have no uniqueness proof on the right side; all right columns are appended as a deterministic fallback tie-break (S10, S20).`,
                 suggestion: fixFor("A-NONUNIQUE-ORDER"),
               }),
             );
@@ -914,13 +914,13 @@ class Binder {
           return k.name;
         });
         const orderKeys = node.orderBy.map((k) => ({ by: this.ex(k.expr, frame.c, false), dir: k.dir, nulls: k.nulls }));
-        if (!orderKeys.length) fail("E-TYPE", "latestBy needs an order.");
+        if (!orderKeys.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
         for (let i = 1; i < orderKeys.length; i++) {
           const k = orderKeys[i]!;
           if (k.dir !== orderKeys[0]!.dir && !(/^(int|float|decimal|bool|date|time|enum)$/.test(k.by.rt.kind) || k.by.rt.text === "IPv4")) {
             notYet(
-              `Compiling latestBy() over an order whose keys go in both directions, with ${k.by.rt.text || "a value of no known type"} against the first key's direction`,
-              "Give that key the first key's direction, or reverse every key.",
+              `Compiling latestBy() with mixed sort directions in orderBy (column of type ${k.by.rt.text || "unknown"} opposes the first key's direction)`,
+              "Use the same sort direction for that key as the first key, or reverse all keys.",
             );
           }
         }
@@ -930,7 +930,7 @@ class Binder {
             this.#advice.push(
               Object.freeze({
                 code: "A-NONUNIQUE-ORDER",
-                message: `Nothing says the key ${listed(keyNames)} and order of latestBy() tell rows apart; the selected columns are appended as a deterministic tie-break (S10).`,
+                message: `latestBy() key ${listed(keyNames)} and orderBy have no uniqueness proof; all output columns are appended as a deterministic fallback tie-break (S10).`,
                 suggestion: fixFor("A-NONUNIQUE-ORDER"),
               }),
             );
@@ -967,7 +967,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     for (const name of bindings.keys()) {
       if (!user.has(name) && !binder.inlineParams.has(name)) {
         const near = nearest(name, [...user.keys(), ...binder.inlineParams.keys()]);
-        fail("E-PARAM", `The plan has no parameter ${JSON.stringify(name)}, so binding it would do nothing (S26).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        fail("E-PARAM", `Unknown parameter ${JSON.stringify(name)}: the plan does not reference it (S26).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
       }
     }
   }
@@ -982,8 +982,8 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   }
   for (const [name, info] of user) {
     const value = bindings.get(name);
-    const what = `The parameter ${JSON.stringify(name)}`;
-    if (value === null) fail("E-TYPE", `null is SQL NULL, not a value for the parameter ${JSON.stringify(name)}; test NULL with isNull() (S26).`);
+    const what = `Parameter ${JSON.stringify(name)}`;
+    if (value === null) fail("E-TYPE", `Cannot bind null to parameter ${JSON.stringify(name)}; test for NULL with isNull() instead (S26).`);
     if (value === undefined) {
       // Bound to `undefined`, an optional parameter is omitted here. Left unbound, it is omitted or not by whoever runs the query.
       if (info.optional && bindings.has(name)) omitted.add(name);
@@ -992,9 +992,9 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
         unbound.push({ name, type: info.type, required: !info.optional, many: info.many });
       }
     } else if (info.many) {
-      if (!Array.isArray(value)) fail("E-TYPE", `${what} is a list.`);
+      if (!Array.isArray(value)) fail("E-TYPE", `${what} expects an array of values.`);
       const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
-      for (const item of items) noNaN(item, info.rt, `An entry of the parameter ${JSON.stringify(name)}`);
+      for (const item of items) noNaN(item, info.rt, `Element of parameter ${JSON.stringify(name)}`);
       params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items) : items });
     } else {
       params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
@@ -1304,7 +1304,7 @@ export function compile(
     again = rewritten.root === root ? bound : bind(rewritten.root, sources, bindings, undefined, options?.allowUnused === true);
   } catch (error) {
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
-    return fail("E-INTERNAL", `Pass 2 gave a plan the kernel refuses (${error.message})`, { suggestion: fixFor("E-INTERNAL") });
+    return fail("E-INTERNAL", `Rewrite pass produced an invalid plan rejected by the binder: ${error.message}`, { suggestion: fixFor("E-INTERNAL") });
   }
   if (again === bound) return print(bound, quantize, undefined, now, codec, checks, rewritten.live, true);
   confirm(bound, again);
@@ -1359,7 +1359,7 @@ function failable(root: Node, typeOf: (part: Node) => RType | null | undefined):
 export function confirm(before: Bound, after: Bound): void {
   const same = (what: string, of: (bound: Bound) => unknown): void => {
     const [was, is] = [canonicalText(of(before)), canonicalText(of(after))];
-    if (was !== is) fail("E-INTERNAL", `Pass 2 changed the ${what} of the plan: ${was} became ${is}.`, { suggestion: fixFor("E-INTERNAL") });
+    if (was !== is) fail("E-INTERNAL", `Rewrite pass altered plan ${what}: ${was} became ${is}.`, { suggestion: fixFor("E-INTERNAL") });
   };
   same("schema", (bound) => bound.cols.map((col) => [col.name, col.rt.text, col.rt.nullable === true, col.rt.kind]));
   // By name: a parameter is listed where pass 1 first meets it, which a rewrite that moves a predicate earlier changes.

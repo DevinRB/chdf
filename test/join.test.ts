@@ -30,7 +30,7 @@ function refusal(run: () => unknown): ChdfError | undefined {
 test("S7 [fixture]: inner and left joins raise A-FANOUT without right-side uniqueness evidence, semi/anti joins never raise it, and SQL always uses ALL rather than ANY", () => {
   const { trades, quotes } = tables();
   // Nothing says sym tells the quotes apart: a trade can be there once for each quote of its symbol.
-  assert.deepEqual(fanout(trades.join(quotes, { on: "sym", suffix: "_q" })), ["Nothing says the keys sym tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7)."]);
+  assert.deepEqual(fanout(trades.join(quotes, { on: "sym", suffix: "_q" })), ["Right-side join keys sym have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7)."]);
   assert.equal(trades.join(quotes, { on: "sym", suffix: "_q" }).advise().find((one: { code: string }) => one.code === "A-FANOUT").suggestion, "Declare the join's expected cardinality with expect, or provide uniqueness evidence for the right side's join keys.");
   assert.equal(fanout(trades.join(quotes, { on: "sym", how: "left", suffix: "_q" })).length, 1);
   // A stated 1:m says the left side's keys are unique, and nothing of the right side's; so does m:m, which is the default.
@@ -84,7 +84,7 @@ test("§8.4 [fixture]: a join with unique right-side keys preserves left-side un
   assert.equal(refusal(() => keyed.expect(law.unique("sym", "ts")).ledger())?.code, "E-LAW");
   const ledger = keyed.expect(law.unique("sym", "ts"), { assume: true }).ledger();
   assert.equal(ledger.laws[0].verdict, "assumed");
-  assert.ok(ledger.entries.some((entry: { source: string; what: string }) => entry.source === "uniqueOrder" && /no two rows share the entity keys "sym" and the event time "ts"/.test(entry.what)), JSON.stringify(ledger.entries));
+  assert.ok(ledger.entries.some((entry: { source: string; what: string }) => entry.source === "uniqueOrder" && /assumes rows are unique on entityKeys "sym" and eventTime "ts"/.test(entry.what)), JSON.stringify(ledger.entries));
 });
 
 test("§8.1 [fixture]: a join with unique right-side keys preserves left-side additive measures and tieBreakSeq unless nullsEqual allows NULL fanout", () => {

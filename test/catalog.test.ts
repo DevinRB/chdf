@@ -171,8 +171,8 @@ test("snapshot tables start open, open() resolves to the same frame, and termina
 
 test("table() resolves tables by name and throws E-NAME with nearest suggestion on missing names", () => {
   const model = load(shop());
-  assert.match(refusal(() => model.table("shop", "order"))!.message, /^E-NAME: The catalog has no table "order" in "shop"\. Did you mean "orders"\?$/);
-  assert.match(refusal(() => model.table("shpo", "orders"))!.message, /^E-NAME: The catalog has no database "shpo"\. Did you mean "shop"\?$/);
+  assert.match(refusal(() => model.table("shop", "order"))!.message, /^E-NAME: Table "order" not found in database "shop"\. Did you mean "orders"\?$/);
+  assert.match(refusal(() => model.table("shpo", "orders"))!.message, /^E-NAME: Database "shpo" not found in catalog\. Did you mean "shop"\?$/);
   for (const [database, name] of [["shop", "toString"], ["__proto__", "orders"], ["shop", "__proto__"], [undefined, undefined], [{ toString: () => "shop" }, "orders"], ["shop", 1]]) {
     assert.equal(refusal(() => model.table(database, name))?.code, "E-NAME", JSON.stringify([database, name]));
   }
@@ -246,13 +246,13 @@ test("L14, S25 [fixture]: values outside closed domains fail compilation, while 
     assert.ok(Object.isFrozen(advice));
   }
   const [one] = frame.filter(tier!.eq("glod")).advise();
-  assert.deepEqual(one, { code: "A-VALUE-OUTSIDE", message: '"glod" is outside the declared list of the column it stands beside (S25).', suggestion: 'Did you mean "gold"?' });
+  assert.deepEqual(one, { code: "A-VALUE-OUTSIDE", message: '"glod" is not in the column\'s declared value list (S25).', suggestion: 'Did you mean "gold"?' });
   assert.ok(Object.isFrozen(one));
   // Without a close match, advise() falls back to the generic A-VALUE-OUTSIDE suggestion.
   assert.equal(frame.filter(tier!.eq("xxxxxxxxxxxx")).advise()[0]!.suggestion, "Check the value against the column's known values, or refresh the list if the data has changed.");
   // Numeric declared lists also advise using canonical text comparison.
   assert.deepEqual(frame.filter(size!.eq(2)).advise(), []);
-  assert.deepEqual(frame.filter(size!.eq(9)).advise().map((a) => a.message), ['"9" is outside the declared list of the column it stands beside (S25).']);
+  assert.deepEqual(frame.filter(size!.eq(9)).advise().map((a) => a.message), ['"9" is not in the column\'s declared value list (S25).']);
   // Advisories cover literal lists and bound scalar/array parameters.
   assert.equal(frame.filter(tier!.isIn(["gold", "tin", "silver", "lead"])).advise().length, 2);
   assert.equal(frame.filter(tier!.eq(param("t"))).bind({ t: "tin" }).advise().length, 1);
@@ -574,7 +574,7 @@ test("hostile snapshots are rejected completely with E-IR or E-CATALOG-SIZE with
     if (ran.count && !what.includes("proxy")) wrong.push(`${what}: code inside snapshot executed`);
     if (!(refused instanceof ChdfError)) wrong.push(`${what}: expected ChdfError`);
     else if (refused.code !== code) wrong.push(`${what}: got ${refused.message}, expected ${code}`);
-    else if (!refused.message.startsWith(`${code}: The snapshot was refused: `)) wrong.push(`${what}: ${refused.message}`);
+    else if (!refused.message.startsWith(`${code}: Invalid catalog snapshot: `)) wrong.push(`${what}: ${refused.message}`);
     else if (refused.message.length > 420) wrong.push(`${what}: message too long (${refused.message.length} chars)`);
     else if (why && !why.test(refused.message)) wrong.push(`${what}: ${refused.message} did not match ${why}`);
     if (performance.now() - started > limitMs) wrong.push(`${what}: took ${Math.round(performance.now() - started)} ms (limit ${Math.round(limitMs)} ms)`);

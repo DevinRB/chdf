@@ -56,7 +56,7 @@ const isDuration = (value: Obj): boolean => {
 
 /** The text of a plan (contracts: `toSource`). */
 function toSourceImpl(plan: Plan): string {
-  if (!isObj(plan) || !isObj((plan as unknown as Obj)["root"])) return fail("E-TYPE", "toSource takes a plan: what toIR() or loadPlan gives.");
+  if (!isObj(plan) || !isObj((plan as unknown as Obj)["root"])) return fail("E-TYPE", "toSource() expects a Plan object (returned by toIR() or loadPlan()).");
   const grid = plan.quantize ? ` grid ${duration(plan.quantize as unknown as Obj)}` : "";
   return `chdf ${plan.irVersion}${grid}\n${chain(plan.root as unknown as Obj, true, 0)}\n`;
 }
@@ -122,7 +122,7 @@ function verb(node: Obj, depth: number): string {
     case "latestBy": return `.latestBy(key: ${val(node["key"]!, d)}, orderBy: ${val(node["orderBy"]!, d)})`;
     case "annotate": return `.withRoles(${val(node["roles"]!, d)})`;
     case "expect": return `.expect(${val(node["laws"]!, d)})`;
-    default: return fail("E-IR", `toSource has no spelling for a plan node of kind ${JSON.stringify(node["kind"])}.`);
+    default: return fail("E-IR", `toSource() does not support plan node kind ${JSON.stringify(node["kind"])}.`);
   }
 }
 
@@ -137,7 +137,7 @@ function join(node: Obj, depth: number): string {
 
 /** A value of the plan: an expression, a sort key, a duration, a plan, or plain data. */
 function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set()): string {
-  if (depth > PRINT_DEPTH) return fail("E-IR", `toSource stops at a plan nested deeper than ${PRINT_DEPTH}.`);
+  if (depth > PRINT_DEPTH) return fail("E-IR", `toSource() exceeded maximum nesting depth of ${PRINT_DEPTH}.`);
   if (value === null || typeof value === "boolean") return String(value);
   if (typeof value === "number") return JSON.stringify(value);
   if (typeof value === "string") return quote(value);
@@ -202,17 +202,17 @@ type Arg = { readonly name?: string; readonly value: Read };
 
 /** The plan a source text spells, read without eval and loaded (contracts: `parseSource`). */
 function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
-  if (typeof source !== "string") return fail("E-TYPE", "parseSource takes the text toSource gives.");
+  if (typeof source !== "string") return fail("E-TYPE", "parseSource() expects a canonical source string (as produced by toSource()).");
   const limit = 4 * (options?.maxDepth ?? MAX_DEPTH) + 16;
   let i = 0;
   let depth = 0;
-  const refuse = (why: string): never => fail("E-IR", `The source was refused: ${why}, at character ${i + 1}.`, { suggestion: "Pass the text toSource gives, which is the plan as one chain (spec §5.4)." });
+  const refuse = (why: string): never => fail("E-IR", `Invalid canonical source: ${why} at character ${i + 1}.`, { suggestion: "Pass canonical plan source text as produced by toSource() (spec §5.4)." });
   const space = (): void => {
     while (i < source.length && /\s/.test(source[i]!)) i++;
   };
   const at = (text: string): boolean => (space(), source.startsWith(text, i));
   const eat = (text: string): boolean => (at(text) ? ((i += text.length), true) : false);
-  const need = (text: string): void => void (eat(text) || refuse(`${text} expected`));
+  const need = (text: string): void => void (eat(text) || refuse(`expected ${text}`));
   const word = (): string | undefined => {
     space();
     const found = /^[\p{L}_][\p{L}0-9_]*/u.exec(source.slice(i))?.[0];
@@ -222,7 +222,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
   const quoted = (mark: string): string => {
     let text = "";
     for (i++; ; ) {
-      if (i >= source.length) refuse(`a ${mark === "'" ? "string" : "name"} that is not closed`);
+      if (i >= source.length) refuse(`unclosed ${mark === "'" ? "string literal" : "quoted identifier"}`);
       if (source[i] === mark && source[i + 1] === mark) (text += mark), (i += 2);
       else if (source[i] === mark) return i++, text;
       else text += source[i++];
@@ -232,10 +232,10 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
   const type = (): string => {
     space();
     const from = i;
-    if (!word()) refuse("a type expected");
+    if (!word()) refuse("expected a type name");
     if (source[i] === "(") {
       for (let open = 0; ; i++) {
-        if (i >= source.length) refuse("a type whose bracket is not closed");
+        if (i >= source.length) refuse("unclosed parenthesis in type");
         const c = source[i]!;
         if (c === "'") {
           for (i++; i < source.length && source[i] !== "'"; i++) if (source[i] === "\\") i++;
@@ -258,7 +258,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     const months = { mo: 1n, q: 3n, y: 12n }[m[2]!];
     return months ? { kind: "calendar", months: Number(n * months) } : { kind: "fixed", ns: String(n * FIXED.find(([unit]) => unit === m[2])![1]) };
   };
-  const typed = (value: string): Obj => (eat(":") ? { kind: "lit", type: type(), value } : refuse("a literal needs its type: 10:Int64"));
+  const typed = (value: string): Obj => (eat(":") ? { kind: "lit", type: type(), value } : refuse("literal requires a type annotation, e.g. 10:Int64"));
 
   function list(close: string): Arg[] {
     const out: Arg[] = [];
@@ -277,21 +277,21 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     need(close);
     return out;
   }
-  const positional = (list: readonly Arg[], what: string): Read[] => list.map((arg) => (arg.name === undefined ? arg.value : refuse(`${what} takes no ${arg.name}`)));
-  const record = (list: readonly Arg[], what: string): Obj => Object.fromEntries(list.map((arg) => [arg.name ?? refuse(`${what} takes named values`), json(arg.value)]));
-  const pairs = (list: readonly Arg[], what: string): [string, Json][] => list.map((arg) => [arg.name ?? refuse(`${what} takes name: value`), json(arg.value)]);
-  const json = (value: Read): Json => (isObj(value) && (value as { grouping?: true }).grouping ? refuse("a grouping that agg() does not finish") : (value as Json));
-  const columnName = (value: Read): string => (isObj(value) && value["kind"] === "col" && value["side"] === undefined ? (value["name"] as string) : refuse("a name expected"));
-  const plan = (value: Read): Obj => (isObj(value) && PLAN_KINDS.has(value["kind"] as string) ? (value as Obj) : refuse("a plan expected"));
+  const positional = (list: readonly Arg[], what: string): Read[] => list.map((arg) => (arg.name === undefined ? arg.value : refuse(`${what} does not accept named argument ${arg.name}`)));
+  const record = (list: readonly Arg[], what: string): Obj => Object.fromEntries(list.map((arg) => [arg.name ?? refuse(`${what} requires named arguments`), json(arg.value)]));
+  const pairs = (list: readonly Arg[], what: string): [string, Json][] => list.map((arg) => [arg.name ?? refuse(`${what} requires name: value arguments`), json(arg.value)]);
+  const json = (value: Read): Json => (isObj(value) && (value as { grouping?: true }).grouping ? refuse("incomplete grouping: expected .agg() after groupBy()/resample()") : (value as Json));
+  const columnName = (value: Read): string => (isObj(value) && value["kind"] === "col" && value["side"] === undefined ? (value["name"] as string) : refuse("expected a column name"));
+  const plan = (value: Read): Obj => (isObj(value) && PLAN_KINDS.has(value["kind"] as string) ? (value as Obj) : refuse("expected a plan expression"));
 
   function value(scope: ReadonlySet<string> = vars): Read {
-    if (++depth > limit) refuse(`a source nested deeper than ${limit}`);
+    if (++depth > limit) refuse(`source exceeds maximum nesting depth of ${limit}`);
     space();
     let made = primary(scope);
     while (at(".")) {
       i++;
-      let method = word() ?? refuse("a method expected");
-      if (NAMESPACES.has(method) && at(".")) method = `${method}.${(i++, word() ?? refuse("a method expected"))}`;
+      let method = word() ?? refuse("expected a method name");
+      if (NAMESPACES.has(method) && at(".")) method = `${method}.${(i++, word() ?? refuse("expected a method name"))}`;
       need("(");
       made = method === "cast" || method === "as" ? apply(made, method, [{ value: (() => { const t = type(); need(")"); return t; })() }]) : apply(made, method, list(")"));
     }
@@ -309,7 +309,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     if (c === "`") return column(quoted("`"));
     if (c === "$") {
       i++;
-      const name = word() ?? refuse("a parameter's name expected");
+      const name = word() ?? refuse("expected a parameter name");
       const many = source.startsWith("[]", i) ? ((i += 2), true) : false;
       const optional = source[i] === "?" ? (i++, true) : false;
       return { kind: "param", name, ...(source[i] === ":" ? (i++, { type: type() }) : {}), ...(many ? { many: true } : {}), ...(optional ? { optional: true } : {}) };
@@ -320,7 +320,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       i++;
       const params: string[] = [];
       if (!eat(")")) {
-        do params.push(word() ?? refuse("a variable expected"));
+        do params.push(word() ?? refuse("expected a variable name"));
         while (eat(","));
         need(")");
       }
@@ -334,16 +334,16 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     if (c !== undefined && /[-0-9]/.test(c)) {
       const span = durationAt();
       if (span) return span;
-      const number = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(source.slice(i))?.[0] ?? refuse("a number expected");
+      const number = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(source.slice(i))?.[0] ?? refuse("expected a number");
       i += number.length;
       return at(":") ? typed(number) : Number(number);
     }
-    const text = word() ?? refuse(c === undefined ? "the source ends where a value goes" : `${JSON.stringify(c)} where a value goes`);
+    const text = word() ?? refuse(c === undefined ? "unexpected end of source where a value was expected" : `unexpected ${JSON.stringify(c)} where a value was expected`);
     if (text === "true" || text === "false") return text === "true";
     if (text === "null") return null;
     if ((text === "fn" || text === "aggFn") && at(".")) {
       i++;
-      const fn = word() ?? refuse("a function's name expected");
+      const fn = word() ?? refuse("expected a function name");
       need("(");
       const given = list(")");
       // Its parameters, where it has them, come last.
@@ -356,20 +356,20 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       switch (text) {
         case "scan": {
           const names = positional(given, "scan").map(columnName);
-          return names.length === 2 ? { kind: "scan", database: names[0]!, table: names[1]!, final: false } : refuse("scan takes a database and a table");
+          return names.length === 2 ? { kind: "scan", database: names[0]!, table: names[1]!, final: false } : refuse("scan() requires two arguments: database and table");
         }
         case "view": {
-          if (given.length < 2 || given[0]!.name !== undefined || given[1]!.name !== undefined) return refuse("view takes a database and a name");
+          if (given.length < 2 || given[0]!.name !== undefined || given[1]!.name !== undefined) return refuse("view() requires positional database and name arguments");
           const db = columnName(given[0]!.value);
           const viewName = columnName(given[1]!.value);
-          const viewArgs = given.slice(2).map((arg) => (arg.name === undefined ? refuse("view argument must be named") : [arg.name, json(arg.value)]));
+          const viewArgs = given.slice(2).map((arg) => (arg.name === undefined ? refuse("view() arguments must be named") : [arg.name, json(arg.value)]));
           return { kind: "view", database: db, name: viewName, args: viewArgs };
         }
         case "inline": {
-          if (given.length < 1 || given[0]!.name !== undefined) return refuse("inline takes a parameter name");
+          if (given.length < 1 || given[0]!.name !== undefined) return refuse("inline() requires a positional parameter name");
           const pName = columnName(given[0]!.value);
           const cols = given.slice(1).map((arg) => {
-            if (arg.name === undefined || typeof arg.value !== "string") return refuse("inline columns are name: 'Type'");
+            if (arg.name === undefined || typeof arg.value !== "string") return refuse("inline() columns must be written as name: 'Type'");
             return [arg.name, arg.value];
           });
           return { kind: "inline", param: pName, columns: cols };
@@ -381,8 +381,8 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           // A date in a zone, where it says: the first that begins at or after the instant (decision 0069).
           const date = given[given.length - 1]?.name === "date" ? given[given.length - 1] : undefined;
           const back = positional(given.filter((arg) => arg !== date), "ago");
-          if (back.length !== 1) return refuse("ago takes a duration");
-          if (date && typeof date.value !== "string") return refuse("the date of ago is a zone, in quotes");
+          if (back.length !== 1) return refuse("ago() requires a single duration argument");
+          if (date && typeof date.value !== "string") return refuse("ago() date option must be a quoted time zone string");
           return { kind: "relativeTime", back: json(back[0]!), ...(date ? { date: date.value as string } : {}) };
         }
         case "case": {
@@ -391,7 +391,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           return { kind: "case", branches: positional(given.filter((arg) => arg !== otherwise), "case").map(json), otherwise: otherwise ? json(otherwise.value) : null };
         }
         case "sql": return { kind: "raw", parts: positional(given, "sql").map(json) };
-        default: return refuse(`no function ${text}`);
+        default: return refuse(`unknown function ${text}`);
       }
     }
     return scope.has(text) ? { kind: "var", name: text } : column(text);
@@ -401,20 +401,20 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     i++;
     // The side follows the @ with nothing between them, as the grammar has it.
     const side = /^\s/.test(source[i] ?? "") ? undefined : word();
-    return side === "left" || side === "right" ? { kind: "col", name: text, side } : refuse("@left or @right expected");
+    return side === "left" || side === "right" ? { kind: "col", name: text, side } : refuse("expected @left or @right");
   }
 
   function apply(on: Read, method: string, given: readonly Arg[]): Read {
-    const one = (): Json => (given.length === 1 && given[0]!.name === undefined ? json(given[0]!.value) : refuse(`${method} takes one value`));
-    const none = (): void => void (given.length && refuse(`${method} takes nothing`));
+    const one = (): Json => (given.length === 1 && given[0]!.name === undefined ? json(given[0]!.value) : refuse(`${method}() requires one positional argument`));
+    const none = (): void => void (given.length && refuse(`${method}() takes no arguments`));
     /** A value, then named options: what decimalDiv and shift take. */
-    const leading = (): readonly [Json, Obj] => (given[0] !== undefined && given[0].name === undefined ? [json(given[0].value), record(given.slice(1), method)] : refuse(`${method} takes a value, then named options`));
+    const leading = (): readonly [Json, Obj] => (given[0] !== undefined && given[0].name === undefined ? [json(given[0].value), record(given.slice(1), method)] : refuse(`${method}() requires a leading value followed by named options`));
     if (isObj(on) && (on as { grouping?: true }).grouping) {
       const g = on as unknown as Grouping;
       if (method === "groupBy") return { ...g, keys: pairs(given, method) };
       if (method === "dropNull") return none(), { ...g, dropNullKeys: true };
       if (method === "agg") return { kind: "aggregate", source: g.source, keys: g.keys, bucket: g.bucket, measures: pairs(given, method), dropNullKeys: g.dropNullKeys };
-      return refuse(`${method} after a grouping that agg() does not finish`);
+      return refuse(`unexpected .${method}() on incomplete grouping (call .agg() first)`);
     }
     if (isObj(on) && PLAN_KINDS.has(on["kind"] as string)) {
       const source = on;
@@ -422,7 +422,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         case "filter": return { kind: "filter", source, predicates: positional(given, method).map(json) };
         case "select": case "assign": return { kind: "project", source, mode: method, exprs: pairs(given, method) };
         case "drop": return { kind: "drop", source, names: positional(given, method).map(columnName) };
-        case "rename": return { kind: "rename", source, pairs: given.map((arg) => [arg.name ?? refuse("rename takes from: to"), columnName(arg.value)]) };
+        case "rename": return { kind: "rename", source, pairs: given.map((arg) => [arg.name ?? refuse("rename() requires from: to pairs"), columnName(arg.value)]) };
         case "resample": return { grouping: true, source, bucket: record(given, method), keys: [], dropNullKeys: false };
         case "groupBy": return { grouping: true, source, bucket: null, keys: pairs(given, method), dropNullKeys: false };
         case "dropNull": return none(), { grouping: true, source, bucket: null, keys: [], dropNullKeys: true };
@@ -432,12 +432,12 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         case "limit": {
           // A number, then its offset where it has one.
           const [n, offset, ...more] = given;
-          if (!n || n.name !== undefined || (offset && offset.name !== "offset") || more.length) refuse("limit takes a number, then offset");
+          if (!n || n.name !== undefined || (offset && offset.name !== "offset") || more.length) refuse("limit() requires a count and an optional offset: argument");
           return { kind: "limit", source, n: json(n!.value), offset: offset ? json(offset.value) : 0 };
         }
         case "limitBy": {
           const [n, by, offset, ...more] = given;
-          if (!n || n.name !== undefined || !by || by.name !== "by" || (offset && offset.name !== "offset") || more.length) refuse("limitBy takes a number, by, then optional offset");
+          if (!n || n.name !== undefined || !by || by.name !== "by" || (offset && offset.name !== "offset") || more.length) refuse("limitBy() requires a count, by:, and an optional offset:");
           return { kind: "limitBy", source, n: json(n!.value), by: json(by!.value), offset: offset ? json(offset.value) : 0 };
         }
         case "latestBy": return { kind: "latestBy", source, ...record(given, method) };
@@ -446,22 +446,22 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         case "union": return { kind: "union", inputs: [source, ...positional(given, method).map(plan)] };
         case "join": case "asofJoin": {
           const [right, ...more] = given;
-          if (!right || right.name !== undefined || more.some((arg) => arg.name === undefined)) refuse(`${method} takes a plan, then named options`);
+          if (!right || right.name !== undefined || more.some((arg) => arg.name === undefined)) refuse(`${method}() requires a right-hand plan followed by named options`);
           const { suffix, ...rest } = record(more, method);
           const defaults = method === "join" ? { how: "inner", where: [], nullsEqual: false, expect: "m:m", validate: false } : {};
           return { kind: method, left: source, right: plan(right!.value), ...defaults, ...rest, rightSuffix: suffix ?? "_right" } as Obj;
         }
-        default: return refuse(`no verb ${method}`);
+        default: return refuse(`unknown verb ${method}`);
       }
     }
     const node = json(on);
     if (isObj(node) && node["kind"] === undefined && "dir" in node) {
       if (method === "nullsFirst" || method === "nullsLast") return none(), { ...node, nulls: method === "nullsFirst" ? "first" : "last" };
-      return refuse(`${method} on a sort key`);
+      return refuse(`invalid method ${method}() on a sort key`);
     }
     if (OP[method]) {
       const [kind, op] = OP[method]!;
-      return kind === "bin" ? { kind, op, lhs: node, rhs: one() } : (positional(given, method).length ? refuse(`${method} takes nothing`) : { kind, op, arg: node });
+      return kind === "bin" ? { kind, op, lhs: node, rhs: one() } : (positional(given, method).length ? refuse(`${method}() takes no arguments`) : { kind, op, arg: node });
     }
     // A rank is a call of its own, not a method (decision 0073).
     if (Object.hasOwn(KERNELS, method) && !RANKED.test(method)) {
@@ -469,8 +469,8 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       return { kind: "agg", kernel: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method), where: null, distinct: false };
     }
     switch (method) {
-      case "where": return isObj(node) && node["kind"] === "agg" ? { ...node, where: one() } : refuse("where on a reduction");
-      case "distinct": return none(), isObj(node) && node["kind"] === "agg" ? { ...node, distinct: true } : refuse("distinct on a reduction");
+      case "where": return isObj(node) && node["kind"] === "agg" ? { ...node, where: one() } : refuse("where() can only be applied to an aggregate reduction");
+      case "distinct": return none(), isObj(node) && node["kind"] === "agg" ? { ...node, distinct: true } : refuse("distinct() can only be applied to an aggregate reduction");
       case "asc": case "desc": return none(), { expr: node, dir: method, nulls: "last" };
       case "cast": return { kind: "cast", arg: node, to: one() };
       case "as": return { kind: "as", arg: node, type: one() };
@@ -486,7 +486,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         return { kind: "shift", arg: node, n, ...extra };
       }
       default: {
-        if (!/^(str|dt|arr|bytes)\.|^(keys|plus|minus)$/.test(method)) return refuse(`no method ${method}`);
+        if (!/^(str|dt|arr|bytes)\.|^(keys|plus|minus)$/.test(method)) return refuse(`unknown method ${method}`);
         const positionals = given.filter((arg) => arg.name === undefined);
         return { kind: "builtin", name: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method) };
       }
@@ -494,19 +494,19 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
   }
 
   // The header: what version of the IR the text spells, and the plan's grid where it has one.
-  if (word() !== "chdf") refuse("the source begins with chdf and the IR version");
+  if (word() !== "chdf") refuse("source must begin with 'chdf <irVersion>'");
   space();
-  const version = /^[0-9]+\.[0-9]+\.[0-9]+/.exec(source.slice(i))?.[0] ?? refuse("the IR version expected");
+  const version = /^[0-9]+\.[0-9]+\.[0-9]+/.exec(source.slice(i))?.[0] ?? refuse("expected an IR version (e.g. 0.5.0)");
   i += version.length;
   let quantize: Obj | undefined;
   if (at("grid")) {
     i += 4;
     space();
-    quantize = durationAt() ?? refuse("a duration expected after grid");
+    quantize = durationAt() ?? refuse("expected a duration after 'grid'");
   }
   const root = plan(value());
   space();
-  if (i < source.length) refuse("text after the plan");
+  if (i < source.length) refuse("unexpected trailing text after plan");
   return loadPlan({ irVersion: version, root, ...(quantize ? { quantize } : {}) }, options);
 }
 

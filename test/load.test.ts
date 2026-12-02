@@ -167,7 +167,7 @@ test("L11 [fixture]: valid IR nodes for newly built features load cleanly and pr
     // A distinct reduction (decision 0041) and a bucket (T2, decision 0085) have lowerings, and compile.
     else if (what === "a distinct reduction" || what === "a bucket") assert.doesNotThrow(() => compile(loaded.root as never, tradeSources, new Map()), what);
     // The whole quotient and what it leaves have one since decision 0045. Here they stand where a comparison of text stood: a type error.
-    else if (/_OR_NULL$/.test(what)) assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: (floordiv|mod) needs numbers, not String/, what);
+    else if (/_OR_NULL$/.test(what)) assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: (floordiv|mod) requires numeric operands, not String/, what);
     // IS_NAN compiles since A18. Here it stands on a Bool predicate: a type error.
     else if (what === "the unary operator IS_NAN") assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-TYPE: isNaN needs a float, not Bool/, what);
     else assert.throws(() => compile(loaded.root as never, tradeSources, new Map()), /E-CAPABILITY: Compiling /, what);
@@ -283,7 +283,7 @@ test("L11 [fixture]: loadPlan accepts same-major IR versions, includes irVersion
 
 test("L11 [fixture]: loadPlan requires an explicit mode and enforces safe vs trusted restrictions on raw SQL and allowFunctions", () => {
   for (const options of [null, {}, { mode: "unsafe" }, { mode: true }, { maxNodes: 5 }]) assert.equal(outcome(honest, options as never), "E-TYPE", JSON.stringify(options));
-  assert.throws(() => (loadPlan as (json: unknown) => Plan)(honest), /E-TYPE: loadPlan needs a mode/);
+  assert.throws(() => (loadPlan as (json: unknown) => Plan)(honest), /E-TYPE: loadPlan\(\) requires a mode/);
   const call = forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "call", fn: "sleep", params: [], args: [] });
   const raw = forged(["root", "source", "source", "source", "source", "source", "source", "source", "predicates", 0], { kind: "raw", parts: ["1"] });
   for (const mode of ["safe", "trusted"] as const) {
