@@ -20,7 +20,8 @@
     "./sealed": "./src/sealed.ts",
     "./seal": "./src/seal.ts",
     "./packs/ts": "./src/packs/ts.ts",
-    "./packs/exact": "./src/packs/exact.ts"
+    "./packs/exact": "./src/packs/exact.ts",
+    "./local": "./src/local.ts"
   },
   "scripts": {
     "gates": "node tools/gates.ts",

@@ -6,15 +6,16 @@ What chdf may cost, as measured. This file is the only place a budget number liv
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 131 082 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
+| `core.gzip` | 133 266 B | 10 % | The whole `chdf` entry point, every export, bundled and minified by esbuild, gzipped |
 | `core.gzip.max` | 256 000 B | ceiling | The ceiling of spec §3.2, raised from 30 000 B to 40 000 B by decision 0032, to 60 000 B by the owner in decision 0043, to 75 000 B by the owner in decision 0056, to 100 000 B by the owner in decision 0074, to 130 000 B by the owner in decision 0084 and to 256 000 B by the owner in decision 0095. Still a hypothesis: see "Open" below |
-| `guide.gzip` | 14 411 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the five data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
+| `guide.gzip` | 14 392 B | 10 % | The whole `chdf/guide` entry point, `guide()` and the five data files it renders, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0022) |
 | `source.gzip` | 27 834 B | 10 % | The whole `chdf/source` entry point, `toSource()` and `parseSource()`, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decisions 0066, 0076) |
 | `arrow.gzip` | 27 713 B | 10 % | The whole `chdf/arrow` entry point, Flechette decode and encode, framing check, batched UTF-8 strings and LZ4 Frame decompression, bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decisions 0011, 0029, 0078) |
 | `model.gzip` | 30 810 B | 10 % | The whole `chdf/model` entry point (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (decision 0082) |
 | `sealed.gzip` | 16 171 B | 10 % | The whole `chdf/sealed` compiler-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped the same way. It carries zero bytes of the compiler and is not under `core.gzip.max` (decision 0083) |
 | `packs.ts.gzip` | 1 196 B | 10 % | The `chdf/packs/ts` time-series pack (`ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`), bundled with `chdf` external and gzipped (spec §3.2, §5.6; P2 #237) |
 | `packs.exact.gzip` | 930 B | 10 % | The `chdf/packs/exact` exact integer statistics pack (`wavg`, `var`, `std`, `cov` in `Int256` for <=64-bit ints), bundled with `chdf` external and gzipped (spec §3.2, §17; decision 0043, P1 #176) |
+| `local.gzip` | 32 880 B | 10 % | The whole `chdf/local` entry point (`toLocal`, `LocalFrame`), bundled and gzipped the same way. It is not part of `core.gzip` and not under the core's ceiling (spec §3.2, §5.7; M5 #49) |
 | `types.current.instantiations` | 298 901 | 5 % | Type instantiations to check the wide-catalog program against the contracts, on TypeScript 7.0 with one checker |
 | `types.current.seconds.max` | 60 s | ceiling | Check time for that program on TypeScript 7.0. Measured: about 0.6 s on a quiet machine, and 12.1 s at worst on an overloaded one |
 

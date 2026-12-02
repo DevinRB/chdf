@@ -26,7 +26,7 @@ built     createEndpointTransport (chdf/sealed)
 built     createSealedClient (chdf/sealed)
 built     seal (chdf/seal)
 built     pruneHashes (chdf/seal)
-specified toLocal                      M5 #49
+built     toLocal (chdf/local)
 built     toSource (chdf/source)
 built     parseSource (chdf/source)
 built     guide (chdf/guide)
@@ -271,12 +271,12 @@ built     Builders.row
 built     Builders.agg
 built     Builders.ident
 built     Builders.fnName
-specified LocalFrame.filter            M5 #49
-specified LocalFrame.select            M5 #49
-specified LocalFrame.sortBy            M5 #49
-specified LocalFrame.head              M5 #49
-specified LocalFrame.groupBy           M5 #49
-specified LocalFrame.collect           M5 #49
+built     LocalFrame.filter
+built     LocalFrame.select
+built     LocalFrame.sortBy
+built     LocalFrame.head
+built     LocalFrame.groupBy
+built     LocalFrame.collect
 built     SemanticTable.database
 built     SemanticTable.table
 built     SemanticTable.frame
