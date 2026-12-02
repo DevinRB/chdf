@@ -1,6 +1,23 @@
 # chdf
 
-Typed data models, analytics, and checked insight over ClickHouse. One fluent chain in TypeScript or JavaScript compiles to one `SELECT`, carries its own proof ledger, and runs unchanged across ClickHouse settings profiles.
+Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
+
+- **Autocomplete with a schema that comes from ClickHouse with typed declarations.** `chdf pull` generates `.d.ts` declarations directly from ClickHouse catalogs, and `EXPLAIN ESTIMATE` stops unindexed scans (`E-BUDGET`) before data parts are opened:
+
+  ```ts
+  db.default.uk_price_paid.filter((r) => r.type.eq("condo"));
+  // Type error + E-VALUE: "condo" is not a label (other, terraced, semi-detached, detached, flat)
+  ```
+
+- **Bugs fail at compile time instead of returning plausible wrong numbers.** Static checks catch look-ahead leakage (`checkCausal()`) and unproved join fan-out (`advise()` → `A-FANOUT`), while role-aware `rollup()` recomputes ratios as `sum(price) / count()` instead of averaging averages:
+
+  ```ts
+  stock.assign((r) => ({ next: r.price.shift(-1, { by: "symbol", orderBy: "date" }) })).checkCausal();
+  // { ok: false, violations: [{ reason: "shift(-1) reads 1 row(s) forward." }] }
+  byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
+  ```
+
+- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `chdf/sealed` (~18 kB gzipped, zero SQL or compiler in the client).
 
 `0.1.0-beta.0` · pre-release (not yet published) · zero runtime dependencies · Node 22.18+ and browsers
 
@@ -66,30 +83,52 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## What sets chdf apart
 
-- **Schema from the server, not hand-written models.** `chdf pull` reads `system.tables`, `system.columns`, and table constraints directly from ClickHouse and writes a verified catalog snapshot alongside JSDoc-annotated TypeScript declarations. Column types, sorting keys, semantic roles, and closed `Enum` domains stay coupled to the database rather than copied by hand.
-- **Pre-flight scan budgets and setting independence.** Before data parts are opened on multi-billion-row MergeTree tables, `EXPLAIN ESTIMATE` checks estimated rows and bytes against the configured budget and stops unbounded scans with `E-BUDGET`. Every lowered `SELECT` produces identical NULL, empty-group, ordering, and division results across ClickHouse settings profiles (L9).
-- **Compile-time proofs and causal analysis.** `expect(law.unique(...))`, `checkCausal()`, and role provenance (L12) catch non-deterministic ordering (`E-ORDER`), silent join fan-out (`A-FANOUT`), look-ahead leakage (`shift(-1)`), and invalid ratio roll-ups (`sum(a) / sum(b)` rather than averaging averages). Every proved law and unproved assumption is recorded in `ledger()`.
-- **Columnar Arrow streaming and client-side slicing.** `chdf/arrow` decodes ClickHouse `ArrowStream` responses (uncompressed or LZ4-compressed) into typed columnar tables with lossless integers and decimals (L5). For small result sets, `chdf/local` filters, sorts, and aggregates rows in memory with zero network round trips.
-- **Exploration to sealed production in one system.** Start with ad-hoc chains in a REPL or notebook, promote shared dimensions and metrics into a semantic model with `chdf/model`, and freeze reviewed queries at build time with `chdf seal`. Browser bundles then import only `chdf/sealed` (~18.3 kB gzipped), executing content-addressed routes or views with zero SQL and no compiler on the client.
+- **Live catalog types and pre-flight scan budgets.** `chdf pull` reads `system.tables`, `system.columns`, and table constraints into a verified snapshot and `.d.ts` declarations; `connect()` runs `EXPLAIN ESTIMATE` before touching MergeTree data parts and stops unbounded scans with `E-BUDGET`:
+
+  ```ts
+  // chdf pull --url https://play.clickhouse.com --out catalog.json --types catalog.d.ts
+  import { connect } from "chdf";
+  const ch = await connect({ url, snapshot, budget: { maxScanRows: 50_000_000 } });
+  ```
+
+- **Compile-time causality, uniqueness, and role-safe roll-ups.** Provenance and static proofs propagate across joins, windows, and aggregations (L12), recording every proved law and unproved assumption in `ledger()`:
+
+  ```ts
+  import { law, rollup } from "chdf";
+  const checked = frame.expect(law.unique("id")).expect(law.causal());
+  const byType = byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(num) / sum(den), not avg(avg)
+  ```
+
+- **Zero-copy Arrow streaming and client-side slicing.** Importing `"chdf"` negotiates `ArrowStream` + LZ4 out of the box with lossless integers and decimals (L5). Small result tables filter, sort, and aggregate in memory with zero network round trips:
+
+  ```ts
+  import { count, toLocal } from "chdf";
+  const summary = toLocal(table)
+    .filter((r) => r.sales.gt(100))
+    .groupBy("type").agg((r) => ({ n: count(), total: r.sales.sum() })).collect();
+  ```
+
+- **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified nightly across 22 server/profile cells covering ClickHouse 26.8 LTS and the newest release.
+
+- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `chdf/sealed` (18.3 kB gzipped, zero SQL or compiler in browser bundles):
+
+  ```ts
+  // chdf seal ./queries.ts --target endpoints --out ./sealed
+  import { createSealedClient } from "chdf/sealed";
+  const rows = await createSealedClient(manifest, { url: "/api/chdf" }).run("salesByType", { since: "2024-01-01" });
+  ```
 
 ## Entry points and CLI
 
-All 294 / 294 contract members are built with zero runtime dependencies in the core entry point. Gzipped sizes below match the pinned budgets in [`BUDGETS.md`](BUDGETS.md).
+All 304 / 304 contract members are built across 5 consolidated entry points ([decision 0097](decisions/0097-consolidate-entry-points.md)) with zero runtime dependencies. Gzipped sizes below match the pinned budgets in [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `chdf` | Core typed query DSL, SQL compiler, catalog loader, `connect()`, causal checks, and query ledger | 140.4 kB |
-| `chdf/sealed` | Compiler-free client runtime for sealed manifests, parameter binding, and endpoint transport | 18.3 kB |
-| `chdf/arrow` | Native `ArrowStream` codec (`@uwdata/flechette`), framing validation, and pure-JS LZ4 Frame decompression | 29.8 kB |
-| `chdf/model` | Declarative semantic models (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`) | 31.7 kB |
-| `chdf/local` | In-memory `LocalFrame` (`toLocal`) for client-side filtering, sorting, and aggregation | 31.0 kB |
+| `chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 186.8 kB full (`130.7 kB` minimal tree-shaken) |
+| `chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 18.3 kB |
+| `chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `chdf/sealed` into Arrow without pulling the compiler | 29.8 kB (`+21.1 kB` on `chdf/sealed`) |
 | `chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
-| `chdf/source` | Canonical source text serializer and parser (`toSource`, `parseSource`) | 29.6 kB |
 | `chdf/guide` | Programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables | 14.9 kB |
-| `chdf/packs/ts` | Time-series pack (`ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`) | 1.2 kB\* |
-| `chdf/packs/exact` | Exact `Int256` statistics (`wavg`, `var`, `std`, `cov`) for integer columns up to 64 bits | 0.9 kB\* |
-
-\*Pack sizes are measured with `chdf` externalized.
 
 Implemented CLI commands (`src/cli.ts`, shipped as `chdf`):
 

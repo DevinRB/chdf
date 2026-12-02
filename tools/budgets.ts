@@ -120,13 +120,12 @@ export function verdict(budgets: readonly Budget[], measured: Readonly<Record<st
 // Size
 // ---------------------------------------------------------------------------
 
-/** Published entry points mapped to their source files (spec §3.2; package.json `exports`). */
-export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts", "packs.ts": "src/packs/ts.ts", "packs.exact": "src/packs/exact.ts", local: "src/local.ts" } as const;
+/** Published browser/isomorphic entry points mapped to their source files (spec §3.2; package.json `exports`, decision 0097). */
+export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", arrow: "src/arrow.ts", sealed: "src/sealed.ts" } as const;
 export type EntryPoint = keyof typeof ENTRY_POINTS;
 
 /** Bundles a single entry point as a minified ESM module. */
 export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
-  const isPack = entry.startsWith("packs.");
   const bundle = await build({
     entryPoints: [ENTRY_POINTS[entry]],
     bundle: true,
@@ -135,10 +134,6 @@ export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: U
     target: "es2022",
     platform: "neutral",
     mainFields: ["module", "main"],
-    external: isPack ? ["chdf"] : [],
-    plugins: isPack
-      ? [{ name: "ext-chdf", setup(b) { b.onResolve({ filter: /^\.\.\/index\.ts$/ }, () => ({ path: "chdf", external: true })); } }]
-      : [],
     write: false,
     metafile: true,
     logLevel: "silent",
@@ -263,7 +258,7 @@ export async function sizeGate(): Promise<GateResult> {
   const measured = await measureSize();
   const result = verdict(budgets, measured);
   const kB = (bytes: number): string => (bytes / 1000).toFixed(1);
-  const note = `core ${kB(measured["core.gzip"]!)} kB gzip (pinned ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}); chdf/guide ${kB(measured["guide.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "guide.gzip"))}); chdf/source ${kB(measured["source.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "source.gzip"))}); chdf/arrow ${kB(measured["arrow.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "arrow.gzip"))}); chdf/model ${kB(measured["model.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "model.gzip"))}); chdf/sealed ${kB(measured["sealed.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "sealed.gzip"))}); chdf/packs/ts ${kB(measured["packs.ts.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "packs.ts.gzip"))}); chdf/packs/exact ${kB(measured["packs.exact.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "packs.exact.gzip"))}); chdf/local ${kB(measured["local.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "local.gzip"))})`;
+  const note = `core ${kB(measured["core.gzip"]!)} kB gzip (pinned ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}); chdf/guide ${kB(measured["guide.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "guide.gzip"))}); chdf/arrow ${kB(measured["arrow.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "arrow.gzip"))}); chdf/sealed ${kB(measured["sealed.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "sealed.gzip"))})`;
   return { ok: result.ok, note, output: [note, ...result.problems].join("\n") };
 }
 

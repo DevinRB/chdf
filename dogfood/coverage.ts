@@ -21,17 +21,13 @@
 // "Built" is a floor, not a verdict: how well a member works is the business
 // of the tests and of the questions in queries.ts.
 
-import "../src/arrow.ts";
 import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
 import { syncMockConnection } from "../src/connect.ts";
-import * as localEntry from "../src/local.ts";
-import * as modelEntry from "../src/model.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import * as sealEntry from "../src/seal.ts";
 import * as sealedEntry from "../src/sealed.ts";
-import * as sourceEntry from "../src/source.ts";
 import { surface } from "../tools/surface.ts";
 import { model, probe, snapshot, uses } from "./uses.ts";
 
@@ -53,7 +49,7 @@ export interface Coverage {
 
 const lib = chdf as unknown as Record<string, unknown>;
 const mockConn = () => syncMockConnection(snapshot);
-const semanticSample = () => modelEntry.createModel(model);
+const semanticSample = () => chdf.createModel(model);
 const sealedSample = () =>
   sealedEntry.createSealedClient(
     {
@@ -106,6 +102,8 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   ParamBuilder: ["Types and constructors", () => lib["param"]],
   law: ["Types and constructors", () => lib["law"]],
   Builders: ["Types and constructors", () => lib["build"]],
+  ts: ["Types and constructors", () => lib["ts"]],
+  exact: ["Types and constructors", () => lib["exact"]],
   Catalog: ["Catalog and connection", () => model],
   Connection: ["Catalog and connection", mockConn],
   TableHandle: ["Catalog and connection", () => model.table("probe", "listed")],
@@ -117,28 +115,19 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   DecimalValue: ["Results", () => new DecimalValueImpl(1234n, 2)],
   InstantValue: ["Results", () => new InstantValueImpl(1_700_000_000_000n, 3, "UTC")],
   DateValue: ["Results", () => new DateValueImpl(20_000)],
-  LocalFrame: ["Local frames", () => localEntry.toLocal(sampleTable() as never)],
+  LocalFrame: ["Local frames", () => chdf.toLocal(sampleTable() as never)],
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
 const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "AsofOptions", "ExecOptions"]);
 /**
- * Values that belong to another entry point of the package (spec §3.2). One
- * that is built is probed in its own module and listed under its entry point,
+ * Values that belong to another entry point of the package (spec §3.2, decision 0097).
+ * One that is built is probed in its own module and listed under its entry point,
  * `guide (chdf/guide)`; the others are specified. The core must not export
  * either kind: what an entry point is for is that the core does not carry it.
  */
 const elsewhere: Record<string, { readonly entry: string; readonly group: string; readonly exports?: Record<string, unknown> }> = {
-  toLocal: { entry: "chdf/local", group: "Local frames", exports: localEntry },
   guide: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
-  toSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
-  parseSource: { entry: "chdf/source", group: "Types and constructors", exports: sourceEntry },
-  createModel: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
-  summarize: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
-  rollup: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
-  validateRequest: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
-  fromRequest: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
-  semanticOverlay: { entry: "chdf/model", group: "Catalog and connection", exports: modelEntry },
   verifyManifest: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   bindSealedParams: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   createEndpointTransport: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
@@ -147,7 +136,7 @@ const elsewhere: Record<string, { readonly entry: string; readonly group: string
   pruneHashes: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
 };
 /** Namespaces whose members are counted one by one, so the namespace itself is not. */
-const namespaces = new Set(["t", "law", "build"]);
+const namespaces = new Set(["t", "law", "build", "ts", "exact"]);
 
 const refuses = (error: unknown): boolean => error instanceof ChdfError && (error.code === "E-CAPABILITY" || error.code === "E-OFFLINE");
 
@@ -245,6 +234,8 @@ function proven(group: string, name: string): Status {
 /** One member as a line of `dogfood/golden/surface.txt`: what it is, and for one that is not built, who builds it. */
 export const line = (m: Member): string => (m.waits ? `${m.status.padEnd(9)} ${m.name.padEnd(28)} ${m.waits.package} #${m.waits.issue}` : `${m.status.padEnd(9)} ${m.name}`);
 
+const MODEL_EXPORTS = new Set(["createModel", "summarize", "rollup", "validateRequest", "fromRequest", "semanticOverlay"]);
+
 export function coverage(): Coverage {
   const specified = surface();
   const members: Member[] = [];
@@ -258,7 +249,12 @@ export function coverage(): Coverage {
       else members.push({ group: other.group, name, status: "specified" });
       continue;
     }
-    const group = name === "catalog" || name === "connect" ? "Catalog and connection" : "Types and constructors";
+    const group =
+      name === "toLocal"
+        ? "Local frames"
+        : name === "catalog" || name === "connect" || MODEL_EXPORTS.has(name)
+          ? "Catalog and connection"
+          : "Types and constructors";
     const value = lib[name];
     if (value === undefined) members.push({ group, name, status: "missing" });
     else if (typeof value === "function") members.push({ group, name, status: status(lib, name) === "built" ? proven(group, name) : "specified" });

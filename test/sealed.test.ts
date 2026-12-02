@@ -39,21 +39,23 @@ async function refusalAsync(fn: () => Promise<unknown>): Promise<ChdfError> {
   assert.fail("Expected ChdfError");
 }
 
-test("§3.2, L10 [fixture]: chdf/sealed carries zero compiler bytes, core carries zero bytes of sealed/seal/cli, and non-Promise APIs are pure", async () => {
+test("§3.2, L10 [fixture]: chdf/sealed carries zero compiler and Arrow bytes, core carries zero bytes of sealed/seal/cli, and non-Promise APIs are pure", async () => {
   const sealedRes = await build({
     entryPoints: ["src/sealed.ts"],
     bundle: true,
     format: "esm",
     target: "es2022",
     platform: "neutral",
+    mainFields: ["module", "main"],
     minify: true,
     metafile: true,
     write: false,
   });
   const sealedInputs = Object.keys(sealedRes.metafile.outputs[Object.keys(sealedRes.metafile.outputs)[0]!]!.inputs);
-  for (const forbidden of ["src/sql.ts", "src/expr.ts", "src/bind.ts", "src/frame.ts", "src/load.ts", "src/catalog.ts", "src/roles.ts", "src/evidence.ts", "src/formula.ts", "src/rewrite.ts", "src/connect.ts", "src/transport.ts", "src/seal.ts", "src/cli.ts"]) {
+  for (const forbidden of ["src/sql.ts", "src/expr.ts", "src/bind.ts", "src/frame.ts", "src/load.ts", "src/catalog.ts", "src/roles.ts", "src/evidence.ts", "src/formula.ts", "src/rewrite.ts", "src/connect.ts", "src/transport.ts", "src/seal.ts", "src/cli.ts", "src/arrow.ts", "src/model.ts", "src/source.ts", "src/local.ts"]) {
     assert.ok(!sealedInputs.includes(forbidden), `chdf/sealed must not import ${forbidden}`);
   }
+  assert.equal(sealedInputs.some((p) => p.includes("flechette") || p.includes("wk-geojson")), false, `chdf/sealed must not bundle Arrow/Flechette: ${sealedInputs.join(", ")}`);
 
   const coreRes = await build({
     entryPoints: ["src/index.ts"],
@@ -61,6 +63,7 @@ test("§3.2, L10 [fixture]: chdf/sealed carries zero compiler bytes, core carrie
     format: "esm",
     target: "es2022",
     platform: "neutral",
+    mainFields: ["module", "main"],
     minify: true,
     metafile: true,
     write: false,

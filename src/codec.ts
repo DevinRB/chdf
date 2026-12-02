@@ -1,6 +1,6 @@
-// Thin codec registry (spec §9.3). Core ships RowBinaryWithNamesAndTypes;
-// `chdf/arrow` registers ArrowStream decode/encode when imported, so core
-// carries zero Arrow bytes until Arrow is requested.
+// Thin codec registry (spec §9.3; decision 0097). Core `chdf` imports `src/arrow.ts`
+// to register ArrowStream automatically; `chdf/sealed` stays Arrow-free by default and
+// uses RowBinaryWithNamesAndTypes unless the app opts into `chdf/arrow`.
 
 import type { ResultColumn, ResultMeta, Table } from "../spec/contracts.ts";
 

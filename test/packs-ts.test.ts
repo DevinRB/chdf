@@ -1,4 +1,4 @@
-// P2: build.* constructors and chdf/packs/ts time-series pack (§3.2, §5.6, §14; #237).
+// P2: build.* constructors and `ts` time-series helpers in `chdf` (§3.2, §5.6, §14; #237, decision 0097).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -9,9 +9,12 @@ import {
   expr,
   loadPlan,
   param,
+  parseSource,
   planHash,
   t,
   tableRef,
+  toSource,
+  ts,
   type ColType,
   type Frame,
   type TDecimal,
@@ -20,8 +23,7 @@ import {
   type TStr,
   type TTime,
 } from "../src/index.ts";
-import { parseSource, toSource } from "../src/source.ts";
-import { ts, ohlcv, rollingStats, returns, zscore, vwap, lagFeatures } from "../src/packs/ts.ts";
+import { ohlcv, rollingStats, returns, zscore, vwap, lagFeatures } from "../src/packs/ts.ts";
 import { engine } from "./fixture.ts";
 
 type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;

@@ -1,10 +1,9 @@
-// chdf/local (§5.7, M5 #49): in-memory subset (`filter`, `select`, `sortBy`, `head`,
+// toLocal in chdf (§5.7, M5 #49, decision 0097): in-memory subset (`filter`, `select`, `sortBy`, `head`,
 // and `groupBy().agg()` with `count`, `sum`, `min`, `max`, `mean`), parity-tested against
 // live ClickHouse on S2, S3, S4, S5, S13, S14, and S19, plus E-UNSUPPORTED-LOCAL and E-DETACHED.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import "../src/arrow.ts";
 import {
   ChdfError,
   asc,
@@ -16,10 +15,10 @@ import {
   sql,
   t,
   tableRef,
+  toLocal,
   where,
   type Table,
 } from "../src/index.ts";
-import { toLocal } from "../src/local.ts";
 import { engine } from "./fixture.ts";
 
 const db = engine();

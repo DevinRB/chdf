@@ -6,8 +6,8 @@ See the LICENSE file for the full text.
 
 ---
 
-The optional `chdf/arrow` entry point bundles `@uwdata/flechette` (and its
-transitive `@uwdata/wk-geojson` dependency if retained by the bundler).
+`chdf` and `chdf/arrow` bundle `@uwdata/flechette` (and its transitive
+`@uwdata/wk-geojson` dependency if retained by the bundler).
 
 @uwdata/flechette — BSD 3-Clause License
 Copyright (c) 2024, UW Interactive Data Lab

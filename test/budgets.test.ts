@@ -16,7 +16,7 @@ const asPinned = (): Record<string, number> =>
 test("budgets §3.2: BUDGETS.md contains all required budget rows and passes at pinned values", () => {
   // Removing a row must fail the test. Floor-compiler rows are optional (BUDGETS.md).
   const optional = ["types.floor.instantiations", "types.floor.seconds.max"];
-  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "local.gzip", "model.gzip", "packs.exact.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip", "types.current.instantiations", "types.current.seconds.max"]);
+  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "sealed.gzip", "types.current.instantiations", "types.current.seconds.max"]);
   for (const { id, pinned, margin } of stated) {
     assert.ok(Number.isFinite(pinned) && pinned > 0, `${id} must be a positive number`);
     assert.ok(margin === "ceiling" || (margin > 0 && margin <= 0.1), `${id} margin must be at most 10%`);
@@ -47,7 +47,7 @@ test("budgets §3.2: core bundle growth fails past its margin and passes within 
 });
 
 test("budgets §3.2: all subpath entry points enforce ±10% size margins independently of core", () => {
-  for (const id of ["guide.gzip", "source.gzip", "arrow.gzip", "model.gzip", "sealed.gzip", "packs.ts.gzip", "packs.exact.gzip", "local.gzip"] as const) {
+  for (const id of ["guide.gzip", "arrow.gzip", "sealed.gzip"] as const) {
     const { pinned, margin } = at(id);
     assert.equal(margin, 0.1);
     const grown = Math.ceil(pinned * (1 + margin)) + 1;
@@ -67,15 +67,16 @@ test("budgets §3.2: all subpath entry points enforce ±10% size margins indepen
 });
 
 test("budgets §3.2: measureSize() bundles every entry point uniformly and sets core.gzip.max from core.gzip", async () => {
-  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", source: "src/source.ts", arrow: "src/arrow.ts", model: "src/model.ts", sealed: "src/sealed.ts", "packs.ts": "src/packs/ts.ts", "packs.exact": "src/packs/exact.ts", local: "src/local.ts" });
-  const [measured, guideBundle, packBundle] = await Promise.all([measureSize(), bundleEntry("guide"), bundleEntry("packs.ts")]);
-  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "local.gzip", "model.gzip", "packs.exact.gzip", "packs.ts.gzip", "sealed.gzip", "source.gzip"]);
+  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", arrow: "src/arrow.ts", sealed: "src/sealed.ts" });
+  const [measured, guideBundle, sealedBundle, arrowBundle] = await Promise.all([measureSize(), bundleEntry("guide"), bundleEntry("sealed"), bundleEntry("arrow")]);
+  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "sealed.gzip"]);
   assert.equal(measured["core.gzip.max"], measured["core.gzip"]);
-  for (const entry of ["core", "guide", "source", "arrow", "model", "sealed", "packs.ts", "packs.exact", "local"] as const) {
+  for (const entry of ["core", "guide", "arrow", "sealed"] as const) {
     assert.ok(Number.isInteger(measured[`${entry}.gzip`]) && measured[`${entry}.gzip`]! > 0, `${entry}.gzip must be a positive integer`);
   }
   assert.equal(measured["guide.gzip"], gzipBytes(guideBundle.code));
-  assert.equal(measured["packs.ts.gzip"], gzipBytes(packBundle.code));
+  assert.equal(measured["sealed.gzip"], gzipBytes(sealedBundle.code));
+  assert.equal(measured["arrow.gzip"], gzipBytes(arrowBundle.code));
 });
 
 test("budgets §3.2: exceeding core.gzip.max ceiling fails even when core.gzip pin is raised", () => {

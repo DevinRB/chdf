@@ -1,4 +1,4 @@
-// chdf/local: listed subset of verbs over a fetched Table (§5.7, M5 #49).
+// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decision 0097).
 //
 // Runs `filter`, `select`, `sortBy`, `head`, and `groupBy().agg()` with
 // `count`, `sum`, `min`, `max`, and `mean` in memory over a fetched `Table`,
@@ -6,7 +6,7 @@
 // Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
 //
 // Pure & synchronous (L10), immutable & non-thenable (L1, L2), zero runtime dependencies,
-// and kept out of the core bundle so `core.gzip` pays 0 bytes (§3.2).
+// and tree-shakeable when unused by a `chdf` consumer (§3.2, decision 0097).
 
 import type {
   AggRecord,
@@ -72,8 +72,8 @@ function localColName(name: unknown, what: string): string {
 
 // ---- Supported subset guards (§5.7) ----------------------------------------
 
-const ALLOWED_KERNELS = new Set(["count", "sum", "min", "max", "mean"]);
-const ALLOWED_BUILTINS = new Set([
+const ALLOWED_KERNELS = /* @__PURE__ */ new Set(["count", "sum", "min", "max", "mean"]);
+const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
   "str.len",
   "str.lower",
   "str.upper",
@@ -87,7 +87,7 @@ const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
     `${detail} Local execution covers filter, select, sortBy, head, and groupBy().agg() with count, sum, min, max, and mean.`,
-    { suggestion: "Run this operation on the server instead of chdf/local." },
+    { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
 function validateNode(node: Node, allowAgg: boolean): void {
@@ -118,18 +118,18 @@ function validateNode(node: Node, allowAgg: boolean): void {
       validateNode(node.arg, allowAgg);
       return;
     case "builtin":
-      if (!ALLOWED_BUILTINS.has(node.name)) unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in chdf/local.`);
+      if (!ALLOWED_BUILTINS.has(node.name)) unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);
       for (const arg of node.args) validateNode(arg, allowAgg);
       return;
     case "agg":
       if (!allowAgg) unsupported(`Aggregate ${JSON.stringify(node.kernel)} is only supported inside groupBy().agg().`);
-      if (!ALLOWED_KERNELS.has(node.kernel)) unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in chdf/local.`);
-      if (node.distinct) unsupported(`distinct() on ${JSON.stringify(node.kernel)} is not supported in chdf/local.`);
+      if (!ALLOWED_KERNELS.has(node.kernel)) unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
+      if (node.distinct) unsupported(`distinct() on ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
       for (const arg of node.args) validateNode(arg, false);
       if (node.where) validateNode(node.where, false);
       return;
     default:
-      unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in chdf/local.`);
+      unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in toLocal().`);
   }
 }
 
@@ -295,7 +295,7 @@ function compareUtf8(a: string, b: string): number {
   return ab.length < bb.length ? -1 : ab.length > bb.length ? 1 : 0;
 }
 
-const doubleView = new DataView(new ArrayBuffer(8));
+const doubleView = /* @__PURE__ */ (() => new DataView(new ArrayBuffer(8)))();
 /** Exact comparison of a BigInt against a finite IEEE 754 Float64 (never loses precision past 2^53). */
 function compareBigIntFloat(bi: bigint, fl: number): number {
   if (!Number.isFinite(fl)) return fl > 0 ? -1 : 1;
@@ -410,7 +410,7 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
     return rx < ry ? -1 : rx > ry ? 1 : 0;
   }
   if (typeof a === "string" && typeof b === "string") return compareUtf8(a, b);
-  return unsupported(`Comparison between ${ab.kind} and ${bb.kind} is not supported in chdf/local.`);
+  return unsupported(`Comparison between ${ab.kind} and ${bb.kind} is not supported in toLocal().`);
 }
 
 /**
@@ -736,7 +736,7 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
         sumDtype = { kind: "decimal", precision: p, scale: argBase.scale };
         sumText = `Decimal(${p}, ${argBase.scale})`;
       } else {
-        return unsupported(`sum() on ${argBase.kind} is not supported in chdf/local.`);
+        return unsupported(`sum() on ${argBase.kind} is not supported in toLocal().`);
       }
       if (node.options.minCount !== undefined) return makeNullableCol(name, sumDtype, sumText);
       return Object.freeze({ name, typeText: sumText, dtype: sumDtype });
@@ -751,10 +751,10 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
       if (argBase.kind === "int" || argBase.kind === "float" || argBase.kind === "bool") {
         return makeNullableCol(name, FLOAT64_DTYPE, "Float64");
       }
-      return unsupported(`mean() on ${argBase.kind} is not supported in chdf/local.`);
+      return unsupported(`mean() on ${argBase.kind} is not supported in toLocal().`);
     }
     default:
-      return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in chdf/local.`);
+      return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
   }
 }
 
@@ -963,11 +963,11 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
           return { v: chars.slice(start).join(""), base: STRING_DTYPE };
         }
         default:
-          return unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in chdf/local.`);
+          return unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);
       }
     }
     default:
-      return unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in chdf/local.`);
+      return unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in toLocal().`);
   }
 }
 
@@ -1054,7 +1054,7 @@ function evalAggNode(
           }
           return { v: minCount !== undefined && countNonNull < minCount ? null : total, base: outBase };
         }
-        return unsupported(`sum() on ${argBase.kind} is not supported in chdf/local.`);
+        return unsupported(`sum() on ${argBase.kind} is not supported in toLocal().`);
       }
       case "min":
       case "max": {
@@ -1114,10 +1114,10 @@ function evalAggNode(
           }
           return { v: cnt === 0 ? null : total / cnt, base: FLOAT64_DTYPE };
         }
-        return unsupported(`mean() on ${argBase.kind} is not supported in chdf/local.`);
+        return unsupported(`mean() on ${argBase.kind} is not supported in toLocal().`);
       }
       default:
-        return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in chdf/local.`);
+        return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
     }
   }
 
@@ -1150,7 +1150,7 @@ function evalAggNode(
     const synthMap = new Map(synthCols.map((c, i) => [c.info.name, i]));
     return evalRowExpr(rewritten, 0, { cols: synthCols, colData: synthData, numRows: 1, order: "arbitrary" }, synthMap);
   }
-  return unsupported(`Aggregate expression ${JSON.stringify(node.kind)} is not supported in chdf/local.`);
+  return unsupported(`Aggregate expression ${JSON.stringify(node.kind)} is not supported in toLocal().`);
 }
 
 // ---- Local step execution --------------------------------------------------
@@ -1269,9 +1269,6 @@ class LocalGroupedImpl {
   }
 }
 
-strict(LocalGroupedImpl.prototype, { agg: 1 });
-Object.freeze(LocalGroupedImpl.prototype);
-
 class LocalFrameImpl {
   readonly #source: Table;
   readonly #cols: readonly LocalCol[];
@@ -1335,7 +1332,7 @@ class LocalFrameImpl {
   select(...names: readonly unknown[]): LocalFrame {
     if (names.length === 0) fail("E-TYPE", "select() needs at least one column name.");
     if (typeof names[0] === "function" || (names[0] !== null && typeof names[0] === "object")) {
-      return unsupported("Computed select() expressions are not supported in chdf/local (pass column names).");
+      return unsupported("Computed select() expressions are not supported in toLocal() (pass column names).");
     }
     const seen = new Set<string>();
     const nextCols: LocalCol[] = [];
@@ -1441,14 +1438,22 @@ class LocalFrameImpl {
   }
 }
 
-strict(LocalFrameImpl.prototype, { head: 1, groupBy: 1, collect: 0 });
-Object.freeze(LocalFrameImpl.prototype);
+let localPrototypesSealed = false;
+function sealLocalPrototypes(): void {
+  if (localPrototypesSealed) return;
+  strict(LocalGroupedImpl.prototype, { agg: 1 });
+  Object.freeze(LocalGroupedImpl.prototype);
+  strict(LocalFrameImpl.prototype, { head: 1, groupBy: 1, collect: 0 });
+  Object.freeze(LocalFrameImpl.prototype);
+  localPrototypesSealed = true;
+}
 
 /**
  * Wrap a fetched `Table` in a `LocalFrame` for in-memory `filter`, `select`, `sortBy`,
  * `head`, and `groupBy().agg()` (`count`, `sum`, `min`, `max`, `mean`) (§5.7).
  */
 export function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S> {
+  sealLocalPrototypes();
   atMost("toLocal", 1, arguments.length);
   if (
     !table ||

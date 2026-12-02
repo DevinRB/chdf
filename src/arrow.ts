@@ -1,6 +1,7 @@
-// Optional `chdf/arrow` entry point (spec §3.2, §9.3, §9.4 rule 6; L4, L5; decisions 0011, 0029).
+// Standalone `chdf/arrow` entry point (spec §3.2, §9.3, §9.4 rule 6; L4, L5; decisions 0011, 0029, 0097).
 // Bundles Flechette + ArrowStream framing walk + batched UTF-8 decoding + pure-JS LZ4 Frame decoding.
-// Importing this module registers ArrowStream decode/encode with core (`src/codec.ts`).
+// Auto-imported by core `chdf`; retained as a standalone entry point so `chdf/sealed` can opt into
+// ArrowStream without pulling the compiler. Importing this module registers the codec in `src/codec.ts`.
 
 import {
   CompressionType,

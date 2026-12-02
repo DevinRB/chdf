@@ -1,38 +1,50 @@
-// chdf/packs/ts: time-series pack built strictly on the public chdf contract (§3.2, §5.6; P2 #237).
+// Time-series helpers built on the public chdf contract (§3.2, §5.6; P2 #237, decision 0097).
 //
 // Pure, zero runtime dependencies, zero prototype patching, zero custom IR nodes.
 // Every function expands to core chdf plan nodes through `.pipe()`, `.untyped()`, `.typed<Out>()`,
-// `count()`, and `build.*`, deriving exact output schemas from core's schema helpers.
+// `count()`, and `ident()`, deriving exact output schemas from core's schema helpers.
 
-import {
-  build,
-  ChdfError,
-  count,
-  type AsSchema,
-  type ColType,
-  type CountCol,
-  type DurationInput,
-  type FixedDurationInput,
-  type FloatCol,
-  type Frame,
-  type FrameFn,
-  type MeanCol,
-  type NumericKey,
-  type OrderSpec,
-  type PreserveCol,
-  type Schema,
-  type Simplify,
-  type SumCol,
-  type TemporalKey,
-  type TFloat,
-} from "../index.ts";
+import type * as C from "../../spec/contracts.ts";
+import type {
+  Frame,
+  FrameFn,
+  LagFeaturesOptions,
+  LagFeaturesSchema,
+  NumericKey,
+  OhlcvOptions,
+  OhlcvSchema,
+  ResampleFill,
+  ReturnsOptions,
+  ReturnsSchema,
+  RollingStatsOptions,
+  RollingStatsSchema,
+  Schema,
+  TemporalKey,
+  VwapOptions,
+  VwapSchema,
+  ZScoreOptions,
+  ZScoreSchema,
+} from "../../spec/contracts.ts";
+import { ident } from "../classify.ts";
+import { ChdfError, fail } from "../errors.ts";
+import { count } from "../expr.ts";
+import { takes } from "../takes.ts";
 
-export type ResampleFill =
-  | "none"
-  | "locf"
-  | "zero"
-  | "linear"
-  | { readonly policy: "locf" | "linear"; readonly stalenessCap: FixedDurationInput };
+export type {
+  LagFeaturesOptions,
+  LagFeaturesSchema,
+  OhlcvOptions,
+  OhlcvSchema,
+  ResampleFill,
+  ReturnsOptions,
+  ReturnsSchema,
+  RollingStatsOptions,
+  RollingStatsSchema,
+  VwapOptions,
+  VwapSchema,
+  ZScoreOptions,
+  ZScoreSchema,
+};
 
 const asList = (v: string | readonly string[] | undefined): readonly string[] | undefined =>
   v === undefined ? undefined : Array.isArray(v) ? v : [v as string];
@@ -41,64 +53,26 @@ function requireKey(name: unknown, what: string): string {
   if (typeof name !== "string" || !name.length) {
     throw new ChdfError("E-TYPE", `${what} requires a column name.`);
   }
-  return build.ident(name);
+  return ident(name);
+}
+
+function requireOptions<T extends object>(options: unknown, what: string): T {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    return fail("E-TYPE", `${what} requires an options object.`);
+  }
+  return options as T;
 }
 
 // ---- ts.ohlcv ---------------------------------------------------------------
 
-export interface OhlcvOptions<
-  S extends Schema,
-  T extends TemporalKey<S>,
-  P extends NumericKey<S>,
-  Q extends NumericKey<S> = never,
-  B extends keyof S & string = never,
-> {
-  readonly on: T;
-  readonly every: DurationInput;
-  readonly price: P;
-  readonly size?: Q;
-  readonly by?: B | readonly B[];
-  readonly orderBy?: OrderSpec;
-  readonly tz?: string;
-  readonly label?: "left" | "right";
-  readonly fill?: ResampleFill;
-}
-
-export type OhlcvSchema<
-  S extends Schema,
-  T extends TemporalKey<S>,
-  P extends NumericKey<S>,
-  Q extends NumericKey<S> = never,
-  B extends keyof S & string = never,
-> = AsSchema<
-  Simplify<
-    Pick<S, T | B> & {
-      readonly open: PreserveCol<S, P, true>;
-      readonly high: PreserveCol<S, P, true>;
-      readonly low: PreserveCol<S, P, true>;
-      readonly close: PreserveCol<S, P, true>;
-    } & ([Q] extends [never]
-        ? {}
-        : {
-            readonly volume: SumCol<S, Q>;
-            readonly vwap: MeanCol<S, P>;
-          }) & {
-        readonly count: CountCol;
-      }
-  >
->;
-
-/**
- * OHLCV (open, high, low, close, optional volume & vwap, count) bar aggregation over a time column (§5.6).
- * Expands to core `resample().agg()` with exact `PreserveCol` / `SumCol` / `MeanCol` / `CountCol` output typing.
- */
-export function ohlcv<
+function ohlcvImpl<
   S extends Schema,
   const T extends TemporalKey<S>,
   const P extends NumericKey<S>,
   const Q extends NumericKey<S> = never,
   const B extends keyof S & string = never,
->(options: OhlcvOptions<S, T, P, Q, B>): FrameFn<S, OhlcvSchema<S, T, P, Q, B>> {
+>(rawOptions: OhlcvOptions<S, T, P, Q, B>): FrameFn<S, OhlcvSchema<S, T, P, Q, B>> {
+  const options = requireOptions<OhlcvOptions<S, T, P, Q, B>>(rawOptions, "ts.ohlcv");
   const on = requireKey(options.on, "ts.ohlcv({ on })");
   const price = requireKey(options.price, "ts.ohlcv({ price })");
   const size = options.size === undefined ? undefined : requireKey(options.size, "ts.ohlcv({ size })");
@@ -133,56 +107,24 @@ export function ohlcv<
   };
 }
 
+/**
+ * OHLCV (open, high, low, close, optional volume & vwap, count) bar aggregation over a time column (§5.6).
+ * Expands to core `resample().agg()` with exact `PreserveCol` / `SumCol` / `MeanCol` / `CountCol` output typing.
+ */
+export const ohlcv: typeof C.ts.ohlcv = /* @__PURE__ */ takes(
+  "ts.ohlcv",
+  "1 on every price size by orderBy tz label fill",
+  ohlcvImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.ts.ohlcv;
+
 // ---- ts.rollingStats --------------------------------------------------------
 
-export type RollingStatsOptions<
-  S extends Schema,
-  K extends NumericKey<S>,
-  Prefix extends string = `${K}_`,
-> = (
-  | {
-      readonly window: FixedDurationInput;
-      readonly on?: TemporalKey<S>;
-      readonly closed?: "right" | "both";
-      readonly rows?: never;
-      readonly orderBy?: never;
-    }
-  | {
-      readonly rows: number;
-      readonly orderBy?: OrderSpec;
-      readonly window?: never;
-      readonly on?: never;
-      readonly closed?: never;
-    }
-) & {
-  readonly value: K;
-  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
-  readonly minPeriods?: number;
-  readonly prefix?: Prefix;
-};
-
-export type RollingStatsSchema<
-  S extends Schema,
-  K extends NumericKey<S>,
-  Prefix extends string = `${K}_`,
-> = AsSchema<{
-  readonly [P in keyof S | `${Prefix}mean` | `${Prefix}std` | `${Prefix}min` | `${Prefix}max`]: P extends `${Prefix}mean`
-    ? MeanCol<S, K>
-    : P extends `${Prefix}std`
-      ? FloatCol<S, K>
-      : P extends `${Prefix}min` | `${Prefix}max`
-        ? PreserveCol<S, K, true>
-        : P extends keyof S
-          ? S[P]
-          : never;
-}>;
-
-/** Assign rolling mean, sample std, min, and max columns over either a fixed time window or a row window. */
-export function rollingStats<
+function rollingStatsImpl<
   S extends Schema,
   const K extends NumericKey<S>,
   const Prefix extends string = `${K}_`,
->(options: RollingStatsOptions<S, K, Prefix>): FrameFn<S, RollingStatsSchema<S, K, Prefix>> {
+>(rawOptions: RollingStatsOptions<S, K, Prefix>): FrameFn<S, RollingStatsSchema<S, K, Prefix>> {
+  const options = requireOptions<RollingStatsOptions<S, K, Prefix>>(rawOptions, "ts.rollingStats");
   const value = requireKey(options.value, "ts.rollingStats({ value })");
   const prefix = (options.prefix ?? `${value}_`) as string;
   const rollOpts: Record<string, unknown> = options.window !== undefined
@@ -213,36 +155,22 @@ export function rollingStats<
       .typed<RollingStatsSchema<S, K, Prefix>>();
 }
 
+/** Assign rolling mean, sample std, min, and max columns over either a fixed time window or a row window. */
+export const rollingStats: typeof C.ts.rollingStats = /* @__PURE__ */ takes(
+  "ts.rollingStats",
+  "1 window on closed rows orderBy value by minPeriods prefix",
+  rollingStatsImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.ts.rollingStats;
+
 // ---- ts.returns -------------------------------------------------------------
 
-export interface ReturnsOptions<
-  S extends Schema,
-  K extends NumericKey<S>,
-  As extends string = `${K}_ret`,
-  Kind extends "simple" | "diff" = "simple",
-> {
-  readonly value: K;
-  readonly periods?: number;
-  readonly kind?: Kind;
-  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
-  readonly orderBy?: OrderSpec;
-  readonly as?: As;
-}
-
-export type ReturnsSchema<
-  S extends Schema,
-  K extends NumericKey<S>,
-  As extends string = `${K}_ret`,
-  Kind extends "simple" | "diff" = "simple",
-> = AsSchema<Simplify<S & Record<As, Kind extends "diff" ? PreserveCol<S, K, true> : FloatCol<S, K>>>>;
-
-/** Assign simple percentage returns (`pctChange`) or differences (`diff`) over a numeric series. */
-export function returns<
+function returnsImpl<
   S extends Schema,
   const K extends NumericKey<S>,
   const As extends string = `${K}_ret`,
   const Kind extends "simple" | "diff" = "simple",
->(options: ReturnsOptions<S, K, As, Kind>): FrameFn<S, ReturnsSchema<S, K, As, Kind>> {
+>(rawOptions: ReturnsOptions<S, K, As, Kind>): FrameFn<S, ReturnsSchema<S, K, As, Kind>> {
+  const options = requireOptions<ReturnsOptions<S, K, As, Kind>>(rawOptions, "ts.returns");
   const value = requireKey(options.value, "ts.returns({ value })");
   const as = requireKey(options.as ?? `${value}_ret`, "ts.returns({ as })");
   const periods = options.periods ?? 1;
@@ -260,45 +188,21 @@ export function returns<
       .typed<ReturnsSchema<S, K, As, Kind>>();
 }
 
+/** Assign simple percentage returns (`pctChange`) or differences (`diff`) over a numeric series. */
+export const returns: typeof C.ts.returns = /* @__PURE__ */ takes(
+  "ts.returns",
+  "1 value periods kind by orderBy as",
+  returnsImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.ts.returns;
+
 // ---- ts.zscore --------------------------------------------------------------
 
-export type ZScoreOptions<
-  S extends Schema,
-  K extends NumericKey<S>,
-  As extends string = `${K}_zscore`,
-> = (
-  | {
-      readonly window: FixedDurationInput;
-      readonly on?: TemporalKey<S>;
-      readonly closed?: "right" | "both";
-      readonly rows?: never;
-      readonly orderBy?: never;
-    }
-  | {
-      readonly rows: number;
-      readonly orderBy?: OrderSpec;
-      readonly window?: never;
-      readonly on?: never;
-      readonly closed?: never;
-    }
-) & {
-  readonly value: K;
-  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
-  readonly minPeriods?: number;
-  readonly as?: As;
-};
-
-export type ZScoreSchema<
-  S extends Schema,
-  As extends string,
-> = AsSchema<Simplify<S & Record<As, ColType<TFloat, true>>>>;
-
-/** Assign rolling z-score `(x - mean(x)) / std(x)` over a fixed time window or a row window. */
-export function zscore<
+function zscoreImpl<
   S extends Schema,
   const K extends NumericKey<S>,
   const As extends string = `${K}_zscore`,
->(options: ZScoreOptions<S, K, As>): FrameFn<S, ZScoreSchema<S, As>> {
+>(rawOptions: ZScoreOptions<S, K, As>): FrameFn<S, ZScoreSchema<S, As>> {
+  const options = requireOptions<ZScoreOptions<S, K, As>>(rawOptions, "ts.zscore");
   const value = requireKey(options.value, "ts.zscore({ value })");
   const as = requireKey(options.as ?? `${value}_zscore`, "ts.zscore({ as })");
   const rollOpts: Record<string, unknown> = options.window !== undefined
@@ -326,39 +230,22 @@ export function zscore<
       .typed<ZScoreSchema<S, As>>();
 }
 
+/** Assign rolling z-score `(x - mean(x)) / std(x)` over a fixed time window or a row window. */
+export const zscore: typeof C.ts.zscore = /* @__PURE__ */ takes(
+  "ts.zscore",
+  "1 window on closed rows orderBy value by minPeriods as",
+  zscoreImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.ts.zscore;
+
 // ---- ts.vwap ----------------------------------------------------------------
 
-export interface VwapOptions<
-  S extends Schema,
-  P extends NumericKey<S>,
-  Q extends NumericKey<S>,
-  As extends string = "vwap",
-> {
-  readonly price: P;
-  readonly size: Q;
-  readonly window?: FixedDurationInput;
-  readonly on?: TemporalKey<S>;
-  readonly closed?: "right" | "both";
-  readonly rows?: number;
-  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
-  readonly orderBy?: OrderSpec;
-  readonly minPeriods?: number;
-  readonly as?: As;
-}
-
-export type VwapSchema<
-  S extends Schema,
-  P extends NumericKey<S>,
-  As extends string = "vwap",
-> = AsSchema<Simplify<S & Record<As, MeanCol<S, P>>>>;
-
-/** Assign cumulative or rolling volume-weighted average price (`price.wavg(size)`). */
-export function vwap<
+function vwapImpl<
   S extends Schema,
   const P extends NumericKey<S>,
   const Q extends NumericKey<S>,
   const As extends string = "vwap",
->(options: VwapOptions<S, P, Q, As>): FrameFn<S, VwapSchema<S, P, As>> {
+>(rawOptions: VwapOptions<S, P, Q, As>): FrameFn<S, VwapSchema<S, P, As>> {
+  const options = requireOptions<VwapOptions<S, P, Q, As>>(rawOptions, "ts.vwap");
   const price = requireKey(options.price, "ts.vwap({ price })");
   const size = requireKey(options.size, "ts.vwap({ size })");
   const as = requireKey(options.as ?? "vwap", "ts.vwap({ as })");
@@ -399,41 +286,22 @@ export function vwap<
       .typed<VwapSchema<S, P, As>>();
 }
 
+/** Assign cumulative or rolling volume-weighted average price (`price.wavg(size)`). */
+export const vwap: typeof C.ts.vwap = /* @__PURE__ */ takes(
+  "ts.vwap",
+  "1 price size window on closed rows by orderBy minPeriods as",
+  vwapImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.ts.vwap;
+
 // ---- ts.lagFeatures ---------------------------------------------------------
 
-export interface LagFeaturesOptions<
-  S extends Schema,
-  K extends keyof S & string,
-  Lags extends readonly number[],
-  Prefix extends string = `${K}_lag`,
-> {
-  readonly value: K;
-  readonly lags: Lags;
-  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
-  readonly orderBy?: OrderSpec;
-  readonly prefix?: Prefix;
-}
-
-export type LagFeaturesSchema<
-  S extends Schema,
-  K extends keyof S & string,
-  Lags extends readonly number[],
-  Prefix extends string = `${K}_lag`,
-> = AsSchema<
-  Simplify<
-    S & {
-      readonly [N in Lags[number] as `${Prefix}${N}`]: PreserveCol<S, K, true>;
-    }
-  >
->;
-
-/** Assign one lagged column `${prefix}${n}` per offset in `lags` via core `shift()`. */
-export function lagFeatures<
+function lagFeaturesImpl<
   S extends Schema,
   const K extends keyof S & string,
   const Lags extends readonly [number, ...number[]],
   const Prefix extends string = `${K}_lag`,
->(options: LagFeaturesOptions<S, K, Lags, Prefix>): FrameFn<S, LagFeaturesSchema<S, K, Lags, Prefix>> {
+>(rawOptions: LagFeaturesOptions<S, K, Lags, Prefix>): FrameFn<S, LagFeaturesSchema<S, K, Lags, Prefix>> {
+  const options = requireOptions<LagFeaturesOptions<S, K, Lags, Prefix>>(rawOptions, "ts.lagFeatures");
   const value = requireKey(options.value, "ts.lagFeatures({ value })");
   const prefix = (options.prefix ?? `${value}_lag`) as string;
   if (!Array.isArray(options.lags) || !options.lags.length) {
@@ -461,8 +329,15 @@ export function lagFeatures<
       .typed<LagFeaturesSchema<S, K, Lags, Prefix>>();
 }
 
+/** Assign one lagged column `${prefix}${n}` per offset in `lags` via core `shift()`. */
+export const lagFeatures: typeof C.ts.lagFeatures = /* @__PURE__ */ takes(
+  "ts.lagFeatures",
+  "1 value lags by orderBy prefix",
+  lagFeaturesImpl as (...args: never[]) => unknown,
+) as unknown as typeof C.ts.lagFeatures;
+
 /** Namespace object for `frame.pipe(ts.ohlcv(...))` usage (§5.6). */
-export const ts = Object.freeze({
+export const ts: typeof C.ts = /* @__PURE__ */ Object.freeze({
   ohlcv,
   rollingStats,
   returns,
