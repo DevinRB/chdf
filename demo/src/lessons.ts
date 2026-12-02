@@ -487,7 +487,7 @@ db.default.uk_price_paid
     },
     paramPlaceholders: {
       repo: "ClickHouse/ClickHouse",
-      minDate: "2023-01-01T00:00:00Z (leave blank to omit)",
+      minDate: "e.g. 2023-01-01T00:00:00Z",
     },
     starterCode: `// Step 6 — Typed Contracts & Injection Immunity (L8, S26)
 // Replace hardcoded literals with typed parameters — bound out-of-band, never interpolated into SQL.
@@ -940,7 +940,7 @@ export const RECIPES: readonly Recipe[] = [
     description: "Prune Hacker News on primary key `id` to surface top-scoring recent stories.",
     code: `db.default.hackernews
   .filter(
-    (r) => r.id.ge(38_000_000),
+    (r) => r.id.ge(35_000_000),
     (r) => r.type.eq("story"),
     (r) => r.score.ge(500),
   )

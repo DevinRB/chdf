@@ -608,7 +608,7 @@ export function formatCellDisplay(value: unknown, typeText: string, columnName?:
   }
 
   if (typeof value === "string") {
-    const text = formatCell(value);
+    const text = value.replace(/[\r\n\t]+/g, " ");
     if (base.kind === "enum") return { text, raw: value, align: "left", kind: "enum" };
     if (base.kind === "date" || base.kind === "datetime" || base.kind === "datetime64") {
       return { text, raw: value, align: "left", kind: "date" };
