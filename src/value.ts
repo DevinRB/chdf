@@ -113,11 +113,20 @@ function instantTicks(value: unknown, rt: RType, what: string): bigint {
 function day(value: unknown, rt: RType, what: string): string {
   const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null;
   if (!m) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a calendar date (S15).`);
-  const utc = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!);
-  if (new Date(utc).toISOString().slice(0, 10) !== value) fail("E-TYPE", `${show(value)} is not a calendar date.`);
+  // `Date.UTC` reads a year from 0 to 99 as 1900 to 1999, so the date is set with the year in full (issue #144).
+  const utc = new Date(Date.UTC(2000, 0, 1)).setUTCFullYear(+m[1]!, +m[2]! - 1, +m[3]!);
+  if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 10) !== value) {
+    fail("E-TYPE", `${show(value)} is not a calendar date.`);
+  }
   const days = utc / 86_400_000;
-  // `Date` is an unsigned 16-bit day number, 1970-01-01 to 2149-06-06. Past either end the server saturates.
-  if (rt.text === "Date" && (days < 0 || days > 65535)) fail("E-TYPE", `${show(value)} is outside the range of Date.`, { suggestion: "Use Date32 for dates outside 1970-01-01 to 2149-06-06." });
+  // `Date` is an unsigned 16-bit day number, 1970-01-01 to 2149-06-06; `Date32` is documented for 1900-01-01 to 2299-12-31.
+  // Past either end the server saturates.
+  if (rt.text === "Date" && (days < 0 || days > 65535)) {
+    fail("E-TYPE", `${show(value)} is outside the range of Date.`, days >= -25567 && days <= 120529 ? { suggestion: "Use Date32 for dates outside 1970-01-01 to 2149-06-06." } : {});
+  }
+  if (rt.text === "Date32" && (days < -25567 || days > 120529)) {
+    fail("E-TYPE", `${show(value)} is outside the range of Date32.`);
+  }
   return String(days);
 }
 

@@ -80,6 +80,7 @@ const spellings: readonly (readonly [type: TypeSpecImpl, canon: string, ...value
   [t.Date, "20731", "2026-10-05"],
   [t.Date, "65535", "2149-06-06"],
   [t.Date32, "-25567", "1900-01-01"],
+  [t.Date32, "120529", "2299-12-31"],
   [t.DateTime("UTC"), "1791210600", "2026-10-05T14:30:00Z", "2026-10-05 14:30:00Z", "2026-10-05T16:30:00+02:00", "2026-10-05T14:30Z", "2026-10-05T14:30:00.000Z", new Date("2026-10-05T14:30:00Z")],
   [t.DateTime(), "4294967295", "2106-02-07T06:28:15Z"],
   [t.DateTime64(3, "UTC"), "1791210600250", "2026-10-05T14:30:00.250Z", "2026-10-05T14:30:00.25Z", "2026-10-05T09:30:00.2500-0500", new Date(1791210600250)],
@@ -131,7 +132,8 @@ test("§3.1 rule 3, S15, S23: out-of-range or mismatched literals fail with E-TY
     [t.Decimal(18, 4), "100000000000000"], [t.Decimal(4, 2), "123.45"], [t.Decimal(4, 2), 100], [t.Decimal(4, 4), "1"],
     [t.Bool, 1], [t.Bool, "true"],
     [t.String, 1], [t.String, "\ud800"], [t.String, "x\udfff"], [t.FixedString(2), "abc"], [t.FixedString(2), "éé"],
-    [t.Date, "1969-12-31"], [t.Date, "2149-06-07"], [t.Date, "2026-02-30"], [t.Date, "2026-10-05T00:00:00Z"], [t.Date32, 20731],
+    [t.Date, "1969-12-31"], [t.Date, "2149-06-07"], [t.Date, "0050-01-01"], [t.Date, "2026-02-30"], [t.Date, "2026-10-05T00:00:00Z"],
+    [t.Date32, 20731], [t.Date32, "1899-12-31"], [t.Date32, "2300-01-01"], [t.Date32, "1800-01-01"], [t.Date32, "9999-12-31"], [t.Date32, "0050-01-01"], [t.Date32, "0001-01-01"], [t.Date32, "0000-01-01"], [t.Date32, "0100-02-29"],
     [t.DateTime("UTC"), "2026-10-05T14:30:00"], [t.DateTime("UTC"), "1969-12-31T23:59:59Z"], [t.DateTime("UTC"), "2106-02-07T06:28:16Z"], [t.DateTime("UTC"), "2026-10-05T14:30:00.5Z"],
     [t.DateTime("UTC"), 1791210600], [t.DateTime64(3, "UTC"), new Date(NaN)], [t.DateTime64(3, "UTC"), "2026-10-05T14:30:00.0001Z"], [t.DateTime64(9, "UTC"), "2300-01-01T00:00:00Z"],
     [t.UUID, "61f0c4045cb311e7907ba6006ad3dba0"], [t.UUID, "61f0c404-5cb3-11e7-907b-a6006ad3dbag"], [t.UUID, "{61f0c404-5cb3-11e7-907b-a6006ad3dba0}"],
@@ -144,6 +146,32 @@ test("§3.1 rule 3, S15, S23: out-of-range or mismatched literals fail with E-TY
     assert.equal(code(() => text(value, type)), "E-TYPE", `${inspect(value)} as ${type.text}`);
   }
   assert.equal(code(() => text("HOLD", t.Enum("BUY", "SELL"))), "E-VALUE");
+});
+
+test("S15, S23 [fixture]: issue #144 dates in years 1-99 report range errors (not calendar errors) and Date32 enforces [1900-01-01, 2299-12-31]", () => {
+  const errOf = (value: unknown, type: TypeSpecImpl): ChdfError => {
+    try {
+      text(value, type);
+    } catch (err) {
+      assert.ok(err instanceof ChdfError);
+      return err;
+    }
+    assert.fail(`Expected E-TYPE for ${inspect(value)} as ${type.text}`);
+  };
+  // Years 1..99 are valid calendar dates and must report the type's range error, not "is not a calendar date."
+  assert.match(errOf("0050-01-01", t.Date32).message, /"0050-01-01" is outside the range of Date32\./);
+  assert.match(errOf("0001-01-01", t.Date32).message, /"0001-01-01" is outside the range of Date32\./);
+  assert.match(errOf("0004-02-29", t.Date32).message, /"0004-02-29" is outside the range of Date32\./);
+  const d50 = errOf("0050-01-01", t.Date);
+  assert.match(d50.message, /"0050-01-01" is outside the range of Date\./);
+  assert.notEqual(d50.suggestion, "Use Date32 for dates outside 1970-01-01 to 2149-06-06.", "Date out-of-range outside Date32 bounds must not suggest Date32");
+  assert.equal(errOf("1969-12-31", t.Date).suggestion, "Use Date32 for dates outside 1970-01-01 to 2149-06-06.");
+  // Non-leap century / invalid day in years 1..999 still report "is not a calendar date."
+  assert.match(errOf("0100-02-29", t.Date32).message, /"0100-02-29" is not a calendar date\./);
+  assert.match(errOf("0050-02-30", t.Date32).message, /"0050-02-30" is not a calendar date\./);
+  // Date32 range boundaries: 1899-12-31 and 2300-01-01 fail with Date32 range message.
+  assert.match(errOf("1899-12-31", t.Date32).message, /"1899-12-31" is outside the range of Date32\./);
+  assert.match(errOf("2300-01-01", t.Date32).message, /"2300-01-01" is outside the range of Date32\./);
 });
 
 test("§3.1 rule 4: equivalent duration spellings normalize to one canonical form", () => {
