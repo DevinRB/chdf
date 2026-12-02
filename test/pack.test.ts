@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -25,7 +25,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
   assert.equal(built.sealedCompilerFree, true, "dist/sealed.js must carry zero compiler modules");
   assert.equal(built.sealedArrowFree, true, "dist/sealed.js must carry zero Arrow/Flechette modules");
 
-  const work = mkdtempSync(join(tmpdir(), "chdf-pack-smoke-"));
+  const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-pack-smoke-"));
   try {
     // 1. Create real release tarball (skips prepack rebuild since we just ran buildDist()).
     const tgzName = execFileSync("npm", ["pack", "--ignore-scripts", "--pack-destination", work], {

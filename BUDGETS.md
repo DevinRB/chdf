@@ -6,11 +6,11 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 186 762 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
+| `core.gzip` | 186 829 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
 | `core.gzip.max` | 256 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB). See "Open" below |
 | `guide.gzip` | 14 938 B | 10 % | Full `chdf/guide` entry point (`guide()` and its six data files), bundled and gzipped; tracked separately from `core.gzip` (decision 0022) |
 | `arrow.gzip` | 29 814 B | 10 % | Standalone `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; auto-registered by `chdf` and retained standalone so `chdf/sealed` apps can opt in without pulling the compiler (decisions 0011, 0029, 0078, 0097) |
-| `sealed.gzip` | 18 269 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped; imports zero compiler and zero Arrow/Flechette code (decisions 0083, 0097) |
+| `sealed.gzip` | 19 489 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped; imports zero compiler and zero Arrow/Flechette code (decisions 0083, 0097) |
 | `types.current.instantiations` | 300 922 | 5 % | TypeScript 7.0 type instantiations (single-threaded checker) for the wide-catalog program against the contracts |
 | `types.current.seconds.max` | 60 s | ceiling | Maximum check time for the wide-catalog program on TypeScript 7.0 (~0.6 s idle, up to 12.1 s under heavy machine load) |
 

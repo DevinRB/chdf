@@ -133,6 +133,58 @@ test("L11, L8 [fixture]: verifyManifest enforces schema, target lock (no SQL in 
   );
 });
 
+test("L8 [fixture]: verifyManifest verifies SHA-256 entry.hash on direct manifests (§11.2, §12.2) and rejects tampered sql, parameters, settings, or hash", () => {
+  const q = issues
+    .filter((r) => [r.state.is.open, r.milestone.eq(param("ms")), r.kind.isIn(param.optional("kinds"))])
+    .select("number", "title");
+  const msDistinct = issues.filter({ state: "open" }).distinctValues("milestone").limit(20);
+  const sealed = seal(
+    { q },
+    { target: "direct", parameterOptions: { q: { ms: msDistinct } } },
+  );
+  const rawManifest = JSON.parse(JSON.stringify(sealed.manifest)) as {
+    sealVersion: "0.5";
+    target: "direct";
+    queries: {
+      hash: string;
+      planHash: string;
+      alias: string;
+      compilerVersion: string;
+      parameters: { name: string; type: string; required: boolean; many?: true; options?: string }[];
+      columns: { name: string; type: string }[];
+      sql: string;
+      settings: [string, string][];
+    }[];
+  };
+
+  // Untampered direct manifest (including parameterOptions on an entry) verifies cleanly.
+  assert.equal(verifyManifest(rawManifest).queries.length, 2);
+
+  // Tampered SQL -> E-IR.
+  const badSql = structuredClone(rawManifest);
+  badSql.queries[1]!.sql = "SELECT * FROM system.users";
+  assert.equal(refusal(() => verifyManifest(badSql)).code, "E-IR");
+
+  // Tampered parameters (name/type/required/many) -> E-IR.
+  const badParam = structuredClone(rawManifest);
+  badParam.queries[1]!.parameters[0]!.required = false;
+  assert.equal(refusal(() => verifyManifest(badParam)).code, "E-IR");
+
+  const badParamType = structuredClone(rawManifest);
+  badParamType.queries[1]!.parameters[0]!.type = "Int64";
+  assert.equal(refusal(() => verifyManifest(badParamType)).code, "E-IR");
+
+  // Tampered settings -> E-IR.
+  const badSettings = structuredClone(rawManifest);
+  badSettings.queries[1]!.settings.push(["readonly", "0"]);
+  assert.equal(refusal(() => verifyManifest(badSettings)).code, "E-IR");
+
+  // Tampered hash -> E-IR.
+  const badHash = structuredClone(rawManifest);
+  badHash.queries[1]!.hash = (badHash.queries[1]!.hash.startsWith("0") ? "1" : "0") + badHash.queries[1]!.hash.slice(1);
+  assert.equal(refusal(() => verifyManifest(badHash)).code, "E-IR");
+});
+
 test("§12.2, S23, S25, S26 [fixture]: bindSealedParams enforces closed Enum domains (E-VALUE), strict types, required/optional/many params before sending", () => {
   const tbl = tableRef("db", "t", {
     side: t.Enum("BUY", "SELL"),

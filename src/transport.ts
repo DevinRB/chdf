@@ -432,7 +432,6 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         const req = await encodeHttpRequest({
           baseUrl,
           sql: PROBE_SQL,
-          settings: { wait_end_of_query: "1" },
           auth: options.auth,
         });
         const res = await doFetch(req.url, {
@@ -478,7 +477,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const framed = settings["framing_output_format"] === "JSONEachPacketBase64";
       const buffered = !framed && (request.small || codec === "row_binary");
       const canSet = (name: string) => caps?.settings.find((s) => s.name === name)?.changeable;
-      if (buffered) settings["wait_end_of_query"] = "1";
+      if (buffered && canSet("wait_end_of_query")) settings["wait_end_of_query"] = "1";
       if (canSet("enable_http_compression")) settings["enable_http_compression"] = "1";
       if (codec !== "row_binary") {
         if (canSet("output_format_arrow_compression_method")) settings["output_format_arrow_compression_method"] = "none";
@@ -518,9 +517,13 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, framed), framed, buffered);
         }
 
-        // Tier A: Buffered (wait_end_of_query=1) — RowBinary fallback & small interactive queries.
+        // Tier A: Buffered (wait_end_of_query=1 when changeable) — RowBinary fallback & small interactive queries.
         if (buffered) {
-          const verified = verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, false), false, true);
+          const serverBuffered =
+            !caps ||
+            settings["wait_end_of_query"] === "1" ||
+            caps.settings.find((s) => s.name === "wait_end_of_query")?.value === "1";
+          const verified = verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, false), false, serverBuffered);
           async function* oneBatch(): AsyncIterable<Uint8Array> { yield verified.payload; }
           const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
           responseMeta.set(out, { expectedRows: verified.expectedRows, ...(verified.summary ? { summary: verified.summary } : {}) });
