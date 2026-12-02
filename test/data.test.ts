@@ -33,7 +33,7 @@ test("§14: errors.json matches spec §13 tables and detects drift in either dir
   assert.match(errorsProblems(spec, contracts, { codes: { ...errors.codes, "E-MADE-UP": name! } }).join("\n"), /E-MADE-UP is not in the tables of spec §13/);
   // Reverse direction: spec changes while errors.json stays unchanged.
   assert.match(errorsProblems(spec.replace("| Query exceeds configured scan or row guard limits (§11.1) |", "| Limits of the guard |"), contracts, errors).join("\n"), /E-BUDGET is raised when "Query exceeds configured scan or row guard limits/);
-  const row = "| `E-IR` | Invalid, oversized or unsupported plan; a catalog snapshot this version cannot read | Load a plan or a catalog snapshot that this version can read: for a plan, known nodes only and within the size limits. |\n";
+  const row = "| `E-IR` | Invalid, oversized, or unsupported plan, or a catalog snapshot this version cannot read | Load a supported plan or catalog snapshot: plans must use known nodes only and stay within size limits. |\n";
   assert.ok(spec.includes(row));
   assert.match(errorsProblems(spec.replace(row, ""), contracts, errors).join("\n"), /no row for E-IR, which the contracts list/);
 });
@@ -48,26 +48,26 @@ test("§14: errors.json fixes match the Fix column of spec §13 (decision 0027)"
   }
 
   // Drift in errors.json relative to spec §13.
-  assert.match(problems(spec, withFix("E-IR", "Load another plan.")), /errors\.json: the fix of E-IR is "Load another plan\.", and spec §13 says "Load a plan or a catalog snapshot that this version can read/);
-  assert.match(problems(spec, withFix("E-DUPCOL", "Rename one.")), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column its own name/);
+  assert.match(problems(spec, withFix("E-IR", "Load another plan.")), /errors\.json: the fix of E-IR is "Load another plan\.", and spec §13 says "Load a supported plan or catalog snapshot/);
+  assert.match(problems(spec, withFix("E-DUPCOL", "Rename one.")), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column a unique name/);
   // Drift in spec §13 relative to errors.json.
-  assert.match(problems(spec.replace("| Use one of the values the column's type lists. |", "| Use a listed value. |")), /errors\.json: the fix of E-VALUE is "Use one of the values the column's type lists\.", and spec §13 says "Use a listed value\."/);
-  assert.match(problems(spec.replace("| Compare the key column itself with a range, not a function of it. |", "| Compare the column itself with a range, not a function of it. |")), /the fix of A-KEY-WRAPPED is "Compare the key column itself.*", and spec §13 says "Compare the column itself/);
+  assert.match(problems(spec.replace("| Use one of the values allowed by the column's type. |", "| Use a listed value. |")), /errors\.json: the fix of E-VALUE is "Use one of the values allowed by the column's type\.", and spec §13 says "Use a listed value\."/);
+  assert.match(problems(spec.replace("| Compare the sorting-key column directly against a range instead of wrapping it in a function. |", "| Compare the column itself with a range, not a function of it. |")), /the fix of A-KEY-WRAPPED is "Compare the sorting-key column directly.*", and spec §13 says "Compare the column itself/);
   // Markdown backslash escapes in spec cells unescape to match errors.json text.
   assert.ok(spec.includes("leave the \\_chdf\\_ prefix") && errors.codes["E-NAME"]!.fix.includes("leave the _chdf_ prefix"));
-  assert.match(problems(spec.replace("the \\_chdf\\_ prefix", "the \\_chdf prefix")), /the fix of E-NAME is .*, and spec §13 says "Use a column the frame has or a table the catalog has, and leave the _chdf prefix/);
+  assert.match(problems(spec.replace("the \\_chdf\\_ prefix", "the \\_chdf prefix")), /the fix of E-NAME is .*, and spec §13 says "Use a column present in the frame or a table present in the catalog, and leave the _chdf prefix/);
 
   // Shared rows must explicitly label each code's fix.
   const combined = spec.replace(
-    "| `E-NAME` | Unknown column, table or database, or a user-written name with the reserved prefix (§10) | Use a column the frame has or a table the catalog has, and leave the \\_chdf\\_ prefix to the compiler. |\n| `E-DUPCOL` | Duplicate output column name | Give each output column its own name: rename one, or set the join's suffix. |",
-    "| `E-NAME`, `E-DUPCOL` | Duplicate | `E-NAME`: Use a column the frame has or a table the catalog has, and leave the \\_chdf\\_ prefix to the compiler.<br>`E-DUPCOL`: Give each output column its own name: rename one, or set the join's suffix. |",
+    "| `E-NAME` | Unknown column, table, or database, or a user-provided name using the reserved prefix (§10) | Use a column present in the frame or a table present in the catalog, and leave the \\_chdf\\_ prefix to the compiler. |\n| `E-DUPCOL` | Duplicate output column name | Give each output column a unique name by renaming one or setting a join suffix. |",
+    "| `E-NAME`, `E-DUPCOL` | Duplicate | `E-NAME`: Use a column present in the frame or a table present in the catalog, and leave the \\_chdf\\_ prefix to the compiler.<br>`E-DUPCOL`: Give each output column a unique name by renaming one or setting a join suffix. |",
   );
-  assert.match(problems(combined.replace("<br>`E-DUPCOL`: Give each output column its own name: rename one, or set the join's suffix.", "")), /spec §13: no fix for E-DUPCOL/);
+  assert.match(problems(combined.replace("<br>`E-DUPCOL`: Give each output column a unique name by renaming one or setting a join suffix.", "")), /spec §13: no fix for E-DUPCOL/);
   assert.match(problems(combined.replace("<br>`E-DUPCOL`: Give each", "<br>Give each")), /spec §13: in the row of E-NAME, E-DUPCOL, the fix "Give each output column .*" does not name its code/);
   assert.match(problems(combined.replace("<br>`E-DUPCOL`: Give each", "<br>`E-TYPE`: Give each")), /spec §13: the row of E-NAME, E-DUPCOL gives a fix for E-TYPE, which is not a code of the row/);
   assert.match(problems(combined.replace("<br>`E-DUPCOL`: Give each", "<br>`E-NAME`: Give each")), /spec §13: the row of E-NAME, E-DUPCOL gives a fix for E-NAME twice/);
   // Empty Fix cell fails validation.
-  assert.match(problems(spec.replace(" | Use the buffers that detach() returned, or run the query again. |", " |")), /errors\.json: the fix of E-DETACHED is "Use the buffers.*", and spec §13 says ""/);
+  assert.match(problems(spec.replace(" | Use the buffers returned by detach(), or run the query again. |", " |")), /errors\.json: the fix of E-DETACHED is "Use the buffers.*", and spec §13 says ""/);
 });
 
 test("§14: fixes.json mirrors errors.json fixes without descriptions and detects drift", () => {
@@ -80,15 +80,15 @@ test("§14: fixes.json mirrors errors.json fixes without descriptions and detect
   assert.ok(!JSON.stringify(fixes).includes(errors.codes["E-NAME"]!.when), "`when` descriptions belong only in chdf/guide (decision 0022)");
 
   // Drift in fixes.json relative to errors.json.
-  assert.match(fixesProblems({ ...fixes, "E-NAME": "Rename it." }, generated).join("\n"), /fixes\.json: the fix of E-NAME is "Rename it\.", and errors\.json gives "Use a column the frame has/);
+  assert.match(fixesProblems({ ...fixes, "E-NAME": "Rename it." }, generated).join("\n"), /fixes\.json: the fix of E-NAME is "Rename it\.", and errors\.json gives "Use a column present in the frame/);
   const { "E-IR": _dropped, ...fewer } = fixes;
   assert.match(fixesProblems(fewer, generated).join("\n"), /the fix of E-IR is missing, and errors\.json gives "/);
   assert.match(fixesProblems({ ...fixes, "E-MADE-UP": "Do something." }, generated).join("\n"), /the fix of E-MADE-UP is "Do something\.", and errors\.json gives no such code/);
   assert.match(fixesProblems(Object.fromEntries(Object.entries(fixes).reverse()), generated).join("\n"), /its codes are not in the order of errors\.json/);
   assert.match(fixesProblems(null, generated).join("\n"), /the fix of E-NAME is missing/);
   // Drift in errors.json relative to fixes.json.
-  const edited: ErrorsFile = { codes: { ...errors.codes, "E-NAME": { ...errors.codes["E-NAME"]!, fix: "Use a column the frame has." } } };
-  assert.match(fixesProblems(fixes, fixesTable(edited)).join("\n"), /the fix of E-NAME is "Use a column the frame has or a table the catalog has, and leave .*", and errors\.json gives "Use a column the frame has\."/);
+  const edited: ErrorsFile = { codes: { ...errors.codes, "E-NAME": { ...errors.codes["E-NAME"]!, fix: "Use a column present in the frame." } } };
+  assert.match(fixesProblems(fixes, fixesTable(edited)).join("\n"), /the fix of E-NAME is "Use a column present in the frame or a table present in the catalog, and leave .*", and errors\.json gives "Use a column present in the frame\."/);
 });
 
 test("§14: verbs.json matches spec §5.2 verbs and §8.1 role effects (L12)", () => {
@@ -97,7 +97,7 @@ test("§14: verbs.json matches spec §5.2 verbs and §8.1 role effects (L12)", (
   // L12 requires every verb (including pipe) to declare both clock and measure role effects (decision 0027).
   assert.deepEqual(verbs.verbs.filter((row) => typeof row.clocks !== "string" || typeof row.measures !== "string" || !row.clocks || !row.measures).map((row) => row.name), []);
   const pipe = verbs.verbs.find((row) => row.name === "pipe(fn)")!;
-  assert.deepEqual([pipe.clocks, pipe.measures], ["The effect of the verbs inside `fn`: `pipe(fn)` is `fn(frame)`.", "Same."]);
+  assert.deepEqual([pipe.clocks, pipe.measures], ["Same as the verbs executed inside `fn`: `pipe(fn)` is equivalent to `fn(frame)`.", "Same."]);
   // Staging column stays null until a spec table defines staging effects.
   assert.deepEqual(verbs.verbs.filter((row) => row.staging !== null), []);
 
@@ -109,9 +109,9 @@ test("§14: verbs.json matches spec §5.2 verbs and §8.1 role effects (L12)", (
   assert.match(verbsProblems(spec.replace("| `distinct` | same | none | |", "| `distinct` | same | kept | |"), verbs).join("\n"), /distinct is \["same","none",""\]/);
   // Every verb in §5.2 must have a matching row in §8.1.
   assert.match(verbsProblems(spec.replace("| `resample().agg()` | `eventTime`", "| `resample` | `eventTime`"), verbs).join("\n"), /spec §8\.1 has no row for resample\(\)\.agg\(\), and L12 holds for every verb/);
-  const noPipe = verbsProblems(spec.replace(/\| `pipe\(fn\)` \| The effect .*\n/, ""), verbs).join("\n");
+  const noPipe = verbsProblems(spec.replace(/\| `pipe\(fn\)` \| Same as the verbs .*\n/, ""), verbs).join("\n");
   assert.match(noPipe, /spec §8\.1: no row for pipe\(fn\), which spec §5\.2 lists as a verb/);
-  assert.match(verbsProblems(spec, edit("pipe(fn)", { clocks: null, measures: null })).join("\n"), /the roles of pipe\(fn\) are \[null,null\], and spec §8\.1 says \["The effect of the verbs inside/);
+  assert.match(verbsProblems(spec, edit("pipe(fn)", { clocks: null, measures: null })).join("\n"), /the roles of pipe\(fn\) are \[null,null\], and spec §8\.1 says \["Same as the verbs executed inside/);
   assert.match(verbsProblems(spec, edit("filter", { staging: "none" })).join("\n"), /filter has a staging effect, and no table of the spec states one yet/);
 });
 
@@ -238,7 +238,7 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
       cpSync(new URL(path, root), new URL(path, copy), { recursive: true });
       cpSync(new URL(path, root), new URL(path, bad), { recursive: true });
     }
-    const stale = "Give each output column its own name: rename one, or set the join's suffix.";
+    const stale = "Give each output column a unique name by renaming one or setting a join suffix.";
     const document = new URL("spec/spec.md", bad);
     const documentWas = readFileSync(document, "utf8");
     assert.ok(documentWas.includes(`| ${stale} |`));
@@ -248,7 +248,7 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
     const [okCli, respecified] = await Promise.all([xref(copy), xref(bad)]);
     assert.equal(okCli.status, 0, "unmodified copy passes xref");
     assert.equal(respecified.status, 1);
-    assert.match(respecified.output, /errors\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and spec §13 says "Rename one\."/);
+    assert.match(respecified.output, /errors\.json: the fix of E-DUPCOL is "Give each output column a unique name.*", and spec §13 says "Rename one\."/);
     assert.match(respecified.output, /xref: 1 problem\(s\)/);
 
     const path = new URL("spec/data/verbs.json", copy);
@@ -256,7 +256,7 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
     writeFileSync(path, verbsWas.replace('"order": "total if keys are unique"', '"order": "total"'));
     const failed = xrefProblems(copy);
     assert.equal(failed.length, 1);
-    assert.match(failed.join("\n"), /verbs\.json: sortBy is \["same","total","S2\. A UUID [^"]*"\], and spec §5\.2 says \["same","total if keys are unique","S2\. A UUID [^"]*"\]/);
+    assert.match(failed.join("\n"), /verbs\.json: sortBy is \["same","total","S2\. ClickHouse sorts UUIDs [^"]*"\], and spec §5\.2 says \["same","total if keys are unique","S2\. ClickHouse sorts UUIDs [^"]*"\]/);
     writeFileSync(path, verbsWas);
 
     // Editing either fixes.json or errors.json triggers xref failures.
@@ -267,14 +267,14 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
     writeFileSync(fixes, fixesWas.replace(stale, "Rename one."));
     const sliced = xrefProblems(copy);
     assert.equal(sliced.length, 1);
-    assert.match(sliced.join("\n"), /fixes\.json: the fix of E-DUPCOL is "Rename one\.", and errors\.json gives "Give each output column its own name/);
+    assert.match(sliced.join("\n"), /fixes\.json: the fix of E-DUPCOL is "Rename one\.", and errors\.json gives "Give each output column a unique name/);
     writeFileSync(fixes, fixesWas);
     writeFileSync(source, sourceWas.replace(stale, "Rename one."));
     const moved = xrefProblems(copy);
     assert.equal(moved.length, 2);
-    assert.match(moved.join("\n"), /fixes\.json: the fix of E-DUPCOL is "Give each output column its own name.*", and errors\.json gives "Rename one\."/);
+    assert.match(moved.join("\n"), /fixes\.json: the fix of E-DUPCOL is "Give each output column a unique name.*", and errors\.json gives "Rename one\."/);
     // Also disagrees with spec §13's Fix column (decision 0027).
-    assert.match(moved.join("\n"), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column its own name/);
+    assert.match(moved.join("\n"), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column a unique name/);
     writeFileSync(source, sourceWas);
     assert.deepEqual(xrefProblems(copy), [], "restored copy passes xref");
   } finally {

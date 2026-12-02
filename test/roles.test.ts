@@ -55,7 +55,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "b606c017976b4f5f560b75b3d9b22b85", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "71dab87fb3e91b7c22a68ecd36824227", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -252,7 +252,7 @@ test("§8.1: aggregations preserve group-key clocks/dimensions, max-derived even
 test("§8.1: invalid measure aggregations (snapshot sum across time, ratio sum/mean/ewm/mismatched wavg) fail with E-ROLE in agg and windows", () => {
   const frame = trades(DECLARED);
   const refused = (measure: (r: any) => unknown): string | undefined => refusal(() => frame.groupBy("acct").agg((r: any) => ({ m: measure(r) })))?.message;
-  assert.equal(refused((r) => r.bal.sum()), 'E-ROLE: The measure "m" sums "bal", which is a snapshot: a level is added up only at one instant, with the event time a group key. Aggregate the column as its measure allows: sum an additive, take first, last or mean of a snapshot, and aggregate a ratio\'s numerator and denominator separately.');
+  assert.equal(refused((r) => r.bal.sum()), 'E-ROLE: The measure "m" sums "bal", which is a snapshot: a level is added up only at one instant, with the event time a group key. Aggregate the column according to its measure role: sum additive measures, take first, last, or mean of snapshots, and aggregate a ratio\'s numerator and denominator separately.');
   // At one instant, the event time a group key, a level summed across its entities is a total, and carries no role (decision 0057).
   const total = frame.groupBy(["ts"]).agg((r: any) => ({ total: r.bal.sum() }));
   assert.equal(total.roles().roles.measures, undefined);

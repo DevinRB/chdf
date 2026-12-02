@@ -31,7 +31,7 @@ test("S7 [fixture]: inner and left joins raise A-FANOUT without right-side uniqu
   const { trades, quotes } = tables();
   // Nothing says sym tells the quotes apart: a trade can be there once for each quote of its symbol.
   assert.deepEqual(fanout(trades.join(quotes, { on: "sym", suffix: "_q" })), ["Nothing says the keys sym tell the rows of the right side apart, so a row of the left side can be there once for each that it meets (S7)."]);
-  assert.equal(trades.join(quotes, { on: "sym", suffix: "_q" }).advise().find((one: { code: string }) => one.code === "A-FANOUT").suggestion, "State the join's cardinality with expect, or give the right side's keys uniqueness evidence.");
+  assert.equal(trades.join(quotes, { on: "sym", suffix: "_q" }).advise().find((one: { code: string }) => one.code === "A-FANOUT").suggestion, "Declare the join's expected cardinality with expect, or provide uniqueness evidence for the right side's join keys.");
   assert.equal(fanout(trades.join(quotes, { on: "sym", how: "left", suffix: "_q" })).length, 1);
   // A stated 1:m says the left side's keys are unique, and nothing of the right side's; so does m:m, which is the default.
   assert.equal(fanout(trades.join(quotes, { on: "sym", expect: "1:m", suffix: "_q" })).length, 1);
