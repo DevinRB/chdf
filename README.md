@@ -19,7 +19,11 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
 
 - **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `chdf/sealed` (~19.6 kB gzipped, zero SQL or compiler in the client).
 
-`0.1.0-beta.0` · pre-release (not yet published) · zero runtime dependencies · Node 22.18+ and browsers
+`0.1.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
+
+```bash
+npm install chdf
+```
 
 ## Example
 
@@ -125,11 +129,11 @@ All 304 / 304 contract members are built across 5 consolidated entry points ([de
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 189.1 kB full (`132.6 kB` minimal tree-shaken) |
+| `chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 192.0 kB full (tree-shakeable) |
 | `chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 19.6 kB |
 | `chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `chdf/sealed` into Arrow without pulling the compiler | 29.9 kB (`+21.1 kB` on `chdf/sealed`) |
 | `chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
-| `chdf/guide` | Programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables | 15.0 kB |
+| `chdf/guide` | Programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables | 15.1 kB |
 
 Implemented CLI commands (`src/cli.ts`, shipped as `chdf`):
 
@@ -142,7 +146,7 @@ Implemented CLI commands (`src/cli.ts`, shipped as `chdf`):
 
 ## Interactive Playground
 
-Run the local browser playground with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 8-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
+Try the [live interactive Playground](https://devinrb.github.io/chdf/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 8-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
 
 ```bash
 npm run build
@@ -185,7 +189,7 @@ Developed against a locked specification (v0.5) where specification changes requ
 - [`BUDGETS.md`](BUDGETS.md) — enforced gzipped bundle sizes and wide-catalog type-check budgets.
 - [`decisions/`](decisions/) — architecture decision records.
 - [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) — development loop, rules, and pull-request checks.
-- [`CHANGELOG.md`](CHANGELOG.md) and [`SECURITY.md`](SECURITY.md) — pre-release history, known boundaries, and deployment security model.
+- [`CHANGELOG.md`](CHANGELOG.md) and [`SECURITY.md`](SECURITY.md) — release history, known boundaries, and deployment security model.
 - [`dogfood/`](dogfood/) — project tracking tables modeled and queried in `chdf` to generate the `status` report.
 
 ```bash
@@ -200,8 +204,8 @@ Requires Node 22.18 or later. Local tests run against ClickHouse in-process via 
 
 Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
-## Availability and privacy
+## Privacy and affiliation
 
-Pre-release: the repository is currently private and no package is published yet. `chdf` collects no telemetry.
+`chdf` collects no telemetry.
 
 `chdf` is not affiliated with ClickHouse, Inc.

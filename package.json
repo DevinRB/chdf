@@ -4,7 +4,6 @@
   "description": "Typed data models, analytics and checked insight over ClickHouse: one fluent chain compiles to one SELECT.",
   "license": "Apache-2.0",
   "author": "DevinRB",
-  "private": true,
   "type": "module",
   "sideEffects": [
     "./dist/arrow.js",
