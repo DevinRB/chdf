@@ -204,6 +204,7 @@ test("§3.2: guide() includes version, built surface, signatures, explanations, 
   assert.ok(text.includes("Call: join(") && text.includes("ewm(") && text.includes("widen()") && text.includes("inRange("), "guide() prints verb and operator signatures");
   assert.ok(text.includes("tableRef(") && text.includes("param.optional(") && text.includes("collect("), "guide() prints constructor and terminal signatures");
   assert.ok(text.includes("createModel:") && text.includes("rollup:") && text.includes("ts.rollingStats:"), "guide() documents folded toolkit helpers");
+  assert.ok(text.includes("## Interactive Console") && text.includes("DevTools Console") && text.includes("window.chdf"), "guide() includes Interactive Console tip at the end");
   // Extract the guide's own Quickstart example and compile it against live `chdf` exports.
   const match = /## Quickstart\n```ts\n([\s\S]*?)\n```/.exec(text);
   assert.ok(match?.[1], "guide() contains a Quickstart ts code fence");
