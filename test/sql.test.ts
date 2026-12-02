@@ -75,10 +75,10 @@ test("L8 [fixture]: float literals and arrays bind in typed slots and serialize 
     "SELECT quantileExactInclusiveOrNull({_chdf_p7:Float64})(_chdf_0.`d`) AS `p` FROM `x`.`y` AS _chdf_0 WHERE " +
       [
         ...(["d", "s", "d", "d", "d", "d", "s"] as const).map((column, n) => `(_chdf_0.\`${column}\` = {_chdf_p${n}:Float${column === "d" ? 64 : 32}})`),
-        // d can be NULL, and the empty list holds nothing, NULL included (S27).
-        "((_chdf_0.`d` IN {ds:Array(Float64)}) AND materialize(notEmpty({ds:Array(Float64)})))",
+        // d can be NULL, and the empty list holds nothing, NULL included (S27, #145).
+        "(((_chdf_0.`d` IN {ds:Array(Float64)}) OR (isNull(_chdf_0.`d`) AND NULL)) AND materialize(notEmpty({ds:Array(Float64)})))",
         "(_chdf_0.`s` IN {ss:Array(Float32)})",
-        "((_chdf_0.`d` IN {none:Array(Float64)}) AND materialize(notEmpty({none:Array(Float64)})))",
+        "(((_chdf_0.`d` IN {none:Array(Float64)}) OR (isNull(_chdf_0.`d`) AND NULL)) AND materialize(notEmpty({none:Array(Float64)})))",
       ].join(" AND "),
   );
   assert.ok(!/reinterpret|unhex/.test(q.sql), "floats should bind as text rather than hex/reinterpret bytes (decisions/0023)");
@@ -142,7 +142,7 @@ test("S15 [fixture]: timestamps normalize to exact ticks and bind as UTC text in
   const beside = zoned.filter((r) => [r.plain.ge(at), r.tokyo.lt(at), r.fine.eq(at), r.ny.isIn([at]), r.day.eq("2026-10-05"), r.tokyo.ge(param("from")), r.fine.isIn(param("these")), r.ny.le(param.optional("to"))]).sql();
   assert.equal(
     / WHERE (.*)$/.exec(beside.sql)?.[1],
-    "(_chdf_0.`plain` >= {_chdf_p0:DateTime('UTC')}) AND (_chdf_0.`tokyo` < {_chdf_p1:DateTime('UTC')}) AND (_chdf_0.`fine` = {_chdf_p2:DateTime64(3, 'UTC')}) AND (_chdf_0.`ny` IN ({_chdf_p3:DateTime64(6, 'UTC')})) AND (_chdf_0.`day` = {_chdf_p4:Date})" +
+    "(_chdf_0.`plain` >= {_chdf_p0:DateTime('UTC')}) AND (_chdf_0.`tokyo` < {_chdf_p1:DateTime('UTC')}) AND (_chdf_0.`fine` = {_chdf_p2:DateTime64(3, 'UTC')}) AND ((_chdf_0.`ny` IN ({_chdf_p3:DateTime64(6, 'UTC')})) OR (isNull(_chdf_0.`ny`) AND NULL)) AND (_chdf_0.`day` = {_chdf_p4:Date})" +
       " AND (_chdf_0.`tokyo` >= {from:DateTime('UTC')}) AND (_chdf_0.`fine` IN {these:Array(DateTime64(3, 'UTC'))}) AND ({_chdf_set_to:UInt8} = 0 OR (_chdf_0.`ny` <= {to:DateTime64(6, 'UTC')}))",
   );
   assert.deepEqual(beside.params.map((p) => p.type), ["DateTime('UTC')", "DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Date"]);
@@ -530,7 +530,7 @@ test("golden: nullable isIn() with bound or empty arrays evaluates its receiver 
     // (x IN l): qty once, written in place.
     assert.equal(stages(qty.select((r) => ({ b: r["qty"]!.isIn(list) }))), 1);
   }
-  assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT toBool\(\(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\)\) AS `b` /);
+  assert.match(trades.select((r) => ({ b: r.fee.isIn([]) })).sql().sql, /^SELECT toBool\(\(\(\(_chdf_0\.`fee` IN \{_chdf_p0:Array\(Float64\)\}\) OR \(isNull\(_chdf_0\.`fee`\) AND NULL\)\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Float64\)\}\)\)\)\) AS `b` /);
 });
 
 test("golden: multi-reference reductions open an inner stage for large computed arguments while single-reference reductions fuse in place (decisions 0039/0041)", () => {
@@ -619,7 +619,7 @@ test("golden: non-nullable isNull/notNull wrap in toNullable and empty isIn() lo
   assert.equal(nullable.select((r) => ({ x: r.arr.isNull() })).sql().sql, "SELECT toBool((_chdf_0.`arr` IS NULL)) AS `x` FROM `market`.`n` AS _chdf_0");
   // The empty list: a parameter typed as a bound list beside the argument, sent as the empty list; where the argument can be NULL, also asked whether it is NULL or the list is not empty (S27).
   const empty = nullable.select((r) => ({ v: r.a.isIn([]), w: r.b.isIn([]) })).sql();
-  assert.equal(empty.sql, "SELECT toBool((_chdf_0.`a` IN {_chdf_p0:Array(Int8)})) AS `v`, toBool(((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) AND materialize(notEmpty({_chdf_p1:Array(Int8)})))) AS `w` FROM `market`.`n` AS _chdf_0");
+  assert.equal(empty.sql, "SELECT toBool((_chdf_0.`a` IN {_chdf_p0:Array(Int8)})) AS `v`, toBool((((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) OR (isNull(_chdf_0.`b`) AND NULL)) AND materialize(notEmpty({_chdf_p1:Array(Int8)})))) AS `w` FROM `market`.`n` AS _chdf_0");
   assert.deepEqual(empty.params, [{ name: "_chdf_p0", type: "Array(Int8)", value: [] }, { name: "_chdf_p1", type: "Array(Int8)", value: [] }]);
   assert.deepEqual(wireParams(empty), { _chdf_p0: "[]", _chdf_p1: "[]" });
   // Written or bound, one shape.

@@ -5,6 +5,8 @@
 import type { CatalogSnapshot } from "../spec/contracts.ts";
 
 const CATALOG_SEMANTICS = new WeakMap<object, readonly CatalogSnapshot["tables"][number][]>();
+const FRAME_PINNED = new WeakMap<object, ReadonlySet<string>>();
+const EMPTY_SET: ReadonlySet<string> = /* @__PURE__ */ new Set();
 
 export const FRAME_BRAND = Symbol.for("chdf.frame");
 
@@ -14,6 +16,14 @@ export function registerCatalogSemantics(cat: object, tables: readonly CatalogSn
 
 export function catalogSemantics(cat: unknown): readonly CatalogSnapshot["tables"][number][] | undefined {
   return cat !== null && typeof cat === "object" ? CATALOG_SEMANTICS.get(cat) : undefined;
+}
+
+export function registerFramePinned(frame: object, pinned: ReadonlySet<string>): void {
+  if (pinned.size) FRAME_PINNED.set(frame, pinned);
+}
+
+export function framePinned(frame: unknown): ReadonlySet<string> {
+  return frame !== null && typeof frame === "object" ? (FRAME_PINNED.get(frame) ?? EMPTY_SET) : EMPTY_SET;
 }
 
 export function isFrame(value: unknown): boolean {

@@ -43,6 +43,7 @@ import {
   where,
   type Agg,
   type AnalyticalRequest,
+  type Roles,
   type AnyConnection,
   type AnyFrame,
   type AnyTable,
@@ -1284,6 +1285,10 @@ const syn3Desc: ModelDescription = syn3Model.describe();
 const syn3Overlay: readonly TableSemanticsOverlay[] = semanticOverlay(syn3Cat, {
   market: { orders: { measures: { trades: count() } } },
 });
+const syn3CallbackFree = createModel(syn3Cat, {
+  market: { orders: { measures: { n: count() }, dimensions: { s: orders.c.side } } },
+});
+assert<Equal<typeof syn3CallbackFree, SemanticModel<Syn3Catalog>>>();
 
 // @ts-expect-error unknown declared measure rejected on typed SemanticTable
 syn3Model.db.market.orders.summarize({ measures: ["nope"] });
@@ -1291,8 +1296,19 @@ syn3Model.db.market.orders.summarize({ measures: ["nope"] });
 createModel(syn3Cat, { market: { orders: { relations: { bad: { to: { table: "ref_map" }, on: "symbol", expect: "m:m" } } } } });
 // @ts-expect-error unknown column rejected in rollup() columns
 syn3Model.db.market.orders.rollup({ columns: ["nope"] });
+// @ts-expect-error NoInfer prevents overlay from widening catalog to accept unknown table (#312)
+createModel(syn3Cat, { market: { bogus: { measures: { n: count() } } } });
+// @ts-expect-error NoInfer prevents semanticOverlay from widening catalog (#312)
+semanticOverlay(syn3Cat, { market: { bogus: { measures: { n: count() } } } });
 
-const syn3 = [syn3Model, syn3Sum1, syn3Sum2, syn3Piped, syn3Roll1, syn3Roll2, syn3RollPiped, syn3Validated, syn3FromReq, syn3Desc, syn3Overlay];
+const core0015Roles: Roles = {
+  measures: [
+    ["px", { kind: "nonAdditive", reason: "yield", unit: "bps", currency: "USD", currencyColumn: "side", unitColumn: "symbol", qualifiedBy: ["symbol"], unitMultiplier: 100 }],
+    ["qty", { kind: "snapshot", entityKey: ["symbol"], currency: "USD", currencyColumn: "side", qualifiedBy: ["symbol"], unitMultiplier: 1 }],
+  ],
+};
+
+const syn3 = [syn3Model, syn3Sum1, syn3Sum2, syn3Piped, syn3Roll1, syn3Roll2, syn3RollPiped, syn3Validated, syn3FromReq, syn3Desc, syn3Overlay, syn3CallbackFree, core0015Roles];
 
 export {
   forged,

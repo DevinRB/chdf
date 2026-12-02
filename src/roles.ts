@@ -29,6 +29,8 @@ export interface Facts {
   readonly bounded: boolean;
   /** A pick of the latest row folded the revisions of each key with nothing to hold them to an instant. It is the frame that is folded: a `knownAt` it has, or is given later, is `collapsed`. */
   readonly folded: boolean;
+  /** Columns pinned to a single constant value by an upstream filter (`eq` to literal or required param under `and`). */
+  readonly pinned: ReadonlySet<string>;
   readonly dropped: Drops | null;
   /** Where this frame's node is on its chain, the scan being 0, as in the source map. */
   readonly verb: number;
@@ -36,7 +38,7 @@ export interface Facts {
 
 const NO_ROLES: Roles = Object.freeze({});
 /** A frame with no roles: one over `tableRef`, which has no catalog to say any. */
-export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, dropped: null, verb: 0 });
+export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, pinned: new Set<string>(), dropped: null, verb: 0 });
 
 /** The order a frame's roles are written in: the contracts'. */
 const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "assumedLag", "measures", "dimensions", "lateness", "appendOnly", "uniqueOrder"];
@@ -61,10 +63,64 @@ const lost = (role: Key, verb: number, reason: string, column?: string): RoleDro
 /** A list of a frame's roles, from the map it was worked out in. */
 const listOf = <T>(list: ReadonlyMap<string, T>): readonly (readonly [string, T])[] => Object.freeze([...list].map((pair) => Object.freeze(pair)));
 
+/** Companion and qualifier columns declared on a measure (`currencyColumn`, `unitColumn`, `qualifiedBy`). */
+export const companionCols = (m: Measure): readonly string[] => [
+  ...(m.currencyColumn !== undefined ? [m.currencyColumn] : []),
+  ...(m.unitColumn !== undefined ? [m.unitColumn] : []),
+  ...(m.qualifiedBy ?? []),
+];
+
 /** The columns a measure names beside its own. */
-const beside = (m: Measure): readonly string[] => (m.kind === "ratio" ? [m.numerator, m.denominator] : m.kind === "snapshot" ? m.entityKey : []);
-const moved = (m: Measure, to: readonly string[]): Measure =>
-  m.kind === "ratio" ? Object.freeze({ ...m, numerator: to[0]!, denominator: to[1]! }) : m.kind === "snapshot" ? Object.freeze({ ...m, entityKey: Object.freeze([...to]) }) : m;
+const beside = (m: Measure): readonly string[] => [
+  ...(m.kind === "ratio" ? [m.numerator, m.denominator] : m.kind === "snapshot" ? m.entityKey : []),
+  ...companionCols(m),
+];
+
+const moved = (m: Measure, to: readonly string[]): Measure => {
+  let i = 0;
+  const extra: Record<string, unknown> = {};
+  if (m.kind === "ratio") {
+    extra["numerator"] = to[i++]!;
+    extra["denominator"] = to[i++]!;
+  } else if (m.kind === "snapshot") {
+    extra["entityKey"] = Object.freeze(to.slice(i, i + m.entityKey.length));
+    i += m.entityKey.length;
+  }
+  if (m.currencyColumn !== undefined) extra["currencyColumn"] = to[i++]!;
+  if (m.unitColumn !== undefined) extra["unitColumn"] = to[i++]!;
+  if (m.qualifiedBy !== undefined) {
+    extra["qualifiedBy"] = Object.freeze(to.slice(i, i + m.qualifiedBy.length));
+    i += m.qualifiedBy.length;
+  }
+  return Object.keys(extra).length ? (Object.freeze({ ...m, ...extra }) as Measure) : m;
+};
+
+/** Remap a measure's entity/companion columns into `kept` keys after aggregation, omitting pinned columns absent from output. */
+function carriedMeasure(m: Measure, kept: ReadonlyMap<string, string>): Measure {
+  const extra: Record<string, unknown> = {};
+  let changed = false;
+  if (m.kind === "snapshot") {
+    extra["entityKey"] = Object.freeze(m.entityKey.map((k) => kept.get(k)!));
+    changed = true;
+  }
+  if (m.currencyColumn !== undefined) {
+    changed = true;
+    extra["currencyColumn"] = kept.get(m.currencyColumn);
+  }
+  if (m.unitColumn !== undefined) {
+    changed = true;
+    extra["unitColumn"] = kept.get(m.unitColumn);
+  }
+  if (m.qualifiedBy !== undefined) {
+    changed = true;
+    const next = m.qualifiedBy.map((c) => kept.get(c)).filter((c): c is string => c !== undefined);
+    extra["qualifiedBy"] = next.length ? Object.freeze(next) : undefined;
+  }
+  if (!changed) return m;
+  const out: Record<string, unknown> = { ...m, ...extra };
+  for (const k of ["currencyColumn", "unitColumn", "qualifiedBy"] as const) if (out[k] === undefined) delete out[k];
+  return Object.freeze(out) as Measure;
+}
 
 /** The columns a `validInterval` names: two for `[start, end]`, or one for a resample bucket interval. */
 const intervalCols = (v: Roles["validInterval"]): readonly string[] => (v === undefined ? [] : "column" in v ? [v.column] : v);
@@ -98,9 +154,18 @@ function settle(out: Out, folded: boolean): Roles {
   return Object.keys(roles).length ? (Object.freeze(roles) as Roles) : NO_ROLES;
 }
 
-const after = (from: Facts, verb: number, out: Out, inferred: ReadonlySet<string>, drops: readonly RoleDrop[], bounded = from.bounded, folded = from.folded): Facts => {
+const after = (
+  from: Facts,
+  verb: number,
+  out: Out,
+  inferred: ReadonlySet<string>,
+  drops: readonly RoleDrop[],
+  bounded = from.bounded,
+  folded = from.folded,
+  pinned: ReadonlySet<string> = from.pinned,
+): Facts => {
   const roles = settle(out, folded);
-  return { roles, inferred, bounded: bounded && roles.knownAt !== undefined && roles.knownAt.offset === undefined, folded, dropped: drops.length ? { before: from.dropped, here: drops } : from.dropped, verb };
+  return { roles, inferred, bounded: bounded && roles.knownAt !== undefined && roles.knownAt.offset === undefined, folded, pinned, dropped: drops.length ? { before: from.dropped, here: drops } : from.dropped, verb };
 };
 
 /**
@@ -209,9 +274,17 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
   return { out, inferred, drops };
 }
 
+const sameMeasureQualifiers = (a: Extract<Measure, { kind: "additive" }>, b: Extract<Measure, { kind: "additive" }>): boolean =>
+  a.unit === b.unit &&
+  a.currency === b.currency &&
+  (a.unitMultiplier ?? 1) === (b.unitMultiplier ?? 1) &&
+  a.currencyColumn === b.currencyColumn &&
+  a.unitColumn === b.unitColumn &&
+  canonicalText([...(a.qualifiedBy ?? [])].sort()) === canonicalText([...(b.qualifiedBy ?? [])].sort());
+
 /**
  * The additive measure an expression is: a column that is one, or the sum or the difference of expressions that
- * are, of one unit and one currency (§8.1). `leaves` takes the columns it is made of. A loop, so depth costs no stack.
+ * are, of one unit, currency, unitMultiplier, and companion columns (§8.1). `leaves` takes the columns it is made of.
  */
 function additive(root: Node, measures: ReadonlyMap<string, Measure>, leaves: string[]): Measure | undefined {
   let found: Extract<Measure, { kind: "additive" }> | undefined;
@@ -222,12 +295,32 @@ function additive(root: Node, measures: ReadonlyMap<string, Measure>, leaves: st
     else {
       const column = columnOf(node);
       const measure = column === undefined ? undefined : measures.get(column);
-      if (measure?.kind !== "additive" || (found && (found.unit !== measure.unit || found.currency !== measure.currency))) return undefined;
+      if (measure?.kind !== "additive" || (found && !sameMeasureQualifiers(found, measure))) return undefined;
       found ??= measure;
       leaves.push(column!);
     }
   }
   return found;
+}
+
+/** Collect columns pinned to a single constant value via `eq` to a literal or required parameter under `and`. */
+function collectPinned(root: Node, into: Set<string>): void {
+  const todo: Node[] = [root];
+  while (todo.length) {
+    const node = todo.pop()!;
+    if (node.kind === "bin" && node.op === "AND") {
+      todo.push(node.lhs, node.rhs);
+    } else if (node.kind === "bin" && node.op === "EQ") {
+      const lCol = columnOf(node.lhs);
+      const rCol = columnOf(node.rhs);
+      if (lCol !== undefined && fixed(node.rhs)) into.add(lCol);
+      else if (rCol !== undefined && fixed(node.lhs)) into.add(rCol);
+    } else if (node.kind === "in" && node.values.length === 1) {
+      const col = columnOf(node.arg);
+      const val = node.values[0]!;
+      if (col !== undefined && !(val.kind === "param" && val.many) && fixed(val)) into.add(col);
+    }
+  }
 }
 
 /** Whether a criterion bounds `column` from above by something no row decides: `column ≤ x`, `<` or `=`, under any number of `and`. */
@@ -264,18 +357,30 @@ function fixed(root: Node): boolean {
 const latest = (measures: readonly Named[], column: string): string | undefined =>
   measures.find(([, m]) => m.kind === "agg" && m.kernel === "max" && !m.where && columnOf(m.args[0]) === column)?.[0];
 
+/** Companion and qualifier columns on `measure` must be either grouped or pinned when aggregating values (§8.1, `E-ROLE`). */
+export function checkCompanions(name: string, column: string, measure: Measure, allowedCols: ReadonlySet<string>): void {
+  for (const companion of companionCols(measure)) {
+    if (!allowedCols.has(companion)) {
+      fail("E-ROLE", `Measure ${quote(name)} aggregates ${quote(column)}, whose companion column ${quote(companion)} is neither a group key nor pinned to a single value.`);
+    }
+  }
+}
+
 /** A measure aggregated against its kind does not compile (§8.1, `E-ROLE`). */
-function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure, instant: boolean): void {
+function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure, instant: boolean, allowedCols: ReadonlySet<string>): void {
+  if (measure.kind === "nonAdditive" && /^(sum|mean|ewm|wavg)$/.test(kernel)) {
+    fail("E-ROLE", `Measure ${quote(name)} cannot apply ${kernel}() to column ${quote(column)}, which is non-additive${measure.reason ? ` (${measure.reason})` : ""}.`);
+  }
   // A level summed at one instant, the event time a group key, is a total across entities, and carries no role (decision 0057).
   if (measure.kind === "snapshot" && kernel === "sum" && !instant) fail("E-ROLE", `Measure ${quote(name)} sums snapshot column ${quote(column)}: snapshots can only be summed at a single instant (with eventTime in the group keys).`);
-  if (measure.kind !== "ratio" || !/^(sum|mean|ewm|wavg)$/.test(kernel)) return;
-  // Weighted by its denominator, the average of a ratio is the sum of its numerator over the sum of its denominator.
-  if (kernel === "wavg" && columnOf(weight) === measure.denominator) return;
-  fail("E-ROLE", `Measure ${quote(name)} cannot apply ${kernel}() to ratio column ${quote(column)} (${quote(measure.numerator)} / ${quote(measure.denominator)}).`);
+  if (measure.kind === "ratio" && /^(sum|mean|ewm|wavg)$/.test(kernel) && !(kernel === "wavg" && columnOf(weight) === measure.denominator)) {
+    fail("E-ROLE", `Measure ${quote(name)} cannot apply ${kernel}() to ratio column ${quote(column)} (${quote(measure.numerator)} / ${quote(measure.denominator)}).`);
+  }
+  if (!/^(count|nunique)$/.test(kernel)) checkCompanions(name, column, measure, allowedCols);
 }
 
 /** Check every `agg` leaf inside `root` against `measures` for `E-ROLE` (§8.1, decision 0090). */
-function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measure>, instant: boolean): void {
+function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measure>, instant: boolean, allowedCols: ReadonlySet<string>): void {
   if (!measures.size) return;
   const todo: unknown[] = [root];
   const seen = new WeakSet<object>();
@@ -289,7 +394,12 @@ function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measu
       const [arg, weight] = n.args;
       const column = columnOf(arg);
       const of = column === undefined ? undefined : measures.get(column);
-      if (of) admit(name, n.kernel, weight, column!, of, instant);
+      if (of) admit(name, n.kernel, weight, column!, of, instant, allowedCols);
+      else if (n.kernel === "sum" && arg?.kind === "bin" && !/^(count|nunique)$/.test(n.kernel)) {
+        const leaves: string[] = [];
+        const comp = additive(arg, measures, leaves);
+        if (comp && leaves.length) checkCompanions(name, leaves[0]!, comp, allowedCols);
+      }
       continue;
     }
     for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
@@ -297,7 +407,7 @@ function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measu
 }
 
 /** Check every `window` expression inside a projection for `E-ROLE` (§8.1, decision 0090). */
-function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string, Measure>, eventTime: string | undefined): void {
+function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string, Measure>, eventTime: string | undefined, pinned: ReadonlySet<string>): void {
   if (!measures.size) return;
   const todo: unknown[] = [root];
   const seen = new WeakSet<object>();
@@ -309,8 +419,9 @@ function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string
     if (n.kind === "lambda") continue;
     if (n.kind === "window") {
       // Snapshot sum is admitted at one instant only: over({ by }) partitioned on eventTime (decision 0057, 0090).
-      const instant = n.scope.kind === "over" && eventTime !== undefined && n.scope.by.some((b) => columnOf(b) === eventTime);
-      checkAggs(name, n.body, measures, instant);
+      const byCols = n.scope.kind === "over" ? n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined) : [];
+      const instant = n.scope.kind === "over" && eventTime !== undefined && byCols.includes(eventTime);
+      checkAggs(name, n.body, measures, instant, new Set<string>([...pinned, ...byCols]));
       continue;
     }
     for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
@@ -361,27 +472,34 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     drops.push(lost("appendOnly", verb, "Aggregated groups can change as new rows arrive."));
   }
   const before = new Map(roles.measures ?? []);
+  const allowedCols = new Set<string>([...kept.keys(), ...from.pinned]);
   const carried = new Set<string>();
   const measures: (readonly [string, Measure])[] = [];
   for (const [name, m] of node.measures) {
-    checkAggs(name, m, before, asKey);
+    checkAggs(name, m, before, asKey, allowedCols);
     if (m.kind !== "agg") continue;
     const [arg] = m.args;
     const column = columnOf(arg);
     const of = column === undefined ? undefined : before.get(column);
     const leaves: string[] = [];
     const sum = m.kernel === "sum" && !m.distinct && arg ? additive(arg, before, leaves) : undefined;
-    const level = of?.kind === "snapshot" && /^(mean|first|last)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? moved(of, of.entityKey.map((key) => kept.get(key)!)) : undefined;
+    const level = of?.kind === "snapshot" && /^(mean|first|last)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? of : undefined;
     if (level) leaves.push(column!);
-    if (!sum && !level) continue;
-    measures.push(Object.freeze([name, (sum ?? level)!] as const));
+    const keptMeasure = sum ?? level;
+    if (!keptMeasure) continue;
+    measures.push(Object.freeze([name, carriedMeasure(keptMeasure, kept)] as const));
     // It rests on inference alone where everything it is made of does.
     if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     for (const leaf of leaves) carried.add(leaf);
   }
   for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "Not preserved by any output measure (additive measures require sum(); snapshots require mean(), first(), or last() grouped by their entityKey).", column));
   out.measures = Object.freeze(measures);
-  return after(from, verb, out, inferred, drops);
+  const nextPinned = new Set<string>();
+  for (const c of from.pinned) {
+    const mapped = kept.get(c);
+    if (mapped !== undefined) nextPinned.add(mapped);
+  }
+  return after(from, verb, out, inferred, drops, from.bounded, from.folded, nextPinned);
 }
 
 function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb: number): Facts {
@@ -392,7 +510,7 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
   const assigned = new Set<string>();
   const before = new Map(from.roles.measures ?? []);
   for (const [name, value] of node.exprs) {
-    checkWindowRoles(name, value, before, from.roles.eventTime);
+    checkWindowRoles(name, value, before, from.roles.eventTime, from.pinned);
     const column = columnOf(value);
     if (!select) {
       if (column !== name) assigned.add(name);
@@ -417,7 +535,12 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
     if (at >= 0) drops.splice(at, 1);
   }
   if (measures.size) out.measures = listOf(measures);
-  return after(from, verb, out, inferred, drops);
+  const nextPinned = new Set<string>();
+  for (const c of from.pinned) {
+    const mapped = select ? kept.get(c) : assigned.has(c) ? undefined : c;
+    if (mapped !== undefined) nextPinned.add(mapped);
+  }
+  return after(from, verb, out, inferred, drops, from.bounded, from.folded, nextPinned);
 }
 
 const sameVal = (a: unknown, b: unknown): boolean => canonicalText(a ?? null) === canonicalText(b ?? null);
@@ -482,13 +605,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
           const name = side === "left" ? col : rTo(col);
           const remap = (c: string): string => (side === "left" ? c : rTo(c));
           const m = val as Measure;
-          kept.set(
-            name,
-            kind !== "measures" ? val
-            : m.kind === "ratio" ? Object.freeze({ ...m, numerator: remap(m.numerator), denominator: remap(m.denominator) })
-            : m.kind === "snapshot" ? Object.freeze({ ...m, entityKey: Object.freeze(m.entityKey.map(remap)) })
-            : val,
-          );
+          kept.set(name, kind !== "measures" ? val : moved(m, beside(m).map(remap)));
           if (facts.inferred.has(mark(kind, col))) fInf.add(mark(kind, name));
         }
       }
@@ -505,7 +622,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
       }
       (fOut as Record<string, unknown>)[kind] = listOf(kept);
     }
-    return after(left, verb, fOut, fInf, fDrops, left.bounded && right.bounded, left.folded || right.folded);
+    return after(left, verb, fOut, fInf, fDrops, left.bounded && right.bounded, left.folded || right.folded, new Set());
   }
   if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) if (!(later && key === "knownAt")) go(key, "Both sides declare row availability; the joined row is available at the later of the two timestamps, which neither single column represents.");
   go("lateness", "New rows arriving on the right side can add or modify joined rows for any eventTime.");
@@ -540,7 +657,14 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     }
     (out as Record<string, unknown>)[key] = listOf(list);
   }
-  return after(left, verb, out, inferred, drops, left.bounded && (!later || right.bounded), left.folded || right.folded);
+  const nextPinned = new Set(left.pinned);
+  if (node.how === "inner" && !asof) {
+    for (const c of right.pinned) {
+      const mapped = there(c) ?? (node.on.includes(c) ? c : undefined);
+      if (mapped !== undefined) nextPinned.add(mapped);
+    }
+  }
+  return after(left, verb, out, inferred, drops, left.bounded && (!later || right.bounded), left.folded || right.folded, nextPinned);
 }
 
 /** The roles of a union: each where every input has it, and the same (§8.1). */
@@ -580,7 +704,7 @@ function union(inputs: readonly Facts[], verb: number): Facts {
     drops.push(lost(key, verb, "Requires eventTime, which is not present in the union result.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
     delete out[key];
   }
-  return after(first, verb, out, inferred, drops, inputs.every((input) => input.bounded), inputs.some((input) => input.folded));
+  return after(first, verb, out, inferred, drops, inputs.every((input) => input.bounded), inputs.some((input) => input.folded), new Set());
 }
 
 /**
@@ -592,9 +716,9 @@ function union(inputs: readonly Facts[], verb: number): Facts {
 export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: string) => boolean = () => false, once = false): Facts {
   const from = inputs[0]!;
   const verb = from.verb + 1;
-  // Nothing in, nothing out: only a declaration and a bucket make a role where there was none. A frame with no role is
+  // Nothing in, nothing out: only a declaration, filter (which can pin columns), and bucket make facts where there were none. A frame with no role is
   // folded all the same by a pick of the latest row, for the `knownAt` it may be given later.
-  if (inputs.every((input) => input.roles === NO_ROLES) && node.kind !== "annotate" && !(node.kind === "aggregate" && node.bucket)) {
+  if (inputs.every((input) => input.roles === NO_ROLES && input.pinned.size === 0) && node.kind !== "annotate" && node.kind !== "filter" && !(node.kind === "aggregate" && node.bucket)) {
     return { ...from, folded: node.kind === "latestBy" || inputs.some((input) => input.folded), verb };
   }
   /** Without `appendOnly` and `lateness`, where a verb can change or remove a row of any event time as rows arrive; folded too, where it folds. */
@@ -607,19 +731,23 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
   switch (node.kind) {
     case "filter": {
       const known = from.roles.knownAt && !from.roles.knownAt.offset ? from.roles.knownAt.column : undefined;
-      return { ...from, bounded: from.bounded || (known !== undefined && node.predicates.some((predicate) => bounds(predicate, known))), verb };
+      const pinned = new Set(from.pinned);
+      for (const predicate of node.predicates) collectPinned(predicate, pinned);
+      return { ...from, bounded: from.bounded || (known !== undefined && node.predicates.some((predicate) => bounds(predicate, known))), pinned, verb };
     }
     case "project":
       return project(node, from, verb);
     case "drop": {
       const gone = new Set(node.names);
       const made = carry(from, verb, (column) => (gone.has(column) ? undefined : column), (column) => `${quote(column)} is dropped.`);
-      return after(from, verb, made.out, made.inferred, made.drops);
+      const pinned = new Set([...from.pinned].filter((c) => !gone.has(c)));
+      return after(from, verb, made.out, made.inferred, made.drops, from.bounded, from.folded, pinned);
     }
     case "rename": {
       const to = new Map(node.pairs);
       const made = carry(from, verb, (column) => to.get(column) ?? column, () => "");
-      return after(from, verb, made.out, made.inferred, made.drops);
+      const pinned = new Set([...from.pinned].map((c) => to.get(c) ?? c));
+      return after(from, verb, made.out, made.inferred, made.drops, from.bounded, from.folded, pinned);
     }
     case "aggregate":
       return aggregate(node, from, verb);

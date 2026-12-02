@@ -35,6 +35,7 @@ read_overflow_mode
 result_rows
 send_progress_in_http_headers
 sql_compatible_division_for_integers
+transform_null_in
 toUInt8
 uniqExact
 uniqExactIf

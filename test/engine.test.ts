@@ -466,16 +466,18 @@ test("S27 [fixture]: grouping by Nullable isIn() (literal empty, bound empty, or
     const table = of(name);
     const written = table.assign((r) => ({ b: r.n.isIn([]) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
     const bound = table.assign((r) => ({ b: r.n.isIn(param("l")) })).groupBy("b").agg((r) => ({ s: r.n.sum(), k: count() }));
-    // The guard as the printer writes it: no operand that decides it alone, so nothing folds (decision 0040).
-    assert.match(written.sql().sql, /GROUP BY \(\(_chdf_0\.`n` IN \{_chdf_p0:Array\(Int8\)\}\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Int8\)\}\)\)\)$/);
+    // The guard as the printer writes it: no operand that decides it alone, so nothing folds (decision 0040, #145).
+    assert.match(written.sql().sql, /GROUP BY \(\(\(_chdf_0\.`n` IN \{_chdf_p0:Array\(Int8\)\}\) OR \(isNull\(_chdf_0\.`n`\) AND NULL\)\) AND materialize\(notEmpty\(\{_chdf_p0:Array\(Int8\)\}\)\)\)$/);
     for (const enable_analyzer of both) {
-      // transform_null_in would make NULL IN [2] false, where S27 says NULL (#145): held at the server's default here, by name.
-      const settings = { enable_analyzer, transform_null_in: 0 };
-      const empty = due ? [{ b: "false", s: "5", k: "3" }] : [];
-      assert.deepEqual(db.run(written, settings), empty, `${name}: the written empty list, analyzer ${enable_analyzer}`);
-      assert.deepEqual(db.run(bound.bind({ l: [] }), settings), empty, `${name}: a list bound empty, analyzer ${enable_analyzer}`);
-      const holding = due ? [{ b: "false", s: "3", k: "1" }, { b: "true", s: "2", k: "1" }, { b: null, s: "0", k: "1" }] : [];
-      assert.deepEqual(byKey(db.run(bound.bind({ l: [2] }), settings)), byKey(holding), `${name}: a list bound to [2], analyzer ${enable_analyzer}`);
+      for (const transform_null_in of both) {
+        // Guard holds S27 semantics under both transform_null_in = 0 and transform_null_in = 1 (#145).
+        const settings = { enable_analyzer, transform_null_in };
+        const empty = due ? [{ b: "false", s: "5", k: "3" }] : [];
+        assert.deepEqual(db.run(written, settings), empty, `${name}: the written empty list, analyzer ${enable_analyzer}, transform_null_in ${transform_null_in}`);
+        assert.deepEqual(db.run(bound.bind({ l: [] }), settings), empty, `${name}: a list bound empty, analyzer ${enable_analyzer}, transform_null_in ${transform_null_in}`);
+        const holding = due ? [{ b: "false", s: "3", k: "1" }, { b: "true", s: "2", k: "1" }, { b: null, s: "0", k: "1" }] : [];
+        assert.deepEqual(byKey(db.run(bound.bind({ l: [2] }), settings)), byKey(holding), `${name}: a list bound to [2], analyzer ${enable_analyzer}, transform_null_in ${transform_null_in}`);
+      }
     }
   }
 });
@@ -1401,35 +1403,51 @@ test("S27 [fixture]: parenthesized OR chains of float eq() are not rewritten by 
   assert.deepEqual(flat, [{ ks: onOldAnalyzer() ? "[4,5,6,7]" : "[5,6,7]" }]);
 });
 
-test("S27 [fixture]: empty isIn() returns false even for NULL (so negated keeps all rows), while non-empty isIn() returns NULL for NULL", () => {
-  db.exec("CREATE TABLE market.nulls110 (k UInt8, v Nullable(Int32)) ENGINE = Memory");
-  db.exec("INSERT INTO market.nulls110 VALUES (1, NULL), (2, 1), (3, 2)");
-  const nulls = tableRef("market", "nulls110", { k: t.UInt8, v: t.Nullable(t.Int32) });
-  // The control: the server's IN of an empty bound list is NULL for NULL, so NOT of it drops the row.
+test("S27 [fixture]: empty isIn() returns false even for NULL (so negated keeps all rows), while non-empty isIn() returns NULL for NULL under both transform_null_in settings (#145)", () => {
+  db.exec("CREATE TABLE market.nulls110 (k UInt8, v Nullable(Int32), s LowCardinality(Nullable(String))) ENGINE = Memory");
+  db.exec("INSERT INTO market.nulls110 VALUES (1, NULL, NULL), (2, 1, 'a'), (3, 2, 'b')");
+  const nulls = tableRef("market", "nulls110", { k: t.UInt8, v: t.Nullable(t.Int32), s: t.LowCardinality(t.Nullable(t.String)) });
+  // The control: the server's IN of an empty bound list is NULL for NULL, and under transform_null_in = 1 NULL IN (1) becomes false.
   assert.deepEqual(db.query("SELECT groupArray(ifNull(toString(v IN {l:Array(Int32)}), 'NULL')) AS is_in FROM (SELECT v FROM market.nulls110 ORDER BY k)", { l: "[]" }), [{ is_in: "['NULL','0','0']" }]);
-  const shown = (list: number[], enable_analyzer: 0 | 1) => {
+  assert.deepEqual(db.query("SELECT groupArray(ifNull(toString(v IN (1)), 'NULL')) AS is_in FROM (SELECT v FROM market.nulls110 ORDER BY k)", undefined, { transform_null_in: "1" }), [{ is_in: "['0','1','0']" }]);
+  const shown = (list: number[], settings: Record<string, number>) => {
     const frame = nulls.select((r) => ({ k: r.k, written: r.v.isIn(list), bound: r.v.isIn(param("l")) })).bind({ l: list }).sortBy("k");
-    return db.run(frame, { enable_analyzer }).map((row) => `${row["written"] ?? "NULL"} ${row["bound"] ?? "NULL"}`);
+    return db.run(frame, settings).map((row) => `${row["written"] ?? "NULL"} ${row["bound"] ?? "NULL"}`);
   };
-  const kept = (list: number[], enable_analyzer: 0 | 1) => db.run(nulls.filter((r) => r.v.isIn(param("l")).not()).bind({ l: list }).select("k"), { enable_analyzer }).map((row) => row["k"]).sort();
+  const kept = (list: number[], settings: Record<string, number>) => db.run(nulls.filter((r) => r.v.isIn(param("l")).not()).bind({ l: list }).select("k"), settings).map((row) => row["k"]).sort();
+  const keptWritten = (list: number[], settings: Record<string, number>) => db.run(nulls.filter((r) => r.v.isIn(list).not()).select("k"), settings).map((row) => row["k"]).sort();
   for (const enable_analyzer of both) {
-    // Empty, written or bound, the list is a parameter sent empty, guarded beside a value that can be NULL: false, never NULL (decision 0040, #78).
-    assert.deepEqual(shown([], enable_analyzer), ["false false", "false false", "false false"]);
-    assert.deepEqual(shown([1], enable_analyzer), ["NULL NULL", "true true", "false false"]);
-    assert.deepEqual(kept([], enable_analyzer), ["1", "2", "3"]);
-    assert.deepEqual(kept([1], enable_analyzer), ["3"]);
-    // Left for whoever runs it, the list is the same criterion behind its flag.
-    const late = nulls.filter((r) => r.v.isIn(param.optional("l")).not()).select("k");
-    assert.deepEqual(db.run(late, { enable_analyzer }, setParams(late, { l: [] })).map((row) => row["k"]).sort(), ["1", "2", "3"]);
-    // S26 around the guard, on a value that can be NULL: omitted, the criterion is gone and every row stays, beside an and and under a
-    // not alike; given, it is the guarded list. v is NULL, 1, 2 for k 1, 2, 3.
-    const flagged = nulls.filter((r) => r.v.isIn(param.optional("l"))).select("k");
-    const rows = (frame: typeof late, values: Record<string, unknown>) => db.run(frame, { enable_analyzer }, setParams(frame, values)).map((row) => row["k"]).sort();
-    assert.deepEqual(rows(flagged, {}), ["1", "2", "3"]);
-    assert.deepEqual(rows(flagged, { l: [] }), []);
-    assert.deepEqual(rows(flagged, { l: [1] }), ["2"]);
-    assert.deepEqual(rows(late, {}), ["1", "2", "3"]);
-    assert.deepEqual(rows(late, { l: [1] }), ["3"]);
+    for (const transform_null_in of both) {
+      const settings = { enable_analyzer, transform_null_in };
+      // Empty, written or bound, the list is a parameter sent empty, guarded beside a value that can be NULL: false, never NULL (decision 0040, #78).
+      assert.deepEqual(shown([], settings), ["false false", "false false", "false false"]);
+      assert.deepEqual(shown([1], settings), ["NULL NULL", "true true", "false false"]);
+      assert.deepEqual(kept([], settings), ["1", "2", "3"]);
+      assert.deepEqual(kept([1], settings), ["3"]);
+      assert.deepEqual(keptWritten([], settings), ["1", "2", "3"]);
+      assert.deepEqual(keptWritten([1], settings), ["3"]);
+      // Compound nullable expression & LowCardinality(Nullable(String)) under transform_null_in (#145).
+      assert.deepEqual(
+        db.run(nulls.filter((r) => r.v.add(0).isIn([1]).not()).select("k"), settings).map((r) => r["k"]).sort(),
+        ["3"],
+      );
+      assert.deepEqual(
+        db.run(nulls.filter((r) => r.s.isIn(["a"]).not()).select("k"), settings).map((r) => r["k"]).sort(),
+        ["3"],
+      );
+      // Left for whoever runs it, the list is the same criterion behind its flag.
+      const late = nulls.filter((r) => r.v.isIn(param.optional("l")).not()).select("k");
+      assert.deepEqual(db.run(late, settings, setParams(late, { l: [] })).map((row) => row["k"]).sort(), ["1", "2", "3"]);
+      // S26 around the guard, on a value that can be NULL: omitted, the criterion is gone and every row stays, beside an and and under a
+      // not alike; given, it is the guarded list. v is NULL, 1, 2 for k 1, 2, 3.
+      const flagged = nulls.filter((r) => r.v.isIn(param.optional("l"))).select("k");
+      const rows = (frame: typeof late, values: Record<string, unknown>) => db.run(frame, settings, setParams(frame, values)).map((row) => row["k"]).sort();
+      assert.deepEqual(rows(flagged, {}), ["1", "2", "3"]);
+      assert.deepEqual(rows(flagged, { l: [] }), []);
+      assert.deepEqual(rows(flagged, { l: [1] }), ["2"]);
+      assert.deepEqual(rows(late, {}), ["1", "2", "3"]);
+      assert.deepEqual(rows(late, { l: [1] }), ["3"]);
+    }
   }
 });
 

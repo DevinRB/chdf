@@ -180,6 +180,15 @@ const BUCKET = shape(
   { on: 1, every: length("kind,ns", "kind,months"), label: among(...LABELS), fill: shape({ policy: among(...FILLS) }, { stalenessCap: FIXED }, (made: { policy: string; stalenessCap?: unknown }) => void (made.policy === "none" && made.stalenessCap && refuse("stalenessCap requires a fill policy other than 'none'"))) },
   { tz: (value) => tzName(string(value)) },
 );
+const positiveNumber = (value: unknown): unknown => ((number(value) as number) > 0 ? value : wrong(value, "a positive number"));
+const MEASURE_COMMON = {
+  unit: text,
+  currency: text,
+  currencyColumn: id,
+  unitColumn: id,
+  qualifiedBy: { l: id, c: true as const },
+  unitMultiplier: positiveNumber,
+};
 /** Roles as `withRoles` takes them and as an `annotate` node holds them (contracts: `Roles`). Every column name is a name (L8). */
 const ROLE: Record<string, Type> = {
   entityKeys: { l: id, c: true },
@@ -330,9 +339,10 @@ export const TABLES: readonly Record<string, Shape>[] = [
     shift: shape({ arg: 1, n: integer, by: { l: 1 }, orderBy: order }),
   }),
   nodes({
-    additive: shape({}, { unit: text, currency: text }),
-    ratio: shape({ numerator: id, denominator: id }, { scale: number }),
-    snapshot: shape({ entityKey: { l: id, c: true } }, { unit: text }),
+    additive: shape({}, MEASURE_COMMON),
+    ratio: shape({ numerator: id, denominator: id }, { scale: number, currencyColumn: id, unitColumn: id, qualifiedBy: { l: id, c: true as const }, unitMultiplier: positiveNumber }),
+    snapshot: shape({ entityKey: { l: id, c: true as const } }, MEASURE_COMMON),
+    nonAdditive: shape({}, { reason: text, ...MEASURE_COMMON }),
   }),
   nodes({
     unique: shape({ keys: { l: id, c: true } }, undefined, (made: { keys: unknown[] }) => void some(made.keys, "unique law keys")),

@@ -227,7 +227,8 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       }
       // Its roles are read here too: one that names a column the table does not have describes another table, and one
       // that only a person can say was not inferred (spec §8.5).
-      const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|measures|dimensions)$/.test(key)) ?? (table.roles.inferred.measures?.some(([, measure]) => measure.kind !== "additive") ? "ratio or snapshot measure" : undefined);
+      const badMeasure = table.roles.inferred.measures?.find(([, measure]) => measure.kind !== "additive")?.[1];
+      const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|measures|dimensions)$/.test(key)) ?? (badMeasure ? (badMeasure.kind === "nonAdditive" ? "non-additive measure" : "ratio or snapshot measure") : undefined);
       if (said) refuse(`table ${JSON.stringify(table.table)} has inferred role ${said}, which cannot be inferred`);
       const why = declareRoles(cols, names, table.roles);
       if (why) refuse(`table ${JSON.stringify(table.table)}: ${why}`);

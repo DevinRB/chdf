@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, count, loadPlan, rolesOf, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, count, loadPlan, param, rolesOf, t, tableRef } from "../src/index.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
 import { applySteps, generateCase, rng, tableOf } from "./generate.ts";
@@ -628,4 +628,116 @@ test("§8.1 [property]: inserting withRoles() anywhere in a generated plan leave
   const declared = frame.withRoles({ eventTime: "ts", lateness: hour, assumedLag: hour, measures: [["x", { kind: "additive" }]] });
   assert.equal(declared.filter((r) => r.x.gt(1)).sql().sql, frame.filter((r) => r.x.gt(1)).sql().sql);
   assert.deepEqual([TRADES.length, QUOTES.length], [12, 8]);
+});
+
+test("CORE 0015 (§8, §8.1): nonAdditive rejects sum/mean/ewm/wavg and allows min/max/first/last/count/nunique", () => {
+  const f = tableRef("m", "bonds", { id: t.String, ts: t.DateTime64(3, "UTC"), spread: t.Float64, wt: t.Float64, seq: t.UInt64 })
+    .withRoles({
+      eventTime: "ts",
+      tieBreakSeq: "seq",
+      entityKeys: ["id"],
+      measures: [["spread", { kind: "nonAdditive", reason: "credit spread", unit: "bps" }]],
+    });
+
+  for (const [label, run] of [
+    ["sum", () => f.agg((r) => ({ x: r.spread.sum() }))],
+    ["mean", () => f.agg((r) => ({ x: r.spread.mean() }))],
+    ["ewm", () => f.agg((r) => ({ x: r.spread.ewm({ halflife: "1d" }) }))],
+    ["wavg", () => f.agg((r) => ({ x: r.spread.wavg(r.wt) }))],
+    ["groupBy sum", () => f.groupBy("id").agg((r) => ({ x: r.spread.sum() }))],
+    ["window sum", () => f.select((r) => ({ x: r.spread.sum().over({ by: "id" }) }))],
+  ] as const) {
+    const err = refusal(run);
+    assert.equal(err?.code, "E-ROLE", label);
+    assert.match(err!.message, /non-additive \(credit spread\)/, label);
+  }
+
+  assert.doesNotThrow(() => f.groupBy("id").agg((r) => ({ lo: r.spread.min(), hi: r.spread.max(), f0: r.spread.first(), f1: r.spread.last(), n: r.spread.count(), u: r.spread.nunique() })));
+  assert.doesNotThrow(() => f.distinct());
+  assert.doesNotThrow(() => f.join(f, { on: "id", expect: "1:1" }));
+  assert.match(
+    refusal(() => catalog(snapshot({ inferred: { measures: [["spread", { kind: "nonAdditive" }]] }, annotated: {} }, NONE)))!.message,
+    /has inferred role non-additive measure, which cannot be inferred/,
+  );
+});
+
+test("CORE 0015 (§8, §8.1): companion columns (currencyColumn, unitColumn, qualifiedBy) propagate and enforce grouping or single-value pinning; unitMultiplier checks additive combinations", () => {
+  const base = tableRef("m", "flows", {
+    entity: t.String,
+    ccy: t.String,
+    uom: t.String,
+    basis: t.String,
+    amt: t.Float64,
+    fee: t.Float64,
+    feeB: t.Float64,
+    nav: t.Float64,
+    w: t.Float64,
+  }).withRoles({
+    entityKeys: ["entity"],
+    measures: [
+      ["amt", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1 }],
+      ["fee", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1 }],
+      ["feeB", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1000 }],
+      ["nav", { kind: "snapshot", entityKey: ["entity"], currency: "USD", qualifiedBy: ["basis"] }],
+    ],
+  });
+
+  // 1. Companion columns propagate across select, assign, rename, and join, and drop measure when dropped.
+  assert.deepEqual(base.select("entity", "ccy", "uom", "basis", "amt").roles().roles.measures, [["amt", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1 }]]);
+  const renamed = base.rename({ ccy: "curr", basis: "accounting" });
+  assert.deepEqual(renamed.roles().roles.measures?.find(([k]) => k === "amt")?.[1], { kind: "additive", currencyColumn: "curr", unitColumn: "uom", qualifiedBy: ["accounting"], unitMultiplier: 1 });
+  assert.equal(base.drop("ccy").roles().roles.measures?.find(([k]) => k === "amt"), undefined);
+  assert.ok(base.drop("ccy").roles().dropped.some((d) => d.role === "measures" && d.column === "amt"));
+
+  const joined = base.join(base.select("entity", "ccy", "uom", "basis", "amt"), { on: "entity", expect: "1:1", suffix: "_r" });
+  const rMeasure = joined.roles().roles.measures?.find(([k]) => k === "amt_r")?.[1];
+  assert.deepEqual(rMeasure, { kind: "additive", currencyColumn: "ccy_r", unitColumn: "uom_r", qualifiedBy: ["basis_r"], unitMultiplier: 1 });
+
+  // 2. unitMultiplier compatibility in additive combinations.
+  const sameScale = base.assign((r) => ({ net: r.amt.add(r.fee) }));
+  assert.deepEqual(sameScale.roles().roles.measures?.find(([k]) => k === "net")?.[1], { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1 });
+  const diffScale = base.assign((r) => ({ mixed: r.amt.add(r.feeB) }));
+  assert.equal(diffScale.roles().roles.measures?.find(([k]) => k === "mixed"), undefined);
+
+  // 3. Ungrouped and unpinned companion column throws E-ROLE on value aggregations, including windows & composite sums.
+  for (const [label, bad] of [
+    ["agg sum", () => base.agg((r) => ({ total: r.amt.sum() }))],
+    ["groupBy entity", () => base.groupBy("entity").agg((r) => ({ total: r.amt.sum() }))],
+    ["missing basis", () => base.groupBy(["entity", "ccy", "uom"]).agg((r) => ({ total: r.amt.sum() }))],
+    ["composite sum", () => base.groupBy("entity").agg((r) => ({ total: r.amt.add(r.fee).sum() }))],
+    ["snapshot last", () => base.groupBy("entity").agg((r) => ({ endNav: r.nav.last({ orderBy: "entity" }) }))],
+    ["window sum", () => base.select((r) => ({ w: r.amt.sum().over({ by: "entity" }) }))],
+    ["OR filter", () => base.filter((r) => r.ccy.eq("USD").or(r.ccy.eq("EUR"))).groupBy(["entity", "uom", "basis"]).agg((r) => ({ total: r.amt.sum() }))],
+    ["optional param", () => base.filter((r) => [r.ccy.eq(param.optional("c")), r.uom.eq("units"), r.basis.eq("GAAP")]).groupBy("entity").agg((r) => ({ total: r.amt.sum() }))],
+  ] as const) {
+    assert.equal(refusal(bad)?.code, "E-ROLE", label);
+  }
+
+  // 4. Grouping by all companions OR pinning them via upstream eq (literal or required param) passes and cleans carried measure.
+  const grouped = base.groupBy(["entity", "ccy", "uom", "basis"]).agg((r) => ({ total: r.amt.sum(), endNav: r.nav.last({ orderBy: "entity" }) }));
+  assert.deepEqual(grouped.roles().roles.measures, [
+    ["total", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1 }],
+    ["endNav", { kind: "snapshot", entityKey: ["entity"], currency: "USD", qualifiedBy: ["basis"] }],
+  ]);
+
+  const pinnedLit = base.filter((r) => [r.ccy.eq("USD"), r.uom.eq("units"), r.basis.eq("GAAP")]).groupBy("entity").agg((r) => ({ total: r.amt.sum(), endNav: r.nav.last({ orderBy: "entity" }) }));
+  assert.deepEqual(pinnedLit.roles().roles.measures, [
+    ["total", { kind: "additive", unitMultiplier: 1 }],
+    ["endNav", { kind: "snapshot", entityKey: ["entity"], currency: "USD" }],
+  ]);
+
+  const pinnedParam = base.filter((r) => [r.ccy.eq(param("c")), r.uom.eq("units"), r.basis.eq("GAAP")]).agg((r) => ({ total: r.amt.sum() }));
+  assert.deepEqual(pinnedParam.roles().roles.measures, [["total", { kind: "additive", unitMultiplier: 1 }]]);
+
+  // 5. Filter before withRoles also tracks pinned columns (step fast-path preserved).
+  const filterFirst = tableRef("m", "raw", { entity: t.String, ccy: t.String, amt: t.Float64 })
+    .filter((r) => r.ccy.eq("USD"))
+    .withRoles({ measures: [["amt", { kind: "additive", currencyColumn: "ccy" }]] })
+    .groupBy("entity")
+    .agg((r) => ({ total: r.amt.sum() }));
+  assert.deepEqual(filterFirst.roles().roles.measures, [["total", { kind: "additive" }]]);
+
+  // 6. count/nunique do not combine values, so companions are not required, and windows with companions in `by` pass.
+  assert.doesNotThrow(() => base.groupBy("entity").agg((r) => ({ n: r.amt.count(), u: r.amt.nunique() })));
+  assert.doesNotThrow(() => base.select((r) => ({ w: r.amt.sum().over({ by: ["entity", "ccy", "uom", "basis"] }) })));
 });

@@ -25,7 +25,7 @@ import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
-import { FRAME_BRAND } from "./semantics.ts";
+import { FRAME_BRAND, registerFramePinned } from "./semantics.ts";
 import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
@@ -226,6 +226,7 @@ export class Fr {
     this.#facts = facts ?? DECLARED.get(cols) ?? NONE;
     this.#proof = proof ?? NO_PROOF;
     this.#exec = exec;
+    registerFramePinned(this, this.#facts.pinned);
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
   }

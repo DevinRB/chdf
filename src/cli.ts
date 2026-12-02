@@ -10,7 +10,7 @@ import { catalog } from "./catalog.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { Fr } from "./frame.ts";
 import { buildDoctorReport } from "./probe.ts";
-import { STATEMENTS, snapshotOf, typesOf, type Row } from "./pull.ts";
+import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { pruneHashes, seal, type SealableQuery } from "./seal.ts";
 import { concatBytes, createDirectTransport } from "./transport.ts";
@@ -125,7 +125,7 @@ const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
-  "  pull   --url <url> [--db <d1,d2>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
+  "  pull   --url <url> [--db <d1,d2>] [--overlay <overlay.json>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
   "  seal   <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
   "  check  <module> [--snapshot <catalog.json>] [--now <iso>]",
   "  doctor --url <url>",
@@ -197,6 +197,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (withheld > 0) {
         warnings.push(`Note: server withheld CREATE TABLE definitions for ${withheld} table(s); constraints were not read for those tables.`);
       }
+      if (flags["overlay"] === true) fail("E-TYPE", "chdf pull --overlay requires a file path.");
+      const overlayPath = strFlag(flags, "overlay");
+      const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
       const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
       const snapshot = snapshotOf({
         serverVersion,
@@ -204,6 +207,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         tables,
         columns,
         ...(functions ? { functions, ...(combinators ? { combinators } : {}) } : {}),
+        ...(overlay?.annotations ? { annotations: overlay.annotations } : {}),
+        ...(overlay?.semantics ? { semantics: overlay.semantics } : {}),
         stats: flags["no-stats"] !== true,
       });
       const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
