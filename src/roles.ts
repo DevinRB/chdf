@@ -64,11 +64,14 @@ const lost = (role: Key, verb: number, reason: string, column?: string): RoleDro
 const listOf = <T>(list: ReadonlyMap<string, T>): readonly (readonly [string, T])[] => Object.freeze([...list].map((pair) => Object.freeze(pair)));
 
 /** Companion and qualifier columns declared on a measure (`currencyColumn`, `unitColumn`, `qualifiedBy`). */
-export const companionCols = (m: Measure): readonly string[] => [
-  ...(m.currencyColumn !== undefined ? [m.currencyColumn] : []),
-  ...(m.unitColumn !== undefined ? [m.unitColumn] : []),
-  ...(m.qualifiedBy ?? []),
-];
+export const companionCols = (m: Measure): readonly string[] =>
+  m.kind === "none"
+    ? []
+    : [
+        ...(m.currencyColumn !== undefined ? [m.currencyColumn] : []),
+        ...(m.unitColumn !== undefined ? [m.unitColumn] : []),
+        ...(m.qualifiedBy ?? []),
+      ];
 
 /** The columns a measure names beside its own. */
 const beside = (m: Measure): readonly string[] => [
@@ -77,6 +80,7 @@ const beside = (m: Measure): readonly string[] => [
 ];
 
 const moved = (m: Measure, to: readonly string[]): Measure => {
+  if (m.kind === "none") return m;
   let i = 0;
   const extra: Record<string, unknown> = {};
   if (m.kind === "ratio") {
@@ -97,6 +101,7 @@ const moved = (m: Measure, to: readonly string[]): Measure => {
 
 /** Remap a measure's entity/companion columns into `kept` keys after aggregation, omitting pinned columns absent from output. */
 function carriedMeasure(m: Measure, kept: ReadonlyMap<string, string>): Measure {
+  if (m.kind === "none") return m;
   const extra: Record<string, unknown> = {};
   let changed = false;
   if (m.kind === "snapshot") {
@@ -186,7 +191,7 @@ function declare(base: Facts, roles: Roles, verb: number): Facts {
       const list = new Map<string, Measure | Dimension>(before[key] ?? []);
       for (const [column, one] of value as readonly (readonly [string, Measure | Dimension])[]) {
         inferred.delete(mark(key, column));
-        if (key === "dimensions" && (one as Dimension).enabled === false) list.delete(column);
+        if ((key === "dimensions" && (one as Dimension).enabled === false) || (key === "measures" && (one as Measure).kind === "none")) list.delete(column);
         else list.set(column, one);
       }
       (out as Record<string, unknown>)[key] = listOf(list);

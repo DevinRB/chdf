@@ -493,4 +493,20 @@ export const questions: readonly Question[] = [
         )
         .sortBy("issue", "pull"),
   },
+  {
+    id: "ci-hindsight",
+    asks: "For each workflow run, how did its trailing 3-run mean compare to the next run's duration in hindsight?",
+    frame: () =>
+      runs
+        .assign((r) => ({
+          prev3_mean_s: r.duration_s.mean().roll({ rows: 3, by: "workflow", orderBy: ["created_at", "id"] }),
+          next_duration_s: r.duration_s.shift(-1, { by: "workflow", orderBy: ["created_at", "id"] }),
+        }))
+        .assign((r) => ({
+          hindsight_delta_s: r.next_duration_s.sub(r.duration_s),
+        }))
+        .select("id", "workflow", "created_at", "duration_s", "prev3_mean_s", "next_duration_s", "hindsight_delta_s")
+        .sortBy("workflow", "created_at", "id")
+        .expect(law.causal({ allowLookahead: ["next_duration_s", "hindsight_delta_s"] })),
+  },
 ];

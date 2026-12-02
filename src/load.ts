@@ -343,11 +343,21 @@ export const TABLES: readonly Record<string, Shape>[] = [
     ratio: shape({ numerator: id, denominator: id }, { scale: number, currencyColumn: id, unitColumn: id, qualifiedBy: { l: id, c: true as const }, unitMultiplier: positiveNumber }),
     snapshot: shape({ entityKey: { l: id, c: true as const } }, MEASURE_COMMON),
     nonAdditive: shape({}, { reason: text, ...MEASURE_COMMON }),
+    none: shape({}),
   }),
   nodes({
     unique: shape({ keys: { l: id, c: true } }, undefined, (made: { keys: unknown[] }) => void some(made.keys, "unique law keys")),
     notNull: shape({ columns: { l: id, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "notNull law columns")),
-    causal: shape({ granularity: among(...GRANULARITIES) }),
+    causal: shape({ granularity: among(...GRANULARITIES) }, { allowLookahead: { l: id, c: true } }, (made: { allowLookahead?: string[] }) => {
+      if (made.allowLookahead !== undefined) {
+        some(made.allowLookahead, "causal law allowLookahead");
+        for (let i = 1; i < made.allowLookahead.length; i++) {
+          if (!(made.allowLookahead[i - 1]! < made.allowLookahead[i]!)) {
+            refuse("causal law allowLookahead must be sorted without duplicates");
+          }
+        }
+      }
+    }),
   }),
   nodes({
     // A window over elapsed time on one column, or over a count of rows: the fields of the one, or of the other.

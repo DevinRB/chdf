@@ -611,15 +611,24 @@ assert<Equal<typeof snapshot.snapshotVersion, "0.5">>();
 const guarded = bars
   .expect(law.unique("symbol", "ts"))                 // proved: these are the bucket and its key
   .expect(law.notNull("vwap"), { check: true })       // nullable statically, so checked at run time
-  .expect(law.causal(), { assume: true });            // recorded in the ledger, unverified
+  .expect(law.causal(), { assume: true })             // recorded in the ledger, unverified
+  .expect(law.causal({ allowLookahead: ["vwap"] }));  // column-scoped hindsight exemption
 
 assert<Equal<typeof guarded, typeof bars>>();
 const verdicts = guarded.ledger().laws.map((l) => l.verdict);
 assert<Equal<typeof verdicts, ("proved" | "checked" | "assumed" | "opaque")[]>>();
 guarded.sql({ now: "2026-10-05T14:40:00Z", rewrites: false }).checks;
+bars.checkCausal({ asOf: "ts", allowLookahead: ["vwap"] });
+bars.withRoles({ measures: [["vwap", { kind: "none" }]] });
 
 // @ts-expect-error a law may only name columns the frame has
 bars.expect(law.unique("symbol", "tz"));
+
+// @ts-expect-error allowLookahead on law.causal may only name columns the frame has
+bars.expect(law.causal({ allowLookahead: ["no_such_col"] }));
+
+// @ts-expect-error allowLookahead on checkCausal may only name columns the frame has
+bars.checkCausal({ allowLookahead: ["no_such_col"] });
 
 async function ownership() {
   const tb = await bars.collect({ verify: "differential" });

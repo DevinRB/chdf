@@ -30,6 +30,8 @@ TS2322  unbranded JSON is not a Plan
 TS2339  a plan has no hash to trust
 TS2322  a v0.4 manifest is rejected by the v0.5 contracts
 TS2345  a law may only name columns the frame has
+TS2345  allowLookahead on law.causal may only name columns the frame has
+TS2322  allowLookahead on checkCausal may only name columns the frame has
 TS2339  unknown table
 TS2339  `.is` lists known values only
 TS2339  a plain string column has no list to complete

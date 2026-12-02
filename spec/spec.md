@@ -747,7 +747,7 @@ This table summarizes `spec/data/verbs.json`, which is the normative table teste
 
 - **Standing propagation.** Preserved roles retain their `inferred` or `annotated` standing (§8). Combined roles (additive sum/difference, agreed `union` roles, and aggregate `measures`/`dimensions` sets) are marked `inferred` only when every constituent role is inferred (`roles().inferred`).
 
-- **Drop reporting.** `roles().dropped` lists every role dropped along the chain: role name, column name (the dropped column if multi-column), 0-based verb index (matching the source map, §10), and a plain-text reason. Join chains follow the left input and union chains follow the first input; drops on right/secondary inputs appear on those frames' own `roles()`. Unadopted right-side join clocks and key roles are reported as dropped at the join. Replacing or retracting a role via `withRoles` (passing `false`, or `{ enabled: false }` for dimensions) is an explicit declaration, not a drop.
+- **Drop reporting.** `roles().dropped` lists every role dropped along the chain: role name, column name (the dropped column if multi-column), 0-based verb index (matching the source map, §10), and a plain-text reason. Join chains follow the left input and union chains follow the first input; drops on right/secondary inputs appear on those frames' own `roles()`. Unadopted right-side join clocks and key roles are reported as dropped at the join. Replacing or retracting a role via `withRoles` (passing `false`, `{ enabled: false }` for dimensions, or `{ kind: "none" }` for measures) is an explicit declaration, not a drop; clearing a measure role via `{ kind: "none" }` leaves the column unroled so exploratory or diagnostic aggregations can bypass `E-ROLE` guards and records an `assumed` entry in `ledger()` (decision 0099).
 
 - **`resample` roles (M2, L12/time, decision 0085).** `resample(every, { on, label }).agg(...)` produces schema `[on, ...by, ...measures]` without extra columns. `eventTime` becomes `on` and `validInterval` becomes `{ column: on, step: every, label }` (representing `[on, on + every)` if left-labelled or `[on - every, on)` if right-labelled), both annotated.
   - If the input had a `knownAt` column, it survives only if projected as a group key or as an unfiltered `max(knownAt)` measure (preserving any `offset` and `collapsed`), and drops otherwise.
@@ -759,13 +759,19 @@ This table summarizes `spec/data/verbs.json`, which is the normative table teste
 
 ### 8.2 `checkCausal`
 
-`checkCausal(frame, { asOf, granularity })` returns `{ ok, assumptions, violations, opaque }`. Relative to declared roles, it verifies:
+`checkCausal(frame, { asOf, granularity, allowLookahead })` returns `{ ok, assumptions, violations, opaque }`. Causality checking is opt-in: look-ahead queries (`shift(-1)`, forward `asofJoin`, whole-sample `over()`) always compile and run normally unless `expect(law.causal())` is asserted. Relative to declared roles, `checkCausal` verifies:
 - no window frame looks ahead past the current row, and no ordered kernel reads forward;
 - every joined input with `knownAt` satisfies $\text{right.knownAt} \le \text{left.asOf}$;
 - every deduplication (`latestBy`, `FINAL`) is bounded by `asOf`;
 - resampled buckets used as join or as-of keys join on bucket end or `knownAt`, not on bucket start label;
 - no whole-sample aggregate feeds a row-level output;
 - under `granularity: "sequence"`, time-range frames are rejected in favor of row frames over a total order, because time-range frames include same-timestamp peers (S17).
+
+**Intentional look-ahead overrides (`allowLookahead`, decision 0099).** For hindsight, oracle, or counterfactual analysis (*"if I had known tomorrow's price, what would I have done differently?"*), callers can pass `allowLookahead: [...]` listing output columns that are explicitly permitted to depend on future rows:
+- Forward taint tracking follows look-ahead origins from column expressions (`select`, `assign`, `agg` measures) and left-row-preserving joins (`left` `asofJoin` and `left` `m:1`/`1:1` `join`) through downstream expressions, renames, unions, and aggregations.
+- Any output column in `allowLookahead` is exempted from look-ahead violations (and recorded in `assumptions`); intermediate tainted columns that feed only exempted outputs and are later dropped cause no violation.
+- Any non-exempt output column that reads a look-ahead column is still reported as a violation. Row-selecting or partitioning operations—`filter`, `groupBy` keys, `resample` buckets, `latestBy`, `distinct`, `limit`/`limitBy` after sorting on a tainted column, and row-filtering or duplicating joins—affect all columns and cannot be exempted by column-level `allowLookahead` (use `expect(law.causal(), { assume: true })` for whole-frame hindsight overrides, or omit `law.causal()`).
+- Opaque nodes (`fn.*`, `aggFn.*`, `sql`, `view`, `rawQuery`) remain listed in `opaque` regardless of `allowLookahead`.
 
 `checkCausal` checks consistency against declared roles; it cannot verify whether those declarations are true of the underlying data, and it lists every opaque node it could not inspect.
 
@@ -777,7 +783,7 @@ Users can assert invariants on a frame, and the compiler tracks how strongly eac
 | :-- | :-- | :-- |
 | `law.unique(...keys)` | Keys cover the group keys of an underlying aggregation, `distinctValues`, `valueCounts`, `latestBy`, `limitBy(1, ...)`, or `distinct`, and no subsequent verb can duplicate rows | Duplicate-row count query |
 | `law.notNull(...columns)` | Static column types are non-nullable | NULL-count query |
-| `law.causal()` | `checkCausal` passes (§8.2) | — |
+| `law.causal(options?)` | `checkCausal(options)` passes (§8.2); when `allowLookahead` is non-empty, the exempted columns are also recorded as an `assumed` ledger entry (decision 0099) | — |
 
 `frame.expect(law)` embeds an `expect` node at that point in the plan (§3.1). Shared and sealed plans retain it, downstream consumers must satisfy it, and subsequent verbs can rely on it (for example, asserting uniqueness mid-chain satisfies `E-ORDER` for a later window, §8.4):
 - Default mode requires the law to be **proved** at compile time, or compilation fails with `E-LAW`.
@@ -788,7 +794,7 @@ Every unproven reliance is recorded in a single **ledger**, readable offline via
 
 | Verdict | Recorded entries |
 | :-- | :-- |
-| assumed | Annotated roles, `assumedLag`, `uniqueOrder`, `tieBreak: "unique"`, join `expect` without `validate`, `.as(type)`, and assumed laws |
+| assumed | Annotated roles, retracted measure roles (`kind: "none"`), `assumedLag`, `uniqueOrder`, `tieBreak: "unique"`, join `expect` without `validate`, `.as(type)`, `allowLookahead` exemptions on `law.causal()`, and assumed laws |
 | opaque | Every `fn`, `aggFn`, and `sql` node |
 | checked | Laws and join validations verified by a runtime query on this execution |
 

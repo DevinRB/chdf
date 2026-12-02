@@ -768,7 +768,10 @@ class Binder {
         if (this.#advice) {
           for (const { law } of node.laws) {
             if (law.kind !== "causal") continue;
-            const res = checkCausalPlan(node.source, scanInfoFrom(this.#sources, DECLARED), { granularity: law.granularity });
+            const res = checkCausalPlan(node.source, scanInfoFrom(this.#sources, DECLARED), {
+              granularity: law.granularity,
+              ...(law.allowLookahead ? { allowLookahead: law.allowLookahead } : {}),
+            });
             for (const lag of res.assumedLags) {
               this.#advice.push(
                 Object.freeze({

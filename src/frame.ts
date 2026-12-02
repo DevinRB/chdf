@@ -260,7 +260,8 @@ export class Fr {
     // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
     const causalCheck =
       node.kind === "expect" && node.laws.some((r) => r.law.kind === "causal")
-        ? (granularity: "time" | "sequence") => checkCausalPlan(node.source, scanInfoFrom(sources, DECLARED), { granularity }).certificate
+        ? (granularity: "time" | "sequence", allowLookahead?: readonly string[]) =>
+            checkCausalPlan(node.source, scanInfoFrom(sources, DECLARED), { granularity, ...(allowLookahead ? { allowLookahead } : {}) }).certificate
         : undefined;
     const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck);
     return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts, proof, exec);
@@ -804,11 +805,21 @@ export class Fr {
    * their canonical text, each once, and an `expect` on an `expect` is one node: one spelling (spec §3.1 rule 4).
    */
   expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): Fr {
-    const given = (spec as { law?: { kind?: unknown; keys?: unknown; columns?: unknown; granularity?: unknown } } | null | undefined)?.law;
+    const given = (spec as { law?: { kind?: unknown; keys?: unknown; columns?: unknown; granularity?: unknown; allowLookahead?: unknown } } | null | undefined)?.law;
     const kind = choice(given?.kind, "Law kind in expect()", "unique", "notNull", "causal");
     const columns = (value: unknown): readonly string[] => Object.freeze(this.#names(value, `law.${kind}`));
+    let allowLookahead: readonly string[] | undefined;
+    if (kind === "causal" && given?.allowLookahead !== undefined) {
+      if (!Array.isArray(given.allowLookahead)) fail("E-TYPE", "law.causal allowLookahead must be an array of column names.");
+      const cols = this.#names(given.allowLookahead, "law.causal allowLookahead", 0);
+      if (cols.length) allowLookahead = Object.freeze([...cols].sort());
+    }
     const law = Object.freeze(
-      kind === "causal" ? { kind, granularity: choice(given!.granularity, "granularity", ...GRANULARITIES) } : kind === "unique" ? { kind, keys: columns(given!.keys) } : { kind, columns: columns(given!.columns) },
+      kind === "causal"
+        ? { kind, granularity: choice(given!.granularity, "granularity", ...GRANULARITIES), ...(allowLookahead ? { allowLookahead } : {}) }
+        : kind === "unique"
+          ? { kind, keys: columns(given!.keys) }
+          : { kind, columns: columns(given!.columns) },
     );
     if (options?.check && options.assume) fail("E-TYPE", "expect takes check or assume, not both.");
     const stated = Object.freeze({ law, atLeast: options?.check ? "checked" : options?.assume ? "assumed" : "proved" });
@@ -903,11 +914,21 @@ export class Fr {
     return frameInfo(this.node, this.cols, this.#sources, this.#facts);
   }
 
-  /** Causal check against declared roles across the full plan tree (spec §8.2; R2 #236). Pure, no network (L10). */
-  checkCausal(options?: { readonly asOf?: unknown; readonly granularity?: unknown }): CausalCertificate {
+  /** Causal check against declared roles across the full plan tree (spec §8.2; R2 #236; decision 0099). Pure, no network (L10). */
+  checkCausal(options?: { readonly asOf?: unknown; readonly granularity?: unknown; readonly allowLookahead?: unknown }): CausalCertificate {
     const asOf = options?.asOf === undefined ? undefined : this.#has(options.asOf).name;
     const granularity = choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES) as "time" | "sequence";
-    return checkCausalPlan(this.node, scanInfoFrom(this.#sources, DECLARED), { ...(asOf === undefined ? {} : { asOf }), granularity }).certificate;
+    let allowLookahead: readonly string[] | undefined;
+    if (options?.allowLookahead !== undefined) {
+      if (!Array.isArray(options.allowLookahead)) fail("E-TYPE", "checkCausal allowLookahead must be an array of column names.");
+      const cols = this.#names(options.allowLookahead, "checkCausal allowLookahead", 0);
+      if (cols.length) allowLookahead = Object.freeze([...cols].sort());
+    }
+    return checkCausalPlan(this.node, scanInfoFrom(this.#sources, DECLARED), {
+      ...(asOf === undefined ? {} : { asOf }),
+      granularity,
+      ...(allowLookahead ? { allowLookahead } : {}),
+    }).certificate;
   }
 
   [INSPECT](): string {
@@ -1034,7 +1055,7 @@ strict(Fr.prototype, {
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity", sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity allowLookahead", sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,
