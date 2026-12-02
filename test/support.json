@@ -18,39 +18,39 @@
     {
       "id": "baseline",
       "versions": [
-        "26.8.49.6"
+        "26.8.52.10"
       ],
       "ran": "nightly",
-      "date": "2026-11-28",
-      "run": "https://github.com/DevinRB/chdf/actions/runs/46125513312",
+      "date": "2026-12-02",
+      "run": "https://github.com/DevinRB/chdf/actions/runs/46775197963",
       "cells": {
         "default": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=1": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
@@ -66,15 +66,27 @@
           "failed": 0,
           "failing": []
         },
+        "join_use_nulls=0": {
+          "status": "pass",
+          "passed": 221,
+          "failed": 0,
+          "failing": []
+        },
+        "join_use_nulls=1": {
+          "status": "pass",
+          "passed": 221,
+          "failed": 0,
+          "failing": []
+        },
         "min_count_to_compile_expression=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         }
@@ -83,63 +95,75 @@
     {
       "id": "newest",
       "versions": [
-        "26.11.4.11"
+        "26.11.7.10"
       ],
       "ran": "nightly",
-      "date": "2026-11-28",
-      "run": "https://github.com/DevinRB/chdf/actions/runs/46125513312",
+      "date": "2026-12-02",
+      "run": "https://github.com/DevinRB/chdf/actions/runs/46775197963",
       "cells": {
         "default": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "aggregate_functions_null_for_empty=1": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "prefer_column_name_to_alias=1": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "sql_compatible_division_for_integers=1": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
+          "failed": 0,
+          "failing": []
+        },
+        "join_use_nulls=0": {
+          "status": "pass",
+          "passed": 221,
+          "failed": 0,
+          "failing": []
+        },
+        "join_use_nulls=1": {
+          "status": "pass",
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "min_count_to_compile_expression=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         },
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0": {
           "status": "pass",
-          "passed": 138,
+          "passed": 221,
           "failed": 0,
           "failing": []
         }

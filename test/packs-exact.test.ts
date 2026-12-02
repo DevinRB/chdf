@@ -11,8 +11,8 @@ import {
   tableRef,
   type Agg,
   type TFloat,
-} from "chdf";
-import { cov, exact, std, var as exactVar, wavg } from "chdf/packs/exact";
+} from "../src/index.ts";
+import { cov, exact, std, var as exactVar, wavg } from "../src/packs/exact.ts";
 import { parseSource, toSource } from "../src/source.ts";
 import { engine } from "./fixture.ts";
 

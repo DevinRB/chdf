@@ -5,6 +5,7 @@
 //   npm run golden            rewrite dogfood/golden/ after an intended change
 
 import { spawn } from "node:child_process";
+import { buildDist } from "./build.ts";
 import { sizeGate, typeCostGate } from "./budgets.ts";
 import { readLaws, readPinned, suite } from "./laws.ts";
 import { specLock } from "./speclock.ts";
@@ -97,6 +98,9 @@ if (unknown.length) throw new Error(`No gate named ${unknown.join(", ")}. Gates:
 const names = wanted.length ? wanted : Object.keys(gates);
 
 const started = performance.now();
+if (names.some((n) => n === "tests" || n === "laws" || n === "typecheck")) {
+  await buildDist();
+}
 const results = await Promise.all(
   names.map(async (name) => {
     const at = performance.now();

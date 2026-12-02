@@ -131,6 +131,7 @@ export type EntryPoint = keyof typeof ENTRY_POINTS;
 
 /** One entry point as a user's bundler would ship it: one minified ES module. The same method for each. */
 export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
+  const isPack = entry.startsWith("packs.");
   const bundle = await build({
     entryPoints: [ENTRY_POINTS[entry]],
     bundle: true,
@@ -139,7 +140,10 @@ export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: U
     target: "es2022",
     platform: "neutral",
     mainFields: ["module", "main"],
-    external: entry.startsWith("packs.") ? ["chdf"] : [],
+    external: isPack ? ["chdf"] : [],
+    plugins: isPack
+      ? [{ name: "ext-chdf", setup(b) { b.onResolve({ filter: /^\.\.\/index\.ts$/ }, () => ({ path: "chdf", external: true })); } }]
+      : [],
     write: false,
     metafile: true,
     logLevel: "silent",

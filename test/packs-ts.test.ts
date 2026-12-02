@@ -19,9 +19,9 @@ import {
   type TInt,
   type TStr,
   type TTime,
-} from "chdf";
+} from "../src/index.ts";
 import { parseSource, toSource } from "../src/source.ts";
-import { ts, ohlcv, rollingStats, returns, zscore, vwap, lagFeatures } from "chdf/packs/ts";
+import { ts, ohlcv, rollingStats, returns, zscore, vwap, lagFeatures } from "../src/packs/ts.ts";
 import { engine } from "./fixture.ts";
 
 type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;

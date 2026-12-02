@@ -35,7 +35,7 @@ import {
   type Expr,
   type TFloat,
   type TInt,
-} from "chdf";
+} from "../index.ts";
 
 /** Integer scalar types up to 64 bits supported by `chdf/packs/exact`. */
 export type NarrowInt = TInt<8 | 16 | 32 | 64, boolean>;

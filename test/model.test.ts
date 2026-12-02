@@ -43,8 +43,8 @@ const codeOf = (fn: () => unknown): string => {
 // ---- 1. Entry point & bundle isolation (§3.2) ---------------------------------------------
 
 test("§3.2: chdf/model exports its 6 functions from its own entry point, and the core bundle carries zero bytes of src/model.ts", async () => {
-  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, string> };
-  assert.equal(pkg.exports["./model"], "./src/model.ts");
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, { types: string; import: string }> };
+  assert.deepEqual(pkg.exports["./model"], { types: "./dist/model.d.ts", import: "./dist/model.js" });
   assert.deepEqual(Object.keys(modelEntry).sort(), ["createModel", "fromRequest", "rollup", "semanticOverlay", "summarize", "validateRequest"]);
   for (const name of Object.keys(modelEntry)) {
     assert.ok(!(name in core), `${name} belongs to chdf/model, not core chdf`);
