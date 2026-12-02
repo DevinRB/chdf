@@ -1,14 +1,16 @@
 // JSDoc generation in `typesOf()` and `chdf pull --types [--no-docs]` (spec §4.6).
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import ts from "ts-floor";
+import { ChdfError, catalog } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
-import { snapshotOf, typesOf, type Row } from "../src/pull.ts";
+import { createModel, rollup } from "../src/model.ts";
+import { parseOverlay, snapshotOf, typesOf, type Row } from "../src/pull.ts";
 
 const colRow = (
   database: string,
@@ -252,6 +254,164 @@ test("§4.6 [fixture]: chdf pull --types emits JSDoc by default and omits it wit
     assert.equal(await runCli(["pull", "--url", `http://127.0.0.1:${port}`, "--db", "shop", "--out", snapOut, "--types", noDocs, "--no-docs"], io), 0);
     const plainText = readFileSync(noDocs, "utf8");
     assert.equal(plainText.includes("/**"), false);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("§4.6 [fixture]: chdf pull --overlay supports core-chdf-overlay/v1 and plain overlays end-to-end with createModel and CORE 0015 guards", async () => {
+  const goldenV1 = {
+    schema_version: "core-chdf-overlay/v1",
+    generated_at: "2026-12-02T00:00:00Z",
+    catalog_digest: "sha256:synthetic-core-0015",
+    annotations: [
+      {
+        database: "core",
+        table: "loans",
+        roles: {
+          entityKeys: ["loan_id"],
+          eventTime: "as_of",
+          measures: [
+            ["upb", { kind: "additive", currencyColumn: "ccy", unitMultiplier: 1 }],
+            ["coupon_bps", { kind: "nonAdditive", reason: "contractual rate", unit: "bps" }],
+          ],
+          dimensions: [["ccy", { values: ["USD", "EUR"] }]],
+        },
+      },
+    ],
+    semantics: [
+      {
+        database: "core",
+        table: "loans",
+        measures: [
+          {
+            name: "loan_count",
+            expr: { kind: "agg", kernel: "count", args: [], options: {}, where: null, distinct: false },
+            description: "Total active loans",
+          },
+        ],
+        dimensions: [
+          {
+            name: "ccy_dim",
+            expr: { kind: "col", name: "ccy" },
+          },
+        ],
+      },
+    ],
+  };
+
+  // parseOverlay validates both core-chdf-overlay/v1 and plain { annotations, semantics } documents, and rejects invalid shapes / raw SQL.
+  const parsedV1 = parseOverlay(JSON.stringify(goldenV1));
+  assert.equal(parsedV1.annotations?.length, 1);
+  assert.equal(parsedV1.semantics?.length, 1);
+  const parsedPlain = parseOverlay({ annotations: goldenV1.annotations, semantics: goldenV1.semantics });
+  assert.equal(parsedPlain.annotations?.length, 1);
+  assert.throws(() => parseOverlay({ schema_version: "core-chdf-overlay/v2" }), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => parseOverlay({ extra: [] }), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(
+    () =>
+      parseOverlay({
+        semantics: [{ database: "core", table: "loans", measures: [{ name: "bad", expr: { kind: "raw", parts: ["1"] } }] }],
+      }),
+    (e) => e instanceof ChdfError && e.code === "E-IR",
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "chdf-pull-overlay-"));
+  const encStr = (s: string): Buffer => {
+    const b = Buffer.from(s, "utf8");
+    const v: number[] = [];
+    let n = b.length;
+    while (n >= 0x80) {
+      v.push((n & 0x7f) | 0x80);
+      n >>>= 7;
+    }
+    v.push(n);
+    return Buffer.concat([Buffer.from(v), b]);
+  };
+  const rowBinary = (cols: readonly string[], rows: readonly Record<string, string>[]): Buffer => {
+    const parts: Buffer[] = [Buffer.from([cols.length])];
+    for (const c of cols) parts.push(encStr(c));
+    for (const _ of cols) parts.push(encStr("String"));
+    for (const row of rows) for (const c of cols) parts.push(encStr(row[c] ?? ""));
+    return Buffer.concat(parts);
+  };
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const sql = Buffer.concat(chunks).toString("utf8");
+      const send = (cols: readonly string[], rows: readonly Record<string, string>[]) => {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(rowBinary(cols, rows));
+      };
+      if (/system\.settings/.test(sql) || /system\.functions/.test(sql) || /system\.aggregate_function_combinators/.test(sql)) {
+        res.writeHead(403, { "x-clickhouse-exception-code": "497" });
+        res.end("Code: 497.");
+        return;
+      }
+      if (/SELECT version\(\)/.test(sql)) return send(["v"], [{ v: "26.11.0.0" }]);
+      if (/FROM system\.tables/.test(sql)) {
+        return send(
+          ["database", "name", "engine", "comment", "sorting_key", "primary_key", "partition_key", "sampling_key", "rows", "bytes", "definition"],
+          [{
+            database: "core",
+            name: "loans",
+            engine: "MergeTree",
+            comment: "Loan tape",
+            sorting_key: "loan_id, as_of",
+            primary_key: "loan_id",
+            partition_key: "",
+            sampling_key: "",
+            rows: "100",
+            bytes: "4096",
+            definition: "CREATE TABLE core.loans (`loan_id` String, `as_of` Date, `ccy` String, `upb` Float64, `coupon_bps` Float64) ENGINE = MergeTree ORDER BY (loan_id, as_of)",
+          }],
+        );
+      }
+      if (/FROM system\.columns/.test(sql)) {
+        return send(
+          ["database", "table", "name", "ordinal", "type", "comment", "default_kind", "sorting", "primary", "partition", "sampling", "compressed"],
+          [
+            { database: "core", table: "loans", name: "loan_id", ordinal: "1", type: "String", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "10" },
+            { database: "core", table: "loans", name: "as_of", ordinal: "2", type: "Date", comment: "", default_kind: "", sorting: "1", primary: "0", partition: "0", sampling: "0", compressed: "10" },
+            { database: "core", table: "loans", name: "ccy", ordinal: "3", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "10" },
+            { database: "core", table: "loans", name: "upb", ordinal: "4", type: "Float64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "10" },
+            { database: "core", table: "loans", name: "coupon_bps", ordinal: "5", type: "Float64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "10" },
+          ],
+        );
+      }
+      send(["v"], []);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const port = (srv.address() as { port: number }).port;
+    const errs: string[] = [];
+    const io = { stdout: () => {}, stderr: (s: string) => errs.push(s) };
+    const overlayPath = join(dir, "overlay.json");
+    const snapOut = join(dir, "catalog.json");
+    const typesOut = join(dir, "catalog.d.ts");
+    writeFileSync(overlayPath, JSON.stringify(goldenV1, null, 2));
+
+    assert.equal(
+      await runCli(["pull", "--url", `http://127.0.0.1:${port}`, "--db", "core", "--overlay", overlayPath, "--out", snapOut, "--types", typesOut], io),
+      0,
+      errs.join("\n"),
+    );
+    const snap = JSON.parse(readFileSync(snapOut, "utf8"));
+    const dts = readFileSync(typesOut, "utf8");
+    assert.match(dts, /readonly measures: "loan_count"/);
+    assert.match(dts, /readonly dimensions: "ccy_dim"/);
+
+    const cat = catalog(snap) as any;
+    const model = createModel(cat) as any;
+    const loans = cat.db.core.loans;
+    assert.doesNotThrow(() => model.db.core.loans.summarize({ by: ["ccy_dim"], measures: ["loan_count"] }).sql());
+    assert.throws(() => loans.agg((r: any) => ({ s: r.coupon_bps.sum() })), (e) => e instanceof ChdfError && e.code === "E-ROLE");
+    assert.throws(() => rollup(loans, { by: ["loan_id"], columns: ["upb"] }), (e) => e instanceof ChdfError && e.code === "E-ROLE");
+    assert.doesNotThrow(() => rollup(loans, { by: ["loan_id", "ccy"], columns: ["upb"] }).sql());
+    assert.doesNotThrow(() => rollup(loans, { by: ["loan_id"], columns: ["upb"], where: { ccy: "USD" } }).sql());
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
     rmSync(dir, { recursive: true, force: true });

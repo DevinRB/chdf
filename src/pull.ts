@@ -19,8 +19,9 @@
 import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
 import { specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
+import { ChdfError, fail } from "./errors.ts";
 import { inferRoles } from "./infer.ts";
-import { readRoles } from "./load.ts";
+import { MAX_DEPTH, MAX_NODES, TABLES, among, name, readOverlays, readRoles, shape, text, walk, type Type } from "./load.ts";
 import type { RType } from "./types.ts";
 import { canonical } from "./value.ts";
 
@@ -773,6 +774,83 @@ export function domainOf(name: string, dtype: ChDtype, shapes: readonly Shape[] 
 // ---- the snapshot ---------------------------------------------------------------------------
 
 const need = (row: Row, column: string): string => row[column] ?? "";
+
+/** Semantic overlay list schema matching `CatalogSnapshot` table semantics (§4.6). */
+const SEMANTICS_OVERLAY: Type = {
+  l: shape(
+    { database: name, table: name },
+    {
+      measures: { l: shape({ name, expr: 1 }, { description: text, unit: text }), c: true },
+      dimensions: { l: shape({ name, expr: 1 }, { description: text }), c: true },
+      relations: { l: shape({ name, to: shape({ table: name }, { database: name }), on: { l: { p: [name, name] }, c: true }, expect: among("1:1", "m:1") }, { how: among("left", "inner") }), c: true },
+    },
+  ),
+  c: true,
+};
+
+function hasRawExpr(root: unknown): boolean {
+  const todo: unknown[] = [root];
+  while (todo.length) {
+    const v = todo.pop();
+    if (v === null || typeof v !== "object") continue;
+    const k = (v as { kind?: unknown }).kind;
+    if (k === "raw" || k === "rawQuery") return true;
+    for (const part of Object.values(v)) todo.push(part);
+  }
+  return false;
+}
+
+/**
+ * Parse a `chdf pull --overlay <path>` document (§4.6): supports both a
+ * `core-chdf-overlay/v1` envelope (`{ schema_version: "core-chdf-overlay/v1", annotations?, semantics?, ... }`)
+ * and plain `{ annotations?, semantics? }` JSON.
+ */
+export function parseOverlay(raw: unknown): { readonly annotations?: readonly RoleOverlay[]; readonly semantics?: readonly TableSemanticsOverlay[] } {
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      fail("E-TYPE", `Overlay file is not valid JSON: ${error instanceof Error ? error.message : String(error)}.`);
+    }
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    fail("E-TYPE", "Overlay document must be a JSON object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if ("schema_version" in obj) {
+    if (obj["schema_version"] !== "core-chdf-overlay/v1") {
+      fail("E-TYPE", `Unsupported overlay schema_version ${JSON.stringify(obj["schema_version"])}; expected "core-chdf-overlay/v1".`);
+    }
+  } else {
+    for (const key of Object.keys(obj)) {
+      if (key !== "annotations" && key !== "semantics") {
+        fail("E-TYPE", `Unexpected overlay property ${JSON.stringify(key)}; expected annotations, semantics, or schema_version "core-chdf-overlay/v1".`);
+      }
+    }
+  }
+  const annotations = obj["annotations"] !== undefined ? readOverlays(obj["annotations"]) : undefined;
+  let semantics: readonly TableSemanticsOverlay[] | undefined;
+  if (obj["semantics"] !== undefined) {
+    try {
+      semantics = walk<readonly TableSemanticsOverlay[]>(obj["semantics"], SEMANTICS_OVERLAY, MAX_NODES, MAX_DEPTH, TABLES);
+    } catch (error) {
+      fail("E-TYPE", `Overlay semantics are invalid: ${error instanceof ChdfError ? error.message : String(error)}.`);
+    }
+    for (const table of semantics) {
+      for (const m of table.measures ?? []) {
+        if (hasRawExpr(m.expr)) fail("E-IR", `Overlay measure ${JSON.stringify(m.name)} contains a raw SQL fragment.`);
+      }
+      for (const d of table.dimensions ?? []) {
+        if (hasRawExpr(d.expr)) fail("E-IR", `Overlay dimension ${JSON.stringify(d.name)} contains a raw SQL fragment.`);
+      }
+    }
+  }
+  return {
+    ...(annotations !== undefined ? { annotations } : {}),
+    ...(semantics !== undefined ? { semantics } : {}),
+  };
+}
 
 /**
  * A `CatalogSnapshot` from the rows of `STATEMENTS`. Tables are in the order of (database, name) and

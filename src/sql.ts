@@ -502,9 +502,11 @@ const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip)$/;
  * folds when the list is empty and is refused as a key of GROUP BY by 26.8 with the analyzer off (error 215, seed 3550), and
  * `((x IN l) AND ((x IS NOT NULL) OR notEmpty(l)))` writes the argument twice (experiment E18, decision 0040).
  */
-function guarded(arg: { readonly sql: Frag; readonly rt: RType }, list: Frag): Frag {
-  const test: Frag = ["(", arg.sql, " IN ", list, ")"];
-  return arg.rt.nullable ? ["(", test, " AND materialize(notEmpty(", list, ")))"] : test;
+/** A `Nullable` `IN` needs two guards: against an empty list (`IN []` is `NULL` on the server, `false` in S27) and against `transform_null_in = 1` (`NULL IN [...]` must stay `NULL` for non-empty lists). */
+function guarded(arg: { readonly sql: Frag; readonly rt: RType }, list: Frag, simple = true): Frag {
+  if (!arg.rt.nullable) return ["(", arg.sql, " IN ", list, ")"];
+  const body = (x: Frag): Frag => ["(((", x, " IN ", list, ") OR (isNull(", x, ") AND NULL)) AND materialize(notEmpty(", list, ")))"];
+  return simple ? body(arg.sql) : let1(body(X), arg.sql);
 }
 
 let everyVerbApart = false;
@@ -2216,11 +2218,13 @@ class Printer {
       case "in": {
         // The `or` of `eq` over the list (S27). The empty list holds nothing, NULL included: the server's `IN` of an empty
         // bound list is NULL for a NULL value, so beside a value that can be NULL a NULL value is asked whether the list is empty (`guarded`).
+        // With `transform_null_in = 1`, `NULL IN (non-empty)` would evaluate to `false` unless `(isNull(x) AND NULL)` is ORed in (#145).
         const arg = this.expr(node.arg, below(at, "arg"), stage, true);
+        const simple = this.#isSimple(node.arg, stage);
         const first = node.values[0];
         if (first?.kind === "param" && first.many) {
           const list = this.expr(first, below(at, "values", 0), stage, true).sql;
-          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
+          return { sql: guarded(arg, list, simple), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
         }
         // The empty written list is written as a bound one is: a parameter of the printer's own, typed as a bound list beside this
         // argument would be, sent empty. So the text names the argument, as every isIn does, and is no constant: a constant would drop
@@ -2231,7 +2235,7 @@ class Printer {
           const type = slotType(`Array(${nullable(arg.rt, false).text})`);
           this.params.push({ name, type, value: [] as unknown as Canonical });
           const list = slot(name, type);
-          return { sql: guarded(arg, list), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
+          return { sql: guarded(arg, list, simple), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
         }
         const float = arg.rt.kind === "float";
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
@@ -2244,12 +2248,18 @@ class Printer {
           zeros.add(twin);
           return [[v, where], [{ kind: "lit", type: arg.rt.text, value: twin }, where]];
         });
-        const terms: Frag[] = values.length ? [["(", arg.sql, " IN (", ...joined(values.map(([v, where]) => this.expr(v, where, stage, true).sql), ", "), "))"]] : [];
+        const extra = float ? node.values.filter((v) => v.kind !== "lit").length : 0;
+        const reuse = !simple && (arg.rt.nullable || (values.length > 0 && extra > 0) || extra > 1);
+        const argX = reuse ? X : arg.sql;
+        const terms: Frag[] = values.length ? [["(", argX, " IN (", ...joined(values.map(([v, where]) => this.expr(v, where, stage, true).sql), ", "), "))"]] : [];
         // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
         // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
         // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
-        if (float) node.values.forEach((v, i) => v.kind !== "lit" && terms.push(["(", arg.sql, " = ", this.expr(v, below(at, "values", i), stage, true).sql, ")"]));
-        return { sql: terms.reduce((all, term) => ["(", all, " OR ", term, ")"]), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
+        if (float) node.values.forEach((v, i) => v.kind !== "lit" && terms.push(["(", argX, " = ", this.expr(v, below(at, "values", i), stage, true).sql, ")"]));
+        const combined = terms.reduce((all, term) => ["(", all, " OR ", term, ")"]);
+        if (!arg.rt.nullable) return { sql: reuse ? let1(combined, arg.sql) : combined, rt: BOOL, uint8Bool: true };
+        const withNull: Frag = ["(", combined, " OR (isNull(", argX, ") AND NULL))"];
+        return { sql: reuse ? let1(withNull, arg.sql) : withNull, rt: nullable(BOOL, true), uint8Bool: true };
       }
       case "agg":
         return this.#agg(node, at, stage);

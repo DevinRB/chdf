@@ -647,3 +647,68 @@ test("§4.3 [fixture]: connect() + attach() executes semantic summarize() frames
     await conn.disconnect();
   }
 });
+
+test("#312, CORE 0015 [fixture]: NoInfer overlay inference and rollup() nonAdditive & companion guards", () => {
+  // #312: callback-free overlay preserves exact catalog table/column types without widening C.
+  const cat = catalog(
+    snapshotOf({
+      serverVersion: "26.11.0.0",
+      pulledAt: "2026-12-02T00:00:00Z",
+      tables: [
+        { database: "m", name: "ledger", engine: "MergeTree", sorting_key: "entity, ts", primary_key: "entity", partition_key: "", sampling_key: "", definition: "CREATE TABLE m.ledger (`entity` String, `ts` DateTime64(3, 'UTC'), `ccy` String, `amt` Float64, `yield_bps` Float64) ENGINE = MergeTree ORDER BY (entity, ts)" },
+      ],
+      columns: [
+        { database: "m", table: "ledger", name: "entity", ordinal: "1", type: "String", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+        { database: "m", table: "ledger", name: "ts", ordinal: "2", type: "DateTime64(3, 'UTC')", comment: "", default_kind: "", sorting: "1", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: "m", table: "ledger", name: "ccy", ordinal: "3", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: "m", table: "ledger", name: "amt", ordinal: "4", type: "Float64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: "m", table: "ledger", name: "yield_bps", ordinal: "5", type: "Float64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      ],
+      annotations: [
+        {
+          database: "m",
+          table: "ledger",
+          roles: {
+            entityKeys: ["entity"],
+            eventTime: "ts",
+            measures: [
+              ["amt", { kind: "additive", currencyColumn: "ccy" }],
+              ["yield_bps", { kind: "nonAdditive", reason: "credit yield" }],
+            ],
+          },
+        },
+      ],
+    }),
+  );
+
+  const ledger = cat.db["m"]!["ledger"]!;
+  const sem = createModel(
+    cat,
+    {
+      m: {
+        ledger: {
+          measures: { rows: count() },
+          dimensions: { ccy: ledger.c["ccy"]! },
+        },
+      },
+    },
+  );
+  assert.equal(sem.describe().tables[0]!.measures[0]!.name, "rows");
+  const ov = semanticOverlay(cat, { m: { ledger: { measures: { rows: count() } } } });
+  assert.equal(ov[0]!.measures![0]!.name, "rows");
+
+  // rollup() refuses nonAdditive with E-ROLE and clear suggestion.
+  assert.equal(codeOf(() => rollup(ledger, { by: "ccy", columns: ["yield_bps"] })), "E-ROLE");
+  try {
+    rollup(ledger, { by: "ccy", columns: ["yield_bps"] });
+  } catch (err) {
+    assert.ok(err instanceof ChdfError);
+    assert.match(err.message, /Non-additive measure "yield_bps"/);
+    assert.match(err.suggestion ?? "", /summarize\(\)/);
+  }
+
+  // rollup() refuses ungrouped & unpinned currencyColumn on amt, and allows grouped or where-pinned.
+  assert.equal(codeOf(() => rollup(ledger, { by: "entity", columns: ["amt"] })), "E-ROLE");
+  assert.doesNotThrow(() => rollup(ledger, { by: ["entity", "ccy"], columns: ["amt"] }).sql());
+  assert.doesNotThrow(() => rollup(ledger, { by: "entity", columns: ["amt"], where: { ccy: "USD" } }).sql());
+});

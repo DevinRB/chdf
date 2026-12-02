@@ -676,7 +676,7 @@ function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames:
       ? `, {\n  ${paramNames.map((p) => `${p}: /* bound value */`).join(",\n  ")}\n}`
       : "";
   return [
-    `// Compiler-free browser client (18.3 kB gzipped, zero SQL in browser bundle)`,
+    `// Compiler-free browser client (19.6 kB gzipped, zero SQL in browser bundle)`,
     `import { createSealedClient } from "chdf/sealed";`,
     `import manifest from "./manifest.json" with { type: "json" };`,
     ``,
@@ -2870,7 +2870,7 @@ class PlaygroundApp {
     this.#elPanelConsole.innerHTML = `<pre class="console-pre">${escHtml(blocks.join("\n\n") || "// Ready.")}</pre>`;
   }
 
-  // ---- Seal Panel (`chdf/seal` + `chdf/sealed` 18.3 kB Client) --------------
+  // ---- Seal Panel (`chdf/seal` + `chdf/sealed` 19.6 kB Client) --------------
 
   #renderSealPanel(): void {
     const outcome = this.#compileOutcome;
@@ -2921,7 +2921,7 @@ class PlaygroundApp {
         irVersion: outcome.irVersion ?? "0.5.0",
         ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
         labelSha256: true,
-        runtime: "18.3 kB",
+        runtime: "19.6 kB",
         hasIrPermalink: Boolean(outcome.canonicalPlanJson),
       });
       bodyHtml = this.#renderSealBody(
@@ -2950,7 +2950,7 @@ class PlaygroundApp {
           irVersion: outcome?.irVersion ?? "0.5.0",
           ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
           labelSha256: true,
-          runtime: "18.3 kB",
+          runtime: "19.6 kB",
           hasIrPermalink: Boolean(outcome?.canonicalPlanJson),
         });
         bodyHtml = this.#renderSealBody(

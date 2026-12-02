@@ -24,7 +24,7 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
-import { print, quote, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Seen, type UserParam } from "./sql.ts";
+import { keep, mentions, print, quote, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Seen, type UserParam } from "./sql.ts";
 import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -1002,7 +1002,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
   }
-  if (advice) advisePlan(root, sources, advice);
+  if (advice) advisePlan(root, sources, advice, omitted, flagged);
   return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak };
 }
 
@@ -1015,7 +1015,7 @@ function planChildren(node: PlanNode): readonly PlanNode[] {
   return [];
 }
 
-function exprHasEwm(root: Node): boolean {
+function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => boolean): boolean {
   const stack: unknown[] = [root];
   while (stack.length) {
     const cur = stack.pop();
@@ -1025,14 +1025,25 @@ function exprHasEwm(root: Node): boolean {
       continue;
     }
     const obj = cur as Record<string, unknown>;
-    if (obj["kind"] === "agg" && obj["kernel"] === "ewm") return true;
+    if (predicate(obj)) return true;
     for (const v of Object.values(obj)) if (v !== null && typeof v === "object") stack.push(v);
   }
   return false;
 }
 
-/** Plan-level cost advisories: repeated subplans / self-joins (A-CTE-RESCAN, E9, §3.1) and unpartitioned or large ewm (A-EWM-LARGE, §17). Strictly O(N) over the plan tree (L13). */
-function advisePlan(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[]): void {
+const exprHasEwm = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "agg" && obj["kernel"] === "ewm");
+const exprHasWindowOrShift = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "window" || obj["kind"] === "shift");
+
+type LcFilterState = { eq: number; other: number; reported: boolean };
+
+/** Plan-level cost advisories: repeated subplans / self-joins (A-CTE-RESCAN, E9, §3.1), unpartitioned or large ewm (A-EWM-LARGE, §17), and redundant LowCardinality key filters (A-LC-REDUNDANT-KEY, §17). Strictly O(N) over the plan tree (L13). */
+function advisePlan(
+  root: PlanNode,
+  sources: ReadonlyMap<string, readonly Col[]>,
+  advice: Advisory[],
+  omitted: ReadonlySet<string>,
+  flagged: ReadonlySet<string>,
+): void {
   const order: PlanNode[] = [];
   const stack: PlanNode[] = [root];
   while (stack.length) {
@@ -1047,6 +1058,21 @@ function advisePlan(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>
   const idCount = new Map<number, number>();
   const scans = new Map<PlanNode, ReadonlySet<string>>();
   const maxRows = new Map<PlanNode, bigint | undefined>();
+  const originsByNode = new Map<PlanNode, ReadonlyMap<string, ColumnOrigin | undefined>>();
+  const lcStages = new Map<PlanNode, Map<string, LcFilterState>>();
+
+  const lcKeyOrigin = (origins: ReadonlyMap<string, ColumnOrigin | undefined>, colName: string): { readonly origin: ColumnOrigin; readonly key: string } | undefined => {
+    const origin = origins.get(colName);
+    if (!origin) return undefined;
+    const cols = sources.get(sourceKey(origin.database, origin.table));
+    const desc = cols && described.get(cols);
+    if (!desc) return undefined;
+    const descCol = desc.columns.find((c) => c.name === origin.column);
+    if (!descCol || (descCol.dtype.kind !== "lowCardinality" && !descCol.typeText.startsWith("LowCardinality("))) return undefined;
+    const inKey = descCol.keys.sorting || descCol.keys.primary || desc.sortingKey.includes(origin.column) || desc.primaryKey.includes(origin.column);
+    if (!inKey) return undefined;
+    return { origin, key: `${origin.database}\0${origin.table}\0${origin.column}` };
+  };
 
   for (const node of order) {
     const kids = planChildren(node);
@@ -1071,6 +1097,65 @@ function advisePlan(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>
       for (const k of kids) for (const s of scans.get(k)!) sc.add(s);
     }
     scans.set(node, sc);
+
+    const nodeOrigins =
+      node.kind === "scan" || node.kind === "view" || node.kind === "inline" || node.kind === "rawQuery"
+        ? scanOrigins(node, sources)
+        : stepOrigins(node, originsByNode.get(kids[0]!)!, (sub) => originsByNode.get(sub)!);
+    originsByNode.set(node, nodeOrigins);
+
+    const keepsFilterStage =
+      node.kind === "filter" ||
+      node.kind === "sort" ||
+      node.kind === "annotate" ||
+      node.kind === "expect" ||
+      node.kind === "drop" ||
+      node.kind === "rename" ||
+      (node.kind === "project" && !node.exprs.some(([, e]) => exprHasWindowOrShift(e)));
+    const lcMap = new Map<string, LcFilterState>();
+    if (keepsFilterStage && kids.length === 1) {
+      for (const [k, v] of lcStages.get(kids[0]!)!) lcMap.set(k, { ...v });
+    }
+    if (node.kind === "filter") {
+      const atoms: Node[] = [];
+      for (const rawPred of node.predicates) {
+        const pred = keep(rawPred, omitted);
+        if (!pred) continue;
+        const todo: Node[] = [pred];
+        while (todo.length) {
+          const cur = todo.pop()!;
+          if (cur.kind === "bin" && cur.op === "AND") todo.push(cur.rhs, cur.lhs);
+          else atoms.push(cur);
+        }
+      }
+      for (const atom of atoms) {
+        if (flagged.size > 0 && mentions(atom, flagged).size > 0) continue;
+        if (atom.kind !== "bin" || !/^(EQ|NEQ|LT|LTE|GT|GTE)$/.test(atom.op)) continue;
+        const matched = new Map<string, ColumnOrigin>();
+        for (const side of [atom.lhs, atom.rhs]) {
+          if (side.kind !== "col" || side.side) continue;
+          const hit = lcKeyOrigin(nodeOrigins, side.name);
+          if (hit) matched.set(hit.key, hit.origin);
+        }
+        for (const [colKey, origin] of matched) {
+          const st = lcMap.get(colKey) ?? { eq: 0, other: 0, reported: false };
+          if (atom.op === "EQ") st.eq += 1;
+          else st.other += 1;
+          lcMap.set(colKey, st);
+          if (!st.reported && st.eq >= 1 && st.eq + st.other >= 2) {
+            st.reported = true;
+            advice.push(
+              Object.freeze({
+                code: "A-LC-REDUNDANT-KEY",
+                message: `Filter combines eq with another comparison on LowCardinality key column ${JSON.stringify(origin.column)} (${origin.database}.${origin.table}), which disables ClickHouse primary-key index pruning (§17).`,
+                suggestion: fixFor("A-LC-REDUNDANT-KEY"),
+              }),
+            );
+          }
+        }
+      }
+    }
+    lcStages.set(node, lcMap);
 
     let rows: bigint | undefined;
     if (node.kind === "scan") {

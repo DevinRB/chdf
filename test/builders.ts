@@ -67,9 +67,10 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       knownAt: { column: "ts", collapsed: true },
       assumedLag: { kind: "fixed", ns: "1000000000" },
       measures: [
-        ["x", { kind: "additive", unit: "shares", currency: "USD" }],
-        ["q", { kind: "ratio", numerator: "x", denominator: "n", scale: 10_000 }],
-        ["n", { kind: "snapshot", entityKey: ["s"], unit: "shares" }],
+        ["x", { kind: "additive", unit: "shares", currency: "USD", currencyColumn: "s", unitColumn: "s", qualifiedBy: ["e"], unitMultiplier: 100 }],
+        ["q", { kind: "ratio", numerator: "x", denominator: "n", scale: 10_000, currencyColumn: "s", unitColumn: "s", qualifiedBy: ["e"], unitMultiplier: 1 }],
+        ["n", { kind: "snapshot", entityKey: ["s"], unit: "shares", currency: "USD", currencyColumn: "s", unitColumn: "s", qualifiedBy: ["e"], unitMultiplier: 1 }],
+        ["b", { kind: "nonAdditive", reason: "spread", unit: "bps", currency: "USD", currencyColumn: "s", unitColumn: "s", qualifiedBy: ["e"], unitMultiplier: 1 }],
         ["a", { kind: "additive" }],
       ],
       dimensions: [

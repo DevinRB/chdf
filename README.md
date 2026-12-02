@@ -17,7 +17,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
 
-- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `chdf/sealed` (~18 kB gzipped, zero SQL or compiler in the client).
+- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `chdf/sealed` (~19.6 kB gzipped, zero SQL or compiler in the client).
 
 `0.1.0-beta.0` · pre-release (not yet published) · zero runtime dependencies · Node 22.18+ and browsers
 
@@ -110,7 +110,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 - **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified nightly across 22 server/profile cells covering ClickHouse 26.8 LTS and the newest release.
 
-- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `chdf/sealed` (18.3 kB gzipped, zero SQL or compiler in browser bundles):
+- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `chdf/sealed` (19.6 kB gzipped, zero SQL or compiler in browser bundles):
 
   ```ts
   // chdf seal ./queries.ts --target endpoints --out ./sealed
@@ -124,17 +124,17 @@ All 304 / 304 contract members are built across 5 consolidated entry points ([de
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 186.8 kB full (`130.7 kB` minimal tree-shaken) |
-| `chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 18.3 kB |
-| `chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `chdf/sealed` into Arrow without pulling the compiler | 29.8 kB (`+21.1 kB` on `chdf/sealed`) |
+| `chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 189.1 kB full (`132.6 kB` minimal tree-shaken) |
+| `chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 19.6 kB |
+| `chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `chdf/sealed` into Arrow without pulling the compiler | 29.9 kB (`+21.1 kB` on `chdf/sealed`) |
 | `chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
-| `chdf/guide` | Programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables | 14.9 kB |
+| `chdf/guide` | Programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables | 15.0 kB |
 
 Implemented CLI commands (`src/cli.ts`, shipped as `chdf`):
 
 | Command | Purpose |
 | :-- | :-- |
-| `chdf pull --url <url>` | Pull a ClickHouse catalog snapshot (`catalog.json`) and optional TypeScript declarations (`--types catalog.d.ts`) |
+| `chdf pull --url <url>` | Pull a ClickHouse catalog snapshot (`catalog.json`), optional TypeScript declarations (`--types catalog.d.ts`), and optional role/semantic overlays (`--overlay overlay.json`) |
 | `chdf check <module>` | Compile every exported query offline against an optional `--snapshot`, printing plan hashes, unbound parameters, and advisories |
 | `chdf seal <module> --target <target>` | Freeze queries into `manifest.json` and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, or `direct.sql`), with optional `--prune` |
 | `chdf doctor --url <url>` | Probe a ClickHouse server and print its version, settings, and capability report |

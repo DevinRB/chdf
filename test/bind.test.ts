@@ -418,7 +418,7 @@ test("S27 [fixture]: isIn expands float zeros to both +0 and -0 and guards nulla
   const written = floats.filter((row) => [row.d.isIn([1, 0]), row.s.isIn([-0, 2]), row.d.isIn([0, -0]), row.n.isIn([0])]).sql();
   assert.equal(
     / WHERE (.*)$/.exec(written.sql)?.[1],
-    "(_chdf_0.`d` IN ({_chdf_p0:Float64}, {_chdf_p1:Float64}, {_chdf_p2:Float64})) AND (_chdf_0.`s` IN ({_chdf_p3:Float32}, {_chdf_p4:Float32}, {_chdf_p5:Float32}))" +
+    "(_chdf_0.`d` IN ({_chdf_p0:Float64}, {_chdf_p1:Float64}, {_chdf_p2:Float64})) AND ((_chdf_0.`s` IN ({_chdf_p3:Float32}, {_chdf_p4:Float32}, {_chdf_p5:Float32})) OR (isNull(_chdf_0.`s`) AND NULL))" +
       " AND (_chdf_0.`d` IN ({_chdf_p6:Float64}, {_chdf_p7:Float64})) AND (_chdf_0.`n` IN ({_chdf_p8:UInt8}))",
   );
   assert.deepEqual(written.params.map((one) => one.value), ["1", "0", "-0", "-0", "0", "2", "0", "-0", "0"]);
@@ -430,7 +430,7 @@ test("S27 [fixture]: isIn expands float zeros to both +0 and -0 and guards nulla
   assert.deepEqual(wireParams(bound as never), { ds: "[0,-0,1,0]", ss: "[-0,0,3]", ks: "[0]" });
   assert.equal(
     / WHERE (.*)$/.exec(bound.sql)?.[1],
-    "(_chdf_0.`d` IN {ds:Array(Float64)}) AND ((_chdf_0.`s` IN {ss:Array(Float32)}) AND materialize(notEmpty({ss:Array(Float32)}))) AND ((_chdf_0.`k` IN {ks:Array(Int32)}) AND materialize(notEmpty({ks:Array(Int32)})))",
+    "(_chdf_0.`d` IN {ds:Array(Float64)}) AND (((_chdf_0.`s` IN {ss:Array(Float32)}) OR (isNull(_chdf_0.`s`) AND NULL)) AND materialize(notEmpty({ss:Array(Float32)}))) AND (((_chdf_0.`k` IN {ks:Array(Int32)}) OR (isNull(_chdf_0.`k`) AND NULL)) AND materialize(notEmpty({ks:Array(Int32)})))",
   );
   // Non-literal entries inside raw-IR float IN lists lower to ORed equality comparisons so -0/+0 semantics match.
   const entries = (values: Json[], bindings: Record<string, unknown>, column = "f"): string =>
@@ -445,7 +445,7 @@ test("S27 [fixture]: isIn expands float zeros to both +0 and -0 and guards nulla
   assert.match(mixed.filter((row) => row.ai.eq(row.af as never)).sql().sql, /`ai` = _chdf_0\.`af`/);
   // Optional bound arrays wrap the notEmpty guard inside the presence-flag check.
   const late = floats.filter((row) => row.k.isIn(param.optional("ks"))).sql();
-  assert.equal(/ WHERE (.*)$/.exec(late.sql)?.[1], "({_chdf_set_ks:UInt8} = 0 OR ((_chdf_0.`k` IN {ks:Array(Int32)}) AND materialize(notEmpty({ks:Array(Int32)}))))");
+  assert.equal(/ WHERE (.*)$/.exec(late.sql)?.[1], "({_chdf_set_ks:UInt8} = 0 OR (((_chdf_0.`k` IN {ks:Array(Int32)}) OR (isNull(_chdf_0.`k`) AND NULL)) AND materialize(notEmpty({ks:Array(Int32)}))))");
 });
 
 test("builders and pass 1 report the same error code for every shared negative case", () => {
@@ -834,4 +834,50 @@ test("PERF3 (#270) [fixture]: advise() flags unpartitioned ewm() and partitioned
   // An explicit limit <= 100,000 bounds the input and clears A-EWM-LARGE for partitioned ewm().
   const cappedLarge = large.sortBy("symbol", "ts").limit(1000).groupBy("symbol").agg((r: Row) => ({ e: r.price.ewm({ halflife: "1h", orderBy: r.ts }) }));
   assert.deepEqual(codes(cappedLarge).filter((c) => c === "A-EWM-LARGE"), []);
+});
+
+test("#136 [fixture]: advise() flags eq + another comparison on a LowCardinality key column with A-LC-REDUNDANT-KEY", () => {
+  const baseTbl = table("market", "lc_tbl", [
+    ["sym", "LowCardinality(String)"],
+    ["plain", "String"],
+    ["nonkey", "LowCardinality(String)"],
+    ["px", "Float64"],
+  ]);
+  const keyTbl = {
+    ...baseTbl,
+    sortingKey: ["sym", "plain"],
+    primaryKey: ["sym", "plain"],
+    columns: baseTbl.columns.map((c) =>
+      c.name === "sym" || c.name === "plain" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c,
+    ),
+  };
+  const snap = snapshotOf([keyTbl]);
+  const cat = catalog(snap) as unknown as { table(d: string, t: string): Row };
+  const t0 = cat.table("market", "lc_tbl");
+  const lcCodes = (f: Row): string[] => (f.advise() as { code: string }[]).map((a) => a.code).filter((c) => c === "A-LC-REDUNDANT-KEY");
+
+  // Single eq + comparison (le, lt, gt, ge, ne, eq) in one filter or consecutive filters / sortBy.
+  for (const op of ["le", "lt", "gt", "ge", "ne", "eq"] as const) {
+    assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.sym.eq("K07"), r.sym[op]("K07")])), ["A-LC-REDUNDANT-KEY"], op);
+  }
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => r.sym.eq("K07")).filter((r: Row) => r.sym.le("K07"))), ["A-LC-REDUNDANT-KEY"]);
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => r.sym.eq("K07")).sortBy("sym").filter((r: Row) => r.sym.ge("K01"))), ["A-LC-REDUNDANT-KEY"]);
+  // Deduplicates when 3+ comparisons appear in the same stage.
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.sym.eq("K07"), r.sym.le("K09"), r.sym.ge("K01")])), ["A-LC-REDUNDANT-KEY"]);
+  // Required param triggers A-LC-REDUNDANT-KEY.
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.sym.eq(param("s")), r.sym.le("K07")])), ["A-LC-REDUNDANT-KEY"]);
+  // Unbound optional param (behind flag) and omitted optional param do NOT trigger; bound optional param DOES trigger.
+  const optFilter = t0.filter((r: Row) => [r.sym.eq(param.optional("s")), r.sym.le("K07")]);
+  assert.deepEqual(lcCodes(optFilter), []);
+  assert.deepEqual(lcCodes(optFilter.bind({ s: undefined })), []);
+  assert.deepEqual(lcCodes(optFilter.bind({ s: "K07" })), ["A-LC-REDUNDANT-KEY"]);
+
+  // Non-triggering controls: range/between without eq, OR, eq + isIn, plain String key, non-key LowCardinality, across stage boundary.
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => r.sym.between("A", "Z"))), []);
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.sym.ge("A"), r.sym.le("Z")])), []);
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => r.sym.eq("A").or(r.sym.le("Z")))), []);
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.sym.eq("K07"), r.sym.isIn(["K07", "K50"])])), []);
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.plain.eq("A"), r.plain.le("Z")])), []);
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.nonkey.eq("A"), r.nonkey.le("Z")])), []);
+  assert.deepEqual(lcCodes(t0.filter((r: Row) => r.sym.eq("K07")).sortBy("sym").limit(10).filter((r: Row) => r.sym.le("K07"))), []);
 });

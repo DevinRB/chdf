@@ -418,7 +418,15 @@ export interface ColumnOrigin {
 // ============================================================================
 
 export type Measure =
-  | { readonly kind: "additive"; readonly unit?: string; readonly currency?: string }
+  | {
+      readonly kind: "additive";
+      readonly unit?: string;
+      readonly currency?: string;
+      readonly currencyColumn?: string;
+      readonly unitColumn?: string;
+      readonly qualifiedBy?: readonly string[];
+      readonly unitMultiplier?: number;
+    }
   | {
       /**
        * Rolled up by its numerator and its denominator, never directly: its `sum`, `mean` and `ewm` are `E-ROLE`, and
@@ -429,12 +437,35 @@ export type Measure =
       readonly denominator: string;
       /** For example 10 000 for basis points. */
       readonly scale?: number;
+      readonly currencyColumn?: string;
+      readonly unitColumn?: string;
+      readonly qualifiedBy?: readonly string[];
+      readonly unitMultiplier?: number;
     }
   | {
       /** A level, such as a balance. `first`, `last` and `mean` are allowed across time; `sum` is `E-ROLE`. */
       readonly kind: "snapshot";
       readonly entityKey: readonly string[];
       readonly unit?: string;
+      readonly currency?: string;
+      readonly currencyColumn?: string;
+      readonly unitColumn?: string;
+      readonly qualifiedBy?: readonly string[];
+      readonly unitMultiplier?: number;
+    }
+  | {
+      /**
+       * A measure that cannot be summed or averaged across rows. Its `sum`, `mean`, `ewm` and `wavg` are `E-ROLE`;
+       * `min`, `max`, `count`, `nunique`, `first` and `last` are allowed (§8.1).
+       */
+      readonly kind: "nonAdditive";
+      readonly reason?: string;
+      readonly unit?: string;
+      readonly currency?: string;
+      readonly currencyColumn?: string;
+      readonly unitColumn?: string;
+      readonly qualifiedBy?: readonly string[];
+      readonly unitMultiplier?: number;
     };
 
 /**
@@ -2758,7 +2789,8 @@ export type AdvisoryCode =
   | "A-ASSUMED-LAG"      // a causal result that rests on an assumed publication lag
   | "A-VALUE-OUTSIDE"    // a literal outside a declared list, or an observed list that was complete (S25)
   | "A-CTE-RESCAN"       // a repeated subplan or self-join ClickHouse executes more than once (E9, §3.1)
-  | "A-EWM-LARGE";       // ewm over an unpartitioned or large group where memory scales with group size (§17)
+  | "A-EWM-LARGE"        // ewm over an unpartitioned or large group where memory scales with group size (§17)
+  | "A-LC-REDUNDANT-KEY"; // eq combined with another comparison on the same LowCardinality key column (§17)
 
 /** Advisories never throw. */
 export interface Advisory {
@@ -3837,15 +3869,18 @@ export type CatalogOfFrames<M extends Readonly<Record<string, Readonly<Record<st
   };
 };
 
-/** Declarative semantic model (§3.2, §4.3; exported from `chdf`, decisions 0082, 0097): build a semantic model over a catalog or table map. */
+/** TS 5.0-compatible inference barrier so `overlay` does not compete with `source` when inferring `C` or `M` (decision 0098). */
+type NoInfer<T> = [T][T extends any ? 0 : never];
+
+/** Declarative semantic model (§3.2, §4.3; exported from `chdf`, decisions 0082, 0097, 0098): build a semantic model over a catalog or table map. */
 export declare function createModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
   source: Catalog<C>,
-  overlay?: ModelOverlay<C>,
+  overlay?: ModelOverlay<NoInfer<C>>,
 ): SemanticModel<C, Sem>;
 export declare function createModel<
   M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
   Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
->(source: M, overlay?: ModelOverlay<CatalogOfFrames<M>>): SemanticModel<CatalogOfFrames<M>, Sem>;
+>(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
 
 /** Declarative summary (§4.3; exported from `chdf`, decisions 0082, 0097): expand a declarative summary directly or as a pipeable pack function. */
 export declare function summarize<S extends Schema>(frame: Frame<S>, spec: SummarizeSpec<S>): Frame<Schema>;
@@ -3861,11 +3896,11 @@ export declare function validateRequest(model: SemanticModel<any, any>, raw: unk
 /** Validated analytical request (§4.3, L8, L11; exported from `chdf`, decisions 0082, 0097): validate and expand an untrusted JSON analytical request into a core `Frame`. */
 export declare function fromRequest(model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy): Frame<Schema>;
 
-/** Semantic overlay (§4.3; exported from `chdf`, decisions 0082, 0097): serialize a TypeScript semantic overlay into snapshot-ready `TableSemanticsOverlay[]`. */
-export declare function semanticOverlay<C extends CatalogTypes>(source: Catalog<C>, overlay: ModelOverlay<C>): readonly TableSemanticsOverlay[];
+/** Semantic overlay (§4.3; exported from `chdf`, decisions 0082, 0097, 0098): serialize a TypeScript semantic overlay into snapshot-ready `TableSemanticsOverlay[]`. */
+export declare function semanticOverlay<C extends CatalogTypes>(source: Catalog<C>, overlay: ModelOverlay<NoInfer<C>>): readonly TableSemanticsOverlay[];
 export declare function semanticOverlay<M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>>(
   source: M,
-  overlay: ModelOverlay<CatalogOfFrames<M>>,
+  overlay: ModelOverlay<NoInfer<CatalogOfFrames<M>>>,
 ): readonly TableSemanticsOverlay[];
 
 /** Strength of the evidence behind one of chdf's own laws (§2, §14). */

@@ -55,7 +55,7 @@ import { within } from "./formula.ts";
 import type { Fr } from "./frame.ts";
 import { MAX_DEPTH, typeOf } from "./load.ts";
 import type { SortKey } from "./plan.ts";
-import { catalogSemantics, isFrame } from "./semantics.ts";
+import { catalogSemantics, framePinned, isFrame } from "./semantics.ts";
 import { given, takes } from "./takes.ts";
 
 // ---- helpers -------------------------------------------------------------------------------
@@ -599,6 +599,7 @@ function summarizeImpl(
   spec: SummarizeSpec<any, any, any>,
   internals?: ModelInternals,
   entry?: ModelTableEntry,
+  rollupTargets?: readonly (readonly [string, Measure])[],
 ): Fr {
   given(spec, "summarize", "by", "measures", "where", "last", "every", "on", "tz", "orderBy", "limit", "offset");
 
@@ -714,6 +715,17 @@ function summarizeImpl(
   }
   if (!Object.keys(measureRecord).length) fail("E-TYPE", "summarize() requires at least one measure.");
 
+  if (rollupTargets?.length) {
+    const allowedCols = new Set<string>([...byNames, ...framePinned(current)]);
+    for (const [colName, role] of rollupTargets) {
+      for (const companion of [...(role.currencyColumn !== undefined ? [role.currencyColumn] : []), ...(role.unitColumn !== undefined ? [role.unitColumn] : []), ...(role.qualifiedBy ?? [])]) {
+        if (!allowedCols.has(companion)) {
+          fail("E-ROLE", `Measure ${JSON.stringify(colName)} aggregates ${JSON.stringify(colName)}, whose companion column ${JSON.stringify(companion)} is neither a group key nor pinned to a single value.`);
+        }
+      }
+    }
+  }
+
   // 6. Aggregate via resample() (when `every` given), groupBy(), or whole-frame agg().
   let outputKeys: string[];
   if (spec.every !== undefined) {
@@ -820,6 +832,12 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
         );
       }
       measureRecord[colName] = frame.col(colName).last();
+    } else if (role.kind === "nonAdditive") {
+      return fail(
+        "E-ROLE",
+        `Non-additive measure ${JSON.stringify(colName)} cannot be rolled up automatically${role.reason ? ` (${role.reason})` : ""} (spec §8.1).`,
+        { suggestion: `Use summarize() with an explicit reduction such as min(), max(), first(), last(), or count(), or include ${JSON.stringify(colName)} in by.` },
+      );
     }
   }
 
@@ -839,6 +857,7 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
     },
     internals,
     entry,
+    targets,
   );
 }
 
@@ -1313,14 +1332,16 @@ function internalsOf(model: unknown, what: string): ModelInternals {
 
 // ---- public semantic model exports (exported from `chdf`, decision 0097) -------------------
 
+type NoInfer<T> = [T][T extends any ? 0 : never];
+
 export const createModel = /* @__PURE__ */ takes("createModel", 2, createModelImpl) as unknown as {
   <C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
     source: Catalog<C>,
-    overlay?: ModelOverlay<C>,
+    overlay?: ModelOverlay<NoInfer<C>>,
   ): SemanticModel<C, Sem>;
   <M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
     source: M,
-    overlay?: ModelOverlay<CatalogOfFrames<M>>,
+    overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>,
   ): SemanticModel<CatalogOfFrames<M>, Sem>;
 };
 
@@ -1367,9 +1388,9 @@ export const fromRequest = /* @__PURE__ */ takes("fromRequest", 3, (model: unkno
 export const semanticOverlay = /* @__PURE__ */ takes("semanticOverlay", 2, (source: unknown, overlay: unknown): readonly TableSemanticsOverlay[] =>
   serializeInternals(buildInternals(source, overlay)),
 ) as {
-  <C extends CatalogTypes>(source: Catalog<C>, overlay: ModelOverlay<C>): readonly TableSemanticsOverlay[];
+  <C extends CatalogTypes>(source: Catalog<C>, overlay: ModelOverlay<NoInfer<C>>): readonly TableSemanticsOverlay[];
   <M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>>(
     source: M,
-    overlay: ModelOverlay<CatalogOfFrames<M>>,
+    overlay: ModelOverlay<NoInfer<CatalogOfFrames<M>>>,
   ): readonly TableSemanticsOverlay[];
 };

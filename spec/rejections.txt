@@ -91,3 +91,5 @@ TS2345  reduction cannot be interpolated into where formula
 TS2322  unknown declared measure rejected on typed SemanticTable
 TS2769  relation expect cannot be fan-out m:m
 TS2322  unknown column rejected in rollup() columns
+TS2769  NoInfer prevents overlay from widening catalog to accept unknown table (#312)
+TS2769  NoInfer prevents semanticOverlay from widening catalog (#312)
