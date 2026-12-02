@@ -265,7 +265,43 @@ test("L8/wire [property]: hostile strings, fuzz corpus, and generated values rou
   const bigVal = "x".repeat(MULTIPART_THRESHOLD + 100);
   const bigReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: bigVal } });
   assert.equal(bigReq.multipart, true);
+  assert.equal(bigReq.url, "http://127.0.0.1:8123/");
   assert.ok(bigReq.body instanceof FormData);
+
+  // Multipart with queryId keeps ?query_id=... on the URL (avoiding bare POST / -> 302 /play redirects)
+  // without duplicating query_id in FormData, while keeping query + settings + param_* in FormData.
+  const playBase = validateBaseUrl("https://play.clickhouse.com");
+  const mpQueryId = await encodeHttpRequest({
+    baseUrl: playBase,
+    sql: "SELECT {s:String}",
+    params: { s: bigVal },
+    settings: { wait_end_of_query: "1" },
+    queryId: "q/123&a=b",
+  });
+  assert.equal(mpQueryId.multipart, true);
+  assert.equal(mpQueryId.redirect, "error");
+  assert.equal(mpQueryId.url, "https://play.clickhouse.com/?query_id=q%2F123%26a%3Db");
+  assert.ok(mpQueryId.body instanceof FormData);
+  assert.equal(mpQueryId.body.has("query_id"), false);
+  assert.equal(mpQueryId.body.get("query"), "SELECT {s:String}");
+  assert.equal(mpQueryId.body.get("param_s"), bigVal);
+  assert.equal(mpQueryId.body.get("wait_end_of_query"), "1");
+
+  // Multipart without queryId keeps ?wait_end_of_query=1 on the URL when present in settings, omitting it from FormData.
+  const mpWait = await encodeHttpRequest({
+    baseUrl: playBase,
+    sql: "SELECT {s:String}",
+    params: { s: bigVal },
+    settings: { wait_end_of_query: "1", max_threads: "2" },
+  });
+  assert.equal(mpWait.multipart, true);
+  assert.equal(mpWait.redirect, "error");
+  assert.equal(mpWait.url, "https://play.clickhouse.com/?wait_end_of_query=1");
+  assert.ok(mpWait.body instanceof FormData);
+  assert.equal(mpWait.body.has("wait_end_of_query"), false);
+  assert.equal(mpWait.body.get("max_threads"), "2");
+  assert.equal(mpWait.body.get("query"), "SELECT {s:String}");
+  assert.equal(mpWait.body.get("param_s"), bigVal);
 
   // Calendar round-trip arithmetic check (L5, L10, §9.2).
   for (const days of [-25000n, -1n, 0n, 1n, 18321n, 20468n, 50000n]) {
@@ -290,6 +326,21 @@ test("L8/wire [property]: hostile strings, fuzz corpus, and generated values rou
       const tbl = decodeRowBinary(new Uint8Array(await res.arrayBuffer()), emptyMeta());
       assert.equal(tbl.col("v").get(0), s, `round-trip mismatch for ${JSON.stringify(s)}`);
     }
+    const mpLiveId = `chdf-wire-mp-${process.pid}`;
+    const mpLive = await encodeHttpRequest({
+      baseUrl: liveBase,
+      sql: "SELECT {v:String} AS v FORMAT RowBinaryWithNamesAndTypes",
+      params: { v: bigVal },
+      settings: { wait_end_of_query: "1" },
+      queryId: mpLiveId,
+    });
+    assert.equal(mpLive.multipart, true);
+    assert.ok(mpLive.url.endsWith(`?query_id=${encodeURIComponent(mpLiveId)}`));
+    const mpRes = await fetch(mpLive.url, { method: mpLive.method, headers: mpLive.headers, body: mpLive.body, redirect: mpLive.redirect });
+    assert.equal(mpRes.status, 200);
+    assert.equal(mpRes.headers.get("x-clickhouse-query-id"), mpLiveId);
+    const mpTbl = decodeRowBinary(new Uint8Array(await mpRes.arrayBuffer()), emptyMeta());
+    assert.equal(mpTbl.col("v").get(0), bigVal);
   }
 });
 

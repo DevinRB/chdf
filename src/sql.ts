@@ -20,6 +20,7 @@ import type { Codec, Duration, FixedDuration, Law, Ledger, SourceMapEntry } from
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
+import { INSPECT, formatCompiledSummary } from "./format.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -3350,7 +3351,7 @@ export function print(
   // Ordered by name, so that the bytes depend on the plan and not on the order the printer met its parts in (L15).
   const relative = [...printer.relative.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
   const asOf = now === undefined ? undefined : snapped(now, quantize);
-  return Object.freeze({
+  const out: Compiled = {
     // The hash of the plan as `toIR()` finishes it: a cached frame's grid is in it (spec §11.3).
     planHash: planHash(quantize ? { irVersion: IR_VERSION, root, quantize } : { irVersion: IR_VERSION, root }),
     irVersion: IR_VERSION,
@@ -3371,7 +3372,9 @@ export function print(
     relative: Object.freeze(asOf === undefined ? relative : []),
     checks: Object.freeze(checks),
     ledger: ledgerOf((written?.bound ?? bound).proof),
-  });
+  };
+  Object.defineProperty(out, INSPECT, { value: () => formatCompiledSummary(out) });
+  return Object.freeze(out);
 }
 
 /** Now on the plan's grid: the last instant of the grid at or before it, the grid counted from the epoch (§11.3). */

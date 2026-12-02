@@ -125,7 +125,7 @@ const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
-  "  pull   --url <url> [--db <d1,d2>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats]",
+  "  pull   --url <url> [--db <d1,d2>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
   "  seal   <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
   "  check  <module> [--snapshot <catalog.json>] [--now <iso>]",
   "  doctor --url <url>",
@@ -213,7 +213,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (typesPath) {
         const resolvedTypes = resolve(typesPath);
         mkdirSync(dirname(resolvedTypes), { recursive: true });
-        writeFileSync(resolvedTypes, typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "chdf"), "utf8");
+        writeFileSync(
+          resolvedTypes,
+          typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "chdf", { docs: flags["no-docs"] !== true }),
+          "utf8",
+        );
       }
       for (const w of warnings) io.stderr(w);
       io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies) -> ${outPath} (version ${snapshot.catalogVersion})`);

@@ -198,10 +198,27 @@ export async function encodeHttpRequest(options: {
 
   if (fullUrl.length > threshold) {
     // Switch to multipart/form-data: query + settings + params in form fields (ClickHouse HTTP multipart protocol).
+    // Keep one lightweight parameter on the URL so servers with a `/play` redirect on bare `POST /` do not 302.
+    let multipartUrl = originPath;
+    let hoistedKey: string | undefined;
+    if (options.queryId) {
+      hoistedKey = "query_id";
+      multipartUrl = `${originPath}?query_id=${encodeURIComponent(options.queryId)}`;
+    } else if (
+      options.settings &&
+      Object.prototype.hasOwnProperty.call(options.settings, "wait_end_of_query") &&
+      options.settings["wait_end_of_query"] !== undefined
+    ) {
+      hoistedKey = "wait_end_of_query";
+      multipartUrl = `${originPath}?wait_end_of_query=${encodeURIComponent(options.settings["wait_end_of_query"])}`;
+    }
     const form = new FormData();
     form.append("query", options.sql);
-    for (const [k, v] of pairs) form.append(k, v);
-    return { url: originPath, method: "POST", headers, body: form, redirect: "error", multipart: true };
+    for (const [k, v] of pairs) {
+      if (k === hoistedKey) continue;
+      form.append(k, v);
+    }
+    return { url: multipartUrl, method: "POST", headers, body: form, redirect: "error", multipart: true };
   }
 
   headers["content-type"] = "text/plain; charset=utf-8";

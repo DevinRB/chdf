@@ -19,6 +19,7 @@ import { illFormed } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
+import { FRAME_META, INSPECT, formatFrameSummary } from "./format.ts";
 import { frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
@@ -195,6 +196,11 @@ export class Fr {
 
   static {
     Object.defineProperty(Fr.prototype, FRAME_BRAND, { value: true });
+    Object.defineProperty(Fr.prototype, FRAME_META, {
+      value(this: Fr) {
+        return { totalOrder: this.#proof.totalOrder, attached: this.#exec !== undefined };
+      },
+    });
     factsOf = (frame) => frame.#facts;
     proofOf = (frame) => frame.#proof;
     after = (source, node, cols, others) => source.#make(node, cols, others);
@@ -901,6 +907,10 @@ export class Fr {
     const asOf = options?.asOf === undefined ? undefined : this.#has(options.asOf).name;
     const granularity = choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES) as "time" | "sequence";
     return checkCausalPlan(this.node, scanInfoFrom(this.#sources, DECLARED), { ...(asOf === undefined ? {} : { asOf }), granularity }).certificate;
+  }
+
+  [INSPECT](): string {
+    return formatFrameSummary(this);
   }
 }
 
