@@ -22,6 +22,7 @@ import { discovery, orders, snapshot as discoverySnapshot, spec as discoverySpec
 import { MAX_ENTRIES, specOf, versionOf } from "../src/catalog.ts";
 import { ChdfError, canonicalize, catalog, loadPlan, param, planHash, t, tableRef, type AnyFrame, type CatalogSnapshot, type ChDtype } from "../src/index.ts";
 import { MAX_SUGGESTIONS, constraintsOf, dtypeOf, recognise, snapshotOf as pulledSnapshot, typesOf } from "../src/pull.ts";
+import { seal } from "../src/seal.ts";
 import { pull } from "../tools/pull.ts";
 import { DB, MALFORMED, QUIRK, SHAPES, TABLES, TEXT_COMPARISONS, storedName } from "./constraints.ts";
 import { rng } from "./generate.ts";
@@ -33,9 +34,12 @@ interface Built {
   readonly cols: readonly { readonly name: string; readonly rt: Readonly<Record<string, unknown>> }[];
   filter(...predicates: unknown[]): Built;
   select(...names: string[]): Built;
+  rename(map: Record<string, string>): Built;
+  union(...others: Built[]): Built;
   bind(values: Record<string, unknown>): Built;
   sql(): { readonly sql: string; readonly params: readonly { readonly name: string; readonly type: string; readonly value: unknown }[]; readonly planHash: string };
   advise(): readonly { readonly code: string; readonly message: string; readonly suggestion?: string }[];
+  info(): { readonly fields: readonly { readonly name: string; readonly roles: readonly string[]; readonly domain: Readonly<Record<string, any>> }[] };
   toIR(): Parameters<typeof canonicalize>[0];
 }
 interface Operand {
@@ -48,6 +52,7 @@ interface Model {
   readonly db: Readonly<Record<string, Readonly<Record<string, Built & { readonly database: string; readonly table: string; readonly opened: boolean; open(): Promise<unknown> }>>>>;
   readonly catalogVersion: string;
   table(database: unknown, table: unknown): Built;
+  info(): { readonly tables: readonly { readonly database: string; readonly table: string; readonly observedAt?: string }[] };
 }
 const load = (snapshot: unknown, options?: unknown): Model => (catalog as unknown as (snapshot: unknown, options?: unknown) => Model)(snapshot, options);
 const built = (frame: unknown): Built => frame as Built;
@@ -344,16 +349,183 @@ test("L14 [property]: over generated domains and values, closed rejects with E-V
   assert.deepEqual([least.columns.length, least.value, least.way, least.columns[0]!.list.length <= 1], [1, "'", "eq", true]);
 });
 
-test("observations in a snapshot are read and kept apart: they close nothing, advise nothing yet, and make no type (L14)", () => {
+test("L14/observed [fixture]: complete observed lists advise A-VALUE-OUTSIDE without entering types, plans, versions or manifests; incomplete/unknown stay silent", () => {
   const base = shop();
-  const observed = { at: "2026-11-26T12:00:00Z", identity: "default", complete: true } as const;
-  const profiled: CatalogSnapshot = { ...base, observations: [{ database: "shop", table: "orders", column: "note", observed, values: [{ value: "rush", count: "3" }], distinct: { count: "1", exact: false }, nulls: "5" }] };
-  const frame = load(profiled).db["shop"]!["orders"]!;
+  const baseModel = load(base);
+  const baseFrame = baseModel.db["shop"]!["orders"]!;
+  const stampComplete = { at: "2026-11-26T12:00:00Z", identity: "analyst@corp", complete: true } as const;
+  const stampPartial = { at: "2026-11-26T12:05:00Z", identity: "analyst@corp", complete: false } as const;
+  const stampUnknown = { at: "2026-11-26T12:06:00Z", identity: "analyst@corp", complete: "unknown" } as const;
+
+  const profiled: CatalogSnapshot = {
+    ...base,
+    observations: [
+      { database: "shop", table: "orders", column: "note", observed: stampComplete, values: [{ value: "rush", count: "3" }, { value: "wrap", count: "1" }, { value: null, count: "5" }], range: { min: "rush", max: "wrap" }, distinct: { count: "2", exact: false }, nulls: "5" },
+      // Observation on a column that already has a declared list: declared standing is never downgraded.
+      { database: "shop", table: "orders", column: "tier", observed: stampComplete, values: [{ value: "gold", count: "10" }], distinct: { count: "1", exact: false }, nulls: "0" },
+    ],
+  };
+  const profModel = load(profiled);
+  const frame = profModel.db["shop"]!["orders"]!;
+
+  // Observations never enter rt, .is, catalogVersion, Plan, SQL, or SealManifest (L14).
   assert.equal(frame.c["note"]!.is, undefined);
-  assert.deepEqual(frame.filter(frame.c["note"]!.eq("gift")).advise(), []);
-  assert.deepEqual(frame.cols.map((col) => col.rt), load(base).db["shop"]!["orders"]!.cols.map((col) => col.rt));
-  // They are not part of the version (spec §4.5).
-  assert.equal(load(profiled).catalogVersion, base.catalogVersion);
+  assert.deepEqual(frame.cols.map((col) => col.rt), baseFrame.cols.map((col) => col.rt));
+  assert.equal(profModel.catalogVersion, base.catalogVersion);
+
+  const outsideLit = frame.filter(frame.c["note"]!.eq("gift"));
+  const baseOutsideLit = baseFrame.filter(baseFrame.c["note"]!.eq("gift"));
+  assert.deepEqual(outsideLit.sql(), baseOutsideLit.sql());
+  assert.equal(canonicalize(outsideLit.toIR()), canonicalize(baseOutsideLit.toIR()));
+  const manifestObs = seal({ q: outsideLit as unknown as AnyFrame }, { target: "handlers" });
+  const manifestBase = seal({ q: baseOutsideLit as unknown as AnyFrame }, { target: "handlers" });
+  assert.deepEqual(manifestObs, manifestBase);
+  assert.ok(!JSON.stringify(manifestObs).includes("rush") && !JSON.stringify(manifestObs).includes("wrap"));
+
+  // Complete observed list advises A-VALUE-OUTSIDE on literals, isIn, bound params, and across rename/select/same-origin union.
+  assert.deepEqual(outsideLit.advise().map((a) => a.code), ["A-VALUE-OUTSIDE"]);
+  assert.deepEqual(frame.filter(frame.c["note"]!.eq("rush")).advise(), []);
+  assert.deepEqual(frame.filter(frame.c["note"]!.isIn(["rush", "gift"])).advise().map((a) => a.code), ["A-VALUE-OUTSIDE"]);
+  assert.deepEqual(frame.filter(frame.c["note"]!.eq(param("p"))).bind({ p: "gift" }).advise().map((a) => a.code), ["A-VALUE-OUTSIDE"]);
+  assert.deepEqual(frame.filter(frame.c["note"]!.eq(param("p"))).bind({ p: "wrap" }).advise(), []);
+  assert.deepEqual(frame.filter(frame.c["note"]!.isIn(param("p"))).bind({ p: ["rush", "gift"] }).advise().map((a) => a.code), ["A-VALUE-OUTSIDE"]);
+  const renamed = frame.rename({ note: "memo" });
+  assert.deepEqual(renamed.filter(renamed.c["memo"]!.eq("gift")).advise().map((a) => a.code), ["A-VALUE-OUTSIDE"]);
+
+  // Declared list takes precedence over observed list: "silver" is in tier's declared list so no advisory even though only "gold" was observed.
+  assert.deepEqual(frame.filter(frame.c["tier"]!.eq("silver")).advise(), []);
+  assert.deepEqual(frame.filter(frame.c["tier"]!.eq("tin")).advise().map((a) => a.code), ["A-VALUE-OUTSIDE"]);
+
+  // info() surfaces stamped observed domain, inferred dimension role (<= 1000 distinct), and TableSummary.observedAt.
+  assert.equal(profModel.info().tables[0]!.observedAt, "2026-11-26T12:00:00Z");
+  assert.equal(baseModel.info().tables[0]!.observedAt, undefined);
+  const noteField = frame.info().fields.find((f) => f.name === "note")!;
+  assert.equal(noteField.domain["list"].standing, "observed");
+  assert.deepEqual(noteField.domain["list"].sources, ["observation"]);
+  assert.deepEqual(noteField.domain["list"].observed, stampComplete);
+  assert.equal(noteField.domain["range"].standing, "observed");
+  assert.deepEqual(noteField.domain["range"].observed, stampComplete);
+  assert.ok(noteField.roles.includes("dimension"));
+  const tierField = frame.info().fields.find((f) => f.name === "tier")!;
+  assert.equal(tierField.domain["list"].standing, "declared");
+
+  // Incomplete (false) and "unknown" observed lists still stamp info() but NEVER advise A-VALUE-OUTSIDE.
+  for (const stamp of [stampPartial, stampUnknown]) {
+    const partialSnap: CatalogSnapshot = {
+      ...base,
+      observations: [{ database: "shop", table: "orders", column: "note", observed: stamp, values: [{ value: "rush", count: "3" }], distinct: { count: "1", exact: false }, nulls: "0" }],
+    };
+    const pFrame = load(partialSnap).db["shop"]!["orders"]!;
+    assert.deepEqual(pFrame.filter(pFrame.c["note"]!.eq("gift")).advise(), []);
+    assert.deepEqual(pFrame.filter(pFrame.c["note"]!.eq(param("p"))).bind({ p: "gift" }).advise(), []);
+    const pField = pFrame.info().fields.find((f) => f.name === "note")!;
+    assert.equal(pField.domain["list"].standing, "observed");
+    assert.equal(pField.domain["list"].observed.complete, stamp.complete);
+    assert.equal(pField.domain["list"].observed.identity, stamp.identity);
+    assert.equal(pField.domain["list"].observed.at, stamp.at);
+  }
+});
+
+test("L14/observed [property]: over generated observed domains with complete true/false/unknown, only complete lists advise A-VALUE-OUTSIDE, SQL/plan/manifest/rt/catalogVersion never change, and every list is stamped", () => {
+  type Comp = true | false | "unknown";
+  interface ObsCase {
+    readonly base: DomainCase;
+    readonly complete: Comp;
+    readonly identity: string;
+    readonly at: string;
+  }
+  const comps: readonly Comp[] = [true, false, "unknown"];
+  const ids = ["analyst", "svc:bi", "anonymous"];
+  const checkObs = (oc: ObsCase): string | undefined => {
+    const c = oc.base;
+    const col = c.columns[c.beside]!;
+    const inside = col.list.includes(c.value);
+    const colType = (entry: DomainCase["columns"][number]): string =>
+      entry.standing === "closed"
+        ? `Enum8(${entry.list.map((label, i) => `'${label.replace(/[\\']/g, "\\$&")}' = ${i + 1}`).join(", ")})`
+        : entry.numeric
+          ? "UInt8"
+          : "String";
+    // Treat generated "declared" columns as observed-only columns (open metadata + snapshot observation) to exercise L14/observed across all values/ways.
+    const metaCols: Columns = c.columns.map((entry, i) => [`c${i}`, colType(entry), undefined]);
+    const baseSnap = snapshotOf([table("gen", "t", metaCols)]);
+    const stamp = { at: oc.at, identity: oc.identity, complete: oc.complete } as const;
+    const obsList = c.columns
+      .map((entry, i) => (entry.standing === "declared"
+        ? { database: "gen", table: "t", column: `c${i}`, observed: stamp, values: entry.list.map((v) => ({ value: v })), distinct: { count: String(entry.list.length), exact: false }, nulls: "0" }
+        : undefined))
+      .filter((x): x is NonNullable<typeof x> => x !== undefined);
+    const obsSnap: CatalogSnapshot = { ...baseSnap, observations: obsList };
+
+    const openModel = load(baseSnap);
+    const obsModel = load(obsSnap);
+    if (obsModel.catalogVersion !== openModel.catalogVersion) return "catalogVersion changed with observations";
+    const openFrame = openModel.db["gen"]!["t"]!;
+    const obsFrame = obsModel.db["gen"]!["t"]!;
+    if (JSON.stringify(obsFrame.cols.map((x) => x.rt)) !== JSON.stringify(openFrame.cols.map((x) => x.rt))) return "rt changed with observations";
+
+    // Every observed column in info() carries its standing, completeness, read time and identity.
+    for (let i = 0; i < c.columns.length; i++) {
+      if (c.columns[i]!.standing !== "declared") continue;
+      const field = obsFrame.info().fields.find((f) => f.name === `c${i}`)!;
+      const list = field.domain["list"];
+      if (!list || list.standing !== "observed" || list.observed?.complete !== oc.complete || list.observed?.at !== oc.at || list.observed?.identity !== oc.identity) {
+        return `info() lost observed stamp on c${i}`;
+      }
+    }
+
+    let compiled: ReturnType<Built["sql"]> | undefined;
+    let advice: ReturnType<Built["advise"]> = [];
+    let refused: string | undefined;
+    let obsQuery: Built | undefined;
+    try {
+      obsQuery = beside(obsFrame, c);
+      compiled = obsQuery.sql();
+      advice = obsQuery.advise();
+    } catch (error) {
+      refused = error instanceof ChdfError ? error.code : `threw ${String(error)}`;
+    }
+    if (col.standing === "closed" && !inside) return refused === "E-VALUE" ? undefined : `closed outside gave ${refused ?? "compile"}`;
+    if (refused) return `unexpected refusal ${refused}`;
+
+    const twin = beside(openFrame, c);
+    if (JSON.stringify(compiled) !== JSON.stringify(twin.sql())) return "SQL/params/planHash differed from unobserved";
+    if (canonicalize(obsQuery!.toIR()) !== canonicalize(twin.toIR())) return "plan IR differed from unobserved";
+    if (JSON.stringify(seal({ q: obsQuery as unknown as AnyFrame }, { target: "handlers" })) !== JSON.stringify(seal({ q: twin as unknown as AnyFrame }, { target: "handlers" }))) {
+      return "SealManifest differed from unobserved";
+    }
+    const expectAdvise = col.standing === "declared" && oc.complete === true && !inside ? 1 : 0;
+    if (advice.length !== expectAdvise || advice.some((a) => a.code !== "A-VALUE-OUTSIDE")) {
+      return `got ${advice.length} advisories, expected ${expectAdvise} (complete=${String(oc.complete)}, inside=${String(inside)})`;
+    }
+    return undefined;
+  };
+
+  const seen = { completeOutside: 0, completeInside: 0, partialOutside: 0, unknownOutside: 0 };
+  for (let seed = 1; seed <= 400; seed++) {
+    const r = rng(seed + 10_000);
+    const base = generateDomainCase(r);
+    const oc: ObsCase = {
+      base,
+      complete: comps[seed % 3]!,
+      identity: ids[seed % 3]!,
+      at: `2026-11-${String(10 + (seed % 18)).padStart(2, "0")}T12:00:00Z`,
+    };
+    const col = base.columns[base.beside]!;
+    const inside = col.list.includes(base.value);
+    if (col.standing === "declared") {
+      if (oc.complete === true && !inside) seen.completeOutside++;
+      else if (oc.complete === true && inside) seen.completeInside++;
+      else if (oc.complete === false && !inside) seen.partialOutside++;
+      else if (oc.complete === "unknown" && !inside) seen.unknownOutside++;
+    }
+    const err = checkObs(oc);
+    if (err !== undefined) {
+      const least = shrinkDomainCase(base, (cand) => checkObs({ ...oc, base: cand }) !== undefined);
+      assert.fail(`seed ${seed}: ${checkObs({ ...oc, base: least })}\n  shrunk: ${JSON.stringify(least)}`);
+    }
+  }
+  assert.ok(seen.completeOutside >= 15 && seen.completeInside >= 15 && seen.partialOutside >= 15 && seen.unknownOutside >= 15, JSON.stringify(seen));
 });
 
 test("L11 [fixture]: an Enum the server numbers its own way is closed like any other, and a plan with a literal of it loads back as the same plan (decision 0033)", () => {

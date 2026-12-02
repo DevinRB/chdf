@@ -182,7 +182,6 @@ function status(receiver: unknown, path: string): Status {
  */
 export type Waits = readonly (readonly [issue: number, name: string, members: readonly string[]])[];
 const WAITS: Waits = [
-  [47, "M3", ["Connection.observe"]],
   [49, "M5", ["toLocal", "LocalFrame.*"]],
 ];
 
