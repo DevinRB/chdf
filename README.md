@@ -165,7 +165,7 @@ npm --prefix demo ci
 npm run demo
 ```
 
-The Playground also supports an offline snapshot mode with zero external network traffic and a local ClickHouse mode routed through `/ch-proxy`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags and Playwright end-to-end checks.
+The Playground also supports an offline snapshot mode with zero external network traffic, a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `help("wavg")`, `searchDocs(...)`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf` — end any chain with an awaited terminal such as `await db.default.uk_price_paid.select("date", "town", "price").show(5)` or `console.table([...(await db.default.uk_price_paid.limit(5).collect()).rows()])`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
 
 ## Server compatibility
 

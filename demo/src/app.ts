@@ -3075,6 +3075,17 @@ class PlaygroundApp {
       blocks.push(`// conn.doctor().text\n${this.#doctorReport.text}`);
     }
 
+    const devtoolsShortcut = IS_MAC ? "⌥⌘J" : "F12";
+    blocks.push(
+      [
+        `// Browser DevTools Console (${devtoolsShortcut}) — frames are lazy (L1); await a terminal to run live:`,
+        '//   await db.default.uk_price_paid.filter(r => r.type.eq("detached")).select("date", "town", "price").show(5)',
+        "//   const tbl = await db.default.uk_price_paid.limit(5).collect(); console.table([...tbl.rows()])",
+        '//   await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()',
+        '//   help("wavg")  ·  searchDocs("rolling")  ·  toLocal(chdf.lastTable)',
+      ].join("\n"),
+    );
+
     this.#elPanelConsole.innerHTML = `<pre class="console-pre">${escHtml(blocks.join("\n\n") || "// Ready.")}</pre>`;
   }
 
@@ -3669,11 +3680,16 @@ class PlaygroundApp {
     if (typeof console !== "undefined" && typeof console.info === "function") {
       console.info(
         [
-          `chdf ${CHDF_VERSION} DevTools Console ready — try:`,
-          '  help("wavg")',
-          '  searchDocs("rolling")',
+          `chdf ${CHDF_VERSION} DevTools Console ready (frames are lazy per L1 — await a terminal to run live):`,
+          '  // Print a live table directly in the console:',
+          '  await db.default.uk_price_paid.filter(r => r.type.eq("detached")).select("date", "town", "price").show(5)',
+          '  // Return plain JS rows or render DevTools interactive grid:',
+          '  const tbl = await db.default.uk_price_paid.limit(5).collect(); console.table([...tbl.rows()])',
+          '  // Return a single scalar value:',
+          '  await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()',
+          '  // Inspect compiled SQL offline (0 network) or look up any function:',
           '  db.default.uk_price_paid.filter(r => r.type.eq("detached")).limit(5).sql()',
-          '  await db.default.uk_price_paid.filter(r => r.type.eq("detached")).head(5)',
+          '  help("wavg")  // or searchDocs("rolling"), toLocal(chdf.lastTable)',
           "All DSL helpers, `db`, `conn`, and `chdf.lastTable` are available on `window` and `window.chdf`.",
         ].join("\n"),
       );

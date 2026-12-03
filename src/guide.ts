@@ -332,6 +332,11 @@ function render(options?: GuideOptions): string {
     "",
     "## Interactive Console",
     "Tip: Open your browser's DevTools Console on the live Playground (https://devinrb.github.io/chdf/) to run chdf directly — `db`, `conn`, `help(\"wavg\")`, `searchDocs(\"rolling\")`, `createModel`, `toLocal(chdf.lastTable)`, and every DSL helper are pre-wired on `window` and `window.chdf`.",
+    "Frames are lazy (L1), so end a chain with an awaited terminal to evaluate live against ClickHouse:",
+    "  Print an aligned table:   await db.default.uk_price_paid.filter(r => r.type.eq(\"detached\")).select(\"date\", \"town\", \"price\").show(5)",
+    "  Get plain JS row objects: const tbl = await db.default.uk_price_paid.limit(5).collect(); console.table([...tbl.rows()])",
+    "  Return a single scalar:   await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()",
+    "  Slice last UI result:     console.table([...toLocal(chdf.lastTable).collect().rows()])",
     "",
   );
   return lines.join("\n");
