@@ -20,7 +20,7 @@ When two sources disagree, the higher source governs and the lower source has a 
 ## Engineering constraints
 
 - **Zero runtime dependencies in core.** The `chdf` core entry point has no runtime dependencies (enforced by the `size` gate).
-- **Contracts match exports.** Public runtime exports across the five entry points (`chdf`, `chdf/sealed`, `chdf/arrow`, `chdf/seal`, `chdf/guide`) must match [`spec/contracts.ts`](spec/contracts.ts). Unimplemented specified behavior must throw `E-CAPABILITY` via `notYet()`.
+- **Contracts match exports.** Public runtime exports across the five entry points (`@chdf/chdf`, `@chdf/chdf/sealed`, `@chdf/chdf/arrow`, `@chdf/chdf/seal`, `@chdf/chdf/guide`) must match [`spec/contracts.ts`](spec/contracts.ts). Unimplemented specified behavior must throw `E-CAPABILITY` via `notYet()`.
 - **Pure synchronous APIs (`L10`).** Functions that do not return a `Promise` must not access the network, clock, randomness, or storage.
 - **No SQL splicing (`L8`).** Parameterize every value and quote every identifier.
 - **Verify SQL lowerings against ClickHouse.** Pin every lowering in `test/engine.test.ts` and, when SQL output changes, verify against both ClickHouse 26.8 LTS and latest containers across server settings profiles (see [`AGENTS.md`](AGENTS.md)).

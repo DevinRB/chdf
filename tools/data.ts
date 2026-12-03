@@ -627,7 +627,7 @@ export interface SignaturesFile {
 }
 
 const GUIDE_EXAMPLE: readonly string[] = [
-  'import { tableRef, t, param, count, desc } from "chdf";',
+  'import { tableRef, t, param, count, desc } from "@chdf/chdf";',
   'const orders = tableRef("analytics", "orders", {',
   '  ts: t.DateTime64(3, "UTC"),',
   "  sym: t.String,",

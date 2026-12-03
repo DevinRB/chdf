@@ -17,12 +17,12 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
 
-- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `chdf/sealed` (~19.6 kB gzipped, zero SQL or compiler in the client).
+- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~19.6 kB gzipped, zero SQL or compiler in the client).
 
 `0.1.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
 
 ```bash
-npm install chdf
+npm install @chdf/chdf
 ```
 
 ## Example
@@ -30,7 +30,7 @@ npm install chdf
 This chain compiles as written:
 
 ```ts
-import { count, param, t, tableRef } from "chdf";
+import { count, param, t, tableRef } from "@chdf/chdf";
 
 const trades = tableRef("market", "trades", {
   symbol: t.LowCardinality(t.String),
@@ -91,23 +91,23 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
   ```ts
   // chdf pull --url https://play.clickhouse.com --out catalog.json --types catalog.d.ts
-  import { connect } from "chdf";
+  import { connect } from "@chdf/chdf";
   const ch = await connect({ url, snapshot, budget: { maxScanRows: 50_000_000 } });
   ```
 
 - **Compile-time causality, uniqueness, and role-safe roll-ups.** Provenance and static proofs propagate across joins, windows, and aggregations (L12), with explicit overrides (such as `allowLookahead` for hindsight analysis) recorded in `ledger()`:
 
   ```ts
-  import { law, rollup } from "chdf";
+  import { law, rollup } from "@chdf/chdf";
   const checked = frame.expect(law.unique("id")).expect(law.causal());
   const hindsight = frame.expect(law.causal({ allowLookahead: ["nextPrice", "regret"] }));
   const byType = byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(num) / sum(den), not avg(avg)
   ```
 
-- **Zero-copy Arrow streaming and client-side slicing.** Importing `"chdf"` negotiates `ArrowStream` + LZ4 out of the box with lossless integers and decimals (L5). Small result tables filter, sort, and aggregate in memory with zero network round trips:
+- **Zero-copy Arrow streaming and client-side slicing.** Importing `"@chdf/chdf"` negotiates `ArrowStream` + LZ4 out of the box with lossless integers and decimals (L5). Small result tables filter, sort, and aggregate in memory with zero network round trips:
 
   ```ts
-  import { count, toLocal } from "chdf";
+  import { count, toLocal } from "@chdf/chdf";
   const summary = toLocal(table)
     .filter((r) => r.sales.gt(100))
     .groupBy("type").agg((r) => ({ n: count(), total: r.sales.sum() })).collect();
@@ -115,37 +115,37 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 - **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified nightly across 22 server/profile cells covering ClickHouse 26.8 LTS and the newest release.
 
-- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `chdf/sealed` (19.6 kB gzipped, zero SQL or compiler in browser bundles):
+- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (19.6 kB gzipped, zero SQL or compiler in browser bundles):
 
   ```ts
   // chdf seal ./queries.ts --target endpoints --out ./sealed
-  import { createSealedClient } from "chdf/sealed";
+  import { createSealedClient } from "@chdf/chdf/sealed";
   const rows = await createSealedClient(manifest, { url: "/api/chdf" }).run("salesByType", { since: "2024-01-01" });
   ```
 
 ## Entry points and CLI
 
-All 308 / 308 contract members are built across 5 consolidated entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md)) with zero runtime dependencies. Gzipped sizes below match the pinned budgets in [`BUDGETS.md`](BUDGETS.md).
+All 308 / 308 contract members are built across 5 consolidated entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) with zero runtime dependencies. Gzipped sizes below match the pinned budgets in [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 192.0 kB full (tree-shakeable) |
-| `chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 19.6 kB |
-| `chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `chdf/sealed` into Arrow without pulling the compiler | 29.9 kB (`+21.1 kB` on `chdf/sealed`) |
-| `chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
-| `chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | 24.7 kB |
+| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 192.0 kB full (tree-shakeable) |
+| `@chdf/chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 19.6 kB |
+| `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | 29.9 kB (`+21.1 kB` on `@chdf/chdf/sealed`) |
+| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
+| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | 25.2 kB |
 
-Optionally import `chdf/guide` in REPLs, notebooks, or custom analyst workspaces to add plain-English explanations for every `chdf` function (and your own `pipe()` helpers) without adding bytes to core `chdf`:
+Optionally import `@chdf/chdf/guide` in REPLs, notebooks, or custom analyst workspaces to add plain-English explanations for every `chdf` function (and your own `pipe()` helpers) without adding bytes to core `@chdf/chdf`:
 
 ```ts
-import { help, lookupDoc, searchDocs } from "chdf/guide";
+import { help, lookupDoc, searchDocs } from "@chdf/chdf/guide";
 
 console.log(help("wavg"));         // plain-English summary, signature & example
 searchDocs("rolling");             // [roll, ts.rollingStats, ts.zscore, ts.vwap, ...]
 help("cleanTicks", { cleanTicks: "Drop zero-volume and out-of-hours ticks." });
 ```
 
-Implemented CLI commands (`src/cli.ts`, shipped as `chdf`):
+Implemented CLI commands (`src/cli.ts`, shipped as `chdf`, or run directly via `npx @chdf/chdf <command>`):
 
 | Command | Purpose |
 | :-- | :-- |

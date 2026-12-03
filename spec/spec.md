@@ -140,18 +140,18 @@ For sealing, `seal` addresses queries using SHA-256 over the exact query payload
 
 ### 3.2 Packages
 
-`chdf` ships as a single npm package with five published subpath entry points (decisions 0003, 0097): `chdf`, `chdf/sealed`, `chdf/arrow`, `chdf/seal`, and `chdf/guide`. Pure folded modules exported from `chdf` (semantic model, local execution, canonical source, `ts`, and `exact`) remain tree-shakeable when unused, while `chdf` automatically registers the `ArrowStream` + LZ4 codec via `chdf/arrow`. Each browser-facing entry point is bundled and measured independently with its own size budget. `BUDGETS.md` at the repository root is the single source of truth for measured numbers enforced by CI gates (decision 0010). Exceeding a ceiling requires an explicit decision record.
+`chdf` ships as a single scoped npm package (`@chdf/chdf`, decision 0101) with five published subpath entry points (decisions 0003, 0097): `@chdf/chdf`, `@chdf/chdf/sealed`, `@chdf/chdf/arrow`, `@chdf/chdf/seal`, and `@chdf/chdf/guide`. Pure folded modules exported from `@chdf/chdf` (semantic model, local execution, canonical source, `ts`, and `exact`) remain tree-shakeable when unused, while `@chdf/chdf` automatically registers the `ArrowStream` + LZ4 codec via `@chdf/chdf/arrow`. Each browser-facing entry point is bundled and measured independently with its own size budget. `BUDGETS.md` at the repository root is the single source of truth for measured numbers enforced by CI gates (decision 0010). Exceeding a ceiling requires an explicit decision record.
 
 | Tier | Entry point | Contents | Budget (gzip) |
 | :-- | :-- | :-- | :-- |
-| Core | `chdf` | Full everyday toolkit: builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, RowBinary fallback codec, automatic `ArrowStream` + LZ4 codec registration (`chdf/arrow`), declarative semantic model (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), local execution (`toLocal`), canonical source (`toSource`, `parseSource`), time-series helpers (`ts`), and exact integer statistics (`exact`). Zero runtime dependencies; pure folded modules remain tree-shakeable when unused (decision 0097). | 256 KB ceiling **[HYP]**, raised with owner approval from 30 KB via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB); consolidated under decision 0097. Tracked with a ±10% pin in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/sealed` | Compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`). Not imported by `chdf`, and imports zero compiler or Arrow/Flechette code (decisions 0083, 0097). | Measured standalone (decision 0083). Tracked in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/arrow` | Standalone `ArrowStream` codec and framing utilities: IPC framing verification (§9.4), Flechette decode and encode (`Table.toArrow`, `Frame.toArrow`), per-batch UTF-8 string decoding (§9.3), and built-in LZ4 Frame decompression. Auto-registered by `chdf`; retained as a standalone entry point so `chdf/sealed` apps can opt into `ArrowStream` without pulling the compiler (decisions 0011, 0029, 0078, 0097). | Measured standalone (initially 26.9 kB in decision 0078). Tracked in `BUDGETS.md` by the `size` gate. |
-| Core | `chdf/seal` and the `chdf` CLI | Node-only build-time sealer (`seal`, `pruneHashes`) and CLI tool (`pull`, `seal`, `check`, `doctor`, `guide`). Not imported by `chdf` or `chdf/sealed` (decision 0083). | Node-only build tooling. |
-| Core | `chdf/guide` | `guide()` and the `spec/data/` files it renders from (§14). Imports nothing from `chdf`, and `chdf` imports nothing from it; core bundles only error fix strings (`fixes.json`, decision 0022). | Measured standalone (initially 8.7 kB in decision 0022). Tracked in `BUDGETS.md` by the `size` gate. |
-| Next | `chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
-| Next | `chdf/console` | Custom element, safe evaluator, result grid, and filter controls generated from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
-| Next | `chdf/packs/qf`, `otel` | Quantitative finance (including symbolic differentiation and root solver) and OpenTelemetry packs. | |
+| Core | `@chdf/chdf` | Full everyday toolkit: builders, `tableRef`, `expr` parser, types, `Plan`, compiler, catalog, probe, `fetch` transport, RowBinary fallback codec, automatic `ArrowStream` + LZ4 codec registration (`@chdf/chdf/arrow`), declarative semantic model (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), local execution (`toLocal`), canonical source (`toSource`, `parseSource`), time-series helpers (`ts`), and exact integer statistics (`exact`). Zero runtime dependencies; pure folded modules remain tree-shakeable when unused (decision 0097). | 256 KB ceiling **[HYP]**, raised with owner approval from 30 KB via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB); consolidated under decision 0097. Tracked with a ±10% pin in `BUDGETS.md` by the `size` gate. |
+| Core | `@chdf/chdf/sealed` | Compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`). Not imported by `@chdf/chdf`, and imports zero compiler or Arrow/Flechette code (decisions 0083, 0097). | Measured standalone (decision 0083). Tracked in `BUDGETS.md` by the `size` gate. |
+| Core | `@chdf/chdf/arrow` | Standalone `ArrowStream` codec and framing utilities: IPC framing verification (§9.4), Flechette decode and encode (`Table.toArrow`, `Frame.toArrow`), per-batch UTF-8 string decoding (§9.3), and built-in LZ4 Frame decompression. Auto-registered by `@chdf/chdf`; retained as a standalone entry point so `@chdf/chdf/sealed` apps can opt into `ArrowStream` without pulling the compiler (decisions 0011, 0029, 0078, 0097). | Measured standalone (initially 26.9 kB in decision 0078). Tracked in `BUDGETS.md` by the `size` gate. |
+| Core | `@chdf/chdf/seal` and the `chdf` CLI | Node-only build-time sealer (`seal`, `pruneHashes`) and CLI tool (`pull`, `seal`, `check`, `doctor`, `guide`). Not imported by `@chdf/chdf` or `@chdf/chdf/sealed` (decision 0083). | Node-only build tooling. |
+| Core | `@chdf/chdf/guide` | `guide()`, `help()`, `functionDocs()`, `lookupDoc()`, `searchDocs()`, and the `spec/data/` files they render from (§14, decisions 0022, 0100). Imports nothing from `@chdf/chdf`, and `@chdf/chdf` imports nothing from it; core bundles only error fix strings (`fixes.json`, decision 0022). | Measured standalone (initially 8.7 kB in decision 0022). Tracked in `BUDGETS.md` by the `size` gate. |
+| Next | `@chdf/chdf/advise` | Static advisor and cost guard, loaded lazily. | **[HYP M3]** |
+| Next | `@chdf/chdf/console` | Custom element, safe evaluator, result grid, and filter controls generated from `info()` and unbound parameters (§4.4). | **[HYP M4]** |
+| Next | `@chdf/chdf/packs/qf`, `otel` | Quantitative finance (including symbolic differentiation and root solver) and OpenTelemetry packs. | |
 | Deferred | `macro`, `geo`, `graph`, `sim`, DuckDB-WASM, rollup routing | Out of scope for 1.0. | |
 
 **The `chdf` CLI**
@@ -164,9 +164,9 @@ For sealing, `seal` addresses queries using SHA-256 over the exact query payload
 | `chdf check` | Compiles every exported frame offline. Fails on errors and prints advisories plus the assumption ledger (§8.3). `--run` also executes runtime checks against a server. |
 | `chdf seal` | Emits a sealed manifest and server artifacts (§12.2). |
 | `chdf doctor` | Prints the capability probe table for a connection (§9.1). |
-| `chdf guide` | Prints the full DSL reference for the installed version: verbs, rules, and error codes with fixes. Sized so a human or AI agent can read it in one pass **[HYP M4]**. `guide()` from `chdf/guide` returns the same text programmatically. |
+| `chdf guide` | Prints the full DSL reference for the installed version: verbs, rules, and error codes with fixes. Sized so a human or AI agent can read it in one pass **[HYP M4]**. `guide()` from `@chdf/chdf/guide` returns the same text programmatically. |
 
-**npm packaging.** Both the package and its CLI binary are named `chdf`, so `npx chdf <command>` runs without a global install.
+**npm packaging.** The package is published as `@chdf/chdf` with CLI binary `chdf` (decision 0101), so both `npx @chdf/chdf <command>` (without installing) and `npx chdf <command>` (inside a project) work directly.
 
 ### 3.3 Runtimes
 
@@ -392,7 +392,7 @@ Semantics of each built-in group:
 To call a ClickHouse function outside this built-in list, use `fn.<name>` (§5.5), which emits a `call` node.
 
 ```ts
-import { connect, tableRef, ts } from "chdf";
+import { connect, tableRef, ts } from "@chdf/chdf";
 
 const chdf = await connect({ url, auth });
 const trades = chdf.db.market.trades; // or tableRef("market", "trades", schema), offline

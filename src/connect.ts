@@ -1077,7 +1077,7 @@ export function buildConnection(
         case "toArrow": {
           checkConnected();
           const arrow = getArrowCodec();
-          if (!arrow) notYet("Frame.toArrow()", 'Import "chdf/arrow" to enable ArrowStream encoding and decoding.');
+          if (!arrow) notYet("Frame.toArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream encoding and decoding.');
           const execOptions = a0 as ExecOptions | undefined, budget = mergeBudget(execOptions?.budget), codec = activeCodec();
           const compiled = compileForExec(frame, codec, nowClock()), queryId = makeQueryId();
           const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false) } as unknown as CompiledQuery;

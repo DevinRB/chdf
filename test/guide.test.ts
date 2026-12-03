@@ -209,8 +209,8 @@ test("§3.2: guide() includes version, built surface, signatures, explanations, 
   const match = /## Quickstart\n```ts\n([\s\S]*?)\n```/.exec(text);
   assert.ok(match?.[1], "guide() contains a Quickstart ts code fence");
   const code = match[1]!;
-  const imported = /^import\s*\{([^}]+)\}\s*from\s*"chdf";\n/.exec(code);
-  assert.ok(imported?.[1], "Quickstart imports from chdf");
+  const imported = /^import\s*\{([^}]+)\}\s*from\s*"@chdf\/chdf";\n/.exec(code);
+  assert.ok(imported?.[1], "Quickstart imports from @chdf/chdf");
   const names = imported[1]!.split(",").map((s) => s.trim()).filter(Boolean);
   const body = `${code.slice(imported[0].length)}\nreturn compiled;`;
   const run = new Function(...names, body) as (...args: unknown[]) => core.CompiledQuery;
