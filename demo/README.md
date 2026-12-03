@@ -38,6 +38,35 @@ Initial page load makes zero external network requests. Chains compile synchrono
 - **Offline Snapshot** — compiles and inspects chains against the committed catalog (`demo/catalog/playground.catalog.json`) and pre-captured sample results (`demo/catalog/samples.json`) with zero network traffic, including in-memory slicing via `toLocal()` from `chdf`.
 - **Local ClickHouse** — points the SPA at a local ClickHouse HTTP server (for example, `http://127.0.0.1:8123` or `http://127.0.0.1:28123`). When running via `npm run demo`, enable **Use `/ch-proxy`** to route requests through the local server's built-in CORS proxy without changing ClickHouse server headers.
 
+## Browser DevTools Console
+
+Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, and `chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
+
+Because `chdf` frames are lazy (`L1` — `await frame` resolves to the frame itself without hitting the server), end any live query with an awaited terminal (while the Playground target dropdown is set to **ClickHouse Playground** or **Local ClickHouse**):
+
+```js
+// 1. Run live and print an aligned ASCII table directly in DevTools Console (also returns the Table):
+await db.default.uk_price_paid
+  .filter(r => r.type.eq("detached"))
+  .select("date", "town", "price")
+  .show(5)
+
+// 2. Materialize plain JS row objects (or render DevTools' interactive grid):
+const tbl = await db.default.uk_price_paid.limit(5).collect()
+const rows = [...tbl.rows()]
+console.table(rows)
+
+// 3. Return a single scalar value:
+await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()
+
+// 4. Discovery, semantic models, offline SQL, local slicing & plain-English docs:
+await db.default.uk_price_paid.values("town", { limit: 10 })
+db.default.uk_price_paid.filter(r => r.type.eq("detached")).limit(5).sql() // 0 network
+console.table([...toLocal(chdf.lastTable).collect().rows()])               // 0 network
+help("wavg")
+searchDocs("rolling")
+```
+
 ## Building static output and GitHub Pages
 
 ```bash

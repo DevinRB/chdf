@@ -270,15 +270,15 @@
       "example": "await frame.describe({ columns: [\"price\", \"type\"], top: 3 })"
     },
     "collect": {
-      "summary": "Execute the query against ClickHouse and materialize all rows into an exact typed `Table`.",
-      "example": "await frame.collect()"
+      "summary": "Execute the query against ClickHouse and materialize rows into an exact columnar `Table` (iterate objects via `[...tbl.rows()]`).",
+      "example": "const tbl = await frame.collect(); console.table([...tbl.rows()])"
     },
     "head": {
       "summary": "Fetch the first `n` rows (default 5) with a truncation probe so `meta.complete` stays truthful.",
       "example": "await frame.head(10)"
     },
     "show": {
-      "summary": "Fetch up to `n` rows and format them as an aligned plain-text table preview string.",
+      "summary": "Fetch up to `n` rows, print an aligned ASCII table to the console, and return the `Table`.",
       "example": "await frame.show(10)"
     },
     "scalar": {
