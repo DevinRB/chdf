@@ -4,6 +4,13 @@ All notable changes to `chdf` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-beta.1] — 2026-12-02
+
+### Changed
+
+- Automated npm release publishing via GitHub Actions OIDC Trusted Publishing with provenance attestation ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- Beta releases now continue advancing the npm `latest` dist-tag until a stable `0.1.0` release is published (once `latest` points at a stable version without `-`, future prereleases automatically publish under `--tag beta`).
+
 ## [0.1.0-beta.0] — 2026-12-02
 
 ### Added

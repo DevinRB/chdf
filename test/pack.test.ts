@@ -19,6 +19,7 @@ import { build as esbuild } from "esbuild";
 import { buildDist } from "../tools/build.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
+const PKG_VERSION = (JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version;
 
 test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ESM, browser esbuild (with tree-shaking), CLI, TS 5.0, and TS 7.0", async () => {
   const built = await buildDist();
@@ -35,7 +36,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
       .trim()
       .split("\n")
       .at(-1)!;
-    assert.match(tgzName, /^chdf-chdf-0\.1\.0-beta\.0\.tgz$/);
+    assert.equal(tgzName, `chdf-chdf-${PKG_VERSION}.tgz`);
     const tgzPath = join(work, tgzName);
 
     // Inspect tarball file list before unpacking: no .map files, no dev/test/src leaks.
@@ -76,7 +77,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
       exports?: Record<string, unknown>;
     };
     assert.equal(pkgJson.name, "@chdf/chdf");
-    assert.equal(pkgJson.version, "0.1.0-beta.0");
+    assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
     assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./seal", "./sealed"]);
@@ -209,7 +210,7 @@ assert.equal(typeof createArrowBatchDecoder, "function");
 assert.equal(typeof arrowCodec.encode, "function");
 
 // guide
-assert.ok(guide().includes("chdf v0.1.0-beta.0"));
+assert.ok(guide().includes("chdf v${PKG_VERSION}"));
 
 // semantic model (from "chdf")
 const model = createModel({ market: { trades } });
