@@ -41,7 +41,7 @@
     "node": ">=22.18"
   },
   "bin": {
-    "chdf": "./dist/cli.js"
+    "chdf": "dist/cli.js"
   },
   "exports": {
     ".": {
