@@ -54,8 +54,12 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
           if npm view "chdf@${VERSION}" version >/dev/null 2>&1; then
             echo "chdf@${VERSION} is already published on npm; skipping npm publish."
-          elif [[ "${{ steps.version.outputs.prerelease }}" == "true" ]] && npm view chdf version >/dev/null 2>&1; then
-            npm publish --provenance --access public --tag beta
+          elif [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+            if npm view chdf version >/dev/null 2>&1; then
+              npm publish --provenance --access public --tag beta
+            else
+              npm publish --provenance --access public --tag latest
+            fi
           else
             npm publish --provenance --access public
           fi

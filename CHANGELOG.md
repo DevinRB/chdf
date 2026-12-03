@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - **Core compiler and typed query DSL (`chdf`)**
-  - All 304 / 304 contract members from [`spec/contracts.ts`](spec/contracts.ts) implemented with zero runtime dependencies across 5 consolidated entry points ([`decisions/0097-consolidate-entry-points.md`](decisions/0097-consolidate-entry-points.md)): `192.0 kB` gzipped full (tree-shakeable for minimal consumers) against the `256 kB` ceiling in [`BUDGETS.md`](BUDGETS.md).
+  - All 308 / 308 contract members from [`spec/contracts.ts`](spec/contracts.ts) implemented with zero runtime dependencies across 5 consolidated entry points ([`decisions/0097-consolidate-entry-points.md`](decisions/0097-consolidate-entry-points.md)): `192.0 kB` gzipped full (tree-shakeable for minimal consumers) against the `256 kB` ceiling in [`BUDGETS.md`](BUDGETS.md).
   - Fluent immutable `Frame` chains compiling to a single ClickHouse `SELECT`: `filter`, `select`, `assign`, `drop`, `rename`, `sort`, `limit`, `distinct`, `groupBy`/`agg`, `resample`, `latestBy`, `limitBy`, `union`, `join` (`inner`, `left`, `full`, `semi`, `anti`), `asofJoin`, window functions (`over`, `shift`, `diff`, `cum`, `roll`, `rowNumber`, `rank`, `denseRank`), `when`, `ago`, typed `param()` / `param.optional()`, `fn.*` / `aggFn.*`, `expr` / `where` formulas, and `build.*` pack constructors.
   - Pure compilation (`sql()`, `toIR()`, `canonicalize()`, `planHash()`, `loadPlan()`, `rolesOf()`, `advise()`, `info()`, `ledger()`, `checkCausal()`) with deterministic single-line SQL output (L15) and human-readable Node console formatters for compiled queries, frames, and tables.
   - Folded everyday toolkit exported directly from `chdf` (pure and tree-shakeable when unused): declarative semantic models (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`) with `NoInfer` overlay typing, ratio-safe roll-ups, and role provenance; in-memory `LocalFrame` (`toLocal`) for client-side filtering, sorting, and aggregation; canonical source text serializer and parser (`toSource`, `parseSource`); time-series helpers (`ts`: `ohlcv`, `rollingStats`, `returns`, `zscore`, `vwap`, `lagFeatures`); and exact `Int256` statistics (`exact`: `wavg`, `var`, `std`, `cov`) for integer columns up to 64 bits.
@@ -18,12 +18,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `chdf/sealed` (`19.6 kB` gzipped): compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`) with pure-TS FIPS 180-4 SHA-256 `direct` manifest verification and zero SQL, compiler, or Arrow/Flechette code in browser bundles.
   - `chdf/arrow` (`29.9 kB` gzipped): standalone `ArrowStream` codec via `@uwdata/flechette` with framing validation, batched UTF-8 decoding, and pure-JS bounds-checked LZ4 Frame decompression (auto-registered by `chdf`; retained standalone so `chdf/sealed` apps can opt into Arrow without pulling the compiler).
   - `chdf/seal` (Node build-time): `seal()` and `pruneHashes()` generating SHA-256 content-addressed manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`).
-  - `chdf/guide` (`15.1 kB` gzipped): programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables.
+  - `chdf/guide` (`25.2 kB` gzipped): programmatic DSL reference (`guide()`) rendered from normative [`spec/data/`](spec/data/) tables, plus optional plain-English function explanations, examples, and search helpers (`functionDocs`, `lookupDoc`, `searchDocs`, `help`) kept at zero byte cost in core `chdf` ([`decisions/0100-guide-function-explanations.md`](decisions/0100-guide-function-explanations.md)).
 - **Command-line interface (`chdf`)**
   - `chdf pull`: reads ClickHouse system catalogs into a deterministic `catalog.json` snapshot and JSDoc-annotated `.d.ts` declarations, with optional `--overlay <overlay.json>` role/semantic enrichment.
   - `chdf check`: compiles every exported query offline against a catalog snapshot, reporting plan hashes, unbound parameters, and advisories.
   - `chdf seal`: seals query modules into `manifest.json` and target artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, or `direct.sql`), with `--prune` support.
   - `chdf doctor`: probes server version, settings, and codecs and prints a capability report.
+  - `chdf guide`: prints the DSL reference (`chdf guide`), explains any function (`chdf guide wavg`), or searches functions by plain-English description (`chdf guide --search rolling`).
 - **Discovery, scan budgets, causal checks, and semantic guarantees**
   - Closed `Enum` and declared-constraint domains, `values()` / `describe()` / `observe()` bounded discovery, and `connect({ observe: "auto" })`.
   - Pre-flight scan budgets via `EXPLAIN ESTIMATE` (`E-BUDGET`) before touching MergeTree data parts, with per-query overrides via `budget` or `skipEstimate`.
@@ -31,7 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Verification and interactive Playground SPA**
   - 47 of 48 laws and semantic rules pinned in [`tools/laws-checked.txt`](tools/laws-checked.txt), with setting independence (`L9`) verified nightly across a 22-cell conformance matrix covering ClickHouse 26.8 LTS and 26.11 under 11 settings profiles ([`nightly.yml`](.github/workflows/nightly.yml)).
   - Plain-English error, advisory, ledger, and role-drop diagnostics.
-  - Static interactive ClickHouse Playground SPA ([`demo/README.md`](demo/README.md), live at `https://devinrb.github.io/chdf/`) with Monaco TypeScript autocomplete, an 8-step lifecycle walkthrough, live ClickHouse Playground execution, offline snapshot mode, and local ClickHouse `/ch-proxy` support.
+  - Static interactive ClickHouse Playground SPA ([`demo/README.md`](demo/README.md), live at `https://devinrb.github.io/chdf/`) with Monaco TypeScript autocomplete, human-first hover explanations, an `Available ⌘K` searchable API browser, an 8-step lifecycle walkthrough, live ClickHouse Playground execution, an interactive browser DevTools Console REPL (`db`, `conn`, `help()`, `guide()`), offline snapshot mode, and local ClickHouse `/ch-proxy` support.
 
 ### Known boundaries
 
@@ -42,4 +43,4 @@ The following specified features currently throw `E-CAPABILITY` or remain deferr
 - Sort keys with an explicit `collate` option.
 - Exact quantiles over `Decimal` columns (`approx: true` is supported).
 - Zstd `ArrowStream` decompression and LZ4 `ArrowStream` encoding in `chdf/arrow` (uncompressed and LZ4 Frame decoding are supported).
-- Specification CLI subcommands `chdf info`, `chdf describe`, and `chdf guide` (`guide()` is available programmatically via `chdf/guide` and locally via `npm run guide`), as well as future optional entry points `chdf/advise` and `chdf/console`.
+- Specification CLI subcommands `chdf info` and `chdf describe`, as well as future optional entry points `chdf/advise` and `chdf/console`.
