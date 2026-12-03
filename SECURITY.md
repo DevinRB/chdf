@@ -17,7 +17,7 @@ When reporting an issue, include the affected entry point or CLI command, minima
 
 Direct HTTP connections are designed for trusted server-side runtimes, internal tools, and intentionally public read-only sandboxes (such as the public ClickHouse Playground). Do not embed privileged ClickHouse credentials in browser bundles or expose direct administrative endpoints to untrusted origins.
 
-### Sealed browser deployments (`chdf seal` and `chdf/sealed`)
+### Sealed browser deployments (`chdf seal` and `@chdf/chdf/sealed`)
 
 For browser applications on public origins, seal reviewed queries at build time rather than sending compiled SQL from the client:
 
@@ -25,7 +25,7 @@ For browser applications on public origins, seal reviewed queries at build time 
 - **`chdf seal --target endpoints`** emits route specifications (`endpoints.json`) for an application gateway or proxy.
 - **`chdf seal --target views`** emits `SQL SECURITY DEFINER` views (`views.sql`) paired with a restricted reader role.
 
-Clients then import only `chdf/sealed` (`19.6 kB` gzipped), which contains no SQL generator, compiler, or Arrow codec (apps can opt into Arrow via `chdf/arrow`), executes only content-addressed SHA-256 query hashes from `manifest.json`, and requires no direct ClickHouse credentials in browser code. When `--public-origin` is enabled, sealing enforces stricter checks on raw SQL and warns on frequency-disclosure queries unless explicitly acknowledged.
+Clients then import only `@chdf/chdf/sealed` (`19.6 kB` gzipped), which contains no SQL generator, compiler, or Arrow codec (apps can opt into Arrow via `@chdf/chdf/arrow`), executes only content-addressed SHA-256 query hashes from `manifest.json`, and requires no direct ClickHouse credentials in browser code. When `--public-origin` is enabled, sealing enforces stricter checks on raw SQL and warns on frequency-disclosure queries unless explicitly acknowledged.
 
 ### Parameterization, quoting, and raw SQL (`L8`, `L11`)
 

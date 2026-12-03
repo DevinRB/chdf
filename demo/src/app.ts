@@ -683,7 +683,7 @@ function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames:
       : "";
   return [
     `// Compiler-free browser client (19.6 kB gzipped, zero SQL in browser bundle)`,
-    `import { createSealedClient } from "chdf/sealed";`,
+    `import { createSealedClient } from "@chdf/chdf/sealed";`,
     `import manifest from "./manifest.json" with { type: "json" };`,
     ``,
     `const client = createSealedClient(manifest, {`,

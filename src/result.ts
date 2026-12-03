@@ -433,7 +433,7 @@ export class TableImpl {
   toArrow(): Uint8Array {
     checkDetached(this.#state);
     const codec = getArrowCodec();
-    if (!codec) notYet("Table.toArrow()", 'Import "chdf/arrow" to enable ArrowStream encoding and decoding.');
+    if (!codec) notYet("Table.toArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream encoding and decoding.');
     return codec.encode(this as unknown as Table);
   }
 

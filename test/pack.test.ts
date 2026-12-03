@@ -35,7 +35,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
       .trim()
       .split("\n")
       .at(-1)!;
-    assert.match(tgzName, /^chdf-0\.1\.0-beta\.0\.tgz$/);
+    assert.match(tgzName, /^chdf-chdf-0\.1\.0-beta\.0\.tgz$/);
     const tgzPath = join(work, tgzName);
 
     // Inspect tarball file list before unpacking: no .map files, no dev/test/src leaks.
@@ -57,9 +57,9 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
       );
     }
 
-    // 2. Unpack tarball into isolated consumer node_modules/chdf (zero external deps!).
+    // 2. Unpack tarball into isolated consumer node_modules/@chdf/chdf (zero external deps!).
     const consumer = join(work, "consumer");
-    const pkgDir = join(consumer, "node_modules", "chdf");
+    const pkgDir = join(consumer, "node_modules", "@chdf", "chdf");
     mkdirSync(pkgDir, { recursive: true });
     execFileSync("tar", ["-xzf", tgzPath, "--strip-components=1", "-C", pkgDir]);
 
@@ -69,24 +69,26 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     }
 
     const pkgJson = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as {
+      name: string;
       version: string;
       dependencies?: Record<string, string>;
       sideEffects?: string[] | boolean;
       exports?: Record<string, unknown>;
     };
+    assert.equal(pkgJson.name, "@chdf/chdf");
     assert.equal(pkgJson.version, "0.1.0-beta.0");
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
     assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./seal", "./sealed"]);
 
-    // 3a. Consumer ESM check importing ONLY "chdf" (zero `import "chdf/arrow"`): verifies toArrow() works via auto-registered arrowCodec.
+    // 3a. Consumer ESM check importing ONLY "@chdf/chdf" (zero separate "@chdf/chdf/arrow" import): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
     writeFileSync(join(consumer, "catalog.json"), readFileSync(join(ROOT, "dogfood/catalog.json"), "utf8"));
     writeFileSync(
       join(consumer, "arrow-auto.mjs"),
       `import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { connect, t, tableRef } from "chdf";
+import { connect, t, tableRef } from "@chdf/chdf";
 
 const snap = JSON.parse(readFileSync(new URL("./catalog.json", import.meta.url), "utf8"));
 // Minimal RowBinaryWithNamesAndTypes payload: 1 column ("n": Int32), 1 row (42).
@@ -162,11 +164,11 @@ import {
   toLocal,
   toSource,
   ts,
-} from "chdf";
-import { guide } from "chdf/guide";
-import { arrowCodec, walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "chdf/arrow";
-import { verifyManifest, createSealedClient } from "chdf/sealed";
-import { seal, pruneHashes } from "chdf/seal";
+} from "@chdf/chdf";
+import { guide } from "@chdf/chdf/guide";
+import { arrowCodec, walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "@chdf/chdf/arrow";
+import { verifyManifest, createSealedClient } from "@chdf/chdf/sealed";
+import { seal, pruneHashes } from "@chdf/chdf/seal";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -262,7 +264,7 @@ console.log("CONSUMER_ESM_OK");
     const binDir = join(consumer, "node_modules", ".bin");
     const binLink = join(binDir, "chdf");
     mkdirSync(binDir, { recursive: true });
-    symlinkSync("../chdf/dist/cli.js", binLink);
+    symlinkSync("../@chdf/chdf/dist/cli.js", binLink);
     const symlinkOut = execFileSync(binLink, ["--help"], {
       cwd: consumer,
       encoding: "utf8",
@@ -271,12 +273,12 @@ console.log("CONSUMER_ESM_OK");
     assert.match(symlinkOut, /^\s+pull\s+/m);
     assert.match(symlinkOut, /^\s+seal\s+/m);
 
-    // 5a. Browser esbuild bundle of browser-safe entry points (`chdf`, `chdf/sealed`, `chdf/arrow`).
+    // 5a. Browser esbuild bundle of browser-safe entry points (`@chdf/chdf`, `@chdf/chdf/sealed`, `@chdf/chdf/arrow`).
     writeFileSync(
       join(consumer, "browser-entry.js"),
-      `export { tableRef, t, count, createModel, summarize, toSource, parseSource, ts, exact, toLocal } from "chdf";
-export { createSealedClient } from "chdf/sealed";
-export { walkArrowStream } from "chdf/arrow";
+      `export { tableRef, t, count, createModel, summarize, toSource, parseSource, ts, exact, toLocal } from "@chdf/chdf";
+export { createSealedClient } from "@chdf/chdf/sealed";
+export { walkArrowStream } from "@chdf/chdf/arrow";
 `,
     );
     const browserBundle = await esbuild({
@@ -293,7 +295,7 @@ export { walkArrowStream } from "chdf/arrow";
     assert.ok(browserBundle.outputFiles[0]!.contents.byteLength > 10_000);
 
     // 5b. Tree-shaking check: minimal `{ tableRef, t }` consumer drops folded pure modules while retaining `registerArrowCodec`.
-    writeFileSync(join(consumer, "minimal-entry.js"), `export { tableRef, t } from "chdf";\n`);
+    writeFileSync(join(consumer, "minimal-entry.js"), `export { tableRef, t } from "@chdf/chdf";\n`);
     const [minimalUnmin, minimalMin] = await Promise.all([
       esbuild({
         entryPoints: [join(consumer, "minimal-entry.js")],
@@ -326,7 +328,7 @@ export { walkArrowStream } from "chdf/arrow";
     assert.ok(minimalGzip < fullGzip - 30_000, `expected minimal consumer (${minimalGzip} B) to tree-shake >=30 kB vs full (${fullGzip} B)`);
 
     // 5c. Sealed-only browser bundle pulls zero Arrow/Flechette and zero compiler code.
-    writeFileSync(join(consumer, "sealed-entry.js"), `export { createSealedClient, verifyManifest } from "chdf/sealed";\n`);
+    writeFileSync(join(consumer, "sealed-entry.js"), `export { createSealedClient, verifyManifest } from "@chdf/chdf/sealed";\n`);
     const sealedBundle = await esbuild({
       entryPoints: [join(consumer, "sealed-entry.js")],
       bundle: true,
@@ -362,8 +364,8 @@ export { walkArrowStream } from "chdf/arrow";
   type LocalFrame,
   type SchemaOfSpec,
   type Table,
-} from "chdf";
-import { guide } from "chdf/guide";
+} from "@chdf/chdf";
+import { guide } from "@chdf/chdf/guide";
 import {
   arrowCodec,
   walkArrowStream,
@@ -371,9 +373,9 @@ import {
   createArrowBatchDecoder,
   type ArrowMessageSpan,
   type ArrowWalkResult,
-} from "chdf/arrow";
-import { verifyManifest, createSealedClient } from "chdf/sealed";
-import { seal, pruneHashes } from "chdf/seal";
+} from "@chdf/chdf/arrow";
+import { verifyManifest, createSealedClient } from "@chdf/chdf/sealed";
+import { seal, pruneHashes } from "@chdf/chdf/seal";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,

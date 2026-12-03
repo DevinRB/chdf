@@ -238,7 +238,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         mkdirSync(dirname(resolvedTypes), { recursive: true });
         writeFileSync(
           resolvedTypes,
-          typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "chdf", { docs: flags["no-docs"] !== true }),
+          typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "@chdf/chdf", { docs: flags["no-docs"] !== true }),
           "utf8",
         );
       }

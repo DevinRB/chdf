@@ -40,7 +40,7 @@ Initial page load makes zero external network requests. Chains compile synchrono
 
 ## Browser DevTools Console
 
-Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, and `chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
+Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, and `@chdf/chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
 
 Because `chdf` frames are lazy (`L1` — `await frame` resolves to the frame itself without hitting the server), end any live query with an awaited terminal (while the Playground target dropdown is set to **ClickHouse Playground** or **Local ClickHouse**):
 

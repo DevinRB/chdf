@@ -52,10 +52,10 @@ jobs:
       - name: Publish to npm with OIDC provenance
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          if npm view "chdf@${VERSION}" version >/dev/null 2>&1; then
-            echo "chdf@${VERSION} is already published on npm; skipping npm publish."
+          if npm view "@chdf/chdf@${VERSION}" version >/dev/null 2>&1; then
+            echo "@chdf/chdf@${VERSION} is already published on npm; skipping npm publish."
           elif [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
-            if npm view chdf version >/dev/null 2>&1; then
+            if npm view @chdf/chdf version >/dev/null 2>&1; then
               npm publish --provenance --access public --tag beta
             else
               npm publish --provenance --access public --tag latest

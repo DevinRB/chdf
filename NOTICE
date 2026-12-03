@@ -6,7 +6,7 @@ See the LICENSE file for the full text.
 
 ---
 
-`chdf` and `chdf/arrow` bundle `@uwdata/flechette` (and its transitive
+`@chdf/chdf` and `@chdf/chdf/arrow` bundle `@uwdata/flechette` (and its transitive
 `@uwdata/wk-geojson` dependency if retained by the bundler).
 
 @uwdata/flechette — BSD 3-Clause License
